@@ -1,0 +1,5 @@
+# Whether merged notices may skip a hibernated agent (mf-hqyz): a separate file from config.toml so
+# an older mf on rollback never reads unknown keys; absent or invalid means off.
+# Microforge agents take their next bead when woken; a merge that lands with nothing to do can stay
+# asleep (the merge remains in mf status and the queue).
+quiet_merged_hibernated = true
