@@ -1,0 +1,51 @@
+/* The CI log viewer (mf-ypd7). */
+#log { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); background: var(--ma-bg); color: var(--ma-fg); max-height: 70vh; overflow: auto; padding: 0 0 var(--ma-h); border-top: 1px solid var(--ma-rule); min-width: 0; tab-size: 8; overscroll-behavior: contain; }
+/* A line: its number beside it, out of what is selected and copied. Unwrapped, the log scrolls
+   sideways inside itself and the numbers stay. */
+#log .ln, #log summary { display: flex; align-items: baseline; min-height: var(--ma-lh); white-space: pre; min-width: max-content; }
+#log .n { position: sticky; left: 0; flex: none; box-sizing: border-box; width: 7ch; padding-right: 1ch; text-align: right; background: var(--ma-bg); color: var(--ma-fg-2); text-decoration: none; user-select: none; }
+#log .n::before { content: attr(data-n); }
+#log .n:hover { color: var(--ma-fg); text-decoration: underline; }
+#log .tx { padding-right: var(--ma-r3); }
+#log.wrap .ln, #log.wrap summary { white-space: pre-wrap; min-width: 0; }
+#log.wrap .tx, #log.wrap summary .name { min-width: 0; overflow-wrap: anywhere; }
+#log .log-job { margin: var(--ma-h) 0; padding: 0 var(--ma-r3); color: var(--ma-fg-2); font-weight: var(--ma-weight-strong); }
+#log summary { position: sticky; top: 0; left: 0; z-index: 2; box-sizing: border-box; width: 100%; min-width: 0; flex-wrap: wrap; column-gap: var(--ma-h); white-space: normal; background: var(--ma-bg); cursor: pointer; color: var(--ma-fg-2); font-weight: var(--ma-weight-strong); list-style: none; }
+#log summary .name { flex: 1 1 16ch; min-width: 0; overflow-wrap: anywhere; }
+/* A very long step name must remain readable without a stuck header covering the log. */
+#log summary.tall { position: relative; }
+#log summary .state { flex: none; white-space: nowrap; }
+#log summary::-webkit-details-marker { display: none; }
+#log summary .name::before { content: "> "; }
+#log details[open] > summary .name::before { content: "v "; }
+#log .target, #log .hit { background: var(--ma-raised); box-shadow: inset 3px 0 var(--ma-focus); }
+#log .target .n, #log .hit .n { background: var(--ma-raised); color: var(--ma-fg); }
+::highlight(mf-hit) { background: var(--ma-focus); color: var(--ma-bg); }
+#log .log-note { padding: 0 var(--ma-r3); color: var(--ma-fg-2); }
+#log .more { margin-left: 1ch; max-width: 100%; height: auto; white-space: normal; }
+/* The sixteen colours, as the log's own dark ground reads them. */
+#log .fg-0 { color: #8b8994; } #log .fg-1 { color: #ff7b72; } #log .fg-2 { color: #6fd08c; } #log .fg-3 { color: #e3b95b; }
+#log .fg-4 { color: #7aa7ff; } #log .fg-5 { color: #d797f0; } #log .fg-6 { color: #5fd0d8; } #log .fg-7 { color: #d6d3ca; }
+#log .fg-8 { color: #a5a3b0; } #log .fg-9 { color: #ffa198; } #log .fg-10 { color: #94e6ad; } #log .fg-11 { color: #f4d27a; }
+#log .fg-12 { color: #a5c4ff; } #log .fg-13 { color: #e8baff; } #log .fg-14 { color: #8ce8ee; } #log .fg-15 { color: #ffffff; }
+#log .fg-bg { color: var(--ma-bg); } #log .fg-fg { color: var(--ma-fg); }
+#log .bg-0 { background: #000000; } #log .bg-1 { background: #ff7b72; } #log .bg-2 { background: #6fd08c; } #log .bg-3 { background: #e3b95b; }
+#log .bg-4 { background: #7aa7ff; } #log .bg-5 { background: #d797f0; } #log .bg-6 { background: #5fd0d8; } #log .bg-7 { background: #d6d3ca; }
+#log .bg-8 { background: #55535e; } #log .bg-9 { background: #ffa198; } #log .bg-10 { background: #94e6ad; } #log .bg-11 { background: #f4d27a; }
+#log .bg-12 { background: #a5c4ff; } #log .bg-13 { background: #e8baff; } #log .bg-14 { background: #8ce8ee; } #log .bg-15 { background: #ffffff; }
+#log .bg-bg { background: var(--ma-bg); } #log .bg-fg { background: var(--ma-fg); }
+#log .bg-0.fg-bg { color: var(--ma-fg); }
+#log .b { font-weight: var(--ma-weight-strong); } #log .i { font-style: italic; } #log .u { text-decoration: underline; } #log .x { text-decoration: line-through; }
+#logtools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ma-h) var(--ma-r3); margin-bottom: var(--ma-h); }
+#logtools[hidden] { display: none; }
+#logtools .find { display: flex; flex: 1 1 16rem; align-items: center; gap: var(--ma-h); min-width: 0; }
+#logtools input[type="search"] { flex: 1; min-width: 0; }
+#logtools .count, #logtools .copy-error { color: var(--ma-fg-2); font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
+#logtools .count { flex: none; }
+#logtools .copy-error { flex: 1 0 100%; min-width: 0; overflow-wrap: anywhere; }
+#logtools .count:empty, #logtools .copy-error:empty { display: none; }
+@media (max-width: 700px) {
+  #log summary .name { flex-basis: 100%; box-sizing: border-box; padding-left: calc(7ch + var(--ma-h)); }
+  #logtools .find { flex-wrap: wrap; flex-basis: 100%; }
+  #logtools .find input[type="search"] { flex: 1 0 100%; box-sizing: border-box; }
+}

@@ -1,0 +1,14 @@
+{
+  "attempt": 1,
+  "env": {
+    "MF_BASE": "b6fa540e58e6767ab57f0182072e2922a7ec8cfa",
+    "MF_JOB": "ci/test2",
+    "MF_REF": "refs/heads/mf/microforge/13911/ci/test2-1-69010e7d",
+    "MF_SHA": "e32dfe13f6a10b41805237e2f46b38e218fe8dba"
+  },
+  "job": "ci/test2",
+  "nonce": "69010e7d",
+  "repo": "microforge",
+  "run": 13911,
+  "sha": "e32dfe13f6a10b41805237e2f46b38e218fe8dba"
+}
