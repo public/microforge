@@ -1,0 +1,16 @@
+# The shared Beads server in wicket (mf-7b2.6), kept running: `wicket run` of the deployed
+# beads.yaml, started again whenever it ends. Install: copy to ~/.config/systemd/user/, then
+#   systemctl --user enable --now beads-wicket
+[Unit]
+Description=Beads server in a wicket box (wicket run beads.yaml)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/share/microforge/beads
+ExecStart=/usr/bin/sg wicket-operators -c "exec wicket run beads.yaml"
+Restart=always
+RestartSec=15
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,324 @@
+# mf's config in its wicket box (deploy/wicket): `mf config example --for box` prints this file.
+# mf-start runs `mf serve --root /volumes/mf --config /workspace/mf.toml`, so it ships with the
+# program and is pinned with it (program.digest). Nothing in it has a built-in default.
+#
+# CI: each job in a child box of mf's own (sandbox = "spawn"), on the CI image (ci-image/; its
+# digest here and in mf.yaml's zone.images). mf.yaml's zone.limits bound each child's limits
+# (mf's own box is zone.own's, wicket wk-avss5), and max_children how many run at once.
+
+[serve]
+# Plain HTTP on the box's interface: wicket links bring agents' boxes here by the internal name
+# forge.mf (mf-start asks for it; Alex 2026-12-06), as Beads' bd serve ports. Only zones in
+# mf.yaml's accept_from can connect; everyone else comes in over HTTPS on 443.
+listen = "0.0.0.0:8470"
+tls_listen = "0.0.0.0:443"
+tls_cert = "/volumes/mf/tls/cert.pem"
+tls_key = "/volumes/mf/tls/key.pem"
+# What one server takes on (each has this default when left out):
+# max_requests = 64      # requests at once; more get 503 until one ends
+# max_push_mib = 2048    # the largest push, spooled under the data root's work/ first
+# max_tokens = 100       # live tokens one person may hold
+# mints_per_hour = 30    # tokens one person may mint over the API in an hour
+# header_timeout_s = 30  # to send a request's headers; an idle kept-alive connection closes after it
+# io_timeout_s = 300     # the longest a body may stall, either way
+# max_conns = 512        # connections at once per listener; more are closed at once
+# anon_per_ip = 64        # connections one client address may hold before sending a request head; more from it are
+#                        # closed at once. Clients behind one proxy share an address, so this mostly bounds bursts:
+#                        # header_timeout_s is what closes a stalled connection
+
+# Who is calling (mf-dlf.7): wicket's egress and http links add a signed Wicket-Caller header to an
+# agent's requests when its zone's inject rule for mf says `caller: true`. mf records the verified
+# agent (and its session) per branch at push and review request, and sends that branch's CI, review
+# and queue notices to it, so developers sharing one mf token each hear about their own branches.
+# Attribution only: the token still decides what a request may do. The key is wicket's public
+# identity issuer key (`wicket identity issuer`); aud is every host:port mf is reached under.
+[auth.caller]
+aud = ["home1.local:20000", "forge.mf:8470", "forge.mf.wicket.internal:8470"]
+
+[[auth.caller.jwks]]
+kty = "OKP"
+crv = "Ed25519"
+kid = "6bf3d69af5412cf4"
+x = "P5jlinKpTqDp3Nnwci-NRhHBsdmJixgCYtNtdrQPnGM"
+
+[ci]
+sandbox = "spawn"
+jobs = 16
+timeout_s = 1800
+image = "microforge/ci@sha256:2df039ffb3ffdb684a76c87389b41fba450efe28897818ad793a6a0a83a3409f"
+memory = "2g"
+cpus = 2
+
+# A box's own filesystem is read-only and its /tmp is a small tmpfs, so CARGO_HOME is on the
+# workspace's disk: the image's crate files linked read-only, its index and advisory database
+# copied, writable (cargo and cargo-deny take locks and write caches there).
+ro_binds = ["/usr/local/cargo/registry/cache:/workspace/.cargo/registry/cache"]
+overlays = [
+  "/usr/local/cargo/registry/index:/workspace/.cargo/registry/index",
+  "/usr/local/cargo/advisory-dbs:/workspace/.cargo/advisory-dbs",
+]
+
+# What each job box reserves of its node's vCPUs (mf-v3lw, Alex 2026-12-22), beside its `cpus` limit:
+# fixed numbers per repo and job id (workflow stem/job); a job not listed reserves its whole limit.
+# `cpu_reserve = false` would send none: wicket then reserves each box's whole limit.
+[ci.cpus_reserve.microforge]
+"ci/test" = 3
+"ci/test2" = 3
+"build/build" = 2.5
+
+[ci.cpus_reserve.wicket]
+"tests/tests" = 3.5
+"tests/clippy" = 3
+"ci/clippy" = 2.75
+"ci/checks" = 1.5
+"build/build" = 3.25
+
+[ci.cpus_reserve.footprint]
+"ci/test" = 3
+"build/build" = 1.5
+
+# The box's gateway, the job feed's port (never mf's own), and how long a job's box has to fetch
+# its payload before the job ends as an error (a box that never started holds no slot for long).
+[ci.spawn]
+gateway = "http://wicket.internal:8081/mcp"
+feed_port = 8471
+start_timeout_s = 300
+# This forge's git as CI boxes name it, sent to the job feed instead (mf-zpy).
+git_urls = ["https://home1.local:20000/git/", "https://forge.prol.etari.at/git/"]
+# What we call wicket's built-in node "local", in the waiting list's words (mf-8h24).
+local_node = "home1"
+
+# What each repo's CI boxes may fetch of this forge's git, read-only (mf-zpy). ma's lockfile
+# installs Wet Ink from pen (Alex, 2026-12-12).
+[ci.spawn.git_reads]
+ma = ["pen"]
+
+# Before each job of a profile with fetch = true, a box that downloads the crates its lockfiles
+# name and the image lacks (mf-wgx.10), so a lockfile change needs no new image. It reaches only
+# these hosts (GET and HEAD), holds no secret, and sees the checkout's manifests and lockfiles,
+# not its source. mf.yaml's zone must reach them too (a child's reach fits within mf's).
+[ci.spawn.fetch]
+# The crate registry, and npm's for web projects' package-lock.json (mf-xxc); codeload, where npm
+# gets a git dependency of a public GitHub repository, pinned to a commit, as an archive (mf-zumk).
+reach = ["index.crates.io", "static.crates.io", "registry.npmjs.org", { host = "codeload.github.com", paths = ["/public/*/tar.gz/**"] }]
+memory = "2g"
+cpus = 2
+timeout_s = 900
+seed = "/usr/local/cargo/registry"
+# Lockfiles no job of any repo here installs from (mf-1o4c): wicket's images/ and examples/
+# (built outside mf's CI) and ci/console-browsers/ (its Playwright gate isn't in mf's jobs), and
+# oval's images/agent (its job only parses scripts). Their npm caches were 0.87 GB of wicket's
+# 0.95 GB box.tar. web/session stays: wicket's build job bundles its view offline.
+skip = ["experiments/", "images/", "examples/", "ci/console-browsers/"]
+
+[ci.env]
+PATH = "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/workspace/.home"
+CARGO_HOME = "/workspace/.cargo"
+# The box's /tmp is a 512M tmpfs; tests that make temporary repos and servers need more.
+TMPDIR = "/workspace/.tmp"
+RUSTUP_HOME = "/usr/local/rustup"
+CARGO_NET_OFFLINE = "true"
+
+# runs-on: rust (footprint; microforge's own workflows move to mf-rust, mf-ika0)
+[ci.profile.rust]
+fetch = true
+# mf's own tests take about 4 minutes on home1 and 25 on ovh (6 older vCPUs, Wicket 2026-12-10):
+# home1 first, ovh only when home1 has no room, and time enough to finish there.
+prefer = ["local"]
+timeout_s = 2700
+# Starts from the last build main published on this node (mf-9yp; zone.warm in mf.yaml).
+warm_target = true
+# 4 cpus, as the wicket profile: wicket admits a box only if its cpus fit beside the running ones,
+# so ovh (6 vCPUs) runs at most one of these heavy boxes at a time (Alex, 2026-12-10).
+cpus = 4
+# Compiling mf's unit-test harness peaks at 2.1-2.5 GB in one rustc; 2g OOM-killed it (mf-pte4).
+memory = "3g"
+
+# runs-on: mf-rust (microforge's own workflows; mf-ika0). The same box as `rust`, but wicket-n2 first,
+# then home1 ("local"), and ovh only when neither has room. Every heavy job prefers home1, so
+# wicket's tests rarely get room there and run 1.8x slower on n2; mf's own tests run 966 s on n2
+# against 747 s on home1, so mf loses less by moving (footprint loses more: 266 s against 424 s,
+# which is why it stays on `rust`). Both nodes are listed so that, whether wicket reads prefer as an
+# order or as a set, ovh (25 minutes, Wicket 2026-12-10) never comes before home1. 2700 s is
+# 2.8 times mf's n2 run. The cpus and reservations are `rust`'s; the memory is more.
+[ci.profile.mf-rust]
+fetch = true
+prefer = ["wicket-n2", "local"]
+timeout_s = 2700
+warm_target = true
+cpus = 4
+# 3g leaves mf's own tests too little room (mf-bo6c): run 11425 passed on home1 but peaked at 2938 of
+# 3072 MiB.
+memory = "4g"
+
+# runs-on: web (mf-xxc; repo ma, a Lit design system). Node and Chromium (CHROME_PATH), no Rust; the
+# fetch box npm-installs each package-lock.json into a cache the job reads offline (npm ci --offline).
+[ci.profile.web]
+fetch = true
+# Its image has no cargo registry: none of [ci]'s ro_binds and overlays.
+inherit_binds = false
+image = "microforge/ci-web@sha256:58b5b34bb8a9081ebf629cc47a60cd808050b94d0bcba0c2fac2a175e9838813"
+timeout_s = 900
+memory = "2g"
+cpus = 2
+env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+
+# runs-on: wicket. Its tests run 8 threads (.config/nextest.toml) and its release build is long;
+# its tests peaked at 6.4 GiB (wicket wk-e84pw.1, 8 build jobs).
+[ci.profile.wicket]
+fetch = true
+# home1 first, another node only when home1 has no room: where the warm base and the CPU are
+# (Alex, 2026-12-18: an exception to no pinning; prefer, not only).
+prefer = ["local"]
+timeout_s = 5400
+memory = "7g"
+# Starts from the last build main published on this node (mf-9yp; zone.warm in mf.yaml).
+warm_target = true
+cpus = 4
+overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
+env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+
+# runs-on: wicket-medium. wicket's clippy: it peaked at 3 GiB (wk-e84pw.1).
+[ci.profile.wicket-medium]
+fetch = true
+# home1 first, another node only when home1 has no room: where the warm base and the CPU are
+# (Alex, 2026-12-18: an exception to no pinning; prefer, not only).
+prefer = ["local"]
+timeout_s = 3600
+memory = "4g"
+# Starts from the last build main published on this node (mf-9yp; zone.warm in mf.yaml).
+warm_target = true
+cpus = 4
+overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
+env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+
+# wicket's light jobs (deny, vendor): its toolchain and caches in a box the size of the default.
+# home1 has about 25 GiB for boxes: three 7g test jobs and a few 2g ones fit beside mf; a job the
+# node has no room for waits and is tried again.
+[ci.profile.wicket-small]
+fetch = true
+timeout_s = 1800
+memory = "2g"
+cpus = 2
+
+# mf's own deploy (mf-7b2.24): the deploy job of main's build workflow, after the build, run by
+# `mf runner --local` on home1 as the agent user (deploy/wicket/mf-runner-deploy.service), which
+# runs deploy/wicket/deploy.sh for that commit. Main only: a deploy is trusted code. The restart
+# it makes ends this server; the next one takes the run over and the job reports to it.
+[ci.profile.deploy-home1]
+runner = true
+repos = ["microforge"]
+workflows = ["build"]
+refs = ["refs/heads/main"]
+timeout_s = 9000
+
+[ci.profile.deploy-home1.env]
+PATH = "/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/agent"
+
+# wicket's Docker/gVisor suites (wk-867, mf-chb.9): jobs that need a whole machine, run by
+# `mf runner` on home1 into ci-vm (deploy/ci-vm), never in a box. Main only (Alex, 2026-12-02):
+# on a branch these jobs aren't planned at all. None of [ci.env] applies there: ci-vm's own paths.
+[ci.profile.wicket-host]
+runner = true
+repos = ["wicket"]
+workflows = ["e2e", "e2e-nightly"]
+refs = ["refs/heads/main"]
+timeout_s = 7200
+
+[ci.profile.wicket-host.env]
+PATH = "/home/ci/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/ci"
+
+# CI-signed releases (mf-22u): [release] is in release.toml beside this file; the merge policy
+# keeps release.toml, .mf/workflows/**, deploy/wicket/deploy.sh, deploy/wicket/mf.yaml,
+# deploy/wicket/build.sh, deploy/verify-release.sh and deploy/release-signing.pub human-only
+# (deploy.sh, mf.yaml, Alex, 2026-12-22; the last three, Alex, 2026-12-25; not all of deploy/), so
+# the rest of this file merges on green CI.
+
+# Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day at 22:00 UTC, plus the package files
+# the store lacks; the newest 14 tarballs kept there. The key is the vault secret mf.yaml mounts
+# (program.secrets); its zone reaches the endpoint.
+[backup]
+every_hours = 24
+# The time of day in UTC; a backup is due once none has succeeded since it (mf-g6fs), so a
+# backup's own length does not push the next one later.
+at = "22:00"
+script = "/workspace/backup.sh"
+dir = "/volumes/mf/backups"
+keep_local = 2
+keep = 14
+# mf-9e8.1: each backup uploads <name>.manifest signed by this key (the vault secret mf.yaml mounts;
+# its public half is deploy/backup-signing.pub, key id 226381f7ea9af3d5, named in RESTORE.md).
+# Optional since the review: without it (or with a missing/wrong key) backups still upload, write
+# no manifest, and fail the run loudly; install the mf-backup-signing-key secret before deploying.
+signing_key_file = "/run/secrets/mf-backup-signing-key"
+[backup.s3]
+endpoint = "https://s3.eu-central-003.backblazeb2.com"
+bucket = "public-microforge"
+region = "eu-central-003"
+prefix = "home1/"
+access_key_id = "00375ac6a7f0ead0000000004"
+secret_file = "/run/secrets/backblaze-microforge"
+
+# Git LFS (mf-1l2): the store is the canonical copy, here the backup bucket under its own prefix
+# with the backup key (Alex, 2026-12-11), beside the backups' home1/mf-backup-* and home1/packages/,
+# which backups alone touch. The cache is whole objects on the data volume, least recently used
+# going first. One object may be as large as pen's reference scans (1.6 GB).
+[lfs]
+cache_gb = 10
+max_object_mb = 2048
+gc_grace_days = 14
+# List only (mf-757z): maintenance passes write what they would remove to MF_ROOT/lfs/gc-list.txt
+# and delete nothing until someone has read the list and `mf lfs gc-check` printed an empty
+# overlap. Switching to delete is its own later change.
+gc = "list"
+[lfs.s3]
+endpoint = "https://s3.eu-central-003.backblazeb2.com"
+bucket = "public-microforge"
+region = "eu-central-003"
+prefix = "home1/lfs/"
+access_key_id = "00375ac6a7f0ead0000000004"
+secret_file = "/run/secrets/backblaze-microforge"
+
+# Repo upkeep (mf-abr): git gc on every repo, pruning unreachable objects, and clearing gc.log, so
+# pushes stop warning "too many unreachable loose objects". In hours (mf-0m7k): with prune_days = 3
+# wicket.git held a day's ~58k loose objects, past git's 6,700 auto-gc limit. Each pass is in the
+# repo's audit log (`maintenance`).
+[maintenance]
+every_hours = 3
+prune_hours = 2
+
+# Open issues named by commits on main (mf-qqn): once a day, on one standing bead per repo (created
+# if missing), list the issues commits on main name that are still open.
+[orphans]
+every_hours = 24
+
+# mf-gah.7: wicket-main is ~120 MB a merge. Pin a build an installation still runs
+# (mf -R wicket package pin wicket-main <version>) and it stays past the newest 20.
+[retention]
+log_days = 14
+versions = 20
+
+# Passkeys (mf-ys9.1): mf's pages are at its public name, which passkeys are bound to for good
+# (Alex, 2026-12-02). The edge box serves it (TLS) and relays to mf over home1's tunnel.
+[web]
+origin = "https://forge.prol.etari.at"
+rp_id = "forge.prol.etari.at"
+
+# Who hears of mf's own trouble (mf-qiix): a failed backup, a restart that was no deploy, a branch
+# that needs a passkey, and every review request (mf-8xx.7). Alex alone (Alex, 2026-12-22). In this
+# box mf reaches the wicket gateway through [ci.spawn]'s, so no `gateway` here. An owner is told
+# only once their wicket identity is linked in mf.db: `mf identity add alex wicket <principal>`
+# (deploy/wicket/README.md, "Who hears of mf"); until then mf logs "nobody to tell".
+[wake]
+owners = ["alex"]
+
+# The push guard's list of old history (mf-eh3u): after microforge's history was rewritten, a push
+# that descends from one of these old commits is refused with a message naming the commit map.
+# swap.sh writes the file; an EMPTY file is no check (create it first, before the swap), a missing
+# one refuses every push to microforge. Read at every push: filling it needs no restart.
+[history.microforge]
+frontier_file = "/volumes/mf/history/microforge.frontier"
+map = "deploy/history/commit-map.txt on main"
