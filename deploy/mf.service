@@ -1,0 +1,15 @@
+# systemd user unit for microforge. Install:
+#   cp deploy/mf.service ~/.config/systemd/user/ && systemctl --user enable --now mf
+# Starts at boot only with lingering on: loginctl enable-linger $USER
+[Unit]
+Description=microforge (mf serve): git over HTTP, API and CI on 127.0.0.1:8470
+After=network.target
+
+[Service]
+Environment=MF_ROOT=%h/.microforge
+ExecStart=%h/.local/bin/mf serve --listen 127.0.0.1:8470
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
