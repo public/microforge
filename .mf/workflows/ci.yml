@@ -1,0 +1,35 @@
+# microforge's CI. The `mf-rust` runner profile (the server's mf.toml; `rust`'s box, wicket-n2 first,
+# mf-ika0/mf-c0vl) provides the toolchain on PATH and a read-only crate cache, so everything runs
+# offline.
+jobs:
+  test:
+    runs-on: mf-rust
+    timeout-minutes: 45
+    # Part 1 of 2; test2 runs the other (mf-0ofa). mf reads it too: each part gets half of the
+    # quarantine ceiling.
+    env:
+      MF_TEST_PART: "1/2"
+    steps:
+      - name: scripts parse
+        run: for f in deploy/*.sh; do sh -n "$f"; done
+      - name: clippy
+        run: cargo clippy --offline --locked --all-targets --quiet -- -D warnings
+      - name: build
+        run: cargo build --offline --locked --quiet
+      - name: tests
+        # deploy/ci-tests.sh (mf-l2is): the tests mf says this job failed before
+        # (MF_PRIOR_FAILURES) run first, and a merge queue bisect retest (MF_BISECT=1) stops
+        # there if one still fails; then the full suite. The end-to-end tests are skipped when
+        # the branch changes nothing they exercise (deploy/e2e-needed.sh, mf-8sr.2), unless the
+        # suite is split: then both parts always run them.
+        run: sh deploy/ci-tests.sh
+  # The suite's second half, in a box and time limit of its own: whole, it came too close to 45
+  # minutes on a slower machine.
+  test2:
+    runs-on: mf-rust
+    timeout-minutes: 45
+    env:
+      MF_TEST_PART: "2/2"
+    steps:
+      - name: tests
+        run: sh deploy/ci-tests.sh

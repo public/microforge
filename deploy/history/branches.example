@@ -1,0 +1,10 @@
+# Branches to carry into the clean repo, one per line (main, tags and __dolt_remote_info__ always go).
+# A branch that is not in the repo stops swap.sh: edit this file first.
+agent/mf-olrp-batch-size-2
+agent/mf-hg1.2-ask-children
+agent/mf-hg1.3-lost-spawn
+agent/mf-m5-workflows
+agent/mf-m5-runner
+agent/mf-6om1-prepare-window
+agent/mf-iro0-green-no-wake
+agent/mf-7sx1-queue-waiting-none-tested
