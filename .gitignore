@@ -1,0 +1,13 @@
+/target
+/target-*/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
+/deploy/wicket/cutover.env
+
+# A package's test dependencies
+/packages/*/node_modules/

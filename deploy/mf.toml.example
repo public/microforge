@@ -1,0 +1,152 @@
+# MF_ROOT/mf.toml: the server's config (mf serve reads it; nothing in it has a built-in default).
+# `mf config example --for host` prints this file.
+
+[serve]
+# Where mf serves git and its API. Keep it on loopback when tls_listen serves HTTPS in front.
+listen = "127.0.0.1:8470"
+# tls_listen = "0.0.0.0:443"            # HTTPS too, from the same server; all three or none
+# tls_cert = "/path/to/cert.pem"
+# tls_key = "/path/to/key.pem"
+# What one server takes on (each has this default when left out):
+# max_requests = 64      # requests at once; more get 503 until one ends
+# max_push_mib = 2048    # the largest push, spooled under the data root's work/ first
+# max_tokens = 100       # live tokens one person may hold
+# mints_per_hour = 30    # tokens one person may mint over the API in an hour
+# header_timeout_s = 30  # to send a request's headers; an idle kept-alive connection closes after it
+# io_timeout_s = 300     # the longest a body may stall, either way
+# max_conns = 512        # connections at once per listener; more are closed at once
+# anon_per_ip = 64        # connections one client address may hold before sending a request head; more from it are
+#                        # closed at once. Clients behind one proxy share an address, so this mostly bounds bursts:
+#                        # header_timeout_s is what closes a stalled connection
+
+# [web]: mf's pages and passkeys (mf-ys9.1): origin is the URL mf's pages are served at
+# (https://, or http://localhost to try it out), rp_id is its host. The values below work with
+# the [serve] listen = "127.0.0.1:8470" above. Without this section there are no passkeys or passkey
+# approvals; with it, a person enrols one with `mf passkey enrol`.
+# [web]
+# origin = "http://localhost:8470"
+# rp_id = "localhost"
+
+# GitHub test jobs and main push (mf-200p, mf-ym0a): which mf repo may use which GitHub repo is in
+# `github.toml` beside this file (`[repos]` with `"<mf repo>" = "owner/name"`), not here. The list
+# is read at every use; a repo not listed there sends nothing to GitHub.
+
+# [ci]: runner profiles for CI jobs. [ci] itself is the `default` profile; a job picks another
+# with `runs-on:` in its workflow. Workflows (in the repo) say what runs; this file (on the
+# server) says what a job gets, so a branch can't widen it.
+[ci]
+timeout_s = 1800
+# The most CI jobs this server runs at once, across all runs. A run's
+# jobs with no `needs` between them run side by side; a job starts once all it
+# needs has passed.
+jobs = 4
+sandbox = "bwrap"                   # bwrap, wicket, spawn, off, or none (none: tests run as your user, only for trying mf out with code you trust)
+
+# Every job gets these, plus CI=1 and MF_SHA, MF_REF, MF_JOB, MF_BASE, MF_WORK from mf.
+[ci.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+HOME = "/tmp"
+
+# runs-on: rust: an example named profile. ro_binds are host paths made read-only in the job
+# (host:inside, or just a path mapped as it is); overlays are copied writable; env adds to
+# [ci.env] for this profile's jobs. Bind only paths this server has:
+# [ci.profile.rust]
+# ro_binds = [
+#   "/opt/rust/toolchain",
+#   "/opt/cargo/registry:/tmp/cargo/registry",
+# ]
+# env = { PATH = "/opt/rust/toolchain/bin:/usr/local/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo" }
+
+# runs-on: node: another named profile, with a shorter timeout and its own image and limits
+# (image, memory and cpus are for sandbox = "wicket" or "spawn"):
+# [ci.profile.node]
+# timeout_s = 600
+# image = "registry.example.com/ci-node@sha256:..."
+# memory = "2g"
+# cpus = 2
+
+# In wicket boxes instead (mf-7b2.3): each job in a one-job program box with no
+# reach, run by `wicket run` (mf's user in wicket-operators). Host paths can't
+# be bound into a box, so each profile names an image that has its tools, and
+# its ro_binds/overlays name paths in that image (linked read-only, or copied
+# writable), e.g. a crate cache under a writable CARGO_HOME on the workspace.
+#
+# sandbox = "wicket"
+# memory = "2g"
+# [wicket]
+# node = "build1"            # default: wherever wicket places it
+# [ci.profile.rust]
+# image = "registry.example.com/ci-rust@sha256:..."
+# memory = "8g"
+# cpus = 4
+
+# mf itself in a wicket box (mf-7b2.13): each job in a child box that mf starts
+# through its box's gateway (wicket's spawn tool; mf's manifest needs
+# program.max_children). The child has no reach; it links back to mf's job feed
+# port for its checkout and streams its log there. As with "wicket", each
+# profile names an image with its tools.
+#
+# sandbox = "spawn"
+# memory = "2g"
+# [spawn]
+# gateway = "http://wicket.internal:8081/mcp"
+# feed_port = 8471                              # never mf's own port
+# start_timeout_s = 300                         # a job's box must fetch its payload within this
+# [ci.profile.rust]
+# image = "registry.example.com/ci-rust@sha256:..."
+#
+# What each job box reserves of its node's vCPUs (mf-v3lw), beside its `cpus` limit: fixed numbers
+# per repo and job id. A job with none reserves its whole `cpus` limit; a value is held to 0.25 (the
+# zone's floor) at least and its limit at most. `cpu_reserve = false` (under [ci]) asks for none:
+# wicket then reserves each box's whole `cpus` limit, as before.
+# cpu_reserve = true
+# [ci.cpus_reserve.example]
+# "ci/test" = 3                # job ids are workflow stem/job
+# "ci/test2" = 3
+# "build/build" = 2.5
+
+# [wake]: who hears of mf's own trouble, where no branch is there to say who: a backup that
+# failed, or none that has worked for a day (mf-5y9). Actors, each reached at its linked wicket
+# identity (`mf identity add you wicket spiffe://…/a/you`).
+#
+# [wake]
+# owners = ["you"]
+# backup_readers = ["watcher"]                 # who besides an owner may ask for mf backup status
+# gateway = "http://wicket.internal:8081/mcp"   # only when mf doesn't run in a wicket box: in one,
+#                                              # [ci.spawn]'s gateway sends them
+# follow_up_s = 3600                           # how long a red main waits for an owner before mf asks again
+
+# [retention]: without it nothing is ever removed. With it, every six hours (the first an hour
+# after start): CI logs older than log_days go, and every version of each package but the
+# newest `versions`, unless pinned (mf package pin). Each expiry is audited (package_expire), and
+# the next backup removes the expired files' copies from the store.
+# [retention]
+# log_days = 30
+# versions = 20
+
+# [repo.<name>]: one repo's seam adapters (mf-01i.3). Omitted, mf's own are used for every seam:
+# refs = "mf", ci = "mf", reviews = "mf", changes = "mf", approvals = "mf-passkey".
+# mf lists the checks an adapter can't keep; it refuses an approvals adapter that gives no proof
+# while main has human-only paths unless click_is_enough = true says a click is enough.
+# [repo.example]
+# refs = "mf"
+# ci = "mf"
+# reviews = "mf"
+# changes = "mf"
+# approvals = "mf-passkey"
+# click_is_enough = false
+
+# [mirror] / [[mirror]]: push selected refs of a repo to an external git remote (mf-msg). The
+# default refs are main and tags; notes/reviews/audit send review text, CI notes and the audit log
+# to the external host, and branches includes agent/* branches. A credential_file token is only
+# accepted with an https:// URL (handed to git through a credential helper; never in the URL).
+# Branches/tags are never force-pushed; refs/mf/* and refs/notes/* are. Each push is killed after
+# timeout_seconds (default 300). See docs/reference/pushes-and-mirrors.md, "Mirroring to external git remotes".
+# [[mirror]]
+# repo = "example"
+# url = "https://example.com/owner/mirror.git"
+# refs = ["main", "tags"]          # or "branches", "notes", "audit", "dolt", "refs/heads/x", ...
+# every_minutes = 15
+# timeout_seconds = 300
+# credential_file = "/run/secrets/mirror-token"
+# on_merge = true
