@@ -1,0 +1,17 @@
+{
+  "name": "term-log",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Terminal output as lines of text with style runs",
+  "main": "log-parser.js",
+  "microforge": {
+    "fetchJobs": ["ci/test", "ci/test2"]
+  },
+  "scripts": {
+    "test": "node log-parser.test.js && node compare.test.js"
+  },
+  "devDependencies": {
+    "@xterm/headless": "6.0.0"
+  }
+}
