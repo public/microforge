@@ -1,0 +1,151 @@
+# microforge in wicket
+
+mf as a wicket program (mf-7b2.7): `mf serve` in a box, every byte of its state on a kept volume,
+published through a standing public name. This is the packaging; how agents' boxes reach it
+(mf-7b2.9), its backups (mf-7b2.8), CI from inside wicket and the cutover (mf-7b2.10) are their
+own tasks.
+
+| File | What |
+|---|---|
+| `mf.yaml` | The program: `program/` as its source on an agent image, `MF_ROOT` on the kept volume `mf-data`, one run at a time, on the volume's node. |
+| `program/mf.toml` | mf's config in the box (`[serve]` with HTTPS on 443, `[ci]` in child boxes on the CI image), shipped and pinned with the program; `mf-spawn.toml` beside it is the one with CI in child boxes. |
+| `program/restore-notes.md` | What the `RESTORE.md` in the backup store says of this installation beyond what `program/mf.toml` does; no secrets. |
+| `program/mf-start` | Makes a self-signed certificate for home1.local once (`/volumes/mf/tls/`) and prints its SHA-256; with `--public`, asks for the standing public name `mf` (port 443); then `exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 …`. |
+| `build.sh` | Puts the `mf` mf's CI built for one commit (package `mf-main`, built in the CI image so it links against the box image's glibc) into `program/mf`, checks its sha256, and prints the digest to pin as `program.digest`. When the workflow that built the version (main before the merge in `refs/mf/base/<sha>`, else the commit's own build.yml) declares `sign` for mf, it requires and verifies `mf.sig` against the pinned `deploy/release-signing.pub` (read from that commit: it guards an unsigned or tampered package, not a commit that swaps the pin, so pin changes need review). Older commits keep deploying with just their sha256. |
+
+No image is built: mf is static, so it runs on any agent image (it needs only bash and curl there),
+and building it needs no root and no glibc to match. `program.digest` pins the binary.
+
+## Run it
+
+As a wicket operator (`wicket-operators`; approving the name needs root or a passkey):
+
+```sh
+deploy/wicket/build.sh main                    # program/mf as CI built main (MF_URL, MF_TOKEN); prints its digest
+# put that digest in mf.yaml as program.digest
+wicket run deploy/wicket/mf.yaml               # the first run makes the volume (see below)
+```
+
+**HTTPS.** Off the box, mf speaks only HTTPS (port 443): plain HTTP stays on the box's loopback,
+since every request carries a token. The certificate is self-signed for `home1.local` (and
+`mf.prol.etari.at`), made by the first run and kept on the volume, so it stays the same across runs.
+Clients trust exactly that certificate: copy `/volumes/mf/tls/cert.pem` out (`mf-start` prints its
+SHA-256 at each start), then `MF_CA_FILE=<cert.pem>` for mf and `git config http.sslCAInfo
+<cert.pem>` (or `GIT_SSL_CAINFO`) for git. Agents' boxes reach it through egress with an injected
+token: the node's `egress-private.json` (wicket wk-4os3u) lists `home1.local` with the
+certificate's SHA-256, and their zone's reach names `home1.local`.
+
+**Publishing it.** Change the manifest's command to `[./mf-start, --public]` (the public name
+relays port 443 on the node; the installation's `names.public.ports` must include it) and approve
+the name once:
+
+```sh
+wicket names list                              # mf-start's ask for the public name `mf` (n-…)
+wicket names approve <n-…>                     # once; later runs take it up
+```
+
+**Placement.** mf runs on the node labelled `publish=true` (home1), beside its kept volume
+(`affinity` on `mf-data`), and never twice (`anti_affinity` on zone `mf`): a supervisor that
+restarts mf during a wicket update can't start a second one. Spawned CI children inherit neither
+rule (wicket wk-3wnq7). `serve.lock` in the data root backs this up.
+
+The installation needs `names.public` in its settings (as for examples/forgejo).
+
+**Its data.** A fresh volume is an empty data root. To move an existing forge in, restore a backup
+into the volume before the first serving run (`deploy/restore.sh <tarball> /volumes/mf` in a
+one-off box with the volume, or on the node's volume path), then mint agents' tokens over mf's API
+from any machine with a token (`mf token add --agent <name> --repos <r> --expires 30d`: no
+wider than the token that mints it), and pipe one into wicket's vault for a box to have injected.
+
+## Keep it running, deploy main
+
+mf is a wicket **standing program** (mf-mcc, wicket wk-57mdt): wicket keeps one run of it going and
+starts it again when it ends, with `restart: { min_wait: 5s, max_wait: 1m }` from `mf.yaml`; no
+systemd unit supervises it. [STANDING-PROGRAM.md](STANDING-PROGRAM.md) has the switch from the old
+unit, the commands and the rollback. `deploy.sh` deploys `main` when it moves (home1's main
+deploy CI job runs it; there is no retry timer installed, so a deploy that did not finish is
+retried by the next main deploy or by hand): it builds the commit as the program (`build.sh`), pins
+its digest in a copy of `mf.yaml` under `~/.local/share/microforge/wicket/<commit>/`, runs `wicket program install --node home1` the first time and `wicket program deploy mf <manifest>`
+after (the running mf gets SIGTERM, and the new one starts once it has ended), and deploys the
+previous commit's manifest again (rollback) if mf doesn't hold its public name and answer
+`MF_URL/livez` over HTTPS within two minutes (liveness stays outside the request slots, so a busy server isn't
+rolled back; `/healthz` is the health view). Before stopping the running mf, it checks that home1
+has room for another box of mf's own size beside it (a one-line `wicket run` probe). If the refusal
+says there is no room, it turns CI's drain on with a lease (`mf ci drain --for 300`: no new runs
+start and the line offers nothing, while running boxes finish), renews the lease before each probe
+(`MF_DEPLOY_ROOM_DRAIN_LEASE_S=300`, `MF_DEPLOY_ROOM_POLL_S=10`, both at least 1), and polls the
+probe for up to 30 minutes (`MF_DEPLOY_ROOM_WAIT_S`; each probe is capped by its 180 s timeout and
+the time left) as running jobs finish and free room. Once the probe passes it stops the old mf and
+deploys; it turns the drain off however it ends. If the deploy is killed outright (SIGKILL, OOM,
+reboot) the lease lapses by itself and mf logs that CI goes on. Jobs of the deploy job's own run
+wait too: the deploy job is a runner job outside the line, and its run's build/test already passed
+before the signed publish. If the bound passes first, or any other probe failure happens, it exits
+1 without stopping the old mf and turns the drain off. Thus no box can take mf's room while it
+restarts (mf-wjg, 2026-12-12; mf-8o9.4).
+
+**Deploys are grouped (mf-pvjf).** Each restart is a window of 502s for agents and the CI feed (six
+on 2026-12-23), so at most one deploy runs per `MF_DEPLOY_WINDOW_S` (1800, 30 minutes; 0 turns the
+grouping off) after the last successful one (`$SHARE/wicket/deployed-at`). A deploy job that is
+due sooner waits, before it builds or drains anything, and says so in its log: which commit, until
+when, and why. While it waits `$SHARE/wicket/next-deploy` holds the same (`sha`, `due` as epoch
+seconds, `why`). It re-reads main every `MF_DEPLOY_WAIT_POLL_S` (30): when main has moved on it exits
+0 and leaves the deploy to the newer commit's own job (only when that commit's build is published, since its deploy job exists only then; otherwise it deploys its own commit when the window ends and says so), so the newest commit of the window is the one
+that deploys. A commit whose message has the trailer line `Deploy: now` (any commit not yet
+deployed, up to the one deploying) deploys at once, as does `MF_DEPLOY_NOW=1` on a manual run.
+Later (b): once wicket starts the new mf and switches only when it is ready (wicket wk-cn0tq.3),
+restart without a gap and drop the window. Tested in `test-deploy-room.sh`, case 14.
+`~/.config/microforge/deploy.env` gives it `MF_TOKEN_FILE`, `MF_URL` (`https://home1.local`) and
+`MF_CA_FILE` (mf's certificate). The token in `MF_TOKEN_FILE` must be a person's own
+owner token (no agent name, not read-only, not `--no-merge`): turning the drain on or off needs one.
+`MF_DEPLOY_PREPARE_ONLY=1 deploy.sh` builds and pins a commit's
+directory and switches nothing.
+
+```sh
+install -m 755 deploy/wicket/deploy.sh ~/.local/share/microforge/wicket/
+# Optional five-minute timer where one is wanted (not installed on home1):
+# cp deploy/wicket/mf-wicket-deploy.{service,timer} ~/.config/systemd/user/
+# systemctl --user enable --now mf-wicket-deploy.timer
+```
+
+A restart no longer stops a CI job's box: a job's box survives mf's run (wicket `survive_parent`), mf records it in `mf.db`, and the restarted mf adopts the boxes wicket still runs (mf-vgm; runner jobs keep their own takeover, mf-7b2.27). A box that ended while mf was down, without posting a status, leaves its run queued again as before (`mf ci run` reruns it).
+
+## Never open mf.db from the host while mf runs
+
+mf serve runs under gVisor, whose file locks the host can't see: a host process that opens
+`mf.db` (even `sqlite3 -readonly`) finds it unlocked, resets `mf.db-shm` under the running mf, and
+mf dies with SIGBUS (twice on 23 Dec, from a host poll:
+[the incident](../../docs/incidents/2026-12-23-host-reader-sigbus.md), mf-axpi). Ask mf instead
+(its commands and API), or open a copy made inside its box (`mf db snapshot OUT`, or a backup's).
+`mf db snapshot` refuses to run outside mf's box while mf is live.
+
+## Who hears of mf's own trouble
+
+`program/mf.toml`'s `[wake] owners = ["alex"]` (mf-qiix; Alex alone) names who mf tells of a failed
+backup (and the first one that works again), a restart that was no deploy, a branch that needs a
+passkey, and every review request (mf-8xx.7). An owner is told only through their linked wicket
+identity, kept in mf.db, so link it once on the running mf (needs an owner token; the principal is
+Alex's wicket identity, `wicket principals` / `whoami` show its `spiffe://…` form):
+
+```sh
+mf identity add alex wicket spiffe://<trust domain>/t/<tenant>/z/<zone>/a/<agent>
+mf identity list        # alex  wicket  spiffe://…
+```
+
+Until then mf only logs "nobody to tell". Dry run of a failed-backup notice: with the identity
+linked, `[backup]` pointed at an unreachable store makes the next attempt send `backup_failed` to
+Alex; the unit test `the_deployed_mf_toml_names_alex_and_a_failed_backup_reaches_him` (src/wake.rs)
+loads this very mf.toml and checks it.
+
+## What it can't do yet
+
+- **Stay up by itself.** Done: wicket restarts the standing program when it ends (at
+  `limits.timeout` 720h, a crash, a deploy), within `restart.min_wait`..`max_wait`.
+- **CI.** `mf-start` turns it off on a fresh data root (`sandbox = "off"`, from mf-7b2.3):
+  `sandbox = "bwrap"` can't nest in a box, and `sandbox = "wicket"` runs `wicket run` on the host.
+  From inside a box, mf needs an executor that starts each job's box through the gateway's `spawn`
+  tool (mf-7b2.13, with wicket wk-ti49a's `program.max_children`).
+- **Reach mf from agents with a token they never hold.** Done: a box whose zone reaches
+  `home1.local` and injects `Authorization: Basic {basic:mf}` from a vault secret (an agent token
+  minted over the API, mf-0sm) clones and pushes through egress, pinned to mf's certificate.
+- **Notify off the box.** Its zone reaches only B2's S3 endpoint (for backups, `[backup]` in
+  program/mf.toml): `notify.toml`'s command can't leave it (wicket wk-wk561).

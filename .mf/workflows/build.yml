@@ -1,0 +1,38 @@
+# mf's own build, for mf in wicket (deploy/wicket): on main, CI builds mf (release, glibc) in the
+# CI image, and mf publishes it as version <commit> of the package mf-main. The CI image is built
+# from wicket's agent image, which mf's box runs on, so the binary links against the same glibc;
+# deploy/wicket/build.sh downloads it instead of building on the host, whose glibc is newer.
+on:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: mf-rust
+    timeout-minutes: 30
+    steps:
+      - name: release build
+        run: |
+          cargo build --offline --locked --release
+          mkdir -p dist && cp "${CARGO_TARGET_DIR:-target}/release/mf" dist/mf
+          (cd dist && sha256sum mf > mf.sha256)
+          ldd dist/mf
+    publish:
+      package: mf-main
+      version: ${MF_SHA}
+      files: [dist/mf, dist/mf.sha256]
+      sign: [dist/mf]
+
+  # mf's own deploy (mf-7b2.24): a job like any other, after the build that published mf-main
+  # <commit>, run by `mf runner` on home1 (deploy-home1, main only). deploy.sh takes its turn in
+  # CI's queue, restarts mf onto this commit, and reports to the restarted mf, which takes this
+  # run over. A commit older than what runs deploys nothing.
+  deploy:
+    needs: build
+    runs-on: deploy-home1
+    timeout-minutes: 150
+    steps:
+      - name: deploy
+        run: |
+          set -a; . "$HOME/.config/microforge/deploy.env"; set +a
+          sh deploy/wicket/deploy.sh
