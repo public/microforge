@@ -1,0 +1,11 @@
+# Deploy main when it moves (deploy.sh does nothing if main is the running
+# commit). Install with mf-deploy.timer in ~/.config/systemd/user/ of the user
+# that runs mf serve, with MF_TOKEN_FILE in ~/.config/microforge/deploy.env.
+[Unit]
+Description=microforge: deploy main if it moved
+After=mf.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/microforge/deploy.env
+ExecStart=/bin/sh %h/.local/share/microforge/deploy.sh
