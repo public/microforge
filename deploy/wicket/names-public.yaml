@@ -1,0 +1,10 @@
+# Appended to /etc/wicket/wicket.yaml by cutover.sh (step 4): public names on home1's LAN address,
+# no DNS records (noop), host ports from 20000-20999. Given by the wicket session, 2026-11-28.
+names:
+  public:
+    provider: noop
+    zone: boxes.home1.local
+    owner: 2d4ed58269537669
+    private_addresses: true
+    nodes: { publish: "true" }
+    ports: 20000-20999
