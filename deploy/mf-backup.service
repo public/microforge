@@ -1,0 +1,10 @@
+# Nightly microforge backup (see deploy/backup.sh). Off-box copy is enabled by
+# MF_BACKUP_DEST (user@host:dir) and MF_BACKUP_KEY in ~/.config/microforge/backup.env.
+[Unit]
+Description=microforge backup
+
+[Service]
+Type=oneshot
+Environment=MF_ROOT=%h/.microforge
+EnvironmentFile=-%h/.config/microforge/backup.env
+ExecStart=/bin/sh %h/.local/share/microforge/backup.sh

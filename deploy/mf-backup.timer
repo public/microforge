@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly microforge backup
+
+[Timer]
+OnCalendar=*-*-* 03:17
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
