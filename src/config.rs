@@ -43,17 +43,36 @@ impl fmt::Display for Role {
     }
 }
 
-/// Who is making a request: the person and the role their token carries.
+/// Who is making a request: the person and the role their token carries,
+/// and for an agent token that names one, the agent acting for them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Principal {
     pub user: String,
     pub role: Role,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+impl Principal {
+    /// Who acted: the agent's name for a named agent token, else the person.
+    pub fn actor(&self) -> String {
+        self.agent.clone().unwrap_or_else(|| self.user.clone())
+    }
+
+    /// For whom: the person an agent token acts for; None when a person
+    /// acted themself (an owner or reader token).
+    pub fn on_behalf_of(&self) -> Option<String> {
+        (self.role == Role::Agent).then(|| self.user.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenEntry {
     pub user: String,
     pub role: Role,
+    /// An agent token's agent (`claude`, `wicket-bot`): the actor its records name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub sha256: String,
     pub created: String,
 }
@@ -79,6 +98,7 @@ impl Users {
         self.tokens.iter().find(|t| ct_eq(&t.sha256, &h)).map(|t| Principal {
             user: t.user.clone(),
             role: t.role,
+            agent: t.agent.clone(),
         })
     }
 }
@@ -130,9 +150,18 @@ impl Root {
     }
 
     /// Mint a token, store only its hash, and return the token itself once.
-    pub fn add_token(&self, user: &str, role: Role) -> Result<String> {
-        if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+    pub fn add_token(&self, user: &str, role: Role, agent: Option<&str>) -> Result<String> {
+        let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+        if !name_ok(user) {
             bail!("user names are letters, digits, '-', '_' or '.'");
+        }
+        if let Some(a) = agent {
+            if role != Role::Agent {
+                bail!("only an agent token names an agent");
+            }
+            if !name_ok(a) {
+                bail!("agent names are letters, digits, '-', '_' or '.'");
+            }
         }
         self.ensure()?;
         let mut bytes = [0u8; 32];
@@ -142,6 +171,7 @@ impl Root {
         users.tokens.push(TokenEntry {
             user: user.to_string(),
             role,
+            agent: agent.map(str::to_string),
             sha256: hash_token(&token),
             created: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         });
@@ -186,11 +216,18 @@ mod tests {
     fn token_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::new(dir.path());
-        let owner = root.add_token("alex", Role::Owner).unwrap();
-        let agent = root.add_token("alex", Role::Agent).unwrap();
+        let owner = root.add_token("alex", Role::Owner, None).unwrap();
+        let agent = root.add_token("alex", Role::Agent, None).unwrap();
+        let claude = root.add_token("alex", Role::Agent, Some("claude")).unwrap();
+        assert!(root.add_token("alex", Role::Owner, Some("claude")).is_err(), "only agent tokens name an agent");
+        assert!(root.add_token("alex", Role::Agent, Some("a b")).is_err());
         let users = root.users().unwrap();
-        assert_eq!(users.lookup(&owner).unwrap().role, Role::Owner);
-        assert_eq!(users.lookup(&agent).unwrap().role, Role::Agent);
+        let o = users.lookup(&owner).unwrap();
+        assert_eq!((o.role, o.actor(), o.on_behalf_of()), (Role::Owner, "alex".into(), None));
+        let a = users.lookup(&agent).unwrap();
+        assert_eq!((a.role, a.actor(), a.on_behalf_of()), (Role::Agent, "alex".into(), Some("alex".into())));
+        let c = users.lookup(&claude).unwrap();
+        assert_eq!((c.actor(), c.on_behalf_of()), ("claude".into(), Some("alex".into())));
         assert!(users.lookup("mf_nope").is_none());
         let raw = std::fs::read_to_string(root.users_path()).unwrap();
         assert!(!raw.contains(&owner), "token must not be stored in clear");

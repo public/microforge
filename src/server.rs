@@ -281,7 +281,9 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         .env("MF_EXE", exe)
         .env("MF_ROOT", &forge.root.dir)
         .env("MF_USER", &p.user)
-        .env("MF_ROLE", p.role.to_string());
+        .env("MF_ROLE", p.role.to_string())
+        .env("MF_ACTOR", p.actor())
+        .env("MF_ON_BEHALF_OF", p.on_behalf_of().unwrap_or_default());
     if let Some(v) = hdr("Content-Type") {
         cmd.env("CONTENT_TYPE", v);
     }

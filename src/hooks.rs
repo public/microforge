@@ -87,7 +87,11 @@ pub struct Job {
     #[serde(rename = "ref")]
     pub git_ref: String,
     pub sha: String,
+    /// Who pushed (or asked for the run): the actor.
     pub pushed_by: String,
+    /// The person an agent pushed for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
 }
 
 /// Queue a CI job: a file in the spool, renamed into place whole.
@@ -115,7 +119,8 @@ pub fn run_post_receive() -> Result<()> {
         .and_then(|n| n.strip_suffix(".git"))
         .context("hook not running inside <name>.git")?
         .to_string();
-    let user = std::env::var("MF_USER").unwrap_or_default();
+    let user = std::env::var("MF_ACTOR").or_else(|_| std::env::var("MF_USER")).unwrap_or_default();
+    let on_behalf_of = std::env::var("MF_ON_BEHALF_OF").ok().filter(|s| !s.is_empty());
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -123,7 +128,7 @@ pub fn run_post_receive() -> Result<()> {
         if new == ZERO || !refname.starts_with("refs/heads/") {
             continue;
         }
-        let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone() };
+        let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone() };
         spool_job(&spool, &job)?;
         println!("microforge: CI queued for {refname} at {}", &new[..12]);
     }

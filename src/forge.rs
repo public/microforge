@@ -29,6 +29,11 @@ pub struct CiNote {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub log: String,
+    /// Who pushed the commit (or asked for the run), and for whom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
     /// One entry per workflow job, in the order they run.
     #[serde(default)]
     pub jobs: Vec<JobResult>,
@@ -59,8 +64,12 @@ pub struct JobResult {
 pub struct Review {
     /// approve | changes (owners), or request (anyone: "ready for review")
     pub verdict: String,
+    /// Who acted: a person, or a named agent.
     pub actor: String,
     pub role: Role,
+    /// The person an agent acted for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
     pub sha: String,
     pub at: String,
     /// Markdown, typically numbered points citing file:line.
@@ -303,8 +312,9 @@ impl Forge {
         let mut reviews = self.reviews(&repo, &sha)?;
         let review = Review {
             verdict: verdict.into(),
-            actor: p.user.clone(),
+            actor: p.actor(),
             role: p.role,
+            on_behalf_of: p.on_behalf_of(),
             sha: sha.clone(),
             at: now(),
             comments,
@@ -336,7 +346,7 @@ impl Forge {
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
-        let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.user.clone() };
+        let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of() };
         if let Err(e) = crate::hooks::spool_job(&self.root.spool_dir(), &job) {
             eprintln!("mf merge: queueing main's run: {e:#}");
         }
@@ -512,7 +522,7 @@ impl Forge {
             _ => self.spooled()?.contains(&(repo_name.to_string(), sha.clone())),
         };
         if !busy {
-            let job = crate::hooks::Job { repo: repo_name.into(), git_ref: full.clone(), sha: sha.clone(), pushed_by: p.user.clone() };
+            let job = crate::hooks::Job { repo: repo_name.into(), git_ref: full.clone(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of() };
             crate::hooks::spool_job(&self.root.spool_dir(), &job)?;
         }
         Ok(json!({ "ref": full, "sha": sha, "queued": !busy, "already": busy }))
@@ -578,8 +588,9 @@ impl Forge {
         if !already {
             reviews.push(Review {
                 verdict: "request".into(),
-                actor: p.user.clone(),
+                actor: p.actor(),
                 role: p.role,
+                on_behalf_of: p.on_behalf_of(),
                 sha: sha.clone(),
                 at: now(),
                 comments: None,
@@ -700,7 +711,7 @@ mod tests {
     use super::*;
 
     fn r(actor: &str, role: Role, verdict: &str) -> Review {
-        Review { verdict: verdict.into(), actor: actor.into(), role, sha: "s".into(), at: String::new(), comments: None }
+        Review { verdict: verdict.into(), actor: actor.into(), role, on_behalf_of: None, sha: "s".into(), at: String::new(), comments: None }
     }
 
     #[test]

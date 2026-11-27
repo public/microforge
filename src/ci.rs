@@ -239,6 +239,8 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         duration_s: None,
         summary: None,
         log: format!("mf ci log {run}"),
+        pushed_by: Some(job.pushed_by.clone()).filter(|s| !s.is_empty()),
+        on_behalf_of: job.on_behalf_of.clone(),
         jobs: vec![],
     };
     let write = |n: &CiNote| forge.write_ci_note(&repo, n).map_err(|e| anyhow::anyhow!("{e:?}"));

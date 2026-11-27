@@ -124,6 +124,10 @@ enum TokenCmd {
         /// owner, agent or reader (fetch and read only)
         #[arg(long)]
         role: String,
+        /// For an agent token: the agent's name, which its records name as the
+        /// actor, on behalf of --user.
+        #[arg(long)]
+        agent: Option<String>,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
@@ -280,9 +284,9 @@ fn run(cli: Cli) -> Result<i32> {
             ci::spawn_worker(forge.clone());
             server::serve(forge, listen)?;
         }
-        Cmd::Token { cmd: TokenCmd::Add { user, role, root } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, root } } => {
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
-            let token = default_root(root.clone())?.add_token(user, role)?;
+            let token = default_root(root.clone())?.add_token(user, role, agent.as_deref())?;
             println!("{token}");
         }
         Cmd::Repo { cmd: RepoCmd::List } => client()?.repo_list()?,

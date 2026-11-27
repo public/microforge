@@ -402,9 +402,14 @@ impl Client {
             let may = match role {
                 "owner" => "may push branches, request review, review, merge and create repos",
                 "agent" => "may push agent/* branches and request review (not approve, merge or create repos)",
+                "reader" => "may fetch and read (not push or change anything)",
                 _ => "unknown role",
             };
-            format!("{} ({role})\n{may}", v["user"].as_str().unwrap_or("?"))
+            let who = match v["agent"].as_str() {
+                Some(a) => format!("{a} for {}", v["user"].as_str().unwrap_or("?")),
+                None => v["user"].as_str().unwrap_or("?").to_string(),
+            };
+            format!("{who} ({role})\n{may}")
         });
         Ok(())
     }
@@ -570,8 +575,9 @@ impl Client {
                 None => String::new(),
             };
             let mut s = format!(
-                "{verdict} by {} on {} ({when}, {})",
+                "{verdict} by {}{} on {} ({when}, {})",
                 r["actor"].as_str().unwrap_or("?"),
+                r["on_behalf_of"].as_str().filter(|b| Some(*b) != r["actor"].as_str()).map(|b| format!(" for {b}")).unwrap_or_default(),
                 &sha[..12.min(sha.len())],
                 r["at"].as_str().unwrap_or("")
             );

@@ -32,6 +32,8 @@ pub struct VersionInfo {
     pub id: u64,
     pub created: String,
     pub created_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
     pub files: Vec<FileInfo>,
 }
 
@@ -166,7 +168,8 @@ impl Forge {
                 version: version.into(),
                 id: self.next_package_id()?,
                 created: now(),
-                created_by: p.user.clone(),
+                created_by: p.actor(),
+                on_behalf_of: p.on_behalf_of(),
                 files: vec![],
             },
         };

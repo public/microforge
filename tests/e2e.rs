@@ -992,3 +992,40 @@ fn tags_are_the_owners_on_main_and_never_move() {
     refused(&git(&work, &["push", "-q", "-f", &owner_remote, &format!("{off_main}:refs/tags/v0.1.0")]), "moving a tag");
     refused(&git(&work, &["push", "-q", &owner_remote, ":refs/tags/v0.1.0"]), "deleting a tag");
 }
+
+#[test]
+fn records_name_who_acted_and_for_whom() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let out = Command::new(MF).args(["token", "add", "--user", "alex", "--role", "agent", "--agent", "claude", "--root"]).arg(&root).output().unwrap();
+    let claude = ok(&out).trim().to_string();
+    refused(&Command::new(MF).args(["token", "add", "--user", "alex", "--role", "owner", "--agent", "x", "--root"]).arg(&root).output().unwrap(), "an owner token naming an agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "at"]));
+    assert!(ok(&mf(&s, &claude, &["whoami"])).starts_with("claude for alex (agent)"));
+    let who = json(&mf(&s, &claude, &["whoami", "--json"]));
+    assert_eq!((who["user"].as_str(), who["agent"].as_str()), (Some("alex"), Some("claude")));
+
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/at.git", s.url.replace("http://", &format!("http://claude:{claude}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-x"]));
+    write_ci(&work, "echo ok");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "x"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-x"]));
+    let c = |args: &[&str]| mf(&s, &claude, &[&["-R", "at"], args].concat());
+    ok(&c(&["ci", "wait", "agent/mf-1-x", "--timeout", "60"]));
+    let ci = json(&c(&["ci", "status", "agent/mf-1-x", "--json"]));
+    assert_eq!((ci["ci"]["pushed_by"].as_str(), ci["ci"]["on_behalf_of"].as_str()), (Some("claude"), Some("alex")), "{ci}");
+    ok(&c(&["review", "request", "agent/mf-1-x"]));
+    ok(&mf(&s, &owner, &["-R", "at", "approve", "agent/mf-1-x"]));
+
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    let notes = ok(&Command::new("git").arg("--git-dir").arg(root.join("repos/at.git")).args(["notes", "--ref", "refs/notes/review", "show", &sha]).output().unwrap());
+    let reviews: serde_json::Value = serde_json::from_str(&notes).unwrap();
+    assert_eq!((reviews[0]["verdict"].as_str(), reviews[0]["actor"].as_str(), reviews[0]["on_behalf_of"].as_str()), (Some("request"), Some("claude"), Some("alex")));
+    assert_eq!((reviews[1]["verdict"].as_str(), reviews[1]["actor"].as_str()), (Some("approve"), Some("alex")));
+    assert!(reviews[1].get("on_behalf_of").is_none(), "a person acting for themself: {reviews}");
+}

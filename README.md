@@ -9,7 +9,7 @@ HTTP, gates `main`, and runs CI. Design in [DESIGN.md](DESIGN.md).
 cargo build --release
 MF=target/release/mf
 $MF token add --user alex --role owner     # prints a token once
-$MF token add --user alex --role agent
+$MF token add --user alex --role agent --agent claude   # records name claude, acting for alex
 $MF token add --user box --role reader     # fetch and read only: an installation pulling builds
 $MF serve --listen 127.0.0.1:8470          # data in ~/.microforge
 ```
@@ -84,6 +84,9 @@ git config --global credential.http://127.0.0.1:8470.helper \
 
 - No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`;
   readers push nothing and use only `GET`s.
+- Every record names who acted and for whom: CI notes (`pushed_by`, `on_behalf_of`), reviews
+  (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
+  `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.
 - `mf merge` moves `main` only to a commit with a `pass` CI note and an owner approval of that exact SHA.
   Each owner's latest verdict counts: approving and then requesting changes blocks the merge.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an
