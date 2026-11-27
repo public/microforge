@@ -84,6 +84,12 @@ git config --global credential.http://127.0.0.1:8470.helper \
 
 - No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`;
   readers push nothing and use only `GET`s.
+- Every decision is in the repo's audit log, `audit.jsonl` on `refs/mf/audit`: review verdicts,
+  merges, tags, package uploads and deletions, the repo's creation or import. One line per event,
+  each with the sha256 of the line before; no push may touch `refs/mf/*`. `mf audit show` reads it
+  from the server and says whether it verifies; `mf audit verify --git-dir <mirror clone>` checks it
+  offline, and `mf audit verify --file MF_ROOT/audit.jsonl` checks the token changes' log. Keep the
+  head a check prints and pass it back with `--expect`: the chain can't protect its last line alone.
 - Every record names who acted and for whom: CI notes (`pushed_by`, `on_behalf_of`), reviews
   (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
   `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.

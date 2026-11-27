@@ -1,0 +1,207 @@
+//! The audit log: one JSON line per decision the server makes or records
+//! (verdicts, merges, tags, packages, repos), and per token change.
+//!
+//! A repo's log is `audit.jsonl` in the commits of `refs/mf/audit`: each event
+//! is one commit that adds one line, written by the server under its lock. No
+//! push may touch `refs/mf/*`, so the log only grows. Each line carries `prev`,
+//! the sha256 of the line before it (64 zeros for the first), so the file alone
+//! shows a line removed or changed, and the commit chain shows a history
+//! rewritten. A mirror clone (`git clone --mirror`) holds the ref, and
+//! `mf audit verify --git-dir <clone>` checks it offline.
+//!
+//! Token changes are not a repo's: `mf token add` and `mf token revoke` run on
+//! the server's machine and append to `MF_ROOT/audit.jsonl`, the same format
+//! (`mf audit verify --file`).
+
+use crate::config::Principal;
+use crate::git;
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub const AUDIT_REF: &str = "refs/mf/audit";
+pub const FILE: &str = "audit.jsonl";
+const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn sha256_hex(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+/// Who acted, as a line records it.
+pub fn who(p: &Principal) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("actor".into(), json!(p.actor()));
+    m.insert("role".into(), json!(p.role.to_string()));
+    if let Some(b) = p.on_behalf_of() {
+        m.insert("on_behalf_of".into(), json!(b));
+    }
+    m
+}
+
+/// The next line after `last` (the log's last line, if any): `seq`, `at`,
+/// `event`, who acted, the event's own fields, then `prev`.
+fn next_line(last: Option<&str>, event: &str, who: Map<String, Value>, details: Value) -> Result<String> {
+    let (seq, prev) = match last {
+        None => (1, ZERO_HASH.to_string()),
+        Some(l) => {
+            let v: Value = serde_json::from_str(l).context("the audit log's last line is not JSON")?;
+            (v["seq"].as_u64().context("the audit log's last line has no seq")? + 1, sha256_hex(l))
+        }
+    };
+    let mut m = Map::new();
+    m.insert("seq".into(), json!(seq));
+    m.insert("at".into(), json!(crate::forge::now()));
+    m.insert("event".into(), json!(event));
+    m.extend(who);
+    if let Value::Object(d) = details {
+        for (k, v) in d {
+            if !m.contains_key(&k) && k != "prev" {
+                m.insert(k, v);
+            }
+        }
+    }
+    m.insert("prev".into(), json!(prev));
+    Ok(serde_json::to_string(&Value::Object(m))?)
+}
+
+/// The repo's log as it stands: the file at `refs/mf/audit`, and that commit.
+pub fn read(repo: &Path) -> Result<(String, Option<String>)> {
+    match git::resolve(repo, AUDIT_REF)? {
+        None => Ok((String::new(), None)),
+        Some(head) => Ok((git::read_blob(repo, &format!("{head}:{FILE}"))?.unwrap_or_default(), Some(head))),
+    }
+}
+
+/// Append one event to the repo's log. The caller holds the forge's write lock.
+pub fn append(repo: &Path, p: &Principal, event: &str, details: Value) -> Result<Value> {
+    let (text, head) = read(repo)?;
+    let line = next_line(text.lines().last(), event, who(p), details)?;
+    let body = format!("{text}{line}\n");
+    let blob = git::write_blob(repo, body.as_bytes())?;
+    let tree = git::mktree_one(repo, FILE, &blob)?;
+    let commit = git::commit_tree(repo, &tree, head.as_deref(), &format!("{event}\n\n{line}\n"))?;
+    git::update_ref(repo, AUDIT_REF, &commit, head.as_deref().unwrap_or(git::ZERO), &format!("mf audit {event}"))?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+/// Append one event to a log file (the server's token log).
+pub fn append_file(path: &Path, actor: &str, event: &str, details: Value) -> Result<()> {
+    use std::io::Write;
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut who = Map::new();
+    who.insert("actor".into(), json!(actor));
+    let line = next_line(text.lines().last(), event, who, details)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(format!("{line}\n").as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// What a check found: how many lines, and the sha256 of the last one (the
+/// head). The chain protects every line but the last; to protect it too,
+/// keep the head a check printed and pass it later as `expect`.
+#[derive(Debug)]
+pub struct Checked {
+    pub lines: usize,
+    pub head: String,
+}
+
+/// Check a log's lines: each is JSON, `seq` counts up from 1, and `prev` is
+/// the sha256 of the line before. With `expect` (a head printed by an
+/// earlier check, at least 12 hex digits), that line must still be in it.
+pub fn verify_lines(text: &str, expect: Option<&str>) -> Result<Checked> {
+    if let Some(e) = expect {
+        if e.len() < 12 || !e.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("--expect takes a head an earlier check printed: at least 12 hex digits");
+        }
+    }
+    let mut prev = ZERO_HASH.to_string();
+    let mut n = 0;
+    let mut seen = expect.is_none();
+    for (i, l) in text.lines().enumerate() {
+        let v: Value = serde_json::from_str(l).with_context(|| format!("line {}: not JSON", i + 1))?;
+        if v["seq"].as_u64() != Some(i as u64 + 1) {
+            bail!("line {}: seq is {}, not {}", i + 1, v["seq"], i + 1);
+        }
+        if v["prev"].as_str() != Some(prev.as_str()) {
+            bail!("line {} (seq {}): prev does not match the line before: a line was changed, removed or inserted", i + 1, i + 1);
+        }
+        prev = sha256_hex(l);
+        seen = seen || expect.is_some_and(|e| prev.starts_with(&e.to_ascii_lowercase()));
+        n += 1;
+    }
+    if !seen {
+        bail!("no line hashes to {}: the log was rewritten since that check", expect.unwrap_or(""));
+    }
+    Ok(Checked { lines: n, head: if n == 0 { ZERO_HASH.to_string() } else { prev } })
+}
+
+/// Check a repo's log, lines and history: every commit on `refs/mf/audit`
+/// adds exactly one line to the file its parent had, and nothing else.
+pub fn verify_repo(repo: &Path, expect: Option<&str>) -> Result<Checked> {
+    let (text, head) = read(repo)?;
+    let Some(head) = head else { return verify_lines("", expect) };
+    let checked = verify_lines(&text, expect)?;
+    let n = checked.lines;
+    let commits = git::first_parent_chain(repo, &head)?;
+    if commits.len() != n {
+        bail!("{} commits on {AUDIT_REF} but {n} lines: the history was rewritten", commits.len());
+    }
+    let mut before = String::new();
+    for (i, c) in commits.iter().enumerate() {
+        if git::tree_entries(repo, c)? != [FILE.to_string()] {
+            bail!("commit {} of {AUDIT_REF} holds more than {FILE}", &c[..12]);
+        }
+        let now = git::read_blob(repo, &format!("{c}:{FILE}"))?.unwrap_or_default();
+        let added = now.strip_prefix(&before).with_context(|| format!("commit {} rewrites earlier lines", &c[..12]))?;
+        if added.lines().count() != 1 || !added.ends_with('\n') {
+            bail!("commit {} adds {} lines, not one", &c[..12], added.lines().count());
+        }
+        if i + 1 == commits.len() && now != text {
+            bail!("the head's file differs from its history");
+        }
+        before = now;
+    }
+    Ok(checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_or_dropped_line_breaks_the_chain() {
+        let mut text = String::new();
+        for i in 0..3 {
+            let mut who = Map::new();
+            who.insert("actor".into(), json!("alex"));
+            let l = next_line(text.lines().last(), "merge", who, json!({ "n": i, "prev": "forged", "seq": 99 })).unwrap();
+            text.push_str(&l);
+            text.push('\n');
+        }
+        let c = verify_lines(&text, None).unwrap();
+        assert_eq!(c.lines, 3);
+        assert_eq!(c.head, sha256_hex(text.lines().last().unwrap()));
+        assert!(verify_lines(&text, Some(&c.head[..12])).is_ok());
+        // The last line is the chain's blind spot: an edit to it shows only
+        // against a head kept from before.
+        let last_edited = text.replacen("\"n\":2", "\"n\":9", 1);
+        assert!(verify_lines(&last_edited, None).is_ok());
+        assert!(verify_lines(&last_edited, Some(&c.head)).unwrap_err().to_string().contains("rewritten"));
+        assert!(verify_lines(&text, Some("abc")).is_err(), "a short head is refused");
+        let v: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        assert_eq!((v["seq"].as_u64(), v["n"].as_u64()), (Some(2), Some(1)), "details never override seq or prev");
+
+        let lines: Vec<&str> = text.lines().collect();
+        let dropped = format!("{}\n{}\n", lines[0], lines[2]);
+        assert!(verify_lines(&dropped, None).is_err());
+        let changed = text.replacen("\"n\":1", "\"n\":7", 1);
+        assert!(verify_lines(&changed, None).unwrap_err().to_string().contains("prev does not match"));
+        assert_eq!(verify_lines("", None).unwrap().lines, 0);
+    }
+}

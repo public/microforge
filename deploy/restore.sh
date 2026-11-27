@@ -33,7 +33,7 @@ for e in "$src"/repos/*.empty; do
   git init -q --bare -b main "$root/repos/$repo.git"
   "$MF" hook install "$root/repos/$repo.git"
 done
-for f in users.toml ci.toml; do
+for f in users.toml ci.toml audit.jsonl; do
   [ -e "$src/$f" ] && cp "$src/$f" "$root/$f"
 done
 [ -d "$src/logs" ] && cp -r "$src/logs/." "$root/logs/"

@@ -1,3 +1,4 @@
+mod audit;
 mod ci;
 mod client;
 mod config;
@@ -59,6 +60,11 @@ enum Cmd {
         rev: String,
         #[arg(long)]
         since: Option<String>,
+    },
+    /// The audit log: every verdict, merge, tag, package and repo change, hash-chained.
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCmd,
     },
     /// Tags: an owner tags a commit on main; tags never move and no push makes one.
     Tag {
@@ -198,6 +204,28 @@ enum CiCmd {
 }
 
 #[derive(Subcommand)]
+enum AuditCmd {
+    /// The repo's log from the server, and whether it verifies.
+    Show {
+        /// Only the last N lines.
+        #[arg(long)]
+        tail: Option<usize>,
+    },
+    /// Check a log offline: a repo's refs/mf/audit in a local clone (a mirror,
+    /// or a bare repo), or a log file (the server's token log).
+    Verify {
+        #[arg(long, conflicts_with = "file")]
+        git_dir: Option<PathBuf>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// A head an earlier check printed: the log must still hold that
+        /// line, which also guards its last line against an edit.
+        #[arg(long)]
+        expect: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum TagCmd {
     /// Every tag, in version order, with the commit it names.
     List,
@@ -286,13 +314,26 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Token { cmd: TokenCmd::Add { user, role, agent, root } } => {
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
-            let token = default_root(root.clone())?.add_token(user, role, agent.as_deref())?;
+            let root = default_root(root.clone())?;
+            let token = root.add_token(user, role, agent.as_deref())?;
+            let id = &config::hash_token(&token)[..12];
+            let details = serde_json::json!({ "token": id, "user": user, "role": role.to_string(), "agent": agent });
+            audit::append_file(&root.audit_path(), &config::shell_actor(), "token_add", details)?;
             println!("{token}");
         }
         Cmd::Repo { cmd: RepoCmd::List } => client()?.repo_list()?,
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
         Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,
         Cmd::Status { branch } => client()?.status(&repo()?, branch)?,
+        Cmd::Audit { cmd: AuditCmd::Show { tail } } => client()?.audit_show(&repo()?, *tail)?,
+        Cmd::Audit { cmd: AuditCmd::Verify { git_dir, file, expect } } => {
+            let c = match (git_dir, file) {
+                (Some(d), _) => audit::verify_repo(d, expect.as_deref())?,
+                (None, Some(f)) => audit::verify_lines(&std::fs::read_to_string(f)?, expect.as_deref())?,
+                (None, None) => bail!("give --git-dir <clone> or --file <log>; mf audit show asks the server"),
+            };
+            println!("audit log verifies: {} line(s), head {}\nkeep the head; --expect {} checks no line before it changed", c.lines, c.head, &c.head[..16]);
+        }
         Cmd::Tag { cmd: TagCmd::List } => client()?.tag_list(&repo()?)?,
         Cmd::Tag { cmd: TagCmd::Create { name, rev, message } } => client()?.tag_create(&repo()?, name, rev, message.as_deref())?,
         Cmd::Commit { rev, since } => client()?.commit(&repo()?, rev, since.as_deref())?,

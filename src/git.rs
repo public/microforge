@@ -196,6 +196,62 @@ pub fn fetch_refs(repo: &Path, from: &str, refspecs: &[String]) -> Result<()> {
     run(c).map(|_| ())
 }
 
+/// A blob's text by `<rev>:<path>`, or None if it isn't there.
+pub fn read_blob(repo: &Path, spec: &str) -> Result<Option<String>> {
+    let out = git(repo).args(["cat-file", "blob", spec]).stderr(Stdio::null()).output()?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+pub fn write_blob(repo: &Path, data: &[u8]) -> Result<String> {
+    let mut child = git(repo)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(data)?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("git hash-object failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A tree holding one file.
+pub fn mktree_one(repo: &Path, name: &str, blob: &str) -> Result<String> {
+    let mut child = git(repo).arg("mktree").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    child.stdin.take().unwrap().write_all(format!("100644 blob {blob}\t{name}\n").as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("git mktree failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A commit of `tree` on `parent` (none: a root commit), by microforge.
+pub fn commit_tree(repo: &Path, tree: &str, parent: Option<&str>, msg: &str) -> Result<String> {
+    let mut c = git(repo);
+    c.args(["commit-tree", tree, "-m", msg]);
+    if let Some(p) = parent {
+        c.args(["-p", p]);
+    }
+    run(c)
+}
+
+/// `head` and its first-parent ancestors, oldest first.
+pub fn first_parent_chain(repo: &Path, head: &str) -> Result<Vec<String>> {
+    let mut c = git(repo);
+    c.args(["rev-list", "--first-parent", "--reverse", head, "--"]);
+    Ok(run(c)?.lines().map(str::to_string).collect())
+}
+
+/// The names in a commit's top tree.
+pub fn tree_entries(repo: &Path, commit: &str) -> Result<Vec<String>> {
+    let mut c = git(repo);
+    c.args(["ls-tree", "--name-only", commit]);
+    Ok(run(c)?.lines().map(str::to_string).collect())
+}
+
 pub fn tag_count(repo: &Path) -> Result<usize> {
     let mut c = git(repo);
     c.args(["for-each-ref", "--format=x", "refs/tags/"]);

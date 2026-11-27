@@ -231,6 +231,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Post, ["api", "repos", r, "request"]) => json_resp(200, &forge.request_review(p, r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "approve"]) => json_resp(200, &forge.approve(p, r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "merge"]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),
+        (Get, ["api", "repos", r, "audit"]) => json_resp(200, &forge.audit_show(r)?),
         (Get, ["api", "repos", r, "tags"]) => json_resp(200, &forge.tag_list(r)?),
         (Post, ["api", "repos", r, "tags"]) => {
             let message = body.get("message").and_then(Value::as_str);

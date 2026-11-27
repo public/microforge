@@ -76,6 +76,46 @@ impl Client {
         }
     }
 
+    pub fn audit_show(&self, repo: &str, tail: Option<usize>) -> Result<()> {
+        let mut v = self.get(&format!("/api/repos/{}/audit", enc(repo)))?;
+        if let (Some(n), Some(lines)) = (tail, v["lines"].as_array_mut()) {
+            let skip = lines.len().saturating_sub(n);
+            lines.drain(..skip);
+        }
+        self.print(&v, |v| {
+            let mut out: Vec<String> = v["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| {
+                    let mut who = l["actor"].as_str().unwrap_or("?").to_string();
+                    if let Some(b) = l["on_behalf_of"].as_str() {
+                        who.push_str(&format!(" for {b}"));
+                    }
+                    let what = match l["event"].as_str().unwrap_or("") {
+                        "review" => format!("{} {}", l["verdict"].as_str().unwrap_or(""), l["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/")),
+                        "merge" => format!("merge {}", l["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/")),
+                        "tag" => format!("tag {}", l["tag"].as_str().unwrap_or("")),
+                        "package_upload" => format!("publish {} {} {}", l["package"].as_str().unwrap_or(""), l["version"].as_str().unwrap_or(""), l["file"].as_str().unwrap_or("")),
+                        "package_delete" => format!("delete {} {}", l["package"].as_str().unwrap_or(""), l["version"].as_str().unwrap_or("")),
+                        e => e.to_string(),
+                    };
+                    let sha = l["sha"].as_str().map(|s| format!(" {}", &s[..12.min(s.len())])).unwrap_or_default();
+                    format!("{:>4} {} {who}: {what}{sha}", l["seq"], l["at"].as_str().unwrap_or(""))
+                })
+                .collect();
+            if out.is_empty() {
+                out.push("no audit log yet".into());
+            }
+            out.push(match &v["verified"] {
+                Value::Bool(true) => "verified: the chain is whole".into(),
+                e => format!("NOT VERIFIED: {}", e.as_str().unwrap_or("?")),
+            });
+            out.join("\n")
+        });
+        Ok(())
+    }
+
     pub fn tag_list(&self, repo: &str) -> Result<()> {
         let v = self.get(&format!("/api/repos/{}/tags", enc(repo)))?;
         self.print(&v, |v| {

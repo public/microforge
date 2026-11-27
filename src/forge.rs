@@ -160,6 +160,31 @@ impl Forge {
         Ok(names)
     }
 
+    /// Record an event in the repo's audit log, with the write lock held. The
+    /// action it records has happened, so a failure to record is reported,
+    /// not returned: the response's `audit` is then null.
+    pub(crate) fn audit(&self, repo: &std::path::Path, p: &Principal, event: &str, details: Value) -> Value {
+        match crate::audit::append(repo, p, event, details) {
+            Ok(line) => line["seq"].clone(),
+            Err(e) => {
+                eprintln!("mf audit: {} {event}: {e:#}", repo.display());
+                Value::Null
+            }
+        }
+    }
+
+    /// The repo's audit log, each line parsed, and whether it verifies.
+    pub fn audit_show(&self, repo_name: &str) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let (text, head) = crate::audit::read(&repo)?;
+        let lines: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let (verified, line_head) = match crate::audit::verify_repo(&repo, None) {
+            Ok(c) => (json!(true), json!(c.head)),
+            Err(e) => (json!(format!("{e:#}")), Value::Null),
+        };
+        Ok(json!({ "repo": repo_name, "head": head, "line_head": line_head, "verified": verified, "lines": lines }))
+    }
+
     pub fn repo_create(&self, p: &Principal, name: &str) -> Result<Value> {
         require_owner(p, "create repos")?;
         let path = self.root.repo_path(name).map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -168,7 +193,9 @@ impl Forge {
         }
         git::init_bare(&path)?;
         crate::hooks::install(&path)?;
-        Ok(json!({ "name": name, "created": true }))
+        let _g = self.write.lock().unwrap();
+        let audit = self.audit(&path, p, "repo_create", json!({ "repo": name }));
+        Ok(json!({ "name": name, "created": true, "audit": audit }))
     }
 
     /// Bring an existing project in, once: main (required), all tags and the
@@ -209,6 +236,11 @@ impl Forge {
         let main = git::resolve(&path, MAIN)?;
         let imported: Vec<String> = git::branches(&path)?.into_iter().map(|(r, _)| r).collect();
         eprintln!("mf: {} imported {name} from {from} (main {})", p.user, main.as_deref().unwrap_or("?"));
+        {
+            let _g = self.write.lock().unwrap();
+            let details = json!({ "repo": name, "from": from, "main": main, "branches": imported, "tags": git::tag_count(&path)? });
+            self.audit(&path, p, "repo_import", details);
+        }
         Ok(json!({
             "name": name, "imported": true, "from": from, "by": p.user,
             "main": main, "branches": imported, "tags": git::tag_count(&path)?,
@@ -321,7 +353,8 @@ impl Forge {
         };
         reviews.push(review.clone());
         git::note_write(&repo, REVIEW_NOTES, &sha, &serde_json::to_string(&reviews).unwrap())?;
-        Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review }))
+        let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
+        Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
     }
 
     /// Fast-forward main to the branch head, only if the gate passes.
@@ -344,6 +377,7 @@ impl Forge {
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
+        let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main }));
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
         let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of() };
@@ -352,7 +386,7 @@ impl Forge {
         }
         let issue = issue_of(&full);
         let next = issue.as_ref().map(|i| format!("bd close {i}"));
-        Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "next": next, "merged": sha, "previous_main": main }))
+        Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "next": next, "merged": sha, "previous_main": main, "audit": audit }))
     }
 
     /// A commit as an installation asks about it: its full id, whether it is
@@ -552,7 +586,8 @@ impl Forge {
         let subject = message.map(str::trim).filter(|m| !m.is_empty()).unwrap_or(name);
         let body = format!("{subject}\n\nTagged by {} ({}) through microforge.\n", p.user, p.role);
         git::tag_create(&repo, name, &sha, &body)?;
-        Ok(json!({ "tag": name, "sha": sha, "by": p.user, "message": subject }))
+        let audit = self.audit(&repo, p, "tag", json!({ "tag": name, "sha": sha, "message": subject }));
+        Ok(json!({ "tag": name, "sha": sha, "by": p.user, "message": subject, "audit": audit }))
     }
 
     /// The repo's tags, in version order.
@@ -596,6 +631,7 @@ impl Forge {
                 comments: None,
             });
             git::note_write(&repo, REVIEW_NOTES, &sha, &serde_json::to_string(&reviews).unwrap())?;
+            self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": "request" }));
             let issue = issue_of(&full);
             let branch = full.trim_start_matches("refs/heads/");
             crate::notify::send(&self.root, crate::notify::Event {

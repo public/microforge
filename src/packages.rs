@@ -182,6 +182,8 @@ impl Forge {
         tmp.persist(dir.join(file)).map_err(|e| Error::Internal(e.error.into()))?;
         v.files.push(info.clone());
         write_json(&dir.join("version.json"), &v)?;
+        let details = serde_json::json!({ "package": package, "version": version, "file": file, "size": info.size, "sha256": info.sha256 });
+        self.audit(&self.repo(repo)?, p, "package_upload", details);
         Ok(info)
     }
 
@@ -194,6 +196,8 @@ impl Forge {
         let _g = self.write.lock().unwrap();
         let v = read_version(&dir)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;
         std::fs::remove_dir_all(&dir)?;
+        let files: Vec<_> = v.files.iter().map(|f| serde_json::json!({ "file": f.name, "sha256": f.sha256 })).collect();
+        self.audit(&self.repo(repo)?, p, "package_delete", serde_json::json!({ "package": package, "version": version, "files": files }));
         Ok(serde_json::json!({ "deleted": v }))
     }
 

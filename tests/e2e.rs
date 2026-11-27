@@ -1029,3 +1029,93 @@ fn records_name_who_acted_and_for_whom() {
     assert_eq!((reviews[1]["verdict"].as_str(), reviews[1]["actor"].as_str()), (Some("approve"), Some("alex")));
     assert!(reviews[1].get("on_behalf_of").is_none(), "a person acting for themself: {reviews}");
 }
+
+#[test]
+fn the_audit_log_records_decisions_and_shows_tampering() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "au"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/au.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &agent, &[&["-R", "au"], args].concat());
+    let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "au"], args].concat());
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-x"]));
+    write_ci(&work, "echo ok");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "x"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-x"]));
+    ok(&a(&["ci", "wait", "agent/mf-1-x", "--timeout", "60"]));
+    ok(&a(&["review", "request", "agent/mf-1-x"]));
+    ok(&o(&["approve", "agent/mf-1-x"]));
+    ok(&o(&["merge", "agent/mf-1-x"]));
+    ok(&o(&["tag", "create", "v1", "main"]));
+    let f = tmp.path().join("build.tar.gz");
+    std::fs::write(&f, "bytes").unwrap();
+    ok(&o(&["package", "upload", "p", "1", f.to_str().unwrap()]));
+    ok(&o(&["package", "delete", "p", "1"]));
+
+    let log = json(&a(&["audit", "show", "--json"]));
+    assert_eq!(log["verified"], true, "{log}");
+    let events: Vec<String> = log["lines"].as_array().unwrap().iter().map(|l| format!("{} {}", l["event"].as_str().unwrap(), l["verdict"].as_str().unwrap_or(""))).collect();
+    assert_eq!(events, ["repo_create ", "review request", "review approve", "merge ", "tag ", "package_upload ", "package_delete "]);
+    let merge = &log["lines"][3];
+    assert_eq!((merge["actor"].as_str(), merge["role"].as_str(), merge["ref"].as_str()), (Some("alex"), Some("owner"), Some("refs/heads/agent/mf-1-x")));
+    assert_eq!(log["lines"][1]["on_behalf_of"], "alex", "the agent's request names whom it was for");
+    assert!(ok(&a(&["audit", "show", "--tail", "2"])).contains("verified: the chain is whole"));
+
+    // A mirror clone carries it, and checks it with no server.
+    let mirror = tmp.path().join("mirror.git");
+    ok(&Command::new("git").args(["clone", "-q", "--mirror", &remote]).arg(&mirror).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    assert!(ok(&Command::new(MF).args(["audit", "verify", "--git-dir"]).arg(&mirror).output().unwrap()).contains("7 line(s)"));
+
+    // No push may write it, the owner's included.
+    let owner_remote = format!("{}/git/au.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    refused(&git(&work, &["push", "-q", "-f", &owner_remote, "HEAD:refs/mf/audit"]), "pushing the audit ref");
+
+    // Rewriting it on the server's disk (dropping the merge line) shows.
+    let bare = root.join("repos/au.git");
+    let g = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.arg("--git-dir").arg(&bare).args(args).env("GIT_AUTHOR_NAME", "x").env("GIT_AUTHOR_EMAIL", "x@x").env("GIT_COMMITTER_NAME", "x").env("GIT_COMMITTER_EMAIL", "x@x");
+        ok(&c.output().unwrap()).trim().to_string()
+    };
+    let text = g(&["cat-file", "blob", "refs/mf/audit:audit.jsonl"]);
+    let forged: String = text.lines().enumerate().filter(|(i, _)| *i != 3).map(|(_, l)| format!("{l}\n")).collect();
+    let forged_file = tmp.path().join("forged");
+    std::fs::write(&forged_file, &forged).unwrap();
+    let blob = g(&["hash-object", "-w", forged_file.to_str().unwrap()]);
+    let tree = ok(&{
+        let mut c = Command::new("git");
+        c.arg("--git-dir").arg(&bare).arg("mktree").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        use std::io::Write;
+        ch.stdin.take().unwrap().write_all(format!("100644 blob {blob}\taudit.jsonl\n").as_bytes()).unwrap();
+        ch.wait_with_output().unwrap()
+    })
+    .trim()
+    .to_string();
+    let parent = g(&["rev-parse", "refs/mf/audit~1"]);
+    let c = g(&["commit-tree", &tree, "-p", &parent, "-m", "forged"]);
+    g(&["update-ref", "refs/mf/audit", &c]);
+    let log = json(&a(&["audit", "show", "--json"]));
+    assert_ne!(log["verified"], true, "a dropped line must not verify: {log}");
+    refused(&Command::new(MF).args(["audit", "verify", "--git-dir"]).arg(&bare).output().unwrap(), "a rewritten log");
+
+    // Token changes go to the server's own log.
+    let tlog = root.join("audit.jsonl");
+    let tl = std::fs::read_to_string(&tlog).unwrap();
+    assert_eq!(tl.lines().count(), 2, "{tl}");
+    assert!(tl.contains("\"event\":\"token_add\"") && !tl.contains(&owner), "{tl}");
+    let out = ok(&Command::new(MF).args(["audit", "verify", "--file"]).arg(&tlog).output().unwrap());
+    let head = out.split("head ").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    // The first line edited breaks the chain; the last shows against the head kept.
+    std::fs::write(&tlog, tl.replacen("\"role\":\"owner\"", "\"role\":\"reader\"", 1)).unwrap();
+    refused(&Command::new(MF).args(["audit", "verify", "--file"]).arg(&tlog).output().unwrap(), "an edited token log");
+    std::fs::write(&tlog, tl.replacen("\"role\":\"agent\"", "\"role\":\"owner\"", 1)).unwrap();
+    ok(&Command::new(MF).args(["audit", "verify", "--file"]).arg(&tlog).output().unwrap());
+    refused(&Command::new(MF).args(["audit", "verify", "--file"]).arg(&tlog).args(["--expect", &head]).output().unwrap(), "an edited last line");
+}

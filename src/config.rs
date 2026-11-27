@@ -83,6 +83,12 @@ pub struct Users {
     pub tokens: Vec<TokenEntry>,
 }
 
+/// Who changed tokens: they are changed on the server's machine, so the
+/// person is that machine's user.
+pub fn shell_actor() -> String {
+    format!("shell:{}", std::env::var("USER").unwrap_or_else(|_| "?".into()))
+}
+
 pub fn hash_token(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
@@ -123,6 +129,10 @@ impl Root {
 
     pub fn users_path(&self) -> PathBuf {
         self.dir.join("users.toml")
+    }
+    /// The token changes' audit log (a repo's own is in its refs/mf/audit).
+    pub fn audit_path(&self) -> PathBuf {
+        self.dir.join("audit.jsonl")
     }
     pub fn repos_dir(&self) -> PathBuf {
         self.dir.join("repos")
