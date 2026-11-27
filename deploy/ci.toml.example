@@ -16,14 +16,22 @@ env = { PATH = "/home/alexs/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/b
 
 # runs-on: wicket: the toolchain wicket's rust-toolchain.toml pins (1.99.1, with
 # clippy and rustfmt), cargo-deny, the crate cache and cargo-deny's advisory
-# database, all read-only; cargo kept offline.
+# database, all read-only; cargo kept offline. Node (wicket's pinned 26.13.1,
+# sha256 from its CI config) and an npm cache filled from
+# web/session/package-lock.json (npm ci --ignore-scripts), for the console's
+# session view; npm kept offline. Refill the cache when the lockfile changes.
 [profile.wicket]
 timeout_s = 5400
 ro_binds = [
   "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu",
   "/home/alexs/.cargo/registry:/tmp/cargo/registry",
   "/home/alexs/.cargo/bin:/opt/cargo-bin",
+  "/home/alexs/.local/share/microforge/node-v26.13.1:/opt/node",
 ]
-# cargo-deny locks its advisory database: give the job a writable copy.
-overlays = ["/home/alexs/.cargo/advisory-dbs:/tmp/cargo/advisory-dbs"]
-env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin:/opt/cargo-bin:/usr/local/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo", CARGO_NET_OFFLINE = "true" }
+# cargo-deny locks its advisory database, and npm writes to its cache: each job
+# gets writable copies.
+overlays = [
+  "/home/alexs/.cargo/advisory-dbs:/tmp/cargo/advisory-dbs",
+  "/home/alexs/.cache/microforge/npm:/tmp/npm-cache",
+]
+env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin:/opt/cargo-bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo", CARGO_NET_OFFLINE = "true", npm_config_cache = "/tmp/npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
