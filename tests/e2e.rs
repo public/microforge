@@ -387,3 +387,72 @@ fn review_requests_need_green_ci() {
     assert_eq!(shown["review"]["verdict"], "changes");
     assert_eq!(shown["review"]["comments"], "1. explain why");
 }
+
+#[test]
+fn queue_says_who_each_branch_waits_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "q"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/q.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &agent, &[&["-R", "q"], args].concat());
+    let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "q"], args].concat());
+
+    // One branch per state, each with its own commit on top of main.
+    let push = |branch: &str, green: bool, base: &str| {
+        if base.is_empty() {
+            ok(&git(&work, &["checkout", "-q", "-b", branch])); // first commit in an empty clone
+        } else {
+            ok(&git(&work, &["checkout", "-q", "-B", branch, base]));
+        }
+        write_ci(&work, if green { "echo ok" } else { "exit 1" });
+        std::fs::write(work.join("which"), branch).unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+    };
+    push("agent/mf-5-merged", true, "");
+    ok(&o(&["approve", "agent/mf-5-merged"]));
+    ok(&o(&["merge", "agent/mf-5-merged"]));
+    let main = "agent/mf-5-merged";
+    push("agent/mf-6-red", false, main);
+    push("agent/mf-7-idle", true, main);
+    push("agent/mf-8-asked", true, main);
+    ok(&a(&["review", "request", "agent/mf-8-asked"]));
+    push("agent/mf-9-ok", true, main);
+    ok(&o(&["approve", "agent/mf-9-ok"]));
+    push("agent/mf-10-changes", true, main);
+    ok(&o(&["review", "changes", "agent/mf-10-changes", "-m", "1. no"]));
+
+    let q = json(&a(&["queue", "--json"]));
+    let by: std::collections::HashMap<String, (String, String)> = q
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            let b = i["ref"].as_str().unwrap().trim_start_matches("refs/heads/").to_string();
+            (b, (i["waiting_on"].as_str().unwrap().to_string(), i["why"].as_str().unwrap().to_string()))
+        })
+        .collect();
+    assert!(!by.contains_key("agent/mf-5-merged"), "merged branches drop out: {q}");
+    assert_eq!(by["agent/mf-6-red"], ("agent".into(), "fix CI".into()));
+    assert_eq!(by["agent/mf-7-idle"].0, "agent");
+    assert_eq!(by["agent/mf-8-asked"].0, "review");
+    assert_eq!(by["agent/mf-9-ok"].0, "merge");
+    assert_eq!(by["agent/mf-10-changes"], ("agent".into(), "address requested changes".into()));
+    assert_eq!(q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-9-ok").unwrap()["issue"], "mf-9");
+
+    // Once main moves, an approved branch that is not on top of it must rebase.
+    ok(&o(&["merge", "agent/mf-9-ok"]));
+    ok(&o(&["approve", "agent/mf-7-idle"]));
+    let q = json(&a(&["queue", "--json"]));
+    let idle = q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-7-idle").unwrap();
+    assert_eq!((idle["waiting_on"].as_str(), idle["why"].as_str()), (Some("agent"), Some("rebase onto main")));
+    let human = ok(&o(&["queue"]));
+    assert!(human.contains("Needs your review:") && human.contains("agent/mf-8-asked"), "{human}");
+}

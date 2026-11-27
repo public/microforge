@@ -195,6 +195,45 @@ impl Client {
         Ok(())
     }
 
+    pub fn queue(&self, repo: Option<&str>) -> Result<()> {
+        let path = match repo {
+            Some(r) => format!("/api/queue?repo={}", enc(r)),
+            None => "/api/queue".to_string(),
+        };
+        let v = self.get(&path)?;
+        self.print(&v, |v| {
+            let items = v.as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                return "nothing open".to_string();
+            }
+            let mut out = vec![];
+            for (key, title) in [
+                ("review", "Needs your review"),
+                ("merge", "Ready to merge"),
+                ("ci", "Waiting on CI"),
+                ("agent", "Waiting on the agent"),
+            ] {
+                let group: Vec<_> = items.iter().filter(|i| i["waiting_on"] == key).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                out.push(format!("{title}:"));
+                for i in group {
+                    let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
+                    let sha = i["sha"].as_str().unwrap_or("");
+                    out.push(format!(
+                        "  {}/{branch} {} — {}",
+                        i["repo"].as_str().unwrap_or(""),
+                        &sha[..8.min(sha.len())],
+                        i["why"].as_str().unwrap_or("")
+                    ));
+                }
+            }
+            out.join("\n")
+        });
+        Ok(())
+    }
+
     pub fn request_review(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/request", enc(repo)), json!({ "ref": branch }))?;
         self.print(&v, |v| {

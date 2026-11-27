@@ -171,6 +171,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
     use Method::*;
     Ok(match (method, segs.as_slice()) {
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
+        (Get, ["api", "queue"]) => json_resp(200, &forge.queue(query_param(query, "repo").as_deref())?),
         (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?)),
         (Post, ["api", "repos"]) => json_resp(201, &forge.repo_create(p, &need(body, query, "name")?)?),
         (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),

@@ -279,6 +279,60 @@ impl Forge {
         Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null }))
     }
 
+    /// Every unmerged branch and who it is waiting on: the owner (review,
+    /// merge), CI, or the agent (fix CI, address changes, rebase, request).
+    pub fn queue(&self, only: Option<&str>) -> Result<Value> {
+        let repos = match only {
+            Some(r) => {
+                self.repo(r)?;
+                vec![r.to_string()]
+            }
+            None => self.repo_list()?,
+        };
+        let mut items = vec![];
+        for name in repos {
+            let repo = self.repo(&name)?;
+            let main = git::resolve(&repo, MAIN)?;
+            for (full, sha) in git::branches(&repo)? {
+                if full == MAIN {
+                    continue;
+                }
+                if let Some(m) = &main {
+                    if git::is_ancestor(&repo, &sha, m)? {
+                        continue; // merged
+                    }
+                }
+                let ci = self.ci_note(&repo, &sha)?;
+                let reviews = self.reviews(&repo, &sha)?;
+                let verdict = owner_verdict(&reviews, &sha);
+                let requested = reviews.iter().any(|r| r.verdict == "request" && r.sha == sha);
+                let reasons = gate_reasons(&repo, &sha, ci.as_ref(), &reviews, main.as_deref())?;
+                let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
+                let (waiting_on, why) = match ci_status.as_deref() {
+                    None | Some("queued") | Some("running") => ("ci", "CI has not finished"),
+                    Some("fail") | Some("error") => ("agent", "fix CI"),
+                    _ if verdict.as_deref() == Some("changes") => ("agent", "address requested changes"),
+                    _ if reasons.is_empty() => ("merge", "approved and green: ready to merge"),
+                    _ if approved(&reviews, &sha) => ("agent", "rebase onto main"),
+                    _ if requested => ("review", "review requested"),
+                    _ => ("agent", "green, not yet requested for review"),
+                };
+                items.push(json!({
+                    "repo": name,
+                    "ref": full,
+                    "issue": issue_of(&full),
+                    "sha": sha,
+                    "ci": ci_status,
+                    "verdict": verdict,
+                    "requested": requested,
+                    "waiting_on": waiting_on,
+                    "why": why,
+                }));
+            }
+        }
+        Ok(json!(items))
+    }
+
     /// Say the branch head is ready for review. Only a commit whose CI
     /// passed can be put in front of the owner.
     pub fn request_review(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {

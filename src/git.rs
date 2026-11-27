@@ -124,3 +124,13 @@ pub fn rev_list(repo: &Path, head: &str, exclude: Option<&str>, max: usize) -> R
     c.arg("--");
     Ok(run(c)?.lines().map(str::to_string).collect())
 }
+
+/// Every branch with the commit it points at.
+pub fn branches(repo: &Path) -> Result<Vec<(String, String)>> {
+    let mut c = git(repo);
+    c.args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"]);
+    Ok(run(c)?
+        .lines()
+        .filter_map(|l| l.split_once(' ').map(|(r, s)| (r.to_string(), s.to_string())))
+        .collect())
+}

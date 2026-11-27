@@ -27,6 +27,7 @@ mf ci log <run>
 mf review request agent/mf-1-fix-thing     # ready for review (needs green CI)
 
 # as the owner:
+mf queue                                   # what needs you, what waits on CI or agents
 mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"
 mf approve agent/mf-1-fix-thing            # or: mf review approve <branch> -m "..."

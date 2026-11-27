@@ -55,6 +55,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: CiCmd,
     },
+    /// Every open branch and who it waits on (all repos, or -R one).
+    Queue,
     /// Approve a branch's head commit (owner). Same as `mf review approve`.
     Approve { branch: String },
     /// Review verdicts and comments.
@@ -211,6 +213,7 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Log { run, tail } } => client()?.ci_log(&repo()?, *run, *tail)?,
         Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
+        Cmd::Queue => client()?.queue(cli.repo.as_deref())?,
         Cmd::Review { cmd: ReviewCmd::Approve { branch, message } } => {
             client()?.review(&repo()?, branch, "approve", message.clone())?
         }
