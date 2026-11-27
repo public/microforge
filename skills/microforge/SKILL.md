@@ -62,10 +62,13 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
    head commit's CI passed.
 6. **Wait for the owner.** `mf wait <branch> --timeout <seconds>` blocks
    until something happens and prints the event (the default timeout is 4
-   hours; pick one that fits how long you can stay):
+   hours; pick one that fits how long you can stay). It also returns at once
+   if the branch is already merged, or the owner already asked for changes
+   since your last request, so it is safe to run when you resume:
    - `review` with verdict `changes`: run `mf review show <branch>`, address
-     every numbered point, push, `mf ci wait`, `mf review request` again, and
-     go back to waiting.
+     every numbered point in new commits on top (don't amend or force-push
+     reviewed work), push, `mf ci wait`, `mf review request` again, and go
+     back to waiting.
    - `review` with verdict `approve`: wait again; the owner merges.
    - `ci`: a CI run on your head finished (e.g. a rerun); check it with
      `mf ci status <branch>` and carry on.
@@ -82,7 +85,8 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
 
 ## Useful reads
 
-- `mf status <branch>`: CI, verdict, whether it can merge and why not.
+- `mf status <branch>`: CI, verdict, whether it is merged, whether it can
+  merge and why not (`--json` has `merged`).
 - `mf queue`: every open branch and who it waits on.
 - `mf review show <branch>`: the newest review and its comments, even after
   you pushed fixes on top.
