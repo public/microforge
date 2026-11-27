@@ -209,9 +209,21 @@ pub fn log_file(logs: &Path, run: u64, job: Option<&str>) -> PathBuf {
 /// Run every job a push of this commit triggers, and record one verdict.
 fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let repo = forge.repo(&job.repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    // One run per commit: a commit that passed is never run again.
-    if let Some(n) = forge.ci_note(&repo, &job.sha).map_err(|e| anyhow::anyhow!("{e:?}"))? {
-        if n.status == "pass" {
+    let branch = job.git_ref.trim_start_matches("refs/heads/");
+    // A job that passed for this commit is never run again. A commit that
+    // passed runs only the jobs this ref adds (main's own jobs, after a merge);
+    // with none, its verdict stays as it is.
+    let prior = forge.ci_note(&repo, &job.sha).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let kept: Vec<JobResult> = prior
+        .iter()
+        .flat_map(|n| n.jobs.iter().filter(|j| j.status == "pass").map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() }))
+        .collect();
+    if prior.as_ref().is_some_and(|n| n.status == "pass") {
+        let adds = workflow_files(&repo, &job.sha)
+            .and_then(|f| workflow::plan(&f, branch))
+            .map(|p| p.iter().any(|j| !kept.iter().any(|k| k.job == j.id)))
+            .unwrap_or(false);
+        if !adds {
             return Ok(());
         }
     }
@@ -256,7 +268,6 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         Ok(f) => f,
         Err(e) => return fail_early(&mut note, format!("{e:#}")),
     };
-    let branch = job.git_ref.trim_start_matches("refs/heads/");
     let plan = match workflow::plan(&files, branch).and_then(|p| workflow::check_env_keys(&p).map(|_| p)) {
         Ok(p) if p.is_empty() => return fail_early(&mut note, format!("no workflow job runs on a push to {branch}")),
         Ok(p) => p,
@@ -266,20 +277,30 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         return fail_early(&mut note, format!("job {}: runs-on {:?} is not a runner profile on this server", j.id, j.runs_on));
     }
 
+    // The planned jobs in order, those that passed before kept as they were;
+    // then any other job that passed before (one a branch ran, main doesn't).
     note.jobs = plan
         .iter()
-        .map(|j| JobResult {
-            job: j.id.clone(),
-            runs_on: j.runs_on.clone(),
-            status: "queued".into(),
-            started: None,
-            duration_s: None,
-            summary: None,
+        .map(|j| match kept.iter().find(|k| k.job == j.id) {
+            Some(k) => k.clone(),
+            None => JobResult {
+                job: j.id.clone(),
+                runs_on: j.runs_on.clone(),
+                status: "queued".into(),
+                started: None,
+                duration_s: None,
+                summary: None,
+                run: None,
+            },
         })
         .collect();
+    note.jobs.extend(kept.iter().filter(|k| !plan.iter().any(|j| j.id == k.job)).cloned());
     write(&note)?;
 
     for (i, pj) in plan.iter().enumerate() {
+        if note.jobs[i].run.is_some() {
+            continue; // passed in an earlier run
+        }
         let blocked = pj.needs.iter().find(|n| note.jobs.iter().any(|r| &&r.job == n && r.status != "pass"));
         if let Some(n) = blocked {
             note.jobs[i].status = "skipped".into();

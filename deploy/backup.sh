@@ -3,6 +3,11 @@
 # notes, Beads' refs/dolt), plus users.toml, ci.toml and the CI logs, in one
 # dated tarball. Keeps the newest $MF_BACKUP_KEEP locally and copies each new
 # one off the box with rsync when MF_BACKUP_DEST (user@host:dir) is set.
+#
+# Packages (MF_ROOT/packages: builds, releases) are not in the tarball: their
+# files never change, so they go to MF_BACKUP_DEST/packages/ with one
+# incremental rsync instead of a copy in every tarball. A deleted version stays
+# there. Without MF_BACKUP_DEST they live only in MF_ROOT.
 set -eu
 umask 077
 ROOT=${MF_ROOT:-$HOME/.microforge}
@@ -33,9 +38,11 @@ mv "$OUT/$name.tar.zst.part" "$OUT/$name.tar.zst"
 ls -1 "$OUT"/mf-backup-*.tar.zst | sort | head -n -"$KEEP" | xargs -r rm -f
 
 if [ -n "${MF_BACKUP_DEST:-}" ]; then
-  rsync -a --partial \
-    -e "ssh -i ${MF_BACKUP_KEY:-$HOME/.ssh/mf-backup} -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
-    "$OUT/$name.tar.zst" "$MF_BACKUP_DEST/"
+  ssh="ssh -i ${MF_BACKUP_KEY:-$HOME/.ssh/mf-backup} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+  rsync -a --partial -e "$ssh" "$OUT/$name.tar.zst" "$MF_BACKUP_DEST/"
+  if [ -d "$ROOT/packages" ]; then
+    rsync -a --partial --exclude=.uploads --exclude='*.json.tmp' -e "$ssh" "$ROOT/packages/" "$MF_BACKUP_DEST/packages/"
+  fi
   echo "backup $name: local and $MF_BACKUP_DEST"
 else
   echo "backup $name: local only ($OUT)"

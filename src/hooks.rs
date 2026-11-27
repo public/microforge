@@ -39,6 +39,9 @@ pub fn check_push(role: Option<Role>, refname: &str) -> std::result::Result<(), 
     let Some(role) = role else {
         return Err("no role: pushes must come through mf serve".into());
     };
+    if role == Role::Reader {
+        return Err("a reader token may not push".into());
+    }
     if refname == crate::forge::MAIN {
         return Err("main moves only through `mf merge`".into());
     }
@@ -87,6 +90,19 @@ pub struct Job {
     pub pushed_by: String,
 }
 
+/// Queue a CI job: a file in the spool, renamed into place whole.
+pub fn spool_job(spool: &Path, job: &Job) -> Result<()> {
+    let name = format!(
+        "{}-{}.json",
+        chrono::Utc::now().format("%Y%m%dT%H%M%S%.6f"),
+        &job.sha[..12.min(job.sha.len())]
+    );
+    let tmp = spool.join(format!(".{name}"));
+    std::fs::write(&tmp, serde_json::to_vec(job)?)?;
+    std::fs::rename(&tmp, spool.join(&name))?;
+    Ok(())
+}
+
 /// `mf hook post-receive`: one spool file per updated branch head.
 pub fn run_post_receive() -> Result<()> {
     let root = PathBuf::from(std::env::var("MF_ROOT").context("MF_ROOT not set")?);
@@ -108,14 +124,7 @@ pub fn run_post_receive() -> Result<()> {
             continue;
         }
         let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone() };
-        let name = format!(
-            "{}-{}.json",
-            chrono::Utc::now().format("%Y%m%dT%H%M%S%.6f"),
-            &new[..12]
-        );
-        let tmp = spool.join(format!(".{name}"));
-        std::fs::write(&tmp, serde_json::to_vec(&job)?)?;
-        std::fs::rename(&tmp, spool.join(&name))?;
+        spool_job(&spool, &job)?;
         println!("microforge: CI queued for {refname} at {}", &new[..12]);
     }
     Ok(())
@@ -151,6 +160,8 @@ mod tests {
     fn beads_syncs_through_refs_dolt() {
         assert!(check_push(Some(Role::Agent), "refs/dolt/data").is_ok());
         assert!(check_push(Some(Role::Owner), "refs/dolt/data").is_ok());
+        assert!(check_push(Some(Role::Reader), "refs/dolt/data").is_err());
+        assert!(check_push(Some(Role::Reader), "refs/heads/agent/x").is_err());
         assert!(check_push(None, "refs/dolt/data").is_err());
     }
 

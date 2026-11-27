@@ -10,6 +10,7 @@ cargo build --release
 MF=target/release/mf
 $MF token add --user alex --role owner     # prints a token once
 $MF token add --user alex --role agent
+$MF token add --user box --role reader     # fetch and read only: an installation pulling builds
 $MF serve --listen 127.0.0.1:8470          # data in ~/.microforge
 ```
 
@@ -42,6 +43,27 @@ mf review show agent/mf-1-fix-thing
 
 Every client command takes `--json`.
 
+## Builds for installations
+
+What an installation that updates itself from the forge asks (any token,
+including a `reader` one):
+
+```sh
+mf commit 1a2b3c4d                    # full id, on main?, commits behind main's head
+mf commit 1a2b3c4d --since 0f9e8d7c   # ...and does it descend from that commit?
+mf package list builds                # versions, newest first
+mf package download builds <version> <file> -o here   # checked against its sha256
+```
+
+The owner publishes, e.g. a signed build of a commit on main:
+
+```sh
+mf package upload builds <commit> dist/app.tar.gz dist/app.tar.gz.sig
+mf package delete builds <commit>     # an upload cut short; files never change otherwise
+```
+
+Packages live in `MF_ROOT/packages/<repo>/<package>/<version>/`.
+
 ## Credentials
 
 Never put a token in a remote URL: `bd` copies the URL into
@@ -58,7 +80,8 @@ git config --global credential.http://127.0.0.1:8470.helper \
 
 ## The rules
 
-- No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`.
+- No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`;
+  readers push nothing and use only `GET`s.
 - `mf merge` moves `main` only to a commit with a `pass` CI note and an owner approval of that exact SHA.
   Each owner's latest verdict counts: approving and then requesting changes blocks the merge.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an
@@ -69,6 +92,11 @@ git config --global credential.http://127.0.0.1:8470.helper \
   triggered job passes. `runs-on` picks a runner profile in the server's
   `MF_ROOT/ci.toml`, which sets what a job gets (read-only paths such as a
   toolchain, env, the timeout cap); see `deploy/ci.toml.example`.
+- A job that passed for a commit never runs again for it. `mf merge` queues a
+  run for `main`, which runs only the jobs `main` adds (a workflow filtered to
+  `branches: [main]`, such as a release build) and keeps the rest; with none,
+  the commit's verdict stays as it was. `mf ci status` names the run of a kept
+  job's log.
 
 ## Deploy (home1)
 
@@ -82,8 +110,10 @@ service, and rolls back if it doesn't come back healthy.
 (newest 14 kept): a git bundle per repo with every ref (branches, CI and
 review notes, Beads' `refs/dolt`), plus `users.toml`, `ci.toml` and the CI
 logs. With `MF_BACKUP_DEST=user@host:dir` it also rsyncs each one off the
-box. `deploy/mf-backup.timer` runs it nightly; `deploy/restore.sh <tarball>
-<new-root>` rebuilds a data root you can point `mf serve` at.
+box, and packages (whose files never change) to `MF_BACKUP_DEST/packages/`
+incrementally rather than in every tarball. `deploy/mf-backup.timer` runs it
+nightly; `deploy/restore.sh <tarball> <new-root> [<packages-dir>]` rebuilds a
+data root you can point `mf serve` at.
 
 ## Not yet
 

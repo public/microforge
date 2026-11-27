@@ -155,3 +155,10 @@ pub fn tag_count(repo: &Path) -> Result<usize> {
     c.args(["for-each-ref", "--format=x", "refs/tags/"]);
     Ok(run(c)?.lines().count())
 }
+
+/// How many commits are reachable from `head` but not from `base`.
+pub fn count_between(repo: &Path, base: &str, head: &str) -> Result<u64> {
+    let mut c = git(repo);
+    c.args(["rev-list", "--count", head, &format!("^{base}"), "--"]);
+    run(c)?.parse().context("git rev-list --count")
+}

@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 pub enum Role {
     Owner,
     Agent,
+    /// Fetches and reads, nothing else: what an installation pulling builds holds.
+    Reader,
 }
 
 impl Role {
@@ -25,6 +27,7 @@ impl Role {
         match s {
             "owner" => Some(Role::Owner),
             "agent" => Some(Role::Agent),
+            "reader" => Some(Role::Reader),
             _ => None,
         }
     }
@@ -35,6 +38,7 @@ impl fmt::Display for Role {
         f.write_str(match self {
             Role::Owner => "owner",
             Role::Agent => "agent",
+            Role::Reader => "reader",
         })
     }
 }

@@ -1,11 +1,12 @@
 #!/bin/sh
 # Restore a backup made by backup.sh into a new, empty MF_ROOT.
-#   deploy/restore.sh <mf-backup-....tar.zst> <new-root>
+#   deploy/restore.sh <mf-backup-....tar.zst> <new-root> [<packages-dir>]
+# <packages-dir> is a copy of MF_BACKUP_DEST/packages (builds, releases).
 # Then point mf serve at <new-root>. Refuses to touch a non-empty directory.
 set -eu
 umask 077
-[ $# -eq 2 ] || { echo "usage: $0 <backup.tar.zst> <new-root>" >&2; exit 2; }
-backup=$1 root=$2
+[ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: $0 <backup.tar.zst> <new-root> [<packages-dir>]" >&2; exit 2; }
+backup=$1 root=$2 packages=${3:-}
 MF=${MF_BIN:-mf}
 if [ -e "$root" ] && [ -n "$(ls -A "$root")" ]; then
   echo "restore: $root is not empty" >&2
@@ -36,4 +37,8 @@ for f in users.toml ci.toml; do
   [ -e "$src/$f" ] && cp "$src/$f" "$root/$f"
 done
 [ -d "$src/logs" ] && cp -r "$src/logs/." "$root/logs/"
+if [ -n "$packages" ]; then
+  mkdir -p "$root/packages"
+  cp -r "$packages/." "$root/packages/"
+fi
 echo "restored $(ls "$root/repos" | wc -l) repo(s) into $root"

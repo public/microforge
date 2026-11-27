@@ -2,7 +2,7 @@
 //! `git http-backend`) and the JSON API (`/api/...`). Every request needs a
 //! token: as the HTTP Basic password for git, or `Authorization: Bearer`.
 
-use crate::config::Principal;
+use crate::config::{Principal, Role};
 use crate::forge::{Error, Forge};
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -136,6 +136,11 @@ fn handle(forge: &Forge, mut req: Request) {
     };
 
     if let Some(rest) = path.strip_prefix("/git/") {
+        // A reader fetches; it never pushes.
+        if principal.role == Role::Reader && (rest.ends_with("/git-receive-pack") || query_param(&query, "service").as_deref() == Some("git-receive-pack")) {
+            let _ = req.respond(error_resp(Error::Forbidden("a reader token may not push".into())));
+            return;
+        }
         match git_cgi(forge, &principal, &mut req, rest, &query) {
             Ok(resp) => {
                 let _ = req.respond(resp);
@@ -148,6 +153,32 @@ fn handle(forge: &Forge, mut req: Request) {
     }
 
     let method = req.method().clone();
+    if principal.role == Role::Reader && method != Method::Get {
+        let _ = req.respond(error_resp(Error::Forbidden("a reader token may only read".into())));
+        return;
+    }
+    // Package files stream: uploads to disk, downloads from it.
+    let segs: Vec<String> = path.trim_matches('/').split('/').map(str::to_string).collect();
+    if let ["api", "repos", r, "packages", pkg, ver, file] = segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        let resp = match method {
+            Method::Put => forge
+                .package_upload(&principal, r, pkg, ver, file, req.as_reader())
+                .map(|info| json_resp(201, &json!(info))),
+            Method::Get => forge.package_file(r, pkg, ver, file).and_then(|(path, size)| {
+                let f = std::fs::File::open(&path)?;
+                Ok(Response::new(
+                    StatusCode(200),
+                    vec![header("Content-Type", "application/octet-stream")],
+                    Box::new(f) as Box<dyn Read + Send>,
+                    Some(size as usize),
+                    None,
+                ))
+            }),
+            _ => Err(Error::NotFound(format!("no route {method} {path}"))),
+        };
+        let _ = req.respond(resp.unwrap_or_else(error_resp));
+        return;
+    }
     let mut body = String::new();
     let _ = req.as_reader().take(1 << 20).read_to_string(&mut body);
     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
@@ -199,6 +230,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Post, ["api", "repos", r, "request"]) => json_resp(200, &forge.request_review(p, r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "approve"]) => json_resp(200, &forge.approve(p, r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "merge"]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),
+        (Get, ["api", "repos", r, "commits", rev]) => json_resp(200, &forge.commit(r, rev, query_param(query, "since").as_deref())?),
+        (Get, ["api", "repos", r, "packages"]) => json_resp(200, &forge.package_list(r)?),
+        (Get, ["api", "repos", r, "packages", pkg]) => json_resp(200, &json!(forge.package_versions(r, pkg)?)),
+        (Get, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &json!(forge.package_version(r, pkg, ver)?)),
+        (Delete, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &forge.package_delete(p, r, pkg, ver)?),
         _ => return Err(Error::NotFound(format!("no route {method} {path}"))),
     })
 }

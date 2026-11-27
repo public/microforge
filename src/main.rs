@@ -5,6 +5,7 @@ mod forge;
 mod git;
 mod hooks;
 mod notify;
+mod packages;
 mod server;
 mod workflow;
 
@@ -52,6 +53,18 @@ enum Cmd {
     },
     /// What the gate says about a branch.
     Status { branch: String },
+    /// A commit's full id, whether it is on main and how far behind its head;
+    /// with --since, whether it descends from that commit.
+    Commit {
+        rev: String,
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Files published by version: builds and releases (owner publishes, any token reads).
+    Package {
+        #[command(subcommand)]
+        cmd: PackageCmd,
+    },
     /// CI results and logs.
     Ci {
         #[command(subcommand)]
@@ -103,7 +116,7 @@ enum TokenCmd {
     Add {
         #[arg(long)]
         user: String,
-        /// owner or agent
+        /// owner, agent or reader (fetch and read only)
         #[arg(long)]
         role: String,
         #[arg(long, env = "MF_ROOT")]
@@ -173,6 +186,31 @@ enum CiCmd {
 }
 
 #[derive(Subcommand)]
+enum PackageCmd {
+    /// The repo's packages, or one package's versions (newest first).
+    List { package: Option<String> },
+    /// One version and its files (size, sha256).
+    Show { package: String, version: String },
+    /// Upload files to a version (owner). Files never change once uploaded.
+    Upload {
+        package: String,
+        version: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Download a file (to -o, default its own name here), checked against its sha256.
+    Download {
+        package: String,
+        version: String,
+        file: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Delete a whole version (owner), e.g. an upload cut short.
+    Delete { package: String, version: String },
+}
+
+#[derive(Subcommand)]
 enum HookCmd {
     Update { refname: String, old: String, new: String },
     PostReceive,
@@ -221,7 +259,7 @@ fn run(cli: Cli) -> Result<i32> {
             server::serve(forge, listen)?;
         }
         Cmd::Token { cmd: TokenCmd::Add { user, role, root } } => {
-            let Some(role) = config::Role::parse(role) else { bail!("role must be owner or agent") };
+            let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
             let token = default_root(root.clone())?.add_token(user, role)?;
             println!("{token}");
         }
@@ -229,6 +267,16 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
         Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,
         Cmd::Status { branch } => client()?.status(&repo()?, branch)?,
+        Cmd::Commit { rev, since } => client()?.commit(&repo()?, rev, since.as_deref())?,
+        Cmd::Package { cmd: PackageCmd::List { package } } => client()?.package_list(&repo()?, package.as_deref())?,
+        Cmd::Package { cmd: PackageCmd::Show { package, version } } => client()?.package_show(&repo()?, package, version)?,
+        Cmd::Package { cmd: PackageCmd::Upload { package, version, files } } => {
+            client()?.package_upload(&repo()?, package, version, files)?
+        }
+        Cmd::Package { cmd: PackageCmd::Download { package, version, file, output } } => {
+            client()?.package_download(&repo()?, package, version, file, output.as_deref())?
+        }
+        Cmd::Package { cmd: PackageCmd::Delete { package, version } } => client()?.package_delete(&repo()?, package, version)?,
         Cmd::Ci { cmd: CiCmd::Status { branch } } => client()?.ci_status(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Wait { branch, timeout } } => {
             let passed = client()?.ci_wait(&repo()?, branch, Duration::from_secs(*timeout))?;

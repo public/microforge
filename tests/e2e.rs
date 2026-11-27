@@ -93,6 +93,12 @@ fn refused(o: &Output, why: &str) -> String {
     err
 }
 
+/// Refused, and the error says `why`.
+fn refused_says(o: &Output, why: &str) {
+    let err = refused(o, why);
+    assert!(err.contains(why), "expected {why:?} in: {err}");
+}
+
 fn write_ci(dir: &Path, body: &str) {
     // One workflow, one job, one step running `body`.
     let p = dir.join(".mf/workflows/ci.yml");
@@ -256,16 +262,24 @@ fn backup_and_restore_keep_the_gate_state() {
     ok(&mf(&s, &agent, &["-R", "keep", "ci", "wait", "agent/mf-2-keep", "--timeout", "60"]));
     ok(&mf(&s, &owner, &["-R", "keep", "approve", "agent/mf-2-keep"]));
     let before = json(&mf(&s, &owner, &["-R", "keep", "status", "agent/mf-2-keep", "--json"]));
+    let build = tmp.path().join("build.tar.gz");
+    std::fs::write(&build, "a build").unwrap();
+    ok(&mf(&s, &owner, &["-R", "keep", "package", "upload", "builds", "v1", build.to_str().unwrap()]));
     drop(s);
 
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
     let backups = tmp.path().join("backups");
     // Run from a directory that is not a git repo, as systemd does.
-    ok(&Command::new("sh").arg(scripts.join("backup.sh")).current_dir(tmp.path()).env("MF_ROOT", &root).env("MF_BACKUP_DIR", &backups).env_remove("MF_BACKUP_DEST").output().unwrap());
+    // The off-box copy is a local directory here (rsync needs no ssh for that).
+    let dest = tmp.path().join("offbox");
+    std::fs::create_dir_all(&dest).unwrap();
+    ok(&Command::new("sh").arg(scripts.join("backup.sh")).current_dir(tmp.path()).env("MF_ROOT", &root).env("MF_BACKUP_DIR", &backups).env("MF_BACKUP_DEST", &dest).output().unwrap());
     let tarball = std::fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
+    assert!(dest.join(tarball.file_name().unwrap()).is_file());
+    assert_eq!(std::fs::read_to_string(dest.join("packages/keep/builds/v1/build.tar.gz")).unwrap(), "a build");
 
     let restored = tmp.path().join("restored");
-    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", MF).output().unwrap());
+    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).arg(dest.join("packages")).env("MF_BIN", MF).output().unwrap());
     refused(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", MF).output().unwrap(), "restoring over a non-empty root");
     assert_eq!(std::fs::read_to_string(restored.join("ci.toml")).unwrap(), std::fs::read_to_string(root.join("ci.toml")).unwrap());
 
@@ -283,6 +297,9 @@ fn backup_and_restore_keep_the_gate_state() {
     let remote2 = format!("{}/git/keep.git", s2.url.replace("http://", &format!("http://agent:{agent}@")));
     refused(&git(&work, &["push", "-q", &remote2, "HEAD:main"]), "agent push to main after restore");
     ok(&mf(&s2, &owner, &["-R", "keep", "merge", "agent/mf-2-keep"]));
+    let got = tmp.path().join("got");
+    ok(&mf(&s2, &agent, &["-R", "keep", "package", "download", "builds", "v1", "build.tar.gz", "-o", got.to_str().unwrap()]));
+    assert_eq!(std::fs::read_to_string(&got).unwrap(), "a build");
 }
 
 #[test]
@@ -742,4 +759,143 @@ fn overlays_are_writable_in_the_job_and_untouched_on_the_host() {
     assert_eq!(json(&w)["ci"]["status"], "pass", "{}", json(&w));
     assert_eq!(std::fs::read_to_string(cache.join("seed")).unwrap(), "from-host");
     assert!(!cache.join("lock").exists());
+}
+
+#[test]
+fn a_merge_runs_main_s_own_jobs_and_keeps_what_passed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "pm"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/pm.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let wf = work.join(".mf/workflows");
+    std::fs::create_dir_all(&wf).unwrap();
+    std::fs::write(wf.join("ci.yml"), "jobs:\n  test:\n    steps: [{run: echo tested}]\n").unwrap();
+    std::fs::write(wf.join("build.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    steps: [{run: 'echo build-witness: $MF_SHA'}]\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-30-x"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "x"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-30-x"]));
+    let v = json(&mf(&s, &agent, &["-R", "pm", "ci", "wait", "agent/mf-30-x", "--json"]));
+    let jobs = |v: &serde_json::Value| -> Vec<String> {
+        v["ci"]["jobs"].as_array().unwrap().iter().map(|j| format!("{}={}", j["job"].as_str().unwrap(), j["status"].as_str().unwrap())).collect()
+    };
+    assert_eq!(jobs(&v), ["ci/test=pass"], "the branch runs only what isn't filtered to main");
+    let branch_run = v["ci"]["run"].as_u64().unwrap();
+    ok(&mf(&s, &owner, &["-R", "pm", "approve", "agent/mf-30-x"]));
+    ok(&mf(&s, &owner, &["-R", "pm", "merge", "agent/mf-30-x"]));
+
+    // The merge queued main's run: build runs, test is kept from the branch's run.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let v = loop {
+        let v = json(&mf(&s, &agent, &["-R", "pm", "ci", "wait", "main", "--json"]));
+        if v["ci"]["jobs"].as_array().unwrap().len() == 2 || std::time::Instant::now() > deadline {
+            break v;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+    assert_eq!(jobs(&v), ["build/build=pass", "ci/test=pass"], "{v}");
+    let main_run = v["ci"]["run"].as_u64().unwrap();
+    assert!(main_run > branch_run);
+    assert_eq!(v["ci"]["git_ref"].as_str().or(v["ci"]["ref"].as_str()), Some("refs/heads/main"), "{v}");
+    assert_eq!(v["ci"]["jobs"][1]["run"].as_u64(), Some(branch_run), "the kept job points at its run's log");
+    let sha = v["sha"].as_str().unwrap().to_string();
+    let log = ok(&mf(&s, &agent, &["-R", "pm", "ci", "log", &main_run.to_string(), "--job", "build/build"]));
+    assert!(log.contains(&format!("build-witness: {sha}")), "{log}");
+    assert!(ok(&mf(&s, &agent, &["-R", "pm", "ci", "log", &branch_run.to_string(), "--job", "ci/test"])).contains("tested"));
+
+    // A merge that adds no job leaves the verdict alone: no new run.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-31-y"]));
+    std::fs::remove_file(wf.join("build.yml")).unwrap();
+    ok(&git(&work, &["commit", "-q", "-am", "y"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-31-y"]));
+    let v = json(&mf(&s, &agent, &["-R", "pm", "ci", "wait", "agent/mf-31-y", "--json"]));
+    let run = v["ci"]["run"].as_u64().unwrap();
+    ok(&mf(&s, &owner, &["-R", "pm", "approve", "agent/mf-31-y"]));
+    ok(&mf(&s, &owner, &["-R", "pm", "merge", "agent/mf-31-y"]));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let v = json(&mf(&s, &agent, &["-R", "pm", "ci", "wait", "main", "--json"]));
+    assert_eq!(v["ci"]["run"].as_u64(), Some(run), "{v}");
+    assert_eq!(jobs(&v), ["ci/test=pass"]);
+}
+
+#[test]
+fn packages_and_commits_for_installations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let reader = token(&root, "box", "reader");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "pk"]));
+    let work = tmp.path().join("work");
+    let remote = |tok: &str| format!("{}/git/pk.git", s.url.replace("http://", &format!("http://u:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote(&agent)]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-40-a"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "a"]));
+    let first = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "b"]));
+    let second = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-40-a"]));
+    ok(&mf(&s, &agent, &["-R", "pk", "ci", "wait", "agent/mf-40-a"]));
+
+    // Commits: unknown to main until merged; then on it, with how far behind.
+    let c = json(&mf(&s, &reader, &["-R", "pk", "--json", "commit", &first[..10]]));
+    assert_eq!((c["sha"].as_str(), c["on_main"].as_bool()), (Some(first.as_str()), Some(false)), "{c}");
+    ok(&mf(&s, &owner, &["-R", "pk", "approve", "agent/mf-40-a"]));
+    ok(&mf(&s, &owner, &["-R", "pk", "merge", "agent/mf-40-a"]));
+    let c = json(&mf(&s, &reader, &["-R", "pk", "--json", "commit", &first, "--since", &first[..8]]));
+    assert_eq!((c["on_main"].as_bool(), c["behind_main"].as_u64(), c["descends"].as_bool()), (Some(true), Some(1), Some(true)), "{c}");
+    let c = json(&mf(&s, &reader, &["-R", "pk", "--json", "commit", &first, "--since", &second]));
+    assert_eq!(c["descends"].as_bool(), Some(false), "{c}");
+    let c = json(&mf(&s, &reader, &["-R", "pk", "--json", "commit", "main"]));
+    assert_eq!((c["sha"].as_str(), c["behind_main"].as_u64()), (Some(second.as_str()), Some(0)));
+    refused_says(&mf(&s, &reader, &["-R", "pk", "commit", "main~1"]), "a commit id");
+    refused_says(&mf(&s, &reader, &["-R", "pk", "commit", &"0".repeat(40)]), "no commit");
+
+    // Packages: the owner publishes; files never change; any token reads.
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(dist.join("app.tar.gz"), vec![7u8; 300_000]).unwrap();
+    std::fs::write(dist.join("app.tar.gz.sig"), "sig").unwrap();
+    let a = dist.join("app.tar.gz");
+    let sig = dist.join("app.tar.gz.sig");
+    refused_says(&mf(&s, &agent, &["-R", "pk", "package", "upload", "builds", &first, a.to_str().unwrap()]), "only an owner");
+    ok(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", &first, a.to_str().unwrap()]));
+    refused_says(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", &first, a.to_str().unwrap()]), "files never change");
+    ok(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", &first, sig.to_str().unwrap()]));
+    ok(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", &second, a.to_str().unwrap()]));
+    refused(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", "../x", a.to_str().unwrap()]), "");
+    let versions = json(&mf(&s, &reader, &["-R", "pk", "--json", "package", "list", "builds"]));
+    let order: Vec<&str> = versions.as_array().unwrap().iter().map(|v| v["version"].as_str().unwrap()).collect();
+    assert_eq!(order, [second.as_str(), first.as_str()], "newest first");
+    let v = json(&mf(&s, &reader, &["-R", "pk", "--json", "package", "show", "builds", &first]));
+    assert_eq!(v["files"].as_array().unwrap().len(), 2);
+    assert_eq!(v["created_by"], "alex");
+    let got = tmp.path().join("got.tar.gz");
+    ok(&mf(&s, &reader, &["-R", "pk", "package", "download", "builds", &first, "app.tar.gz", "-o", got.to_str().unwrap()]));
+    assert_eq!(std::fs::read(&got).unwrap(), std::fs::read(&a).unwrap());
+    refused_says(&mf(&s, &reader, &["-R", "pk", "package", "download", "builds", &first, "nope"]), "no file nope");
+
+    // A reader reads and fetches, nothing else.
+    refused_says(&mf(&s, &reader, &["-R", "pk", "package", "delete", "builds", &second]), "may only read");
+    refused_says(&mf(&s, &reader, &["-R", "pk", "review", "request", "agent/mf-40-a"]), "may only read");
+    let rclone = tmp.path().join("rclone");
+    ok(&Command::new("git").args(["clone", "-q", &remote(&reader)]).arg(&rclone).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&git(&rclone, &["checkout", "-q", "-b", "agent/mf-41-r"]));
+    let push = git(&rclone, &["push", "-q", "origin", "agent/mf-41-r"]);
+    assert!(!push.status.success());
+
+    // The owner deletes a whole version.
+    ok(&mf(&s, &owner, &["-R", "pk", "package", "delete", "builds", &second]));
+    refused_says(&mf(&s, &reader, &["-R", "pk", "package", "show", "builds", &second]), "no version");
+    let pk = json(&mf(&s, &reader, &["-R", "pk", "--json", "package", "list"]));
+    assert_eq!(pk[0]["versions"], 1, "{pk}");
 }

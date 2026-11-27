@@ -48,6 +48,10 @@ pub struct JobResult {
     pub duration_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// The run whose log this job's is in, when it isn't the note's run: a
+    /// job that passed in an earlier run of the commit and was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
 }
 
 /// One review of one commit. A commit's note holds a list of these.
@@ -114,7 +118,7 @@ pub struct Forge {
     pub root: Root,
     /// Serialises the server's own writes (notes, main). Pushes are guarded
     /// by git's ref locking; this covers read-check-write sequences.
-    write: Mutex<()>,
+    pub(crate) write: Mutex<()>,
 }
 
 fn require_owner(p: &Principal, what: &str) -> Result<()> {
@@ -330,9 +334,53 @@ impl Forge {
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
+        // Main's own jobs (a build filtered to main) run now; jobs that already
+        // passed for this commit are not run again.
+        let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.user.clone() };
+        if let Err(e) = crate::hooks::spool_job(&self.root.spool_dir(), &job) {
+            eprintln!("mf merge: queueing main's run: {e:#}");
+        }
         let issue = issue_of(&full);
         let next = issue.as_ref().map(|i| format!("bd close {i}"));
         Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "next": next, "merged": sha, "previous_main": main }))
+    }
+
+    /// A commit as an installation asks about it: its full id, whether it is
+    /// on main (main's head or an ancestor) and how many commits behind main's
+    /// head, and, with `since`, whether it descends from (or is) that commit.
+    pub fn commit(&self, repo_name: &str, rev: &str, since: Option<&str>) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let hex = |s: &str| (4..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit());
+        let lookup = |s: &str| -> Result<Option<String>> {
+            if s == "main" {
+                return Ok(git::resolve(&repo, MAIN)?);
+            }
+            if !hex(s) {
+                return Err(Error::BadRequest(format!("{s:?}: a commit id (4 to 40 hex digits) or main")));
+            }
+            Ok(git::resolve(&repo, &s.to_ascii_lowercase())?)
+        };
+        let sha = lookup(rev)?.ok_or_else(|| Error::NotFound(format!("no commit {rev} (unknown or ambiguous)")))?;
+        let main = git::resolve(&repo, MAIN)?;
+        let on_main = match &main {
+            Some(m) => git::is_ancestor(&repo, &sha, m)?,
+            None => false,
+        };
+        let behind = match (&main, on_main) {
+            (Some(m), true) => Some(git::count_between(&repo, &sha, m)?),
+            _ => None,
+        };
+        let descends = match since {
+            None => None,
+            Some(b) => Some(match lookup(b)? {
+                Some(base) => git::is_ancestor(&repo, &base, &sha)?,
+                None => false,
+            }),
+        };
+        Ok(json!({
+            "repo": repo_name, "sha": sha, "main": main, "on_main": on_main,
+            "behind_main": behind, "since": since, "descends": descends,
+        }))
     }
 
     /// The newest review on the branch: on its head, or on an earlier commit
