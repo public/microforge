@@ -88,6 +88,9 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
 
 - `mf status <branch>`: CI, verdict, whether it is merged, whether it can
   merge and why not (`--json` has `merged`).
-- `mf queue`: every open branch and who it waits on.
+- `mf queue`: every open branch and who it waits on ("no CI yet": a branch
+  CI never ran on, such as an imported one; `mf ci run <branch>` starts it on
+  your `agent/*` branches, and reruns a head whose run failed for a reason
+  outside the commit).
 - `mf review show <branch>`: the newest review and its comments, even after
   you pushed fixes on top.

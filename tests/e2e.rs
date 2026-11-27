@@ -643,12 +643,21 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     ok(&git(&src, &["commit", "-q", "-am", "two"]));
     ok(&git(&src, &["branch", "feature/keep"]));
     ok(&git(&src, &["branch", "feature/skip"]));
+    // Two branches with work of their own, which CI never saw.
+    for b in ["agent/mf-14-old", "feature/other"] {
+        ok(&git(&src, &["checkout", "-q", "-b", b, "main"]));
+        write_ci(&src, "echo ok");
+        ok(&git(&src, &["add", "-A"]));
+        ok(&git(&src, &["commit", "-q", "-m", b]));
+    }
+    ok(&git(&src, &["checkout", "-q", "main"]));
     let main = ok(&git(&src, &["rev-parse", "main"])).trim().to_string();
     let from = src.to_str().unwrap();
 
     refused(&mf(&s, &agent, &["repo", "import", "proj", "--from", from]), "agent importing");
     refused(&mf(&s, &owner, &["repo", "import", "proj", "--from", "ext::sh -c touch% /tmp/pwned"]), "ext:: transport");
-    let v = json(&mf(&s, &owner, &["repo", "import", "proj", "--from", from, "--branch", "feature/keep", "--json"]));
+    let import = ["repo", "import", "proj", "--from", from, "--branch", "feature/keep", "--branch", "agent/mf-14-old", "--branch", "feature/other"];
+    let v = json(&mf(&s, &owner, &[&import[..], &["--json"]].concat()));
     assert_eq!(v["main"], main.as_str());
     assert_eq!(v["tags"], 1);
     let branches = v["branches"].to_string();
@@ -665,6 +674,31 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     refused(&git(&work, &["push", "-q", "origin", "HEAD:main"]), "push to imported main");
     refused(&git(&work, &["push", "-q", "origin", "HEAD:refs/tags/v2"]), "push a tag to the imported repo");
     ok(&git(&work, &["push", "-q", "origin", "HEAD:agent/mf-13-after-import"]));
+
+    // Imported branches never had CI: the queue says so, not that CI is running.
+    let a = |args: &[&str]| mf(&s, &agent, &[&["-R", "proj"], args].concat());
+    let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "proj"], args].concat());
+    let waiting = |b: &str| {
+        let q = json(&a(&["queue", "--json"]));
+        let i = q.as_array().unwrap().iter().find(|i| i["ref"] == format!("refs/heads/{b}")).cloned().unwrap();
+        (i["waiting_on"].as_str().unwrap().to_string(), i["why"].as_str().unwrap().to_string())
+    };
+    assert_eq!(waiting("agent/mf-14-old").0, "run");
+    assert!(waiting("feature/other").1.starts_with("no CI yet"));
+    let human = ok(&o(&["queue"]));
+    assert!(human.contains("No CI yet:") && human.contains("proj/feature/other"), "{human}");
+
+    // `mf ci run` starts it: an agent on agent/* branches only, the owner on any.
+    refused(&a(&["ci", "run", "feature/other"]), "an agent running CI on a branch it can't push");
+    refused(&a(&["ci", "run", "agent/mf-404-none"]), "CI on a branch that doesn't exist");
+    assert!(ok(&a(&["ci", "run", "agent/mf-14-old"])).contains("CI queued"));
+    ok(&a(&["ci", "wait", "agent/mf-14-old", "--timeout", "60"]));
+    assert_eq!(waiting("agent/mf-14-old").0, "agent", "green, not yet requested");
+    ok(&o(&["ci", "run", "feature/other"]));
+    ok(&a(&["ci", "wait", "feature/other", "--timeout", "60"]));
+    // A rerun of a passed head keeps its jobs and stays green.
+    ok(&a(&["ci", "run", "agent/mf-14-old"]));
+    ok(&a(&["ci", "wait", "agent/mf-14-old", "--timeout", "60"]));
 }
 
 #[test]

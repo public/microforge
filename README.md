@@ -27,11 +27,12 @@ mf whoami                                  # e.g. "alex (agent)": who your token
 git push origin agent/mf-1-fix-thing       # queues CI
 mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>
+mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imported), or a rerun
 mf review request agent/mf-1-fix-thing     # ready for review (needs green CI)
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
 
 # as the owner:
-mf queue                                   # what needs you, what waits on CI or agents
+mf queue                                   # what needs you, what waits on CI or agents, what has no CI yet
 mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"
 mf approve agent/mf-1-fix-thing            # or: mf review approve <branch> -m "..."

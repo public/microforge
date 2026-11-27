@@ -175,6 +175,9 @@ enum CiCmd {
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
+    /// Run CI on the branch's head: one that never had it (an imported
+    /// branch), or a rerun. Jobs that passed are kept. Agents: agent/* only.
+    Run { branch: String },
     /// Print a run's log (every job's, or --job <workflow>/<job>).
     Log {
         run: u64,
@@ -282,6 +285,7 @@ fn run(cli: Cli) -> Result<i32> {
             let passed = client()?.ci_wait(&repo()?, branch, Duration::from_secs(*timeout))?;
             return Ok(if passed { 0 } else { 1 });
         }
+        Cmd::Ci { cmd: CiCmd::Run { branch } } => client()?.ci_run(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,

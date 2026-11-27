@@ -432,6 +432,7 @@ impl Forge {
             None => self.repo_list()?,
         };
         let mut items = vec![];
+        let spooled = self.spooled()?;
         for name in repos {
             let repo = self.repo(&name)?;
             let main = git::resolve(&repo, MAIN)?;
@@ -451,7 +452,10 @@ impl Forge {
                 let reasons = gate_reasons(&repo, &sha, ci.as_ref(), &reviews, main.as_deref())?;
                 let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
                 let (waiting_on, why) = match ci_status.as_deref() {
-                    None | Some("queued") | Some("running") => ("ci", "CI has not finished"),
+                    None if spooled.contains(&(name.clone(), sha.clone())) => ("ci", "CI queued"),
+                    // Never built: a branch that came in by import, or a push before CI saw it.
+                    None => ("run", "no CI yet: mf ci run starts it"),
+                    Some("queued") | Some("running") => ("ci", "CI has not finished"),
                     Some("fail") | Some("error") => ("agent", "fix CI"),
                     _ if verdict.as_deref() == Some("changes") => ("agent", "address requested changes"),
                     _ if reasons.is_empty() => ("merge", "approved and green: ready to merge"),
@@ -473,6 +477,42 @@ impl Forge {
             }
         }
         Ok(json!(items))
+    }
+
+    /// The (repo, sha) of every CI job waiting in the spool, which has no CI
+    /// note until the worker reaches it.
+    fn spooled(&self) -> Result<std::collections::HashSet<(String, String)>> {
+        let mut out = std::collections::HashSet::new();
+        let Ok(rd) = std::fs::read_dir(self.root.spool_dir()) else { return Ok(out) };
+        for e in rd.flatten() {
+            let job = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<crate::hooks::Job>(&b).ok());
+            if let Some(job) = job {
+                out.insert((job.repo, job.sha));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run CI on a branch's head: a branch that never had CI (one that came in
+    /// by import), or a head whose run failed for a reason outside the commit.
+    /// Jobs that passed before are kept, as on any run. An agent may start it
+    /// only on the branches it may push, `agent/*`.
+    pub fn ci_run(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let (full, sha) = self.head(&repo, branch)?;
+        if p.role != Role::Owner && !full.starts_with("refs/heads/agent/") {
+            return Err(Error::Forbidden("an agent may run CI only on agent/* branches".into()));
+        }
+        let _g = self.write.lock().unwrap();
+        let busy = match self.ci_note(&repo, &sha)? {
+            Some(n) if n.sha == sha && (n.status == "queued" || n.status == "running") => true,
+            _ => self.spooled()?.contains(&(repo_name.to_string(), sha.clone())),
+        };
+        if !busy {
+            let job = crate::hooks::Job { repo: repo_name.into(), git_ref: full.clone(), sha: sha.clone(), pushed_by: p.user.clone() };
+            crate::hooks::spool_job(&self.root.spool_dir(), &job)?;
+        }
+        Ok(json!({ "ref": full, "sha": sha, "queued": !busy, "already": busy }))
     }
 
     /// Say the branch head is ready for review. Only a commit whose CI

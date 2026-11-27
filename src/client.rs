@@ -399,13 +399,19 @@ impl Client {
                 ("merge", "Ready to merge"),
                 ("ci", "Waiting on CI"),
                 ("agent", "Waiting on the agent"),
+                ("run", "No CI yet"),
             ] {
                 let group: Vec<_> = items.iter().filter(|i| i["waiting_on"] == key).collect();
                 if group.is_empty() {
                     continue;
                 }
                 out.push(format!("{title}:"));
-                for i in group {
+                // Branches that never had CI can be many (an import's): show a few.
+                let show = if key == "run" { 10 } else { group.len() };
+                if group.len() > show {
+                    out.push(format!("  ({} branches; the first {show}, all with --json)", group.len()));
+                }
+                for i in group.into_iter().take(show) {
                     let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
                     let sha = i["sha"].as_str().unwrap_or("");
                     out.push(format!(
@@ -500,6 +506,16 @@ impl Client {
                 return Ok(false);
             }
         }
+    }
+
+    pub fn ci_run(&self, repo: &str, branch: &str) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/ci/run", enc(repo)), json!({ "ref": branch }))?;
+        self.print(&v, |v| {
+            let sha = v["sha"].as_str().unwrap_or("");
+            let state = if v["already"] == true { "already queued or running" } else { "CI queued" };
+            format!("{} at {}: {state} (mf ci wait {branch})", v["ref"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
+        });
+        Ok(())
     }
 
     pub fn request_review(&self, repo: &str, branch: &str) -> Result<()> {
