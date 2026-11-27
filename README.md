@@ -27,8 +27,12 @@ mf ci log <run>
 
 # as the owner:
 mf status agent/mf-1-fix-thing             # what the gate says, and why
-mf approve agent/mf-1-fix-thing
+mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"
+mf approve agent/mf-1-fix-thing            # or: mf review approve <branch> -m "..."
 mf merge agent/mf-1-fix-thing              # fast-forwards main
+
+# the agent reads the newest review, even after pushing fixes:
+mf review show agent/mf-1-fix-thing
 ```
 
 Every client command takes `--json`.
@@ -51,6 +55,7 @@ git config --global credential.http://127.0.0.1:8470.helper \
 
 - No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`.
 - `mf merge` moves `main` only to a commit with a `pass` CI note and an owner approval of that exact SHA.
+  Each owner's latest verdict counts: approving and then requesting changes blocks the merge.
 - CI runs `.ci/run` from the commit in a fresh checkout under bubblewrap:
   no network, no home directory, no data root. The worker writes the
   verdict to `refs/notes/ci`. `MF_ROOT/ci.toml` sets the timeout, the

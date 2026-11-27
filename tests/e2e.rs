@@ -287,3 +287,58 @@ fn backup_and_restore_keep_the_gate_state() {
     refused(&git(&work, &["push", "-q", &remote2, "HEAD:main"]), "agent push to main after restore");
     ok(&mf(&s2, &owner, &["-R", "keep", "merge", "agent/mf-2-keep"]));
 }
+
+#[test]
+fn a_review_round_with_requested_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "rev"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/rev.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "echo ok");
+    std::fs::write(work.join("lib.txt"), "v1\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-3-rev"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "v1"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-3-rev"]));
+    let b = "agent/mf-3-rev";
+    ok(&mf(&s, &agent, &["-R", "rev", "ci", "wait", b, "--timeout", "60"]));
+    assert!(json(&mf(&s, &agent, &["-R", "rev", "review", "show", b, "--json"]))["review"].is_null());
+
+    // Agents cannot review; changes need comments.
+    refused(&mf(&s, &agent, &["-R", "rev", "review", "changes", b, "-m", "nope"]), "agent reviewing");
+    refused(&mf(&s, &owner, &["-R", "rev", "review", "changes", b, "-m", "  "]), "changes without comments");
+
+    // Approve, then change your mind: the latest verdict counts.
+    ok(&mf(&s, &owner, &["-R", "rev", "approve", b]));
+    let comments = "1. lib.txt:1 — say v2\n2. add a changelog line";
+    ok(&mf(&s, &owner, &["-R", "rev", "review", "changes", b, "-m", comments]));
+    let st = json(&mf(&s, &owner, &["-R", "rev", "status", b, "--json"]));
+    assert_eq!(st["approved"], false);
+    assert_eq!(st["verdict"], "changes");
+    let err = refused(&mf(&s, &owner, &["-R", "rev", "merge", b]), "merging with changes requested");
+    assert!(err.contains("changes requested"), "{err}");
+
+    // The agent reads the comments, pushes a fix, and can still read them.
+    let shown = json(&mf(&s, &agent, &["-R", "rev", "review", "show", b, "--json"]));
+    assert_eq!(shown["review"]["comments"], comments);
+    assert_eq!(shown["for_head"], true);
+    std::fs::write(work.join("lib.txt"), "v2\n").unwrap();
+    ok(&git(&work, &["commit", "-q", "-am", "v2"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    let shown = json(&mf(&s, &agent, &["-R", "rev", "review", "show", b, "--json"]));
+    assert_eq!(shown["for_head"], false);
+    assert_eq!(shown["commits_since"], 1);
+    assert_eq!(shown["review"]["verdict"], "changes");
+    assert!(ok(&mf(&s, &agent, &["-R", "rev", "review", "show", b])).contains("say v2"));
+
+    // The new commit needs its own approval; with it, the merge lands.
+    ok(&mf(&s, &agent, &["-R", "rev", "ci", "wait", b, "--timeout", "60"]));
+    refused(&mf(&s, &owner, &["-R", "rev", "merge", b]), "merging the unreviewed fix");
+    ok(&mf(&s, &owner, &["-R", "rev", "review", "approve", b, "-m", "thanks"]));
+    ok(&mf(&s, &owner, &["-R", "rev", "merge", b]));
+}

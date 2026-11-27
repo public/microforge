@@ -55,8 +55,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: CiCmd,
     },
-    /// Approve a branch's head commit (owner).
+    /// Approve a branch's head commit (owner). Same as `mf review approve`.
     Approve { branch: String },
+    /// Review verdicts and comments.
+    Review {
+        #[command(subcommand)]
+        cmd: ReviewCmd,
+    },
     /// Fast-forward main to a branch, if the gate allows it (owner).
     Merge { branch: String },
     /// Git credential helper: answers git's `get` with your token, so no
@@ -97,6 +102,28 @@ enum TokenCmd {
 enum RepoCmd {
     List,
     Create { name: String },
+}
+
+#[derive(Subcommand)]
+enum ReviewCmd {
+    /// Approve the branch's head commit (owner).
+    Approve {
+        branch: String,
+        /// Optional note.
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Request changes on the head commit (owner). Comments from -m, -F or stdin.
+    Changes {
+        branch: String,
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Read comments from a file ("-" for stdin).
+        #[arg(short = 'F', long)]
+        file: Option<PathBuf>,
+    },
+    /// The newest review on the branch, with its comments (what agents read).
+    Show { branch: String },
 }
 
 #[derive(Subcommand)]
@@ -182,6 +209,20 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Log { run, tail } } => client()?.ci_log(&repo()?, *run, *tail)?,
         Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
+        Cmd::Review { cmd: ReviewCmd::Approve { branch, message } } => {
+            client()?.review(&repo()?, branch, "approve", message.clone())?
+        }
+        Cmd::Review { cmd: ReviewCmd::Changes { branch, message, file } } => {
+            let comments = match (message, file) {
+                (Some(m), None) => m.clone(),
+                (None, Some(f)) if f.as_os_str() == "-" => std::io::read_to_string(std::io::stdin())?,
+                (None, Some(f)) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+                (None, None) => bail!("give comments with -m TEXT or -F FILE"),
+                (Some(_), Some(_)) => bail!("use -m or -F, not both"),
+            };
+            client()?.review(&repo()?, branch, "changes", Some(comments))?
+        }
+        Cmd::Review { cmd: ReviewCmd::Show { branch } } => client()?.review_show(&repo()?, branch)?,
         Cmd::Hook { cmd: HookCmd::Update { refname, .. } } => return Ok(hooks::run_update(refname)),
         Cmd::Hook { cmd: HookCmd::PostReceive } => hooks::run_post_receive()?,
         Cmd::Hook { cmd: HookCmd::Install { path } } => hooks::install(path)?,

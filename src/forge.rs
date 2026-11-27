@@ -34,12 +34,15 @@ pub struct CiNote {
 /// One review of one commit. A commit's note holds a list of these.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Review {
-    /// approve (the only verdict in the micro version)
+    /// approve | changes
     pub verdict: String,
     pub actor: String,
     pub role: Role,
     pub sha: String,
     pub at: String,
+    /// Markdown, typically numbered points citing file:line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comments: Option<String>,
 }
 
 #[derive(Debug)]
@@ -160,24 +163,46 @@ impl Forge {
             "main": main,
             "ci": ci,
             "reviews": reviews,
-            "approved": reviews.iter().any(counts_as_approval),
+            "approved": approved(&reviews, &sha),
+            "verdict": owner_verdict(&reviews, &sha),
             "mergeable": reasons.is_empty(),
             "reasons": reasons,
         }))
     }
 
     pub fn approve(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
-        require_owner(p, "approve")?;
+        self.review(p, repo_name, branch, "approve", None)
+    }
+
+    /// Record a verdict on the branch's head commit. The latest verdict from
+    /// each reviewer is the one that counts.
+    pub fn review(
+        &self,
+        p: &Principal,
+        repo_name: &str,
+        branch: &str,
+        verdict: &str,
+        comments: Option<String>,
+    ) -> Result<Value> {
+        require_owner(p, "review")?;
+        if !matches!(verdict, "approve" | "changes") {
+            return Err(Error::BadRequest("verdict must be approve or changes".into()));
+        }
+        let comments = comments.filter(|c| !c.trim().is_empty());
+        if verdict == "changes" && comments.is_none() {
+            return Err(Error::BadRequest("say what to change: changes need comments".into()));
+        }
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         let _g = self.write.lock().unwrap();
         let mut reviews = self.reviews(&repo, &sha)?;
         let review = Review {
-            verdict: "approve".into(),
+            verdict: verdict.into(),
             actor: p.user.clone(),
             role: p.role,
             sha: sha.clone(),
             at: now(),
+            comments,
         };
         reviews.push(review.clone());
         git::note_write(&repo, REVIEW_NOTES, &sha, &serde_json::to_string(&reviews).unwrap())?;
@@ -207,15 +232,53 @@ impl Forge {
         Ok(json!({ "repo": repo_name, "ref": full, "merged": sha, "previous_main": main }))
     }
 
+    /// The newest review on the branch: on its head, or on an earlier commit
+    /// since main (what an agent reads after pushing fixes).
+    pub fn review_show(&self, repo_name: &str, branch: &str) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let (full, head) = self.head(&repo, branch)?;
+        let main = git::resolve(&repo, MAIN)?;
+        let commits = git::rev_list(&repo, &head, main.as_deref(), 500)?;
+        for (i, sha) in commits.iter().enumerate() {
+            let reviews = self.reviews(&repo, sha)?;
+            if let Some(latest) = reviews.last() {
+                return Ok(json!({
+                    "repo": repo_name, "ref": full, "head": head,
+                    "reviewed": sha, "for_head": i == 0, "commits_since": i,
+                    "review": latest,
+                }));
+            }
+        }
+        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null }))
+    }
+
     pub fn log_path(&self, repo_name: &str, run: u64) -> Result<PathBuf> {
         self.repo(repo_name)?;
         Ok(self.root.logs_dir().join(repo_name).join(format!("{run}.log")))
     }
 }
 
-/// A human approval: an owner approving. Agents can never approve.
-fn counts_as_approval(r: &Review) -> bool {
-    r.verdict == "approve" && r.role == Role::Owner
+/// Each owner's latest verdict on `sha`, oldest reviewer first.
+/// Agents' entries never count.
+fn owner_verdicts<'a>(reviews: &'a [Review], sha: &str) -> Vec<&'a Review> {
+    let mut latest: Vec<&Review> = vec![];
+    for r in reviews.iter().filter(|r| r.role == Role::Owner && r.sha == sha) {
+        latest.retain(|x| x.actor != r.actor);
+        latest.push(r);
+    }
+    latest
+}
+
+/// The latest owner verdict on `sha`, if any.
+fn owner_verdict(reviews: &[Review], sha: &str) -> Option<String> {
+    owner_verdicts(reviews, sha).last().map(|r| r.verdict.clone())
+}
+
+/// A human approval: some owner's latest verdict is approve, and no owner's
+/// latest verdict asks for changes.
+fn approved(reviews: &[Review], sha: &str) -> bool {
+    let v = owner_verdicts(reviews, sha);
+    v.iter().any(|r| r.verdict == "approve") && !v.iter().any(|r| r.verdict == "changes")
 }
 
 /// Why main may not move to `sha`. Empty means it may.
@@ -232,7 +295,9 @@ fn gate_reasons(
         Some(n) if n.status == "pass" && n.sha == sha => {}
         Some(n) => reasons.push(format!("CI is {} (run {})", n.status, n.run)),
     }
-    if !reviews.iter().any(|r| counts_as_approval(r) && r.sha == sha) {
+    if owner_verdicts(reviews, sha).iter().any(|r| r.verdict == "changes") {
+        reasons.push("changes requested on this commit".to_string());
+    } else if !approved(reviews, sha) {
         reasons.push("this commit has no owner approval".to_string());
     }
     if let Some(m) = main {
@@ -243,4 +308,29 @@ fn gate_reasons(
         }
     }
     Ok(reasons)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(actor: &str, role: Role, verdict: &str) -> Review {
+        Review { verdict: verdict.into(), actor: actor.into(), role, sha: "s".into(), at: String::new(), comments: None }
+    }
+
+    #[test]
+    fn latest_verdict_per_owner_counts() {
+        let o = Role::Owner;
+        assert!(approved(&[r("alex", o, "approve")], "s"));
+        assert!(!approved(&[r("alex", o, "approve"), r("alex", o, "changes")], "s"));
+        assert!(approved(&[r("alex", o, "changes"), r("alex", o, "approve")], "s"));
+        assert!(!approved(&[r("alex", o, "approve"), r("sam", o, "changes")], "s"));
+        assert!(!approved(&[r("alex", o, "approve")], "other-sha"));
+    }
+
+    #[test]
+    fn agents_never_approve() {
+        assert!(!approved(&[r("bot", Role::Agent, "approve")], "s"));
+        assert_eq!(owner_verdict(&[r("bot", Role::Agent, "changes")], "s"), None);
+    }
 }

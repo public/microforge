@@ -186,6 +186,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 Err(_) => return Err(Error::NotFound(format!("no log for run {run}"))),
             }
         }
+        (Get, ["api", "repos", r, "review"]) => json_resp(200, &forge.review_show(r, &need(body, query, "ref")?)?),
+        (Post, ["api", "repos", r, "review"]) => {
+            let comments = body.get("comments").and_then(Value::as_str).map(str::to_string);
+            json_resp(200, &forge.review(p, r, &need(body, query, "ref")?, &need(body, query, "verdict")?, comments)?)
+        }
         (Post, ["api", "repos", r, "approve"]) => json_resp(200, &forge.approve(p, r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "merge"]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),
         _ => return Err(Error::NotFound(format!("no route {method} {path}"))),

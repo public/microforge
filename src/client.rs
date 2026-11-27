@@ -182,6 +182,47 @@ impl Client {
         Ok(())
     }
 
+    pub fn review(&self, repo: &str, branch: &str, verdict: &str, comments: Option<String>) -> Result<()> {
+        let v = self.post(
+            &format!("/api/repos/{}/review", enc(repo)),
+            json!({ "ref": branch, "verdict": verdict, "comments": comments }),
+        )?;
+        self.print(&v, |v| {
+            let what = if verdict == "approve" { "approved" } else { "requested changes on" };
+            format!("{what} {} at {}", v["ref"].as_str().unwrap_or(""), v["sha"].as_str().unwrap_or(""))
+        });
+        Ok(())
+    }
+
+    pub fn review_show(&self, repo: &str, branch: &str) -> Result<()> {
+        let v = self.get(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)))?;
+        self.print(&v, |v| {
+            let r = &v["review"];
+            if r.is_null() {
+                return format!("{}: no review yet", v["ref"].as_str().unwrap_or(""));
+            }
+            let sha = v["reviewed"].as_str().unwrap_or("");
+            let verdict = if r["verdict"] == "approve" { "approved" } else { "changes requested" };
+            let when = match v["commits_since"].as_u64() {
+                Some(0) => "on the head commit".to_string(),
+                Some(n) => format!("{n} commit(s) before the head"),
+                None => String::new(),
+            };
+            let mut s = format!(
+                "{verdict} by {} on {} ({when}, {})",
+                r["actor"].as_str().unwrap_or("?"),
+                &sha[..12.min(sha.len())],
+                r["at"].as_str().unwrap_or("")
+            );
+            if let Some(c) = r["comments"].as_str() {
+                s.push_str("\n\n");
+                s.push_str(c.trim_end());
+            }
+            s
+        });
+        Ok(())
+    }
+
     pub fn merge(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/merge", enc(repo)), json!({ "ref": branch }))?;
         self.print(&v, |v| format!("main is now {}", v["merged"].as_str().unwrap_or("")));

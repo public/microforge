@@ -113,3 +113,14 @@ pub fn note_write(repo: &Path, notes_ref: &str, sha: &str, body: &str) -> Result
     }
     Ok(())
 }
+
+/// Commits reachable from `head` but not from `exclude`, newest first.
+pub fn rev_list(repo: &Path, head: &str, exclude: Option<&str>, max: usize) -> Result<Vec<String>> {
+    let mut c = git(repo);
+    c.args(["rev-list", &format!("--max-count={max}"), head]);
+    if let Some(x) = exclude {
+        c.arg(format!("^{x}"));
+    }
+    c.arg("--");
+    Ok(run(c)?.lines().map(str::to_string).collect())
+}
