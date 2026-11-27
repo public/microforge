@@ -2,6 +2,7 @@
 # microforge's CI. Runs offline in the sandbox: the server's ci.toml provides
 # the Rust toolchain on PATH and the crate cache at $CARGO_HOME/registry.
 set -eu
+for f in .ci/run deploy/*.sh; do sh -n "$f"; done
 cargo --version
 cargo build --offline --locked
 cargo test --offline --locked

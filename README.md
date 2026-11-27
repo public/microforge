@@ -53,8 +53,15 @@ git config --global credential.http://127.0.0.1:8470.helper \
 - `mf merge` moves `main` only to a commit with a `pass` CI note and an owner approval of that exact SHA.
 - CI runs `.ci/run` from the commit in a fresh checkout under bubblewrap:
   no network, no home directory, no data root. The worker writes the
-  verdict to `refs/notes/ci`. `MF_CI_TIMEOUT` (seconds, default 1800) and
-  `MF_CI_BIND` (colon-separated read-only paths, e.g. a toolchain) tune it.
+  verdict to `refs/notes/ci`. `MF_ROOT/ci.toml` sets the timeout, the
+  read-only paths a job sees (e.g. a toolchain) and its environment; see
+  `deploy/ci.toml.example`.
+
+## Deploy (home1)
+
+`deploy/mf.service` is the systemd user unit. `deploy/deploy.sh` builds
+`main` from the forge (only if its CI passed), installs it, restarts the
+service, and rolls back if it doesn't come back healthy.
 
 ## Not yet
 
