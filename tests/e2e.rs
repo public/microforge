@@ -341,4 +341,8 @@ fn a_review_round_with_requested_changes() {
     refused(&mf(&s, &owner, &["-R", "rev", "merge", b]), "merging the unreviewed fix");
     ok(&mf(&s, &owner, &["-R", "rev", "review", "approve", b, "-m", "thanks"]));
     ok(&mf(&s, &owner, &["-R", "rev", "merge", b]));
+    // After the merge, the branch still shows its final review.
+    let shown = json(&mf(&s, &agent, &["-R", "rev", "review", "show", b, "--json"]));
+    assert_eq!(shown["review"]["verdict"], "approve");
+    assert_eq!(shown["review"]["comments"], "thanks");
 }

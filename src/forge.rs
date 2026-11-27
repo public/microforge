@@ -238,7 +238,11 @@ impl Forge {
         let repo = self.repo(repo_name)?;
         let (full, head) = self.head(&repo, branch)?;
         let main = git::resolve(&repo, MAIN)?;
-        let commits = git::rev_list(&repo, &head, main.as_deref(), 500)?;
+        let mut commits = git::rev_list(&repo, &head, main.as_deref(), 500)?;
+        // A merged branch has no commits beyond main; its head still has its reviews.
+        if commits.first() != Some(&head) {
+            commits.insert(0, head.clone());
+        }
         for (i, sha) in commits.iter().enumerate() {
             let reviews = self.reviews(&repo, sha)?;
             if let Some(latest) = reviews.last() {
