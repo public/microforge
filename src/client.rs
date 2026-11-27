@@ -197,7 +197,15 @@ impl Client {
 
     pub fn whoami(&self) -> Result<()> {
         let v = self.get("/api/whoami")?;
-        self.print(&v, |v| format!("{} ({})", v["user"].as_str().unwrap_or("?"), v["role"].as_str().unwrap_or("?")));
+        self.print(&v, |v| {
+            let role = v["role"].as_str().unwrap_or("?");
+            let may = match role {
+                "owner" => "may push branches, request review, review, merge and create repos",
+                "agent" => "may push agent/* branches and request review (not approve, merge or create repos)",
+                _ => "unknown role",
+            };
+            format!("{} ({role})\n{may}", v["user"].as_str().unwrap_or("?"))
+        });
         Ok(())
     }
 

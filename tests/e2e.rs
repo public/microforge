@@ -395,8 +395,12 @@ fn whoami_names_the_person_and_role() {
     let owner = token(&root, "alex", "owner");
     let agent = token(&root, "alex", "agent");
     let s = start(&root);
-    assert_eq!(ok(&mf(&s, &agent, &["whoami"])).trim(), "alex (agent)");
-    assert_eq!(ok(&mf(&s, &owner, &["whoami"])).trim(), "alex (owner)");
+    let a = ok(&mf(&s, &agent, &["whoami"]));
+    assert_eq!(a.lines().next(), Some("alex (agent)"), "{a}");
+    assert!(a.contains("agent/*") && a.contains("request review") && a.contains("not approve, merge"), "{a}");
+    let o = ok(&mf(&s, &owner, &["whoami"]));
+    assert_eq!(o.lines().next(), Some("alex (owner)"), "{o}");
+    assert!(o.contains("review, merge and create repos"), "{o}");
     let v = json(&mf(&s, &agent, &["whoami", "--json"]));
     assert_eq!(v, serde_json::json!({ "user": "alex", "role": "agent" }));
     refused(&mf(&s, "mf_wrong", &["whoami"]), "whoami with a bad token");
