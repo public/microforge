@@ -187,6 +187,9 @@ impl Forge {
 
     pub fn repo_create(&self, p: &Principal, name: &str) -> Result<Value> {
         require_owner(p, "create repos")?;
+        if !p.may_use(name) {
+            return Err(Error::Forbidden(format!("this token may not use the repo {name:?}")));
+        }
         let path = self.root.repo_path(name).map_err(|e| Error::BadRequest(e.to_string()))?;
         if path.exists() {
             return Err(Error::BadRequest(format!("repo {name:?} already exists")));
@@ -204,6 +207,9 @@ impl Forge {
     /// from then on the gate applies.
     pub fn repo_import(&self, p: &Principal, name: &str, from: &str, branches: &[String]) -> Result<Value> {
         require_owner(p, "import repos")?;
+        if !p.may_use(name) {
+            return Err(Error::Forbidden(format!("this token may not use the repo {name:?}")));
+        }
         let path = self.root.repo_path(name).map_err(|e| Error::BadRequest(e.to_string()))?;
         if path.exists() {
             return Err(Error::BadRequest(format!("repo {name:?} already exists: import is for new repos")));

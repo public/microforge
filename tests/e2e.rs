@@ -416,7 +416,9 @@ fn whoami_names_the_person_and_role() {
     assert_eq!(o.lines().next(), Some("alex (owner)"), "{o}");
     assert!(o.contains("review, merge and create repos"), "{o}");
     let v = json(&mf(&s, &agent, &["whoami", "--json"]));
-    assert_eq!(v, serde_json::json!({ "user": "alex", "role": "agent" }));
+    assert_eq!((v["user"].as_str(), v["role"].as_str()), (Some("alex"), Some("agent")));
+    assert!(v["expires"].is_string() && v.get("repos").is_none(), "agent tokens expire by default, every repo: {v}");
+    assert!(a.contains("expires "), "{a}");
     refused(&mf(&s, "mf_wrong", &["whoami"]), "whoami with a bad token");
 }
 
@@ -1118,4 +1120,54 @@ fn the_audit_log_records_decisions_and_shows_tampering() {
     std::fs::write(&tlog, tl.replacen("\"role\":\"agent\"", "\"role\":\"owner\"", 1)).unwrap();
     ok(&Command::new(MF).args(["audit", "verify", "--file"]).arg(&tlog).output().unwrap());
     refused(&Command::new(MF).args(["audit", "verify", "--file"]).arg(&tlog).args(["--expect", &head]).output().unwrap(), "an edited last line");
+}
+
+#[test]
+fn tokens_limited_to_repos_expire_and_can_be_revoked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let add = |args: &[&str]| Command::new(MF).args(["token", "add"]).args(args).arg("--root").arg(&root).output().unwrap();
+    let scoped = ok(&add(&["--user", "alex", "--role", "agent", "--repos", "a", "--expires", "2h"])).trim().to_string();
+    refused(&add(&["--user", "alex", "--role", "agent", "--expires", "2000-01-01T00:00:00Z"]), "an expiry already past");
+    refused(&add(&["--user", "alex", "--role", "agent", "--repos", "../x"]), "a bad repo name");
+    let s = start(&root);
+    for r in ["a", "b"] {
+        ok(&mf(&s, &owner, &["repo", "create", r]));
+    }
+
+    // It reaches its repo, by git and the API, and no other.
+    let url = |r: &str| format!("{}/git/{r}.git", s.url.replace("http://", &format!("http://agent:{scoped}@")));
+    let clone = |r: &str| Command::new("git").args(["clone", "-q", &url(r)]).arg(tmp.path().join(r)).env("GIT_TERMINAL_PROMPT", "0").output().unwrap();
+    ok(&clone("a"));
+    refused(&clone("b"), "cloning a repo outside the token's");
+    assert_eq!(json(&mf(&s, &scoped, &["repo", "list", "--json"])), serde_json::json!(["a"]));
+    refused_says(&mf(&s, &scoped, &["-R", "b", "tag", "list"]), "may not use the repo");
+    refused(&mf(&s, &scoped, &["-R", "b", "queue"]), "the queue of a repo outside the token's");
+    ok(&mf(&s, &scoped, &["-R", "a", "tag", "list"]));
+    let who = ok(&mf(&s, &scoped, &["whoami"]));
+    assert!(who.contains("only the repos a") && who.contains("expires "), "{who}");
+
+    // The list shows ids, never tokens; revoking one ends it at once.
+    let list = json(&Command::new(MF).args(["--json", "token", "list", "--root"]).arg(&root).output().unwrap());
+    let row = list.as_array().unwrap().iter().find(|t| t["repos"] == serde_json::json!(["a"])).unwrap().clone();
+    let raw = std::fs::read_to_string(root.join("users.toml")).unwrap();
+    assert!(!list.to_string().contains(&scoped) && !raw.contains(&scoped));
+    ok(&Command::new(MF).args(["token", "revoke", row["id"].as_str().unwrap(), "--root"]).arg(&root).output().unwrap());
+    refused_says(&mf(&s, &scoped, &["whoami"]), "a valid token is required");
+    let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
+    assert!(log.contains("\"event\":\"token_revoke\"") && log.contains("\"repos\":[\"a\"]"), "{log}");
+
+    // An expired token is told so.
+    let late = ok(&add(&["--user", "alex", "--role", "agent", "--expires", "1h"])).trim().to_string();
+    let users = std::fs::read_to_string(root.join("users.toml")).unwrap();
+    let mut doc: toml::Value = toml::from_str(&users).unwrap();
+    for t in doc["token"].as_array_mut().unwrap() {
+        if t.get("expires").is_some() {
+            t.as_table_mut().unwrap().insert("expires".into(), toml::Value::String("2001-01-01T00:00:00Z".into()));
+        }
+    }
+    std::fs::write(root.join("users.toml"), toml::to_string(&doc).unwrap()).unwrap();
+    refused_says(&mf(&s, &late, &["whoami"]), "expired");
+    ok(&mf(&s, &owner, &["whoami"]));
 }

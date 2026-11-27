@@ -11,6 +11,9 @@ MF=target/release/mf
 $MF token add --user alex --role owner     # prints a token once
 $MF token add --user alex --role agent --agent claude   # records name claude, acting for alex
 $MF token add --user box --role reader     # fetch and read only: an installation pulling builds
+$MF token add --user alex --role agent --repos wicket --expires 7d   # one repo, a week
+$MF token list                             # ids, people, roles, repos, expiry; never the tokens
+$MF token revoke 3f2a9c01                  # by id; ends it at once
 $MF serve --listen 127.0.0.1:8470          # data in ~/.microforge
 ```
 
@@ -84,6 +87,9 @@ git config --global credential.http://127.0.0.1:8470.helper \
 
 - No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`;
   readers push nothing and use only `GET`s.
+- A token made with `--repos` reaches only those repos, by git and the API. Agent tokens expire after
+  30 days unless `--expires` says otherwise (`12h`, `90d`, an RFC 3339 time, `never`); owner and
+  reader tokens never, unless given one. Tokens made before expiry existed never expire.
 - Every decision is in the repo's audit log, `audit.jsonl` on `refs/mf/audit`: review verdicts,
   merges, tags, package uploads and deletions, the repo's creation or import. One line per event,
   each with the sha256 of the line before; no push may touch `refs/mf/*`. `mf audit show` reads it

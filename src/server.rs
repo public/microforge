@@ -127,13 +127,30 @@ fn handle(forge: &Forge, mut req: Request) {
         return;
     }
 
-    let principal = match token_from(&req).and_then(|t| forge.root.users().ok()?.lookup(&t)) {
-        Some(p) => p,
-        None => {
+    let found = match (token_from(&req), forge.root.users()) {
+        (Some(t), Ok(users)) => users.find(&t, chrono::Utc::now()),
+        _ => crate::config::Lookup::Unknown,
+    };
+    let principal = match found {
+        crate::config::Lookup::Valid(p) => p,
+        crate::config::Lookup::Expired(at) => {
+            let mut r = json_resp(401, &json!({ "error": format!("this token expired at {at}: ask for a new one") }));
+            r.add_header(header("WWW-Authenticate", "Basic realm=\"microforge\""));
+            let _ = req.respond(r);
+            return;
+        }
+        crate::config::Lookup::Unknown => {
             let _ = req.respond(unauthorized());
             return;
         }
     };
+    // A token limited to some repos reaches no other, by git or the API.
+    if let Some(r) = repo_in_path(&path) {
+        if !principal.may_use(&r) {
+            let _ = req.respond(error_resp(Error::Forbidden(format!("this token may not use the repo {r:?}"))));
+            return;
+        }
+    }
 
     if let Some(rest) = path.strip_prefix("/git/") {
         // A reader fetches; it never pushes.
@@ -189,6 +206,18 @@ fn handle(forge: &Forge, mut req: Request) {
     let _ = req.respond(resp);
 }
 
+/// The repo a request is about, from its path: `/git/<repo>.git/...` or
+/// `/api/repos/<repo>/...` (not `/api/repos` itself, or `/api/repos/import`).
+fn repo_in_path(path: &str) -> Option<String> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match segs.as_slice() {
+        ["git", r, ..] => Some(r.strip_suffix(".git").unwrap_or(r).to_string()),
+        ["api", "repos", "import"] => None,
+        ["api", "repos", r, ..] => Some(r.to_string()),
+        _ => None,
+    }
+}
+
 fn need<'a>(body: &'a Value, query: &str, key: &str) -> Result<String, Error> {
     body.get(key)
         .and_then(Value::as_str)
@@ -202,8 +231,18 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
     use Method::*;
     Ok(match (method, segs.as_slice()) {
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
-        (Get, ["api", "queue"]) => json_resp(200, &forge.queue(query_param(query, "repo").as_deref())?),
-        (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?)),
+        (Get, ["api", "queue"]) => {
+            let only = query_param(query, "repo");
+            if let Some(r) = only.as_deref().filter(|r| !p.may_use(r)) {
+                return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
+            }
+            let mut q = forge.queue(only.as_deref())?;
+            if let Value::Array(items) = &mut q {
+                items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_use(r)));
+            }
+            json_resp(200, &q)
+        }
+        (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?.into_iter().filter(|r| p.may_use(r)).collect::<Vec<_>>())),
         (Post, ["api", "repos", "import"]) => {
             let branches: Vec<String> = body
                 .get("branches")

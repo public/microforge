@@ -51,9 +51,19 @@ pub struct Principal {
     pub role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The repos the token may use; None: every repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repos: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
 }
 
 impl Principal {
+    /// Whether the token may use this repo at all (read or write).
+    pub fn may_use(&self, repo: &str) -> bool {
+        self.repos.as_ref().is_none_or(|r| r.iter().any(|x| x == repo))
+    }
+
     /// Who acted: the agent's name for a named agent token, else the person.
     pub fn actor(&self) -> String {
         self.agent.clone().unwrap_or_else(|| self.user.clone())
@@ -73,8 +83,62 @@ pub struct TokenEntry {
     /// An agent token's agent (`claude`, `wicket-bot`): the actor its records name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The repos it may use; absent: every repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos: Option<Vec<String>>,
+    /// When it stops working (RFC 3339); absent: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
     pub sha256: String,
     pub created: String,
+}
+
+impl TokenEntry {
+    /// Its id: the first 12 hex digits of its hash, safe to show and log.
+    pub fn id(&self) -> &str {
+        &self.sha256[..12.min(self.sha256.len())]
+    }
+
+    pub fn expired_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        // An expiry that doesn't parse counts as passed: fail closed.
+        self.expires.as_deref().is_some_and(|e| chrono::DateTime::parse_from_rfc3339(e).map_or(true, |t| t <= now))
+    }
+}
+
+/// What a token is: a principal, a token that has expired, or no token.
+#[derive(Debug, PartialEq)]
+pub enum Lookup {
+    Valid(Principal),
+    Expired(String),
+    Unknown,
+}
+
+/// Options for a new token.
+#[derive(Debug, Default, Clone)]
+pub struct NewToken {
+    pub agent: Option<String>,
+    pub repos: Option<Vec<String>>,
+    pub expires: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// `30d`, `12h`, `never`, or an RFC 3339 time: when a new token expires,
+/// counted from `now`. None: never.
+pub fn parse_expiry(s: &str, now: chrono::DateTime<chrono::Utc>) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    if s == "never" {
+        return Ok(None);
+    }
+    let rel = |unit: char, secs: i64| -> Option<chrono::DateTime<chrono::Utc>> {
+        let n: i64 = s.strip_suffix(unit)?.parse().ok().filter(|n| *n > 0)?;
+        Some(now + chrono::Duration::seconds(n.checked_mul(secs)?))
+    };
+    let t = rel('d', 86400)
+        .or_else(|| rel('h', 3600))
+        .or_else(|| chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&chrono::Utc)))
+        .with_context(|| format!("--expires {s:?}: a number of days (30d) or hours (12h), an RFC 3339 time, or never"))?;
+    if t <= now {
+        bail!("--expires {s:?} is already past");
+    }
+    Ok(Some(t))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -99,13 +163,22 @@ fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 impl Users {
+    /// The principal a token acts as, if it is known and hasn't expired.
+    #[cfg(test)]
     pub fn lookup(&self, token: &str) -> Option<Principal> {
+        match self.find(token, chrono::Utc::now()) {
+            Lookup::Valid(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn find(&self, token: &str, now: chrono::DateTime<chrono::Utc>) -> Lookup {
         let h = hash_token(token);
-        self.tokens.iter().find(|t| ct_eq(&t.sha256, &h)).map(|t| Principal {
-            user: t.user.clone(),
-            role: t.role,
-            agent: t.agent.clone(),
-        })
+        let Some(t) = self.tokens.iter().find(|t| ct_eq(&t.sha256, &h)) else { return Lookup::Unknown };
+        if t.expired_at(now) {
+            return Lookup::Expired(t.expires.clone().unwrap_or_default());
+        }
+        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), expires: t.expires.clone() })
     }
 }
 
@@ -160,10 +233,14 @@ impl Root {
     }
 
     /// Mint a token, store only its hash, and return the token itself once.
-    pub fn add_token(&self, user: &str, role: Role, agent: Option<&str>) -> Result<String> {
+    pub fn add_token(&self, user: &str, role: Role, opts: &NewToken) -> Result<String> {
+        let agent = opts.agent.as_deref();
         let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
         if !name_ok(user) {
             bail!("user names are letters, digits, '-', '_' or '.'");
+        }
+        for r in opts.repos.iter().flatten() {
+            valid_repo_name(r)?;
         }
         if let Some(a) = agent {
             if role != Role::Agent {
@@ -182,11 +259,32 @@ impl Root {
             user: user.to_string(),
             role,
             agent: agent.map(str::to_string),
+            repos: opts.repos.clone(),
+            expires: opts.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             sha256: hash_token(&token),
             created: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         });
         write_private(&self.users_path(), &toml::to_string(&users)?)?;
         Ok(token)
+    }
+
+    /// Remove the one token whose id starts with `prefix` (at least 8 hex
+    /// digits), and return it.
+    pub fn revoke_token(&self, prefix: &str) -> Result<TokenEntry> {
+        if prefix.len() < 8 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("a token id is at least 8 hex digits (mf token list shows them)");
+        }
+        let prefix = prefix.to_ascii_lowercase();
+        let mut users = self.users()?;
+        let hits: Vec<usize> = users.tokens.iter().enumerate().filter(|(_, t)| t.sha256.starts_with(&prefix)).map(|(i, _)| i).collect();
+        let i = match hits[..] {
+            [i] => i,
+            [] => bail!("no token {prefix}"),
+            _ => bail!("{prefix} matches {} tokens: give more digits", hits.len()),
+        };
+        let gone = users.tokens.remove(i);
+        write_private(&self.users_path(), &toml::to_string(&users)?)?;
+        Ok(gone)
     }
 }
 
@@ -222,15 +320,44 @@ pub fn valid_repo_name(name: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn named(a: &str) -> NewToken {
+        NewToken { agent: Some(a.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn scoped_and_expiring_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::new(dir.path());
+        let now = chrono::Utc::now();
+        let soon = parse_expiry("1d", now).unwrap();
+        assert!(parse_expiry("never", now).unwrap().is_none());
+        assert!(parse_expiry("0d", now).is_err() && parse_expiry("2000-01-01T00:00:00Z", now).is_err() && parse_expiry("soon", now).is_err());
+        let t = root.add_token("alex", Role::Agent, &NewToken { repos: Some(vec!["wicket".into()]), expires: soon, ..Default::default() }).unwrap();
+        assert!(root.add_token("alex", Role::Agent, &NewToken { repos: Some(vec!["../x".into()]), ..Default::default() }).is_err());
+        let users = root.users().unwrap();
+        let Lookup::Valid(p) = users.find(&t, now) else { panic!("valid now") };
+        assert!(p.may_use("wicket") && !p.may_use("microforge"));
+        assert!(matches!(users.find(&t, now + chrono::Duration::days(2)), Lookup::Expired(_)));
+        assert_eq!(users.find("mf_nope", now), Lookup::Unknown);
+        let id = users.tokens[0].id().to_string();
+        assert!(root.revoke_token(&id[..6]).is_err(), "too short an id");
+        assert_eq!(root.revoke_token(&id[..8]).unwrap().user, "alex");
+        assert_eq!(root.users().unwrap().find(&t, now), Lookup::Unknown);
+        // An expiry that doesn't parse fails closed.
+        let mut e = root.users().unwrap();
+        e.tokens.push(TokenEntry { user: "x".into(), role: Role::Agent, agent: None, repos: None, expires: Some("garbage".into()), sha256: hash_token("mf_x"), created: String::new() });
+        assert!(matches!(e.find("mf_x", now), Lookup::Expired(_)));
+    }
+
     #[test]
     fn token_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::new(dir.path());
-        let owner = root.add_token("alex", Role::Owner, None).unwrap();
-        let agent = root.add_token("alex", Role::Agent, None).unwrap();
-        let claude = root.add_token("alex", Role::Agent, Some("claude")).unwrap();
-        assert!(root.add_token("alex", Role::Owner, Some("claude")).is_err(), "only agent tokens name an agent");
-        assert!(root.add_token("alex", Role::Agent, Some("a b")).is_err());
+        let owner = root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let agent = root.add_token("alex", Role::Agent, &NewToken::default()).unwrap();
+        let claude = root.add_token("alex", Role::Agent, &named("claude")).unwrap();
+        assert!(root.add_token("alex", Role::Owner, &named("claude")).is_err(), "only agent tokens name an agent");
+        assert!(root.add_token("alex", Role::Agent, &named("a b")).is_err());
         let users = root.users().unwrap();
         let o = users.lookup(&owner).unwrap();
         assert_eq!((o.role, o.actor(), o.on_behalf_of()), (Role::Owner, "alex".into(), None));

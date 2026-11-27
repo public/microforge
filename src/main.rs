@@ -134,6 +134,24 @@ enum TokenCmd {
         /// actor, on behalf of --user.
         #[arg(long)]
         agent: Option<String>,
+        /// Limit the token to these repos (comma-separated); without it, every repo.
+        #[arg(long = "repos", value_delimiter = ',')]
+        repos: Vec<String>,
+        /// When it stops working: 30d, 12h, an RFC 3339 time, or never.
+        /// Default: 30d for agent tokens, never for owner and reader tokens.
+        #[arg(long)]
+        expires: Option<String>,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+    },
+    /// Every token: id, person, role, agent, repos, expiry. No secrets.
+    List {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+    },
+    /// Remove a token by its id (at least 8 hex digits, from mf token list).
+    Revoke {
+        id: String,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
@@ -312,14 +330,56 @@ fn run(cli: Cli) -> Result<i32> {
             ci::spawn_worker(forge.clone());
             server::serve(forge, listen)?;
         }
-        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, root } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, root } } => {
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
             let root = default_root(root.clone())?;
-            let token = root.add_token(user, role, agent.as_deref())?;
+            let default = if role == config::Role::Agent { "30d" } else { "never" };
+            let opts = config::NewToken {
+                agent: agent.clone(),
+                repos: (!repos.is_empty()).then(|| repos.clone()),
+                expires: config::parse_expiry(expires.as_deref().unwrap_or(default), chrono::Utc::now())?,
+            };
+            let token = root.add_token(user, role, &opts)?;
             let id = &config::hash_token(&token)[..12];
-            let details = serde_json::json!({ "token": id, "user": user, "role": role.to_string(), "agent": agent });
+            let details = serde_json::json!({
+                "token": id, "user": user, "role": role.to_string(), "agent": agent, "repos": opts.repos,
+                "expires": opts.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            });
             audit::append_file(&root.audit_path(), &config::shell_actor(), "token_add", details)?;
             println!("{token}");
+        }
+        Cmd::Token { cmd: TokenCmd::List { root } } => {
+            let users = default_root(root.clone())?.users()?;
+            let now = chrono::Utc::now();
+            if cli.json {
+                let v: Vec<_> = users
+                    .tokens
+                    .iter()
+                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now) }))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                for t in &users.tokens {
+                    let who = match &t.agent {
+                        Some(a) => format!("{a} for {}", t.user),
+                        None => t.user.clone(),
+                    };
+                    let repos = t.repos.as_ref().map(|r| r.join(",")).unwrap_or_else(|| "all repos".into());
+                    let exp = match &t.expires {
+                        None => "never expires".to_string(),
+                        Some(e) if t.expired_at(now) => format!("EXPIRED {e}"),
+                        Some(e) => format!("expires {e}"),
+                    };
+                    println!("{} {who} ({}) {repos}, {exp}", t.id(), t.role);
+                }
+            }
+        }
+        Cmd::Token { cmd: TokenCmd::Revoke { id, root } } => {
+            let root = default_root(root.clone())?;
+            let gone = root.revoke_token(id)?;
+            let details = serde_json::json!({ "token": gone.id(), "user": gone.user, "role": gone.role.to_string(), "agent": gone.agent });
+            audit::append_file(&root.audit_path(), &config::shell_actor(), "token_revoke", details)?;
+            println!("revoked {} ({} {})", gone.id(), gone.user, gone.role);
         }
         Cmd::Repo { cmd: RepoCmd::List } => client()?.repo_list()?,
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,

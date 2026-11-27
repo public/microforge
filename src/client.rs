@@ -449,7 +449,15 @@ impl Client {
                 Some(a) => format!("{a} for {}", v["user"].as_str().unwrap_or("?")),
                 None => v["user"].as_str().unwrap_or("?").to_string(),
             };
-            format!("{who} ({role})\n{may}")
+            let mut s = format!("{who} ({role})\n{may}");
+            if let Some(r) = v["repos"].as_array() {
+                let names: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
+                s.push_str(&format!("\nonly the repos {}", names.join(", ")));
+            }
+            if let Some(e) = v["expires"].as_str() {
+                s.push_str(&format!("\nexpires {e}"));
+            }
+            s
         });
         Ok(())
     }
