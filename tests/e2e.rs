@@ -518,3 +518,57 @@ fn wait_wakes_on_review_and_merge() {
         .unwrap();
     assert_eq!(quiet.status.code(), Some(2));
 }
+
+#[test]
+fn notifies_on_review_request_and_stale_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    let inbox = tmp.path().join("inbox");
+    std::fs::write(
+        root.join("notify.toml"),
+        format!(
+            "command = [\"sh\", \"-c\", \"{{ echo \\\"[$MF_EVENT $MF_ISSUE]\\\"; cat; echo; }} >> {}\"]\n",
+            inbox.display()
+        ),
+    )
+    .unwrap();
+    let read_inbox = |want: &str| -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let got = std::fs::read_to_string(&inbox).unwrap_or_default();
+            if got.contains(want) || Instant::now() > deadline {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    ok(&mf(&s, &owner, &["repo", "create", "n"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/n.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let b = "agent/mf-12-notify";
+    write_ci(&work, "echo ok");
+    ok(&git(&work, &["checkout", "-q", "-b", b]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "n"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    ok(&mf(&s, &agent, &["-R", "n", "ci", "wait", b, "--timeout", "60"]));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!inbox.exists(), "nothing needs the owner yet, so nothing is sent");
+
+    ok(&mf(&s, &agent, &["-R", "n", "review", "request", b]));
+    let got = read_inbox("Review requested");
+    assert!(got.contains("[review_requested mf-12]") && got.contains("Review requested: n/agent/mf-12-notify (mf-12)"), "{got}");
+
+    // Breaking CI on a branch that is up for review tells the owner.
+    write_ci(&work, "exit 1");
+    ok(&git(&work, &["commit", "-q", "-am", "break"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    refused(&mf(&s, &agent, &["-R", "n", "ci", "wait", b, "--timeout", "60"]), "red CI");
+    let got = read_inbox("ci_failed");
+    assert!(got.contains("[ci_failed mf-12]") && got.contains("which is up for review"), "{got}");
+}

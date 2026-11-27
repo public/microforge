@@ -175,9 +175,23 @@ fn run_job(forge: &Forge, job: &Job) -> Result<()> {
         }
     };
     note.status = status.into();
-    note.summary = Some(summary);
+    note.summary = Some(summary.clone());
     note.duration_s = Some(t0.elapsed().as_secs());
-    write(&note)
+    write(&note)?;
+    // A failure on a branch already put up for review needs the owner to know
+    // the request is stale; failures on unrequested work are the agent's.
+    if status != "pass" && forge.ever_requested(&repo, &job.sha).unwrap_or(false) {
+        let issue = crate::forge::issue_of(&job.git_ref);
+        let branch = job.git_ref.trim_start_matches("refs/heads/");
+        crate::notify::send(&forge.root, crate::notify::Event {
+            kind: "ci_failed",
+            repo: &job.repo,
+            git_ref: &job.git_ref,
+            issue: issue.as_deref(),
+            message: format!("CI {status} on {}/{branch} (run {run}, {summary}), which is up for review", job.repo),
+        });
+    }
+    Ok(())
 }
 
 enum Outcome {

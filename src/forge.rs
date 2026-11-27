@@ -284,6 +284,17 @@ impl Forge {
         Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null }))
     }
 
+    /// Has review been requested on any commit of this branch since main?
+    pub fn ever_requested(&self, repo: &std::path::Path, head: &str) -> Result<bool> {
+        let main = git::resolve(repo, MAIN)?;
+        for sha in git::rev_list(repo, head, main.as_deref(), 200)? {
+            if self.reviews(repo, &sha)?.iter().any(|r| r.verdict == "request") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Every unmerged branch and who it is waiting on: the owner (review,
     /// merge), CI, or the agent (fix CI, address changes, rebase, request).
     pub fn queue(&self, only: Option<&str>) -> Result<Value> {
@@ -369,6 +380,19 @@ impl Forge {
                 comments: None,
             });
             git::note_write(&repo, REVIEW_NOTES, &sha, &serde_json::to_string(&reviews).unwrap())?;
+            let issue = issue_of(&full);
+            let branch = full.trim_start_matches("refs/heads/");
+            crate::notify::send(&self.root, crate::notify::Event {
+                kind: "review_requested",
+                repo: repo_name,
+                git_ref: &full,
+                issue: issue.as_deref(),
+                message: format!(
+                    "Review requested: {repo_name}/{branch}{} by {}\nmf -R {repo_name} review show {branch}",
+                    issue.as_ref().map(|i| format!(" ({i})")).unwrap_or_default(),
+                    p.user
+                ),
+            });
         }
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": already }))
     }

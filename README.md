@@ -85,3 +85,13 @@ box. `deploy/mf-backup.timer` runs it nightly; `deploy/restore.sh <tarball>
 The CI sandbox runs as your own user and still sees `/etc`, so it isn't
 strong isolation. There is no web UI, no policy file, no merge queue and no
 notifications.
+
+## Notifications
+
+When an agent requests review, or CI fails on a branch that is up for
+review, `mf` runs the command in `MF_ROOT/notify.toml` with the message on
+stdin (and `MF_EVENT`, `MF_REPO`, `MF_REF`, `MF_ISSUE` in its environment):
+
+```toml
+command = ["curl", "-fsS", "-H", "Title: microforge", "-d", "@-", "https://ntfy.sh/<your-topic>"]
+```

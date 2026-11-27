@@ -4,6 +4,7 @@ mod config;
 mod forge;
 mod git;
 mod hooks;
+mod notify;
 mod server;
 
 use anyhow::{Context, Result, bail};
