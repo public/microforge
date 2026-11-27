@@ -24,33 +24,57 @@ branches; CI and a human owner decide whether they land on `main`.
 
 ## Setup
 
-`MF_URL` (server, e.g. `http://127.0.0.1:8470`) and `MF_TOKEN` (or the
-credential helper) must be set. Inside a clone, mf finds the repo from
-`origin`; elsewhere pass `-R <repo>`. Add `--json` to any mf command when
-you need to parse its output.
+`MF_URL` (server, e.g. `http://127.0.0.1:8470`) and `MF_TOKEN` must be set.
+Inside a clone, mf finds the repo from `origin`; elsewhere pass `-R <repo>`.
+Add `--json` to any mf command when you need to parse its output, and run
+`mf whoami` to see which person and role your token acts as.
+
+Clone with mf as the credential helper, and keep it for the clone:
+
+```sh
+git -c credential.helper='!mf git-credential' clone "$MF_URL/git/<repo>.git"
+cd <repo> && git config credential.helper '!mf git-credential'
+```
+
+Issues: run `bd init --non-interactive --skip-agents` once in the clone; it
+loads the issues from the forge. `bd` talks to the forge through git but
+outside the clone, so unless the helper is in your global git config, give
+it to bd through the environment for `bd init` and `bd dolt push`:
+
+```sh
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='!mf git-credential'
+```
 
 ## The loop
 
-1. **Pick work.** `bd ready`, choose an issue, `bd update <id> --claim`.
-   Read it with `bd show <id>`: its acceptance criteria are what "done" means.
-2. **Branch from main.** `git fetch origin && git checkout -b agent/<id>-<slug> origin/main`.
+1. **Pick work.** `bd ready`, choose an issue, `bd update <id> --claim`,
+   then `bd dolt push` straight away so other agents see the claim. Read it
+   with `bd show <id>`: its acceptance criteria are what "done" means.
+2. **Branch from main.**
+   `git fetch origin && git checkout --no-track -b agent/<id>-<slug> origin/main`.
 3. **Do the work.** Keep the change to what the issue asks. Run the repo's
-   `.ci/run` (or its tests) locally before pushing.
+   `.ci/run` (or its tests) locally before pushing. End each commit message
+   with `Part of <id>.` so history links back to the issue.
 4. **Push and wait for CI.** `git push -u origin <branch>`, then
    `mf ci wait <branch>` (exit 0 only on pass). On failure read
    `mf ci log <run> --tail 200`, fix, push, wait again.
 5. **Request review.** `mf review request <branch>`. It is refused unless the
    head commit's CI passed.
-6. **Wait for the owner.** `mf wait <branch>` blocks until something happens
-   and prints the event:
+6. **Wait for the owner.** `mf wait <branch> --timeout <seconds>` blocks
+   until something happens and prints the event (the default timeout is 4
+   hours; pick one that fits how long you can stay):
    - `review` with verdict `changes`: run `mf review show <branch>`, address
      every numbered point, push, `mf ci wait`, `mf review request` again, and
      go back to waiting.
    - `review` with verdict `approve`: wait again; the owner merges.
+   - `ci`: a CI run on your head finished (e.g. a rerun); check it with
+     `mf ci status <branch>` and carry on.
    - `merged`: `bd close <id> --reason "<what landed>"`, then sync issues with
      `bd dolt push`. Done.
    - `moved`: someone else pushed to your branch; `git pull --rebase` first.
-   - exit status 2 (timeout): report that you are waiting on review, and stop.
+   - exit status 2 (timeout): report that you are waiting on the owner, with
+     the branch and its `mf status`, and stop. Don't loop on `mf wait`
+     indefinitely; whoever runs you next can resume from step 6.
 7. **If main moved.** When `mf status <branch>` says "not a fast-forward",
    `git fetch origin && git rebase origin/main`, then
    `git push --force-with-lease`, wait for CI, and request review again: a
