@@ -713,3 +713,33 @@ fn workflows_from_the_repo_with_jobs_profiles_and_needs() {
     let v = push("agent/mf-25-filtered", &[("ci.yml", only_main)]);
     assert!(v["ci"]["summary"].as_str().unwrap().contains("no workflow job runs on a push to agent/mf-25-filtered"), "{v}");
 }
+
+#[test]
+fn overlays_are_writable_in_the_job_and_untouched_on_the_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    if !s.sandboxed {
+        return; // overlays are a bubblewrap feature
+    }
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("seed"), "from-host").unwrap();
+    let ci = std::fs::read_to_string(root.join("ci.toml")).unwrap();
+    std::fs::write(root.join("ci.toml"), format!("{ci}\n[profile.ov]\noverlays = [\"{}:/tmp/cache\"]\n", cache.display())).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "ov"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/ov.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  a:\n    runs-on: ov\n    steps:\n      - run: grep -q from-host /tmp/cache/seed && echo changed > /tmp/cache/seed && touch /tmp/cache/lock\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "ov"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "ov"]));
+    ok(&git(&work, &["push", "-q", "origin", "ov"]));
+    let w = mf(&s, &owner, &["-R", "ov", "ci", "wait", "ov", "--timeout", "60", "--json"]);
+    assert_eq!(json(&w)["ci"]["status"], "pass", "{}", json(&w));
+    assert_eq!(std::fs::read_to_string(cache.join("seed")).unwrap(), "from-host");
+    assert!(!cache.join("lock").exists());
+}

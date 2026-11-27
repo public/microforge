@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 /// sandbox = "bwrap"            # or "none": no isolation, for tests only
 /// # Host paths visible read-only in the job, as "path" or "host:inside".
 /// ro_binds = []
+/// # Host directories the job sees as a writable copy, thrown away after the
+/// # job (e.g. a cache a tool insists on locking): "path" or "host:inside".
+/// overlays = []
 /// [env]
 /// LANG = "C.UTF-8"
 ///
@@ -45,6 +48,8 @@ struct CiConfig {
     #[serde(default)]
     ro_binds: Vec<String>,
     #[serde(default)]
+    overlays: Vec<String>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
     profile: BTreeMap<String, ProfileConfig>,
@@ -56,6 +61,8 @@ struct ProfileConfig {
     timeout_s: Option<u64>,
     #[serde(default)]
     ro_binds: Vec<String>,
+    #[serde(default)]
+    overlays: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
 }
@@ -75,6 +82,8 @@ pub struct Profile {
     pub timeout: Duration,
     /// (host path, path inside the job)
     pub ro_binds: Vec<(PathBuf, PathBuf)>,
+    /// (host path, path inside the job): writable in the job, changes discarded.
+    pub overlays: Vec<(PathBuf, PathBuf)>,
     pub env: BTreeMap<String, String>,
 }
 
@@ -123,6 +132,7 @@ impl Settings {
         let default = Profile {
             timeout: Duration::from_secs(cfg.timeout_s.unwrap_or(1800)),
             ro_binds: binds(&cfg.ro_binds)?,
+            overlays: binds(&cfg.overlays)?,
             env,
         };
         let mut profiles = BTreeMap::new();
@@ -135,6 +145,7 @@ impl Settings {
                 p.timeout = Duration::from_secs(t);
             }
             p.ro_binds.extend(binds(&pc.ro_binds).with_context(|| format!("profile {name}"))?);
+            p.overlays.extend(binds(&pc.overlays).with_context(|| format!("profile {name}"))?);
             p.env.extend(pc.env);
             profiles.insert(name, p);
         }
@@ -419,6 +430,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: Sandbox, pr
             for (host, inside) in &profile.ro_binds {
                 c.arg("--ro-bind").arg(host).arg(inside);
             }
+            for (host, inside) in &profile.overlays {
+                c.arg("--overlay-src").arg(host).arg("--tmp-overlay").arg(inside);
+            }
             c.arg("--bind").arg(&work).arg("/work");
             c.arg("--ro-bind").arg(&script).arg("/mf/job.sh");
             c.args(["--chdir", "/work", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]);
@@ -478,11 +492,14 @@ mod tests {
             [profile.rust]
             timeout_s = 3600
             ro_binds = ["/home/me/reg:/tmp/cargo/registry"]
+            overlays = ["/home/me/db:/tmp/cargo/advisory-dbs"]
             env = { PATH = "/opt/rust/bin:/usr/bin" }
             "#,
         )
         .unwrap();
         let r = &s.profiles["rust"];
+        assert_eq!(r.overlays, [(PathBuf::from("/home/me/db"), PathBuf::from("/tmp/cargo/advisory-dbs"))]);
+        assert!(s.profiles["default"].overlays.is_empty());
         assert_eq!(r.timeout, Duration::from_secs(3600));
         assert_eq!(r.ro_binds.len(), 2);
         assert_eq!(r.ro_binds[1].1, PathBuf::from("/tmp/cargo/registry"));

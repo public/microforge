@@ -4,6 +4,8 @@
 # job gets, so a branch can't widen it.
 timeout_s = 1800
 sandbox = "bwrap"
+# Per profile: ro_binds (read-only paths), overlays (writable copies thrown
+# away after the job, for caches a tool insists on locking), env, timeout_s.
 
 # runs-on: rust: the stable toolchain and the host's crate cache, read-only.
 # CARGO_HOME is the job's writable /tmp, with the registry mounted inside it.
