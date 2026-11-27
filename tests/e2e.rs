@@ -934,3 +934,61 @@ fn packages_and_commits_for_installations() {
     let pk = json(&mf(&s, &reader, &["-R", "pk", "--json", "package", "list"]));
     assert_eq!(pk[0]["versions"], 1, "{pk}");
 }
+
+#[test]
+fn tags_are_the_owners_on_main_and_never_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let reader = token(&root, "installation", "reader");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "t"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/t.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &agent, &[&["-R", "t"], args].concat());
+    let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "t"], args].concat());
+
+    // main has one commit; a branch has another, not on main.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-first"]));
+    write_ci(&work, "echo ok");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "first"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-first"]));
+    ok(&a(&["ci", "wait", "agent/mf-1-first", "--timeout", "60"]));
+    ok(&o(&["approve", "agent/mf-1-first"]));
+    ok(&o(&["merge", "agent/mf-1-first"]));
+    let main = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "second"]));
+    ok(&git(&work, &["push", "-q", "origin", "HEAD:agent/mf-2-second"]));
+    let off_main = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+
+    refused_says(&a(&["tag", "create", "v0.1.0", &main]), "only an owner may tag");
+    refused(&mf(&s, &reader, &["-R", "t", "tag", "create", "v0.1.0", &main]), "a reader tagging");
+    refused_says(&o(&["tag", "create", "v0.1.0", &off_main]), "not on main");
+    for bad in ["-x", "a..b", "refs/tags/v1", "v1 2", "v1.lock"] {
+        refused(&o(&["tag", "create", bad, &main]), bad);
+    }
+    refused(&o(&["tag", "create", "v1", "HEAD~1"]), "ref syntax as the commit");
+    assert!(ok(&o(&["tag", "create", "v0.1.0", &main[..10], "-m", "first release"])).contains("tagged v0.1.0"));
+    refused_says(&o(&["tag", "create", "v0.1.0", "main"]), "tags never move");
+    ok(&o(&["tag", "create", "v0.2.0", "main"]));
+
+    // Anyone reads them: the list, and git.
+    let list = json(&mf(&s, &reader, &["-R", "t", "tag", "list", "--json"]));
+    let names: Vec<_> = list.as_array().unwrap().iter().map(|t| t["tag"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["v0.1.0", "v0.2.0"]);
+    assert_eq!(list[0]["sha"], main.as_str());
+    assert_eq!(list[0]["message"], "first release");
+    ok(&git(&work, &["fetch", "-q", "--tags", "origin"]));
+    assert_eq!(ok(&git(&work, &["rev-parse", "v0.1.0^{commit}"])).trim(), main);
+    let msg = ok(&git(&work, &["tag", "-l", "--format=%(contents)", "v0.1.0"]));
+    assert!(msg.contains("first release") && msg.contains("Tagged by alex (owner) through microforge."), "{msg}");
+
+    // And no push makes, moves or deletes one, the owner's included.
+    let owner_remote = format!("{}/git/t.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    refused(&git(&work, &["push", "-q", &owner_remote, "HEAD:refs/tags/v9"]), "pushing a tag");
+    refused(&git(&work, &["push", "-q", "-f", &owner_remote, &format!("{off_main}:refs/tags/v0.1.0")]), "moving a tag");
+    refused(&git(&work, &["push", "-q", &owner_remote, ":refs/tags/v0.1.0"]), "deleting a tag");
+}

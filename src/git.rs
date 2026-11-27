@@ -57,6 +57,52 @@ pub fn branch_ref(name: &str) -> Result<String> {
     Ok(full)
 }
 
+/// Turn a tag name into `refs/tags/<name>`, refusing anything git would not
+/// accept as a tag, or that could read as an option.
+pub fn tag_ref(name: &str) -> Result<String> {
+    if name.is_empty() || name.starts_with('-') || name.starts_with("refs/") {
+        bail!("invalid tag name {name:?}");
+    }
+    let full = format!("refs/tags/{name}");
+    let ok = Command::new("git").args(["check-ref-format", &full]).status().map(|s| s.success()).unwrap_or(false);
+    if !ok {
+        bail!("invalid tag name {name:?}");
+    }
+    Ok(full)
+}
+
+/// Make an annotated tag `name` on `sha`, its tagger microforge. Fails if
+/// the tag exists: tags never move.
+pub fn tag_create(repo: &Path, name: &str, sha: &str, message: &str) -> Result<()> {
+    let mut child = git(repo)
+        .args(["tag", "-a", "-F", "-", "--", name, sha])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(message.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("git tag failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Every tag: (name, the commit it names, its message's first line; empty
+/// for a lightweight tag), in version order.
+pub fn tags(repo: &Path) -> Result<Vec<(String, String, String)>> {
+    let mut c = git(repo);
+    c.args(["for-each-ref", "--sort=version:refname", "--format=%(refname:strip=2)%09%(objectname)%09%(*objectname)%09%(contents:subject)", "refs/tags/"]);
+    Ok(run(c)?
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.splitn(4, '\t').collect();
+            let commit = if f.get(2).is_some_and(|s| !s.is_empty()) { f[2] } else { f.get(1)? };
+            Some((f[0].to_string(), commit.to_string(), f.get(3).unwrap_or(&"").to_string()))
+        })
+        .collect())
+}
+
 /// The commit a full ref points at, or None if the ref does not exist.
 pub fn resolve(repo: &Path, full_ref: &str) -> Result<Option<String>> {
     let out = git(repo)

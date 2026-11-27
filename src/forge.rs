@@ -349,18 +349,21 @@ impl Forge {
     /// on main (main's head or an ancestor) and how many commits behind main's
     /// head, and, with `since`, whether it descends from (or is) that commit;
     /// and its CI note, if it has one.
+    /// A commit named by its id (4 to 40 hex digits) or `main`; nothing else,
+    /// so no ref syntax reaches git.
+    fn rev(&self, repo: &std::path::Path, s: &str) -> Result<Option<String>> {
+        if s == "main" {
+            return Ok(git::resolve(repo, MAIN)?);
+        }
+        if !((4..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())) {
+            return Err(Error::BadRequest(format!("{s:?}: a commit id (4 to 40 hex digits) or main")));
+        }
+        Ok(git::resolve(repo, &s.to_ascii_lowercase())?)
+    }
+
     pub fn commit(&self, repo_name: &str, rev: &str, since: Option<&str>) -> Result<Value> {
         let repo = self.repo(repo_name)?;
-        let hex = |s: &str| (4..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit());
-        let lookup = |s: &str| -> Result<Option<String>> {
-            if s == "main" {
-                return Ok(git::resolve(&repo, MAIN)?);
-            }
-            if !hex(s) {
-                return Err(Error::BadRequest(format!("{s:?}: a commit id (4 to 40 hex digits) or main")));
-            }
-            Ok(git::resolve(&repo, &s.to_ascii_lowercase())?)
-        };
+        let lookup = |s: &str| self.rev(&repo, s);
         let sha = lookup(rev)?.ok_or_else(|| Error::NotFound(format!("no commit {rev} (unknown or ambiguous)")))?;
         let main = git::resolve(&repo, MAIN)?;
         let on_main = match &main {
@@ -513,6 +516,40 @@ impl Forge {
             crate::hooks::spool_job(&self.root.spool_dir(), &job)?;
         }
         Ok(json!({ "ref": full, "sha": sha, "queued": !busy, "already": busy }))
+    }
+
+    /// Tag a commit on main (owner). The tag is annotated, its tagger
+    /// microforge and its message naming who asked; it never moves and is
+    /// never deleted, and no push may make one.
+    pub fn tag_create(&self, p: &Principal, repo_name: &str, name: &str, rev: &str, message: Option<&str>) -> Result<Value> {
+        if p.role != Role::Owner {
+            return Err(Error::Forbidden("only an owner may tag".into()));
+        }
+        let repo = self.repo(repo_name)?;
+        let full = git::tag_ref(name).map_err(|e| Error::BadRequest(e.to_string()))?;
+        let sha = self.rev(&repo, rev)?.ok_or_else(|| Error::NotFound(format!("no commit {rev} (unknown or ambiguous)")))?;
+        let on_main = match git::resolve(&repo, MAIN)? {
+            Some(m) => git::is_ancestor(&repo, &sha, &m)?,
+            None => false,
+        };
+        if !on_main {
+            return Err(Error::Refused(json!({ "error": format!("{} is not on main: tags name commits on main", &sha[..12]), "sha": sha })));
+        }
+        let _g = self.write.lock().unwrap();
+        if let Some(at) = git::resolve(&repo, &full)? {
+            return Err(Error::Refused(json!({ "error": format!("tag {name} exists, on {}: tags never move", &at[..12]), "sha": at })));
+        }
+        let subject = message.map(str::trim).filter(|m| !m.is_empty()).unwrap_or(name);
+        let body = format!("{subject}\n\nTagged by {} ({}) through microforge.\n", p.user, p.role);
+        git::tag_create(&repo, name, &sha, &body)?;
+        Ok(json!({ "tag": name, "sha": sha, "by": p.user, "message": subject }))
+    }
+
+    /// The repo's tags, in version order.
+    pub fn tag_list(&self, repo_name: &str) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let tags = git::tags(&repo)?;
+        Ok(json!(tags.into_iter().map(|(tag, sha, message)| json!({ "tag": tag, "sha": sha, "message": message })).collect::<Vec<_>>()))
     }
 
     /// Say the branch head is ready for review. Only a commit whose CI

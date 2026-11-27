@@ -37,6 +37,7 @@ mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"
 mf approve agent/mf-1-fix-thing            # or: mf review approve <branch> -m "..."
 mf merge agent/mf-1-fix-thing              # fast-forwards main
+mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
 
 # the agent reads the newest review, even after pushing fixes:
 mf review show agent/mf-1-fix-thing

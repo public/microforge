@@ -76,6 +76,33 @@ impl Client {
         }
     }
 
+    pub fn tag_list(&self, repo: &str) -> Result<()> {
+        let v = self.get(&format!("/api/repos/{}/tags", enc(repo)))?;
+        self.print(&v, |v| {
+            let tags = v.as_array().cloned().unwrap_or_default();
+            if tags.is_empty() {
+                return "no tags".to_string();
+            }
+            tags.iter()
+                .map(|t| {
+                    let sha = t["sha"].as_str().unwrap_or("");
+                    format!("{} {} {}", t["tag"].as_str().unwrap_or(""), &sha[..12.min(sha.len())], t["message"].as_str().unwrap_or("")).trim_end().to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        Ok(())
+    }
+
+    pub fn tag_create(&self, repo: &str, name: &str, rev: &str, message: Option<&str>) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/tags", enc(repo)), json!({ "name": name, "rev": rev, "message": message }))?;
+        self.print(&v, |v| {
+            let sha = v["sha"].as_str().unwrap_or("");
+            format!("tagged {} at {}", v["tag"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
+        });
+        Ok(())
+    }
+
     pub fn commit(&self, repo: &str, rev: &str, since: Option<&str>) -> Result<()> {
         let mut path = format!("/api/repos/{}/commits/{}", enc(repo), enc(rev));
         if let Some(b) = since {

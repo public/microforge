@@ -60,6 +60,11 @@ enum Cmd {
         #[arg(long)]
         since: Option<String>,
     },
+    /// Tags: an owner tags a commit on main; tags never move and no push makes one.
+    Tag {
+        #[command(subcommand)]
+        cmd: TagCmd,
+    },
     /// Files published by version: builds and releases (owner publishes, any token reads).
     Package {
         #[command(subcommand)]
@@ -189,6 +194,20 @@ enum CiCmd {
 }
 
 #[derive(Subcommand)]
+enum TagCmd {
+    /// Every tag, in version order, with the commit it names.
+    List,
+    /// Tag a commit on main (owner): `mf tag create v0.1.0 <commit|main> -m "..."`.
+    Create {
+        name: String,
+        rev: String,
+        /// The tag's message (default: its name). Who tagged it is added.
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum PackageCmd {
     /// The repo's packages, or one package's versions (newest first).
     List { package: Option<String> },
@@ -270,6 +289,8 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
         Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,
         Cmd::Status { branch } => client()?.status(&repo()?, branch)?,
+        Cmd::Tag { cmd: TagCmd::List } => client()?.tag_list(&repo()?)?,
+        Cmd::Tag { cmd: TagCmd::Create { name, rev, message } } => client()?.tag_create(&repo()?, name, rev, message.as_deref())?,
         Cmd::Commit { rev, since } => client()?.commit(&repo()?, rev, since.as_deref())?,
         Cmd::Package { cmd: PackageCmd::List { package } } => client()?.package_list(&repo()?, package.as_deref())?,
         Cmd::Package { cmd: PackageCmd::Show { package, version } } => client()?.package_show(&repo()?, package, version)?,
