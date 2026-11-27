@@ -194,6 +194,16 @@ impl Client {
         Ok(())
     }
 
+    pub fn request_review(&self, repo: &str, branch: &str) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/request", enc(repo)), json!({ "ref": branch }))?;
+        self.print(&v, |v| {
+            let sha = v["sha"].as_str().unwrap_or("");
+            let again = if v["already"] == true { " (already requested)" } else { "" };
+            format!("review requested for {} at {}{again}", v["ref"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
+        });
+        Ok(())
+    }
+
     pub fn review_show(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.get(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)))?;
         self.print(&v, |v| {

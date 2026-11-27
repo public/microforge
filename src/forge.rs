@@ -34,7 +34,7 @@ pub struct CiNote {
 /// One review of one commit. A commit's note holds a list of these.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Review {
-    /// approve | changes
+    /// approve | changes (owners), or request (anyone: "ready for review")
     pub verdict: String,
     pub actor: String,
     pub role: Role,
@@ -165,6 +165,7 @@ impl Forge {
             "reviews": reviews,
             "approved": approved(&reviews, &sha),
             "verdict": owner_verdict(&reviews, &sha),
+            "requested": reviews.iter().any(|r| r.verdict == "request" && r.sha == sha),
             "mergeable": reasons.is_empty(),
             "reasons": reasons,
         }))
@@ -245,7 +246,8 @@ impl Forge {
         }
         for (i, sha) in commits.iter().enumerate() {
             let reviews = self.reviews(&repo, sha)?;
-            if let Some(latest) = reviews.last() {
+            // Only an owner's verdict is a review; requests are not.
+            if let Some(latest) = reviews.iter().rev().find(|r| is_owner_verdict(r)) {
                 return Ok(json!({
                     "repo": repo_name, "ref": full, "head": head,
                     "reviewed": sha, "for_head": i == 0, "commits_since": i,
@@ -256,17 +258,56 @@ impl Forge {
         Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null }))
     }
 
+    /// Say the branch head is ready for review. Only a commit whose CI
+    /// passed can be put in front of the owner.
+    pub fn request_review(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let (full, sha) = self.head(&repo, branch)?;
+        let _g = self.write.lock().unwrap();
+        match self.ci_note(&repo, &sha)? {
+            Some(n) if n.status == "pass" && n.sha == sha => {}
+            ci => {
+                let why = match ci {
+                    None => "no CI result for this commit yet".to_string(),
+                    Some(n) => format!("CI is {} (run {})", n.status, n.run),
+                };
+                return Err(Error::Refused(json!({
+                    "error": "review request refused", "ref": full, "sha": sha,
+                    "reasons": [why, "wait for green CI: mf ci wait"],
+                })));
+            }
+        }
+        let mut reviews = self.reviews(&repo, &sha)?;
+        let already = reviews.iter().any(|r| r.verdict == "request" && r.sha == sha);
+        if !already {
+            reviews.push(Review {
+                verdict: "request".into(),
+                actor: p.user.clone(),
+                role: p.role,
+                sha: sha.clone(),
+                at: now(),
+                comments: None,
+            });
+            git::note_write(&repo, REVIEW_NOTES, &sha, &serde_json::to_string(&reviews).unwrap())?;
+        }
+        Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": already }))
+    }
+
     pub fn log_path(&self, repo_name: &str, run: u64) -> Result<PathBuf> {
         self.repo(repo_name)?;
         Ok(self.root.logs_dir().join(repo_name).join(format!("{run}.log")))
     }
 }
 
+fn is_owner_verdict(r: &Review) -> bool {
+    r.role == Role::Owner && matches!(r.verdict.as_str(), "approve" | "changes")
+}
+
 /// Each owner's latest verdict on `sha`, oldest reviewer first.
-/// Agents' entries never count.
+/// Agents' entries and review requests never count.
 fn owner_verdicts<'a>(reviews: &'a [Review], sha: &str) -> Vec<&'a Review> {
     let mut latest: Vec<&Review> = vec![];
-    for r in reviews.iter().filter(|r| r.role == Role::Owner && r.sha == sha) {
+    for r in reviews.iter().filter(|r| is_owner_verdict(r) && r.sha == sha) {
         latest.retain(|x| x.actor != r.actor);
         latest.push(r);
     }
@@ -330,6 +371,13 @@ mod tests {
         assert!(approved(&[r("alex", o, "changes"), r("alex", o, "approve")], "s"));
         assert!(!approved(&[r("alex", o, "approve"), r("sam", o, "changes")], "s"));
         assert!(!approved(&[r("alex", o, "approve")], "other-sha"));
+    }
+
+    #[test]
+    fn a_request_is_not_a_verdict() {
+        let o = Role::Owner;
+        assert!(approved(&[r("alex", o, "approve"), r("alex", o, "request")], "s"));
+        assert_eq!(owner_verdict(&[r("alex", o, "request")], "s"), None);
     }
 
     #[test]

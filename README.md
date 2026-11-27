@@ -24,6 +24,7 @@ git clone http://alex:$MF_TOKEN@127.0.0.1:8470/git/demo.git
 git push origin agent/mf-1-fix-thing       # queues CI
 mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>
+mf review request agent/mf-1-fix-thing     # ready for review (needs green CI)
 
 # as the owner:
 mf status agent/mf-1-fix-thing             # what the gate says, and why

@@ -346,3 +346,42 @@ fn a_review_round_with_requested_changes() {
     assert_eq!(shown["review"]["verdict"], "approve");
     assert_eq!(shown["review"]["comments"], "thanks");
 }
+
+#[test]
+fn review_requests_need_green_ci() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "req"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/req.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let b = "agent/mf-4-req";
+    write_ci(&work, "exit 1");
+    ok(&git(&work, &["checkout", "-q", "-b", b]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "red"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    refused(&mf(&s, &agent, &["-R", "req", "ci", "wait", b, "--timeout", "60"]), "red CI");
+    let err = refused(&mf(&s, &agent, &["-R", "req", "review", "request", b]), "requesting review on red CI");
+    assert!(err.contains("CI is fail"), "{err}");
+
+    write_ci(&work, "echo ok");
+    ok(&git(&work, &["commit", "-q", "-am", "green"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    ok(&mf(&s, &agent, &["-R", "req", "ci", "wait", b, "--timeout", "60"]));
+    ok(&mf(&s, &agent, &["-R", "req", "review", "request", b]));
+    assert!(ok(&mf(&s, &agent, &["-R", "req", "review", "request", b])).contains("already"));
+    let st = json(&mf(&s, &owner, &["-R", "req", "status", b, "--json"]));
+    assert_eq!(st["requested"], true);
+    assert_eq!(st["approved"], false, "a request is not an approval");
+
+    // The commit now holds the agent's request and then the owner's changes:
+    // review show returns the owner's verdict, never the request.
+    ok(&mf(&s, &owner, &["-R", "req", "review", "changes", b, "-m", "1. explain why"]));
+    let shown = json(&mf(&s, &agent, &["-R", "req", "review", "show", b, "--json"]));
+    assert_eq!(shown["review"]["verdict"], "changes");
+    assert_eq!(shown["review"]["comments"], "1. explain why");
+}

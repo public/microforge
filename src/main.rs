@@ -124,6 +124,8 @@ enum ReviewCmd {
     },
     /// The newest review on the branch, with its comments (what agents read).
     Show { branch: String },
+    /// Say the branch head is ready for review (needs green CI).
+    Request { branch: String },
 }
 
 #[derive(Subcommand)]
@@ -223,6 +225,7 @@ fn run(cli: Cli) -> Result<i32> {
             client()?.review(&repo()?, branch, "changes", Some(comments))?
         }
         Cmd::Review { cmd: ReviewCmd::Show { branch } } => client()?.review_show(&repo()?, branch)?,
+        Cmd::Review { cmd: ReviewCmd::Request { branch } } => client()?.request_review(&repo()?, branch)?,
         Cmd::Hook { cmd: HookCmd::Update { refname, .. } } => return Ok(hooks::run_update(refname)),
         Cmd::Hook { cmd: HookCmd::PostReceive } => hooks::run_post_receive()?,
         Cmd::Hook { cmd: HookCmd::Install { path } } => hooks::install(path)?,
