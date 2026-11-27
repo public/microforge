@@ -23,6 +23,10 @@ fi
 (cd "$tmp/src" && cargo build --release --locked --quiet)
 cp "$BIN" "$BIN.prev"
 install -m 755 "$tmp/src/target/release/mf" "$BIN.new" && mv "$BIN.new" "$BIN"
+# Scripts the timers run, from the same commit as the binary.
+SHARE=${MF_SHARE:-$HOME/.local/share/microforge}
+mkdir -p "$SHARE"
+install -m 755 "$tmp/src/deploy/backup.sh" "$tmp/src/deploy/restore.sh" "$SHARE/"
 systemctl --user restart mf
 
 healthy() {
