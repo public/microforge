@@ -347,7 +347,8 @@ impl Forge {
 
     /// A commit as an installation asks about it: its full id, whether it is
     /// on main (main's head or an ancestor) and how many commits behind main's
-    /// head, and, with `since`, whether it descends from (or is) that commit.
+    /// head, and, with `since`, whether it descends from (or is) that commit;
+    /// and its CI note, if it has one.
     pub fn commit(&self, repo_name: &str, rev: &str, since: Option<&str>) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let hex = |s: &str| (4..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit());
@@ -377,9 +378,10 @@ impl Forge {
                 None => false,
             }),
         };
+        let ci = self.ci_note(&repo, &sha)?;
         Ok(json!({
             "repo": repo_name, "sha": sha, "main": main, "on_main": on_main,
-            "behind_main": behind, "since": since, "descends": descends,
+            "behind_main": behind, "since": since, "descends": descends, "ci": ci,
         }))
     }
 

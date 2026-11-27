@@ -857,6 +857,7 @@ fn packages_and_commits_for_installations() {
     assert_eq!(c["descends"].as_bool(), Some(false), "{c}");
     let c = json(&mf(&s, &reader, &["-R", "pk", "--json", "commit", "main"]));
     assert_eq!((c["sha"].as_str(), c["behind_main"].as_u64()), (Some(second.as_str()), Some(0)));
+    assert_eq!((c["ci"]["status"].as_str(), c["ci"]["sha"].as_str()), (Some("pass"), Some(second.as_str())), "{c}");
     refused_says(&mf(&s, &reader, &["-R", "pk", "commit", "main~1"]), "a commit id");
     refused_says(&mf(&s, &reader, &["-R", "pk", "commit", &"0".repeat(40)]), "no commit");
 
