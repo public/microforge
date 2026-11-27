@@ -58,6 +58,8 @@ enum Cmd {
     },
     /// Every open branch and who it waits on (all repos, or -R one).
     Queue,
+    /// Which person and role your token acts as.
+    Whoami,
     /// Block until CI finishes, a review lands, the branch merges or moves.
     Wait {
         branch: String,
@@ -222,6 +224,7 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
         Cmd::Queue => client()?.queue(cli.repo.as_deref())?,
+        Cmd::Whoami => client()?.whoami()?,
         Cmd::Wait { branch, timeout } => {
             let happened = client()?.wait(&repo()?, branch, Duration::from_secs(*timeout))?;
             return Ok(if happened { 0 } else { 2 });

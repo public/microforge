@@ -389,6 +389,20 @@ fn review_requests_need_green_ci() {
 }
 
 #[test]
+fn whoami_names_the_person_and_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    assert_eq!(ok(&mf(&s, &agent, &["whoami"])).trim(), "alex (agent)");
+    assert_eq!(ok(&mf(&s, &owner, &["whoami"])).trim(), "alex (owner)");
+    let v = json(&mf(&s, &agent, &["whoami", "--json"]));
+    assert_eq!(v, serde_json::json!({ "user": "alex", "role": "agent" }));
+    refused(&mf(&s, "mf_wrong", &["whoami"]), "whoami with a bad token");
+}
+
+#[test]
 fn queue_says_who_each_branch_waits_on() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

@@ -195,6 +195,12 @@ impl Client {
         Ok(())
     }
 
+    pub fn whoami(&self) -> Result<()> {
+        let v = self.get("/api/whoami")?;
+        self.print(&v, |v| format!("{} ({})", v["user"].as_str().unwrap_or("?"), v["role"].as_str().unwrap_or("?")));
+        Ok(())
+    }
+
     pub fn queue(&self, repo: Option<&str>) -> Result<()> {
         let path = match repo {
             Some(r) => format!("/api/queue?repo={}", enc(r)),
