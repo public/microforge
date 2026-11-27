@@ -122,6 +122,7 @@ impl Forge {
         let mut names: Vec<String> = std::fs::read_dir(self.root.repos_dir())?
             .filter_map(|e| e.ok())
             .filter_map(|e| e.file_name().to_str()?.strip_suffix(".git").map(str::to_string))
+            .filter(|n| !n.starts_with('.')) // imports in progress
             .collect();
         names.sort();
         Ok(names)
@@ -136,6 +137,50 @@ impl Forge {
         git::init_bare(&path)?;
         crate::hooks::install(&path)?;
         Ok(json!({ "name": name, "created": true }))
+    }
+
+    /// Bring an existing project in, once: main (required), all tags and the
+    /// named branches, fetched server-side into a new repo. No token can push
+    /// main or tags, so this owner-only import is the one way history arrives;
+    /// from then on the gate applies.
+    pub fn repo_import(&self, p: &Principal, name: &str, from: &str, branches: &[String]) -> Result<Value> {
+        require_owner(p, "import repos")?;
+        let path = self.root.repo_path(name).map_err(|e| Error::BadRequest(e.to_string()))?;
+        if path.exists() {
+            return Err(Error::BadRequest(format!("repo {name:?} already exists: import is for new repos")));
+        }
+        let mut refspecs = vec!["+refs/heads/main:refs/heads/main".to_string(), "+refs/tags/*:refs/tags/*".to_string()];
+        for b in branches {
+            let full = git::branch_ref(b).map_err(|e| Error::BadRequest(e.to_string()))?;
+            if full != MAIN {
+                refspecs.push(format!("+{full}:{full}"));
+            }
+        }
+        // Build it out of sight, then move it into place, so a failed or
+        // half-done import never shows up as a repo.
+        let tmp = self.root.repos_dir().join(format!(".import-{name}-{}.git", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let result = (|| -> anyhow::Result<()> {
+            git::init_bare(&tmp)?;
+            git::fetch_refs(&tmp, from, &refspecs)?;
+            if git::resolve(&tmp, MAIN)?.is_none() {
+                anyhow::bail!("the source has no main branch");
+            }
+            crate::hooks::install(&tmp)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(Error::BadRequest(format!("import failed: {e:#}")));
+        }
+        let main = git::resolve(&path, MAIN)?;
+        let imported: Vec<String> = git::branches(&path)?.into_iter().map(|(r, _)| r).collect();
+        eprintln!("mf: {} imported {name} from {from} (main {})", p.user, main.as_deref().unwrap_or("?"));
+        Ok(json!({
+            "name": name, "imported": true, "from": from, "by": p.user,
+            "main": main, "branches": imported, "tags": git::tag_count(&path)?,
+        }))
     }
 
     fn head(&self, repo: &std::path::Path, branch: &str) -> Result<(String, String)> {

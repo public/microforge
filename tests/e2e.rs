@@ -609,3 +609,46 @@ fn notifies_on_review_request_and_stale_requests() {
     let got = read_inbox("ci_failed");
     assert!(got.contains("[ci_failed mf-12]") && got.contains("which is up for review"), "{got}");
 }
+
+#[test]
+fn import_brings_history_in_once_then_the_gate_applies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+
+    // An existing project: two commits on main, a tag, two other branches.
+    let src = tmp.path().join("src");
+    ok(&Command::new("git").args(["init", "-q", "-b", "main"]).arg(&src).output().unwrap());
+    std::fs::write(src.join("a"), "1").unwrap();
+    ok(&git(&src, &["add", "-A"]));
+    ok(&git(&src, &["commit", "-q", "-m", "one"]));
+    ok(&git(&src, &["tag", "v1"]));
+    std::fs::write(src.join("a"), "2").unwrap();
+    ok(&git(&src, &["commit", "-q", "-am", "two"]));
+    ok(&git(&src, &["branch", "feature/keep"]));
+    ok(&git(&src, &["branch", "feature/skip"]));
+    let main = ok(&git(&src, &["rev-parse", "main"])).trim().to_string();
+    let from = src.to_str().unwrap();
+
+    refused(&mf(&s, &agent, &["repo", "import", "proj", "--from", from]), "agent importing");
+    refused(&mf(&s, &owner, &["repo", "import", "proj", "--from", "ext::sh -c touch% /tmp/pwned"]), "ext:: transport");
+    let v = json(&mf(&s, &owner, &["repo", "import", "proj", "--from", from, "--branch", "feature/keep", "--json"]));
+    assert_eq!(v["main"], main.as_str());
+    assert_eq!(v["tags"], 1);
+    let branches = v["branches"].to_string();
+    assert!(branches.contains("feature/keep") && !branches.contains("feature/skip"), "{branches}");
+    refused(&mf(&s, &owner, &["repo", "import", "proj", "--from", from]), "importing over an existing repo");
+    assert!(ok(&mf(&s, &agent, &["repo", "list"])).lines().all(|l| !l.starts_with('.')));
+
+    // From here on, the gate: the imported repo refuses pushes to main and tags.
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/proj.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    assert_eq!(ok(&git(&work, &["rev-parse", "HEAD"])).trim(), main);
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "three"]));
+    refused(&git(&work, &["push", "-q", "origin", "HEAD:main"]), "push to imported main");
+    refused(&git(&work, &["push", "-q", "origin", "HEAD:refs/tags/v2"]), "push a tag to the imported repo");
+    ok(&git(&work, &["push", "-q", "origin", "HEAD:agent/mf-13-after-import"]));
+}

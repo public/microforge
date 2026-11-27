@@ -91,6 +91,20 @@ impl Client {
         Ok(())
     }
 
+    pub fn repo_import(&self, name: &str, from: &str, branches: &[String]) -> Result<()> {
+        let v = self.post("/api/repos/import", json!({ "name": name, "from": from, "branches": branches }))?;
+        self.print(&v, |v| {
+            let main = v["main"].as_str().unwrap_or("");
+            format!(
+                "imported {name}: main at {}, {} branch(es), {} tag(s)",
+                &main[..12.min(main.len())],
+                v["branches"].as_array().map_or(0, Vec::len),
+                v["tags"]
+            )
+        });
+        Ok(())
+    }
+
     pub fn status(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.get(&format!("/api/repos/{}/status?ref={}", enc(repo), enc(branch)))?;
         self.print(&v, |v| {

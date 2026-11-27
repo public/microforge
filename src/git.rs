@@ -134,3 +134,24 @@ pub fn branches(repo: &Path) -> Result<Vec<(String, String)>> {
         .filter_map(|l| l.split_once(' ').map(|(r, s)| (r.to_string(), s.to_string())))
         .collect())
 }
+
+/// Fetch refspecs from `from` into `repo`, with only ordinary transports
+/// allowed (never ext::, which runs commands). Runs no hooks.
+pub fn fetch_refs(repo: &Path, from: &str, refspecs: &[String]) -> Result<()> {
+    if from.starts_with('-') {
+        bail!("invalid source {from:?}");
+    }
+    let mut c = git(repo);
+    c.args(["-c", "protocol.allow=never"]);
+    for p in ["file", "http", "https", "git", "ssh"] {
+        c.args(["-c", &format!("protocol.{p}.allow=always")]);
+    }
+    c.args(["fetch", "--quiet", "--no-write-fetch-head", from]).args(refspecs);
+    run(c).map(|_| ())
+}
+
+pub fn tag_count(repo: &Path) -> Result<usize> {
+    let mut c = git(repo);
+    c.args(["for-each-ref", "--format=x", "refs/tags/"]);
+    Ok(run(c)?.lines().count())
+}

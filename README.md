@@ -18,6 +18,7 @@ $MF serve --listen 127.0.0.1:8470          # data in ~/.microforge
 ```sh
 export MF_URL=http://127.0.0.1:8470 MF_TOKEN=<owner token>
 mf repo create demo
+mf repo import wicket --from /path/to/clone --branch some/branch   # once, for an existing project
 git clone http://alex:$MF_TOKEN@127.0.0.1:8470/git/demo.git
 
 # as an agent (MF_TOKEN=<agent token>), inside the clone:

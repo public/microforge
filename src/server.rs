@@ -173,6 +173,14 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
         (Get, ["api", "queue"]) => json_resp(200, &forge.queue(query_param(query, "repo").as_deref())?),
         (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?)),
+        (Post, ["api", "repos", "import"]) => {
+            let branches: Vec<String> = body
+                .get("branches")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            json_resp(201, &forge.repo_import(p, &need(body, query, "name")?, &need(body, query, "from")?, &branches)?)
+        }
         (Post, ["api", "repos"]) => json_resp(201, &forge.repo_create(p, &need(body, query, "name")?)?),
         (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci"]) => {

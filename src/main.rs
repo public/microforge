@@ -114,6 +114,16 @@ enum TokenCmd {
 enum RepoCmd {
     List,
     Create { name: String },
+    /// Import an existing project once (owner): main, all tags and --branch ones.
+    /// The source is read by the server: a path on its machine or a URL it can fetch.
+    Import {
+        name: String,
+        #[arg(long)]
+        from: String,
+        /// Also import this branch (repeatable).
+        #[arg(long = "branch")]
+        branches: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -214,6 +224,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Repo { cmd: RepoCmd::List } => client()?.repo_list()?,
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
+        Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,
         Cmd::Status { branch } => client()?.status(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Status { branch } } => client()?.ci_status(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Wait { branch, timeout } } => {
