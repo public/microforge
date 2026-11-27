@@ -1,0 +1,13 @@
+# MF_ROOT/ci.toml on home1: lets Rust repos build offline in the CI sandbox.
+# The toolchain and crate cache are visible read-only; CARGO_HOME is the
+# job's writable /tmp, with the host's registry mounted inside it.
+timeout_s = 1800
+sandbox = "bwrap"
+ro_binds = [
+  "/home/alexs/.rustup/toolchains/stable-x86_64-unknown-linux-gnu",
+  "/home/alexs/.cargo/registry:/tmp/cargo/registry",
+]
+
+[env]
+PATH = "/home/alexs/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_HOME = "/tmp/cargo"

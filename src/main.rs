@@ -1,0 +1,175 @@
+mod ci;
+mod client;
+mod config;
+mod forge;
+mod git;
+mod hooks;
+mod server;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// microforge: an agent-first personal code forge.
+#[derive(Parser)]
+#[command(name = "mf", version)]
+struct Cli {
+    /// Print JSON instead of human text.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Repo to act on (default: from this clone's origin URL).
+    #[arg(short = 'R', long, global = true, env = "MF_REPO")]
+    repo: Option<String>,
+    /// Server URL for client commands.
+    #[arg(long, global = true, env = "MF_URL", default_value = "http://127.0.0.1:8470")]
+    url: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the server (git over HTTP, API, CI worker).
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8470")]
+        listen: String,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+    },
+    /// Manage tokens (on the server's machine).
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
+    /// List or create repos.
+    Repo {
+        #[command(subcommand)]
+        cmd: RepoCmd,
+    },
+    /// What the gate says about a branch.
+    Status { branch: String },
+    /// CI results and logs.
+    Ci {
+        #[command(subcommand)]
+        cmd: CiCmd,
+    },
+    /// Approve a branch's head commit (owner).
+    Approve { branch: String },
+    /// Fast-forward main to a branch, if the gate allows it (owner).
+    Merge { branch: String },
+    /// Git hooks; installed into each repo, not run by hand.
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        cmd: HookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Mint a token for a person. Printed once; only its hash is stored.
+    Add {
+        #[arg(long)]
+        user: String,
+        /// owner or agent
+        #[arg(long)]
+        role: String,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepoCmd {
+    List,
+    Create { name: String },
+}
+
+#[derive(Subcommand)]
+enum CiCmd {
+    /// The CI result for the branch's head commit.
+    Status { branch: String },
+    /// Block until CI finishes; exit 0 only on pass.
+    Wait {
+        branch: String,
+        /// Seconds to wait.
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
+    /// Print a run's log.
+    Log {
+        run: u64,
+        #[arg(long)]
+        tail: Option<usize>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookCmd {
+    Update { refname: String, old: String, new: String },
+    PostReceive,
+}
+
+fn default_root(root: Option<PathBuf>) -> Result<config::Root> {
+    let dir = match root {
+        Some(r) => r,
+        None => PathBuf::from(std::env::var("HOME").context("HOME not set")?).join(".microforge"),
+    };
+    Ok(config::Root::new(dir))
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("mf: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run(cli: Cli) -> Result<i32> {
+    let client = || -> Result<client::Client> {
+        let token = std::env::var("MF_TOKEN").context("set MF_TOKEN to your microforge token")?;
+        Ok(client::Client { url: cli.url.clone(), token, json: cli.json })
+    };
+    let repo = || -> Result<String> {
+        cli.repo
+            .clone()
+            .or_else(client::repo_from_origin)
+            .context("no repo: pass -R <repo> or run inside a clone")
+    };
+    match &cli.cmd {
+        Cmd::Serve { listen, root } => {
+            let root = default_root(root.clone())?;
+            root.ensure()?;
+            let forge = Arc::new(forge::Forge::new(root));
+            ci::Settings::load(&forge.root)?; // fail at start on a broken ci.toml
+            ci::spawn_worker(forge.clone());
+            server::serve(forge, listen)?;
+        }
+        Cmd::Token { cmd: TokenCmd::Add { user, role, root } } => {
+            let Some(role) = config::Role::parse(role) else { bail!("role must be owner or agent") };
+            let token = default_root(root.clone())?.add_token(user, role)?;
+            println!("{token}");
+        }
+        Cmd::Repo { cmd: RepoCmd::List } => client()?.repo_list()?,
+        Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
+        Cmd::Status { branch } => client()?.status(&repo()?, branch)?,
+        Cmd::Ci { cmd: CiCmd::Status { branch } } => client()?.ci_status(&repo()?, branch)?,
+        Cmd::Ci { cmd: CiCmd::Wait { branch, timeout } } => {
+            let passed = client()?.ci_wait(&repo()?, branch, Duration::from_secs(*timeout))?;
+            return Ok(if passed { 0 } else { 1 });
+        }
+        Cmd::Ci { cmd: CiCmd::Log { run, tail } } => client()?.ci_log(&repo()?, *run, *tail)?,
+        Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
+        Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
+        Cmd::Hook { cmd: HookCmd::Update { refname, .. } } => return Ok(hooks::run_update(refname)),
+        Cmd::Hook { cmd: HookCmd::PostReceive } => hooks::run_post_receive()?,
+    }
+    Ok(0)
+}

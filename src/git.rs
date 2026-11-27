@@ -1,0 +1,115 @@
+//! Thin wrappers over the `git` binary. All state lives in refs, so this is
+//! the whole storage layer.
+
+use anyhow::{Context, Result, bail};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub const ZERO: &str = "0000000000000000000000000000000000000000";
+
+fn git(repo: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("--git-dir").arg(repo);
+    // The server writes notes and refs as itself, not as any user.
+    c.env("GIT_AUTHOR_NAME", "microforge")
+        .env("GIT_AUTHOR_EMAIL", "mf@localhost")
+        .env("GIT_COMMITTER_NAME", "microforge")
+        .env("GIT_COMMITTER_EMAIL", "mf@localhost");
+    c
+}
+
+fn run(mut c: Command) -> Result<String> {
+    let out = c.stderr(Stdio::piped()).output().context("running git")?;
+    if !out.status.success() {
+        bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn init_bare(repo: &Path) -> Result<()> {
+    let out = Command::new("git")
+        .args(["init", "--bare", "--quiet", "-b", "main"])
+        .arg(repo)
+        .output()?;
+    if !out.status.success() {
+        bail!("git init failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Turn a branch name (`agent/x` or `refs/heads/agent/x`) into a full ref,
+/// refusing anything git would not accept as a branch.
+pub fn branch_ref(name: &str) -> Result<String> {
+    let short = name.strip_prefix("refs/heads/").unwrap_or(name);
+    if short.is_empty() || short.starts_with('-') {
+        bail!("invalid branch name {name:?}");
+    }
+    let full = format!("refs/heads/{short}");
+    let ok = Command::new("git")
+        .args(["check-ref-format", &full])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        bail!("invalid branch name {name:?}");
+    }
+    Ok(full)
+}
+
+/// The commit a full ref points at, or None if the ref does not exist.
+pub fn resolve(repo: &Path, full_ref: &str) -> Result<Option<String>> {
+    let out = git(repo)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{full_ref}^{{commit}}")])
+        .output()?;
+    if out.status.success() {
+        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let st = git(repo)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()?;
+    match st.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("git merge-base failed"),
+    }
+}
+
+/// Move a ref, but only if it still has the value we checked (`ZERO` = must not exist).
+pub fn update_ref(repo: &Path, full_ref: &str, new: &str, old: &str, msg: &str) -> Result<()> {
+    let mut c = git(repo);
+    c.args(["update-ref", "-m", msg, full_ref, new, old]);
+    run(c).map(|_| ())
+}
+
+pub fn note_show(repo: &Path, notes_ref: &str, sha: &str) -> Result<Option<String>> {
+    let out = git(repo)
+        .args(["notes", "--ref", notes_ref, "show", sha])
+        .stderr(Stdio::null())
+        .output()?;
+    if out.status.success() {
+        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn note_write(repo: &Path, notes_ref: &str, sha: &str, body: &str) -> Result<()> {
+    let mut child = git(repo)
+        .args(["notes", "--ref", notes_ref, "add", "-f", "-F", "-", sha])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(body.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("git notes failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}

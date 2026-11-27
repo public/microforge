@@ -1,0 +1,292 @@
+//! `mf serve`: one port for git smart-HTTP (`/git/<repo>.git/...`, via
+//! `git http-backend`) and the JSON API (`/api/...`). Every request needs a
+//! token: as the HTTP Basic password for git, or `Authorization: Bearer`.
+
+use crate::config::Principal;
+use crate::forge::{Error, Forge};
+use anyhow::{Context, Result};
+use base64::Engine;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use tiny_http::{Header, Method, Request, Response, StatusCode};
+
+type Resp = Response<Box<dyn Read + Send>>;
+
+fn header(name: &str, value: &str) -> Header {
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+}
+
+fn json_resp(code: u16, v: &Value) -> Resp {
+    let body = serde_json::to_vec_pretty(v).unwrap();
+    let len = body.len();
+    Response::new(
+        StatusCode(code),
+        vec![header("Content-Type", "application/json")],
+        Box::new(std::io::Cursor::new(body)) as Box<dyn Read + Send>,
+        Some(len),
+        None,
+    )
+}
+
+fn text_resp(code: u16, s: String) -> Resp {
+    let len = s.len();
+    Response::new(
+        StatusCode(code),
+        vec![header("Content-Type", "text/plain; charset=utf-8")],
+        Box::new(std::io::Cursor::new(s.into_bytes())) as Box<dyn Read + Send>,
+        Some(len),
+        None,
+    )
+}
+
+fn unauthorized() -> Resp {
+    let mut r = json_resp(401, &json!({ "error": "a valid token is required" }));
+    r.add_header(header("WWW-Authenticate", "Basic realm=\"microforge\""));
+    r
+}
+
+fn error_resp(e: Error) -> Resp {
+    match e {
+        Error::BadRequest(m) => json_resp(400, &json!({ "error": m })),
+        Error::Forbidden(m) => json_resp(403, &json!({ "error": m })),
+        Error::NotFound(m) => json_resp(404, &json!({ "error": m })),
+        Error::Refused(v) => json_resp(409, &v),
+        Error::Internal(e) => {
+            eprintln!("mf serve: {e:#}");
+            json_resp(500, &json!({ "error": "internal error" }))
+        }
+    }
+}
+
+fn token_from(req: &Request) -> Option<String> {
+    let auth = req.headers().iter().find(|h| h.field.equiv("Authorization"))?;
+    let v = auth.value.as_str();
+    if let Some(t) = v.strip_prefix("Bearer ") {
+        return Some(t.trim().to_string());
+    }
+    let b = v.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(b.trim()).ok()?;
+    let s = String::from_utf8(decoded).ok()?;
+    let (_user, pass) = s.split_once(':')?;
+    Some(pass.to_string())
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%' && i + 2 < b.len())
+            .then(|| std::str::from_utf8(&b[i + 1..i + 3]).ok())
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (b[i], hex) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (b'+', _) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (percent_decode(k) == key).then(|| percent_decode(v))
+    })
+}
+
+pub fn serve(forge: Arc<Forge>, listen: &str) -> Result<()> {
+    let server = tiny_http::Server::http(listen).map_err(|e| anyhow::anyhow!("listening on {listen}: {e}"))?;
+    eprintln!("mf serve: listening on http://{listen} (root {})", forge.root.dir.display());
+    for req in server.incoming_requests() {
+        let forge = forge.clone();
+        std::thread::spawn(move || handle(&forge, req));
+    }
+    Ok(())
+}
+
+fn handle(forge: &Forge, mut req: Request) {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let (path, query) = (path.to_string(), query.to_string());
+
+    if path == "/healthz" {
+        let _ = req.respond(text_resp(200, "ok\n".into()));
+        return;
+    }
+
+    let principal = match token_from(&req).and_then(|t| forge.root.users().ok()?.lookup(&t)) {
+        Some(p) => p,
+        None => {
+            let _ = req.respond(unauthorized());
+            return;
+        }
+    };
+
+    if let Some(rest) = path.strip_prefix("/git/") {
+        match git_cgi(forge, &principal, &mut req, rest, &query) {
+            Ok(resp) => {
+                let _ = req.respond(resp);
+            }
+            Err(e) => {
+                let _ = req.respond(error_resp(e));
+            }
+        }
+        return;
+    }
+
+    let method = req.method().clone();
+    let mut body = String::new();
+    let _ = req.as_reader().take(1 << 20).read_to_string(&mut body);
+    let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    let resp = match api(forge, &principal, &method, &path, &query, &body) {
+        Ok(r) => r,
+        Err(e) => error_resp(e),
+    };
+    let _ = req.respond(resp);
+}
+
+fn need<'a>(body: &'a Value, query: &str, key: &str) -> Result<String, Error> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| query_param(query, key))
+        .ok_or_else(|| Error::BadRequest(format!("missing {key:?}")))
+}
+
+fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, body: &Value) -> Result<Resp, Error> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    use Method::*;
+    Ok(match (method, segs.as_slice()) {
+        (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
+        (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?)),
+        (Post, ["api", "repos"]) => json_resp(201, &forge.repo_create(p, &need(body, query, "name")?)?),
+        (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
+        (Get, ["api", "repos", r, "ci"]) => {
+            let st = forge.status(r, &need(body, query, "ref")?)?;
+            json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"] }))
+        }
+        (Get, ["api", "repos", r, "ci", "log", run]) => {
+            let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
+            let p = forge.log_path(r, run)?;
+            match std::fs::read_to_string(&p) {
+                Ok(s) => text_resp(200, s),
+                Err(_) => return Err(Error::NotFound(format!("no log for run {run}"))),
+            }
+        }
+        (Post, ["api", "repos", r, "approve"]) => json_resp(200, &forge.approve(p, r, &need(body, query, "ref")?)?),
+        (Post, ["api", "repos", r, "merge"]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),
+        _ => return Err(Error::NotFound(format!("no route {method} {path}"))),
+    })
+}
+
+/// Hand the request to `git http-backend` as CGI. The body is spooled to a
+/// temp file first, so the backend can never block us writing its stdin
+/// while we wait on its stdout.
+fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &str) -> Result<Resp, Error> {
+    let repo_seg = rest.split('/').next().unwrap_or("");
+    let name = repo_seg
+        .strip_suffix(".git")
+        .ok_or_else(|| Error::NotFound("git URLs look like /git/<repo>.git".into()))?;
+    forge.repo(name)?;
+
+    let mut body = tempfile::tempfile()?;
+    std::io::copy(req.as_reader(), &mut body)?;
+    use std::io::Seek;
+    body.rewind()?;
+
+    let hdr = |n: &str| {
+        req.headers()
+            .iter()
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(n))
+            .map(|h| h.value.as_str().to_string())
+    };
+    let exe = std::env::current_exe().context("finding mf binary")?;
+    let mut cmd = Command::new("git");
+    cmd.arg("http-backend")
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("GIT_PROJECT_ROOT", forge.root.repos_dir())
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env("PATH_INFO", format!("/{rest}"))
+        .env("QUERY_STRING", query)
+        .env("REQUEST_METHOD", req.method().as_str())
+        .env("REMOTE_USER", &p.user)
+        .env("REMOTE_ADDR", req.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default())
+        .env("MF_EXE", exe)
+        .env("MF_ROOT", &forge.root.dir)
+        .env("MF_USER", &p.user)
+        .env("MF_ROLE", p.role.to_string());
+    if let Some(v) = hdr("Content-Type") {
+        cmd.env("CONTENT_TYPE", v);
+    }
+    if let Some(n) = req.body_length() {
+        cmd.env("CONTENT_LENGTH", n.to_string());
+    }
+    if let Some(v) = hdr("Content-Encoding") {
+        cmd.env("HTTP_CONTENT_ENCODING", v);
+    }
+    if let Some(v) = hdr("Git-Protocol") {
+        cmd.env("GIT_PROTOCOL", v);
+    }
+    let mut child = cmd
+        .stdin(Stdio::from(body))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("starting git http-backend")?;
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+
+    // CGI response: headers, a blank line, then the body.
+    let mut code = 200u16;
+    let mut headers = vec![];
+    loop {
+        let mut line = String::new();
+        if out.read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("Status") {
+                code = v.split_whitespace().next().and_then(|c| c.parse().ok()).unwrap_or(500);
+            } else {
+                headers.push(header(k.trim(), v));
+            }
+        }
+    }
+    // Reap the child once the body has been streamed.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(Response::new(StatusCode(code), headers, Box::new(out) as Box<dyn Read + Send>, None, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_query() {
+        assert_eq!(query_param("ref=agent%2Fmf-1-x&a=b", "ref").as_deref(), Some("agent/mf-1-x"));
+        assert_eq!(query_param("ref=agent/x", "ref").as_deref(), Some("agent/x"));
+        assert_eq!(query_param("x=1", "ref"), None);
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz"), "%zz");
+    }
+}

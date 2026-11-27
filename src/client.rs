@@ -1,0 +1,201 @@
+//! The `mf` client commands: thin calls to the HTTP API. Human text by
+//! default, the API's JSON with `--json`.
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+pub struct Client {
+    pub url: String,
+    pub token: String,
+    pub json: bool,
+}
+
+/// An API call that came back with an error status.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = self.body.get("error").and_then(Value::as_str).unwrap_or("request failed");
+        write!(f, "{msg} (HTTP {})", self.status)?;
+        if let Some(rs) = self.body.get("reasons").and_then(Value::as_array) {
+            for r in rs {
+                write!(f, "\n  - {}", r.as_str().unwrap_or_default())?;
+            }
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for ApiError {}
+
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+impl Client {
+    fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<ureq::Response> {
+        let req = ureq::request(method, &format!("{}{path}", self.url.trim_end_matches('/')))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .timeout(Duration::from_secs(60));
+        let res = match body {
+            Some(b) => req.send_json(b),
+            None => req.call(),
+        };
+        match res {
+            Ok(r) => Ok(r),
+            Err(ureq::Error::Status(status, r)) => {
+                let body = r.into_json().unwrap_or(Value::Null);
+                Err(ApiError { status, body }.into())
+            }
+            Err(e) => Err(e).with_context(|| format!("talking to {}", self.url)),
+        }
+    }
+
+    fn get(&self, path: &str) -> Result<Value> {
+        Ok(self.call("GET", path, None)?.into_json()?)
+    }
+
+    fn post(&self, path: &str, body: Value) -> Result<Value> {
+        Ok(self.call("POST", path, Some(body))?.into_json()?)
+    }
+
+    fn print(&self, v: &Value, human: impl FnOnce(&Value) -> String) {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(v).unwrap());
+        } else {
+            println!("{}", human(v));
+        }
+    }
+
+    pub fn repo_list(&self) -> Result<()> {
+        let v = self.get("/api/repos")?;
+        self.print(&v, |v| {
+            v.as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+        });
+        Ok(())
+    }
+
+    pub fn repo_create(&self, name: &str) -> Result<()> {
+        let v = self.post("/api/repos", json!({ "name": name }))?;
+        let url = format!("{}/git/{name}.git", self.url.trim_end_matches('/'));
+        self.print(&v, |_| format!("created {name}\nclone: git clone {url}"));
+        Ok(())
+    }
+
+    pub fn status(&self, repo: &str, branch: &str) -> Result<()> {
+        let v = self.get(&format!("/api/repos/{}/status?ref={}", enc(repo), enc(branch)))?;
+        self.print(&v, |v| {
+            let sha = v["sha"].as_str().unwrap_or("");
+            let ci = match &v["ci"] {
+                Value::Null => "none".to_string(),
+                c => format!("{} (run {})", c["status"].as_str().unwrap_or("?"), c["run"]),
+            };
+            let mut s = format!(
+                "{} at {}\nci:        {ci}\napproved:  {}\nmergeable: {}",
+                v["ref"].as_str().unwrap_or(""),
+                &sha[..12.min(sha.len())],
+                v["approved"],
+                v["mergeable"]
+            );
+            for r in v["reasons"].as_array().into_iter().flatten() {
+                s.push_str(&format!("\n  - {}", r.as_str().unwrap_or("")));
+            }
+            s
+        });
+        Ok(())
+    }
+
+    fn ci(&self, repo: &str, branch: &str) -> Result<Value> {
+        self.get(&format!("/api/repos/{}/ci?ref={}", enc(repo), enc(branch)))
+    }
+
+    fn ci_line(v: &Value) -> String {
+        let sha = v["sha"].as_str().unwrap_or("");
+        match &v["ci"] {
+            Value::Null => format!("{}: no CI result yet", &sha[..12.min(sha.len())]),
+            c => format!(
+                "{}: {} (run {}, {}){}",
+                &sha[..12.min(sha.len())],
+                c["status"].as_str().unwrap_or("?"),
+                c["run"],
+                c["summary"].as_str().unwrap_or("in progress"),
+                c["duration_s"].as_u64().map(|d| format!(" in {d}s")).unwrap_or_default()
+            ),
+        }
+    }
+
+    pub fn ci_status(&self, repo: &str, branch: &str) -> Result<()> {
+        let v = self.ci(repo, branch)?;
+        self.print(&v, Self::ci_line);
+        Ok(())
+    }
+
+    /// Block until the branch head's CI result is final. Exits non-zero
+    /// unless it passed, so agents can `mf ci wait x && ...`.
+    pub fn ci_wait(&self, repo: &str, branch: &str, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let v = self.ci(repo, branch)?;
+            let done = v["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error"))
+                && v["ci"]["sha"] == v["sha"];
+            if done {
+                self.print(&v, Self::ci_line);
+                return Ok(v["ci"]["status"] == "pass");
+            }
+            if Instant::now() >= deadline {
+                self.print(&v, Self::ci_line);
+                bail!("timed out waiting for CI");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    pub fn ci_log(&self, repo: &str, run: u64, tail: Option<usize>) -> Result<()> {
+        let text = self.call("GET", &format!("/api/repos/{}/ci/log/{run}", enc(repo)), None)?.into_string()?;
+        let text = match tail {
+            Some(n) => {
+                let lines: Vec<&str> = text.lines().collect();
+                lines[lines.len().saturating_sub(n)..].join("\n") + "\n"
+            }
+            None => text,
+        };
+        if self.json {
+            println!("{}", json!({ "run": run, "log": text }));
+        } else {
+            print!("{text}");
+        }
+        Ok(())
+    }
+
+    pub fn approve(&self, repo: &str, branch: &str) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/approve", enc(repo)), json!({ "ref": branch }))?;
+        self.print(&v, |v| format!("approved {} at {}", v["ref"].as_str().unwrap_or(""), v["sha"].as_str().unwrap_or("")));
+        Ok(())
+    }
+
+    pub fn merge(&self, repo: &str, branch: &str) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/merge", enc(repo)), json!({ "ref": branch }))?;
+        self.print(&v, |v| format!("main is now {}", v["merged"].as_str().unwrap_or("")));
+        Ok(())
+    }
+}
+
+/// The repo name from this directory's `origin` remote (`.../<name>.git`).
+pub fn repo_from_origin() -> Option<String> {
+    let out = std::process::Command::new("git").args(["remote", "get-url", "origin"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8(out.stdout).ok()?;
+    let last = url.trim().trim_end_matches('/').rsplit('/').next()?;
+    Some(last.strip_suffix(".git").unwrap_or(last).to_string())
+}
