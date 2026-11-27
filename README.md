@@ -63,6 +63,15 @@ git config --global credential.http://127.0.0.1:8470.helper \
 `main` from the forge (only if its CI passed), installs it, restarts the
 service, and rolls back if it doesn't come back healthy.
 
+## Backups
+
+`deploy/backup.sh` writes one tarball per run to `~/.microforge-backups`
+(newest 14 kept): a git bundle per repo with every ref (branches, CI and
+review notes, Beads' `refs/dolt`), plus `users.toml`, `ci.toml` and the CI
+logs. With `MF_BACKUP_DEST=user@host:dir` it also rsyncs each one off the
+box. `deploy/mf-backup.timer` runs it nightly; `deploy/restore.sh <tarball>
+<new-root>` rebuilds a data root you can point `mf serve` at.
+
 ## Not yet
 
 The CI sandbox runs as your own user and still sees `/etc`, so it isn't

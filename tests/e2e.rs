@@ -238,3 +238,51 @@ fn git_credential_helper_keeps_tokens_out_of_urls() {
     std::fs::write(&token_file, "mf_wrong\n").unwrap();
     refused(&clone("b", &helper), "clone with a bad token");
 }
+
+#[test]
+fn backup_and_restore_keep_the_gate_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "keep"]));
+    ok(&mf(&s, &owner, &["repo", "create", "empty"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/keep.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "echo ok");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-2-keep"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "keep me"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-2-keep"]));
+    ok(&mf(&s, &agent, &["-R", "keep", "ci", "wait", "agent/mf-2-keep", "--timeout", "60"]));
+    ok(&mf(&s, &owner, &["-R", "keep", "approve", "agent/mf-2-keep"]));
+    let before = json(&mf(&s, &owner, &["-R", "keep", "status", "agent/mf-2-keep", "--json"]));
+    drop(s);
+
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
+    let backups = tmp.path().join("backups");
+    ok(&Command::new("sh").arg(scripts.join("backup.sh")).env("MF_ROOT", &root).env("MF_BACKUP_DIR", &backups).env_remove("MF_BACKUP_DEST").output().unwrap());
+    let tarball = std::fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
+
+    let restored = tmp.path().join("restored");
+    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", MF).output().unwrap());
+    refused(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", MF).output().unwrap(), "restoring over a non-empty root");
+    assert_eq!(std::fs::read_to_string(restored.join("ci.toml")).unwrap(), std::fs::read_to_string(root.join("ci.toml")).unwrap());
+
+    // Same tokens, same repos, same CI and review notes, same gate.
+    let s2 = start(&restored);
+    let repos = ok(&mf(&s2, &agent, &["repo", "list"]));
+    assert!(repos.contains("keep") && repos.contains("empty"), "{repos}");
+    let after = json(&mf(&s2, &owner, &["-R", "keep", "status", "agent/mf-2-keep", "--json"]));
+    assert_eq!(after["sha"], before["sha"]);
+    assert_eq!(after["ci"], before["ci"]);
+    assert_eq!(after["reviews"], before["reviews"]);
+    assert_eq!(after["mergeable"], true);
+    let head = Command::new("git").arg("--git-dir").arg(restored.join("repos/keep.git")).args(["symbolic-ref", "HEAD"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "refs/heads/main");
+    let remote2 = format!("{}/git/keep.git", s2.url.replace("http://", &format!("http://agent:{agent}@")));
+    refused(&git(&work, &["push", "-q", &remote2, "HEAD:main"]), "agent push to main after restore");
+    ok(&mf(&s2, &owner, &["-R", "keep", "merge", "agent/mf-2-keep"]));
+}

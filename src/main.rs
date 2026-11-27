@@ -122,6 +122,8 @@ enum CiCmd {
 enum HookCmd {
     Update { refname: String, old: String, new: String },
     PostReceive,
+    /// (Re)install mf's hooks into a bare repo, e.g. after a restore.
+    Install { path: PathBuf },
 }
 
 fn default_root(root: Option<PathBuf>) -> Result<config::Root> {
@@ -182,6 +184,7 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
         Cmd::Hook { cmd: HookCmd::Update { refname, .. } } => return Ok(hooks::run_update(refname)),
         Cmd::Hook { cmd: HookCmd::PostReceive } => hooks::run_post_receive()?,
+        Cmd::Hook { cmd: HookCmd::Install { path } } => hooks::install(path)?,
         Cmd::GitCredential { action, token_file } => {
             // git sends key=value lines; drain them so it never blocks writing.
             std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new())?;

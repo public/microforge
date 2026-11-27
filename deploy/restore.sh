@@ -1,0 +1,39 @@
+#!/bin/sh
+# Restore a backup made by backup.sh into a new, empty MF_ROOT.
+#   deploy/restore.sh <mf-backup-....tar.zst> <new-root>
+# Then point mf serve at <new-root>. Refuses to touch a non-empty directory.
+set -eu
+umask 077
+[ $# -eq 2 ] || { echo "usage: $0 <backup.tar.zst> <new-root>" >&2; exit 2; }
+backup=$1 root=$2
+MF=${MF_BIN:-mf}
+if [ -e "$root" ] && [ -n "$(ls -A "$root")" ]; then
+  echo "restore: $root is not empty" >&2
+  exit 1
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+tar --zstd -xf "$backup" -C "$tmp"
+src=$(echo "$tmp"/mf-backup-*)
+mkdir -p "$root/repos" "$root/spool" "$root/logs"
+for b in "$src"/repos/*.bundle; do
+  [ -e "$b" ] || continue
+  repo=$(basename "$b" .bundle)
+  git -c init.defaultBranch=main clone -q --mirror "$b" "$root/repos/$repo.git"
+  git --git-dir="$root/repos/$repo.git" remote remove origin 2>/dev/null
+  # mf repos always serve main, even before main exists.
+  git --git-dir="$root/repos/$repo.git" symbolic-ref HEAD refs/heads/main
+  "$MF" hook install "$root/repos/$repo.git"
+done
+for e in "$src"/repos/*.empty; do
+  [ -e "$e" ] || continue
+  repo=$(basename "$e" .empty)
+  git init -q --bare -b main "$root/repos/$repo.git"
+  "$MF" hook install "$root/repos/$repo.git"
+done
+for f in users.toml ci.toml; do
+  [ -e "$src/$f" ] && cp "$src/$f" "$root/$f"
+done
+[ -d "$src/logs" ] && cp -r "$src/logs/." "$root/logs/"
+echo "restored $(ls "$root/repos" | wc -l) repo(s) into $root"
