@@ -6,6 +6,7 @@ mod git;
 mod hooks;
 mod notify;
 mod server;
+mod workflow;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -161,9 +162,11 @@ enum CiCmd {
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
-    /// Print a run's log.
+    /// Print a run's log (every job's, or --job <workflow>/<job>).
     Log {
         run: u64,
+        #[arg(long)]
+        job: Option<String>,
         #[arg(long)]
         tail: Option<usize>,
     },
@@ -231,7 +234,7 @@ fn run(cli: Cli) -> Result<i32> {
             let passed = client()?.ci_wait(&repo()?, branch, Duration::from_secs(*timeout))?;
             return Ok(if passed { 0 } else { 1 });
         }
-        Cmd::Ci { cmd: CiCmd::Log { run, tail } } => client()?.ci_log(&repo()?, *run, *tail)?,
+        Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
         Cmd::Queue => client()?.queue(cli.repo.as_deref())?,

@@ -151,7 +151,19 @@ impl Client {
 
     pub fn ci_status(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.ci(repo, branch)?;
-        self.print(&v, Self::ci_line);
+        self.print(&v, |v| {
+            let mut s = Self::ci_line(v);
+            for j in v["ci"]["jobs"].as_array().into_iter().flatten() {
+                s.push_str(&format!(
+                    "\n  {:<9} {} ({}){}",
+                    j["status"].as_str().unwrap_or("?"),
+                    j["job"].as_str().unwrap_or("?"),
+                    j["runs_on"].as_str().unwrap_or("?"),
+                    j["summary"].as_str().map(|x| format!(" — {x}")).unwrap_or_default()
+                ));
+            }
+            s
+        });
         Ok(())
     }
 
@@ -175,8 +187,12 @@ impl Client {
         }
     }
 
-    pub fn ci_log(&self, repo: &str, run: u64, tail: Option<usize>) -> Result<()> {
-        let text = self.call("GET", &format!("/api/repos/{}/ci/log/{run}", enc(repo)), None)?.into_string()?;
+    pub fn ci_log(&self, repo: &str, run: u64, job: Option<&str>, tail: Option<usize>) -> Result<()> {
+        let path = match job {
+            Some(j) => format!("/api/repos/{}/ci/log/{run}?job={}", enc(repo), enc(j)),
+            None => format!("/api/repos/{}/ci/log/{run}", enc(repo)),
+        };
+        let text = self.call("GET", &path, None)?.into_string()?;
         let text = match tail {
             Some(n) => {
                 let lines: Vec<&str> = text.lines().collect();

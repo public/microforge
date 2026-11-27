@@ -12,8 +12,8 @@
    server-side hook refuses agent pushes outside `agent/*` and any token push to
    `main` or `refs/notes/*`.
 
-4. **CI can't grade itself.** The job runs the repo's `.ci/run` in a sandbox.
-   Only the worker outside it writes the CI note.
+4. **CI can't grade itself.** Jobs come from the repo's `.mf/workflows/` and
+   run in a sandbox. Only the worker outside it writes the CI note.
 
 5. **Issues live in git too.** Beads (`bd`) tracks the work; `bd ready` says
    what to do next. The issue ID in a branch name (`agent/mf-a1b2-fix-login`)
@@ -27,9 +27,9 @@ One `mf` binary, one data root (`MF_ROOT`), no web UI:
 - `users.toml` — tokens (stored hashed) → person + role (`owner` | `agent`).
 - `update` hook — agents may push only `agent/*`; no token push may touch
   `main`, tags or `refs/notes/*`.
-- CI — `post-receive` queues the pushed SHA; a worker outside the job runs
-  `.ci/run` in a throwaway checkout (bubblewrap, no network) and writes
-  `refs/notes/ci`.
+- CI — `post-receive` queues the pushed SHA; a worker outside the jobs runs
+  each job of `.mf/workflows/*.yml` in a throwaway checkout (bubblewrap, no
+  network) and writes `refs/notes/ci`.
 - `mf approve` (owner) writes `refs/notes/review` for one SHA.
 - `mf merge` (owner) fast-forwards `main` only when that SHA has a `pass` CI
   note and an owner approval.

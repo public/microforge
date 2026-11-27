@@ -1,14 +1,18 @@
-//! The CI worker. It takes jobs from the spool, runs the commit's `.ci/run`
-//! in a throwaway checkout under bubblewrap, and writes the verdict itself
-//! from the exit status it saw. The job gets no credentials, no network and
-//! no view of the data root, so it cannot write its own result.
+//! The CI worker. It takes jobs from the spool, reads the commit's workflows
+//! (`.mf/workflows/*.yml`), and runs each triggered job in a fresh checkout
+//! under bubblewrap. It writes every verdict itself, from the exit status it
+//! saw: the job gets no credentials, no network and no view of the data root,
+//! so it cannot write its own result.
 //!
-//! How jobs run is set by `MF_ROOT/ci.toml`, which belongs to the server and
-//! is never read from the branch under test. It is re-read for every job.
+//! What a job gets is the server's business: `MF_ROOT/ci.toml` defines runner
+//! profiles, and a job's `runs-on` picks one. It is re-read for every run and is
+//! never read from the branch under test.
 
 use crate::config::Root;
-use crate::forge::{CiNote, Forge, now};
+use crate::forge::{CiNote, Forge, JobResult, MAIN, now};
+use crate::git;
 use crate::hooks::Job;
+use crate::workflow::{self, PlannedJob};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -17,21 +21,39 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// `MF_ROOT/ci.toml`. Every field is optional.
+/// `MF_ROOT/ci.toml`. Every field is optional. The top level is the
+/// `default` runner profile; `[profile.<name>]` inherits from it.
 ///
 /// ```toml
 /// timeout_s = 1800
 /// sandbox = "bwrap"            # or "none": no isolation, for tests only
 /// # Host paths visible read-only in the job, as "path" or "host:inside".
-/// ro_binds = ["/opt/toolchain", "/home/me/.cargo/registry:/tmp/cargo/registry"]
-/// [env]                        # added to (or replacing) the job's defaults
-/// PATH = "/opt/toolchain/bin:/usr/bin:/bin"
+/// ro_binds = []
+/// [env]
+/// LANG = "C.UTF-8"
+///
+/// [profile.rust]               # runs-on: rust
+/// timeout_s = 3600
+/// ro_binds = ["/opt/rust", "/home/me/.cargo/registry:/tmp/cargo/registry"]
+/// env = { PATH = "/opt/rust/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo" }
 /// ```
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CiConfig {
     timeout_s: Option<u64>,
     sandbox: Option<String>,
+    #[serde(default)]
+    ro_binds: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    profile: BTreeMap<String, ProfileConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileConfig {
+    timeout_s: Option<u64>,
     #[serde(default)]
     ro_binds: Vec<String>,
     #[serde(default)]
@@ -46,13 +68,33 @@ pub enum Sandbox {
     None,
 }
 
-#[derive(Debug)]
-pub struct Settings {
+/// What a job running on one profile gets.
+#[derive(Debug, Clone)]
+pub struct Profile {
+    /// The longest a job may run; a workflow's timeout-minutes can only lower it.
     pub timeout: Duration,
-    pub sandbox: Sandbox,
     /// (host path, path inside the job)
     pub ro_binds: Vec<(PathBuf, PathBuf)>,
     pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+pub struct Settings {
+    pub sandbox: Sandbox,
+    pub profiles: BTreeMap<String, Profile>,
+}
+
+fn binds(list: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
+    list.iter()
+        .map(|b| {
+            let (host, inside) = b.split_once(':').unwrap_or((b, b));
+            let (host, inside) = (PathBuf::from(host), PathBuf::from(inside));
+            if !host.is_absolute() || !inside.is_absolute() {
+                bail!("ci.toml: ro_binds must be absolute paths, got {b:?}");
+            }
+            Ok((host, inside))
+        })
+        .collect()
 }
 
 impl Settings {
@@ -72,22 +114,32 @@ impl Settings {
             "none" => Sandbox::None,
             other => bail!("ci.toml: sandbox must be \"bwrap\" or \"none\", not {other:?}"),
         };
-        let mut ro_binds = vec![];
-        for b in cfg.ro_binds {
-            let (host, inside) = b.split_once(':').unwrap_or((&b, &b));
-            let (host, inside) = (PathBuf::from(host), PathBuf::from(inside));
-            if !host.is_absolute() || !inside.is_absolute() {
-                bail!("ci.toml: ro_binds must be absolute paths, got {b:?}");
-            }
-            ro_binds.push((host, inside));
-        }
         let mut env = BTreeMap::from([
             ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
             ("HOME".to_string(), "/tmp".to_string()),
             ("CI".to_string(), "1".to_string()),
         ]);
         env.extend(cfg.env);
-        Ok(Settings { timeout: Duration::from_secs(cfg.timeout_s.unwrap_or(1800)), sandbox, ro_binds, env })
+        let default = Profile {
+            timeout: Duration::from_secs(cfg.timeout_s.unwrap_or(1800)),
+            ro_binds: binds(&cfg.ro_binds)?,
+            env,
+        };
+        let mut profiles = BTreeMap::new();
+        for (name, pc) in cfg.profile {
+            if name == "default" {
+                bail!("ci.toml: the top level is the default profile; don't name one [profile.default]");
+            }
+            let mut p = default.clone();
+            if let Some(t) = pc.timeout_s {
+                p.timeout = Duration::from_secs(t);
+            }
+            p.ro_binds.extend(binds(&pc.ro_binds).with_context(|| format!("profile {name}"))?);
+            p.env.extend(pc.env);
+            profiles.insert(name, p);
+        }
+        profiles.insert("default".to_string(), default);
+        Ok(Settings { sandbox, profiles })
     }
 }
 
@@ -117,7 +169,7 @@ fn drain(forge: &Forge) -> Result<()> {
         std::fs::remove_file(&f).ok();
         match job {
             Ok(job) => {
-                if let Err(e) = run_job(forge, &job) {
+                if let Err(e) = run_commit(forge, &job) {
                     eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
                 }
             }
@@ -134,7 +186,17 @@ fn next_run(forge: &Forge) -> Result<u64> {
     Ok(n)
 }
 
-fn run_job(forge: &Forge, job: &Job) -> Result<()> {
+/// The log file of one job of a run (`<run>-<workflow>.<job>.log`), or of the
+/// run itself when it failed before any job started (`<run>.log`).
+pub fn log_file(logs: &Path, run: u64, job: Option<&str>) -> PathBuf {
+    match job {
+        Some(j) => logs.join(format!("{run}-{}.log", j.replace('/', "."))),
+        None => logs.join(format!("{run}.log")),
+    }
+}
+
+/// Run every job a push of this commit triggers, and record one verdict.
+fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let repo = forge.repo(&job.repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     // One run per commit: a commit that passed is never run again.
     if let Some(n) = forge.ci_note(&repo, &job.sha).map_err(|e| anyhow::anyhow!("{e:?}"))? {
@@ -143,9 +205,8 @@ fn run_job(forge: &Forge, job: &Job) -> Result<()> {
         }
     }
     let run = next_run(forge)?;
-    let log_dir = forge.root.logs_dir().join(&job.repo);
-    std::fs::create_dir_all(&log_dir)?;
-    let log_path = log_dir.join(format!("{run}.log"));
+    let logs = forge.root.logs_dir().join(&job.repo);
+    std::fs::create_dir_all(&logs)?;
     let mut note = CiNote {
         status: "running".into(),
         run,
@@ -155,34 +216,107 @@ fn run_job(forge: &Forge, job: &Job) -> Result<()> {
         duration_s: None,
         summary: None,
         log: format!("mf ci log {run}"),
+        jobs: vec![],
     };
     let write = |n: &CiNote| forge.write_ci_note(&repo, n).map_err(|e| anyhow::anyhow!("{e:?}"));
     write(&note)?;
-
     let t0 = Instant::now();
-    let result = Settings::load(&forge.root).and_then(|s| {
-        let out = execute(&repo, &job.sha, &log_path, &s);
-        out.map(|o| (o, s.timeout))
-    });
-    let (status, summary) = match result {
-        Ok((Outcome::Exited(0), _)) => ("pass", "exit 0".to_string()),
-        Ok((Outcome::Exited(c), _)) => ("fail", format!("exit {c}")),
-        Ok((Outcome::TimedOut, t)) => ("fail", format!("timed out after {}s", t.as_secs())),
-        Ok((Outcome::NoScript, _)) => ("error", "no executable .ci/run in this commit".to_string()),
-        Err(e) => {
-            std::fs::write(&log_path, format!("microforge: {e:#}\n")).ok();
-            ("error", format!("{e:#}"))
-        }
+
+    let finish = |note: &mut CiNote, status: &str, summary: String| -> Result<()> {
+        note.status = status.into();
+        note.summary = Some(summary);
+        note.duration_s = Some(t0.elapsed().as_secs());
+        write(note)
     };
-    note.status = status.into();
-    note.summary = Some(summary.clone());
-    note.duration_s = Some(t0.elapsed().as_secs());
+    // Planning failures (no workflows, a bad file, an unknown profile) are the
+    // commit's own fault: an `error` verdict, explained in <run>.log.
+    let fail_early = |note: &mut CiNote, why: String| -> Result<()> {
+        std::fs::write(log_file(&logs, run, None), format!("microforge: {why}\n")).ok();
+        finish(note, "error", why)
+    };
+
+    let settings = match Settings::load(&forge.root) {
+        Ok(s) => s,
+        Err(e) => return fail_early(&mut note, format!("server CI config: {e:#}")),
+    };
+    let main = git::resolve(&repo, MAIN).ok().flatten();
+    let files = match workflow_files(&repo, &job.sha) {
+        Ok(f) if f.is_empty() => return fail_early(&mut note, format!("no workflows in {} in this commit", workflow::DIR)),
+        Ok(f) => f,
+        Err(e) => return fail_early(&mut note, format!("{e:#}")),
+    };
+    let branch = job.git_ref.trim_start_matches("refs/heads/");
+    let plan = match workflow::plan(&files, branch).and_then(|p| workflow::check_env_keys(&p).map(|_| p)) {
+        Ok(p) if p.is_empty() => return fail_early(&mut note, format!("no workflow job runs on a push to {branch}")),
+        Ok(p) => p,
+        Err(e) => return fail_early(&mut note, format!("{e:#}")),
+    };
+    if let Some(j) = plan.iter().find(|j| !settings.profiles.contains_key(&j.runs_on)) {
+        return fail_early(&mut note, format!("job {}: runs-on {:?} is not a runner profile on this server", j.id, j.runs_on));
+    }
+
+    note.jobs = plan
+        .iter()
+        .map(|j| JobResult {
+            job: j.id.clone(),
+            runs_on: j.runs_on.clone(),
+            status: "queued".into(),
+            started: None,
+            duration_s: None,
+            summary: None,
+        })
+        .collect();
     write(&note)?;
+
+    for (i, pj) in plan.iter().enumerate() {
+        let blocked = pj.needs.iter().find(|n| note.jobs.iter().any(|r| &&r.job == n && r.status != "pass"));
+        if let Some(n) = blocked {
+            note.jobs[i].status = "skipped".into();
+            note.jobs[i].summary = Some(format!("needs {n}, which did not pass"));
+            write(&note)?;
+            continue;
+        }
+        note.jobs[i].status = "running".into();
+        note.jobs[i].started = Some(now());
+        write(&note)?;
+        let profile = &settings.profiles[&pj.runs_on];
+        let timeout = match pj.timeout_minutes {
+            Some(m) => profile.timeout.min(Duration::from_secs(m * 60)),
+            None => profile.timeout,
+        };
+        let jt = Instant::now();
+        let log = log_file(&logs, run, Some(&pj.id));
+        let ctx = JobCtx { repo: &repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref() };
+        let (status, summary) = match execute(&ctx, pj, &log, settings.sandbox, profile, timeout) {
+            Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
+            Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
+            Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
+            Err(e) => {
+                std::fs::write(&log, format!("microforge: {e:#}\n")).ok();
+                ("error", format!("{e:#}"))
+            }
+        };
+        note.jobs[i].status = status.into();
+        note.jobs[i].summary = Some(summary);
+        note.jobs[i].duration_s = Some(jt.elapsed().as_secs());
+        write(&note)?;
+    }
+
+    let count = |s: &str| note.jobs.iter().filter(|j| j.status == s).count();
+    let (status, summary) = if count("error") > 0 {
+        ("error", format!("{} of {} jobs errored", count("error"), note.jobs.len()))
+    } else if count("pass") == note.jobs.len() {
+        ("pass", format!("{} job(s) passed", note.jobs.len()))
+    } else {
+        let failed: Vec<&str> = note.jobs.iter().filter(|j| j.status != "pass").map(|j| j.job.as_str()).collect();
+        ("fail", format!("not passed: {}", failed.join(", ")))
+    };
+    finish(&mut note, status, summary.clone())?;
+
     // A failure on a branch already put up for review needs the owner to know
     // the request is stale; failures on unrequested work are the agent's.
     if status != "pass" && forge.ever_requested(&repo, &job.sha).unwrap_or(false) {
         let issue = crate::forge::issue_of(&job.git_ref);
-        let branch = job.git_ref.trim_start_matches("refs/heads/");
         crate::notify::send(&forge.root, crate::notify::Event {
             kind: "ci_failed",
             repo: &job.repo,
@@ -194,51 +328,85 @@ fn run_job(forge: &Forge, job: &Job) -> Result<()> {
     Ok(())
 }
 
+/// The commit's workflow files, `(file stem, text)`, read from git (not a
+/// checkout), sorted by name.
+fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
+    let listing = Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["ls-tree", "--name-only", &format!("{sha}:{}", workflow::DIR)])
+        .stderr(Stdio::null())
+        .output()?;
+    if !listing.status.success() {
+        return Ok(vec![]); // no such directory
+    }
+    let mut files = vec![];
+    for name in String::from_utf8_lossy(&listing.stdout).lines() {
+        let Some(stem) = name.strip_suffix(".yml").or_else(|| name.strip_suffix(".yaml")) else { continue };
+        let blob = Command::new("git")
+            .arg("--git-dir")
+            .arg(repo)
+            .args(["show", &format!("{sha}:{}/{name}", workflow::DIR)])
+            .output()?;
+        if !blob.status.success() {
+            bail!("reading {}/{name}", workflow::DIR);
+        }
+        files.push((stem.to_string(), String::from_utf8(blob.stdout).with_context(|| format!("{name} is not UTF-8"))?));
+    }
+    files.sort();
+    Ok(files)
+}
+
 enum Outcome {
     Exited(i32),
     TimedOut,
-    NoScript,
 }
 
-fn execute(repo: &Path, sha: &str, log_path: &Path, settings: &Settings) -> Result<Outcome> {
+struct JobCtx<'a> {
+    repo: &'a Path,
+    sha: &'a str,
+    git_ref: &'a str,
+    main: Option<&'a str>,
+}
+
+/// One job: a fresh checkout, the job's steps as a script outside it, run in
+/// the sandbox with the profile's paths and env.
+fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
     let tmp = tempfile::Builder::new().prefix("mf-ci-").tempdir()?;
     let work = tmp.path().join("work");
+    let g = |args: &[&str]| -> Result<bool> {
+        Ok(Command::new("git").arg("-C").arg(&work).args(args).stdout(Stdio::null()).status()?.success())
+    };
     // --no-hardlinks: the job must not share object files with the bare repo.
-    let ok = Command::new("git")
+    let cloned = Command::new("git")
         .args(["clone", "--quiet", "--no-hardlinks", "--no-checkout"])
-        .arg(repo)
+        .arg(ctx.repo)
         .arg(&work)
         .status()?
-        .success()
-        && Command::new("git")
-            .arg("-C")
-            .arg(&work)
-            .args(["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", sha])
-            .status()?
-            .success()
-        && Command::new("git")
-            .arg("-C")
-            .arg(&work)
-            .args(["remote", "remove", "origin"])
-            .status()?
-            .success();
-    if !ok {
-        bail!("could not check out {sha}");
+        .success();
+    if !cloned
+        || !g(&["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", ctx.sha])?
+        || !g(&["remote", "remove", "origin"])?
+    {
+        bail!("could not check out {}", ctx.sha);
     }
-    let script = work.join(".ci/run");
-    let executable = std::fs::metadata(&script)
-        .map(|m| {
-            use std::os::unix::fs::PermissionsExt;
-            m.is_file() && m.permissions().mode() & 0o111 != 0
-        })
-        .unwrap_or(false);
-    if !executable {
-        std::fs::write(log_path, "microforge: no executable .ci/run\n")?;
-        return Ok(Outcome::NoScript);
+    // A local main, so jobs can compare against it (e.g. "what changed").
+    if let Some(m) = ctx.main {
+        g(&["branch", "--force", "main", m])?;
+    }
+    let script = tmp.path().join("job.sh");
+    std::fs::write(&script, workflow::script(job))?;
+
+    let mut env = profile.env.clone();
+    env.insert("MF_SHA".into(), ctx.sha.into());
+    env.insert("MF_REF".into(), ctx.git_ref.into());
+    env.insert("MF_JOB".into(), job.id.clone());
+    if let Some(m) = ctx.main {
+        env.insert("MF_BASE".into(), m.into());
     }
 
     let log = std::fs::File::create(log_path)?;
-    let mut cmd = match settings.sandbox {
+    let mut cmd = match sandbox {
         Sandbox::Bwrap => {
             let mut c = Command::new("bwrap");
             c.args(["--ro-bind", "/usr", "/usr"])
@@ -248,29 +416,27 @@ fn execute(repo: &Path, sha: &str, log_path: &Path, settings: &Settings) -> Resu
                 .args(["--symlink", "usr/lib64", "/lib64"])
                 .args(["--ro-bind", "/etc", "/etc"])
                 .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
-            for (host, inside) in &settings.ro_binds {
+            for (host, inside) in &profile.ro_binds {
                 c.arg("--ro-bind").arg(host).arg(inside);
             }
-            c.arg("--bind")
-                .arg(&work)
-                .arg("/work")
-                .args(["--chdir", "/work"])
-                .args(["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]);
-            for (k, v) in &settings.env {
+            c.arg("--bind").arg(&work).arg("/work");
+            c.arg("--ro-bind").arg(&script).arg("/mf/job.sh");
+            c.args(["--chdir", "/work", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]);
+            for (k, v) in &env {
                 c.arg("--setenv").arg(k).arg(v);
             }
-            c.args(["--setenv", "MF_SHA", sha]).arg("./.ci/run");
+            c.args(["--setenv", "MF_WORK", "/work"]).args(["bash", "/mf/job.sh"]);
             c
         }
         Sandbox::None => {
-            let mut c = Command::new(&script);
-            c.current_dir(&work).env_clear().envs(&settings.env).env("HOME", tmp.path()).env("MF_SHA", sha);
+            let mut c = Command::new("bash");
+            c.arg(&script).current_dir(&work).env_clear().envs(&env).env("HOME", tmp.path()).env("MF_WORK", &work);
             c
         }
     };
     cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     let mut child = cmd.spawn().context("starting the job (is bubblewrap installed?)")?;
-    let deadline = Instant::now() + settings.timeout;
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(st) = child.try_wait()? {
             return Ok(Outcome::Exited(st.code().unwrap_or(-1)));
@@ -293,28 +459,36 @@ mod tests {
     }
 
     #[test]
-    fn defaults() {
+    fn default_profile() {
         let s = parse("").unwrap();
         assert_eq!(s.sandbox, Sandbox::Bwrap);
-        assert_eq!(s.timeout, Duration::from_secs(1800));
-        assert_eq!(s.env["HOME"], "/tmp");
+        let d = &s.profiles["default"];
+        assert_eq!(d.timeout, Duration::from_secs(1800));
+        assert_eq!(d.env["HOME"], "/tmp");
     }
 
     #[test]
-    fn binds_and_env() {
+    fn named_profiles_inherit_and_extend() {
         let s = parse(
             r#"
-            timeout_s = 60
-            ro_binds = ["/opt/tc", "/home/me/reg:/tmp/cargo/registry"]
+            timeout_s = 600
+            ro_binds = ["/opt/common"]
             [env]
-            PATH = "/opt/tc/bin:/usr/bin"
+            LANG = "C.UTF-8"
+            [profile.rust]
+            timeout_s = 3600
+            ro_binds = ["/home/me/reg:/tmp/cargo/registry"]
+            env = { PATH = "/opt/rust/bin:/usr/bin" }
             "#,
         )
         .unwrap();
-        assert_eq!(s.ro_binds[0], (PathBuf::from("/opt/tc"), PathBuf::from("/opt/tc")));
-        assert_eq!(s.ro_binds[1].1, PathBuf::from("/tmp/cargo/registry"));
-        assert_eq!(s.env["PATH"], "/opt/tc/bin:/usr/bin");
-        assert_eq!(s.env["CI"], "1");
+        let r = &s.profiles["rust"];
+        assert_eq!(r.timeout, Duration::from_secs(3600));
+        assert_eq!(r.ro_binds.len(), 2);
+        assert_eq!(r.ro_binds[1].1, PathBuf::from("/tmp/cargo/registry"));
+        assert_eq!(r.env["PATH"], "/opt/rust/bin:/usr/bin");
+        assert_eq!(r.env["LANG"], "C.UTF-8");
+        assert_eq!(s.profiles["default"].timeout, Duration::from_secs(600));
     }
 
     #[test]
@@ -322,5 +496,6 @@ mod tests {
         assert!(parse(r#"sandbox = "docker""#).is_err());
         assert!(parse(r#"ro_binds = ["relative/path"]"#).is_err());
         assert!(parse(r#"typo_field = 1"#).is_err());
+        assert!(parse("[profile.default]\ntimeout_s = 1").is_err());
     }
 }

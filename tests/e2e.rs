@@ -94,11 +94,11 @@ fn refused(o: &Output, why: &str) -> String {
 }
 
 fn write_ci(dir: &Path, body: &str) {
-    let p = dir.join(".ci/run");
+    // One workflow, one job, one step running `body`.
+    let p = dir.join(".mf/workflows/ci.yml");
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(&p, format!("#!/bin/sh\nset -e\n{body}\n")).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let indented: String = body.lines().map(|l| format!("          {l}\n")).collect();
+    std::fs::write(&p, format!("jobs:\n  ci:\n    steps:\n      - run: |\n{indented}")).unwrap();
 }
 
 fn json(o: &Output) -> serde_json::Value {
@@ -200,10 +200,7 @@ fn ci_has_no_network() {
     ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
     // Reaching the forge itself from inside a job must fail.
     write_ci(&work, &format!("if (exec 3<>/dev/tcp/127.0.0.1/{}) 2>/dev/null; then exit 1; fi", s.url.rsplit(':').next().unwrap()));
-    // /dev/tcp is a bash feature; make the script use bash.
-    let p = work.join(".ci/run");
-    let body = std::fs::read_to_string(&p).unwrap().replacen("#!/bin/sh", "#!/bin/bash", 1);
-    std::fs::write(&p, body).unwrap();
+    // Steps run in bash, so /dev/tcp is available to try.
     ok(&git(&work, &["checkout", "-q", "-b", "probe"]));
     ok(&git(&work, &["add", "-A"]));
     ok(&git(&work, &["commit", "-q", "-m", "probe"]));
@@ -651,4 +648,68 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     refused(&git(&work, &["push", "-q", "origin", "HEAD:main"]), "push to imported main");
     refused(&git(&work, &["push", "-q", "origin", "HEAD:refs/tags/v2"]), "push a tag to the imported repo");
     ok(&git(&work, &["push", "-q", "origin", "HEAD:agent/mf-13-after-import"]));
+}
+
+#[test]
+fn workflows_from_the_repo_with_jobs_profiles_and_needs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    // A runner profile on the server: what jobs that say `runs-on: special` get.
+    let ci = std::fs::read_to_string(root.join("ci.toml")).unwrap();
+    std::fs::write(root.join("ci.toml"), format!("{ci}\n[profile.special]\nenv = {{ GIFT = \"from-the-server\" }}\n")).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "wf"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/wf.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let wfdir = work.join(".mf/workflows");
+    std::fs::create_dir_all(&wfdir).unwrap();
+    let push = |branch: &str, files: &[(&str, &str)]| {
+        for f in std::fs::read_dir(&wfdir).unwrap() {
+            std::fs::remove_file(f.unwrap().path()).unwrap();
+        }
+        for (name, text) in files {
+            std::fs::write(wfdir.join(name), text).unwrap();
+        }
+        ok(&git(&work, &["checkout", "-q", "-B", branch]));
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "-f", "origin", branch]));
+        let w = mf(&s, &agent, &["-R", "wf", "ci", "wait", branch, "--timeout", "60", "--json"]);
+        json(&w)
+    };
+
+    // Two workflows: lint, then test (needs lint, runs on the special profile).
+    let lint = "jobs:\n  fmt:\n    steps:\n      - name: check\n        run: echo lint-ok\n";
+    let test = "env: { WHO: workflow }\njobs:\n  unit:\n    runs-on: special\n    needs: [build]\n    steps:\n      - run: echo \"gift=$GIFT who=$WHO\"\n  build:\n    steps:\n      - run: mkdir -p sub && echo built > sub/x\n      - working-directory: sub\n        run: test -f x\n";
+    let v = push("agent/mf-20-ok", &[("lint.yml", lint), ("test.yaml", test)]);
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+    let jobs: Vec<String> = v["ci"]["jobs"].as_array().unwrap().iter().map(|j| format!("{}={}", j["job"].as_str().unwrap(), j["status"].as_str().unwrap())).collect();
+    assert_eq!(jobs, ["lint/fmt=pass", "test/build=pass", "test/unit=pass"]);
+    let run = v["ci"]["run"].as_u64().unwrap().to_string();
+    let unit = ok(&mf(&s, &agent, &["-R", "wf", "ci", "log", &run, "--job", "test/unit"]));
+    assert!(unit.contains("gift=from-the-server who=workflow"), "{unit}");
+    let all = ok(&mf(&s, &agent, &["-R", "wf", "ci", "log", &run]));
+    assert!(all.contains("===== lint/fmt") && all.contains("lint-ok") && all.contains("===== test/unit"), "{all}");
+    assert!(ok(&mf(&s, &agent, &["-R", "wf", "ci", "status", "agent/mf-20-ok"])).contains("pass      test/unit (special)"));
+
+    // A failing job skips the jobs that need it, and the commit fails.
+    let failing = "jobs:\n  build:\n    steps:\n      - run: exit 3\n  unit:\n    needs: build\n    steps:\n      - run: echo never\n";
+    let v = push("agent/mf-21-fail", &[("ci.yml", failing)]);
+    assert_eq!(v["ci"]["status"], "fail");
+    assert_eq!(v["ci"]["jobs"][1]["status"], "skipped", "{v}");
+
+    // What mf won't run is an error that says why.
+    let v = push("agent/mf-22-uses", &[("ci.yml", "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n")]);
+    assert_eq!(v["ci"]["status"], "error");
+    assert!(v["ci"]["summary"].as_str().unwrap().contains(".mf/workflows/ci.yml"), "{v}");
+    let v = push("agent/mf-23-profile", &[("ci.yml", "jobs:\n  a:\n    runs-on: gpu\n    steps: [{run: 'true'}]\n")]);
+    assert!(v["ci"]["summary"].as_str().unwrap().contains("\"gpu\" is not a runner profile"), "{v}");
+    let v = push("agent/mf-24-none", &[]);
+    assert!(v["ci"]["summary"].as_str().unwrap().contains("no workflows in .mf/workflows"), "{v}");
+    let only_main = "on:\n  push:\n    branches: [main]\njobs:\n  a:\n    steps: [{run: 'true'}]\n";
+    let v = push("agent/mf-25-filtered", &[("ci.yml", only_main)]);
+    assert!(v["ci"]["summary"].as_str().unwrap().contains("no workflow job runs on a push to agent/mf-25-filtered"), "{v}");
 }

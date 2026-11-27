@@ -29,6 +29,25 @@ pub struct CiNote {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub log: String,
+    /// One entry per workflow job, in the order they run.
+    #[serde(default)]
+    pub jobs: Vec<JobResult>,
+}
+
+/// One job of a commit's CI run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JobResult {
+    /// `<workflow>/<job>`
+    pub job: String,
+    pub runs_on: String,
+    /// queued | running | pass | fail | error | skipped
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 /// One review of one commit. A commit's note holds a list of these.
@@ -456,9 +475,40 @@ impl Forge {
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": already }))
     }
 
-    pub fn log_path(&self, repo_name: &str, run: u64) -> Result<PathBuf> {
+    /// A run's log: one job's (`job` = `<workflow>/<job>`), or every log the
+    /// run wrote, each under a header.
+    pub fn run_log(&self, repo_name: &str, run: u64, job: Option<&str>) -> Result<String> {
         self.repo(repo_name)?;
-        Ok(self.root.logs_dir().join(repo_name).join(format!("{run}.log")))
+        let dir = self.root.logs_dir().join(repo_name);
+        if let Some(j) = job {
+            if !j.chars().all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c)) {
+                return Err(Error::BadRequest("invalid job name".into()));
+            }
+            return std::fs::read_to_string(crate::ci::log_file(&dir, run, Some(j)))
+                .map_err(|_| Error::NotFound(format!("no log for job {j} of run {run}")));
+        }
+        let prefix = format!("{run}-");
+        let mut parts: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().to_str()?.to_string();
+                        let job = name.strip_prefix(&prefix)?.strip_suffix(".log")?.replacen('.', "/", 1);
+                        Some((job, e.path()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        parts.sort();
+        let mut out = std::fs::read_to_string(crate::ci::log_file(&dir, run, None)).unwrap_or_default();
+        for (job, path) in parts {
+            out.push_str(&format!("===== {job}\n"));
+            out.push_str(&std::fs::read_to_string(path).unwrap_or_default());
+        }
+        if out.is_empty() {
+            return Err(Error::NotFound(format!("no log for run {run}")));
+        }
+        Ok(out)
     }
 }
 

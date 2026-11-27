@@ -189,11 +189,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         }
         (Get, ["api", "repos", r, "ci", "log", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
-            let p = forge.log_path(r, run)?;
-            match std::fs::read_to_string(&p) {
-                Ok(s) => text_resp(200, s),
-                Err(_) => return Err(Error::NotFound(format!("no log for run {run}"))),
-            }
+            text_resp(200, forge.run_log(r, run, query_param(query, "job").as_deref())?)
         }
         (Get, ["api", "repos", r, "review"]) => json_resp(200, &forge.review_show(r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "review"]) => {

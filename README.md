@@ -61,11 +61,14 @@ git config --global credential.http://127.0.0.1:8470.helper \
 - No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`.
 - `mf merge` moves `main` only to a commit with a `pass` CI note and an owner approval of that exact SHA.
   Each owner's latest verdict counts: approving and then requesting changes blocks the merge.
-- CI runs `.ci/run` from the commit in a fresh checkout under bubblewrap:
-  no network, no home directory, no data root. The worker writes the
-  verdict to `refs/notes/ci`. `MF_ROOT/ci.toml` sets the timeout, the
-  read-only paths a job sees (e.g. a toolchain) and its environment; see
-  `deploy/ci.toml.example`.
+- CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an
+  Actions-like subset (`on.push.branches`, `jobs` with `runs-on`, `needs`,
+  `env`, `timeout-minutes`, `steps` with `run`). Each job runs in its own fresh
+  checkout under bubblewrap: no network, no home directory, no data root. The
+  worker writes the verdict to `refs/notes/ci`; the commit passes when every
+  triggered job passes. `runs-on` picks a runner profile in the server's
+  `MF_ROOT/ci.toml`, which sets what a job gets (read-only paths such as a
+  toolchain, env, the timeout cap); see `deploy/ci.toml.example`.
 
 ## Deploy (home1)
 

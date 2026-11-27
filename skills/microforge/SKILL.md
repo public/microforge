@@ -17,8 +17,8 @@ branches; CI and a human owner decide whether they land on `main`.
   `agent/mf-8xx.1-review-verdicts`. The issue id comes first, so mf can link
   the branch to its issue. Pushes to `main`, tags or `refs/notes/*` are
   refused by the server.
-- **CI decides, not you.** Don't weaken tests or edit `.ci/` to make a run
-  pass unless the issue asks for exactly that.
+- **CI decides, not you.** Don't weaken tests or edit `.mf/workflows/` to make
+  a run pass unless the issue asks for exactly that.
 - **No tokens in URLs or files.** Authenticate with `MF_TOKEN` or a git
   credential helper (`mf git-credential`), never `http://user:token@...`.
 
@@ -52,12 +52,13 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
    with `bd show <id>`: its acceptance criteria are what "done" means.
 2. **Branch from main.**
    `git fetch origin && git checkout --no-track -b agent/<id>-<slug> origin/main`.
-3. **Do the work.** Keep the change to what the issue asks. Run the repo's
-   `.ci/run` (or its tests) locally before pushing. End each commit message
+3. **Do the work.** Keep the change to what the issue asks. Run the commands
+   in the repo's `.mf/workflows/*.yml` (or its tests) locally before pushing. End each commit message
    with `Part of <id>.` so history links back to the issue.
 4. **Push and wait for CI.** `git push -u origin <branch>`, then
-   `mf ci wait <branch>` (exit 0 only on pass). On failure read
-   `mf ci log <run> --tail 200`, fix, push, wait again.
+   `mf ci wait <branch>` (exit 0 only on pass). On failure, `mf ci status`
+   shows which job failed; read it with `mf ci log <run> --job <workflow>/<job>
+   --tail 200`, fix, push, wait again.
 5. **Request review.** `mf review request <branch>`. It is refused unless the
    head commit's CI passed.
 6. **Wait for the owner.** `mf wait <branch> --timeout <seconds>` blocks
