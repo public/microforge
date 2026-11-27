@@ -211,3 +211,30 @@ fn ci_has_no_network() {
     let w = mf(&s, &owner, &["-R", "net", "ci", "wait", "probe", "--timeout", "60", "--json"]);
     assert_eq!(json(&w)["ci"]["status"], "pass", "job could reach the network");
 }
+
+#[test]
+fn git_credential_helper_keeps_tokens_out_of_urls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "cred"]));
+    let token_file = tmp.path().join("agent-token");
+    std::fs::write(&token_file, format!("{agent}\n")).unwrap();
+    let helper = format!("{MF} git-credential --token-file {}", token_file.display());
+    let clone = |dest: &str, helper: &str| {
+        Command::new("git")
+            .args(["-c", &format!("credential.helper={helper}"), "clone", "-q", &format!("{}/git/cred.git", s.url), dest])
+            .current_dir(tmp.path())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("MF_TOKEN")
+            .output()
+            .unwrap()
+    };
+    ok(&clone("a", &helper));
+    let cfg = std::fs::read_to_string(tmp.path().join("a/.git/config")).unwrap();
+    assert!(!cfg.contains(&agent), "token leaked into .git/config");
+    std::fs::write(&token_file, "mf_wrong\n").unwrap();
+    refused(&clone("b", &helper), "clone with a bad token");
+}

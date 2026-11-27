@@ -33,6 +33,20 @@ mf merge agent/mf-1-fix-thing              # fast-forwards main
 
 Every client command takes `--json`.
 
+## Credentials
+
+Never put a token in a remote URL: `bd` copies the URL into
+`.beads/config.yaml`, which is tracked. Use `mf` as git's credential helper
+instead. Configure it globally, since `bd dolt push` runs git outside the
+checkout:
+
+```sh
+git config --global credential.http://127.0.0.1:8470.helper \
+  "$HOME/.local/bin/mf git-credential --token-file $HOME/.config/microforge/token"
+```
+
+`MF_TOKEN`, when set, wins over the file.
+
 ## The rules
 
 - No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`.

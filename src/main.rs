@@ -59,6 +59,18 @@ enum Cmd {
     Approve { branch: String },
     /// Fast-forward main to a branch, if the gate allows it (owner).
     Merge { branch: String },
+    /// Git credential helper: answers git's `get` with your token, so no
+    /// token goes in a URL. Configure:
+    ///   git config --global credential.http://HOST:PORT.helper \
+    ///     "$HOME/.local/bin/mf git-credential --token-file ~/.config/microforge/token"
+    #[command(name = "git-credential")]
+    GitCredential {
+        /// get | store | erase (only get answers)
+        action: String,
+        /// Read the token from this file when MF_TOKEN is not set.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
     /// Git hooks; installed into each repo, not run by hand.
     #[command(hide = true)]
     Hook {
@@ -170,6 +182,20 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
         Cmd::Hook { cmd: HookCmd::Update { refname, .. } } => return Ok(hooks::run_update(refname)),
         Cmd::Hook { cmd: HookCmd::PostReceive } => hooks::run_post_receive()?,
+        Cmd::GitCredential { action, token_file } => {
+            // git sends key=value lines; drain them so it never blocks writing.
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new())?;
+            if action == "get" {
+                let token = match std::env::var("MF_TOKEN") {
+                    Ok(t) if !t.is_empty() => t,
+                    _ => {
+                        let f = token_file.as_ref().context("set MF_TOKEN or pass --token-file")?;
+                        std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?
+                    }
+                };
+                println!("username=mf\npassword={}", token.trim());
+            }
+        }
     }
     Ok(0)
 }
