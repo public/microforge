@@ -99,8 +99,9 @@ impl Client {
                 Value::Null => "none".to_string(),
                 c => format!("{} (run {})", c["status"].as_str().unwrap_or("?"), c["run"]),
             };
+            let issue = v["issue"].as_str().map(|i| format!(" (issue {i})")).unwrap_or_default();
             let mut s = format!(
-                "{} at {}\nci:        {ci}\napproved:  {}\nmergeable: {}",
+                "{}{issue} at {}\nci:        {ci}\napproved:  {}\nmergeable: {}",
                 v["ref"].as_str().unwrap_or(""),
                 &sha[..12.min(sha.len())],
                 v["approved"],
@@ -235,7 +236,13 @@ impl Client {
 
     pub fn merge(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/merge", enc(repo)), json!({ "ref": branch }))?;
-        self.print(&v, |v| format!("main is now {}", v["merged"].as_str().unwrap_or("")));
+        self.print(&v, |v| {
+            let mut s = format!("main is now {}", v["merged"].as_str().unwrap_or(""));
+            if let Some(next) = v["next"].as_str() {
+                s.push_str(&format!("\nnext: {next}"));
+            }
+            s
+        });
         Ok(())
     }
 }

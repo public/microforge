@@ -340,7 +340,8 @@ fn a_review_round_with_requested_changes() {
     ok(&mf(&s, &agent, &["-R", "rev", "ci", "wait", b, "--timeout", "60"]));
     refused(&mf(&s, &owner, &["-R", "rev", "merge", b]), "merging the unreviewed fix");
     ok(&mf(&s, &owner, &["-R", "rev", "review", "approve", b, "-m", "thanks"]));
-    ok(&mf(&s, &owner, &["-R", "rev", "merge", b]));
+    let merged = json(&mf(&s, &owner, &["-R", "rev", "merge", b, "--json"]));
+    assert_eq!(merged["next"], "bd close mf-3");
     // After the merge, the branch still shows its final review.
     let shown = json(&mf(&s, &agent, &["-R", "rev", "review", "show", b, "--json"]));
     assert_eq!(shown["review"]["verdict"], "approve");
@@ -375,6 +376,7 @@ fn review_requests_need_green_ci() {
     ok(&mf(&s, &agent, &["-R", "req", "review", "request", b]));
     assert!(ok(&mf(&s, &agent, &["-R", "req", "review", "request", b])).contains("already"));
     let st = json(&mf(&s, &owner, &["-R", "req", "status", b, "--json"]));
+    assert_eq!(st["issue"], "mf-4");
     assert_eq!(st["requested"], true);
     assert_eq!(st["approved"], false, "a request is not an approval");
 

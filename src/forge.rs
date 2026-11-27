@@ -69,6 +69,24 @@ impl From<std::io::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The Beads issue an agent branch works on: `agent/<issue>-<slug>`, where an
+/// issue id is `<prefix>-<id>` with optional `.N` child suffixes
+/// (`agent/mf-8xx.1-review-verdicts` -> `mf-8xx.1`). None for other branches.
+pub fn issue_of(full_ref: &str) -> Option<String> {
+    let rest = full_ref.strip_prefix("refs/heads/agent/")?;
+    let (prefix, after) = rest.split_once('-')?;
+    let starts_alpha = prefix.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+    if !starts_alpha || !prefix.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+        return None;
+    }
+    let id: String = after.chars().take_while(|c| *c != '-').collect();
+    let mut parts = id.split('.');
+    let hash = parts.next()?;
+    let hash_ok = !hash.is_empty() && hash.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let children_ok = parts.all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    (hash_ok && children_ok).then(|| format!("{prefix}-{id}"))
+}
+
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -159,6 +177,7 @@ impl Forge {
         Ok(json!({
             "repo": repo_name,
             "ref": full,
+            "issue": issue_of(&full),
             "sha": sha,
             "main": main,
             "ci": ci,
@@ -230,7 +249,9 @@ impl Forge {
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
-        Ok(json!({ "repo": repo_name, "ref": full, "merged": sha, "previous_main": main }))
+        let issue = issue_of(&full);
+        let next = issue.as_ref().map(|i| format!("bd close {i}"));
+        Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "next": next, "merged": sha, "previous_main": main }))
     }
 
     /// The newest review on the branch: on its head, or on an earlier commit
@@ -371,6 +392,21 @@ mod tests {
         assert!(approved(&[r("alex", o, "changes"), r("alex", o, "approve")], "s"));
         assert!(!approved(&[r("alex", o, "approve"), r("sam", o, "changes")], "s"));
         assert!(!approved(&[r("alex", o, "approve")], "other-sha"));
+    }
+
+    #[test]
+    fn issue_ids_from_branch_names() {
+        let i = |b: &str| issue_of(&format!("refs/heads/{b}"));
+        assert_eq!(i("agent/mf-8xx.1-review-verdicts").as_deref(), Some("mf-8xx.1"));
+        assert_eq!(i("agent/mf-ev4.5-bootstrap").as_deref(), Some("mf-ev4.5"));
+        assert_eq!(i("agent/mf-1-demo").as_deref(), Some("mf-1"));
+        assert_eq!(i("agent/bd-a1b2").as_deref(), Some("bd-a1b2"));
+        assert_eq!(i("agent/mf-8xx.1.2-deep").as_deref(), Some("mf-8xx.1.2"));
+        assert_eq!(i("agent/nodash"), None);
+        assert_eq!(i("agent/MF-1-x"), None);
+        assert_eq!(i("agent/mf-8xx.-x"), None);
+        assert_eq!(i("agent/mf-8xx.a-x"), None);
+        assert_eq!(i("feature/mf-1-x"), None);
     }
 
     #[test]
