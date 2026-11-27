@@ -263,7 +263,8 @@ fn backup_and_restore_keep_the_gate_state() {
 
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
     let backups = tmp.path().join("backups");
-    ok(&Command::new("sh").arg(scripts.join("backup.sh")).env("MF_ROOT", &root).env("MF_BACKUP_DIR", &backups).env_remove("MF_BACKUP_DEST").output().unwrap());
+    // Run from a directory that is not a git repo, as systemd does.
+    ok(&Command::new("sh").arg(scripts.join("backup.sh")).current_dir(tmp.path()).env("MF_ROOT", &root).env("MF_BACKUP_DIR", &backups).env_remove("MF_BACKUP_DEST").output().unwrap());
     let tarball = std::fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
 
     let restored = tmp.path().join("restored");

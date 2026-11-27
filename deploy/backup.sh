@@ -18,7 +18,7 @@ for r in "$ROOT"/repos/*.git; do
   repo=$(basename "$r" .git)
   if [ -n "$(git --git-dir="$r" for-each-ref --count=1)" ]; then
     git --git-dir="$r" bundle create -q "$tmp/$name/repos/$repo.bundle" --all
-    git bundle verify -q "$tmp/$name/repos/$repo.bundle" >/dev/null
+    git --git-dir="$r" bundle verify -q "$tmp/$name/repos/$repo.bundle" >/dev/null
   else
     : > "$tmp/$name/repos/$repo.empty"
   fi
