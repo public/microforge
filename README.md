@@ -25,6 +25,7 @@ git push origin agent/mf-1-fix-thing       # queues CI
 mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>
 mf review request agent/mf-1-fix-thing     # ready for review (needs green CI)
+mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
 
 # as the owner:
 mf queue                                   # what needs you, what waits on CI or agents

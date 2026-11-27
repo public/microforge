@@ -456,3 +456,65 @@ fn queue_says_who_each_branch_waits_on() {
     let human = ok(&o(&["queue"]));
     assert!(human.contains("Needs your review:") && human.contains("agent/mf-8-asked"), "{human}");
 }
+
+#[test]
+fn wait_wakes_on_review_and_merge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "w"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/w.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let b = "agent/mf-11-wait";
+    write_ci(&work, "echo ok");
+    ok(&git(&work, &["checkout", "-q", "-b", b]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "w"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    ok(&mf(&s, &agent, &["-R", "w", "ci", "wait", b, "--timeout", "60"]));
+    ok(&mf(&s, &agent, &["-R", "w", "review", "request", b]));
+
+    let spawn_wait = || {
+        Command::new(MF)
+            .args(["-R", "w", "wait", b, "--timeout", "30", "--json"])
+            .env("MF_URL", &s.url)
+            .env("MF_TOKEN", &agent)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let started = Instant::now();
+    let waiter = spawn_wait();
+    std::thread::sleep(Duration::from_secs(3));
+    ok(&mf(&s, &owner, &["-R", "w", "review", "changes", b, "-m", "1. rename it"]));
+    let out = waiter.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["event"], "review");
+    assert_eq!(v["review"]["comments"], "1. rename it");
+    assert!(started.elapsed() < Duration::from_secs(10), "should wake within seconds");
+
+    let waiter = spawn_wait();
+    std::thread::sleep(Duration::from_secs(3));
+    ok(&mf(&s, &owner, &["-R", "w", "approve", b]));
+    let v: serde_json::Value = serde_json::from_slice(&waiter.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(v["event"], "review");
+
+    let waiter = spawn_wait();
+    std::thread::sleep(Duration::from_secs(3));
+    ok(&mf(&s, &owner, &["-R", "w", "merge", b]));
+    let v: serde_json::Value = serde_json::from_slice(&waiter.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(v["event"], "merged");
+
+    // Nothing happening means a timeout, exit status 2.
+    let quiet = Command::new(MF)
+        .args(["-R", "w", "wait", b, "--timeout", "3"])
+        .env("MF_URL", &s.url)
+        .env("MF_TOKEN", &agent)
+        .output()
+        .unwrap();
+    assert_eq!(quiet.status.code(), Some(2));
+}

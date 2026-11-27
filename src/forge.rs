@@ -174,7 +174,12 @@ impl Forge {
         let reviews = self.reviews(&repo, &sha)?;
         let main = git::resolve(&repo, MAIN)?;
         let reasons = gate_reasons(&repo, &sha, ci.as_ref(), &reviews, main.as_deref())?;
+        let merged = match &main {
+            Some(m) => git::is_ancestor(&repo, &sha, m)?,
+            None => false,
+        };
         Ok(json!({
+            "merged": merged,
             "repo": repo_name,
             "ref": full,
             "issue": issue_of(&full),

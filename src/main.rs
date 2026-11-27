@@ -57,6 +57,13 @@ enum Cmd {
     },
     /// Every open branch and who it waits on (all repos, or -R one).
     Queue,
+    /// Block until CI finishes, a review lands, the branch merges or moves.
+    Wait {
+        branch: String,
+        /// Seconds to wait (default 4 hours).
+        #[arg(long, default_value_t = 14400)]
+        timeout: u64,
+    },
     /// Approve a branch's head commit (owner). Same as `mf review approve`.
     Approve { branch: String },
     /// Review verdicts and comments.
@@ -214,6 +221,10 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
         Cmd::Queue => client()?.queue(cli.repo.as_deref())?,
+        Cmd::Wait { branch, timeout } => {
+            let happened = client()?.wait(&repo()?, branch, Duration::from_secs(*timeout))?;
+            return Ok(if happened { 0 } else { 2 });
+        }
         Cmd::Review { cmd: ReviewCmd::Approve { branch, message } } => {
             client()?.review(&repo()?, branch, "approve", message.clone())?
         }

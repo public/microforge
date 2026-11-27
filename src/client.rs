@@ -234,6 +234,66 @@ impl Client {
         Ok(())
     }
 
+    /// Block until something happens to the branch: CI finishes on its head,
+    /// a new review verdict lands, it is merged, or its head moves. Prints the
+    /// event and the branch's state; returns false on timeout.
+    pub fn wait(&self, repo: &str, branch: &str, timeout: Duration) -> Result<bool> {
+        let snapshot = |c: &Client| -> Result<(Value, Value)> {
+            let st = c.get(&format!("/api/repos/{}/status?ref={}", enc(repo), enc(branch)))?;
+            let rv = c.get(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)))?;
+            Ok((st, rv))
+        };
+        let ci_final = |st: &Value| {
+            st["ci"]["sha"] == st["sha"]
+                && st["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error"))
+        };
+        let (st0, rv0) = snapshot(self)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let (st, rv) = snapshot(self)?;
+            let event = if st["merged"] == true && st0["merged"] != true {
+                Some("merged")
+            } else if st["sha"] != st0["sha"] {
+                Some("moved")
+            } else if rv["review"] != rv0["review"] {
+                Some("review")
+            } else if ci_final(&st) && st["ci"] != st0["ci"] {
+                Some("ci")
+            } else {
+                None
+            };
+            if let Some(event) = event {
+                let v = json!({ "event": event, "status": st, "review": rv["review"] });
+                self.print(&v, |v| {
+                    let detail = match event {
+                        "ci" => format!("CI {}", v["status"]["ci"]["status"].as_str().unwrap_or("?")),
+                        "review" => format!(
+                            "{} by {} — run: mf review show {branch}",
+                            v["review"]["verdict"].as_str().unwrap_or("?"),
+                            v["review"]["actor"].as_str().unwrap_or("?")
+                        ),
+                        "merged" => match v["status"]["issue"].as_str() {
+                            Some(i) => format!("merged — next: bd close {i}"),
+                            None => "merged".to_string(),
+                        },
+                        _ => format!("head moved to {}", v["status"]["sha"].as_str().unwrap_or("?")),
+                    };
+                    format!("{event}: {detail}")
+                });
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                if self.json {
+                    println!("{}", json!({ "event": "timeout" }));
+                } else {
+                    println!("timeout: nothing changed");
+                }
+                return Ok(false);
+            }
+        }
+    }
+
     pub fn request_review(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/request", enc(repo)), json!({ "ref": branch }))?;
         self.print(&v, |v| {
