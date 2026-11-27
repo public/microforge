@@ -101,10 +101,11 @@ impl Client {
             };
             let issue = v["issue"].as_str().map(|i| format!(" (issue {i})")).unwrap_or_default();
             let mut s = format!(
-                "{}{issue} at {}\nci:        {ci}\napproved:  {}\nmergeable: {}",
+                "{}{issue} at {}\nci:        {ci}\napproved:  {}\nmerged:    {}\nmergeable: {}",
                 v["ref"].as_str().unwrap_or(""),
                 &sha[..12.min(sha.len())],
                 v["approved"],
+                v["merged"],
                 v["mergeable"]
             );
             for r in v["reasons"].as_array().into_iter().flatten() {
@@ -262,11 +263,31 @@ impl Client {
                 && st["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error"))
         };
         let (st0, rv0) = snapshot(self)?;
+        // What already happened and still needs the agent counts too: a merge,
+        // or "changes" on the head that came after the latest review request.
+        // Only "changes" needs the agent; after an approval it waits for the merge.
+        let unanswered_verdict = |st: &Value, rv: &Value| {
+            rv["for_head"] == true && st["verdict_since_request"] == true && rv["review"]["verdict"] == "changes"
+        };
+        let already = if st0["merged"] == true {
+            Some("merged")
+        } else if unanswered_verdict(&st0, &rv0) {
+            Some("review")
+        } else {
+            None
+        };
         let deadline = Instant::now() + timeout;
+        let mut first = true;
         loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let (st, rv) = snapshot(self)?;
-            let event = if st["merged"] == true && st0["merged"] != true {
+            let (st, rv) = if first && already.is_some() {
+                (st0.clone(), rv0.clone())
+            } else {
+                std::thread::sleep(Duration::from_secs(2));
+                snapshot(self)?
+            };
+            let event = if first && already.is_some() {
+                already
+            } else if st["merged"] == true && st0["merged"] != true {
                 Some("merged")
             } else if st["sha"] != st0["sha"] {
                 Some("moved")
@@ -277,6 +298,7 @@ impl Client {
             } else {
                 None
             };
+            first = false;
             if let Some(event) = event {
                 let v = json!({ "event": event, "status": st, "review": rv["review"] });
                 self.print(&v, |v| {

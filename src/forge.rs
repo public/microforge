@@ -178,6 +178,17 @@ impl Forge {
             Some(m) => git::is_ancestor(&repo, &sha, m)?,
             None => false,
         };
+        let reasons = if merged { vec!["already merged into main".to_string()] } else { reasons };
+        // Has an owner answered since the latest request (or with none made)?
+        // Decided by order in the note, not by timestamps.
+        let on_head: Vec<&Review> = reviews.iter().filter(|r| r.sha == sha).collect();
+        let last_request = on_head.iter().rposition(|r| r.verdict == "request");
+        let last_verdict = on_head.iter().rposition(|r| is_owner_verdict(r));
+        let unanswered_verdict = match (last_verdict, last_request) {
+            (Some(v), Some(q)) => v > q,
+            (Some(_), None) => true,
+            _ => false,
+        };
         Ok(json!({
             "merged": merged,
             "repo": repo_name,
@@ -190,6 +201,7 @@ impl Forge {
             "approved": approved(&reviews, &sha),
             "verdict": owner_verdict(&reviews, &sha),
             "requested": reviews.iter().any(|r| r.verdict == "request" && r.sha == sha),
+            "verdict_since_request": unanswered_verdict,
             "mergeable": reasons.is_empty(),
             "reasons": reasons,
         }))
@@ -369,7 +381,9 @@ impl Forge {
             }
         }
         let mut reviews = self.reviews(&repo, &sha)?;
-        let already = reviews.iter().any(|r| r.verdict == "request" && r.sha == sha);
+        // Already requested only if no verdict came in since the last request:
+        // asking again after "changes" on the same commit is a new request.
+        let already = reviews.iter().rev().find(|r| r.sha == sha).is_some_and(|r| r.verdict == "request");
         if !already {
             reviews.push(Review {
                 verdict: "request".into(),

@@ -504,6 +504,13 @@ fn wait_wakes_on_review_and_merge() {
             .spawn()
             .unwrap()
     };
+    // A verdict that lands before the agent starts waiting is still reported.
+    ok(&mf(&s, &owner, &["-R", "w", "review", "changes", b, "-m", "1. first look"]));
+    let v: serde_json::Value = serde_json::from_slice(&spawn_wait().wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!((v["event"].as_str(), v["review"]["comments"].as_str()), (Some("review"), Some("1. first look")));
+    // ...until the agent requests review again; then it waits for the next one.
+    ok(&mf(&s, &agent, &["-R", "w", "review", "request", b]));
+
     let started = Instant::now();
     let waiter = spawn_wait();
     std::thread::sleep(Duration::from_secs(3));
@@ -527,7 +534,19 @@ fn wait_wakes_on_review_and_merge() {
     let v: serde_json::Value = serde_json::from_slice(&waiter.wait_with_output().unwrap().stdout).unwrap();
     assert_eq!(v["event"], "merged");
 
-    // Nothing happening means a timeout, exit status 2.
+    // What already happened is reported at once: the merge, and the merged status.
+    let v: serde_json::Value = serde_json::from_slice(&spawn_wait().wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(v["event"], "merged");
+    let st = json(&mf(&s, &agent, &["-R", "w", "status", b, "--json"]));
+    assert_eq!((st["merged"].as_bool(), st["reasons"][0].as_str()), (Some(true), Some("already merged into main")));
+    assert!(ok(&mf(&s, &agent, &["-R", "w", "status", b])).contains("merged:    true"));
+
+    // Nothing happening means a timeout, exit status 2 (on a fresh branch).
+    let b = "agent/mf-11-quiet";
+    ok(&git(&work, &["checkout", "-q", "-b", b]));
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "quiet"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    ok(&mf(&s, &agent, &["-R", "w", "ci", "wait", b, "--timeout", "60"])); // let CI finish first
     let quiet = Command::new(MF)
         .args(["-R", "w", "wait", b, "--timeout", "3"])
         .env("MF_URL", &s.url)
