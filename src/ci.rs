@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 ///
 /// ```toml
 /// timeout_s = 1800
-/// sandbox = "bwrap"            # "wicket": a one-job wicket box; "none": no isolation, for tests only
+/// sandbox = "bwrap"            # "wicket": a one-job wicket box; "off": no CI; "none": no isolation, for tests only
 /// # Host paths visible read-only in the job, as "path" or "host:inside".
 /// ro_binds = []
 /// # Host directories the job sees as a writable copy, thrown away after the
@@ -110,6 +110,10 @@ pub enum Sandbox {
     /// Runs the job directly. Only for places bwrap cannot run, such as
     /// microforge's own tests inside its CI.
     None,
+    /// No CI on this server: every run is an `error` verdict saying so. For a
+    /// server that has no way to sandbox jobs (mf in a wicket box, where bwrap
+    /// can't nest), so a push never runs a job next to the data root.
+    Off,
 }
 
 /// How jobs reach wicket.
@@ -149,7 +153,7 @@ pub struct Settings {
 
 fn valid_memory(m: &str) -> bool {
     let (n, unit) = m.split_at(m.len().saturating_sub(1));
-    matches!(unit, "k" | "m" | "g") && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+    matches!(unit, "k" | "m" | "g") && n.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
 fn binds(list: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
@@ -185,7 +189,8 @@ impl Settings {
                 Sandbox::Wicket(WicketRunner { bin: w.bin.unwrap_or_else(|| "wicket".into()), node: w.node })
             }
             "none" => Sandbox::None,
-            other => bail!("ci.toml: sandbox must be \"bwrap\", \"wicket\" or \"none\", not {other:?}"),
+            "off" => Sandbox::Off,
+            other => bail!("ci.toml: sandbox must be \"bwrap\", \"wicket\", \"off\" or \"none\", not {other:?}"),
         };
         if !matches!(sandbox, Sandbox::Wicket(_)) && has_wicket {
             bail!("ci.toml: [wicket] is only for sandbox = \"wicket\"");
@@ -393,6 +398,9 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         Ok(s) => s,
         Err(e) => return fail_early(&mut note, format!("server CI config: {e:#}")),
     };
+    if settings.sandbox == Sandbox::Off {
+        return fail_early(&mut note, "CI is off on this server (ci.toml: sandbox = \"off\")".into());
+    }
     let main = git::resolve(&repo, MAIN).ok().flatten();
     let files = match workflow_files(&repo, &job.sha) {
         Ok(f) if f.is_empty() => return fail_early(&mut note, format!("no workflows in {} in this commit", workflow::DIR)),
@@ -453,7 +461,9 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         let (status, summary) = match execute(&ctx, pj, &log, &settings.sandbox, profile, timeout) {
             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
             Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
-            Ok(Outcome::BoxFailed(c)) => ("fail", format!("its box failed (wicket run exited {c}; the job's own status is in the log)")),
+            Ok(Outcome::BoxFailed(c)) => {
+                ("fail", format!("its box failed or reached its {}s timeout (wicket run exited {c}; the log says which)", timeout.as_secs()))
+            }
             Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
             Err(e) => {
                 std::fs::write(&log, format!("microforge: {e:#}\n")).ok();
@@ -668,6 +678,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             }
             c
         }
+        Sandbox::Off => bail!("CI is off on this server"),
         Sandbox::None => {
             let mut c = Command::new("bash");
             c.arg(&script).current_dir(&work).env_clear().envs(&env).env("HOME", tmp.path()).env("MF_WORK", &work);
@@ -786,6 +797,8 @@ mod tests {
         // Limits wicket would refuse later.
         assert!(parse("sandbox = \"wicket\"\nmemory = \"lots\"").is_err());
         assert!(parse("sandbox = \"wicket\"\ncpus = 0").is_err());
+        assert!(parse("sandbox = \"wicket\"\nmemory = \"0g\"").is_err());
+        assert_eq!(parse("sandbox = \"off\"").unwrap().sandbox, Sandbox::Off);
     }
 
     /// The box has no reach (so no network) and its own zone, within the job's limits.

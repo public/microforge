@@ -125,6 +125,8 @@ git config --global credential.http://127.0.0.1:8470.helper \
   default). Its exit status and output come back to mf, which alone writes the note. A box can't
   see host paths, so a profile names an `image` with the job's tools (and `memory`, `cpus`)
   instead of `ro_binds`. `MF_TEST_WICKET=1 cargo test ci_in_wicket_boxes` runs the gate this way.
+- `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
+  For a server that has no sandbox for jobs, such as mf in a wicket box.
 - A job that passed for a commit never runs again for it. `mf merge` queues a
   run for `main`, which runs only the jobs `main` adds (a workflow filtered to
   `branches: [main]`, such as a release build) and keeps the rest; with none,

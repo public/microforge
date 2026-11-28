@@ -195,6 +195,30 @@ fn the_gate_holds_end_to_end() {
     assert!(err.contains("CI is fail") && err.contains("no owner approval"), "{err}");
 }
 
+/// `sandbox = "off"`: no job runs; every push gets an error verdict that says why.
+#[test]
+fn ci_off_runs_nothing_and_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"off\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "off"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/off.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let marker = tmp.path().join("ran");
+    write_ci(&work, &format!("touch {}", marker.display()));
+    ok(&git(&work, &["checkout", "-q", "-b", "off"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "off"]));
+    ok(&git(&work, &["push", "-q", "origin", "off"]));
+    let w = mf(&s, &owner, &["-R", "off", "ci", "wait", "off", "--timeout", "60", "--json"]);
+    let ci = json(&w);
+    assert_eq!(ci["ci"]["status"], "error", "{ci}");
+    assert!(ci["ci"]["summary"].as_str().unwrap_or("").contains("CI is off"), "{ci}");
+    assert!(!marker.exists(), "no job ran");
+}
+
 #[test]
 fn ci_has_no_network() {
     let tmp = tempfile::tempdir().unwrap();
