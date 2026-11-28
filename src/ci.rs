@@ -849,6 +849,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     if let Sandbox::Spawn(r) = sandbox {
         std::fs::write(boxdir.join("run.sh"), box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays))?;
         let feed = ci_spawn::Feed::shared(r.feed_port)?;
+        feed.offer_to_children(&r.gateway)?;
         let name = box_name(job);
         let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus };
         return Ok(match ci_spawn::run(r, feed, &child, &boxdir, log, timeout)? {

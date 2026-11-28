@@ -86,6 +86,8 @@ struct Slot {
 pub struct Feed {
     pub port: u16,
     slots: Arc<Mutex<HashMap<String, Slot>>>,
+    /// Whether wicket lets this box's children connect to the feed's port yet.
+    offered: std::sync::atomic::AtomicBool,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -107,7 +109,7 @@ impl Feed {
                 std::thread::spawn(move || serve(&s, req));
             }
         });
-        Ok(Feed { port, slots })
+        Ok(Feed { port, slots, offered: std::sync::atomic::AtomicBool::new(false) })
     }
 
     /// The process's feed, started on first use.
@@ -119,6 +121,21 @@ impl Feed {
             Ok(f) => bail!("the job feed is on port {}, not {port}: restart mf after changing feed_port", f.port),
             Err(e) => bail!("{e}"),
         }
+    }
+
+    /// Offers the feed's port to this box's children (wicket's `expose` with
+    /// `to: "children"`): a child may then connect to that port, and only that
+    /// one. Asked once; a refusal fails the job with wicket's answer, and the
+    /// next job asks again.
+    pub fn offer_to_children(&self, gateway: &str) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.offered.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        call(gateway, "expose", json!({ "port": self.port, "to": "children" }), Duration::from_secs(30))
+            .context("offering the job feed's port to child boxes (wicket's expose, to: children)")?;
+        self.offered.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     fn exit(&self, secret: &str) -> Option<i32> {
@@ -386,6 +403,10 @@ mod tests {
                         "started run_01testchild".to_string()
                     }
                     "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => {
+                        assert_eq!(v["params"]["arguments"]["to"], "children", "the feed is offered to children only");
+                        format!("exposed {}", v["params"]["arguments"]["port"])
+                    }
                     "await_message" => {
                         std::thread::sleep(Duration::from_millis(300));
                         if d.load(Ordering::SeqCst) { r#"{"kind":"run_finished","run":"run_01testchild","status":"failed","cause":"oom"}"#.into() } else { "no message".into() }
@@ -416,6 +437,7 @@ mod tests {
         let logp = logdir.path().join("log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1 };
+        feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20)).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap())
     }
@@ -465,6 +487,28 @@ mod tests {
         assert!(matches!(get("/"), Err(ureq::Error::Status(404, _))));
         feed.slots.lock().unwrap().clear();
         assert!(matches!(get("/job/s3cret/payload"), Err(ureq::Error::Status(404, _))));
+    }
+
+    #[test]
+    fn a_refused_offer_fails_with_wickets_answer_and_is_asked_again() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a = asked.clone();
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                let n = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (err, text) = if n == 0 { (true, "unknown argument: to") } else { (false, "exposed 0") };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                r.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        let feed = Feed::start(0).unwrap();
+        let e = format!("{:#}", feed.offer_to_children(&gw).unwrap_err());
+        assert!(e.contains("unknown argument: to") && e.contains("child boxes"), "{e}");
+        feed.offer_to_children(&gw).unwrap();
+        feed.offer_to_children(&gw).unwrap();
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "asked again after a refusal, then not again");
     }
 
     #[test]
