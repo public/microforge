@@ -104,6 +104,23 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// The Beads issue an agent branch works on: `agent/<issue>-<slug>`, where an
 /// issue id is `<prefix>-<id>` with optional `.N` child suffixes
 /// (`agent/mf-8xx.1-review-verdicts` -> `mf-8xx.1`). None for other branches.
+/// The epic an issue belongs to: its id up to the first `.` (mf-7b2.13's is mf-7b2), or
+/// none for a top-level issue (mf-grr.1).
+pub fn epic_of(issue: &str) -> Option<String> {
+    issue.split_once('.').map(|(e, _)| e.to_string())
+}
+
+/// A branch's merge state against main, as the queue and status show it (mf-grr.2).
+fn merge_json(repo: &std::path::Path, main: Option<&str>, sha: &str) -> Value {
+    let Some(m) = main else { return json!({ "merge": "no main yet" }) };
+    match git::merge_state(repo, m, sha) {
+        Ok(s) if s.behind == 0 => json!({ "merge": "ready", "behind": 0 }),
+        Ok(s) if s.conflicts.is_empty() => json!({ "merge": "behind", "behind": s.behind }),
+        Ok(s) => json!({ "merge": "conflicts", "behind": s.behind, "conflicts": s.conflicts }),
+        Err(e) => json!({ "merge": "unknown", "error": format!("{e:#}") }),
+    }
+}
+
 pub fn issue_of(full_ref: &str) -> Option<String> {
     let rest = full_ref.strip_prefix("refs/heads/agent/")?;
     let (prefix, after) = rest.split_once('-')?;
@@ -296,10 +313,14 @@ impl Forge {
             (Some(_), None) => true,
             _ => false,
         };
+        let merge = if merged { json!({ "merge": "merged" }) } else { merge_json(&repo, main.as_deref(), &sha) };
         Ok(json!({
             "merged": merged,
             "repo": repo_name,
             "ref": full,
+            "merge": merge["merge"],
+            "behind": merge["behind"],
+            "conflicts": merge["conflicts"],
             "issue": issue_of(&full),
             "sha": sha,
             "main": main,
@@ -506,10 +527,17 @@ impl Forge {
                     _ if reasons.is_empty() => ("merge", "green: ready to merge"),
                     _ => ("agent", "rebase onto main"),
                 };
+                let issue = issue_of(&full);
+                // A branch no one has run CI on (an import's, say) can be one of many: skip the merge check.
+                let merge = if waiting_on == "run" { json!({}) } else { merge_json(&repo, main.as_deref(), &sha) };
                 items.push(json!({
                     "repo": name,
                     "ref": full,
-                    "issue": issue_of(&full),
+                    "epic": issue.as_deref().and_then(epic_of),
+                    "merge": merge["merge"],
+                    "behind": merge["behind"],
+                    "conflicts": merge["conflicts"],
+                    "issue": issue,
                     "sha": sha,
                     "ci": ci_status,
                     "verdict": verdict,

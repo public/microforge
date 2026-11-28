@@ -165,6 +165,9 @@ enum Cmd {
         /// Every repo, not just this clone's (or -R's).
         #[arg(long)]
         all: bool,
+        /// Grouped by what each branch waits on (review, merge, CI, the agent), not by issue.
+        #[arg(long)]
+        by_state: bool,
     },
     /// Which person and role your token acts as.
     Whoami,
@@ -585,10 +588,10 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
-        Cmd::Queue { all } => {
+        Cmd::Queue { all, by_state } => {
             // This clone's repo (or -R's) unless --all: in a clone, its own queue.
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };
-            client()?.queue(one.as_deref())?
+            client()?.queue(one.as_deref(), *by_state)?
         }
         Cmd::Whoami => client()?.whoami()?,
         Cmd::Wait { branch, timeout } => {

@@ -495,12 +495,16 @@ impl Client {
         Ok(())
     }
 
-    pub fn queue(&self, repo: Option<&str>) -> Result<()> {
+    pub fn queue(&self, repo: Option<&str>, by_state: bool) -> Result<()> {
         let path = match repo {
             Some(r) => format!("/api/queue?repo={}", enc(r)),
             None => "/api/queue".to_string(),
         };
         let v = self.get(&path)?;
+        if !by_state {
+            self.print(&v, queue_by_issue);
+            return Ok(());
+        }
         self.print(&v, |v| {
             let items = v.as_array().cloned().unwrap_or_default();
             if items.is_empty() {
@@ -708,6 +712,88 @@ fn server_of(remote: &str) -> Option<String> {
     }
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     Some(format!("{scheme}://{host}"))
+}
+
+/// A branch's merge state, as one phrase (mf-grr.2).
+fn merge_phrase(i: &Value) -> Option<String> {
+    match i["merge"].as_str()? {
+        "ready" => Some("on main's head".into()),
+        "behind" => Some(format!("{} behind main, merges cleanly", i["behind"].as_u64().unwrap_or(0))),
+        "conflicts" => {
+            let files: Vec<&str> = i["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let shown = files.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+            let more = if files.len() > 4 { format!(" and {} more", files.len() - 4) } else { String::new() };
+            Some(format!("conflicts with main: {shown}{more}"))
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+/// `mf queue`'s default view (mf-grr.1): each repo's branches under their issue, issues under
+/// their epic, with counts; each branch with what it waits on and how it stands against main.
+/// Branches no one has run CI on are counted, not listed (`--json` lists them).
+pub fn queue_by_issue(v: &Value) -> String {
+    use std::collections::BTreeMap;
+    let items = v.as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        return "nothing open".to_string();
+    }
+    // repo -> epic (or "") -> issue (or "") -> branches
+    let mut tree: BTreeMap<String, BTreeMap<String, BTreeMap<String, Vec<&Value>>>> = BTreeMap::new();
+    let mut idle: BTreeMap<String, usize> = BTreeMap::new();
+    for i in &items {
+        let repo = i["repo"].as_str().unwrap_or("").to_string();
+        if i["waiting_on"] == "run" {
+            *idle.entry(repo).or_default() += 1;
+            continue;
+        }
+        let issue = i["issue"].as_str().unwrap_or("").to_string();
+        // The server says; an older one doesn't, and the id says the same (mf-7b2.13 is under mf-7b2).
+        let epic = i["epic"].as_str().map(str::to_string).or_else(|| crate::forge::epic_of(&issue)).unwrap_or_else(|| issue.clone());
+        tree.entry(repo).or_default().entry(epic).or_default().entry(issue).or_default().push(i);
+    }
+    let mut out = vec![];
+    let repos: std::collections::BTreeSet<&String> = tree.keys().chain(idle.keys()).collect();
+    for repo in repos {
+        out.push(format!("{repo}:"));
+        if let Some(epics) = tree.get(repo) {
+            // Branches with no issue last.
+            let mut keys: Vec<&String> = epics.keys().collect();
+            keys.sort_by_key(|k| (k.is_empty(), (*k).clone()));
+            for epic in keys {
+                let issues = &epics[epic];
+                let n: usize = issues.values().map(Vec::len).sum();
+                let label = if epic.is_empty() { "no issue".to_string() } else { epic.clone() };
+                let what = if issues.len() > 1 || issues.keys().any(|k| k != epic) {
+                    format!("{label}: {} issue(s), {n} branch(es)", issues.len())
+                } else {
+                    format!("{label}: {n} branch(es)")
+                };
+                out.push(format!("  {what}"));
+                for (issue, branches) in issues {
+                    let indent = if issue != epic && !issue.is_empty() {
+                        out.push(format!("    {issue}"));
+                        "      "
+                    } else {
+                        "    "
+                    };
+                    for i in branches {
+                        let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
+                        let sha = i["sha"].as_str().unwrap_or("");
+                        let mut said = i["why"].as_str().unwrap_or("").to_string();
+                        if let Some(m) = merge_phrase(i) {
+                            said = format!("{said}; {m}");
+                        }
+                        out.push(format!("{indent}{branch} {} — {said}", &sha[..8.min(sha.len())]));
+                    }
+                }
+            }
+        }
+        if let Some(n) = idle.get(repo) {
+            out.push(format!("  and {n} branch(es) with no CI yet (mf ci run starts one; --json lists them)"));
+        }
+    }
+    out.join("\n")
 }
 
 /// The HTTP agent every client command uses. With `MF_CA_FILE` set (a PEM

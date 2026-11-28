@@ -275,9 +275,77 @@ pub fn tag_count(repo: &Path) -> Result<usize> {
     Ok(run(c)?.lines().count())
 }
 
+/// How `branch` stands against `main`, writing nothing a ref names (mf-grr.2): how many of
+/// main's commits it lacks, and the files that conflict were it merged now (`git merge-tree
+/// --write-tree`, which leaves only unreferenced objects behind).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeState {
+    pub behind: u64,
+    pub conflicts: Vec<String>,
+}
+
+pub fn merge_state(repo: &Path, main: &str, branch: &str) -> Result<MergeState> {
+    let behind = count_between(repo, branch, main)?;
+    if behind == 0 {
+        return Ok(MergeState { behind, conflicts: vec![] });
+    }
+    let mut c = git(repo);
+    c.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", main, branch]);
+    let out = c.stderr(Stdio::piped()).output().context("running git merge-tree")?;
+    // 0: merges cleanly; 1: conflicts, listed after the tree id; anything else: an error.
+    match out.status.code() {
+        Some(0) => Ok(MergeState { behind, conflicts: vec![] }),
+        Some(1) => {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let mut files: Vec<String> = s.lines().skip(1).filter(|l| !l.is_empty()).map(str::to_string).collect();
+            files.dedup();
+            Ok(MergeState { behind, conflicts: files })
+        }
+        _ => bail!("git merge-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
+}
+
 /// How many commits are reachable from `head` but not from `base`.
 pub fn count_between(repo: &Path, base: &str, head: &str) -> Result<u64> {
     let mut c = git(repo);
     c.args(["rev-list", "--count", head, &format!("^{base}"), "--"]);
     run(c)?.parse().context("git rev-list --count")
+}
+
+#[cfg(test)]
+mod merge_state_tests {
+    use super::*;
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git").current_dir(dir).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn ready_behind_and_conflicts() {
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path();
+        sh(w, &["init", "-q", "-b", "main"]);
+        let commit = |f: &str, body: &str, msg: &str| {
+            std::fs::write(w.join(f), body).unwrap();
+            sh(w, &["add", f]);
+            sh(w, &["commit", "-q", "-m", msg]);
+            sh(w, &["rev-parse", "HEAD"])
+        };
+        commit("a", "1\n", "base");
+        sh(w, &["switch", "-q", "-c", "clean"]);
+        let clean = commit("b", "x\n", "clean");
+        sh(w, &["switch", "-q", "main"]);
+        sh(w, &["switch", "-q", "-c", "clash"]);
+        let clash = commit("a", "branch\n", "clash");
+        sh(w, &["switch", "-q", "main"]);
+        let git_dir = w.join(".git");
+        assert_eq!(merge_state(&git_dir, "main", &clean).unwrap(), MergeState { behind: 0, conflicts: vec![] });
+        commit("a", "main\n", "main moves");
+        assert_eq!(merge_state(&git_dir, "main", &clean).unwrap(), MergeState { behind: 1, conflicts: vec![] });
+        assert_eq!(merge_state(&git_dir, "main", &clash).unwrap(), MergeState { behind: 1, conflicts: vec!["a".into()] });
+    }
 }

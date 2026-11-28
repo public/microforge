@@ -644,8 +644,14 @@ fn queue_says_who_each_branch_waits_on() {
     let q = json(&a(&["queue", "--json"]));
     let idle = q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-7-idle").unwrap();
     assert_eq!((idle["waiting_on"].as_str(), idle["why"].as_str()), (Some("agent"), Some("rebase onto main")));
-    let human = ok(&o(&["queue"]));
+    // It says how far behind main it is, and what would conflict (mf-grr.2): these branches all edit one file.
+    assert_eq!((idle["merge"].as_str(), idle["behind"].as_u64()), (Some("conflicts"), Some(1)), "{idle}");
+    assert_eq!(idle["conflicts"], serde_json::json!(["which"]), "{idle}");
+    let human = ok(&o(&["queue", "--by-state"]));
     assert!(human.contains("Waiting on the agent:") && human.contains("agent/mf-8-asked"), "{human}");
+    // By issue: each branch under its issue, with its merge state (mf-grr.1).
+    let human = ok(&o(&["queue"]));
+    assert!(human.contains("mf-7: 1 branch(es)") && human.contains("conflicts with main: which"), "{human}");
 }
 
 #[test]
@@ -843,8 +849,11 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     };
     assert_eq!(waiting("agent/mf-14-old").0, "run");
     assert!(waiting("feature/other").1.starts_with("no CI yet"));
-    let human = ok(&o(&["queue"]));
+    let human = ok(&o(&["queue", "--by-state"]));
     assert!(human.contains("No CI yet:") && human.contains("proj/feature/other"), "{human}");
+    // By issue (the default), branches no one has run CI on are counted, not listed.
+    let human = ok(&o(&["queue"]));
+    assert!(human.contains("with no CI yet") && !human.contains("feature/other"), "{human}");
 
     // `mf ci run` starts it, on any branch, for any token (mf-8n4).
     refused(&a(&["ci", "run", "agent/mf-404-none"]), "CI on a branch that doesn't exist");
