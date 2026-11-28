@@ -44,12 +44,11 @@ wicket names list                              # mf-start's ask for the public n
 wicket names approve <n-…>                     # once; later runs take it up
 ```
 
-**First run on a single-node installation.** A required volume affinity has no node before the
-volume exists, and `--node` refuses this host's built-in node (wicket wk-2aeoc). Until that is
-fixed, leave `placement` out for the first run.
+**Placement.** mf runs on the node labelled `publish=true` (home1, where its kept volume is). Not a
+volume affinity: wicket gives a program's spawned CI children its placement, and a child has no
+such volume, so every spawn would be refused.
 
-The installation needs `names.public` in its settings (as for examples/forgejo). Later runs need
-no `--node`: the volume's affinity places mf where its data is.
+The installation needs `names.public` in its settings (as for examples/forgejo).
 
 **Its data.** A fresh volume is an empty data root. To move an existing forge in, restore a backup
 into the volume before the first serving run (`deploy/restore.sh <tarball> /volumes/mf` in a

@@ -19,15 +19,11 @@ program:
   # digest: sha256:…
   # No image: the installation's agent image (mf is static and needs only bash and curl from it).
 placement:
-  # Where its data is: the node whose kept volume holds it. cutover.sh's restore makes the volume
-  # (on home1) before mf's first run, so this holds from the start.
-  affinity:
-    - volume: mf-data
-      required: true
-  # One mf at a time: two servers on one data root would race on its refs and spool.
-  anti_affinity:
-    - zone: mf
-      required: true
+  # On home1, where its kept volume is: the one node with the publish label (cutover.sh step 4).
+  # Not a volume affinity or an anti-affinity on zone mf: wicket gives a program's spawned CI
+  # children its placement, and those would rule out every child (none has the volume) or every
+  # node mf runs on. One mf at a time comes from mf-wicket.service running one.
+  node_selector: { publish: "true" }
 zone:
   name: mf
   # The CI image its children run on (mf.toml [ci] image).
