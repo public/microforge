@@ -69,12 +69,22 @@ mf package delete builds <commit>     # an upload cut short; files never change 
 
 Packages live in `MF_ROOT/packages/<repo>/<package>/<version>/`.
 
+## Issues (Beads)
+
+Each repo's issues are a Beads (`bd`) database kept in the repo itself, under `refs/dolt/data`:
+any agent or owner token may push that ref, it never passes through the merge gate, and backups
+and mirror clones carry it. Every clone has its own embedded copy (`.beads/`), loaded once with
+`bd bootstrap --yes` and kept in step with `bd sync` (pull, conflict check, push, with retries
+when another clone pushed first). That is the model Beads documents for several machines and a
+few agents. When many agents write at once, a shared `dolt sql-server` next to mf (mf-7b2.6)
+gives one live database instead, still pushed to `refs/dolt/data` as its backup.
+
 ## Credentials
 
 Never put a token in a remote URL: `bd` copies the URL into
 `.beads/config.yaml`, which is tracked. Use `mf` as git's credential helper
-instead. Configure it globally, since `bd dolt push` runs git outside the
-checkout:
+instead. Configure it globally, since `bd sync` (and `bd dolt push`) runs git
+outside the checkout:
 
 ```sh
 git config --global credential.http://127.0.0.1:8470.helper \

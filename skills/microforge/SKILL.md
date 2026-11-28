@@ -36,10 +36,11 @@ git -c credential.helper='!mf git-credential' clone "$MF_URL/git/<repo>.git"
 cd <repo> && git config credential.helper '!mf git-credential'
 ```
 
-Issues: run `bd init --non-interactive --skip-agents` once in the clone; it
-loads the issues from the forge. `bd` talks to the forge through git but
-outside the clone, so unless the helper is in your global git config, give
-it to bd through the environment for `bd init` and `bd dolt push`:
+Issues: run `bd bootstrap --yes` once in the clone; it loads the issues from
+the forge (they live in the repo's `refs/dolt/data`; `bd init` would start an
+empty database instead). `bd` talks to the forge through git but outside the
+clone, so unless the helper is in your global git config, give it to bd
+through the environment for `bd bootstrap` and `bd sync`:
 
 ```sh
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='!mf git-credential'
@@ -47,8 +48,11 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
 
 ## The loop
 
-1. **Pick work.** `bd ready`, choose an issue, `bd update <id> --claim`,
-   then `bd dolt push` straight away so other agents see the claim. Read it
+1. **Pick work.** `bd sync` first, then `bd ready`, choose an issue,
+   `bd update <id> --claim`, then `bd sync` straight away so other agents see
+   the claim. (`bd sync` pulls, checks for conflicts, fixes `bd ready`'s
+   blocked flags and pushes, retrying if another agent pushed first; it stops
+   with exit 2 on a conflict it can't settle: report it, don't force.) Read it
    with `bd show <id>`: its acceptance criteria are what "done" means.
 2. **Branch from main.**
    `git fetch origin && git checkout --no-track -b agent/<id>-<slug> origin/main`.
@@ -73,8 +77,7 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
    - `review` with verdict `approve`: wait again; the owner merges.
    - `ci`: a CI run on your head finished (e.g. a rerun); check it with
      `mf ci status <branch>` and carry on.
-   - `merged`: `bd close <id> --reason "<what landed>"`, then sync issues with
-     `bd dolt push`. Done.
+   - `merged`: `bd close <id> --reason "<what landed>"`, then `bd sync`. Done.
    - `moved`: someone else pushed to your branch; `git pull --rebase` first.
    - exit status 2 (timeout): report that you are waiting on the owner, with
      the branch and its `mf status`, and stop. Don't loop on `mf wait`
