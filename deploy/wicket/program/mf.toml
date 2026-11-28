@@ -53,6 +53,13 @@ memory = "8g"
 cpus = 4
 overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
 env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+# wicket's light jobs (deny, vendor): its toolchain and caches in a box the size of the default.
+# Only `wicket`'s full test run needs 8g: home1 has about 25 GiB for boxes, so three 8g jobs
+# beside mf don't fit, and the node refuses the third.
+[ci.profile.wicket-small]
+timeout_s = 1800
+memory = "2g"
+cpus = 2
 
 # Backups (mf-7b2.8): mf runs backup.sh every every_hours and uploads the tarball, and package files
 # the store lacks, to an S3 store, keeping the newest `keep` there. The secret is a file wicket
