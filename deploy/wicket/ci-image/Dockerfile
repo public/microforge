@@ -5,7 +5,7 @@
 # - Rust 1.99.1 with clippy and rustfmt (wicket's rust-toolchain.toml), copied from the same pinned
 #   Rust image wicket's agent image builds its forwarder on, and gcc to link;
 # - cargo-deny 0.22.2 and cargo-nextest 0.9.152, built --locked;
-# - a crate cache filled from each staged repo's Cargo.lock (cargo fetch --locked), the RustSec
+# - a crate cache filled from each staged repo's Cargo.lock files (cargo fetch --locked), the RustSec
 #   advisory database (cargo deny fetch), and an npm cache from web/session's lockfile.
 #
 # Jobs run offline (CARGO_NET_OFFLINE, npm_config_offline), so a lockfile that gains a crate needs
@@ -25,8 +25,10 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
  && rm -rf /var/lib/apt/lists/*
 COPY --from=tools /opt/tools/bin/ /usr/local/cargo/bin/
 COPY src/ /src/
-# Every crate each repo's lockfile names, and the advisory database cargo-deny reads offline.
-RUN set -eu; for r in /src/*/; do (cd "$r" && cargo fetch --locked); done; \
+# Every crate each repo's lockfiles name (its own workspaces too, e.g. wicket's fuzz/ and ci/*, whose
+# lockfile preflight checks; not experiments/), and the advisory database cargo-deny reads offline.
+RUN set -eu; find /src -name Cargo.lock -not -path '*/experiments/*' -not -path '*/target/*' | \
+      while read -r l; do cargo fetch --locked --manifest-path "$(dirname "$l")/Cargo.toml"; done; \
     cd /src/wicket && cargo deny fetch db; \
     rm -rf /usr/local/cargo/registry/src
 
