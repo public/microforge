@@ -216,6 +216,11 @@ impl Root {
     pub fn logs_dir(&self) -> PathBuf {
         self.dir.join("logs")
     }
+    /// CI jobs' working directories: on the data root's disk, not /tmp (often a
+    /// small tmpfs), and swept at startup of what a stopped server left.
+    pub fn work_dir(&self) -> PathBuf {
+        self.dir.join("work")
+    }
 
     pub fn repo_path(&self, name: &str) -> Result<PathBuf> {
         valid_repo_name(name)?;

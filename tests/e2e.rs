@@ -1268,6 +1268,10 @@ fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
         std::thread::sleep(Duration::from_millis(100));
     }
     drop(s); // killed mid-job, as a restart does
+    // The job's working directory is on the data root's disk, left behind by the kill.
+    let work = root.join("work");
+    let left = || std::fs::read_dir(&work).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
+    assert!(left() >= 1, "the killed job's directory is under MF_ROOT/work");
 
     // Before restarting: the note still says running, and nothing would rerun it.
     assert_eq!(note()["status"], "running");
@@ -1279,6 +1283,12 @@ fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
     }
     let n = note();
     assert_eq!(n["status"], "error", "{n}");
+    // ...and the restarted server swept it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while left() > 0 {
+        assert!(Instant::now() < deadline, "the stopped server's working directory is still there");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(n["summary"].as_str().unwrap().contains("interrupted"), "{n}");
     assert_eq!(n["jobs"][0]["status"], "pass", "{n}");
     assert_eq!(n["jobs"][1]["status"], "error", "{n}");

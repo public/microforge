@@ -330,8 +330,29 @@ pub fn spawn_worker(forge: Arc<Forge>) {
         if let Err(e) = interrupted(&forge, since) {
             eprintln!("mf ci: marking interrupted runs: {e:#}");
         }
+        match sweep_work(&forge.root.work_dir(), since) {
+            Ok(0) => {}
+            Ok(n) => eprintln!("mf ci: removed {n} working director(ies) a stopped server left"),
+            Err(e) => eprintln!("mf ci: sweeping old working directories: {e:#}"),
+        }
         start_workers(forge, jobs);
     });
+}
+
+/// Remove the jobs' working directories made before `since` (this server's
+/// start): their jobs died with the server that made them. Returns how many.
+pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>) -> Result<usize> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Ok(0) };
+    let since = std::time::SystemTime::from(since);
+    let mut n = 0;
+    for e in rd.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < since);
+        if old && e.file_name().to_string_lossy().starts_with("mf-ci-") {
+            std::fs::remove_dir_all(e.path()).with_context(|| format!("removing {}", e.path().display()))?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 fn start_workers(forge: Arc<Forge>, jobs: usize) {
@@ -551,6 +572,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     // Each job runs once everything it needs has passed, in a thread of its
     // own, holding one of the server's job permits; one whose needs failed is
     // skipped. Jobs that passed before (kept) are already done.
+    let work_dir = forge.root.work_dir();
     let note_m = Mutex::new(note);
     let write_m = |n: &CiNote| write(n);
     std::thread::scope(|sc| -> Result<()> {
@@ -583,7 +605,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                     started[i] = true;
                     running += 1;
                     let done_tx = done_tx.clone();
-                    let (note_m, settings, logs, repo, main) = (&note_m, &settings, &logs, &repo, &main);
+                    let (note_m, settings, logs, repo, main, work_dir) = (&note_m, &settings, &logs, &repo, &main, &work_dir);
                     let write_m = &write_m;
                     sc.spawn(move || {
                         let _permit = permits().take();
@@ -600,7 +622,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         }
                         let jt = Instant::now();
                         let log = log_file(logs, run, Some(&pj.id));
-                        let ctx = JobCtx { repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref() };
+                        let ctx = JobCtx { repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir };
                         let (status, summary) = match execute(&ctx, pj, &log, &settings.sandbox, profile, timeout) {
                             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
                             Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
@@ -790,12 +812,15 @@ struct JobCtx<'a> {
     sha: &'a str,
     git_ref: &'a str,
     main: Option<&'a str>,
+    /// Where the job's working directory goes (MF_ROOT/work).
+    work: &'a Path,
 }
 
 /// One job: a fresh checkout, the job's steps as a script outside it, run in
 /// the sandbox with the profile's paths and env.
 fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
-    let tmp = tempfile::Builder::new().prefix("mf-ci-").tempdir()?;
+    std::fs::create_dir_all(ctx.work)?;
+    let tmp = tempfile::Builder::new().prefix("mf-ci-").tempdir_in(ctx.work)?;
     // A box's /workspace is a copy of `box/`: its checkout, script and prelude, nothing else.
     let boxdir = tmp.path().join("box");
     std::fs::create_dir(&boxdir)?;
