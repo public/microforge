@@ -45,6 +45,11 @@ zone:
   # serve; notifications (notify.toml) can't leave the box yet (wicket wk-wk561).
   reach:
     - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
+    # For CI's fetch boxes ([ci.spawn.fetch]): a child's reach fits within mf's. Until wicket's
+    # zone.own (wk-avss5) lets mf's own box reach less than its children, mf's box reaches these
+    # too, and backblaze-microforge is bound to them as well as the s3 host.
+    - { host: index.crates.io, methods: [GET, HEAD] }
+    - { host: static.crates.io, methods: [GET, HEAD] }
   volumes:
     # Every byte of state: repos, notes, users.toml, the TLS certificate, logs, packages and the spool. Kept on
     # its node with no retention.

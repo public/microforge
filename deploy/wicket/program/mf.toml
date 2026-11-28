@@ -36,6 +36,18 @@ gateway = "http://wicket.internal:8081/mcp"
 feed_port = 8471
 start_timeout_s = 300
 
+# Before each job of a profile with fetch = true, a box that downloads the crates its lockfiles
+# name and the image lacks (mf-wgx.10), so a lockfile change needs no new image. It reaches only
+# these hosts (GET and HEAD), holds no secret, and sees the checkout's manifests and lockfiles,
+# not its source. mf.yaml's zone must reach them too (a child's reach fits within mf's).
+[ci.spawn.fetch]
+reach = ["index.crates.io", "static.crates.io"]
+memory = "2g"
+cpus = 2
+timeout_s = 900
+seed = "/usr/local/cargo/registry"
+skip = ["experiments/"]
+
 [ci.env]
 PATH = "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"
 HOME = "/workspace/.home"
@@ -47,9 +59,11 @@ CARGO_NET_OFFLINE = "true"
 
 # runs-on: rust (microforge)
 [ci.profile.rust]
+fetch = true
 
 # runs-on: wicket. Its tests run 8 threads (.config/nextest.toml) and its release build is long.
 [ci.profile.wicket]
+fetch = true
 timeout_s = 5400
 memory = "8g"
 cpus = 4
@@ -59,6 +73,7 @@ env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true",
 # Only `wicket`'s full test run needs 8g: home1 has about 25 GiB for boxes, so three 8g jobs
 # beside mf don't fit, and the node refuses the third.
 [ci.profile.wicket-small]
+fetch = true
 timeout_s = 1800
 memory = "2g"
 cpus = 2
