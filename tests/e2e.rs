@@ -1636,7 +1636,7 @@ fn fake_s3() -> (String, std::sync::Arc<std::sync::Mutex<std::collections::BTree
                 }
                 "GET" => {
                     let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).unwrap_or("").replace("%2F", "/");
-                    let keys: String = st.lock().unwrap().keys().filter(|k| k.starts_with(&prefix)).map(|k| format!("<Contents><Key>{k}</Key></Contents>")).collect();
+                    let keys: String = st.lock().unwrap().iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><LastModified>2026-11-28T00:00:00.000Z</LastModified><Size>{}</Size></Contents>", v.len())).collect();
                     format!("<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>")
                 }
                 "DELETE" => {
@@ -1689,6 +1689,11 @@ fn backups_go_to_s3_and_restore() {
     let tarballs: Vec<&String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-")).collect();
     assert_eq!(tarballs.len(), 2, "the newest two are kept: {keys:?}");
     assert!(keys.contains(&"mf/packages/bk/builds/v1/app.tar.gz".to_string()), "{keys:?}");
+    let listed = Command::new(MF).args(["backup", "list", "--root"]).arg(&root).output().unwrap();
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+    assert!(listed.contains("2 tarball(s) in s3://") && listed.contains("1 package file(s)"), "{listed}");
+    assert!(tarballs.iter().all(|t| listed.contains(t.as_str())), "{listed}");
     assert!(std::fs::read_dir(root.join("backups")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-backup-")).count() == 1, "keep_local");
 
     // A tarball fetched back from the store restores (restore.sh takes zstd or gzip).

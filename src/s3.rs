@@ -132,6 +132,11 @@ impl Client {
 
     /// Every key under `prefix` (ListObjectsV2, following continuation tokens).
     pub fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self.objects(prefix)?.into_iter().map(|o| o.key).collect())
+    }
+
+    /// Every object under `prefix`: key, size and when it was last written.
+    pub fn objects(&self, prefix: &str) -> Result<Vec<Object>> {
         let mut keys = vec![];
         let mut token: Option<String> = None;
         loop {
@@ -141,7 +146,10 @@ impl Client {
             }
             let (r, url) = self.request("GET", "", &q, EMPTY_SHA256)?;
             let xml = Self::check(r.call(), &format!("GET {url}"))?.into_string()?;
-            keys.extend(xml_values(&xml, "Key"));
+            for c in xml_blocks(&xml, "Contents") {
+                let one = |t: &str| xml_values(&c, t).into_iter().next().unwrap_or_default();
+                keys.push(Object { key: one("Key"), size: one("Size").parse().unwrap_or(0), modified: one("LastModified") });
+            }
             match (xml_values(&xml, "IsTruncated").first().map(String::as_str), xml_values(&xml, "NextContinuationToken").pop()) {
                 (Some("true"), Some(t)) => token = Some(t),
                 _ => break,
@@ -155,6 +163,29 @@ impl Client {
         Self::check(r.call(), &format!("DELETE {url}"))?;
         Ok(())
     }
+}
+
+/// One object in a listing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    pub key: String,
+    pub size: u64,
+    /// As the store gave it (RFC 3339).
+    pub modified: String,
+}
+
+/// Every `<tag>…</tag>` element's inside, as it is (for elements that hold others).
+fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let mut out = vec![];
+    let mut rest = xml;
+    while let Some(a) = rest.find(&open) {
+        let after = &rest[a + open.len()..];
+        let Some(b) = after.find(&close) else { break };
+        out.push(&after[..b]);
+        rest = &after[b + close.len()..];
+    }
+    out
 }
 
 /// Every `<tag>…</tag>` value in a (flat enough) S3 XML answer, unescaped.

@@ -87,6 +87,28 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
     Ok(format!("{name} uploaded; {sent} package file(s) uploaded; {gone} old tarball(s) removed from the store"))
 }
 
+/// What the store holds under the prefix: one line per tarball (newest last), then the package files in all.
+pub fn list(c: &BackupConfig) -> Result<String> {
+    let s3 = Client::new(c.s3.clone())?;
+    let mut out = String::new();
+    let mut tarballs = s3.objects(&s3.key("mf-backup-"))?;
+    tarballs.sort_by(|a, b| a.key.cmp(&b.key));
+    for o in &tarballs {
+        out.push_str(&format!("{}  {:>12} bytes  {}\n", o.key, o.size, o.modified));
+    }
+    let packages = s3.objects(&s3.key("packages/"))?;
+    let bytes: u64 = packages.iter().map(|o| o.size).sum();
+    out.push_str(&format!(
+        "{} tarball(s) in s3://{}/{}; {} package file(s), {} bytes\n",
+        tarballs.len(),
+        c.s3.bucket,
+        c.s3.prefix,
+        packages.len(),
+        bytes
+    ));
+    Ok(out)
+}
+
 fn newest_tarball(dir: &Path) -> Result<Option<PathBuf>> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
         .flatten()
