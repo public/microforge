@@ -32,7 +32,7 @@ mf ci log <run>
 mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imported), or a rerun
 mf review request agent/mf-1-fix-thing     # ask someone to look (needs green CI); optional
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
-mf queue                                   # what is ready to merge, waits on CI or its author, has no CI yet
+mf queue                                   # this clone's repo: ready to merge, waiting on CI or its author, no CI yet (--all: every repo)
 mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
@@ -105,6 +105,10 @@ git config --global credential.http://127.0.0.1:8470.helper \
 - Every record names who acted and for whom: CI notes (`pushed_by`, `on_behalf_of`), reviews
   (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
   `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.
+- A repo's own settings are `.mf/config.toml` on `main` (never a branch's copy):
+  `ignore_branches = ["__dolt_*"]` gives the branches it matches no CI and leaves them out of the
+  queue. The queue also leaves out a branch whose every change is already on `main`, such as one
+  whose rebased copy was merged.
 - `mf merge` moves `main` only to a commit with a `pass` CI note, as a fast-forward. Reviews
   (approve, changes, request) are notes for whoever reads them; they don't hold `main`.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an

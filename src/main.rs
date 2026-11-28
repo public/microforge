@@ -8,6 +8,7 @@ mod git;
 mod hooks;
 mod notify;
 mod packages;
+mod repoconf;
 mod server;
 mod workflow;
 
@@ -84,7 +85,11 @@ enum Cmd {
         cmd: CiCmd,
     },
     /// Every open branch and who it waits on (all repos, or -R one).
-    Queue,
+    Queue {
+        /// Every repo, not just this clone's (or -R's).
+        #[arg(long)]
+        all: bool,
+    },
     /// Which person and role your token acts as.
     Whoami,
     /// Block until CI finishes, a review lands, the branch merges or moves.
@@ -422,7 +427,11 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
         Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
-        Cmd::Queue => client()?.queue(cli.repo.as_deref())?,
+        Cmd::Queue { all } => {
+            // This clone's repo (or -R's) unless --all: in a clone, its own queue.
+            let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };
+            client()?.queue(one.as_deref())?
+        }
         Cmd::Whoami => client()?.whoami()?,
         Cmd::Wait { branch, timeout } => {
             let happened = client()?.wait(&repo()?, branch, Duration::from_secs(*timeout))?;

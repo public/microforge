@@ -1322,3 +1322,71 @@ fn the_server_comes_from_origin_and_there_is_no_default() {
     let o = Command::new(MF).args(["whoami"]).current_dir(&elsewhere).env("MF_TOKEN", &owner).env("MF_URL", &s.url).output().unwrap();
     assert!(ok(&o).starts_with("alex"));
 }
+
+#[test]
+fn the_queue_is_this_repos_and_leaves_out_ignored_and_landed_branches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let t = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &t, &["repo", "create", "qa"]));
+    ok(&mf(&s, &t, &["repo", "create", "qb"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/qa.git", s.url.replace("http://", &format!("http://alex:{t}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &t, &[&["-R", "qa"], args].concat());
+    let push = |b: &str| {
+        let o = git(&work, &["push", "-q", "-f", "origin", &format!("HEAD:refs/heads/{b}")]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stderr).to_string()
+    };
+    // main gets the repo's config with its first merge: Dolt's branches are ignored.
+    write_ci(&work, "echo ok");
+    std::fs::write(work.join(".mf/config.toml"), "ignore_branches = [\"__dolt_*\"]\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    push("agent/mf-1-base");
+    ok(&a(&["ci", "wait", "agent/mf-1-base", "--timeout", "60"]));
+    ok(&a(&["merge", "agent/mf-1-base"]));
+
+    // An ignored branch gets no CI, and the push says so.
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "dolt"]));
+    let said = push("__dolt_remote_info__");
+    assert!(said.contains("is ignored") && !said.contains("CI queued"), "{said}");
+
+    // A branch whose change landed as a rebased copy drops out of the queue.
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "one", "origin/main"]));
+    std::fs::write(work.join("f.txt"), "x\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "add f"]));
+    push("agent/mf-2-f");
+    ok(&git(&work, &["checkout", "-q", "-b", "two", "origin/main"]));
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "unrelated"]));
+    ok(&git(&work, &["cherry-pick", "one"]));
+    push("agent/mf-2-f-v2");
+    ok(&a(&["ci", "wait", "agent/mf-2-f-v2", "--timeout", "60"]));
+    ok(&a(&["merge", "agent/mf-2-f-v2"]));
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "three", "origin/main"]));
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "open"]));
+    push("agent/mf-3-open");
+
+    let refs = |q: serde_json::Value| -> Vec<String> { q.as_array().unwrap().iter().map(|i| format!("{}/{}", i["repo"].as_str().unwrap(), i["ref"].as_str().unwrap().trim_start_matches("refs/heads/"))).collect() };
+    let q = refs(json(&a(&["queue", "--json"])));
+    assert!(q.contains(&"qa/agent/mf-3-open".to_string()), "{q:?}");
+    assert!(!q.iter().any(|r| r.contains("__dolt")), "ignored: {q:?}");
+    assert!(!q.contains(&"qa/agent/mf-2-f".to_string()), "landed as a copy: {q:?}");
+
+    // In a clone, the queue is that clone's repo; --all is every repo.
+    let other = tmp.path().join("other");
+    let remote_b = format!("{}/git/qb.git", s.url.replace("http://", &format!("http://alex:{t}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote_b]).arg(&other).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&git(&other, &["commit", "-q", "--allow-empty", "-m", "b"]));
+    ok(&git(&other, &["push", "-q", "origin", "HEAD:refs/heads/agent/mf-4-b"]));
+    let here = |dir: &Path, args: &[&str]| Command::new(MF).args(args).current_dir(dir).env("MF_TOKEN", &t).env_remove("MF_URL").env_remove("MF_REPO").output().unwrap();
+    let mine = refs(json(&here(&work, &["queue", "--json"])));
+    assert!(mine.iter().all(|r| r.starts_with("qa/")) && !mine.is_empty(), "{mine:?}");
+    let all = refs(json(&here(&work, &["queue", "--all", "--json"])));
+    assert!(all.contains(&"qb/agent/mf-4-b".to_string()) && all.contains(&"qa/agent/mf-3-open".to_string()), "{all:?}");
+}

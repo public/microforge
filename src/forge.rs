@@ -478,13 +478,15 @@ impl Forge {
         for name in repos {
             let repo = self.repo(&name)?;
             let main = git::resolve(&repo, MAIN)?;
+            let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
             for (full, sha) in git::branches(&repo)? {
-                if full == MAIN {
+                if full == MAIN || conf.ignores(full.trim_start_matches("refs/heads/")) {
                     continue;
                 }
                 if let Some(m) = &main {
-                    if git::is_ancestor(&repo, &sha, m)? {
-                        continue; // merged
+                    // Merged, or every change already on main (a rebased copy landed).
+                    if git::is_ancestor(&repo, &sha, m)? || git::patches_all_in(&repo, m, &sha)? {
+                        continue;
                     }
                 }
                 let ci = self.ci_note(&repo, &sha)?;

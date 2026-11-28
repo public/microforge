@@ -117,11 +117,21 @@ pub fn run_post_receive() -> Result<()> {
         .to_string();
     let user = std::env::var("MF_ACTOR").or_else(|_| std::env::var("MF_USER")).unwrap_or_default();
     let on_behalf_of = std::env::var("MF_ON_BEHALF_OF").ok().filter(|s| !s.is_empty());
+    // main's .mf/config.toml: branches it ignores get no CI. A broken file
+    // ignores nothing, and says so.
+    let conf = crate::repoconf::RepoConfig::load(&cwd).unwrap_or_else(|e| {
+        println!("microforge: {e:#}: ignoring no branches");
+        crate::repoconf::RepoConfig::default()
+    });
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         let parts: Vec<&str> = line.split_whitespace().collect();
         let [_old, new, refname] = parts[..] else { continue };
         if new == ZERO || !refname.starts_with("refs/heads/") {
+            continue;
+        }
+        if conf.ignores(refname.trim_start_matches("refs/heads/")) {
+            println!("microforge: {refname} is ignored ({}): no CI", crate::repoconf::PATH);
             continue;
         }
         let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone() };

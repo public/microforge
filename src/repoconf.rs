@@ -1,0 +1,88 @@
+//! A repo's own settings for mf: `.mf/config.toml`, read from `main`'s tree,
+//! so a branch can't change how mf treats it. Every field is optional; a repo
+//! without the file gets the defaults.
+//!
+//! ```toml
+//! # Branches mf leaves alone: no CI on a push, not in the queue. `*` matches
+//! # any run of characters, nothing else is special.
+//! ignore_branches = ["__dolt_*", "archive/*"]
+//! ```
+
+use crate::git;
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::path::Path;
+
+pub const PATH: &str = ".mf/config.toml";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoConfig {
+    #[serde(default)]
+    pub ignore_branches: Vec<String>,
+}
+
+impl RepoConfig {
+    /// `main`'s `.mf/config.toml`, or the defaults when main or the file is absent.
+    pub fn load(repo: &Path) -> Result<RepoConfig> {
+        match git::read_blob(repo, &format!("{}:{PATH}", crate::forge::MAIN))? {
+            None => Ok(RepoConfig::default()),
+            Some(s) => Self::parse(&s),
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<RepoConfig> {
+        toml::from_str(s).with_context(|| format!("{PATH} on main"))
+    }
+
+    /// Whether mf leaves this branch alone: `branch` is the name under refs/heads/.
+    pub fn ignores(&self, branch: &str) -> bool {
+        self.ignore_branches.iter().any(|p| glob(p, branch))
+    }
+}
+
+/// `*` matches any run of characters (`/` included); everything else literally.
+fn glob(pattern: &str, s: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == s;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !s.starts_with(first) || s.len() < first.len() + last.len() || !s.ends_with(last) {
+        return false;
+    }
+    let mut rest = &s[first.len()..s.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs() {
+        assert!(glob("__dolt_*", "__dolt_remote_info__"));
+        assert!(glob("archive/*", "archive/2025/x"));
+        assert!(glob("*-wip", "agent/mf-1-wip"));
+        assert!(glob("a*b*c", "a-x-b-y-c"));
+        assert!(glob("exact", "exact"));
+        assert!(!glob("exact", "exactly"));
+        assert!(!glob("__dolt_*", "agent/__dolt_x"));
+        assert!(!glob("a*b*c", "a-c-b"));
+        assert!(!glob("ab*ba", "aba"), "the two ends may not overlap");
+    }
+
+    #[test]
+    fn config() {
+        let c = RepoConfig::parse("ignore_branches = [\"__dolt_*\"]\n").unwrap();
+        assert!(c.ignores("__dolt_remote_info__") && !c.ignores("agent/mf-1-x"));
+        assert!(!RepoConfig::default().ignores("anything"));
+        assert!(RepoConfig::parse("ignore = []").is_err(), "a misspelt key is an error");
+    }
+}

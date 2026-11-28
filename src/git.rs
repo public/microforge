@@ -205,6 +205,14 @@ pub fn fetch_refs(repo: &Path, from: &str, refspecs: &[String]) -> Result<()> {
     run(c).map(|_| ())
 }
 
+/// Whether every commit on `branch` not on `upstream` has an equivalent change
+/// there already (`git cherry`): its work landed, as a rebased copy perhaps.
+pub fn patches_all_in(repo: &Path, upstream: &str, branch: &str) -> Result<bool> {
+    let mut c = git(repo);
+    c.args(["cherry", upstream, branch]);
+    Ok(run(c)?.lines().all(|l| !l.starts_with('+')))
+}
+
 /// A blob's text by `<rev>:<path>`, or None if it isn't there.
 pub fn read_blob(repo: &Path, spec: &str) -> Result<Option<String>> {
     let out = git(repo).args(["cat-file", "blob", spec]).stderr(Stdio::null()).output()?;
