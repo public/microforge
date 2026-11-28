@@ -156,7 +156,7 @@ impl Settings {
 
 pub fn spawn_worker(forge: Arc<Forge>) {
     std::thread::spawn(move || {
-        if let Err(e) = interrupted(&forge) {
+        if let Err(e) = interrupted(&forge, chrono::Utc::now()) {
             eprintln!("mf ci: marking interrupted runs: {e:#}");
         }
         loop {
@@ -176,14 +176,20 @@ pub const INTERRUPTED: &str = "interrupted: the server stopped during this run (
 /// stopped or restarted mid-job), since one worker runs one run at a time and
 /// this one hasn't started. Each such note becomes an `error`, its unfinished
 /// jobs too, so the gate says why and `mf ci run` may queue it again. Jobs
-/// that passed stay passed. Returns how many notes it marked.
-pub fn interrupted(forge: &Forge) -> Result<usize> {
+/// that passed stay passed. Only notes started before `since` (this worker's
+/// start) are marked: one started later is another live server's, should two
+/// ever share a data root. Returns how many notes it marked.
+pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>) -> Result<usize> {
     let mut n = 0;
     for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let repo = forge.repo(&name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         for sha in git::note_list(&repo, crate::forge::CI_NOTES)? {
             let Ok(Some(mut note)) = forge.ci_note(&repo, &sha) else { continue };
             if note.status != "queued" && note.status != "running" {
+                continue;
+            }
+            let before = chrono::DateTime::parse_from_rfc3339(&note.started).is_ok_and(|t| t < since);
+            if !before {
                 continue;
             }
             for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
