@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::Write;
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -77,17 +78,16 @@ exit "$code"
 
 /// The current job, as the feed knows it.
 struct Slot {
-    secret: String,
     /// The job's tarball, streamed from disk: a checkout can be large, and mf's box small.
     payload: Arc<std::path::PathBuf>,
     log: Arc<Mutex<File>>,
     exit: Option<i32>,
 }
 
-/// The job feed: one job at a time (mf's CI worker runs jobs one after another).
+/// The job feed: every job running now, by its secret (mf runs several at once).
 pub struct Feed {
     pub port: u16,
-    slot: Arc<Mutex<Option<Slot>>>,
+    slots: Arc<Mutex<HashMap<String, Slot>>>,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -100,8 +100,8 @@ impl Feed {
     pub fn start(port: u16) -> Result<Feed> {
         let server = tiny_http::Server::http(("0.0.0.0", port)).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e}"))?;
         let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
-        let slot: Arc<Mutex<Option<Slot>>> = Arc::new(Mutex::new(None));
-        let s = slot.clone();
+        let slots: Arc<Mutex<HashMap<String, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
+        let s = slots.clone();
         let server = Arc::new(server);
         std::thread::spawn(move || {
             for req in server.incoming_requests() {
@@ -109,7 +109,7 @@ impl Feed {
                 std::thread::spawn(move || serve(&s, req));
             }
         });
-        Ok(Feed { port, slot })
+        Ok(Feed { port, slots })
     }
 
     /// The process's feed, started on first use.
@@ -123,12 +123,17 @@ impl Feed {
         }
     }
 
-    fn exit(&self) -> Option<i32> {
-        self.slot.lock().unwrap().as_ref().and_then(|s| s.exit)
+    fn exit(&self, secret: &str) -> Option<i32> {
+        self.slots.lock().unwrap().get(secret).and_then(|s| s.exit)
     }
 }
 
-fn serve(slot: &Mutex<Option<Slot>>, mut req: tiny_http::Request) {
+fn find<'a>(slots: &'a HashMap<String, Slot>, secret: &str) -> Option<&'a Slot> {
+    // Compared in constant time, each against the one asked for.
+    slots.iter().find(|(k, _)| same(k, secret)).map(|(_, v)| v)
+}
+
+fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
     let url = req.url().to_string();
     let parts: Vec<&str> = url.trim_start_matches('/').split('/').collect();
     let not_found = || tiny_http::Response::from_string("not found\n").with_status_code(404);
@@ -140,8 +145,8 @@ fn serve(slot: &Mutex<Option<Slot>>, mut req: tiny_http::Request) {
         }
     };
     let found = {
-        let g = slot.lock().unwrap();
-        g.as_ref().filter(|s| same(&s.secret, &secret)).map(|s| (s.payload.clone(), s.log.clone()))
+        let g = slots.lock().unwrap();
+        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone()))
     };
     let Some((payload, log)) = found else {
         let _ = req.respond(not_found());
@@ -175,7 +180,9 @@ fn serve(slot: &Mutex<Option<Slot>>, mut req: tiny_http::Request) {
             let mut body = String::new();
             let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
             let code = body.trim().parse::<i32>().ok();
-            if let Some(s) = slot.lock().unwrap().as_mut().filter(|s| same(&s.secret, &secret)) {
+            let mut g = slots.lock().unwrap();
+            let key = g.keys().find(|k| same(k, &secret)).cloned();
+            if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
                 s.exit = s.exit.or(code);
             }
             let _ = req.respond(tiny_http::Response::from_string("ok\n"));
@@ -218,6 +225,34 @@ pub fn call(gateway: &str, tool: &str, args: Value, timeout: Duration) -> Result
     Ok(said)
 }
 
+/// Children's ends, by every run id their message names, until their job reads them.
+static ENDED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn run_ids(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut rest = s;
+    while let Some(i) = rest.find("run_") {
+        let id: String = rest[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        rest = &rest[i + id.len().max(4)..];
+        if id.len() > 4 {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn file_ended(m: &str) {
+    let mut g = ENDED.lock().unwrap();
+    let map = g.get_or_insert_with(HashMap::new);
+    for id in run_ids(m) {
+        map.insert(id, m.chars().take(600).collect());
+    }
+}
+
+fn ended_message(run: &str) -> Option<String> {
+    ENDED.lock().unwrap().as_mut().and_then(|m| m.remove(run))
+}
+
 fn first_run_id(s: &str) -> Option<String> {
     let i = s.find("run_")?;
     let id: String = s[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -254,9 +289,9 @@ pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File
     }
     let log = Arc::new(Mutex::new(log));
     let secret = secret();
-    *feed.slot.lock().unwrap() = Some(Slot { secret: secret.clone(), payload: Arc::new(tarball.clone()), log: log.clone(), exit: None });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None });
     let ended = run_child(r, feed, child, &secret, &log, timeout);
-    *feed.slot.lock().unwrap() = None;
+    feed.slots.lock().unwrap().remove(&secret);
     std::fs::remove_file(&tarball).ok();
     ended
 }
@@ -281,7 +316,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     let deadline = Instant::now() + timeout + GRACE;
     let mut ended_at: Option<(Instant, String)> = None;
     loop {
-        if let Some(c) = feed.exit() {
+        if let Some(c) = feed.exit(secret) {
             return Ok(Ended::Exited(c));
         }
         if let Some((at, why)) = &ended_at {
@@ -294,12 +329,15 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
             return Ok(Ended::TimedOut);
         }
         if ended_at.is_none() {
+            // Only this job's own end: whichever job's thread reads a message files
+            // a run_finished under the runs it names, and each job looks for its own.
+            // Without a run id from spawn, mf waits for the status or the deadline.
+            if let Some(m) = run.as_deref().and_then(ended_message) {
+                ended_at = Some((Instant::now(), m));
+                continue;
+            }
             match call(&r.gateway, "await_message", json!({ "timeout_seconds": 2 }), Duration::from_secs(15)) {
-                // Only this job's own end: a late one from an earlier job names another run.
-                // Without a run id from spawn, mf waits for the status or the deadline.
-                Ok(m) if m.contains("run_finished") && run.as_deref().is_some_and(|id| m.contains(id)) => {
-                    ended_at = Some((Instant::now(), m.chars().take(600).collect()));
-                }
+                Ok(m) if m.contains("run_finished") => file_ended(&m),
                 Ok(m) if m.contains("message_id") => {
                     eprintln!("mf ci: a message while waiting for {}, not its end: {}", run.as_deref().unwrap_or("its box"), m.chars().take(300).collect::<String>());
                 }
@@ -413,8 +451,7 @@ mod tests {
     fn the_feed_serves_only_the_current_jobs_secret() {
         let feed = Feed::start(0).unwrap();
         let logdir = tempfile::tempdir().unwrap();
-        *feed.slot.lock().unwrap() = Some(Slot {
-            secret: "s3cret".into(),
+        feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
             payload: Arc::new({
                 let p = logdir.path().join("p.tar");
                 std::fs::write(&p, "payload").unwrap();
@@ -428,8 +465,17 @@ mod tests {
         assert!(matches!(get("/job/wrong/payload"), Err(ureq::Error::Status(404, _))));
         assert!(matches!(get("/job/s3cre/payload"), Err(ureq::Error::Status(404, _))));
         assert!(matches!(get("/"), Err(ureq::Error::Status(404, _))));
-        *feed.slot.lock().unwrap() = None;
+        feed.slots.lock().unwrap().clear();
         assert!(matches!(get("/job/s3cret/payload"), Err(ureq::Error::Status(404, _))));
+    }
+
+    #[test]
+    fn a_childs_end_reaches_its_own_job_whoever_reads_it() {
+        file_ended(r#"{"kind":"run_finished","from":{"run":"run_01aaa"},"status":"failed"}"#);
+        assert_eq!(ended_message("run_01bbb"), None);
+        assert!(ended_message("run_01aaa").unwrap().contains("failed"));
+        assert_eq!(ended_message("run_01aaa"), None, "taken once");
+        assert_eq!(run_ids("x run_01a y run_02b run_ z"), ["run_01a", "run_02b"]);
     }
 
     #[test]

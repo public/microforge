@@ -3,6 +3,10 @@
 # Workflows (in the repo) say what runs; this file (on the server) says what a
 # job gets, so a branch can't widen it.
 timeout_s = 1800
+# The most CI jobs this server runs at once, across all runs (default 4). A run's
+# jobs with no `needs` between them run side by side; a job starts once all it
+# needs has passed.
+jobs = 4
 sandbox = "bwrap"
 
 # runs-on: rust: the stable toolchain and the host's crate cache, read-only.

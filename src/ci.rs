@@ -20,7 +20,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// `MF_ROOT/ci.toml`. Every field is optional. The top level is the
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 ///
 /// ```toml
 /// timeout_s = 1800
+/// jobs = 4                     # at most this many jobs at once, across all runs
 /// sandbox = "bwrap"            # "wicket": a one-job wicket box; "spawn": a child box of mf's own (mf in wicket); "off": no CI; "none": no isolation, for tests only
 /// # Host paths visible read-only in the job, as "path" or "host:inside".
 /// ro_binds = []
@@ -68,6 +69,8 @@ use std::time::{Duration, Instant};
 #[serde(deny_unknown_fields)]
 struct CiConfig {
     timeout_s: Option<u64>,
+    /// The most CI jobs this server runs at once, across all runs (default 4).
+    jobs: Option<usize>,
     sandbox: Option<String>,
     wicket: Option<WicketConfig>,
     spawn: Option<SpawnConfig>,
@@ -165,7 +168,11 @@ pub struct Profile {
 pub struct Settings {
     pub sandbox: Sandbox,
     pub profiles: BTreeMap<String, Profile>,
+    /// The most jobs at once, across all runs.
+    pub jobs: usize,
 }
+
+pub const DEFAULT_JOBS: usize = 4;
 
 fn valid_memory(m: &str) -> bool {
     let (n, unit) = m.split_at(m.len().saturating_sub(1));
@@ -197,6 +204,7 @@ impl Settings {
     }
 
     fn from_config(cfg: CiConfig) -> Result<Settings> {
+        let cfg_jobs = cfg.jobs;
         let has_wicket = cfg.wicket.is_some();
         let has_spawn = cfg.spawn.is_some();
         let sandbox = match cfg.sandbox.as_deref().unwrap_or("bwrap") {
@@ -264,22 +272,89 @@ impl Settings {
                 bail!("ci.toml: profile {name}: memory must be like 512m or 2g and cpus at least 1");
             }
         }
-        Ok(Settings { sandbox, profiles })
+        let jobs = cfg_jobs.unwrap_or(DEFAULT_JOBS);
+        if jobs == 0 {
+            bail!("ci.toml: jobs must be at least 1");
+        }
+        Ok(Settings { sandbox, profiles, jobs })
     }
 }
 
+/// At most this many CI jobs at once, across every run: ci.toml's `jobs`, as
+/// it was when the server started.
+struct Permits {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Permits {
+    fn take(&self) -> PermitGuard<'_> {
+        let mut f = self.free.lock().unwrap();
+        while *f == 0 {
+            f = self.freed.wait(f).unwrap();
+        }
+        *f -= 1;
+        PermitGuard(self)
+    }
+}
+
+struct PermitGuard<'a>(&'a Permits);
+
+impl Drop for PermitGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap() += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+static PERMITS: OnceLock<Permits> = OnceLock::new();
+
+fn permits() -> &'static Permits {
+    PERMITS.get_or_init(|| Permits { free: Mutex::new(DEFAULT_JOBS), freed: Condvar::new() })
+}
+
+/// The commits whose run is in progress: a second push of the same commit
+/// waits in the spool rather than run beside the first (they share a note).
+static IN_FLIGHT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// The worker: as many runs at once as ci.toml's `jobs` allows (each run's
+/// jobs share the same `jobs` permits), each taking the next commit from the
+/// spool.
 pub fn spawn_worker(forge: Arc<Forge>) {
+    let jobs = Settings::load(&forge.root).map(|s| s.jobs).unwrap_or(DEFAULT_JOBS);
+    let _ = PERMITS.set(Permits { free: Mutex::new(jobs), freed: Condvar::new() });
+    // Off the server's own thread, so it listens at once; the workers start
+    // only once the sweep is done, so none of them takes a job first.
+    let since = chrono::Utc::now();
     std::thread::spawn(move || {
-        if let Err(e) = interrupted(&forge, chrono::Utc::now()) {
+        if let Err(e) = interrupted(&forge, since) {
             eprintln!("mf ci: marking interrupted runs: {e:#}");
         }
-        loop {
-            if let Err(e) = drain(&forge) {
-                eprintln!("mf ci: {e:#}");
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
+        start_workers(forge, jobs);
     });
+}
+
+fn start_workers(forge: Arc<Forge>, jobs: usize) {
+    for _ in 0..jobs {
+        let forge = forge.clone();
+        std::thread::spawn(move || {
+            loop {
+                match take(&forge) {
+                    Ok(Some(job)) => {
+                        if let Err(e) = run_commit(&forge, &job) {
+                            eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
+                        }
+                        IN_FLIGHT.lock().unwrap().retain(|k| k != &(job.repo.clone(), job.sha.clone()));
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(300)),
+                    Err(e) => {
+                        eprintln!("mf ci: {e:#}");
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// What a run the server stopped mid-way says, once the next server finds it.
@@ -324,7 +399,10 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>) -> Resul
     Ok(n)
 }
 
-fn drain(forge: &Forge) -> Result<()> {
+/// The oldest spooled commit no other worker is running, taken out of the spool.
+fn take(forge: &Forge) -> Result<Option<Job>> {
+    static TAKING: Mutex<()> = Mutex::new(());
+    let _g = TAKING.lock().unwrap();
     let mut files: Vec<PathBuf> = std::fs::read_dir(forge.root.spool_dir())?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -336,20 +414,29 @@ fn drain(forge: &Forge) -> Result<()> {
         let job: Result<Job> = std::fs::read(&f)
             .context("reading job")
             .and_then(|b| serde_json::from_slice(&b).context("parsing job"));
-        std::fs::remove_file(&f).ok();
         match job {
             Ok(job) => {
-                if let Err(e) = run_commit(forge, &job) {
-                    eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
+                let key = (job.repo.clone(), job.sha.clone());
+                let mut fl = IN_FLIGHT.lock().unwrap();
+                if fl.contains(&key) {
+                    continue; // its commit is running: later
                 }
+                fl.push(key);
+                std::fs::remove_file(&f).ok();
+                return Ok(Some(job));
             }
-            Err(e) => eprintln!("mf ci: dropping {}: {e:#}", f.display()),
+            Err(e) => {
+                eprintln!("mf ci: dropping {}: {e:#}", f.display());
+                std::fs::remove_file(&f).ok();
+            }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn next_run(forge: &Forge) -> Result<u64> {
+    static NEXT: Mutex<()> = Mutex::new(());
+    let _g = NEXT.lock().unwrap();
     let p = forge.root.logs_dir().join("next-run");
     let n: u64 = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(1);
     std::fs::write(&p, (n + 1).to_string())?;
@@ -461,48 +548,101 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     note.jobs.extend(kept.iter().filter(|k| !plan.iter().any(|j| j.id == k.job)).cloned());
     write(&note)?;
 
-    for (i, pj) in plan.iter().enumerate() {
-        if note.jobs[i].run.is_some() {
-            continue; // passed in an earlier run
+    // Each job runs once everything it needs has passed, in a thread of its
+    // own, holding one of the server's job permits; one whose needs failed is
+    // skipped. Jobs that passed before (kept) are already done.
+    let note_m = Mutex::new(note);
+    let write_m = |n: &CiNote| write(n);
+    std::thread::scope(|sc| -> Result<()> {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+        let mut started = vec![false; plan.len()];
+        let mut running = 0usize;
+        loop {
+            {
+                let mut n = note_m.lock().unwrap();
+                for (i, pj) in plan.iter().enumerate() {
+                    if started[i] {
+                        continue;
+                    }
+                    if n.jobs[i].run.is_some() {
+                        started[i] = true; // passed in an earlier run
+                        continue;
+                    }
+                    let need = |name: &String| n.jobs.iter().find(|r| &r.job == name).map(|r| r.status.clone());
+                    let states: Vec<(String, Option<String>)> = pj.needs.iter().map(|x| (x.clone(), need(x))).collect();
+                    if let Some((x, _)) = states.iter().find(|(_, st)| !matches!(st.as_deref(), Some("pass") | Some("queued") | Some("running"))) {
+                        n.jobs[i].status = "skipped".into();
+                        n.jobs[i].summary = Some(format!("needs {x}, which did not pass"));
+                        started[i] = true;
+                        write_m(&n)?;
+                        continue;
+                    }
+                    if !states.iter().all(|(_, st)| st.as_deref() == Some("pass")) {
+                        continue; // waits on a need still queued or running
+                    }
+                    started[i] = true;
+                    running += 1;
+                    let done_tx = done_tx.clone();
+                    let (note_m, settings, logs, repo, main) = (&note_m, &settings, &logs, &repo, &main);
+                    let write_m = &write_m;
+                    sc.spawn(move || {
+                        let _permit = permits().take();
+                        let profile = &settings.profiles[&pj.runs_on];
+                        let timeout = match pj.timeout_minutes {
+                            Some(m) => profile.timeout.min(Duration::from_secs(m * 60)),
+                            None => profile.timeout,
+                        };
+                        {
+                            let mut n = note_m.lock().unwrap();
+                            n.jobs[i].status = "running".into();
+                            n.jobs[i].started = Some(now());
+                            write_m(&n).ok();
+                        }
+                        let jt = Instant::now();
+                        let log = log_file(logs, run, Some(&pj.id));
+                        let ctx = JobCtx { repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref() };
+                        let (status, summary) = match execute(&ctx, pj, &log, &settings.sandbox, profile, timeout) {
+                            Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
+                            Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
+                            Ok(Outcome::BoxFailed(-1)) => {
+                                ("fail", format!("its box ended without a status: out of memory, stopped, or its {}s timeout (the log says which)", timeout.as_secs()))
+                            }
+                            Ok(Outcome::BoxFailed(c)) => {
+                                ("fail", format!("its box failed or reached its {}s timeout (wicket run exited {c}; the log says which)", timeout.as_secs()))
+                            }
+                            Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
+                            Err(e) => {
+                                std::fs::write(&log, format!("microforge: {e:#}\n")).ok();
+                                ("error", format!("{e:#}"))
+                            }
+                        };
+                        let mut n = note_m.lock().unwrap();
+                        n.jobs[i].status = status.into();
+                        n.jobs[i].summary = Some(summary);
+                        n.jobs[i].duration_s = Some(jt.elapsed().as_secs());
+                        write_m(&n).ok();
+                        done_tx.send(i).ok();
+                    });
+                }
+            }
+            if running == 0 {
+                // Nothing running and nothing more can start: a need that never
+                // started (e.g. one the plan lacks) leaves its job unrun.
+                let mut n = note_m.lock().unwrap();
+                for (i, _) in plan.iter().enumerate() {
+                    if !started[i] {
+                        n.jobs[i].status = "skipped".into();
+                        n.jobs[i].summary = Some("its needs never ran".into());
+                    }
+                }
+                write_m(&n)?;
+                return Ok(());
+            }
+            done_rx.recv().ok();
+            running -= 1;
         }
-        let blocked = pj.needs.iter().find(|n| note.jobs.iter().any(|r| &&r.job == n && r.status != "pass"));
-        if let Some(n) = blocked {
-            note.jobs[i].status = "skipped".into();
-            note.jobs[i].summary = Some(format!("needs {n}, which did not pass"));
-            write(&note)?;
-            continue;
-        }
-        note.jobs[i].status = "running".into();
-        note.jobs[i].started = Some(now());
-        write(&note)?;
-        let profile = &settings.profiles[&pj.runs_on];
-        let timeout = match pj.timeout_minutes {
-            Some(m) => profile.timeout.min(Duration::from_secs(m * 60)),
-            None => profile.timeout,
-        };
-        let jt = Instant::now();
-        let log = log_file(&logs, run, Some(&pj.id));
-        let ctx = JobCtx { repo: &repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref() };
-        let (status, summary) = match execute(&ctx, pj, &log, &settings.sandbox, profile, timeout) {
-            Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
-            Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
-            Ok(Outcome::BoxFailed(-1)) => {
-                ("fail", format!("its box ended without a status: out of memory, stopped, or its {}s timeout (the log says which)", timeout.as_secs()))
-            }
-            Ok(Outcome::BoxFailed(c)) => {
-                ("fail", format!("its box failed or reached its {}s timeout (wicket run exited {c}; the log says which)", timeout.as_secs()))
-            }
-            Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
-            Err(e) => {
-                std::fs::write(&log, format!("microforge: {e:#}\n")).ok();
-                ("error", format!("{e:#}"))
-            }
-        };
-        note.jobs[i].status = status.into();
-        note.jobs[i].summary = Some(summary);
-        note.jobs[i].duration_s = Some(jt.elapsed().as_secs());
-        write(&note)?;
-    }
+    })?;
+    let mut note = note_m.into_inner().unwrap();
 
     let count = |s: &str| note.jobs.iter().filter(|j| j.status == s).count();
     let (status, summary) = if count("error") > 0 {
@@ -898,6 +1038,13 @@ mod tests {
         let p = box_prelude(&env);
         assert!(p.contains("export A='it'\\''s $HOME'\n"), "{p}");
         assert!(p.ends_with("cd /workspace/work\nexec bash /workspace/job.sh\n"));
+    }
+
+    #[test]
+    fn jobs_at_once() {
+        assert_eq!(parse("").unwrap().jobs, DEFAULT_JOBS);
+        assert_eq!(parse("jobs = 2").unwrap().jobs, 2);
+        assert!(parse("jobs = 0").is_err());
     }
 
     #[test]

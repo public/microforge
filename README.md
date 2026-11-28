@@ -137,6 +137,9 @@ git config --global credential.http://127.0.0.1:8470.helper \
   `"wicket"`.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
+- Up to `jobs` (ci.toml, default 4) CI jobs run at once, across all runs: several commits'
+  runs side by side, and within a run every job whose `needs` have passed. Two pushes of the
+  same commit never run at once (they share its note).
 - A job that passed for a commit never runs again for it. `mf merge` queues a
   run for `main`, which runs only the jobs `main` adds (a workflow filtered to
   `branches: [main]`, such as a release build) and keeps the rest; with none,

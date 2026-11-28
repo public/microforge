@@ -1449,3 +1449,49 @@ fn https_in_front_of_the_plain_listener() {
     let ls = ok(&g(Some(&work), &["ls-remote", "origin", "refs/heads/agent/mf-1-big"]));
     assert!(ls.contains("agent/mf-1-big"), "{ls}");
 }
+
+/// Up to ci.toml's `jobs` at once (default 4): independent jobs of a run side by side, a job
+/// after everything it needs, and two commits' runs at the same time.
+#[test]
+fn ci_runs_jobs_side_by_side_up_to_its_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let t = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &t, &["repo", "create", "par"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/par.git", s.url.replace("http://", &format!("http://alex:{t}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    // Three 3-second jobs with no needs, and one that needs all three.
+    let wf = "jobs:\n  a:\n    steps: [{run: 'sleep 3'}]\n  b:\n    steps: [{run: 'sleep 3'}]\n  c:\n    steps: [{run: 'sleep 3'}]\n  last:\n    needs: [a, b, c]\n    steps: [{run: 'echo after-all'}]\n";
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), wf).unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "par"]));
+    let t0 = Instant::now();
+    ok(&git(&work, &["push", "-q", "origin", "HEAD:refs/heads/agent/mf-1-one"]));
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "another commit"]));
+    ok(&git(&work, &["push", "-q", "origin", "HEAD:refs/heads/agent/mf-2-two"]));
+    let a = |args: &[&str]| mf(&s, &t, &[&["-R", "par"], args].concat());
+    let v1 = json(&a(&["ci", "wait", "agent/mf-1-one", "--timeout", "60", "--json"]));
+    let v2 = json(&a(&["ci", "wait", "agent/mf-2-two", "--timeout", "60", "--json"]));
+    let took = t0.elapsed();
+    assert_eq!((v1["ci"]["status"].as_str(), v2["ci"]["status"].as_str()), (Some("pass"), Some("pass")), "{v1} {v2}");
+    // Six 3-second jobs (three per run) take 18 s one at a time; four at once, well under that.
+    assert!(took < Duration::from_secs(12), "took {took:?}: jobs didn't run side by side");
+    // The job that needed the others started after all three ended.
+    let jobs = v1["ci"]["jobs"].as_array().unwrap();
+    let ended_by = |j: &serde_json::Value| j["started"].as_str().map(|s| chrono_secs(s) + j["duration_s"].as_u64().unwrap_or(0) as i64);
+    let last = jobs.iter().find(|j| j["job"] == "ci/last").unwrap();
+    let last_start = chrono_secs(last["started"].as_str().unwrap());
+    for j in jobs.iter().filter(|j| j["job"] != "ci/last") {
+        assert!(ended_by(j).unwrap() <= last_start, "ci/last started before {} ended: {v1}", j["job"]);
+    }
+}
+
+fn chrono_secs(rfc3339: &str) -> i64 {
+    // "2026-11-28T10:00:00Z" -> seconds since midnight is enough to compare within a test.
+    let t = &rfc3339[11..19];
+    let p: Vec<i64> = t.split(':').map(|x| x.parse().unwrap()).collect();
+    p[0] * 3600 + p[1] * 60 + p[2]
+}
