@@ -651,6 +651,32 @@ impl Client {
     }
 }
 
+fn origin_url() -> Option<String> {
+    let out = std::process::Command::new("git").args(["remote", "get-url", "origin"]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The server from this directory's `origin` remote, if it is an mf remote
+/// (`http(s)://host[:port][/prefix]/git/<name>.git`): everything before `/git/`.
+pub fn url_from_origin() -> Option<String> {
+    server_of(&origin_url()?)
+}
+
+/// The server part of an mf git URL, without any user or token in it.
+fn server_of(remote: &str) -> Option<String> {
+    let (scheme, rest) = remote.split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let i = rest.rfind("/git/")?;
+    let (host, path) = (&rest[..i], &rest[i + 5..]);
+    if host.is_empty() || !path.trim_end_matches('/').ends_with(".git") || path.trim_end_matches('/').contains('/') {
+        return None;
+    }
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    Some(format!("{scheme}://{host}"))
+}
+
 /// The repo name from this directory's `origin` remote (`.../<name>.git`).
 pub fn repo_from_origin() -> Option<String> {
     let out = std::process::Command::new("git").args(["remote", "get-url", "origin"]).output().ok()?;
@@ -660,4 +686,20 @@ pub fn repo_from_origin() -> Option<String> {
     let url = String::from_utf8(out.stdout).ok()?;
     let last = url.trim().trim_end_matches('/').rsplit('/').next()?;
     Some(last.strip_suffix(".git").unwrap_or(last).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_of;
+
+    #[test]
+    fn the_server_comes_from_an_mf_remote() {
+        assert_eq!(server_of("http://127.0.0.1:8470/git/microforge.git").as_deref(), Some("http://127.0.0.1:8470"));
+        assert_eq!(server_of("https://forge.example/mf/git/wicket.git/").as_deref(), Some("https://forge.example/mf"));
+        // Credentials in a URL never reach the client's URL.
+        assert_eq!(server_of("http://agent:tok@10.0.0.2:20000/git/x.git").as_deref(), Some("http://10.0.0.2:20000"));
+        for not_mf in ["git@github.com:o/r.git", "https://github.com/o/r.git", "ssh://h/git/r.git", "http://h/git/a/b.git", "http:///git/r.git"] {
+            assert_eq!(server_of(not_mf), None, "{not_mf}");
+        }
+    }
 }

@@ -24,8 +24,10 @@ branches; CI and a human owner decide whether they land on `main`.
 
 ## Setup
 
-`MF_URL` (server, e.g. `http://127.0.0.1:8470`) and `MF_TOKEN` must be set.
-Inside a clone, mf finds the repo from `origin`; elsewhere pass `-R <repo>`.
+`MF_TOKEN` must be set. Inside a clone, mf finds the server and the repo from
+`origin` (`<server>/git/<repo>.git`). Elsewhere, such as before the first clone,
+set `MF_URL` (the server, e.g. `http://127.0.0.1:8470`) and pass `-R <repo>`;
+there is no default server.
 Add `--json` to any mf command when you need to parse its output, and run
 `mf whoami` to see which person and role your token acts as.
 

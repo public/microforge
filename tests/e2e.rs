@@ -1236,3 +1236,29 @@ fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
     assert_eq!(v["ci"]["status"], "pass", "{v}");
     assert_eq!(v["ci"]["jobs"][1]["status"], "pass", "{v}");
 }
+
+#[test]
+fn the_server_comes_from_origin_and_there_is_no_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "where"]));
+    let work = tmp.path().join("work");
+    // A token in origin's URL, as some clones have: the server is found without it.
+    let remote = format!("{}/git/where.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let bare = |dir: &Path, args: &[&str]| Command::new(MF).args(args).current_dir(dir).env("MF_TOKEN", &owner).env_remove("MF_URL").env_remove("MF_REPO").output().unwrap();
+    // In a clone: the server and the repo come from origin.
+    let o = bare(&work, &["ci", "status", "main"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains("which microforge server"), "{err}");
+    assert!(ok(&bare(&work, &["whoami"])).contains("alex (owner)"));
+    // Outside one, with no MF_URL: no guess, an error that says how.
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    refused_says(&bare(&elsewhere, &["whoami"]), "which microforge server");
+    // MF_URL still wins.
+    let o = Command::new(MF).args(["whoami"]).current_dir(&elsewhere).env("MF_TOKEN", &owner).env("MF_URL", &s.url).output().unwrap();
+    assert!(ok(&o).contains("alex (owner)"));
+}

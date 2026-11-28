@@ -26,9 +26,10 @@ struct Cli {
     /// Repo to act on (default: from this clone's origin URL).
     #[arg(short = 'R', long, global = true, env = "MF_REPO")]
     repo: Option<String>,
-    /// Server URL for client commands.
-    #[arg(long, global = true, env = "MF_URL", default_value = "http://127.0.0.1:8470")]
-    url: String,
+    /// Server URL for client commands (default: from this clone's origin URL,
+    /// `<server>/git/<repo>.git`).
+    #[arg(long, global = true, env = "MF_URL")]
+    url: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -313,7 +314,10 @@ fn main() {
 fn run(cli: Cli) -> Result<i32> {
     let client = || -> Result<client::Client> {
         let token = std::env::var("MF_TOKEN").context("set MF_TOKEN to your microforge token")?;
-        Ok(client::Client { url: cli.url.clone(), token, json: cli.json })
+        let url = cli.url.clone().or_else(client::url_from_origin).context(
+            "which microforge server? run this in a clone whose origin is an mf remote (<server>/git/<repo>.git), or set MF_URL or --url",
+        )?;
+        Ok(client::Client { url, token, json: cli.json })
     };
     let repo = || -> Result<String> {
         cli.repo
