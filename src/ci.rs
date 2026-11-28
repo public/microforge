@@ -570,14 +570,14 @@ enum Outcome {
 /// How long past the job's own timeout mf waits for its box to start and stop.
 const BOX_GRACE: Duration = Duration::from_secs(120);
 
-/// The manifest of a job's box: a program with no reach (so no network), in
-/// a zone of its own, within the profile's limits.
 /// A job's box name: `mf-ci-<job id>`, as wicket's names allow (at most 32).
 fn box_name(job: &PlannedJob) -> String {
     let slug: String = job.id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     format!("mf-ci-{slug}").chars().take(32).collect::<String>().trim_end_matches('-').to_string()
 }
 
+/// The manifest of a job's box: a program with no reach (so no network), in
+/// a zone of its own, within the profile's limits.
 fn box_manifest(job: &PlannedJob, b: &BoxSpec, timeout: Duration) -> Result<String> {
     let name = box_name(job);
     let mut program = serde_json::json!({ "name": name, "command": ["bash", "/workspace/run.sh"] });

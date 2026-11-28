@@ -78,7 +78,8 @@ exit "$code"
 /// The current job, as the feed knows it.
 struct Slot {
     secret: String,
-    payload: Arc<Vec<u8>>,
+    /// The job's tarball, streamed from disk: a checkout can be large, and mf's box small.
+    payload: Arc<std::path::PathBuf>,
     log: Arc<Mutex<File>>,
     exit: Option<i32>,
 }
@@ -147,9 +148,14 @@ fn serve(slot: &Mutex<Option<Slot>>, mut req: tiny_http::Request) {
         return;
     };
     match what.as_str() {
-        "payload" => {
-            let _ = req.respond(tiny_http::Response::from_data(payload.as_slice().to_vec()));
-        }
+        "payload" => match File::open(payload.as_path()) {
+            Ok(f) => {
+                let _ = req.respond(tiny_http::Response::from_file(f));
+            }
+            Err(_) => {
+                let _ = req.respond(not_found());
+            }
+        },
         "log" => {
             let mut buf = [0u8; 16 * 1024];
             let r = req.as_reader();
@@ -240,15 +246,18 @@ pub const GRACE: Duration = Duration::from_secs(120);
 /// its payload, `log` gets its output. The child's zone has no reach and its
 /// timeout is the job's plus time to fetch its payload.
 pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File, timeout: Duration) -> Result<Ended> {
-    let out = Command::new("tar").arg("-C").arg(boxdir).args(["-cf", "-", "."]).output().context("packing the job")?;
+    // Beside the box directory, not in it, so the tarball doesn't pack itself.
+    let tarball = boxdir.with_extension("tar");
+    let out = Command::new("tar").arg("-C").arg(boxdir).arg("-cf").arg(&tarball).arg(".").output().context("packing the job")?;
     if !out.status.success() {
         bail!("packing the job: {}", String::from_utf8_lossy(&out.stderr));
     }
     let log = Arc::new(Mutex::new(log));
     let secret = secret();
-    *feed.slot.lock().unwrap() = Some(Slot { secret: secret.clone(), payload: Arc::new(out.stdout), log: log.clone(), exit: None });
+    *feed.slot.lock().unwrap() = Some(Slot { secret: secret.clone(), payload: Arc::new(tarball.clone()), log: log.clone(), exit: None });
     let ended = run_child(r, feed, child, &secret, &log, timeout);
     *feed.slot.lock().unwrap() = None;
+    std::fs::remove_file(&tarball).ok();
     ended
 }
 
@@ -286,8 +295,13 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         }
         if ended_at.is_none() {
             match call(&r.gateway, "await_message", json!({ "timeout_seconds": 2 }), Duration::from_secs(15)) {
-                Ok(m) if m.contains("run_finished") && run.as_deref().is_none_or(|id| m.contains(id)) => {
+                // Only this job's own end: a late one from an earlier job names another run.
+                // Without a run id from spawn, mf waits for the status or the deadline.
+                Ok(m) if m.contains("run_finished") && run.as_deref().is_some_and(|id| m.contains(id)) => {
                     ended_at = Some((Instant::now(), m.chars().take(600).collect()));
+                }
+                Ok(m) if m.contains("message_id") => {
+                    eprintln!("mf ci: a message while waiting for {}, not its end: {}", run.as_deref().unwrap_or("its box"), m.chars().take(300).collect::<String>());
                 }
                 Ok(_) => {}
                 Err(_) => std::thread::sleep(Duration::from_secs(2)),
@@ -401,7 +415,11 @@ mod tests {
         let logdir = tempfile::tempdir().unwrap();
         *feed.slot.lock().unwrap() = Some(Slot {
             secret: "s3cret".into(),
-            payload: Arc::new(b"payload".to_vec()),
+            payload: Arc::new({
+                let p = logdir.path().join("p.tar");
+                std::fs::write(&p, "payload").unwrap();
+                p
+            }),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
         });
