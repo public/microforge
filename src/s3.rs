@@ -130,6 +130,21 @@ impl Client {
         Ok(())
     }
 
+    /// Download `key` into `dest` (through `<dest>.part`, renamed once complete). Returns its size.
+    pub fn get_file(&self, key: &str, dest: &Path) -> Result<u64> {
+        let (r, url) = self.request("GET", key, &[], EMPTY_SHA256)?;
+        let resp = Self::check(r.call(), &format!("GET {url}"))?;
+        if let Some(d) = dest.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let part = dest.with_extension("part");
+        let mut out = std::fs::File::create(&part).with_context(|| format!("writing {}", part.display()))?;
+        let n = std::io::copy(&mut resp.into_reader(), &mut out).with_context(|| format!("GET {url}"))?;
+        out.sync_all()?;
+        std::fs::rename(&part, dest)?;
+        Ok(n)
+    }
+
     /// Every key under `prefix` (ListObjectsV2, following continuation tokens).
     pub fn list(&self, prefix: &str) -> Result<Vec<String>> {
         Ok(self.objects(prefix)?.into_iter().map(|o| o.key).collect())

@@ -49,6 +49,19 @@ enum BackupCmd {
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
+    /// Download a backup from the S3 store for restore.sh: the newest tarball (or --name) and every package file.
+    Fetch {
+        /// Where to put them: <into>/<tarball> and <into>/packages/.
+        #[arg(long)]
+        into: PathBuf,
+        /// A tarball's file name, as mf backup list shows it (without the prefix).
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
     /// What the S3 store holds: each tarball's name, size and time, and the package files' count and size.
     List {
         #[arg(long, env = "MF_ROOT")]
@@ -439,6 +452,14 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
             println!("{}", backup::run_once(&root, &b)?);
+        }
+        Cmd::Backup { cmd: BackupCmd::Fetch { into, name, root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
+            println!("{}", backup::fetch(&b, name.as_deref(), into)?);
         }
         Cmd::Backup { cmd: BackupCmd::List { root, config } } => {
             let mut root = default_root(root.clone())?;

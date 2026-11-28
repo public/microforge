@@ -109,6 +109,34 @@ pub fn list(c: &BackupConfig) -> Result<String> {
     Ok(out)
 }
 
+/// Download a tarball (the newest, or `name`) and every package file into `into`, for restore.sh.
+pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path) -> Result<String> {
+    let s3 = Client::new(c.s3.clone())?;
+    let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?;
+    tarballs.sort();
+    let key = match name {
+        Some(n) => s3.key(n),
+        None => tarballs.last().cloned().context("the store has no tarball")?,
+    };
+    if !tarballs.contains(&key) {
+        bail!("the store has no {key}");
+    }
+    let file = key.rsplit('/').next().unwrap_or(&key).to_string();
+    let size = s3.get_file(&key, &into.join(&file))?;
+    let pk_prefix = s3.key("packages/");
+    let mut n = 0;
+    let mut bytes = 0;
+    for k in s3.list(&pk_prefix)? {
+        let rel = k.strip_prefix(&pk_prefix).unwrap_or(&k);
+        if rel.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            bail!("refusing a package key outside packages/: {k}");
+        }
+        bytes += s3.get_file(&k, &into.join("packages").join(rel))?;
+        n += 1;
+    }
+    Ok(format!("{} ({size} bytes) and {n} package file(s) ({bytes} bytes) in {}", into.join(&file).display(), into.display()))
+}
+
 fn newest_tarball(dir: &Path) -> Result<Option<PathBuf>> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
         .flatten()

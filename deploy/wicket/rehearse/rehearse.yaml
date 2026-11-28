@@ -1,0 +1,13 @@
+program:
+  name: mf-restore-rehearsal
+  command: [sh, /workspace/rehearse.sh]
+  source: prog
+  secrets:
+    - { name: backblaze-microforge }
+placement:
+  node_selector: { publish: "true" }
+zone:
+  name: mf-restore-rehearsal
+  reach:
+    - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
+  limits: { memory: 4g, cpus: 2, timeout: 20m }

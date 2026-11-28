@@ -1608,7 +1608,7 @@ fn an_old_data_root_gets_its_mf_toml_once() {
     ok(&mf(&s, &t, &["repo", "create", "m"]));
 }
 
-/// A stand-in S3 store: PUT, ListObjectsV2 and DELETE on one bucket. Every request must carry a
+/// A stand-in S3 store: PUT, GET, ListObjectsV2 and DELETE on one bucket. Every request must carry a
 /// SigV4 Authorization header, and a PUT's body must match the sha256 it was signed over.
 fn fake_s3() -> (String, std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>) {
     use sha2::Digest;
@@ -1632,20 +1632,27 @@ fn fake_s3() -> (String, std::sync::Arc<std::sync::Mutex<std::collections::BTree
                     std::io::Read::read_to_end(r.as_reader(), &mut body).unwrap();
                     assert_eq!(hex::encode(sha2::Sha256::digest(&body)), signed_sha, "the body is what was signed");
                     st.lock().unwrap().insert(key, body);
-                    String::new()
+                    vec![]
                 }
+                "GET" if !query.contains("list-type") => match st.lock().unwrap().get(&key) {
+                    Some(v) => v.clone(),
+                    None => {
+                        r.respond(tiny_http::Response::from_string("NoSuchKey").with_status_code(404)).ok();
+                        continue;
+                    }
+                },
                 "GET" => {
                     let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).unwrap_or("").replace("%2F", "/");
                     let keys: String = st.lock().unwrap().iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><LastModified>2026-11-28T00:00:00.000Z</LastModified><Size>{}</Size></Contents>", v.len())).collect();
-                    format!("<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>")
+                    format!("<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>").into_bytes()
                 }
                 "DELETE" => {
                     st.lock().unwrap().remove(&key);
-                    String::new()
+                    vec![]
                 }
                 m => panic!("unexpected {m}"),
             };
-            r.respond(tiny_http::Response::from_string(resp)).ok();
+            r.respond(tiny_http::Response::from_data(resp)).ok();
         }
     });
     (url, store)
@@ -1696,12 +1703,19 @@ fn backups_go_to_s3_and_restore() {
     assert!(tarballs.iter().all(|t| listed.contains(t.as_str())), "{listed}");
     assert!(std::fs::read_dir(root.join("backups")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-backup-")).count() == 1, "keep_local");
 
-    // A tarball fetched back from the store restores (restore.sh takes zstd or gzip).
+    // mf backup fetch brings the newest tarball and the package files back, and they restore
+    // (restore.sh takes zstd or gzip).
     let newest = tarballs.last().unwrap().to_string();
-    let fetched = tmp.path().join(newest.trim_start_matches("mf/"));
-    std::fs::write(&fetched, &store.lock().unwrap()[&newest]).unwrap();
+    let into = tmp.path().join("fetched");
+    let o = Command::new(MF).args(["backup", "fetch", "--root"]).arg(&root).arg("--into").arg(&into).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("1 package file(s)"), "{}", String::from_utf8_lossy(&o.stdout));
+    let fetched = into.join(newest.trim_start_matches("mf/"));
+    assert_eq!(std::fs::read(&fetched).unwrap(), store.lock().unwrap()[&newest], "fetched byte for byte");
+    assert!(into.join("packages/bk/builds/v1/app.tar.gz").is_file());
     let restored = tmp.path().join("restored");
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
-    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&fetched).arg(&restored).env("MF_BIN", MF).output().unwrap());
+    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&fetched).arg(&restored).arg(into.join("packages")).env("MF_BIN", MF).output().unwrap());
+    assert!(restored.join("packages/bk/builds/v1/app.tar.gz").is_file(), "packages restored");
     assert!(restored.join("repos/bk.git").is_dir() && restored.join("mf.toml").is_file());
 }
