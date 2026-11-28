@@ -117,9 +117,13 @@ git config --global credential.http://127.0.0.1:8470.helper \
 
 ## Deploy (home1)
 
-`deploy/mf.service` is the systemd user unit. `deploy/deploy.sh` builds
-`main` from the forge (only if its CI passed), installs it, restarts the
-service, and rolls back if it doesn't come back healthy.
+`deploy/mf.service` is the systemd user unit, for the user that owns `MF_ROOT` (on home1, the
+`forge` user, with lingering on). `deploy/deploy.sh` builds `main` from the forge (only if its CI
+passed), installs it, restarts the service, and rolls back if it doesn't come back healthy. It
+does nothing when `main` is the commit already running, which it records in
+`~/.local/share/microforge/deployed`. `deploy/mf-deploy.timer` runs it every two minutes, so a
+merge is live within a few minutes with no one deploying by hand; it reads `MF_TOKEN_FILE` (a
+reader token is enough) from `~/.config/microforge/deploy.env`.
 
 ## Backups
 
