@@ -8,7 +8,7 @@
 # approve <id>`). Agents' boxes reach it through egress with an injected token (README.md).
 program:
   name: mf
-  command: [./mf-start]
+  command: [./mf-start, --public]
   # program/: mf-start and a static (musl) mf that build.sh builds from one commit. Copied into
   # /workspace. Pin it: build.sh prints the digest (`wicket program digest program`).
   source: program

@@ -34,8 +34,14 @@ for f in users.toml mf.toml ci.toml audit.jsonl; do
 done
 [ -d "$ROOT/logs" ] && cp -r "$ROOT/logs" "$tmp/$name/logs"
 
-# zstd where it's installed, else gzip (a wicket box's image has no zstd); restore.sh takes either.
-if command -v zstd >/dev/null 2>&1; then z=--zstd ext=tar.zst; else z=--gzip ext=tar.gz; fi
+# MF_BACKUP_FORMAT gzip or zstd; unset: zstd where it's installed, else gzip (a wicket box's image
+# has no zstd, so a tarball meant for one is gzip). restore.sh takes either.
+case "${MF_BACKUP_FORMAT:-}" in
+  gzip) z=--gzip ext=tar.gz ;;
+  zstd) z=--zstd ext=tar.zst ;;
+  "") if command -v zstd >/dev/null 2>&1; then z=--zstd ext=tar.zst; else z=--gzip ext=tar.gz; fi ;;
+  *) echo "backup: MF_BACKUP_FORMAT must be gzip or zstd" >&2; exit 2 ;;
+esac
 tar $z -cf "$OUT/$name.$ext.part" -C "$tmp" "$name"
 mv "$OUT/$name.$ext.part" "$OUT/$name.$ext"
 ls -1 "$OUT"/mf-backup-*.tar.* | grep -v '\.part$' | sort | head -n -"$KEEP" | xargs -r rm -f
