@@ -1124,11 +1124,20 @@ mod tests {
 
     #[test]
     fn the_shipped_in_box_spawn_config_parses() {
-        let doc: toml::Table = toml::from_str(include_str!("../deploy/wicket/mf-spawn.toml")).unwrap();
+        let doc: toml::Table = toml::from_str(include_str!("../deploy/wicket/program/mf.toml")).unwrap();
         let s = Settings::from_config(doc["ci"].clone().try_into().unwrap()).unwrap();
         assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
         assert_eq!(s.profiles["wicket"].boxed.memory, "8g");
-        assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("IMAGE"));
+        // What mf spawns must be what mf.yaml lets it: the CI image among zone.images, and every
+        // profile's box within program.children, or wicket refuses the spawn at run time.
+        let y: serde_yaml::Value = serde_yaml::from_str(include_str!("../deploy/wicket/mf.yaml")).unwrap();
+        let images: Vec<&str> = y["zone"]["images"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let gib = |m: &str| m.trim_end_matches('g').parse::<u64>().unwrap();
+        let (max_mem, max_cpus) = (gib(y["program"]["children"]["memory"].as_str().unwrap()), y["program"]["children"]["cpus"].as_u64().unwrap());
+        for (name, p) in &s.profiles {
+            assert!(images.contains(&p.boxed.image.as_deref().unwrap()), "profile {name}'s image isn't in mf.yaml's zone.images");
+            assert!(gib(&p.boxed.memory) <= max_mem && u64::from(p.boxed.cpus) <= max_cpus, "profile {name} is bigger than program.children");
+        }
         assert_eq!(s.profiles["wicket"].env["npm_config_offline"], "true");
         assert_eq!(s.profiles["wicket"].overlays.len(), 3, "the default profile's two and npm's");
         assert_eq!(s.profiles["rust"].env["CARGO_HOME"], "/workspace/.cargo");

@@ -9,14 +9,18 @@
 program:
   name: mf
   command: [./mf-start, --public]
+  # CI: each job in a child box (mf.toml [ci] sandbox = "spawn"), at most this many at once, each
+  # within these limits rather than mf's own (wicket wk-t0w0s), so mf's own box stays small.
+  max_children: 4
+  children: { memory: 8g, cpus: 4 }
   # program/: mf-start and a static (musl) mf that build.sh builds from one commit. Copied into
   # /workspace. Pin it: build.sh prints the digest (`wicket program digest program`).
   source: program
   # digest: sha256:…
   # No image: the installation's agent image (mf is static and needs only bash and curl from it).
 placement:
-  # Where its data is: the node whose kept volume holds it. A first run can't satisfy this, since
-  # no node holds the volume yet (wicket wk-2aeoc): leave it out for the first run.
+  # Where its data is: the node whose kept volume holds it. cutover.sh's restore makes the volume
+  # (on home1) before mf's first run, so this holds from the start.
   affinity:
     - volume: mf-data
       required: true
@@ -26,6 +30,8 @@ placement:
       required: true
 zone:
   name: mf
+  # The CI image its children run on (mf.toml [ci] image).
+  images: ["microforge/ci@sha256:05508b9530395c9518b2a96bbf32f00cf31f85940487c36e682e6125e7da0ae2"]
   # No reach: mf needs none to serve. Notifications (notify.toml) and off-box backups
   # (MF_BACKUP_DEST, rsync over SSH) can't leave the box yet (mf-7b2.8, wicket wk-wk561).
   volumes:

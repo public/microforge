@@ -125,7 +125,7 @@ git config --global credential.http://127.0.0.1:8470.helper \
 - **The server's config is `MF_ROOT/mf.toml`** (or `mf serve --config FILE`): `[serve]` (where it
   listens, optional TLS) and `[ci]` (sandbox, jobs at once, timeouts, env, profiles). Nothing in
   it has a built-in default, and mf serve refuses to start without it. `mf config example --for
-  host|box|box-spawn` prints a complete one; `mf config check --config FILE` checks one. A data
+  host|box` prints a complete one; `mf config check --config FILE` checks one. A data
   root from before mf.toml gets one written once, by its first `mf serve --listen ADDR`, from
   its `ci.toml` and that address, with the values that server ran with spelled out; `ci.toml`
   becomes `ci.toml.migrated`.

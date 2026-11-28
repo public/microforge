@@ -8,7 +8,7 @@ own tasks.
 | File | What |
 |---|---|
 | `mf.yaml` | The program: `program/` as its source on an agent image, `MF_ROOT` on the kept volume `mf-data`, one run at a time, on the volume's node. |
-| `program/mf.toml` | mf's config in the box (`[serve]` with HTTPS on 443, `[ci]` off for now), shipped and pinned with the program; `mf-spawn.toml` beside it is the one with CI in child boxes. |
+| `program/mf.toml` | mf's config in the box (`[serve]` with HTTPS on 443, `[ci]` in child boxes on the CI image), shipped and pinned with the program; `mf-spawn.toml` beside it is the one with CI in child boxes. |
 | `program/mf-start` | Makes a self-signed certificate for home1.local once (`/volumes/mf/tls/`) and prints its SHA-256; with `--public`, asks for the standing public name `mf` (port 443); then `exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 …`. |
 | `build.sh` | Builds a static (musl) `mf` from one commit's tree (`git archive`) into `program/mf`, and prints the digest to pin as `program.digest`. |
 

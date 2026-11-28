@@ -52,10 +52,10 @@ enum BackupCmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Print a complete mf.toml to start from: `host` (CI in bubblewrap on this machine), `box`
-    /// (mf in a wicket box, CI off) or `box-spawn` (mf in a wicket box, CI in child boxes).
+    /// Print a complete mf.toml to start from: `host` (CI in bubblewrap on this machine)
+    /// or `box` (mf in a wicket box, CI in child boxes).
     Example {
-        #[arg(long = "for", value_parser = ["host", "box", "box-spawn"])]
+        #[arg(long = "for", value_parser = ["host", "box"])]
         kind: String,
     },
     /// Check a config file: every field mf serve needs, and nothing it doesn't know.
@@ -435,8 +435,7 @@ fn run(cli: Cli) -> Result<i32> {
                 "{}",
                 match kind.as_str() {
                     "host" => include_str!("../deploy/mf.toml.example"),
-                    "box" => include_str!("../deploy/wicket/program/mf.toml"),
-                    _ => include_str!("../deploy/wicket/mf-spawn.toml"),
+                    _ => include_str!("../deploy/wicket/program/mf.toml"),
                 }
             );
         }

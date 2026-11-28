@@ -1,21 +1,58 @@
 # mf's config in its wicket box (deploy/wicket): `mf config example --for box` prints this file.
 # mf-start runs `mf serve --root /volumes/mf --config /workspace/mf.toml`, so it ships with the
 # program and is pinned with it (program.digest). Nothing in it has a built-in default.
+#
+# CI: each job in a child box of mf's own (sandbox = "spawn"), on the CI image (ci-image/; its
+# digest here and in mf.yaml's zone.images). mf.yaml's program.children bounds each child's limits
+# (wicket wk-t0w0s), and max_children how many run at once.
 
 [serve]
-# Plain HTTP stays on the box's loopback; off the box mf speaks only HTTPS (443), with the
-# self-signed certificate mf-start makes once on the volume.
 listen = "127.0.0.1:8470"
 tls_listen = "0.0.0.0:443"
 tls_cert = "/volumes/mf/tls/cert.pem"
 tls_key = "/volumes/mf/tls/key.pem"
 
 [ci]
-# No CI until spawning job boxes works live (mf-7b2.13): every push gets an error verdict saying
-# so, and no job runs beside the data root. mf-spawn.toml beside deploy/wicket is the config with
-# CI in child boxes.
-sandbox = "off"
-jobs = 1
+sandbox = "spawn"
+jobs = 4
+timeout_s = 1800
+image = "microforge/ci@sha256:05508b9530395c9518b2a96bbf32f00cf31f85940487c36e682e6125e7da0ae2"
+memory = "2g"
+cpus = 2
+
+# A box's own filesystem is read-only and its /tmp is a small tmpfs, so CARGO_HOME is on the
+# workspace's disk: the image's crate files linked read-only, its index and advisory database
+# copied, writable (cargo and cargo-deny take locks and write caches there).
+ro_binds = ["/usr/local/cargo/registry/cache:/workspace/.cargo/registry/cache"]
+overlays = [
+  "/usr/local/cargo/registry/index:/workspace/.cargo/registry/index",
+  "/usr/local/cargo/advisory-dbs:/workspace/.cargo/advisory-dbs",
+]
+
+# The box's gateway, and the job feed's port (never mf's own).
+[ci.spawn]
+gateway = "http://wicket.internal:8081/mcp"
+feed_port = 8471
+
+[ci.env]
+PATH = "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/workspace/.home"
+CARGO_HOME = "/workspace/.cargo"
+# The box's /tmp is a 512M tmpfs; tests that make temporary repos and servers need more.
+TMPDIR = "/workspace/.tmp"
+RUSTUP_HOME = "/usr/local/rustup"
+CARGO_NET_OFFLINE = "true"
+
+# runs-on: rust (microforge)
+[ci.profile.rust]
+
+# runs-on: wicket. Its tests run 8 threads (.config/nextest.toml) and its release build is long.
+[ci.profile.wicket]
+timeout_s = 5400
+memory = "8g"
+cpus = 4
+overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
+env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
 
 # Backups (mf-7b2.8): mf runs backup.sh every every_hours and uploads the tarball, and package files
 # the store lacks, to an S3 store, keeping the newest `keep` there. The secret is a file wicket
