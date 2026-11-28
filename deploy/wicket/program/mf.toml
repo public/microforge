@@ -61,20 +61,19 @@ timeout_s = 1800
 memory = "2g"
 cpus = 2
 
-# Backups (mf-7b2.8): mf runs backup.sh every every_hours and uploads the tarball, and package files
-# the store lacks, to an S3 store, keeping the newest `keep` there. The secret is a file wicket
-# mounts (program.secrets); the zone must reach the endpoint. Uncomment once the store is decided.
-# [backup]
-# every_hours = 24
-# script = "/workspace/backup.sh"
-# dir = "/volumes/mf/backups"
-# keep_local = 2
-# keep = 14
-# [backup.s3]
-# endpoint = "https://s3.example"
-# bucket = "microforge"
-# region = "us-east-1"
-# prefix = "home1/"
-# access_key_id = "..."
-# secret_file = "/run/secrets/<vault secret>"
-# ca_file = "/workspace/s3-ca.pem"        # only for a store with a private certificate
+# Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day, plus the package files
+# the store lacks; the newest 14 tarballs kept there. The key is the vault secret mf.yaml mounts
+# (program.secrets); its zone reaches the endpoint.
+[backup]
+every_hours = 24
+script = "/workspace/backup.sh"
+dir = "/volumes/mf/backups"
+keep_local = 2
+keep = 14
+[backup.s3]
+endpoint = "https://s3.eu-central-003.backblazeb2.com"
+bucket = "public-microforge"
+region = "eu-central-003"
+prefix = "home1/"
+access_key_id = "00375ac6a7f0ead0000000004"
+secret_file = "/run/secrets/backblaze-microforge"

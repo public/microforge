@@ -18,6 +18,11 @@ program:
   source: program
   # digest: sha256:…
   # No image: the installation's agent image (mf is static and needs only bash and curl from it).
+  # Backups (mf.toml [backup]): mf signs its own S3 requests to B2, so its box holds the key, as a
+  # read-only file (wicket program.secrets). The secret is bound to B2's S3 host, which is all this
+  # zone reaches; a spawned CI child holds no secret.
+  secrets:
+    - { name: backblaze-microforge }      # /run/secrets/backblaze-microforge
 placement:
   # On home1, where its kept volume is: the one node with the publish label (cutover.sh step 4).
   # Not a volume affinity or an anti-affinity on zone mf: wicket gives a program's spawned CI
@@ -28,8 +33,11 @@ zone:
   name: mf
   # The CI image its children run on (mf.toml [ci] image).
   images: ["microforge/ci@sha256:2b77d837720bff3a4aee639fa23b70338b2636a25da18385cd205e8dcd70b2dd"]
-  # No reach: mf needs none to serve. Notifications (notify.toml) and off-box backups
-  # (MF_BACKUP_DEST, rsync over SSH) can't leave the box yet (mf-7b2.8, wicket wk-wk561).
+  # Only B2's S3 endpoint, for backups (mf-7b2.8). Spliced (every method, allow_dangerous): the
+  # proxy would drop the Authorization header mf signs on an inspected host. mf needs no reach to
+  # serve; notifications (notify.toml) can't leave the box yet (wicket wk-wk561).
+  reach:
+    - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
   volumes:
     # Every byte of state: repos, notes, users.toml, the TLS certificate, logs, packages and the spool. Kept on
     # its node with no retention.

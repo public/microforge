@@ -86,5 +86,5 @@ A restart stops a CI run in flight; mf marks it interrupted when it comes back (
   tool (mf-7b2.13, with wicket wk-ti49a's `program.max_children`).
 - **Reach mf from agents with a token they never hold.** wicket injects credentials only over
   HTTPS to an outside host; see mf-7b2.12.
-- **Notify or back up off the box.** Its zone has no reach: `notify.toml`'s command and
-  `MF_BACKUP_DEST` (rsync over SSH) can't leave it (mf-7b2.8, wicket wk-wk561).
+- **Notify off the box.** Its zone reaches only B2's S3 endpoint (for backups, `[backup]` in
+  program/mf.toml): `notify.toml`'s command can't leave it (wicket wk-wk561).
