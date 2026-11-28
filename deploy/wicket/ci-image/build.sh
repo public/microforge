@@ -13,6 +13,9 @@ wks=$(git -C "$wk" rev-parse --verify 'main^{commit}')
 tag=${2:-microforge/ci:$(date -u +%Y%m%d)-$(printf %s "$mfs" | cut -c1-8)-$(printf %s "$wks" | cut -c1-8)}
 ctx=$(mktemp -d)
 trap 'rm -rf "$ctx"' EXIT
+# wicketd reads the directory as its own user (wicket): let it in. It holds only committed source.
+chmod 755 "$ctx"
+umask 022
 cp "$here/Dockerfile" "$ctx/"
 mkdir -p "$ctx/src/microforge" "$ctx/src/wicket"
 git -C "$mf" archive "$mfs" | tar -x -C "$ctx/src/microforge"
