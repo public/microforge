@@ -3,8 +3,9 @@
 # a static mf), pin its digest in mf.yaml, switch the deployed directory to it, restart
 # mf-wicket.service, and switch back if mf doesn't come back healthy over HTTPS.
 # Needs MF_TOKEN or MF_TOKEN_FILE, MF_URL (mf's HTTPS address, e.g. https://home1.local) and
-# MF_CA_FILE (its certificate). Deploys only a commit whose CI passed, and nothing when that
-# commit is already running, so mf-wicket-deploy.timer can run it every few minutes.
+# MF_CA_FILE (its certificate). Deploys only a commit whose CI passed, nothing when that commit
+# is already running, and nothing while any CI job is running or queued (a restart would cut it
+# off), so mf-wicket-deploy.timer can run it every few minutes.
 # MF_DEPLOY_PREPARE_ONLY=1: build and pin into $SHARE/<commit>, and switch nothing (the cutover's
 # first step, and a check of a new commit).
 set -eu
@@ -23,6 +24,15 @@ main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs
 [ -n "$main" ] || { echo "deploy: the forge has no main for $REPO" >&2; exit 1; }
 if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" = "$main" ]; then
   exit 0
+fi
+
+# A restart ends every CI job running in mf's children (theirs included: the Wicket session's
+# runs). Wait for a moment with none running or queued; MF_DEPLOY_FORCE=1 deploys anyway.
+if [ -z "${MF_DEPLOY_FORCE:-}" ] && [ -z "${MF_DEPLOY_PREPARE_ONLY:-}" ] && [ -x "$SHARE/current/program/mf" ]; then
+  if "$SHARE/current/program/mf" queue --json 2>/dev/null | grep -Eq '"waiting_on": *"ci"'; then
+    echo "deploy: CI is running or queued; deploying $main when it's quiet" >&2
+    exit 0
+  fi
 fi
 
 mkdir -p "$SHARE"
