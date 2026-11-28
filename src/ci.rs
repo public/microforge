@@ -188,7 +188,8 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>) -> Resul
             if note.status != "queued" && note.status != "running" {
                 continue;
             }
-            let before = chrono::DateTime::parse_from_rfc3339(&note.started).is_ok_and(|t| t < since);
+            // A time this worker can't read isn't one it wrote: the note predates it.
+            let before = chrono::DateTime::parse_from_rfc3339(&note.started).map_or(true, |t| t < since);
             if !before {
                 continue;
             }
