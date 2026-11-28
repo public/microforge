@@ -10,6 +10,7 @@
 #   6. install and start mf-wicket (and its deploy timer) for the new user
 #   7. approve mf's public name, read its host port; fetch mf's certificate; mf answers over HTTPS
 #   8. repoint the clones at https://$MF_HOST:<port>
+#   9. this host's mf client (one that knows MF_CA_FILE), and the new user's MF_URL and git helper
 # --rollback stops mf in wicket and starts the old forge again. Anything pushed to mf in wicket
 # since step 6 exists only in its volume: take a backup there first (mf backup now).
 set -eu
@@ -135,6 +136,12 @@ for c in $CLONES; do
   owner=$(stat -c %U "$c")
   run "runuser -u $owner -- sh -c 'git -C $c remote set-url origin \$(git -C $c remote get-url origin | sed s#http://127.0.0.1:8470#$url#) && git -C $c config http.sslCAInfo $cert && git -C $c remote get-url origin'"
 done
+
+say "9. clients on this host: mf itself, and $NEW_USER's environment"
+# The client must know MF_CA_FILE to trust mf's self-signed certificate.
+run "install -m 755 $PREPARED/program/mf /usr/local/bin/mf"
+prof=$new_home/.profile
+run "sed -i -e 's#^export MF_URL=.*#export MF_URL=$url MF_CA_FILE=$cert#' -e 's#credential.http://127.0.0.1:8470.helper#credential.$url.helper#' $prof && grep -n 'MF_URL\\|credential' $prof"
 
 say "done"
 echo "Send the certificate's SHA-256 above to the wicket session (egress-private.json, wk-4os3u)."
