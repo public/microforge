@@ -72,6 +72,19 @@ struct SpawnConfig {
     gateway: Option<String>,
     feed_port: Option<u16>,
     start_timeout_s: Option<u64>,
+    fetch: Option<FetchConfig>,
+}
+
+/// `[ci.spawn.fetch]`: the box that downloads a job's crates before it (mf-wgx.10).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchConfig {
+    reach: Option<Vec<String>>,
+    memory: Option<String>,
+    cpus: Option<u32>,
+    timeout_s: Option<u64>,
+    seed: Option<String>,
+    skip: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -87,6 +100,8 @@ struct ProfileConfig {
     overlays: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// Before each job, a fetch box downloads the crates its lockfiles name ([ci.spawn.fetch]).
+    fetch: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +148,8 @@ pub struct Profile {
     pub overlays: Vec<(PathBuf, PathBuf)>,
     pub env: BTreeMap<String, String>,
     pub boxed: BoxSpec,
+    /// A fetch box first ([ci.spawn.fetch], mf-wgx.10).
+    pub fetch: bool,
 }
 
 #[derive(Debug)]
@@ -199,7 +216,33 @@ impl Settings {
                 if start_timeout_s == 0 {
                     bail!("mf.toml: [ci.spawn] start_timeout_s must be at least 1");
                 }
-                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port, start_timeout: Duration::from_secs(start_timeout_s) })
+                let fetch = match sp.fetch {
+                    None => None,
+                    Some(f) => {
+                        let reach = need(f.reach, "spawn.fetch.reach")?;
+                        if reach.is_empty() || reach.iter().any(|h| h.is_empty() || h.contains('/') || h.contains(':')) {
+                            bail!("mf.toml: [ci.spawn.fetch] reach is a list of host names");
+                        }
+                        let memory = need(f.memory, "spawn.fetch.memory")?;
+                        let cpus = need(f.cpus, "spawn.fetch.cpus")?;
+                        if cpus == 0 || !valid_memory(&memory) {
+                            bail!("mf.toml: [ci.spawn.fetch] memory must be like 512m or 2g and cpus at least 1");
+                        }
+                        let seed = PathBuf::from(need(f.seed, "spawn.fetch.seed")?);
+                        if !seed.is_absolute() {
+                            bail!("mf.toml: [ci.spawn.fetch] seed is an absolute path in the image");
+                        }
+                        Some(ci_spawn::Fetch {
+                            reach,
+                            memory,
+                            cpus,
+                            timeout: Duration::from_secs(need(f.timeout_s, "spawn.fetch.timeout_s")?),
+                            seed,
+                            skip: need(f.skip, "spawn.fetch.skip")?,
+                        })
+                    }
+                };
+                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port, start_timeout: Duration::from_secs(start_timeout_s), fetch })
             }
             "none" => Sandbox::None,
             "off" => Sandbox::Off,
@@ -236,6 +279,7 @@ impl Settings {
             overlays: binds(&cfg.overlays)?,
             env,
             boxed: boxspec,
+            fetch: false,
         };
         let mut profiles = BTreeMap::new();
         for (name, pc) in cfg.profile {
@@ -255,6 +299,12 @@ impl Settings {
             p.boxed.image = pc.image.or(p.boxed.image);
             p.boxed.memory = pc.memory.unwrap_or(p.boxed.memory);
             p.boxed.cpus = pc.cpus.unwrap_or(p.boxed.cpus);
+            if pc.fetch == Some(true) {
+                if !matches!(&sandbox, Sandbox::Spawn(SpawnRunner { fetch: Some(_), .. })) {
+                    bail!("mf.toml: [ci.profile.{name}] fetch = true needs sandbox = \"spawn\" and a [ci.spawn.fetch]");
+                }
+                p.fetch = true;
+            }
             profiles.insert(name, p);
         }
         profiles.insert("default".to_string(), default);
@@ -755,6 +805,111 @@ fn box_prelude(env: &BTreeMap<String, String>) -> String {
 /// spawned child, which unpacks its payload where its bootstrap says).
 /// `ro` and `overlays` are the profile's paths in the image: each read-only one
 /// linked at its path in the job, each overlay copied there, writable.
+/// The file a fetch box's crates come back in, in the job's box directory (and so its payload).
+pub const FETCHED: &str = ".mf-fetched.tar";
+
+/// The fetch box's own payload: every lockfile (but those under `skip`), every Cargo.toml,
+/// toolchain and cargo config file beside them, and an empty stand-in for every .rs file (cargo
+/// reads a package's targets by their paths, never their contents, to fetch). No other source.
+fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<usize> {
+    let out = Command::new("git").arg("-C").arg(work).args(["ls-files", "-z"]).output().context("listing the checkout")?;
+    if !out.status.success() {
+        bail!("git ls-files: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let src = dir.join("src");
+    let mut locks = 0;
+    for rel in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let rel = String::from_utf8_lossy(rel).to_string();
+        if rel.split('/').any(|p| p == "target") {
+            continue;
+        }
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        let keep = matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml")
+            || ((rel.contains(".cargo/") || rel.starts_with(".cargo/")) && matches!(name, "config" | "config.toml"));
+        let stub = rel.ends_with(".rs");
+        if !keep && !stub {
+            continue;
+        }
+        let to = src.join(&rel);
+        std::fs::create_dir_all(to.parent().unwrap())?;
+        if keep {
+            std::fs::copy(work.join(&rel), &to).with_context(|| format!("copying {rel}"))?;
+            if name == "Cargo.lock" && !f.skip.iter().any(|s| rel.starts_with(s.as_str())) {
+                locks += 1;
+            }
+        } else {
+            std::fs::write(&to, "")?;
+        }
+    }
+    let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let skips: String = f.skip.iter().map(|s| format!(" -not -path {}", q(&format!("./{s}*")))).collect();
+    let seed = q(&f.seed.to_string_lossy());
+    std::fs::write(
+        dir.join("run.sh"),
+        format!(
+            r#"#!/bin/bash
+# A fetch box (mf-wgx.10): the crates this checkout's lockfiles name that the image lacks.
+set -eu
+export CARGO_HOME="$MF_BOX/.cargo" CARGO_NET_OFFLINE=false TMPDIR="$MF_BOX/.tmp"
+mkdir -p "$CARGO_HOME/registry/cache" "$TMPDIR"
+# Start from the image's registry: its crates linked (cargo then downloads only what's missing),
+# its index copied.
+if [ -d {seed}/cache ]; then
+  for r in {seed}/cache/*/; do
+    [ -d "$r" ] || continue
+    n=$(basename "$r"); mkdir -p "$CARGO_HOME/registry/cache/$n"
+    find "$r" -maxdepth 1 -type f -exec ln -s {{}} "$CARGO_HOME/registry/cache/$n/" \;
+  done
+fi
+[ ! -d {seed}/index ] || cp -a {seed}/index "$CARGO_HOME/registry/"
+touch "$MF_BOX/.since"; sleep 1
+cd "$MF_BOX/src"
+find . -name Cargo.lock -not -path '*/target/*'{skips} | sort | while read -r l; do
+  echo "microforge: fetching for $l"
+  cargo fetch --locked --manifest-path "$(dirname "$l")/Cargo.toml"
+done
+# Only what is new: downloaded crates, and the index entries cargo touched.
+cd "$CARGO_HOME"
+find registry/cache registry/index -type f -newer "$MF_BOX/.since" > "$MF_BOX/.new"
+echo "microforge: $(grep -c '^registry/cache/' "$MF_BOX/.new" || true) crate(s) fetched"
+tar -cf "$MF_BOX/fetched.tar" -T "$MF_BOX/.new"
+curl -sSf --noproxy '*' -H 'Expect:' -T "$MF_BOX/fetched.tar" "$MF_FEED/result"
+"#
+        ),
+    )?;
+    Ok(locks)
+}
+
+/// Runs a job's fetch box. Ok(None) when the crates are in `<boxdir>/.mf-fetched.tar` (or there
+/// was nothing to fetch); Ok(Some(outcome)) when the job ends here, its log saying why.
+#[allow(clippy::too_many_arguments)]
+fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, work: &Path, boxdir: &Path, profile: &Profile, name: &str, log_path: &Path) -> Result<Option<Outcome>> {
+    let dir = boxdir.with_extension("fetch");
+    std::fs::create_dir_all(&dir)?;
+    let locks = fetch_payload(work, &dir, f)?;
+    let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
+    if locks == 0 {
+        std::io::Write::write_all(&mut log, b"microforge: no Cargo.lock to fetch for\n")?;
+        std::fs::remove_dir_all(&dir).ok();
+        return Ok(None);
+    }
+    std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}\n", f.reach.join(", ")).as_bytes())?;
+    let fname = format!("{name}-fetch");
+    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach };
+    let dest = boxdir.join(FETCHED);
+    let ended = ci_spawn::run(r, feed, &child, &dir, log.try_clone()?, f.timeout, Some(&dest));
+    std::fs::remove_dir_all(&dir).ok();
+    let why = match ended? {
+        ci_spawn::Ended::Exited(0) if dest.is_file() => return Ok(None),
+        ci_spawn::Ended::Exited(0) => "it sent no crates".to_string(),
+        ci_spawn::Ended::Exited(c) => format!("it exited {c}"),
+        ci_spawn::Ended::Box(why) => why,
+        ci_spawn::Ended::TimedOut => format!("it took longer than {}s", f.timeout.as_secs()),
+    };
+    std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates failed: {why}\n").as_bytes())?;
+    Ok(Some(Outcome::BoxFailed(-1)))
+}
+
 fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, PathBuf)], overlays: &[(PathBuf, PathBuf)]) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let qp = |p: &Path| q(&p.to_string_lossy());
@@ -776,6 +931,19 @@ fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, Pat
     if env.contains_key("TMPDIR") {
         s.push_str("mkdir -p \"$TMPDIR\"\n");
     }
+    // A fetch box's crates (mf-wgx.10): into CARGO_HOME's registry. A cache bound read-only from
+    // the image becomes a directory of links to its crates first, so the new ones fit beside them.
+    s.push_str(&format!(
+        r#"if [ -f {dir}/{FETCHED} ]; then
+  c="${{CARGO_HOME:?a fetch profile sets CARGO_HOME}}/registry/cache"
+  if [ -L "$c" ]; then
+    from=$(readlink -f "$c"); rm "$c"; mkdir -p "$c"
+    for r in "$from"/*/; do [ -d "$r" ] || continue; n=$(basename "$r"); mkdir -p "$c/$n"; find "$r" -maxdepth 1 -type f -exec ln -s {{}} "$c/$n/" \;; done
+  fi
+  tar -xf {dir}/{FETCHED} -C "$CARGO_HOME" && rm -f {dir}/{FETCHED}
+fi
+"#
+    ));
     s.push_str(&format!("export MF_WORK={dir}/work\ncd {dir}/work\nexec bash {dir}/job.sh\n"));
     s
 }
@@ -852,8 +1020,13 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         let feed = ci_spawn::Feed::shared(r.feed_port)?;
         feed.offer_to_children(&r.gateway)?;
         let name = box_name(job);
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus };
-        return Ok(match ci_spawn::run(r, feed, &child, &boxdir, log, timeout)? {
+        if let (true, Some(f)) = (profile.fetch, &r.fetch) {
+            if let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, log_path)? {
+                return Ok(failed);
+            }
+        }
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[] };
+        return Ok(match ci_spawn::run(r, feed, &child, &boxdir, log, timeout, None)? {
             ci_spawn::Ended::Exited(c) => Outcome::Exited(c),
             ci_spawn::Ended::Box(why) => {
                 let mut f = std::fs::OpenOptions::new().append(true).open(log_path)?;
@@ -948,6 +1121,118 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 
 #[cfg(test)]
 mod tests {
+
+    fn fetch_cfg(seed: &Path) -> ci_spawn::Fetch {
+        ci_spawn::Fetch {
+            reach: vec!["index.crates.io".into(), "static.crates.io".into()],
+            memory: "1g".into(),
+            cpus: 1,
+            timeout: Duration::from_secs(60),
+            seed: seed.to_path_buf(),
+            skip: vec!["experiments/".into()],
+        }
+    }
+
+    fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(d.path()).args(args).output().unwrap().status.success());
+        run(&["init", "-q"]);
+        for (f, body) in files {
+            let p = d.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        run(&["add", "-A"]);
+        d
+    }
+
+    #[test]
+    fn a_fetch_payload_holds_manifests_and_empty_stand_ins_only() {
+        let w = repo_with(&[
+            ("Cargo.toml", "[workspace]\n"),
+            ("Cargo.lock", "# lock\n"),
+            ("rust-toolchain.toml", "[toolchain]\n"),
+            (".cargo/config.toml", "[net]\n"),
+            ("crates/a/Cargo.toml", "[package]\n"),
+            ("crates/a/src/lib.rs", "pub fn secret_code() {}\n"),
+            ("crates/a/benches/b.rs", "fn main() {}\n"),
+            ("fuzz/Cargo.lock", "# lock\n"),
+            ("experiments/x/Cargo.lock", "# lock\n"),
+            ("README.md", "words\n"),
+        ]);
+        let out = tempfile::tempdir().unwrap();
+        let locks = fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).unwrap();
+        assert_eq!(locks, 2, "the root's and fuzz/'s, not experiments/'s");
+        let src = out.path().join("src");
+        for f in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "crates/a/Cargo.toml", "fuzz/Cargo.lock"] {
+            assert!(src.join(f).is_file(), "{f}");
+        }
+        assert_eq!(std::fs::read_to_string(src.join("crates/a/src/lib.rs")).unwrap(), "", "a stand-in, not the source");
+        assert_eq!(std::fs::read_to_string(src.join("crates/a/benches/b.rs")).unwrap(), "");
+        assert!(!src.join("README.md").exists(), "nothing else");
+        let run = std::fs::read_to_string(out.path().join("run.sh")).unwrap();
+        assert!(run.contains("-not -path './experiments/*'") && run.contains("cargo fetch --locked"), "{run}");
+    }
+
+    #[test]
+    fn a_fetch_box_sends_only_what_it_downloaded_and_a_job_box_adds_it_beside_the_images() {
+        let t = tempfile::tempdir().unwrap();
+        // The image's registry: one crate and an index entry.
+        let seed = t.path().join("seed");
+        std::fs::create_dir_all(seed.join("cache/reg")).unwrap();
+        std::fs::write(seed.join("cache/reg/old-1.0.crate"), "old").unwrap();
+        std::fs::create_dir_all(seed.join("index/reg/.cache")).unwrap();
+        std::fs::write(seed.join("index/reg/.cache/old"), "i").unwrap();
+        let w = repo_with(&[("Cargo.toml", "[package]\n"), ("Cargo.lock", "# lock\n"), ("src/main.rs", "fn main() {}\n")]);
+        let boxdir = t.path().join("fetch");
+        fetch_payload(w.path(), &boxdir, &fetch_cfg(&seed)).unwrap();
+        // Stand-ins: a cargo that "downloads" one crate and touches the index, a curl that keeps the upload.
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("cargo"), "#!/bin/sh\nmkdir -p \"$CARGO_HOME/registry/cache/reg\"\necho new > \"$CARGO_HOME/registry/cache/reg/new-2.0.crate\"\necho i > \"$CARGO_HOME/registry/index/reg/.cache/new\"\n").unwrap();
+        let sent = t.path().join("sent.tar");
+        std::fs::write(bin.join("curl"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -T ] && cp \"$2\" {}; shift; done\n", sent.display())).unwrap();
+        for f in ["cargo", "curl"] {
+            Command::new("chmod").arg("+x").arg(bin.join(f)).status().unwrap();
+        }
+        let o = Command::new("bash").arg(boxdir.join("run.sh")).env("MF_BOX", &boxdir).env("MF_FEED", "http://feed")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stdout).contains("1 crate(s) fetched"), "{}", String::from_utf8_lossy(&o.stdout));
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        let mut names: Vec<&str> = listed.lines().collect();
+        names.sort();
+        assert_eq!(names, ["registry/cache/reg/new-2.0.crate", "registry/index/reg/.cache/new"], "only what's new");
+
+        // The job's box: its cache bound read-only from the image, the fetched crates beside it.
+        let job = t.path().join("job");
+        std::fs::create_dir_all(job.join("work")).unwrap();
+        std::fs::copy(&sent, job.join(FETCHED)).unwrap();
+        std::fs::write(job.join("job.sh"), "ls \"$CARGO_HOME/registry/cache/reg\"; cat \"$CARGO_HOME/registry/index/reg/.cache/new\"\n").unwrap();
+        let home = t.path().join("home");
+        let mut env = BTreeMap::new();
+        env.insert("CARGO_HOME".to_string(), home.display().to_string());
+        let prelude = box_prelude_in(&env, &job.display().to_string(), &[(seed.join("cache"), home.join("registry/cache"))], &[(seed.join("index"), home.join("registry/index"))]);
+        let o = Command::new("bash").arg("-c").arg(&prelude).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && out.contains("new-2.0.crate") && out.contains("old-1.0.crate") && out.contains('i'), "{out}{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read_to_string(seed.join("cache/reg/old-1.0.crate")).unwrap(), "old", "the image's cache is untouched");
+        assert!(!seed.join("cache/reg/new-2.0.crate").exists(), "nothing written into the image's cache");
+    }
+
+    #[test]
+    fn a_fetch_profile_needs_a_fetch_section() {
+        let raw = |s: &str| Settings::from_config(toml::from_str(s).unwrap());
+        let base = "sandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[env]\nPATH = \"/bin\"\nHOME = \"/tmp\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 8471\nstart_timeout_s = 60\n";
+        let e = raw(&format!("{base}[profile.w]\nfetch = true\n")).unwrap_err().to_string();
+        assert!(e.contains("[ci.spawn.fetch]"), "{e}");
+        let fetch = "[spawn.fetch]\nreach = [\"index.crates.io\"]\nmemory = \"1g\"\ncpus = 1\ntimeout_s = 300\nseed = \"/usr/local/cargo/registry\"\nskip = []\n";
+        let s = raw(&format!("{base}{fetch}[profile.w]\nfetch = true\n")).unwrap();
+        assert!(s.profiles["w"].fetch && !s.profiles["default"].fetch);
+        let e = raw(&format!("{base}{}", fetch.replace("seed = \"/usr/local/cargo/registry\"\n", ""))).unwrap_err().to_string();
+        assert!(e.contains("spawn.fetch.seed"), "{e}");
+    }
+
     use super::*;
 
     /// A `[ci]` body, with the required keys a test doesn't name filled in.
@@ -1118,11 +1403,11 @@ mod tests {
     #[test]
     fn spawn_settings() {
         let s = parse("sandbox = \"spawn\"\nmemory = \"2g\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 8471\nstart_timeout_s = 300\n[profile.rust]\nimage = \"ci-rust@sha256:00\"\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471, start_timeout: Duration::from_secs(300) }));
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471, start_timeout: Duration::from_secs(300), fetch: None }));
         assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("ci-rust@sha256:00"));
         assert_eq!(s.profiles["rust"].boxed.memory, "2g");
         let s = parse("sandbox = \"spawn\"\n[spawn]\ngateway = \"http://gw:1/mcp\"\nfeed_port = 9000\nstart_timeout_s = 60\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000, start_timeout: Duration::from_secs(60) }));
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000, start_timeout: Duration::from_secs(60), fetch: None }));
         for bad in [
             "sandbox = \"spawn\"\n[spawn]\nfeed_port = 0\n",
             "sandbox = \"bwrap\"\n[spawn]\n",

@@ -36,6 +36,24 @@ pub struct SpawnRunner {
     /// How long a job's box has, from `spawn`, to fetch its payload. Past it, the
     /// job ends as an error instead of holding its slot until its timeout (mf-o1k).
     pub start_timeout: Duration,
+    /// `[ci.spawn.fetch]`: a box before each job of a profile with `fetch = true`, which
+    /// downloads the crates the checkout's lockfiles name (mf-wgx.10).
+    pub fetch: Option<Fetch>,
+}
+
+/// `[ci.spawn.fetch]`. Every field is required.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetch {
+    /// The hosts it may reach (GET and HEAD only), e.g. index.crates.io and static.crates.io.
+    pub reach: Vec<String>,
+    pub memory: String,
+    pub cpus: u32,
+    pub timeout: Duration,
+    /// Where the image keeps a cargo registry to start from (its `cache` and `index`), so only
+    /// what it lacks is downloaded. A path the image doesn't have is an empty start.
+    pub seed: std::path::PathBuf,
+    /// Lockfiles under these path prefixes (relative to the checkout) aren't fetched.
+    pub skip: Vec<String>,
 }
 
 
@@ -70,7 +88,7 @@ for i in $(seq 60); do
 done
 tar -xf "$dir/.payload.tar" -C "$dir" || { say "no payload from $u"; exit 97; }
 rm -f "$dir/.payload.tar"
-export MF_BOX=$dir
+export MF_BOX=$dir MF_FEED=$u
 bash "$dir/run.sh" 2>&1 | curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log"
 code=${PIPESTATUS[0]}
 curl -sS --noproxy '*' --data "$code" "$u/exit"
@@ -85,6 +103,8 @@ struct Slot {
     exit: Option<i32>,
     /// Whether its box has asked for its payload yet.
     fetched: bool,
+    /// Where a box's `result` upload goes (a fetch box's crates), if it may send one.
+    result: Option<Arc<std::path::PathBuf>>,
 }
 
 /// The job feed: every job running now, by its secret (mf runs several at once).
@@ -179,9 +199,9 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
     };
     let found = {
         let g = slots.lock().unwrap();
-        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone()))
+        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone()))
     };
-    let Some((payload, log)) = found else {
+    let Some((payload, log, result)) = found else {
         let _ = req.respond(not_found());
         return;
     };
@@ -211,6 +231,18 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
                 }
             }
             let _ = req.respond(tiny_http::Response::from_string("ok\n"));
+        }
+        "result" => {
+            let Some(dest) = result else {
+                let _ = req.respond(not_found());
+                return;
+            };
+            let part = dest.with_extension("part");
+            let ok = File::create(&part).and_then(|mut f| std::io::copy(req.as_reader(), &mut f)).and_then(|_| std::fs::rename(&part, dest.as_path()));
+            let _ = req.respond(match ok {
+                Ok(()) => tiny_http::Response::from_string("ok\n"),
+                Err(e) => tiny_http::Response::from_string(format!("{e}\n")).with_status_code(500),
+            });
         }
         "exit" => {
             let mut body = String::new();
@@ -308,6 +340,8 @@ pub struct Child<'a> {
     pub image: Option<&'a str>,
     pub memory: &'a str,
     pub cpus: u32,
+    /// Hosts its zone reaches, GET and HEAD only (a fetch box's); none for a job's box.
+    pub reach: &'a [String],
 }
 
 /// How long past the job's timeout mf waits for its box to start, fetch and stop.
@@ -316,7 +350,8 @@ pub const GRACE: Duration = Duration::from_secs(120);
 /// Runs one job in a child box: `boxdir` (its checkout, job.sh and run.sh) is
 /// its payload, `log` gets its output. The child's zone has no reach and its
 /// timeout is the job's plus time to fetch its payload.
-pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File, timeout: Duration) -> Result<Ended> {
+/// `result`: where a `result` upload from the box goes (a fetch box's crates), or None.
+pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File, timeout: Duration, result: Option<&Path>) -> Result<Ended> {
     // Beside the box directory, not in it, so the tarball doesn't pack itself.
     let tarball = boxdir.with_extension("tar");
     let out = Command::new("tar").arg("-C").arg(boxdir).arg("-cf").arg(&tarball).arg(".").output().context("packing the job")?;
@@ -325,7 +360,7 @@ pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File
     }
     let log = Arc::new(Mutex::new(log));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())) });
     let ended = run_child(r, feed, child, &secret, &log, timeout);
     feed.slots.lock().unwrap().remove(&secret);
     std::fs::remove_file(&tarball).ok();
@@ -375,6 +410,9 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         "command": ["bash", "-c", BOOT, "mf-ci", r.gateway, feed.port.to_string(), secret, "/workspace"],
         "zone": { "limits": { "memory": child.memory, "cpus": child.cpus, "timeout": format!("{}s", box_timeout.as_secs()) } },
     });
+    if !child.reach.is_empty() {
+        args["zone"]["reach"] = child.reach.iter().map(|h| json!({ "host": h, "methods": ["GET", "HEAD"] })).collect();
+    }
     if let Some(i) = child.image {
         args["image"] = i.into();
     }
@@ -505,10 +543,10 @@ mod tests {
         let (gw, _) = mock_gateway(feed.port, childdir.path().to_path_buf(), post_status);
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30) };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1 };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
         feed.offer_to_children(&r.gateway).unwrap();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20)).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20), None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap())
     }
 
@@ -550,6 +588,7 @@ mod tests {
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
             fetched: false,
+            result: None,
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
         assert_eq!(get("/job/s3cret/payload").unwrap().into_string().unwrap(), "payload");
@@ -636,10 +675,10 @@ mod tests {
         let boxdir = job_dir("true");
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1 };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
         let t0 = Instant::now();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), timeout).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), timeout, None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap(), t0.elapsed())
     }
 
