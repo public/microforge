@@ -1,17 +1,37 @@
 #!/bin/bash
-# mf's command in its box (mf-7b2.7): its data root on the kept volume, its public name asked for,
-# then mf serve on every interface of the box, port 8470.
+# mf's command in its box (mf-7b2.7): its data root on the kept volume, CI off unless ci.toml says
+# otherwise, its public name asked for only with --public, then mf serve on every interface of the
+# box, port 8470.
 #
 # 1. **Its data root** is /volumes/mf (zone.volumes: persist node, keep). The first run finds it
 #    empty: mf creates what it needs; tokens are made with `mf token add --root /volumes/mf`, or
 #    restored with deploy/restore.sh (README.md).
-# 2. **Its public name.** The box has no network of its own, so mf reaches people only through a
-#    public name: a host port the node publishes and relays into the box. It is asked for as a
-#    *standing* one: a human approves it once (`wicket names approve <id>`), and every later run
-#    holds it without asking. Asking again for a name already held is harmless.
+# 2. **CI is off** on a data root with no ci.toml: bwrap can't nest in a box, and every token's
+#    pushes would otherwise run as jobs beside the data root. `sandbox = "off"` gives each push an
+#    error verdict saying so (mf-7b2.13 brings CI from inside a box).
+# 3. **Its public name, only with --public.** mf serves plain HTTP, and a public name relays bytes
+#    into the box without TLS, so tokens would cross the network in the clear. Put a TLS-terminating
+#    proxy in front of the node's published port first (README.md), then add --public to the
+#    manifest's command. It is asked for as a *standing* name: a human approves it once (`wicket
+#    names approve <id>`), and every later run holds it without asking.
 set -euo pipefail
 export MF_ROOT=/volumes/mf
 mkdir -p "$MF_ROOT"
+if [ ! -e "$MF_ROOT/ci.toml" ]; then
+  printf '# Written by mf-start: no CI in a box until mf-7b2.13.\nsandbox = "off"\n' >"$MF_ROOT/ci.toml"
+fi
+
+public=no
+for a in "$@"; do
+  case "$a" in
+    --public) public=yes ;;
+    *) echo "mf-start: unknown argument $a (only --public)" >&2; exit 2 ;;
+  esac
+done
+if [ "$public" = no ]; then
+  echo "mf-start: no public name asked for (add --public once a TLS proxy is in front)" >&2
+  exec mf serve --listen 0.0.0.0:8470 --root "$MF_ROOT"
+fi
 
 ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"mf","port":8470,"scope":"standing","service":"http","reason":"microforge: git over HTTP and its API"}}}'
 if said=$(curl -sS --max-time 15 --noproxy wicket.internal -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
