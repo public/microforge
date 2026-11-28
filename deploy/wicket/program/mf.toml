@@ -1,0 +1,18 @@
+# mf's config in its wicket box (deploy/wicket): `mf config example --for box` prints this file.
+# mf-start runs `mf serve --root /volumes/mf --config /workspace/mf.toml`, so it ships with the
+# program and is pinned with it (program.digest). Nothing in it has a built-in default.
+
+[serve]
+# Plain HTTP stays on the box's loopback; off the box mf speaks only HTTPS (443), with the
+# self-signed certificate mf-start makes once on the volume.
+listen = "127.0.0.1:8470"
+tls_listen = "0.0.0.0:443"
+tls_cert = "/volumes/mf/tls/cert.pem"
+tls_key = "/volumes/mf/tls/key.pem"
+
+[ci]
+# No CI until spawning job boxes works live (mf-7b2.13): every push gets an error verdict saying
+# so, and no job runs beside the data root. mf-spawn.toml beside deploy/wicket is the config with
+# CI in child boxes.
+sandbox = "off"
+jobs = 1

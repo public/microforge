@@ -185,11 +185,100 @@ impl Users {
 #[derive(Debug, Clone)]
 pub struct Root {
     pub dir: PathBuf,
+    /// The server's config file: `<dir>/mf.toml` unless `--config` names another.
+    pub config: PathBuf,
+}
+
+/// The server's config file's name in its data root.
+pub const CONFIG_FILE: &str = "mf.toml";
+
+/// One table of the config file, e.g. `serve` or `ci`.
+pub fn section(path: &Path, name: &str) -> Result<toml::Value> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {} (mf config example prints one to start from)", path.display()))?;
+    let mut doc: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    for key in doc.keys() {
+        if !["serve", "ci"].contains(&key.as_str()) {
+            bail!("{}: unknown table [{key}] (only [serve] and [ci])", path.display());
+        }
+    }
+    doc.remove(name).with_context(|| format!("{}: no [{name}] table", path.display()))
+}
+
+/// `[serve]`: where mf listens. Every field but TLS is required; TLS is all three or none.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Serve {
+    pub listen: String,
+    pub tls_listen: Option<String>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+}
+
+impl Serve {
+    pub fn load(path: &Path) -> Result<Serve> {
+        let s: Serve = section(path, "serve")?.try_into().with_context(|| format!("{}: [serve]", path.display()))?;
+        let n = [s.tls_listen.is_some(), s.tls_cert.is_some(), s.tls_key.is_some()].iter().filter(|x| **x).count();
+        if n != 0 && n != 3 {
+            bail!("{}: [serve] tls_listen, tls_cert and tls_key go together", path.display());
+        }
+        Ok(s)
+    }
+}
+
+/// A data root from before mf.toml: write one from its ci.toml (if any) and the
+/// address mf serve was started with, spelling out the values that server ran
+/// with, and set ci.toml aside. Done once; mf.toml is the server's from then on.
+pub fn migrate(root: &Root, listen: &str) -> Result<()> {
+    let ci_path = root.dir.join("ci.toml");
+    let mut ci: toml::Table = match std::fs::read_to_string(&ci_path) {
+        Ok(t) => toml::from_str(&t).with_context(|| format!("parsing {}", ci_path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", ci_path.display())),
+    };
+    // What a server before mf.toml did when ci.toml said nothing.
+    let set = |ci: &mut toml::Table, k: &str, v: toml::Value| {
+        ci.entry(k.to_string()).or_insert(v);
+    };
+    set(&mut ci, "sandbox", "bwrap".into());
+    set(&mut ci, "jobs", 4.into());
+    set(&mut ci, "timeout_s", 1800.into());
+    let boxed = matches!(ci.get("sandbox").and_then(|v| v.as_str()), Some("wicket") | Some("spawn"));
+    if boxed {
+        set(&mut ci, "memory", "1g".into());
+        set(&mut ci, "cpus", 1.into());
+    }
+    if let Some(toml::Value::Table(w)) = ci.get_mut("wicket") {
+        w.entry("bin".to_string()).or_insert("wicket".into());
+    } else if ci.get("sandbox").and_then(|v| v.as_str()) == Some("wicket") {
+        ci.insert("wicket".into(), toml::Value::Table(toml::Table::from_iter([("bin".to_string(), "wicket".into())])));
+    }
+    let env = ci.entry("env".to_string()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let toml::Value::Table(env) = env {
+        env.entry("PATH".to_string()).or_insert("/usr/local/bin:/usr/bin:/bin".into());
+        env.entry("HOME".to_string()).or_insert("/tmp".into());
+    }
+    let mut doc = toml::Table::new();
+    doc.insert("serve".into(), toml::Value::Table(toml::Table::from_iter([("listen".to_string(), listen.into())])));
+    doc.insert("ci".into(), toml::Value::Table(ci));
+    let text = format!(
+        "# Written by mf on {} from {} and mf serve's --listen: the values that server ran with, spelled out.\n# This file is the server's config from now on (mf config example shows every field).\n{}",
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        if ci_path.exists() { "ci.toml" } else { "no ci.toml" },
+        toml::to_string(&doc)?
+    );
+    let tmp = root.config.with_extension("toml.new");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &root.config)?;
+    if ci_path.exists() {
+        std::fs::rename(&ci_path, root.dir.join("ci.toml.migrated"))?;
+    }
+    Ok(())
 }
 
 impl Root {
     pub fn new(dir: impl Into<PathBuf>) -> Root {
-        Root { dir: dir.into() }
+        let dir = dir.into();
+        Root { config: dir.join(CONFIG_FILE), dir }
     }
 
     /// Create the directory layout if it is missing.

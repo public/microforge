@@ -3,7 +3,7 @@
 # Stages main of this repo and of the given wicket clone (git archive: committed files only) under
 # src/, then has wicket build the Dockerfile beside this file with the installation's agent image
 # as BASE. The default tag is microforge/ci:<date>-<both mains' short ids>. Prints its digest, for
-# ci.toml's image and mf.yaml's zone.images. Needs a wicket operator who may build images (root).
+# mf-spawn.toml's image and mf.yaml's zone.images. Needs a wicket operator who may build images (root).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 mf=$(git -C "$here" rev-parse --show-toplevel)

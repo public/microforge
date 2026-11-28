@@ -46,13 +46,48 @@ fn start(root: &Path) -> Server {
     start_with(root, &format!("timeout_s = 20\nsandbox = \"{sandbox}\"\n"), sandboxed)
 }
 
+/// The test server's mf.toml: its port, and a `[ci]` body with the required
+/// keys the test doesn't name filled in.
+fn write_config(root: &Path, listen: &str, ci_body: &str) {
+    let mut ci: toml::Table = toml::from_str(ci_body).unwrap();
+    ci.entry("jobs").or_insert(4.into());
+    ci.entry("timeout_s").or_insert(20.into());
+    ci.entry("sandbox").or_insert("none".into());
+    match ci["sandbox"].as_str() {
+        Some("wicket") => {
+            ci.entry("memory").or_insert("1g".into());
+            ci.entry("cpus").or_insert(1.into());
+            if let toml::Value::Table(w) = ci.entry("wicket").or_insert(toml::Value::Table(toml::Table::new())) {
+                w.entry("bin").or_insert("wicket".into());
+            }
+        }
+        _ => {}
+    }
+    if let toml::Value::Table(env) = ci.entry("env").or_insert(toml::Value::Table(toml::Table::new())) {
+        env.entry("PATH").or_insert("/usr/local/bin:/usr/bin:/bin".into());
+        env.entry("HOME").or_insert("/tmp".into());
+    }
+    let mut doc = toml::Table::new();
+    doc.insert("serve".into(), toml::Value::Table(toml::Table::from_iter([("listen".to_string(), listen.into())])));
+    doc.insert("ci".into(), toml::Value::Table(ci));
+    std::fs::write(root.join("mf.toml"), toml::to_string(&doc).unwrap()).unwrap();
+}
+
+/// Change the running server's `[ci]` (re-read for every run).
+fn edit_ci(root: &Path, f: impl FnOnce(&mut toml::Table)) {
+    let p = root.join("mf.toml");
+    let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    f(doc.get_mut("ci").unwrap().as_table_mut().unwrap());
+    std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
+}
+
 fn start_with(root: &Path, ci_toml: &str, sandboxed: bool) -> Server {
     std::fs::create_dir_all(root).unwrap();
-    std::fs::write(root.join("ci.toml"), ci_toml).unwrap();
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
+    write_config(root, &listen, ci_toml);
     let child = Command::new(MF)
-        .args(["serve", "--listen", &listen, "--root"])
+        .args(["serve", "--root"])
         .arg(root)
         .spawn()
         .unwrap();
@@ -350,7 +385,7 @@ fn backup_and_restore_keep_the_gate_state() {
     let restored = tmp.path().join("restored");
     ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).arg(dest.join("packages")).env("MF_BIN", MF).output().unwrap());
     refused(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", MF).output().unwrap(), "restoring over a non-empty root");
-    assert_eq!(std::fs::read_to_string(restored.join("ci.toml")).unwrap(), std::fs::read_to_string(root.join("ci.toml")).unwrap());
+    assert_eq!(std::fs::read_to_string(restored.join("mf.toml")).unwrap(), std::fs::read_to_string(root.join("mf.toml")).unwrap());
 
     // Same tokens, same repos, same CI and review notes, same gate.
     let s2 = start(&restored);
@@ -776,8 +811,10 @@ fn workflows_from_the_repo_with_jobs_profiles_and_needs() {
     let agent = token(&root, "alex", "agent");
     let s = start(&root);
     // A runner profile on the server: what jobs that say `runs-on: special` get.
-    let ci = std::fs::read_to_string(root.join("ci.toml")).unwrap();
-    std::fs::write(root.join("ci.toml"), format!("{ci}\n[profile.special]\nenv = {{ GIFT = \"from-the-server\" }}\n")).unwrap();
+    edit_ci(&root, |ci| {
+        let p: toml::Table = toml::from_str("[special]\nenv = { GIFT = \"from-the-server\" }\n").unwrap();
+        ci.insert("profile".into(), toml::Value::Table(p));
+    });
     ok(&mf(&s, &owner, &["repo", "create", "wf"]));
     let work = tmp.path().join("work");
     let remote = format!("{}/git/wf.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
@@ -844,8 +881,10 @@ fn overlays_are_writable_in_the_job_and_untouched_on_the_host() {
     let cache = tmp.path().join("cache");
     std::fs::create_dir_all(&cache).unwrap();
     std::fs::write(cache.join("seed"), "from-host").unwrap();
-    let ci = std::fs::read_to_string(root.join("ci.toml")).unwrap();
-    std::fs::write(root.join("ci.toml"), format!("{ci}\n[profile.ov]\noverlays = [\"{}:/tmp/cache\"]\n", cache.display())).unwrap();
+    edit_ci(&root, |ci| {
+        let p: toml::Table = toml::from_str(&format!("[ov]\noverlays = [\"{}:/tmp/cache\"]\n", cache.display())).unwrap();
+        ci.insert("profile".into(), toml::Value::Table(p));
+    });
     ok(&mf(&s, &owner, &["repo", "create", "ov"]));
     let work = tmp.path().join("work");
     let remote = format!("{}/git/ov.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
@@ -1241,8 +1280,9 @@ fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
     let agent = token(&root, "alex", "agent");
     let s = start(&root);
     // Jobs on this first server are slow: the server is stopped while `slow` runs.
-    let ci = std::fs::read_to_string(root.join("ci.toml")).unwrap();
-    std::fs::write(root.join("ci.toml"), format!("{ci}\n[env]\nSLOW = \"1\"\n")).unwrap();
+    edit_ci(&root, |ci| {
+        ci["env"].as_table_mut().unwrap().insert("SLOW".into(), "1".into());
+    });
     ok(&mf(&s, &owner, &["repo", "create", "ir"]));
     let work = tmp.path().join("work");
     let remote = format!("{}/git/ir.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
@@ -1275,7 +1315,7 @@ fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
 
     // Before restarting: the note still says running, and nothing would rerun it.
     assert_eq!(note()["status"], "running");
-    let s = start(&root); // ci.toml without SLOW: jobs are quick now
+    let s = start(&root); // a fresh mf.toml without SLOW: jobs are quick now
     let deadline = Instant::now() + Duration::from_secs(10);
     while note()["status"] == "running" {
         assert!(Instant::now() < deadline, "the restarted server left it running: {}", note());
@@ -1419,10 +1459,10 @@ fn https_in_front_of_the_plain_listener() {
         eprintln!("SKIP: no openssl here");
         return;
     }
-    std::fs::write(root.join("ci.toml"), "sandbox = \"none\"\n").unwrap();
     let (plain, tls) = (free_port(), free_port());
+    write_config(&root, &format!("127.0.0.1:{plain}"), "sandbox = \"none\"\n");
     let child = Command::new(MF)
-        .args(["serve", "--listen", &format!("127.0.0.1:{plain}"), "--tls-listen", &format!("127.0.0.1:{tls}"), "--tls-cert"])
+        .args(["serve", "--tls-listen", &format!("127.0.0.1:{tls}"), "--tls-cert"])
         .arg(&cert).arg("--tls-key").arg(&key).arg("--root").arg(&root)
         .spawn()
         .unwrap();
@@ -1505,4 +1545,38 @@ fn chrono_secs(rfc3339: &str) -> i64 {
     let t = &rfc3339[11..19];
     let p: Vec<i64> = t.split(':').map(|x| x.parse().unwrap()).collect();
     p[0] * 3600 + p[1] * 60 + p[2]
+}
+
+/// A data root from before mf.toml: the first mf serve writes one from its ci.toml and --listen,
+/// spelling out what that server ran with, and sets ci.toml aside. A fresh root with neither
+/// gets nothing guessed: mf serve refuses and says how to start.
+#[test]
+fn an_old_data_root_gets_its_mf_toml_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fresh = tmp.path().join("fresh");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let o = Command::new(MF).args(["serve", "--root"]).arg(&fresh).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("mf config example"), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(MF).args(["serve"]).env_remove("MF_ROOT").output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("data root"), "no data root is guessed");
+
+    let root = tmp.path().join("old");
+    let t = token(&root, "alex", "agent");
+    std::fs::write(root.join("ci.toml"), "sandbox = \"none\"\n[profile.rust]\nenv = { X = \"1\" }\n").unwrap();
+    let port = free_port();
+    let child = Command::new(MF).args(["serve", "--listen", &format!("127.0.0.1:{port}"), "--root"]).arg(&root).spawn().unwrap();
+    let s = Server { child, url: format!("http://127.0.0.1:{port}"), sandboxed: false };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
+        assert!(Instant::now() < deadline, "server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let written = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    for want in ["listen = \"127.0.0.1:", "sandbox = \"none\"", "jobs = 4", "timeout_s = 1800", "PATH = ", "[ci.profile.rust", "X = \"1\""] {
+        assert!(written.contains(want), "{want} in:\n{written}");
+    }
+    assert!(!root.join("ci.toml").exists() && root.join("ci.toml.migrated").exists());
+    let o = Command::new(MF).args(["config", "check", "--config"]).arg(root.join("mf.toml")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    ok(&mf(&s, &t, &["repo", "create", "m"]));
 }

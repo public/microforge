@@ -35,8 +35,6 @@ pub struct SpawnRunner {
     pub feed_port: u16,
 }
 
-pub const DEFAULT_GATEWAY: &str = "http://wicket.internal:8081/mcp";
-pub const DEFAULT_FEED_PORT: u16 = 8471;
 
 /// How a job in a child box ended, as mf saw it.
 #[derive(Debug, PartialEq)]

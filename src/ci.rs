@@ -1,15 +1,15 @@
 //! The CI worker. It takes jobs from the spool, reads the commit's workflows
 //! (`.mf/workflows/*.yml`), and runs each triggered job in a fresh checkout,
-//! on an executor `ci.toml` names: under bubblewrap on this host, or in a
+//! on an executor mf.toml's [ci] names: under bubblewrap on this host, or in a
 //! one-job wicket box (`sandbox = "wicket"`). It writes every verdict itself,
 //! from the exit status it saw: the job gets no credentials, no network and no
 //! view of the data root, so it cannot write its own result.
 //!
-//! What a job gets is the server's business: `MF_ROOT/ci.toml` defines runner
+//! What a job gets is the server's business: mf.toml's `[ci]` defines runner
 //! profiles, and a job's `runs-on` picks one. It is re-read for every run and is
 //! never read from the branch under test.
 
-use crate::ci_spawn::{self, DEFAULT_FEED_PORT, DEFAULT_GATEWAY, SpawnRunner};
+use crate::ci_spawn::{self, SpawnRunner};
 use crate::config::Root;
 use crate::forge::{CiNote, Forge, JobResult, MAIN, now};
 use crate::git;
@@ -23,53 +23,23 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// `MF_ROOT/ci.toml`. Every field is optional. The top level is the
-/// `default` runner profile; `[profile.<name>]` inherits from it.
+/// `[ci]` in the server's mf.toml (deploy/mf.toml.example, `mf config example`).
+/// Nothing here has a built-in default: `sandbox`, `jobs`, `timeout_s` and
+/// `[ci.env]` PATH and HOME are required, and so are `memory` and `cpus` for the
+/// box sandboxes, `[ci.wicket] bin` for "wicket" and `[ci.spawn]` gateway and
+/// feed_port for "spawn". `[ci]` itself is the `default` runner profile;
+/// `[ci.profile.<name>]` inherits from it, and a job picks one with `runs-on`.
 ///
-/// ```toml
-/// timeout_s = 1800
-/// jobs = 4                     # at most this many jobs at once, across all runs
-/// sandbox = "bwrap"            # "wicket": a one-job wicket box; "spawn": a child box of mf's own (mf in wicket); "off": no CI; "none": no isolation, for tests only
-/// # Host paths visible read-only in the job, as "path" or "host:inside".
-/// ro_binds = []
-/// # Host directories the job sees as a writable copy, thrown away after the
-/// # job (e.g. a cache a tool insists on locking): "path" or "host:inside".
-/// overlays = []
-/// [env]
-/// LANG = "C.UTF-8"
-///
-/// [profile.rust]               # runs-on: rust
-/// timeout_s = 3600
-/// ro_binds = ["/opt/rust", "/home/me/.cargo/registry:/tmp/cargo/registry"]
-/// env = { PATH = "/opt/rust/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo" }
-/// ```
-///
-/// With `sandbox = "wicket"` each job runs in a fresh wicket program box
-/// (`wicket run`, so mf's user must be a wicket operator): no reach, so no
-/// network, and nothing of this host but its checkout and script. A profile
-/// names the image with the job's tools. A box can't see host paths, so there
-/// `ro_binds` and `overlays` name paths *in the image*, set up before the job
-/// runs: a read-only path is linked where the job looks for it, an overlay is
-/// copied there, writable (the image's own filesystem is read-only, e.g. a
-/// crate cache whose CARGO_HOME must take locks).
-///
-/// ```toml
-/// sandbox = "wicket"
-/// [wicket]
-/// bin = "wicket"               # default
-/// node = "build1"              # default: where wicket places it
-/// memory = "2g"                # default 1g
-/// cpus = 2                     # default 1
-/// [profile.rust]
-/// image = "registry.example.com/ci-rust@sha256:..."   # one the installation allows
-/// memory = "8g"
-/// cpus = 4
-/// ```
+/// With "wicket" or "spawn" each job runs in a box with no reach, so no network,
+/// and nothing of this host but its checkout and script. A box can't see host
+/// paths, so there `ro_binds` and `overlays` name paths *in the image*, set up
+/// before the job runs: a read-only path is linked where the job looks for it,
+/// an overlay is copied there, writable.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CiConfig {
     timeout_s: Option<u64>,
-    /// The most CI jobs this server runs at once, across all runs (default 4).
+    /// The most CI jobs this server runs at once, across all runs.
     jobs: Option<usize>,
     sandbox: Option<String>,
     wicket: Option<WicketConfig>,
@@ -172,7 +142,7 @@ pub struct Settings {
     pub jobs: usize,
 }
 
-pub const DEFAULT_JOBS: usize = 4;
+
 
 fn valid_memory(m: &str) -> bool {
     let (n, unit) = m.split_at(m.len().saturating_sub(1));
@@ -185,7 +155,7 @@ fn binds(list: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
             let (host, inside) = b.split_once(':').unwrap_or((b, b));
             let (host, inside) = (PathBuf::from(host), PathBuf::from(inside));
             if !host.is_absolute() || !inside.is_absolute() {
-                bail!("ci.toml: ro_binds must be absolute paths, got {b:?}");
+                bail!("mf.toml: [ci] ro_binds and overlays must be absolute paths, got {b:?}");
             }
             Ok((host, inside))
         })
@@ -193,61 +163,82 @@ fn binds(list: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
 }
 
 impl Settings {
+    /// The `[ci]` table of the server's config file (mf.toml), re-read for every run.
     pub fn load(root: &Root) -> Result<Settings> {
-        let p = root.dir.join("ci.toml");
-        let cfg: CiConfig = match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", p.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CiConfig::default(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", p.display())),
-        };
+        let ci = crate::config::section(&root.config, "ci")?;
+        let cfg: CiConfig = ci.try_into().with_context(|| format!("{}: [ci]", root.config.display()))?;
         Settings::from_config(cfg)
     }
 
     fn from_config(cfg: CiConfig) -> Result<Settings> {
-        let cfg_jobs = cfg.jobs;
+        // Nothing here has a built-in default: what a job gets is this server's
+        // own business, written down in mf.toml.
+        fn need<T>(v: Option<T>, key: &str) -> Result<T> {
+            v.with_context(|| format!("mf.toml: [ci] {key} is required"))
+        }
+        let jobs = need(cfg.jobs, "jobs")?;
+        if jobs == 0 {
+            bail!("mf.toml: [ci] jobs must be at least 1");
+        }
         let has_wicket = cfg.wicket.is_some();
         let has_spawn = cfg.spawn.is_some();
-        let sandbox = match cfg.sandbox.as_deref().unwrap_or("bwrap") {
+        let sandbox = match need(cfg.sandbox.as_deref(), "sandbox (bwrap, wicket, spawn, off or none)")? {
             "bwrap" => Sandbox::Bwrap,
             "wicket" => {
-                let w = cfg.wicket.unwrap_or_default();
-                Sandbox::Wicket(WicketRunner { bin: w.bin.unwrap_or_else(|| "wicket".into()), node: w.node })
+                let w = need(cfg.wicket, "[ci.wicket] (for sandbox = \"wicket\")")?;
+                Sandbox::Wicket(WicketRunner { bin: need(w.bin, "wicket.bin")?, node: w.node })
             }
             "spawn" => {
-                let s = cfg.spawn.unwrap_or_default();
-                let feed_port = s.feed_port.unwrap_or(DEFAULT_FEED_PORT);
+                let sp = need(cfg.spawn, "[ci.spawn] (for sandbox = \"spawn\")")?;
+                let feed_port = need(sp.feed_port, "spawn.feed_port")?;
                 if feed_port == 0 {
-                    bail!("ci.toml: [spawn] feed_port must be a port, not 0");
+                    bail!("mf.toml: [ci.spawn] feed_port must be a port, not 0");
                 }
-                Sandbox::Spawn(SpawnRunner { gateway: s.gateway.unwrap_or_else(|| DEFAULT_GATEWAY.into()), feed_port })
+                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port })
             }
             "none" => Sandbox::None,
             "off" => Sandbox::Off,
-            other => bail!("ci.toml: sandbox must be \"bwrap\", \"wicket\", \"spawn\", \"off\" or \"none\", not {other:?}"),
+            other => bail!("mf.toml: [ci] sandbox must be \"bwrap\", \"wicket\", \"spawn\", \"off\" or \"none\", not {other:?}"),
         };
         if !matches!(sandbox, Sandbox::Wicket(_)) && has_wicket {
-            bail!("ci.toml: [wicket] is only for sandbox = \"wicket\"");
+            bail!("mf.toml: [ci.wicket] is only for sandbox = \"wicket\"");
         }
         if !matches!(sandbox, Sandbox::Spawn(_)) && has_spawn {
-            bail!("ci.toml: [spawn] is only for sandbox = \"spawn\"");
+            bail!("mf.toml: [ci.spawn] is only for sandbox = \"spawn\"");
         }
-        let mut env = BTreeMap::from([
-            ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
-            ("HOME".to_string(), "/tmp".to_string()),
-            ("CI".to_string(), "1".to_string()),
-        ]);
+        let boxed = matches!(sandbox, Sandbox::Wicket(_) | Sandbox::Spawn(_));
+        let on = matches!(sandbox, Sandbox::Bwrap | Sandbox::Wicket(_) | Sandbox::Spawn(_) | Sandbox::None);
+        // CI=1 is mf's own, like MF_SHA: every job gets it. PATH and HOME are the server's to say.
+        let mut env = BTreeMap::from([("CI".to_string(), "1".to_string())]);
         env.extend(cfg.env);
+        if on {
+            for k in ["PATH", "HOME"] {
+                if !env.contains_key(k) {
+                    bail!("mf.toml: [ci.env] {k} is required");
+                }
+            }
+        }
+        if !boxed && (cfg.image.is_some() || cfg.memory.is_some() || cfg.cpus.is_some()) {
+            bail!("mf.toml: [ci] image, memory and cpus are only for sandbox = \"wicket\" or \"spawn\"");
+        }
+        let boxspec = match boxed {
+            true => BoxSpec { image: cfg.image, memory: need(cfg.memory, "memory (a job box's, e.g. 2g)")?, cpus: need(cfg.cpus, "cpus (a job box's)")? },
+            false => BoxSpec { image: None, memory: String::new(), cpus: 0 },
+        };
         let default = Profile {
-            timeout: Duration::from_secs(cfg.timeout_s.unwrap_or(1800)),
+            timeout: Duration::from_secs(if on { need(cfg.timeout_s, "timeout_s")? } else { cfg.timeout_s.unwrap_or(0) }),
             ro_binds: binds(&cfg.ro_binds)?,
             overlays: binds(&cfg.overlays)?,
             env,
-            boxed: BoxSpec { image: cfg.image, memory: cfg.memory.unwrap_or_else(|| "1g".into()), cpus: cfg.cpus.unwrap_or(1) },
+            boxed: boxspec,
         };
         let mut profiles = BTreeMap::new();
         for (name, pc) in cfg.profile {
             if name == "default" {
-                bail!("ci.toml: the top level is the default profile; don't name one [profile.default]");
+                bail!("mf.toml: [ci] itself is the default profile; don't name one [ci.profile.default]");
+            }
+            if !boxed && (pc.image.is_some() || pc.memory.is_some() || pc.cpus.is_some()) {
+                bail!("mf.toml: [ci.profile.{name}] image, memory and cpus are only for sandbox = \"wicket\" or \"spawn\"");
             }
             let mut p = default.clone();
             if let Some(t) = pc.timeout_s {
@@ -262,25 +253,18 @@ impl Settings {
             profiles.insert(name, p);
         }
         profiles.insert("default".to_string(), default);
-        let boxed = matches!(sandbox, Sandbox::Wicket(_) | Sandbox::Spawn(_));
-        for (name, p) in &profiles {
-            let set = p.boxed.image.is_some() || p.boxed.memory != "1g" || p.boxed.cpus != 1;
-            if !boxed && set {
-                bail!("ci.toml: profile {name}: image, memory and cpus are only for sandbox = \"wicket\" or \"spawn\"");
+        if boxed {
+            for (name, p) in &profiles {
+                if p.boxed.cpus == 0 || !valid_memory(&p.boxed.memory) {
+                    bail!("mf.toml: profile {name}: memory must be like 512m or 2g and cpus at least 1");
+                }
             }
-            if p.boxed.cpus == 0 || !valid_memory(&p.boxed.memory) {
-                bail!("ci.toml: profile {name}: memory must be like 512m or 2g and cpus at least 1");
-            }
-        }
-        let jobs = cfg_jobs.unwrap_or(DEFAULT_JOBS);
-        if jobs == 0 {
-            bail!("ci.toml: jobs must be at least 1");
         }
         Ok(Settings { sandbox, profiles, jobs })
     }
 }
 
-/// At most this many CI jobs at once, across every run: ci.toml's `jobs`, as
+/// At most this many CI jobs at once, across every run: [ci] jobs, as
 /// it was when the server started.
 struct Permits {
     free: Mutex<usize>,
@@ -310,18 +294,17 @@ impl Drop for PermitGuard<'_> {
 static PERMITS: OnceLock<Permits> = OnceLock::new();
 
 fn permits() -> &'static Permits {
-    PERMITS.get_or_init(|| Permits { free: Mutex::new(DEFAULT_JOBS), freed: Condvar::new() })
+    PERMITS.get().expect("spawn_worker sets the job permits before any job runs")
 }
 
 /// The commits whose run is in progress: a second push of the same commit
 /// waits in the spool rather than run beside the first (they share a note).
 static IN_FLIGHT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
-/// The worker: as many runs at once as ci.toml's `jobs` allows (each run's
+/// The worker: as many runs at once as [ci] jobs allows (each run's
 /// jobs share the same `jobs` permits), each taking the next commit from the
 /// spool.
-pub fn spawn_worker(forge: Arc<Forge>) {
-    let jobs = Settings::load(&forge.root).map(|s| s.jobs).unwrap_or(DEFAULT_JOBS);
+pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
     let _ = PERMITS.set(Permits { free: Mutex::new(jobs), freed: Condvar::new() });
     // Off the server's own thread, so it listens at once; the workers start
     // only once the sweep is done, so none of them takes a job first.
@@ -532,7 +515,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         Err(e) => return fail_early(&mut note, format!("server CI config: {e:#}")),
     };
     if settings.sandbox == Sandbox::Off {
-        return fail_early(&mut note, "CI is off on this server (ci.toml: sandbox = \"off\")".into());
+        return fail_early(&mut note, "CI is off on this server (mf.toml: [ci] sandbox = \"off\")".into());
     }
     let main = git::resolve(&repo, MAIN).ok().flatten();
     let files = match workflow_files(&repo, &job.sha) {
@@ -772,7 +755,7 @@ fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, Pat
     let qp = |p: &Path| q(&p.to_string_lossy());
     let mut s = String::from("#!/bin/bash\nset -e\n");
     for (from, _) in ro.iter().chain(overlays) {
-        s.push_str(&format!("[ -e {f} ] || {{ echo \"microforge: {fs} is not in this image (ci.toml ro_binds/overlays)\" >&2; exit 97; }}\n", f = qp(from), fs = from.display()));
+        s.push_str(&format!("[ -e {f} ] || {{ echo \"microforge: {fs} is not in this image (mf.toml [ci] ro_binds/overlays)\" >&2; exit 97; }}\n", f = qp(from), fs = from.display()));
     }
     for (from, to) in ro {
         s.push_str(&format!("mkdir -p \"$(dirname {t})\" && ln -sfn {f} {t}\n", f = qp(from), t = qp(to)));
@@ -965,8 +948,55 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 mod tests {
     use super::*;
 
+    /// A `[ci]` body, with the required keys a test doesn't name filled in.
     fn parse(s: &str) -> Result<Settings> {
-        Settings::from_config(toml::from_str(s)?)
+        let mut t: toml::Table = toml::from_str(s)?;
+        t.entry("jobs").or_insert(4.into());
+        t.entry("timeout_s").or_insert(1800.into());
+        t.entry("sandbox").or_insert("bwrap".into());
+        let boxed = matches!(t["sandbox"].as_str(), Some("wicket") | Some("spawn"));
+        if boxed {
+            t.entry("memory").or_insert("1g".into());
+            t.entry("cpus").or_insert(1.into());
+        }
+        match t["sandbox"].as_str() {
+            Some("wicket") => {
+                if let toml::Value::Table(w) = t.entry("wicket").or_insert(toml::Value::Table(toml::Table::new())) {
+                    w.entry("bin").or_insert("wicket".into());
+                }
+            }
+            Some("spawn") => {
+                if let toml::Value::Table(w) = t.entry("spawn").or_insert(toml::Value::Table(toml::Table::new())) {
+                    w.entry("gateway").or_insert("http://gw/mcp".into());
+                    w.entry("feed_port").or_insert(8471.into());
+                }
+            }
+            _ => {}
+        }
+        if let toml::Value::Table(env) = t.entry("env").or_insert(toml::Value::Table(toml::Table::new())) {
+            env.entry("PATH").or_insert("/usr/bin:/bin".into());
+            env.entry("HOME").or_insert("/tmp".into());
+        }
+        Settings::from_config(toml::Value::Table(t).try_into()?)
+    }
+
+    #[test]
+    fn every_setting_is_the_configs_to_say() {
+        let raw = |s: &str| Settings::from_config(toml::from_str(s).unwrap());
+        let full = "sandbox = \"bwrap\"\njobs = 2\ntimeout_s = 60\n[env]\nPATH = \"/bin\"\nHOME = \"/tmp\"\n";
+        assert!(raw(full).is_ok());
+        for (missing, why) in [("sandbox", "sandbox"), ("jobs", "jobs"), ("timeout_s", "timeout_s"), ("PATH", "PATH"), ("HOME", "HOME")] {
+            let cut: String = full.lines().filter(|l| !l.starts_with(missing)).map(|l| format!("{l}\n")).collect();
+            let e = raw(&cut).unwrap_err().to_string();
+            assert!(e.contains(why) && e.contains("required"), "{missing}: {e}");
+        }
+        let spawn = "sandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[env]\nPATH = \"/bin\"\nHOME = \"/tmp\"\n";
+        assert!(raw(spawn).unwrap_err().to_string().contains("[ci.spawn]"));
+        assert!(raw(&format!("{spawn}[spawn]\nfeed_port = 8471\n")).unwrap_err().to_string().contains("spawn.gateway"));
+        assert!(raw(&format!("{spawn}[spawn]\ngateway = \"http://g/mcp\"\n")).unwrap_err().to_string().contains("spawn.feed_port"));
+        let wicket = spawn.replace("\"spawn\"", "\"wicket\"");
+        assert!(raw(&format!("{wicket}[wicket]\nnode = \"n\"\n")).unwrap_err().to_string().contains("wicket.bin"));
+        assert!(raw(&format!("{}[wicket]\nbin = \"wicket\"\n", wicket.replace("memory = \"1g\"\n", ""))).unwrap_err().to_string().contains("memory"));
     }
 
     #[test]
@@ -1073,15 +1103,14 @@ mod tests {
 
     #[test]
     fn jobs_at_once() {
-        assert_eq!(parse("").unwrap().jobs, DEFAULT_JOBS);
         assert_eq!(parse("jobs = 2").unwrap().jobs, 2);
         assert!(parse("jobs = 0").is_err());
     }
 
     #[test]
     fn spawn_settings() {
-        let s = parse("sandbox = \"spawn\"\nmemory = \"2g\"\n[profile.rust]\nimage = \"ci-rust@sha256:00\"\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: DEFAULT_GATEWAY.into(), feed_port: DEFAULT_FEED_PORT }));
+        let s = parse("sandbox = \"spawn\"\nmemory = \"2g\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 8471\n[profile.rust]\nimage = \"ci-rust@sha256:00\"\n").unwrap();
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471 }));
         assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("ci-rust@sha256:00"));
         assert_eq!(s.profiles["rust"].boxed.memory, "2g");
         let s = parse("sandbox = \"spawn\"\n[spawn]\ngateway = \"http://gw:1/mcp\"\nfeed_port = 9000\n").unwrap();
@@ -1097,8 +1126,9 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_in_box_ci_toml_parses() {
-        let s = parse(include_str!("../deploy/wicket/ci-image/ci.toml")).unwrap();
+    fn the_shipped_in_box_spawn_config_parses() {
+        let doc: toml::Table = toml::from_str(include_str!("../deploy/wicket/mf-spawn.toml")).unwrap();
+        let s = Settings::from_config(doc["ci"].clone().try_into().unwrap()).unwrap();
         assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
         assert_eq!(s.profiles["wicket"].boxed.memory, "8g");
         assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("IMAGE"));

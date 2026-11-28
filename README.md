@@ -119,10 +119,17 @@ git config --global credential.http://127.0.0.1:8470.helper \
   `env`, `timeout-minutes`, `steps` with `run`). Each job runs in its own fresh
   checkout under bubblewrap: no network, no home directory, no data root. The
   worker writes the verdict to `refs/notes/ci`; the commit passes when every
-  triggered job passes. `runs-on` picks a runner profile in the server's
-  `MF_ROOT/ci.toml`, which sets what a job gets (read-only paths such as a
-  toolchain, env, the timeout cap); see `deploy/ci.toml.example`.
-- With `sandbox = "wicket"` in `ci.toml`, each job runs instead in a fresh one-job wicket box
+  triggered job passes. `runs-on` picks a runner profile in the `[ci]` table of
+  the server's config, which sets what a job gets (read-only paths such as a
+  toolchain, env, the timeout cap).
+- **The server's config is `MF_ROOT/mf.toml`** (or `mf serve --config FILE`): `[serve]` (where it
+  listens, optional TLS) and `[ci]` (sandbox, jobs at once, timeouts, env, profiles). Nothing in
+  it has a built-in default, and mf serve refuses to start without it. `mf config example --for
+  host|box|box-spawn` prints a complete one; `mf config check --config FILE` checks one. A data
+  root from before mf.toml gets one written once, by its first `mf serve --listen ADDR`, from
+  its `ci.toml` and that address, with the values that server ran with spelled out; `ci.toml`
+  becomes `ci.toml.migrated`.
+- With `sandbox = "wicket"` in `[ci]`, each job runs instead in a fresh one-job wicket box
   (`wicket run`, so mf's user must be in `wicket-operators`): a program with no reach, so no
   network, seeing only a copy of its checkout and script, under wicket's isolation (gVisor by
   default). Its exit status and output come back to mf, which alone writes the note. A box can't
@@ -137,7 +144,7 @@ git config --global credential.http://127.0.0.1:8470.helper \
   `"wicket"`.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
-- Up to `jobs` (ci.toml, default 4) CI jobs run at once, across all runs: several commits'
+- Up to `[ci] jobs` CI jobs run at once, across all runs: several commits'
   runs side by side, and within a run every job whose `needs` have passed. Two pushes of the
   same commit never run at once (they share its note).
 - A job that passed for a commit never runs again for it. `mf merge` queues a
@@ -163,7 +170,7 @@ To run mf as a wicket program instead (a box, its data on a kept volume), see
 
 `deploy/backup.sh` writes one tarball per run to `~/.microforge-backups`
 (newest 14 kept): a git bundle per repo with every ref (branches, CI and
-review notes, Beads' `refs/dolt`), plus `users.toml`, `ci.toml` and the CI
+review notes, Beads' `refs/dolt`), plus `users.toml`, `mf.toml` and the CI
 logs. With `MF_BACKUP_DEST=user@host:dir` it also rsyncs each one off the
 box, and packages (whose files never change) to `MF_BACKUP_DEST/packages/`
 incrementally rather than in every tarball. `deploy/mf-backup.timer` runs it

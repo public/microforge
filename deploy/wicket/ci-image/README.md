@@ -10,8 +10,8 @@ box has no network, so everything it needs is in the image.
 deploy/wicket/ci-image/build.sh /path/to/wicket-clone      # prints microforge/ci:… and its digest
 ```
 
-Then put the digest (`microforge/ci:…@sha256:…`) in `ci.toml` (beside this file; it goes in
-`MF_ROOT/ci.toml`) and in `mf.yaml`'s `zone.images`, and give mf's program `max_children` (one
+Then put the digest (`microforge/ci:…@sha256:…`) in `../mf-spawn.toml` (copied over
+`program/mf.toml` once spawning works) and in `mf.yaml`'s `zone.images`, and give mf's program `max_children` (one
 job at a time: `1` is enough; the installed wicket must know `program.max_children`, wk-ti49a).
 
 **Rebuild** when a lockfile gains a crate (a job fails with cargo's "attempting to make an HTTP

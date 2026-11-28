@@ -38,15 +38,35 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print a complete mf.toml to start from: `host` (CI in bubblewrap on this machine), `box`
+    /// (mf in a wicket box, CI off) or `box-spawn` (mf in a wicket box, CI in child boxes).
+    Example {
+        #[arg(long = "for", value_parser = ["host", "box", "box-spawn"])]
+        kind: String,
+    },
+    /// Check a config file: every field mf serve needs, and nothing it doesn't know.
+    Check {
+        #[arg(long, env = "MF_CONFIG")]
+        config: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
-    /// Run the server (git over HTTP, API, CI worker).
+    /// Run the server (git over HTTP, API, CI worker), as its config file
+    /// (MF_ROOT/mf.toml, or --config) says.
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8470")]
-        listen: String,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
-        /// Also serve HTTPS here, relayed to --listen (which should then be on
-        /// loopback): e.g. 0.0.0.0:443. Needs --tls-cert and --tls-key.
+        /// The config file, if not MF_ROOT/mf.toml.
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+        /// Overrides [serve] listen. On a data root with no mf.toml yet (one
+        /// from before it), mf writes mf.toml once from its ci.toml and this.
+        #[arg(long)]
+        listen: Option<String>,
+        /// Overrides [serve] tls_listen (with --tls-cert and --tls-key).
         #[arg(long, requires_all = ["tls_cert", "tls_key"])]
         tls_listen: Option<String>,
         /// The certificate chain for --tls-listen (PEM).
@@ -55,6 +75,11 @@ enum Cmd {
         /// Its private key (PEM).
         #[arg(long)]
         tls_key: Option<PathBuf>,
+    },
+    /// The server's config file (mf.toml).
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
     },
     /// Manage tokens (on the server's machine).
     Token {
@@ -309,11 +334,9 @@ enum HookCmd {
     Install { path: PathBuf },
 }
 
+/// The data root, from --root or MF_ROOT: never guessed.
 fn default_root(root: Option<PathBuf>) -> Result<config::Root> {
-    let dir = match root {
-        Some(r) => r,
-        None => PathBuf::from(std::env::var("HOME").context("HOME not set")?).join(".microforge"),
-    };
+    let dir = root.context("which data root? give --root or set MF_ROOT")?;
     Ok(config::Root::new(dir))
 }
 
@@ -344,17 +367,55 @@ fn run(cli: Cli) -> Result<i32> {
             .context("no repo: pass -R <repo> or run inside a clone")
     };
     match &cli.cmd {
-        Cmd::Serve { listen, root, tls_listen, tls_cert, tls_key } => {
-            let root = default_root(root.clone())?;
-            root.ensure()?;
-            let forge = Arc::new(forge::Forge::new(root));
-            ci::Settings::load(&forge.root)?; // fail at start on a broken ci.toml
-            ci::spawn_worker(forge.clone());
-            if let (Some(tl), Some(c), Some(k)) = (tls_listen, tls_cert, tls_key) {
-                let backend = std::net::ToSocketAddrs::to_socket_addrs(listen.as_str())?.next().context("--listen: no address")?;
-                tls::serve(tl, tls::config(c, k)?, backend)?;
+        Cmd::Serve { root, config, listen, tls_listen, tls_cert, tls_key } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
             }
-            server::serve(forge, listen)?;
+            root.ensure()?;
+            if !root.config.exists() {
+                match (config, listen) {
+                    (None, Some(l)) => {
+                        config::migrate(&root, l)?;
+                        eprintln!("mf serve: wrote {} from this data root's ci.toml and --listen", root.config.display());
+                    }
+                    _ => bail!("no {}: write one first (mf config example --for host, or --for box)", root.config.display()),
+                }
+            }
+            let file = config::Serve::load(&root.config)?;
+            let listen = listen.clone().unwrap_or(file.listen);
+            let tls = match (tls_listen, tls_cert, tls_key) {
+                (Some(l), Some(c), Some(k)) => Some((l.clone(), c.clone(), k.clone())),
+                _ => match (file.tls_listen, file.tls_cert, file.tls_key) {
+                    (Some(l), Some(c), Some(k)) => Some((l, c, k)),
+                    _ => None,
+                },
+            };
+            let ci = ci::Settings::load(&root)?; // fail at start on a broken [ci]
+            let forge = Arc::new(forge::Forge::new(root));
+            ci::spawn_worker(forge.clone(), ci.jobs);
+            if let Some((tl, c, k)) = tls {
+                let backend = std::net::ToSocketAddrs::to_socket_addrs(listen.as_str())?.next().context("[serve] listen: no address")?;
+                tls::serve(&tl, tls::config(&c, &k)?, backend)?;
+            }
+            server::serve(forge, &listen)?;
+        }
+        Cmd::Config { cmd: ConfigCmd::Example { kind } } => {
+            print!(
+                "{}",
+                match kind.as_str() {
+                    "host" => include_str!("../deploy/mf.toml.example"),
+                    "box" => include_str!("../deploy/wicket/program/mf.toml"),
+                    _ => include_str!("../deploy/wicket/mf-spawn.toml"),
+                }
+            );
+        }
+        Cmd::Config { cmd: ConfigCmd::Check { config } } => {
+            config::Serve::load(config)?;
+            let mut root = config::Root::new(config.parent().unwrap_or(std::path::Path::new(".")));
+            root.config = config.clone();
+            ci::Settings::load(&root)?;
+            println!("{}: ok", config.display());
         }
         Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, root } } => {
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };

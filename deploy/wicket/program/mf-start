@@ -1,14 +1,13 @@
 #!/bin/bash
-# mf's command in its box (mf-7b2.7): its data root on the kept volume, CI off unless ci.toml says
+# mf's command in its box (mf-7b2.7): its data root on the kept volume, CI as its mf.toml says
 # otherwise, its public name asked for only with --public, then mf serve on every interface of the
 # box, port 8470.
 #
 # 1. **Its data root** is /volumes/mf (zone.volumes: persist node, keep). The first run finds it
 #    empty: mf creates what it needs; tokens are made with `mf token add --root /volumes/mf`, or
 #    restored with deploy/restore.sh (README.md).
-# 2. **CI is off** on a data root with no ci.toml: bwrap can't nest in a box, and every token's
-#    pushes would otherwise run as jobs beside the data root. `sandbox = "off"` gives each push an
-#    error verdict saying so (mf-7b2.13 brings CI from inside a box).
+# 2. **Its config** is mf.toml beside this script, shipped and pinned with the program: CI off
+#    until spawning job boxes works (mf-spawn.toml beside deploy/wicket turns it on).
 # 3. **HTTPS only, off the box.** Plain HTTP stays on the box's loopback (127.0.0.1:8470); mf
 #    serves HTTPS on 443 (--tls-listen) with a certificate for home1.local (and mf.prol.etari.at),
 #    made once, self-signed, and kept on the volume so its pin in wicket's egress
@@ -18,9 +17,6 @@
 set -euo pipefail
 export MF_ROOT=/volumes/mf
 mkdir -p "$MF_ROOT"
-if [ ! -e "$MF_ROOT/ci.toml" ]; then
-  printf '# Written by mf-start: no CI in a box until mf-7b2.13.\nsandbox = "off"\n' >"$MF_ROOT/ci.toml"
-fi
 
 public=no
 for a in "$@"; do
@@ -53,5 +49,5 @@ else
   echo "mf-start: no public name asked for (add --public to publish port 443)" >&2
 fi
 
-exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 \
-  --tls-cert "$tls/cert.pem" --tls-key "$tls/key.pem" --root "$MF_ROOT"
+# Everything else mf serve needs is in mf.toml beside this script (the certificate's paths too).
+exec /workspace/mf serve --root "$MF_ROOT" --config /workspace/mf.toml

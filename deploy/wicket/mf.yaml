@@ -29,7 +29,7 @@ zone:
   # No reach: mf needs none to serve. Notifications (notify.toml) and off-box backups
   # (MF_BACKUP_DEST, rsync over SSH) can't leave the box yet (mf-7b2.8, wicket wk-wk561).
   volumes:
-    # Every byte of state: repos, notes, users.toml, ci.toml, logs, packages and the spool. Kept on
+    # Every byte of state: repos, notes, users.toml, the TLS certificate, logs, packages and the spool. Kept on
     # its node with no retention.
     - name: mf-data
       path: /volumes/mf

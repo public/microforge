@@ -1,17 +1,32 @@
-# MF_ROOT/ci.toml on home1: runner profiles for CI jobs. The top level is the
-# `default` profile; a job picks another with `runs-on:` in its workflow.
-# Workflows (in the repo) say what runs; this file (on the server) says what a
-# job gets, so a branch can't widen it.
+# MF_ROOT/mf.toml: the server's config (mf serve reads it; nothing in it has a built-in default).
+# `mf config example --for host` prints this file.
+
+[serve]
+# Where mf serves git and its API. Keep it on loopback when tls_listen serves HTTPS in front.
+listen = "127.0.0.1:8470"
+# tls_listen = "0.0.0.0:443"            # HTTPS, relayed to listen; all three or none
+# tls_cert = "/path/to/cert.pem"
+# tls_key = "/path/to/key.pem"
+
+# [ci]: runner profiles for CI jobs. [ci] itself is the `default` profile; a job picks another
+# with `runs-on:` in its workflow. Workflows (in the repo) say what runs; this file (on the
+# server) says what a job gets, so a branch can't widen it.
+[ci]
 timeout_s = 1800
-# The most CI jobs this server runs at once, across all runs (default 4). A run's
+# The most CI jobs this server runs at once, across all runs. A run's
 # jobs with no `needs` between them run side by side; a job starts once all it
 # needs has passed.
 jobs = 4
-sandbox = "bwrap"
+sandbox = "bwrap"                   # bwrap, wicket, spawn, off, or none (tests only)
+
+# Every job gets these, plus CI=1 and MF_SHA, MF_REF, MF_JOB, MF_BASE, MF_WORK from mf.
+[ci.env]
+PATH = "/usr/local/bin:/usr/bin:/bin"
+HOME = "/tmp"
 
 # runs-on: rust: the stable toolchain and the host's crate cache, read-only.
 # CARGO_HOME is the job's writable /tmp, with the registry mounted inside it.
-[profile.rust]
+[ci.profile.rust]
 ro_binds = [
   "/home/alexs/.rustup/toolchains/stable-x86_64-unknown-linux-gnu",
   "/home/alexs/.cargo/registry:/tmp/cargo/registry",
@@ -24,7 +39,7 @@ env = { PATH = "/home/alexs/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/b
 # sha256 from its CI config) and an npm cache filled from
 # web/session/package-lock.json (npm ci --ignore-scripts), for the console's
 # session view; npm kept offline. Refill the cache when the lockfile changes.
-[profile.wicket]
+[ci.profile.wicket]
 timeout_s = 5400
 ro_binds = [
   "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu",
@@ -50,7 +65,7 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # memory = "2g"
 # [wicket]
 # node = "build1"            # default: wherever wicket places it
-# [profile.rust]
+# [ci.profile.rust]
 # image = "registry.example.com/ci-rust@sha256:..."
 # memory = "8g"
 # cpus = 4
@@ -66,5 +81,5 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # [spawn]
 # gateway = "http://wicket.internal:8081/mcp"   # default
 # feed_port = 8471                              # default; never mf's own port
-# [profile.rust]
+# [ci.profile.rust]
 # image = "microforge/ci-rust@sha256:..."

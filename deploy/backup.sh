@@ -1,6 +1,6 @@
 #!/bin/sh
 # Back up MF_ROOT: one git bundle per repo (every ref: branches, CI and review
-# notes, Beads' refs/dolt, the audit log), plus users.toml, ci.toml, the token
+# notes, Beads' refs/dolt, the audit log), plus users.toml, mf.toml (ci.toml on older roots), the token
 # audit log and the CI logs, in one
 # dated tarball. Keeps the newest $MF_BACKUP_KEEP locally and copies each new
 # one off the box with rsync when MF_BACKUP_DEST (user@host:dir) is set.
@@ -29,7 +29,7 @@ for r in "$ROOT"/repos/*.git; do
     : > "$tmp/$name/repos/$repo.empty"
   fi
 done
-for f in users.toml ci.toml audit.jsonl; do
+for f in users.toml mf.toml ci.toml audit.jsonl; do
   [ -e "$ROOT/$f" ] && cp "$ROOT/$f" "$tmp/$name/"
 done
 [ -d "$ROOT/logs" ] && cp -r "$ROOT/logs" "$tmp/$name/logs"

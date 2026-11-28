@@ -2,7 +2,7 @@
 //!
 //! An Actions-like subset. The workflow comes from the branch under test, so it
 //! only says *what runs*; `runs-on` names a runner profile in the server's
-//! `ci.toml`, which says *what the job gets*. Unknown keys are errors, so a
+//! mf.toml's `[ci]`, which says *what the job gets*. Unknown keys are errors, so a
 //! workflow written for another system (`uses:`, `services:`, ...) fails loudly
 //! instead of half-running.
 //!
