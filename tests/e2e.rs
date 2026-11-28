@@ -1171,3 +1171,68 @@ fn tokens_limited_to_repos_expire_and_can_be_revoked() {
     refused_says(&mf(&s, &late, &["whoami"]), "expired");
     ok(&mf(&s, &owner, &["whoami"]));
 }
+
+#[test]
+fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    // Jobs on this first server are slow: the server is stopped while `slow` runs.
+    let ci = std::fs::read_to_string(root.join("ci.toml")).unwrap();
+    std::fs::write(root.join("ci.toml"), format!("{ci}\n[env]\nSLOW = \"1\"\n")).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "ir"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/ir.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let wf = "jobs:\n  quick:\n    steps: [{run: 'true'}]\n  slow:\n    needs: quick\n    steps:\n      - run: if [ -n \"${SLOW:-}\" ]; then sleep 120; fi\n";
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), wf).unwrap();
+    let branch = "agent/mf-c42-interrupted";
+    ok(&git(&work, &["checkout", "-q", "-B", branch]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "slow"]));
+    ok(&git(&work, &["push", "-q", "origin", branch]));
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+
+    let bare = root.join("repos/ir.git");
+    let note = || -> serde_json::Value {
+        let o = Command::new("git").arg("--git-dir").arg(&bare).args(["notes", "--ref", "refs/notes/ci", "show", &sha]).output().unwrap();
+        serde_json::from_slice(&o.stdout).unwrap_or(serde_json::Value::Null)
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while note()["jobs"][1]["status"] != "running" {
+        assert!(Instant::now() < deadline, "slow never started: {}", note());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(s); // killed mid-job, as a restart does
+
+    // Before restarting: the note still says running, and nothing would rerun it.
+    assert_eq!(note()["status"], "running");
+    let s = start(&root); // ci.toml without SLOW: jobs are quick now
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while note()["status"] == "running" {
+        assert!(Instant::now() < deadline, "the restarted server left it running: {}", note());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let n = note();
+    assert_eq!(n["status"], "error", "{n}");
+    assert!(n["summary"].as_str().unwrap().contains("interrupted"), "{n}");
+    assert_eq!(n["jobs"][0]["status"], "pass", "{n}");
+    assert_eq!(n["jobs"][1]["status"], "error", "{n}");
+    let st = ok(&mf(&s, &agent, &["-R", "ir", "ci", "status", branch]));
+    assert!(st.contains("interrupted"), "{st}");
+
+    // mf ci run queues it again; the job that passed is kept, the other reruns.
+    let r = json(&mf(&s, &agent, &["-R", "ir", "ci", "run", branch, "--json"]));
+    assert_eq!(r["queued"], true, "{r}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while note()["run"] == n["run"] {
+        assert!(Instant::now() < deadline, "the rerun never started: {}", note());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let v = json(&mf(&s, &agent, &["-R", "ir", "ci", "wait", branch, "--timeout", "60", "--json"]));
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+    assert_eq!(v["ci"]["jobs"][1]["status"], "pass", "{v}");
+}

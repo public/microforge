@@ -145,6 +145,15 @@ pub fn note_show(repo: &Path, notes_ref: &str, sha: &str) -> Result<Option<Strin
     }
 }
 
+/// Every commit with a note under `notes_ref`.
+pub fn note_list(repo: &Path, notes_ref: &str) -> Result<Vec<String>> {
+    let out = git(repo).args(["notes", "--ref", notes_ref, "list"]).stderr(Stdio::null()).output()?;
+    if !out.status.success() {
+        return Ok(vec![]); // no notes yet
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().nth(1)).map(str::to_string).collect())
+}
+
 pub fn note_write(repo: &Path, notes_ref: &str, sha: &str, body: &str) -> Result<()> {
     let mut child = git(repo)
         .args(["notes", "--ref", notes_ref, "add", "-f", "-F", "-", sha])

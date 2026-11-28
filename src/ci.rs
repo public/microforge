@@ -156,6 +156,9 @@ impl Settings {
 
 pub fn spawn_worker(forge: Arc<Forge>) {
     std::thread::spawn(move || {
+        if let Err(e) = interrupted(&forge) {
+            eprintln!("mf ci: marking interrupted runs: {e:#}");
+        }
         loop {
             if let Err(e) = drain(&forge) {
                 eprintln!("mf ci: {e:#}");
@@ -163,6 +166,41 @@ pub fn spawn_worker(forge: Arc<Forge>) {
             std::thread::sleep(Duration::from_millis(300));
         }
     });
+}
+
+/// What a run the server stopped mid-way says, once the next server finds it.
+pub const INTERRUPTED: &str = "interrupted: the server stopped during this run (mf ci run reruns it)";
+
+/// At startup, before the worker takes a job: a note still `queued` or
+/// `running` belongs to a run the previous server never finished (it was
+/// stopped or restarted mid-job), since one worker runs one run at a time and
+/// this one hasn't started. Each such note becomes an `error`, its unfinished
+/// jobs too, so the gate says why and `mf ci run` may queue it again. Jobs
+/// that passed stay passed. Returns how many notes it marked.
+pub fn interrupted(forge: &Forge) -> Result<usize> {
+    let mut n = 0;
+    for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
+        let repo = forge.repo(&name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        for sha in git::note_list(&repo, crate::forge::CI_NOTES)? {
+            let Ok(Some(mut note)) = forge.ci_note(&repo, &sha) else { continue };
+            if note.status != "queued" && note.status != "running" {
+                continue;
+            }
+            for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
+                j.summary = Some(match j.status.as_str() {
+                    "running" => INTERRUPTED.into(),
+                    _ => "not run: the server stopped during this run".into(),
+                });
+                j.status = "error".into();
+            }
+            note.status = "error".into();
+            note.summary = Some(INTERRUPTED.into());
+            forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            eprintln!("mf ci: {name}@{}: run {} was interrupted; marked error", &sha[..12.min(sha.len())], note.run);
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 fn drain(forge: &Forge) -> Result<()> {
