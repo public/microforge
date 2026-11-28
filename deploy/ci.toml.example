@@ -48,3 +48,17 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # image = "registry.example.com/ci-rust@sha256:..."
 # memory = "8g"
 # cpus = 4
+
+# mf itself in a wicket box (mf-7b2.13): each job in a child box that mf starts
+# through its box's gateway (wicket's spawn tool; mf's manifest needs
+# program.max_children). The child has no reach; it links back to mf's job feed
+# port for its checkout and streams its log there. As with "wicket", each
+# profile names an image with its tools.
+#
+# sandbox = "spawn"
+# memory = "2g"
+# [spawn]
+# gateway = "http://wicket.internal:8081/mcp"   # default
+# feed_port = 8471                              # default; never mf's own port
+# [profile.rust]
+# image = "microforge/ci-rust@sha256:..."

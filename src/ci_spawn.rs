@@ -1,0 +1,422 @@
+//! `sandbox = "spawn"`: CI jobs for an mf that itself runs in a wicket box
+//! (mf-7b2.13). mf can't run `wicket run` there, so it starts each job's box
+//! through its box's gateway (`spawn`, kind program: wicket's
+//! `program.max_children`), in a zone with no reach and no credentials.
+//!
+//! A spawned child starts with an empty /workspace and none of its parent's
+//! volumes, so the job comes to it over a link: mf serves a *job feed* on its
+//! own port (`feed_port`, never mf's forge port), and the child's bootstrap
+//! links to its parent (`connect`, box "parent"), fetches its payload (checkout,
+//! script, prelude) by a per-job secret, runs it, streams its output back as it
+//! goes and posts its exit status. mf writes the verdict, as with every other
+//! executor. The child's `run_finished` message tells mf when a box ended
+//! without posting a status (out of memory, its timeout).
+//!
+//! What a job can reach: the parent's ports over a link, where the feed serves
+//! only the current job's secret, and mf's forge port answers only `/healthz`
+//! without a token. It holds no token: nothing it is given carries one.
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// How mf reaches its gateway and where it serves the job feed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnRunner {
+    /// The box's gateway (MCP over HTTP).
+    pub gateway: String,
+    /// The port the job feed listens on, in mf's box.
+    pub feed_port: u16,
+}
+
+pub const DEFAULT_GATEWAY: &str = "http://wicket.internal:8081/mcp";
+pub const DEFAULT_FEED_PORT: u16 = 8471;
+
+/// How a job in a child box ended, as mf saw it.
+#[derive(Debug, PartialEq)]
+pub enum Ended {
+    /// The job posted its exit status.
+    Exited(i32),
+    /// Its box ended without posting one (out of memory, killed, its timeout):
+    /// what wicket said of it.
+    Box(String),
+    /// Neither came before the deadline.
+    TimedOut,
+}
+
+/// The child's bootstrap: `bash -c BOOT mf-ci <gateway> <port> <secret> <dir>`.
+/// Links to its parent's feed, fetches and unpacks its payload into <dir>,
+/// runs `<dir>/run.sh` with its output streamed back, then posts the status.
+pub const BOOT: &str = r#"set -u
+gw=$1 port=$2 secret=$3 dir=$4
+say() { echo "mf-ci: $*" >&2; }
+ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connect","arguments":{"box":"parent","port":'"$port"'}}}'
+out=$(curl -sS --max-time 150 --noproxy '*' -H 'content-type: application/json' \
+      -H 'accept: application/json, text/event-stream' --data "$ask" "$gw" 2>&1) || { say "connect: $out"; exit 97; }
+addr=$(printf '%s' "$out" | grep -Eo '[A-Za-z0-9.-]+\.wicket\.internal:[0-9]+|127\.0\.0\.1:[0-9]+' | head -1)
+[ -n "$addr" ] || { say "connect gave no address: $out"; exit 97; }
+u=http://$addr/job/$secret
+mkdir -p "$dir"
+for i in $(seq 60); do
+  curl -sSf --noproxy '*' -o "$dir/.payload.tar" "$u/payload" 2>/dev/null && break
+  sleep 1
+done
+tar -xf "$dir/.payload.tar" -C "$dir" || { say "no payload from $u"; exit 97; }
+rm -f "$dir/.payload.tar"
+export MF_BOX=$dir
+bash "$dir/run.sh" 2>&1 | curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log"
+code=${PIPESTATUS[0]}
+curl -sS --noproxy '*' --data "$code" "$u/exit"
+exit "$code"
+"#;
+
+/// The current job, as the feed knows it.
+struct Slot {
+    secret: String,
+    payload: Arc<Vec<u8>>,
+    log: Arc<Mutex<File>>,
+    exit: Option<i32>,
+}
+
+/// The job feed: one job at a time (mf's CI worker runs jobs one after another).
+pub struct Feed {
+    pub port: u16,
+    slot: Arc<Mutex<Option<Slot>>>,
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+impl Feed {
+    /// Listens on every interface of the box: a link arrives at the box's own
+    /// address, not at its loopback.
+    pub fn start(port: u16) -> Result<Feed> {
+        let server = tiny_http::Server::http(("0.0.0.0", port)).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e}"))?;
+        let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
+        let slot: Arc<Mutex<Option<Slot>>> = Arc::new(Mutex::new(None));
+        let s = slot.clone();
+        let server = Arc::new(server);
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let s = s.clone();
+                std::thread::spawn(move || serve(&s, req));
+            }
+        });
+        Ok(Feed { port, slot })
+    }
+
+    /// The process's feed, started on first use.
+    pub fn shared(port: u16) -> Result<&'static Feed> {
+        static FEED: OnceLock<std::result::Result<Feed, String>> = OnceLock::new();
+        let f = FEED.get_or_init(|| Feed::start(port).map_err(|e| format!("{e:#}")));
+        match f {
+            Ok(f) if f.port == port || port == 0 => Ok(f),
+            Ok(f) => bail!("the job feed is on port {}, not {port}: restart mf after changing feed_port", f.port),
+            Err(e) => bail!("{e}"),
+        }
+    }
+
+    fn exit(&self) -> Option<i32> {
+        self.slot.lock().unwrap().as_ref().and_then(|s| s.exit)
+    }
+}
+
+fn serve(slot: &Mutex<Option<Slot>>, mut req: tiny_http::Request) {
+    let url = req.url().to_string();
+    let parts: Vec<&str> = url.trim_start_matches('/').split('/').collect();
+    let not_found = || tiny_http::Response::from_string("not found\n").with_status_code(404);
+    let (secret, what) = match parts.as_slice() {
+        ["job", s, w] => (s.to_string(), w.to_string()),
+        _ => {
+            let _ = req.respond(not_found());
+            return;
+        }
+    };
+    let found = {
+        let g = slot.lock().unwrap();
+        g.as_ref().filter(|s| same(&s.secret, &secret)).map(|s| (s.payload.clone(), s.log.clone()))
+    };
+    let Some((payload, log)) = found else {
+        let _ = req.respond(not_found());
+        return;
+    };
+    match what.as_str() {
+        "payload" => {
+            let _ = req.respond(tiny_http::Response::from_data(payload.as_slice().to_vec()));
+        }
+        "log" => {
+            let mut buf = [0u8; 16 * 1024];
+            let r = req.as_reader();
+            loop {
+                match std::io::Read::read(r, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut f = log.lock().unwrap();
+                        let _ = f.write_all(&buf[..n]);
+                        let _ = f.flush();
+                    }
+                }
+            }
+            let _ = req.respond(tiny_http::Response::from_string("ok\n"));
+        }
+        "exit" => {
+            let mut body = String::new();
+            let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
+            let code = body.trim().parse::<i32>().ok();
+            if let Some(s) = slot.lock().unwrap().as_mut().filter(|s| same(&s.secret, &secret)) {
+                s.exit = s.exit.or(code);
+            }
+            let _ = req.respond(tiny_http::Response::from_string("ok\n"));
+        }
+        _ => {
+            let _ = req.respond(not_found());
+        }
+    }
+}
+
+/// One tools/call on the gateway: the text of its answer, or an error with it.
+pub fn call(gateway: &str, tool: &str, args: Value, timeout: Duration) -> Result<String> {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let agent = ureq::AgentBuilder::new().timeout(timeout).try_proxy_from_env(false).build();
+    let resp = agent
+        .post(gateway)
+        .set("content-type", "application/json")
+        .set("accept", "application/json, text/event-stream")
+        .send_string(&body.to_string());
+    let text = match resp {
+        Ok(r) => r.into_string()?,
+        Err(ureq::Error::Status(code, r)) => bail!("gateway {tool}: HTTP {code}: {}", r.into_string().unwrap_or_default()),
+        Err(e) => return Err(e).with_context(|| format!("gateway {tool} ({gateway})")),
+    };
+    // A JSON answer, or a server-sent event stream whose last data line is it.
+    let json_text = if text.trim_start().starts_with('{') {
+        text.clone()
+    } else {
+        text.lines().filter_map(|l| l.strip_prefix("data:")).next_back().map(|s| s.trim().to_string()).unwrap_or_default()
+    };
+    let v: Value = serde_json::from_str(&json_text).with_context(|| format!("gateway {tool}: not JSON: {text}"))?;
+    if let Some(e) = v.get("error") {
+        bail!("gateway {tool}: {e}");
+    }
+    let r = &v["result"];
+    let said: String = r["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+    if r["isError"].as_bool() == Some(true) {
+        bail!("gateway {tool}: {said}");
+    }
+    Ok(said)
+}
+
+fn first_run_id(s: &str) -> Option<String> {
+    let i = s.find("run_")?;
+    let id: String = s[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    (id.len() > 4).then_some(id)
+}
+
+fn secret() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+/// The child box's spec, as `spawn` takes it.
+pub struct Child<'a> {
+    pub name: &'a str,
+    pub image: Option<&'a str>,
+    pub memory: &'a str,
+    pub cpus: u32,
+}
+
+/// How long past the job's timeout mf waits for its box to start, fetch and stop.
+pub const GRACE: Duration = Duration::from_secs(120);
+
+/// Runs one job in a child box: `boxdir` (its checkout, job.sh and run.sh) is
+/// its payload, `log` gets its output. The child's zone has no reach and its
+/// timeout is the job's plus time to fetch its payload.
+pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File, timeout: Duration) -> Result<Ended> {
+    let out = Command::new("tar").arg("-C").arg(boxdir).args(["-cf", "-", "."]).output().context("packing the job")?;
+    if !out.status.success() {
+        bail!("packing the job: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let log = Arc::new(Mutex::new(log));
+    let secret = secret();
+    *feed.slot.lock().unwrap() = Some(Slot { secret: secret.clone(), payload: Arc::new(out.stdout), log: log.clone(), exit: None });
+    let ended = run_child(r, feed, child, &secret, &log, timeout);
+    *feed.slot.lock().unwrap() = None;
+    ended
+}
+
+fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
+    let box_timeout = timeout + Duration::from_secs(60);
+    let mut args = json!({
+        "name": child.name,
+        "kind": "program",
+        "command": ["bash", "-c", BOOT, "mf-ci", r.gateway, feed.port.to_string(), secret, "/workspace"],
+        "zone": { "limits": { "memory": child.memory, "cpus": child.cpus, "timeout": format!("{}s", box_timeout.as_secs()) } },
+    });
+    if let Some(i) = child.image {
+        args["image"] = i.into();
+    }
+    let said = call(&r.gateway, "spawn", args, Duration::from_secs(60)).context("starting the job's box")?;
+    let run = first_run_id(&said);
+    {
+        let mut f = log.lock().unwrap();
+        let _ = writeln!(f, "microforge: job box {}", run.as_deref().unwrap_or("(no run id in the answer)"));
+    }
+    let deadline = Instant::now() + timeout + GRACE;
+    let mut ended_at: Option<(Instant, String)> = None;
+    loop {
+        if let Some(c) = feed.exit() {
+            return Ok(Ended::Exited(c));
+        }
+        if let Some((at, why)) = &ended_at {
+            // Its status may still be on its way after the box's end is known.
+            if at.elapsed() > Duration::from_secs(5) {
+                return Ok(Ended::Box(why.clone()));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(Ended::TimedOut);
+        }
+        if ended_at.is_none() {
+            match call(&r.gateway, "await_message", json!({ "timeout_seconds": 2 }), Duration::from_secs(15)) {
+                Ok(m) if m.contains("run_finished") && run.as_deref().is_none_or(|id| m.contains(id)) => {
+                    ended_at = Some((Instant::now(), m.chars().take(600).collect()));
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_secs(2)),
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A stand-in gateway: `spawn` runs the bootstrap here as a process,
+    /// `connect` answers with the feed's loopback address, and `await_message`
+    /// reports the child's end once its process has exited.
+    fn mock_gateway(feed_port: u16, dir: std::path::PathBuf, post_status: bool) -> (String, Arc<AtomicBool>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        assert_eq!(&cmd[..3], ["bash", "-c", BOOT]);
+                        assert!(v["params"]["arguments"]["zone"].get("reach").is_none(), "a job's zone has no reach");
+                        let mut args = cmd[3..].to_vec();
+                        args[4] = dir.display().to_string();
+                        let mut boot = BOOT.to_string();
+                        if !post_status {
+                            boot = boot.replace("curl -sS --noproxy '*' --data \"$code\"", "true");
+                        }
+                        let d = d.clone();
+                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&args).spawn().unwrap();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                            d.store(true, Ordering::SeqCst);
+                        });
+                        "started run_01testchild".to_string()
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        if d.load(Ordering::SeqCst) { r#"{"kind":"run_finished","run":"run_01testchild","status":"failed","cause":"oom"}"#.into() } else { "no message".into() }
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).unwrap();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), done)
+    }
+
+    fn job_dir(script: &str) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("work")).unwrap();
+        std::fs::write(t.path().join("work/file.txt"), "from the checkout\n").unwrap();
+        std::fs::write(t.path().join("run.sh"), format!("cd \"$MF_BOX/work\"\n{script}\n")).unwrap();
+        t
+    }
+
+    fn go(script: &str, post_status: bool) -> (Ended, String) {
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir(script);
+        let childdir = tempfile::tempdir().unwrap();
+        let (gw, _) = mock_gateway(feed.port, childdir.path().to_path_buf(), post_status);
+        let logdir = tempfile::tempdir().unwrap();
+        let logp = logdir.path().join("log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1 };
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20)).unwrap();
+        (ended, std::fs::read_to_string(&logp).unwrap())
+    }
+
+    #[test]
+    fn a_job_runs_in_its_child_and_its_output_and_status_come_back() {
+        let (ended, log) = go("cat file.txt; echo to-stderr >&2; exit 3", true);
+        assert_eq!(ended, Ended::Exited(3));
+        assert!(log.contains("job box run_01testchild"), "{log}");
+        assert!(log.contains("from the checkout"), "{log}");
+        assert!(log.contains("to-stderr"), "{log}");
+    }
+
+    #[test]
+    fn a_passing_job_exits_zero() {
+        let (ended, _) = go("true", true);
+        assert_eq!(ended, Ended::Exited(0));
+    }
+
+    #[test]
+    fn a_box_that_ends_without_a_status_is_its_boxs_end() {
+        let (ended, log) = go("echo partial", false);
+        match ended {
+            Ended::Box(why) => assert!(why.contains("oom"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(log.contains("partial"), "{log}");
+    }
+
+    #[test]
+    fn the_feed_serves_only_the_current_jobs_secret() {
+        let feed = Feed::start(0).unwrap();
+        let logdir = tempfile::tempdir().unwrap();
+        *feed.slot.lock().unwrap() = Some(Slot {
+            secret: "s3cret".into(),
+            payload: Arc::new(b"payload".to_vec()),
+            log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            exit: None,
+        });
+        let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
+        assert_eq!(get("/job/s3cret/payload").unwrap().into_string().unwrap(), "payload");
+        assert!(matches!(get("/job/wrong/payload"), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(get("/job/s3cre/payload"), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(get("/"), Err(ureq::Error::Status(404, _))));
+        *feed.slot.lock().unwrap() = None;
+        assert!(matches!(get("/job/s3cret/payload"), Err(ureq::Error::Status(404, _))));
+    }
+
+    #[test]
+    fn run_ids_are_read_from_spawns_answer() {
+        assert_eq!(first_run_id("started program mf-ci-x: run run_01m8abc, zone z").as_deref(), Some("run_01m8abc"));
+        assert_eq!(first_run_id("no id"), None);
+    }
+}
