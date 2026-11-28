@@ -520,6 +520,46 @@ fn review_requests_need_green_ci() {
 }
 
 #[test]
+fn tokens_are_minted_over_the_api_no_wider_than_the_minting_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "wicket"]));
+    ok(&mf(&s, &owner, &["repo", "create", "microforge"]));
+    // mf token add with no --root mints over the API: the token alone on stdout, for a pipe.
+    let o = mf(&s, &owner, &["token", "add", "--agent", "builder", "--repos", "wicket", "--expires", "2d"]);
+    let scoped = ok(&o).trim().to_string();
+    assert!(scoped.starts_with("mf_") && !scoped.contains(' '), "{scoped}");
+    let v = json(&mf(&s, &scoped, &["whoami", "--json"]));
+    assert_eq!((v["user"].as_str(), v["agent"].as_str()), (Some("alex"), Some("builder")), "{v}");
+    assert!(v["expires"].as_str().is_some(), "{v}");
+    // It reaches its repo and no other.
+    ok(&mf(&s, &scoped, &["queue", "-R", "wicket"]));
+    refused(&mf(&s, &scoped, &["queue", "-R", "microforge"]), "a repo outside the scoped token's");
+    // It mints nothing wider than itself: other repos, a later or no expiry, another person, no agent.
+    refused_says(&mf(&s, &scoped, &["token", "add", "--agent", "x", "--repos", "microforge", "--expires", "1h"]), "may not use the repo");
+    refused_says(&mf(&s, &scoped, &["token", "add", "--agent", "x", "--expires", "30d"]), "must expire by then");
+    refused_says(&mf(&s, &scoped, &["token", "add", "--agent", "x", "--expires", "never"]), "never does");
+    refused_says(&mf(&s, &scoped, &["token", "add", "--user", "bob", "--agent", "x", "--expires", "1h"]), "only for alex");
+    refused_says(&mf(&s, &owner, &["token", "add", "--expires", "1h"]), "--agent");
+    // Narrower is fine, and inherits its repos.
+    let narrower = ok(&mf(&s, &scoped, &["token", "add", "--agent", "helper", "--expires", "1h"])).trim().to_string();
+    let v = json(&mf(&s, &narrower, &["whoami", "--json"]));
+    assert_eq!(v["repos"], serde_json::json!(["wicket"]), "{v}");
+    // List shows this person's tokens, with no secrets; revoke removes one, which then stops working.
+    let listed = ok(&mf(&s, &owner, &["token", "list"]));
+    assert!(listed.contains("builder for alex") && listed.contains("helper for alex") && !listed.contains(&narrower), "{listed}");
+    let id = &json(&mf(&s, &owner, &["token", "list", "--json"])).as_array().unwrap().iter().find(|t| t["agent"] == "helper").unwrap()["id"].as_str().unwrap().to_string();
+    ok(&mf(&s, &scoped, &["token", "revoke", id]));
+    refused(&mf(&s, &narrower, &["whoami"]), "a revoked token");
+    // The token log names who minted and revoked over the API, and still verifies.
+    let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
+    assert!(log.contains("\"via\":\"api\"") && log.contains("token_revoke"), "{log}");
+    ok(&Command::new(MF).args(["audit", "verify", "--file"]).arg(root.join("audit.jsonl")).output().unwrap());
+}
+
+#[test]
 fn whoami_names_the_person_and_role() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

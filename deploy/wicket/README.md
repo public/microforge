@@ -53,8 +53,9 @@ The installation needs `names.public` in its settings (as for examples/forgejo).
 
 **Its data.** A fresh volume is an empty data root. To move an existing forge in, restore a backup
 into the volume before the first serving run (`deploy/restore.sh <tarball> /volumes/mf` in a
-one-off box with the volume, or on the node's volume path), then make the owner's and agents'
-tokens there as before (`mf token add --root /volumes/mf ...`).
+one-off box with the volume, or on the node's volume path), then mint agents' tokens over mf's API
+from any machine with a token (`mf token add --agent <name> --repos <r> --expires 30d`: no
+wider than the token that mints it), and pipe one into wicket's vault for a box to have injected.
 
 ## Keep it running, deploy main
 
@@ -85,7 +86,8 @@ A restart stops a CI run in flight; mf marks it interrupted when it comes back (
   `sandbox = "bwrap"` can't nest in a box, and `sandbox = "wicket"` runs `wicket run` on the host.
   From inside a box, mf needs an executor that starts each job's box through the gateway's `spawn`
   tool (mf-7b2.13, with wicket wk-ti49a's `program.max_children`).
-- **Reach mf from agents with a token they never hold.** wicket injects credentials only over
-  HTTPS to an outside host; see mf-7b2.12.
+- **Reach mf from agents with a token they never hold.** Done: a box whose zone reaches
+  `home1.local` and injects `Authorization: Basic {basic:mf}` from a vault secret (an agent token
+  minted over the API, mf-0sm) clones and pushes through egress, pinned to mf's certificate.
 - **Notify off the box.** Its zone reaches only B2's S3 endpoint (for backups, `[backup]` in
   program/mf.toml): `notify.toml`'s command can't leave it (wicket wk-wk561).

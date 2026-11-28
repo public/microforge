@@ -223,6 +223,9 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
     use Method::*;
     Ok(match (method, segs.as_slice()) {
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
+        (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, p, body)?),
+        (Get, ["api", "tokens"]) => json_resp(200, &crate::token_api::list(&forge.root, p)?),
+        (Delete, ["api", "tokens", id]) => json_resp(200, &crate::token_api::revoke(&forge.root, p, id)?),
         (Get, ["api", "queue"]) => {
             let only = query_param(query, "repo");
             if let Some(r) = only.as_deref().filter(|r| !p.may_use(r)) {

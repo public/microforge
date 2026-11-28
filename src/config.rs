@@ -334,6 +334,7 @@ impl Root {
 
     /// Mint a token, store only its hash, and return the token itself once.
     pub fn add_token(&self, user: &str, role: Role, opts: &NewToken) -> Result<String> {
+        let _held = TOKENS.lock().unwrap_or_else(|e| e.into_inner());
         let agent = opts.agent.as_deref();
         let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
         if !name_ok(user) {
@@ -371,6 +372,7 @@ impl Root {
     /// Remove the one token whose id starts with `prefix` (at least 8 hex
     /// digits), and return it.
     pub fn revoke_token(&self, prefix: &str) -> Result<TokenEntry> {
+        let _held = TOKENS.lock().unwrap_or_else(|e| e.into_inner());
         if prefix.len() < 8 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("a token id is at least 8 hex digits (mf token list shows them)");
         }
@@ -387,6 +389,10 @@ impl Root {
         Ok(gone)
     }
 }
+
+/// users.toml is read, changed and written whole: one change at a time in this process
+/// (the API can mint two at once).
+static TOKENS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn write_private(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;

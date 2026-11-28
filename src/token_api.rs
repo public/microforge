@@ -1,0 +1,158 @@
+//! Tokens over mf's API (mf-0sm), for an mf whose data root a person can't
+//! reach (mf in a wicket box): `POST /api/tokens` mints, `GET /api/tokens`
+//! lists, `DELETE /api/tokens/<id>` revokes.
+//!
+//! A token mints only a token no wider than itself, so holding one never
+//! leads to a lasting or broader one:
+//! - for the same person, and always for a named agent;
+//! - the same repos or fewer (one limited to some repos mints only within them);
+//! - expiring no later than itself (a token that never expires may mint one
+//!   that never expires; any other must give a time).
+//!
+//! It lists and revokes only its own person's tokens. Every change goes in the
+//! token log (`audit.jsonl`), naming the token that made it.
+
+use crate::config::{self, NewToken, Principal, Role, Root};
+use crate::forge::Error;
+use serde_json::{Value, json};
+
+fn bad(s: impl Into<String>) -> Error {
+    Error::BadRequest(s.into())
+}
+
+/// The new token's limits, as `body` asks and `p` allows.
+pub fn limits(p: &Principal, body: &Value, now: chrono::DateTime<chrono::Utc>) -> Result<NewToken, Error> {
+    let agent = body.get("agent").and_then(Value::as_str).ok_or_else(|| bad("an agent name is required: a token minted over the API is an agent's"))?;
+    if let Some(u) = body.get("user").and_then(Value::as_str) {
+        if u != p.user {
+            return Err(Error::Forbidden(format!("this token mints only for {}, not {u}", p.user)));
+        }
+    }
+    let repos: Option<Vec<String>> = match body.get("repos") {
+        None | Some(Value::Null) => p.repos.clone(),
+        Some(Value::Array(a)) if !a.is_empty() => {
+            let want: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad("repos are names"))).collect::<Result<_, _>>()?;
+            if let Some(mine) = &p.repos {
+                if let Some(r) = want.iter().find(|r| !mine.contains(r)) {
+                    return Err(Error::Forbidden(format!("this token may not use the repo {r:?}, so it can't mint one that does")));
+                }
+            }
+            Some(want)
+        }
+        Some(_) => return Err(bad("repos is a non-empty list of repo names, or absent for the minting token's own")),
+    };
+    let asked = body.get("expires").and_then(Value::as_str).ok_or_else(|| bad("expires is required: 30d, 12h, an RFC 3339 time, or never"))?;
+    let expires = config::parse_expiry(asked, now).map_err(|e| bad(format!("{e:#}")))?;
+    let mine = match &p.expires {
+        None => None,
+        Some(e) => Some(chrono::DateTime::parse_from_rfc3339(e).map_err(|e| Error::Internal(e.into()))?.with_timezone(&chrono::Utc)),
+    };
+    match (expires, mine) {
+        (None, Some(m)) => return Err(Error::Forbidden(format!("this token expires at {}, so it can't mint one that never does", m.to_rfc3339()))),
+        (Some(t), Some(m)) if t > m => {
+            return Err(Error::Forbidden(format!("this token expires at {}; a token it mints must expire by then", m.to_rfc3339())));
+        }
+        (Some(t), _) if t <= now => return Err(bad("that expiry is already past")),
+        _ => {}
+    }
+    Ok(NewToken { agent: Some(agent.to_string()), repos, expires })
+}
+
+fn details(id: &str, user: &str, o: &NewToken, by: &Principal) -> Value {
+    json!({
+        "token": id, "user": user, "role": Role::Agent.to_string(), "agent": o.agent, "repos": o.repos,
+        "expires": o.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "via": "api", "by": by.actor(),
+    })
+}
+
+/// `POST /api/tokens`: the new token, once, with its id and limits.
+pub fn mint(root: &Root, p: &Principal, body: &Value) -> Result<Value, Error> {
+    let o = limits(p, body, chrono::Utc::now())?;
+    let token = root.add_token(&p.user, Role::Agent, &o).map_err(|e| bad(format!("{e:#}")))?;
+    let id = config::hash_token(&token)[..12].to_string();
+    crate::audit::append_file(&root.audit_path(), &p.actor(), "token_add", details(&id, &p.user, &o, p))?;
+    Ok(json!({
+        "token": token, "id": id, "user": p.user, "agent": o.agent, "repos": o.repos,
+        "expires": o.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    }))
+}
+
+/// `GET /api/tokens`: this person's tokens, no secrets.
+pub fn list(root: &Root, p: &Principal) -> Result<Value, Error> {
+    let now = chrono::Utc::now();
+    let users = root.users()?;
+    let v: Vec<Value> = users
+        .tokens
+        .iter()
+        .filter(|t| t.user == p.user)
+        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now) }))
+        .collect();
+    Ok(json!(v))
+}
+
+/// `DELETE /api/tokens/<id>`: one of this person's tokens (this one too).
+pub fn revoke(root: &Root, p: &Principal, id: &str) -> Result<Value, Error> {
+    let users = root.users()?;
+    let id = id.to_ascii_lowercase();
+    let theirs = users.tokens.iter().filter(|t| t.sha256.starts_with(&id)).all(|t| t.user == p.user);
+    if !theirs {
+        return Err(Error::Forbidden(format!("{id} is not one of {}'s tokens", p.user)));
+    }
+    let gone = root.revoke_token(&id).map_err(|e| bad(format!("{e:#}")))?;
+    let d = json!({ "token": gone.id(), "user": gone.user, "role": gone.role.to_string(), "agent": gone.agent, "via": "api", "by": p.actor() });
+    crate::audit::append_file(&root.audit_path(), &p.actor(), "token_revoke", d)?;
+    Ok(json!({ "revoked": gone.id(), "user": gone.user, "agent": gone.agent }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn who(repos: Option<Vec<&str>>, expires: Option<&str>) -> Principal {
+        Principal {
+            user: "alex".into(),
+            role: Role::Agent,
+            agent: Some("lead".into()),
+            repos: repos.map(|r| r.into_iter().map(String::from).collect()),
+            expires: expires.map(String::from),
+        }
+    }
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00Z").unwrap().with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn an_unlimited_token_mints_an_agent_token_within_what_it_asks() {
+        let o = limits(&who(None, None), &json!({ "agent": "a1", "repos": ["wicket"], "expires": "30d" }), now()).unwrap();
+        assert_eq!(o.agent.as_deref(), Some("a1"));
+        assert_eq!(o.repos, Some(vec!["wicket".to_string()]));
+        assert_eq!(o.expires.unwrap().to_rfc3339(), "2026-12-28T12:00:00+00:00");
+        assert!(limits(&who(None, None), &json!({ "agent": "a1", "expires": "never" }), now()).unwrap().expires.is_none());
+    }
+
+    #[test]
+    fn a_token_never_mints_a_wider_one() {
+        let e = |p: Principal, b: Value| format!("{:?}", limits(&p, &b, now()).unwrap_err());
+        // An agent name is required.
+        assert!(e(who(None, None), json!({ "expires": "1d" })).contains("agent name is required"));
+        // Another person.
+        assert!(e(who(None, None), json!({ "agent": "a", "user": "bob", "expires": "1d" })).contains("only for alex"));
+        // Repos outside its own.
+        assert!(e(who(Some(vec!["wicket"]), None), json!({ "agent": "a", "repos": ["microforge"], "expires": "1d" })).contains("may not use the repo"));
+        // Later than its own expiry, or never.
+        let p = || who(None, Some("2026-12-01T00:00:00Z"));
+        assert!(e(p(), json!({ "agent": "a", "expires": "30d" })).contains("must expire by then"));
+        assert!(e(p(), json!({ "agent": "a", "expires": "never" })).contains("never does"));
+        // An expiry is always given.
+        assert!(e(who(None, None), json!({ "agent": "a" })).contains("expires is required"));
+    }
+
+    #[test]
+    fn a_limited_token_passes_its_limits_on() {
+        let o = limits(&who(Some(vec!["wicket"]), Some("2026-12-01T00:00:00Z")), &json!({ "agent": "a", "expires": "1d" }), now()).unwrap();
+        assert_eq!(o.repos, Some(vec!["wicket".to_string()]), "absent repos: the minting token's own");
+        assert_eq!(o.expires.unwrap().to_rfc3339(), "2026-11-29T12:00:00+00:00");
+    }
+}

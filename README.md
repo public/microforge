@@ -8,12 +8,23 @@ HTTP, gates `main`, and runs CI. Design in [DESIGN.md](DESIGN.md).
 ```sh
 cargo build --release
 MF=target/release/mf
-$MF token add --user alex                  # prints a token once; every token may do everything
-$MF token add --user alex --agent claude   # records name claude, acting for alex
-$MF token add --user alex --repos wicket --expires 7d   # one repo, a week
-$MF token list                             # ids, people, repos, expiry; never the tokens
-$MF token revoke 3f2a9c01                  # by id; ends it at once
-$MF serve --listen 127.0.0.1:8470          # data in ~/.microforge
+$MF token add --root ~/.microforge --user alex   # prints a token once; every token may do everything
+$MF token add --root ~/.microforge --user alex --agent claude   # records name claude, acting for alex
+$MF token add --root ~/.microforge --user alex --repos wicket --expires 7d   # one repo, a week
+$MF token list --root ~/.microforge        # ids, people, repos, expiry; never the tokens
+$MF token revoke --root ~/.microforge 3f2a9c01   # by id; ends it at once
+$MF serve --root ~/.microforge             # as its mf.toml says
+```
+
+Without `--root`, `mf token add/list/revoke` ask the server (`MF_URL`, `MF_TOKEN`), for a
+server whose data root you can't reach (mf in a wicket box). A token mints only an agent's token,
+for its own person, no wider than itself: the same repos or fewer, expiring no later.
+
+```sh
+mf token add --agent builder --repos wicket --expires 30d   # the token alone on stdout
+mf token add --agent builder --repos wicket --expires 30d | sudo wicket secret set --hosts home1.local mf-builder
+mf token list                                # your person's tokens
+mf token revoke 3f2a9c01
 ```
 
 ## Use it

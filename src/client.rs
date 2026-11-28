@@ -292,6 +292,45 @@ impl Client {
         Ok(())
     }
 
+    /// `mf token add` over the API: prints the token alone (or the whole answer with --json).
+    pub fn token_add(&self, user: Option<&str>, agent: &str, repos: &[String], expires: &str) -> Result<()> {
+        let mut body = json!({ "agent": agent, "expires": expires });
+        if let Some(u) = user {
+            body["user"] = u.into();
+        }
+        if !repos.is_empty() {
+            body["repos"] = json!(repos);
+        }
+        let v = self.post("/api/tokens", body)?;
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        } else {
+            println!("{}", v["token"].as_str().unwrap_or_default());
+            let repos = v["repos"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "all repos".into());
+            eprintln!("mf: token {} for {} as {}, {repos}, expires {}", v["id"].as_str().unwrap_or(""), v["user"].as_str().unwrap_or(""), agent, v["expires"].as_str().unwrap_or("never"));
+        }
+        Ok(())
+    }
+
+    pub fn token_list(&self) -> Result<()> {
+        let v = self.get("/api/tokens")?;
+        self.print(&v, |v| {
+            v.as_array().into_iter().flatten().map(|t| {
+                let who = match t["agent"].as_str() { Some(a) => format!("{a} for {}", t["user"].as_str().unwrap_or("")), None => t["user"].as_str().unwrap_or("").to_string() };
+                let repos = t["repos"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "all repos".into());
+                let exp = match t["expires"].as_str() { None => "never expires".to_string(), Some(e) if t["expired"] == true => format!("EXPIRED {e}"), Some(e) => format!("expires {e}") };
+                format!("{} {who} ({}) {repos}, {exp}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
+            }).collect::<Vec<_>>().join("\n")
+        });
+        Ok(())
+    }
+
+    pub fn token_revoke(&self, id: &str) -> Result<()> {
+        let v = self.call("DELETE", &format!("/api/tokens/{}", enc(id)), None)?.into_json::<Value>()?;
+        self.print(&v, |v| format!("revoked {}", v["revoked"].as_str().unwrap_or("")));
+        Ok(())
+    }
+
     pub fn repo_create(&self, name: &str) -> Result<()> {
         let v = self.post("/api/repos", json!({ "name": name }))?;
         let url = format!("{}/git/{name}.git", self.url.trim_end_matches('/'));

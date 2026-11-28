@@ -14,6 +14,7 @@ mod s3;
 mod serve_lock;
 mod server;
 mod tls;
+mod token_api;
 mod workflow;
 
 use anyhow::{Context, Result, bail};
@@ -205,10 +206,13 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum TokenCmd {
-    /// Mint a token for a person. Printed once; only its hash is stored.
+    /// Mint a token. Printed once (the token alone, for a pipe); only its hash is stored.
+    /// With --root (or MF_ROOT), in that data root, for any person. Without, over mf's API: an
+    /// agent token for your own person, no wider than the token you use (mf-0sm).
     Add {
+        /// The person. Required with --root; over the API, yours (and may be left out).
         #[arg(long)]
-        user: String,
+        user: Option<String>,
         /// A label for the token, kept for older tools: every token may do
         /// everything (mf-8n4). Default: agent.
         #[arg(long, default_value = "agent")]
@@ -227,12 +231,14 @@ enum TokenCmd {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
-    /// Every token: id, person, role, agent, repos, expiry. No secrets.
+    /// Every token: id, person, role, agent, repos, expiry. No secrets. Over the API (no
+    /// --root): your person's.
     List {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
-    /// Remove a token by its id (at least 8 hex digits, from mf token list).
+    /// Remove a token by its id (at least 8 hex digits, from mf token list). Over the API
+    /// (no --root): one of your person's.
     Revoke {
         id: String,
         #[arg(long, env = "MF_ROOT")]
@@ -486,9 +492,16 @@ fn run(cli: Cli) -> Result<i32> {
             backup::BackupConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
-        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, root } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, root: None, .. } } => {
+            let agent = agent.as_deref().context("over the API a token is an agent's: give --agent <name>")?;
+            client()?.token_add(user.as_deref(), agent, repos, expires.as_deref().unwrap_or("30d"))?;
+        }
+        Cmd::Token { cmd: TokenCmd::List { root: None } } => client()?.token_list()?,
+        Cmd::Token { cmd: TokenCmd::Revoke { id, root: None } } => client()?.token_revoke(id)?,
+        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, root: Some(root) } } => {
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
-            let root = default_root(root.clone())?;
+            let user = user.as_deref().context("--user is required with --root")?;
+            let root = default_root(Some(root.clone()))?;
             // A named agent's token expires by default; a person's doesn't.
             let default = if agent.is_some() { "30d" } else { "never" };
             let opts = config::NewToken {
@@ -505,8 +518,8 @@ fn run(cli: Cli) -> Result<i32> {
             audit::append_file(&root.audit_path(), &config::shell_actor(), "token_add", details)?;
             println!("{token}");
         }
-        Cmd::Token { cmd: TokenCmd::List { root } } => {
-            let users = default_root(root.clone())?.users()?;
+        Cmd::Token { cmd: TokenCmd::List { root: Some(root) } } => {
+            let users = default_root(Some(root.clone()))?.users()?;
             let now = chrono::Utc::now();
             if cli.json {
                 let v: Vec<_> = users
@@ -531,8 +544,8 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Cmd::Token { cmd: TokenCmd::Revoke { id, root } } => {
-            let root = default_root(root.clone())?;
+        Cmd::Token { cmd: TokenCmd::Revoke { id, root: Some(root) } } => {
+            let root = default_root(Some(root.clone()))?;
             let gone = root.revoke_token(id)?;
             let details = serde_json::json!({ "token": gone.id(), "user": gone.user, "role": gone.role.to_string(), "agent": gone.agent });
             audit::append_file(&root.audit_path(), &config::shell_actor(), "token_revoke", details)?;
