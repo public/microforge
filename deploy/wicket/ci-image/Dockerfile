@@ -20,6 +20,9 @@ FROM rust AS tools
 RUN cargo install --locked --root /opt/tools cargo-deny@0.22.2 cargo-nextest@0.9.152
 
 FROM rust AS caches
+# cargo-deny clones the advisory database with the git CLI, which the slim image lacks.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=tools /opt/tools/bin/ /usr/local/cargo/bin/
 COPY src/ /src/
 # Every crate each repo's lockfile names, and the advisory database cargo-deny reads offline.
