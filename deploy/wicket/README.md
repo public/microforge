@@ -8,7 +8,7 @@ own tasks.
 | File | What |
 |---|---|
 | `mf.yaml` | The program: `program/` as its source on an agent image, `MF_ROOT` on the kept volume `mf-data`, one run at a time, on the volume's node. |
-| `program/mf-start` | Writes `sandbox = "off"` into a fresh data root's `ci.toml`; with `--public`, asks for the standing public name `mf` (port 8470); then `exec /workspace/mf serve --listen 0.0.0.0:8470 --root /volumes/mf`. |
+| `program/mf-start` | Writes `sandbox = "off"` into a fresh data root's `ci.toml`; makes a self-signed certificate for home1.local once (`/volumes/mf/tls/`) and prints its SHA-256; with `--public`, asks for the standing public name `mf` (port 443); then `exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 …`. |
 | `build.sh` | Builds a static (musl) `mf` from one commit's tree (`git archive`) into `program/mf`, and prints the digest to pin as `program.digest`. |
 
 No image is built: mf is static, so it runs on any agent image (it needs only bash and curl there),
@@ -25,10 +25,18 @@ deploy/wicket/build.sh main                    # program/mf from main; prints it
 wicket run deploy/wicket/mf.yaml               # the first run makes the volume (see below)
 ```
 
-**Publishing it.** mf serves plain HTTP and every request carries a token (Basic or Bearer), while
-a public name relays raw bytes with no TLS. So never publish it bare: put a TLS-terminating proxy
-in front of the node's published port first, with a certificate for the name people use. Then
-change the manifest's command to `[./mf-start, --public]` and approve the name once:
+**HTTPS.** Off the box, mf speaks only HTTPS (port 443): plain HTTP stays on the box's loopback,
+since every request carries a token. The certificate is self-signed for `home1.local` (and
+`mf.prol.etari.at`), made by the first run and kept on the volume, so it stays the same across runs.
+Clients trust exactly that certificate: copy `/volumes/mf/tls/cert.pem` out (`mf-start` prints its
+SHA-256 at each start), then `MF_CA_FILE=<cert.pem>` for mf and `git config http.sslCAInfo
+<cert.pem>` (or `GIT_SSL_CAINFO`) for git. Agents' boxes reach it through egress with an injected
+token: the node's `egress-private.json` (wicket wk-4os3u) lists `home1.local` with the
+certificate's SHA-256, and their zone's reach names `home1.local`.
+
+**Publishing it.** Change the manifest's command to `[./mf-start, --public]` (the public name
+relays port 443 on the node; the installation's `names.public.ports` must include it) and approve
+the name once:
 
 ```sh
 wicket names list                              # mf-start's ask for the public name `mf` (n-…)

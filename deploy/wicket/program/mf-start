@@ -9,11 +9,12 @@
 # 2. **CI is off** on a data root with no ci.toml: bwrap can't nest in a box, and every token's
 #    pushes would otherwise run as jobs beside the data root. `sandbox = "off"` gives each push an
 #    error verdict saying so (mf-7b2.13 brings CI from inside a box).
-# 3. **Its public name, only with --public.** mf serves plain HTTP, and a public name relays bytes
-#    into the box without TLS, so tokens would cross the network in the clear. Put a TLS-terminating
-#    proxy in front of the node's published port first (README.md), then add --public to the
-#    manifest's command. It is asked for as a *standing* name: a human approves it once (`wicket
-#    names approve <id>`), and every later run holds it without asking.
+# 3. **HTTPS only, off the box.** Plain HTTP stays on the box's loopback (127.0.0.1:8470); mf
+#    serves HTTPS on 443 (--tls-listen) with a certificate for home1.local (and mf.prol.etari.at),
+#    made once, self-signed, and kept on the volume so its pin in wicket's egress
+#    (egress-private.json) stays valid. Its SHA-256 is printed at every start.
+# 4. **Its public name, only with --public**: port 443, asked for as a *standing* name, so a human
+#    approves it once (`wicket names approve <id>`) and every later run holds it.
 set -euo pipefail
 export MF_ROOT=/volumes/mf
 mkdir -p "$MF_ROOT"
@@ -28,17 +29,29 @@ for a in "$@"; do
     *) echo "mf-start: unknown argument $a (only --public)" >&2; exit 2 ;;
   esac
 done
-if [ "$public" = no ]; then
-  echo "mf-start: no public name asked for (add --public once a TLS proxy is in front)" >&2
-  exec /workspace/mf serve --listen 0.0.0.0:8470 --root "$MF_ROOT"
-fi
 
-ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"mf","port":8470,"scope":"standing","service":"http","reason":"microforge: git over HTTP and its API"}}}'
-if said=$(curl -sS --max-time 15 --noproxy wicket.internal -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
-            --data "$ask" http://wicket.internal:8081/mcp 2>&1); then
-  echo "mf-start: public name mf: $said" >&2
+tls=$MF_ROOT/tls
+if [ ! -s "$tls/cert.pem" ] || [ ! -s "$tls/key.pem" ]; then
+  mkdir -p "$tls" && chmod 700 "$tls"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 -subj /CN=home1.local \
+    -addext subjectAltName=DNS:home1.local,DNS:mf.prol.etari.at -addext basicConstraints=critical,CA:FALSE \
+    -keyout "$tls/key.pem" -out "$tls/cert.pem" 2>/dev/null
+  chmod 600 "$tls/key.pem"
+  echo "mf-start: made a self-signed certificate for home1.local in $tls" >&2
+fi
+echo "mf-start: certificate sha256 $(openssl x509 -in "$tls/cert.pem" -outform der | sha256sum | cut -d' ' -f1)" >&2
+
+if [ "$public" = yes ]; then
+  ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"mf","port":443,"scope":"standing","service":"https","reason":"microforge: git over HTTPS and its API"}}}'
+  if said=$(curl -sS --max-time 15 --noproxy wicket.internal -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+              --data "$ask" http://wicket.internal:8081/mcp 2>&1); then
+    echo "mf-start: public name mf: $said" >&2
+  else
+    echo "mf-start: couldn't ask for the public name mf: $said" >&2
+  fi
 else
-  echo "mf-start: couldn't ask for the public name mf: $said" >&2
+  echo "mf-start: no public name asked for (add --public to publish port 443)" >&2
 fi
 
-exec /workspace/mf serve --listen 0.0.0.0:8470 --root "$MF_ROOT"
+exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 \
+  --tls-cert "$tls/cert.pem" --tls-key "$tls/key.pem" --root "$MF_ROOT"

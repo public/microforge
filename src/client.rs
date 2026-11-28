@@ -43,7 +43,7 @@ fn enc(s: &str) -> String {
 
 impl Client {
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<ureq::Response> {
-        let req = ureq::request(method, &format!("{}{path}", self.url.trim_end_matches('/')))
+        let req = agent().request(method, &format!("{}{path}", self.url.trim_end_matches('/')))
             .set("Authorization", &format!("Bearer {}", self.token))
             .timeout(Duration::from_secs(60));
         let res = match body {
@@ -217,7 +217,7 @@ impl Client {
             let file = std::fs::File::open(f).with_context(|| format!("opening {}", f.display()))?;
             let len = file.metadata()?.len();
             let url = format!("{}/api/repos/{}/packages/{}/{}/{}", self.url.trim_end_matches('/'), enc(repo), enc(package), enc(version), enc(name));
-            let res = ureq::put(&url)
+            let res = agent().put(&url)
                 .set("Authorization", &format!("Bearer {}", self.token))
                 .set("Content-Type", "application/octet-stream")
                 .set("Content-Length", &len.to_string())
@@ -250,7 +250,7 @@ impl Client {
             .with_context(|| format!("{package} {version} has no file {file}"))?;
         let dest = output.map(std::path::Path::to_path_buf).unwrap_or_else(|| file.into());
         let url = format!("/api/repos/{}/packages/{}/{}/{}", enc(repo), enc(package), enc(version), enc(file));
-        let res = ureq::get(&format!("{}{url}", self.url.trim_end_matches('/')))
+        let res = agent().get(&format!("{}{url}", self.url.trim_end_matches('/')))
             .set("Authorization", &format!("Bearer {}", self.token))
             .timeout(Duration::from_secs(3600))
             .call();
@@ -669,6 +669,44 @@ fn server_of(remote: &str) -> Option<String> {
     }
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     Some(format!("{scheme}://{host}"))
+}
+
+/// The HTTP agent every client command uses. With `MF_CA_FILE` set (a PEM
+/// file), it trusts exactly the certificates in it, e.g. mf's self-signed
+/// certificate for home1.local; otherwise the usual public roots.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        let b = ureq::AgentBuilder::new();
+        let Some(path) = std::env::var_os("MF_CA_FILE") else { return b.build() };
+        match pinned_roots(std::path::Path::new(&path)) {
+            Ok(roots) => {
+                let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+                let cfg = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .expect("rustls' default protocol versions")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                b.tls_config(std::sync::Arc::new(cfg)).build()
+            }
+            Err(e) => {
+                eprintln!("mf: MF_CA_FILE: {e:#}");
+                std::process::exit(1)
+            }
+        }
+    })
+}
+
+fn pinned_roots(path: &std::path::Path) -> anyhow::Result<rustls::RootCertStore> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_file_iter(path).with_context(|| format!("reading {}", path.display()))? {
+        roots.add(c.with_context(|| format!("parsing {}", path.display()))?)?;
+    }
+    if roots.is_empty() {
+        anyhow::bail!("{}: no certificate in it", path.display());
+    }
+    Ok(roots)
 }
 
 /// The repo name from this directory's `origin` remote (`.../<name>.git`).

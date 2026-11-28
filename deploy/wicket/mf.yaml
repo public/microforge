@@ -2,11 +2,10 @@
 # README.md beside this file: build program/ first, its data lives on one node's kept volume (back it
 # up), and it stops at its timeout with nothing restarting it yet.
 #
-# mf serves git over HTTP and its API on port 8470 in the box. It is plain HTTP, and every request
-# carries a token, so it is published only with `mf-start --public`, once a TLS-terminating proxy
-# is in front of the node's port (README.md); then a human approves the standing public name once
-# (`wicket names approve <id>`). How agents' boxes reach it with a token they never hold is
-# mf-7b2.9 / mf-7b2.12 (wicket injects credentials only over HTTPS).
+# mf serves git and its API over HTTPS on port 443 in the box, with a self-signed certificate for
+# home1.local kept on the volume; plain HTTP (8470) stays on the box's loopback. It is published
+# with `mf-start --public`, and a human approves the standing public name once (`wicket names
+# approve <id>`). Agents' boxes reach it through egress with an injected token (README.md).
 program:
   name: mf
   command: [./mf-start]

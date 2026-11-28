@@ -1,0 +1,176 @@
+//! TLS in front of `mf serve` (mf-7b2.16): `--tls-listen` terminates TLS with a
+//! certificate and key from PEM files and relays each connection to mf's own
+//! plain listener, which then needs to be on loopback only. mf in a wicket box
+//! serves its LAN name this way (home1.local, a self-signed certificate kept
+//! on its volume), so tokens never cross the network in the clear and wicket's
+//! egress can inject agents' tokens, which it does only over HTTPS.
+//!
+//! One thread per connection; each relays both ways with short read timeouts,
+//! so neither side's silence stalls the other.
+
+use anyhow::{Context, Result, bail};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The server's TLS setup from a PEM certificate chain and a PEM private key.
+pub fn config(cert: &Path, key: &Path) -> Result<Arc<rustls::ServerConfig>> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
+        .with_context(|| format!("reading {}", cert.display()))?
+        .collect::<std::result::Result<_, _>>()
+        .with_context(|| format!("parsing {}", cert.display()))?;
+    if certs.is_empty() {
+        bail!("{}: no certificate in it", cert.display());
+    }
+    let key = PrivateKeyDer::from_pem_file(key).with_context(|| format!("reading the key {}", key.display()))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("the certificate and key don't go together")?;
+    Ok(Arc::new(cfg))
+}
+
+/// Accept TLS on `listen` and relay each connection to `backend` (mf's plain listener).
+pub fn serve(listen: &str, cfg: Arc<rustls::ServerConfig>, backend: SocketAddr) -> Result<()> {
+    let l = TcpListener::bind(listen).with_context(|| format!("TLS listening on {listen}"))?;
+    eprintln!("mf serve: TLS on {} for http://{backend}", l.local_addr()?);
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(c) = c else { continue };
+            let cfg = cfg.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = relay(c, cfg, backend) {
+                    eprintln!("mf tls: {e:#}");
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+const TICK: Duration = Duration::from_millis(20);
+
+fn would_block(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+fn relay(client: TcpStream, cfg: Arc<rustls::ServerConfig>, backend: SocketAddr) -> Result<()> {
+    client.set_read_timeout(Some(TICK))?;
+    client.set_nodelay(true).ok();
+    let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(cfg)?, client);
+    let mut up = TcpStream::connect(backend).context("connecting to mf's plain listener")?;
+    up.set_read_timeout(Some(TICK))?;
+    up.set_nodelay(true).ok();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut client_open = true;
+    // Idle connections end after a while; a busy one (a long clone) never does.
+    let mut idle = Duration::ZERO;
+    loop {
+        let mut moved = false;
+        if client_open {
+            match tls.read(&mut buf) {
+                Ok(0) => {
+                    client_open = false;
+                    up.shutdown(std::net::Shutdown::Write).ok();
+                }
+                Ok(n) => {
+                    up.write_all(&buf[..n])?;
+                    moved = true;
+                }
+                Err(e) if would_block(&e) => {}
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => client_open = false,
+                Err(e) => return Err(e).context("reading from the client"),
+            }
+        }
+        match up.read(&mut buf) {
+            Ok(0) => {
+                // mf answered and closed: done.
+                tls.conn.send_close_notify();
+                tls.flush().ok();
+                break;
+            }
+            Ok(n) => {
+                tls.write_all(&buf[..n])?;
+                tls.flush()?;
+                moved = true;
+            }
+            Err(e) if would_block(&e) => {}
+            Err(e) => return Err(e).context("reading from mf"),
+        }
+        idle = if moved { Duration::ZERO } else { idle + TICK };
+        if idle > Duration::from_secs(300) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A self-signed certificate for localhost, made with openssl as mf-start makes its own.
+    fn cert(dir: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        let (c, k) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let ok = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=localhost"])
+            .args(["-addext", "subjectAltName=DNS:localhost", "-addext", "basicConstraints=critical,CA:FALSE"])
+            .arg("-keyout")
+            .arg(&k)
+            .arg("-out")
+            .arg(&c)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        ok.then_some((c, k))
+    }
+
+    #[test]
+    fn relays_https_to_the_plain_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((c, k)) = cert(dir.path()) else {
+            eprintln!("SKIP: no openssl here");
+            return;
+        };
+        // A stand-in for mf's plain listener: answers one request.
+        let plain = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let backend = plain.server_addr().to_ip().unwrap();
+        std::thread::spawn(move || {
+            for r in plain.incoming_requests() {
+                let body = format!("you asked {}", r.url());
+                r.respond(tiny_http::Response::from_string(body)).ok();
+            }
+        });
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        serve(&format!("127.0.0.1:{port}"), config(&c, &k).unwrap(), backend).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let out = std::process::Command::new("curl")
+            .args(["-sS", "--max-time", "10", "--cacert"])
+            .arg(&c)
+            .arg(format!("https://localhost:{port}/healthz"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "you asked /healthz");
+        // Plain HTTP to the TLS port is no request at all.
+        let plain = std::process::Command::new("curl").args(["-sS", "--max-time", "5"]).arg(format!("http://localhost:{port}/healthz")).output().unwrap();
+        assert!(!String::from_utf8_lossy(&plain.stdout).contains("you asked"));
+    }
+
+    #[test]
+    fn a_key_that_isnt_the_certificates_is_refused() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (Some((c, _)), Some((_, other_key))) = (cert(one.path()), cert(two.path())) else {
+            eprintln!("SKIP: no openssl here");
+            return;
+        };
+        assert!(config(&c, &other_key).is_err());
+        assert!(config(&one.path().join("nope.pem"), &other_key).is_err());
+    }
+}

@@ -1390,3 +1390,62 @@ fn the_queue_is_this_repos_and_leaves_out_ignored_and_landed_branches() {
     let all = refs(json(&here(&work, &["queue", "--all", "--json"])));
     assert!(all.contains(&"qb/agent/mf-4-b".to_string()) && all.contains(&"qa/agent/mf-3-open".to_string()), "{all:?}");
 }
+
+/// `--tls-listen`: git and the API over HTTPS, relayed to the plain listener (mf-7b2.16).
+#[test]
+fn https_in_front_of_the_plain_listener() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let t = token(&root, "alex", "agent");
+    let (cert, key) = (tmp.path().join("cert.pem"), tmp.path().join("key.pem"));
+    let made = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost", "-addext", "basicConstraints=critical,CA:FALSE"])
+        .arg("-keyout").arg(&key).arg("-out").arg(&cert)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !made {
+        eprintln!("SKIP: no openssl here");
+        return;
+    }
+    std::fs::write(root.join("ci.toml"), "sandbox = \"none\"\n").unwrap();
+    let (plain, tls) = (free_port(), free_port());
+    let child = Command::new(MF)
+        .args(["serve", "--listen", &format!("127.0.0.1:{plain}"), "--tls-listen", &format!("127.0.0.1:{tls}"), "--tls-cert"])
+        .arg(&cert).arg("--tls-key").arg(&key).arg("--root").arg(&root)
+        .spawn()
+        .unwrap();
+    let s = Server { child, url: format!("https://localhost:{tls}"), sandboxed: false };
+    let curl = |path: &str| Command::new("curl").args(["-sS", "--max-time", "10", "--cacert"]).arg(&cert).arg(format!("{}{path}", s.url)).output().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !curl("/healthz").status.success() {
+        assert!(Instant::now() < deadline, "no HTTPS: {}", String::from_utf8_lossy(&curl("/healthz").stderr));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The API, by mf's own client, trusting exactly this certificate.
+    let o = Command::new(MF).args(["repo", "create", "sec"]).env("MF_URL", &s.url).env("MF_TOKEN", &t).env("MF_CA_FILE", &cert).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // Without it, a self-signed certificate is refused.
+    let o = Command::new(MF).args(["repo", "list"]).env("MF_URL", &s.url).env("MF_TOKEN", &t).env_remove("MF_CA_FILE").output().unwrap();
+    assert!(!o.status.success());
+    let o = Command::new(MF).args(["repo", "list"]).env("MF_URL", &s.url).env("MF_TOKEN", &t).env("MF_CA_FILE", &cert).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // git clone and a push of a few MB, both through TLS.
+    let work = tmp.path().join("work");
+    let remote = format!("https://alex:{t}@localhost:{tls}/git/sec.git");
+    let g = |dir: Option<&Path>, args: &[&str]| {
+        let mut c = Command::new("git");
+        if let Some(d) = dir {
+            c.arg("-C").arg(d);
+        }
+        c.args(["-c", "user.name=a", "-c", "user.email=a@example.invalid"]).args(args).env("GIT_SSL_CAINFO", &cert).env("GIT_TERMINAL_PROMPT", "0").output().unwrap()
+    };
+    ok(&g(None, &["clone", "-q", &remote, work.to_str().unwrap()]));
+    let big: Vec<u8> = (0..4_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    std::fs::write(work.join("blob.bin"), big).unwrap();
+    ok(&g(Some(&work), &["add", "-A"]));
+    ok(&g(Some(&work), &["commit", "-q", "-m", "big"]));
+    ok(&g(Some(&work), &["push", "-q", "origin", "HEAD:refs/heads/agent/mf-1-big"]));
+    let ls = ok(&g(Some(&work), &["ls-remote", "origin", "refs/heads/agent/mf-1-big"]));
+    assert!(ls.contains("agent/mf-1-big"), "{ls}");
+}

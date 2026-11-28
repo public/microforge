@@ -10,6 +10,7 @@ mod notify;
 mod packages;
 mod repoconf;
 mod server;
+mod tls;
 mod workflow;
 
 use anyhow::{Context, Result, bail};
@@ -44,6 +45,16 @@ enum Cmd {
         listen: String,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
+        /// Also serve HTTPS here, relayed to --listen (which should then be on
+        /// loopback): e.g. 0.0.0.0:443. Needs --tls-cert and --tls-key.
+        #[arg(long, requires_all = ["tls_cert", "tls_key"])]
+        tls_listen: Option<String>,
+        /// The certificate chain for --tls-listen (PEM).
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Its private key (PEM).
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
     },
     /// Manage tokens (on the server's machine).
     Token {
@@ -333,12 +344,16 @@ fn run(cli: Cli) -> Result<i32> {
             .context("no repo: pass -R <repo> or run inside a clone")
     };
     match &cli.cmd {
-        Cmd::Serve { listen, root } => {
+        Cmd::Serve { listen, root, tls_listen, tls_cert, tls_key } => {
             let root = default_root(root.clone())?;
             root.ensure()?;
             let forge = Arc::new(forge::Forge::new(root));
             ci::Settings::load(&forge.root)?; // fail at start on a broken ci.toml
             ci::spawn_worker(forge.clone());
+            if let (Some(tl), Some(c), Some(k)) = (tls_listen, tls_cert, tls_key) {
+                let backend = std::net::ToSocketAddrs::to_socket_addrs(listen.as_str())?.next().context("--listen: no address")?;
+                tls::serve(tl, tls::config(c, k)?, backend)?;
+            }
             server::serve(forge, listen)?;
         }
         Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, root } } => {

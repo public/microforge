@@ -20,5 +20,7 @@ tempfile = "3"
 tiny_http = "0.12"
 toml = "0.8"
 ureq = { version = "2", features = ["json"] }
+# Already in the tree through ureq; serves --tls-listen (src/tls.rs).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [dev-dependencies]
