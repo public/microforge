@@ -8,11 +8,10 @@ HTTP, gates `main`, and runs CI. Design in [DESIGN.md](DESIGN.md).
 ```sh
 cargo build --release
 MF=target/release/mf
-$MF token add --user alex --role owner     # prints a token once
-$MF token add --user alex --role agent --agent claude   # records name claude, acting for alex
-$MF token add --user box --role reader     # fetch and read only: an installation pulling builds
-$MF token add --user alex --role agent --repos wicket --expires 7d   # one repo, a week
-$MF token list                             # ids, people, roles, repos, expiry; never the tokens
+$MF token add --user alex                  # prints a token once; every token may do everything
+$MF token add --user alex --agent claude   # records name claude, acting for alex
+$MF token add --user alex --repos wicket --expires 7d   # one repo, a week
+$MF token list                             # ids, people, repos, expiry; never the tokens
 $MF token revoke 3f2a9c01                  # by id; ends it at once
 $MF serve --listen 127.0.0.1:8470          # data in ~/.microforge
 ```
@@ -20,7 +19,7 @@ $MF serve --listen 127.0.0.1:8470          # data in ~/.microforge
 ## Use it
 
 ```sh
-export MF_URL=http://127.0.0.1:8470 MF_TOKEN=<owner token>   # MF_URL outside a clone; inside one, mf reads it from origin
+export MF_URL=http://127.0.0.1:8470 MF_TOKEN=<a token>   # MF_URL outside a clone; inside one, mf reads it from origin
 mf repo create demo
 mf repo import wicket --from /path/to/clone --branch some/branch   # once, for an existing project
 git clone http://alex:$MF_TOKEN@127.0.0.1:8470/git/demo.git
@@ -31,15 +30,12 @@ git push origin agent/mf-1-fix-thing       # queues CI
 mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>
 mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imported), or a rerun
-mf review request agent/mf-1-fix-thing     # ready for review (needs green CI)
+mf review request agent/mf-1-fix-thing     # ask someone to look (needs green CI); optional
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
-
-# as the owner:
-mf queue                                   # what needs you, what waits on CI or agents, what has no CI yet
+mf queue                                   # what is ready to merge, waits on CI or its author, has no CI yet
 mf status agent/mf-1-fix-thing             # what the gate says, and why
-mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"
-mf approve agent/mf-1-fix-thing            # or: mf review approve <branch> -m "..."
-mf merge agent/mf-1-fix-thing              # fast-forwards main
+mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
+mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
 mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
 
 # the agent reads the newest review, even after pushing fixes:
@@ -50,8 +46,7 @@ Every client command takes `--json`.
 
 ## Builds for installations
 
-What an installation that updates itself from the forge asks (any token,
-including a `reader` one):
+What an installation that updates itself from the forge asks (any token):
 
 ```sh
 mf commit 1a2b3c4d                    # full id, on main?, commits behind main's head
@@ -60,7 +55,7 @@ mf package list builds                # versions, newest first
 mf package download builds <version> <file> -o here   # checked against its sha256
 ```
 
-The owner publishes, e.g. a signed build of a commit on main:
+Any token publishes, e.g. a signed build of a commit on main:
 
 ```sh
 mf package upload builds <commit> dist/app.tar.gz dist/app.tar.gz.sig
@@ -72,7 +67,7 @@ Packages live in `MF_ROOT/packages/<repo>/<package>/<version>/`.
 ## Issues (Beads)
 
 Each repo's issues are a Beads (`bd`) database kept in the repo itself, under `refs/dolt/data`:
-any agent or owner token may push that ref, it never passes through the merge gate, and backups
+any token may push that ref, it never passes through the merge gate, and backups
 and mirror clones carry it. Every clone has its own embedded copy (`.beads/`), loaded once with
 `bd bootstrap --yes` and kept in step with `bd sync` (pull, conflict check, push, with retries
 when another clone pushed first). That is the model Beads documents for several machines and a
@@ -95,11 +90,12 @@ git config --global credential.http://127.0.0.1:8470.helper \
 
 ## The rules
 
-- No token can push `main`, tags or `refs/notes/*`; agents can push only `agent/*`;
-  readers push nothing and use only `GET`s.
+- Every token may do everything: there are no roles (a token's `role` in `users.toml` is an old
+  label, ignored). No token can push `main`, tags or `refs/notes/*`: `main` moves only through
+  `mf merge`.
 - A token made with `--repos` reaches only those repos, by git and the API. Agent tokens expire after
-  30 days unless `--expires` says otherwise (`12h`, `90d`, an RFC 3339 time, `never`); owner and
-  reader tokens never, unless given one. Tokens made before expiry existed never expire.
+  30 days unless `--expires` says otherwise (`12h`, `90d`, an RFC 3339 time, `never`); a token with
+  no `--agent` never, unless given one. Tokens made before expiry existed never expire.
 - Every decision is in the repo's audit log, `audit.jsonl` on `refs/mf/audit`: review verdicts,
   merges, tags, package uploads and deletions, the repo's creation or import. One line per event,
   each with the sha256 of the line before; no push may touch `refs/mf/*`. `mf audit show` reads it
@@ -109,8 +105,8 @@ git config --global credential.http://127.0.0.1:8470.helper \
 - Every record names who acted and for whom: CI notes (`pushed_by`, `on_behalf_of`), reviews
   (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
   `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.
-- `mf merge` moves `main` only to a commit with a `pass` CI note and an owner approval of that exact SHA.
-  Each owner's latest verdict counts: approving and then requesting changes blocks the merge.
+- `mf merge` moves `main` only to a commit with a `pass` CI note, as a fast-forward. Reviews
+  (approve, changes, request) are notes for whoever reads them; they don't hold `main`.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an
   Actions-like subset (`on.push.branches`, `jobs` with `runs-on`, `needs`,
   `env`, `timeout-minutes`, `steps` with `run`). Each job runs in its own fresh
@@ -146,8 +142,8 @@ git config --global credential.http://127.0.0.1:8470.helper \
 passed), installs it, restarts the service, and rolls back if it doesn't come back healthy. It
 does nothing when `main` is the commit already running, which it records in
 `~/.local/share/microforge/deployed`. `deploy/mf-deploy.timer` runs it every two minutes, so a
-merge is live within a few minutes with no one deploying by hand; it reads `MF_TOKEN_FILE` (a
-reader token is enough) from `~/.config/microforge/deploy.env`.
+merge is live within a few minutes with no one deploying by hand; it reads `MF_TOKEN_FILE` (any
+token) from `~/.config/microforge/deploy.env`.
 
 To run mf as a wicket program instead (a box, its data on a kept volume), see
 [deploy/wicket/README.md](deploy/wicket/README.md).

@@ -6,17 +6,19 @@ description: Work on a repository hosted on microforge (mf) as an agent. Use whe
 # Working through microforge
 
 microforge is a code forge for agents. You propose changes on `agent/*`
-branches; CI and a human owner decide whether they land on `main`.
+branches; CI decides whether they may land on `main`, and you merge your own
+work once it's green.
 
 ## Rules
 
-- **You never approve or merge.** Your token has the agent role; the
-  server refuses `mf approve`, `mf review approve|changes` and `mf merge`
-  from it. Do not ask for, look for, or use an owner token.
-- **You push only `agent/<issue>-<slug>` branches**, e.g.
+- **Every token may do everything** (push, review, merge, tag, publish, create
+  repos). Merge your own work with `mf merge <branch>` once its CI is green,
+  after reviewing your own diff. Use your own token, never someone else's, so
+  the records say who acted.
+- **Name branches `agent/<issue>-<slug>`**, e.g.
   `agent/mf-8xx.1-review-verdicts`. The issue id comes first, so mf can link
   the branch to its issue. Pushes to `main`, tags or `refs/notes/*` are
-  refused by the server.
+  refused by the server: `main` moves only through `mf merge`.
 - **CI decides, not you.** Don't weaken tests or edit `.mf/workflows/` to make
   a run pass unless the issue asks for exactly that.
 - **No tokens in URLs or files.** Authenticate with `MF_TOKEN` or a git
@@ -65,29 +67,17 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
    `mf ci wait <branch>` (exit 0 only on pass). On failure, `mf ci status`
    shows which job failed; read it with `mf ci log <run> --job <workflow>/<job>
    --tail 200`, fix, push, wait again.
-5. **Request review.** `mf review request <branch>`. It is refused unless the
-   head commit's CI passed.
-6. **Wait for the owner.** `mf wait <branch> --timeout <seconds>` blocks
-   until something happens and prints the event (the default timeout is 4
-   hours; pick one that fits how long you can stay). It also returns at once
-   if the branch is already merged, or the owner already asked for changes
-   since your last request, so it is safe to run when you resume:
-   - `review` with verdict `changes`: run `mf review show <branch>`, address
-     every numbered point in new commits on top (don't amend or force-push
-     reviewed work), push, `mf ci wait`, `mf review request` again, and go
-     back to waiting.
-   - `review` with verdict `approve`: wait again; the owner merges.
-   - `ci`: a CI run on your head finished (e.g. a rerun); check it with
-     `mf ci status <branch>` and carry on.
-   - `merged`: `bd close <id> --reason "<what landed>"`, then `bd sync`. Done.
-   - `moved`: someone else pushed to your branch; `git pull --rebase` first.
-   - exit status 2 (timeout): report that you are waiting on the owner, with
-     the branch and its `mf status`, and stop. Don't loop on `mf wait`
-     indefinitely; whoever runs you next can resume from step 6.
+5. **Review your own diff.** `git diff origin/main...HEAD`: read it as a
+   reviewer would, against the issue's acceptance criteria, and fix what you
+   find in new commits (push, `mf ci wait` again).
+6. **Merge.** `mf merge <branch>` once CI is green; it fast-forwards `main` and
+   prints the issue to close. Then `bd close <id> --reason "<what landed>"` and
+   `bd sync`. If you want another pair of eyes first, `mf review request
+   <branch>` and `mf wait <branch>` for the verdict; a review is a note, not a
+   lock, so it never holds the merge.
 7. **If main moved.** When `mf status <branch>` says "not a fast-forward",
    `git fetch origin && git rebase origin/main`, then
-   `git push --force-with-lease`, wait for CI, and request review again: a
-   new commit needs a new approval.
+   `git push --force-with-lease`, `mf ci wait` for the new commit, and merge.
 
 ## Useful reads
 

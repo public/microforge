@@ -131,9 +131,6 @@ impl Forge {
     /// Store an uploaded file. The body goes to a temporary file first, so the
     /// forge's lock is held only to check and rename, not while it arrives.
     pub fn package_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read) -> Result<FileInfo> {
-        if p.role != crate::config::Role::Owner {
-            return Err(Error::Forbidden("only an owner may publish packages".into()));
-        }
         check("file", file)?;
         if file == "version.json" {
             return Err(Error::BadRequest("version.json is microforge's own".into()));
@@ -189,9 +186,6 @@ impl Forge {
 
     /// Delete a whole version (an upload cut short, a wrong build).
     pub fn package_delete(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
-        if p.role != crate::config::Role::Owner {
-            return Err(Error::Forbidden("only an owner may delete packages".into()));
-        }
         let dir = self.version_dir(repo, package, version)?;
         let _g = self.write.lock().unwrap();
         let v = read_version(&dir)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;

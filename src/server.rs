@@ -2,7 +2,7 @@
 //! `git http-backend`) and the JSON API (`/api/...`). Every request needs a
 //! token: as the HTTP Basic password for git, or `Authorization: Bearer`.
 
-use crate::config::{Principal, Role};
+use crate::config::Principal;
 use crate::forge::{Error, Forge};
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -154,10 +154,6 @@ fn handle(forge: &Forge, mut req: Request) {
 
     if let Some(rest) = path.strip_prefix("/git/") {
         // A reader fetches; it never pushes.
-        if principal.role == Role::Reader && (rest.ends_with("/git-receive-pack") || query_param(&query, "service").as_deref() == Some("git-receive-pack")) {
-            let _ = req.respond(error_resp(Error::Forbidden("a reader token may not push".into())));
-            return;
-        }
         match git_cgi(forge, &principal, &mut req, rest, &query) {
             Ok(resp) => {
                 let _ = req.respond(resp);
@@ -170,10 +166,6 @@ fn handle(forge: &Forge, mut req: Request) {
     }
 
     let method = req.method().clone();
-    if principal.role == Role::Reader && method != Method::Get {
-        let _ = req.respond(error_resp(Error::Forbidden("a reader token may only read".into())));
-        return;
-    }
     // Package files stream: uploads to disk, downloads from it.
     let segs: Vec<String> = path.trim_matches('/').split('/').map(str::to_string).collect();
     if let ["api", "repos", r, "packages", pkg, ver, file] = segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {

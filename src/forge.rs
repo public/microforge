@@ -130,12 +130,6 @@ pub struct Forge {
     pub(crate) write: Mutex<()>,
 }
 
-fn require_owner(p: &Principal, what: &str) -> Result<()> {
-    if p.role != Role::Owner {
-        return Err(Error::Forbidden(format!("only an owner may {what}")));
-    }
-    Ok(())
-}
 
 impl Forge {
     pub fn new(root: Root) -> Forge {
@@ -186,7 +180,6 @@ impl Forge {
     }
 
     pub fn repo_create(&self, p: &Principal, name: &str) -> Result<Value> {
-        require_owner(p, "create repos")?;
         if !p.may_use(name) {
             return Err(Error::Forbidden(format!("this token may not use the repo {name:?}")));
         }
@@ -206,7 +199,6 @@ impl Forge {
     /// main or tags, so this owner-only import is the one way history arrives;
     /// from then on the gate applies.
     pub fn repo_import(&self, p: &Principal, name: &str, from: &str, branches: &[String]) -> Result<Value> {
-        require_owner(p, "import repos")?;
         if !p.may_use(name) {
             return Err(Error::Forbidden(format!("this token may not use the repo {name:?}")));
         }
@@ -288,7 +280,7 @@ impl Forge {
         let ci = self.ci_note(&repo, &sha)?;
         let reviews = self.reviews(&repo, &sha)?;
         let main = git::resolve(&repo, MAIN)?;
-        let reasons = gate_reasons(&repo, &sha, ci.as_ref(), &reviews, main.as_deref())?;
+        let reasons = gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?;
         let merged = match &main {
             Some(m) => git::is_ancestor(&repo, &sha, m)?,
             None => false,
@@ -336,7 +328,6 @@ impl Forge {
         verdict: &str,
         comments: Option<String>,
     ) -> Result<Value> {
-        require_owner(p, "review")?;
         if !matches!(verdict, "approve" | "changes") {
             return Err(Error::BadRequest("verdict must be approve or changes".into()));
         }
@@ -365,7 +356,6 @@ impl Forge {
 
     /// Fast-forward main to the branch head, only if the gate passes.
     pub fn merge(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
-        require_owner(p, "merge")?;
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         if full == MAIN {
@@ -373,9 +363,8 @@ impl Forge {
         }
         let _g = self.write.lock().unwrap();
         let ci = self.ci_note(&repo, &sha)?;
-        let reviews = self.reviews(&repo, &sha)?;
         let main = git::resolve(&repo, MAIN)?;
-        let reasons = gate_reasons(&repo, &sha, ci.as_ref(), &reviews, main.as_deref())?;
+        let reasons = gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?;
         if !reasons.is_empty() {
             return Err(Error::Refused(json!({
                 "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons
@@ -502,7 +491,7 @@ impl Forge {
                 let reviews = self.reviews(&repo, &sha)?;
                 let verdict = owner_verdict(&reviews, &sha);
                 let requested = reviews.iter().any(|r| r.verdict == "request" && r.sha == sha);
-                let reasons = gate_reasons(&repo, &sha, ci.as_ref(), &reviews, main.as_deref())?;
+                let reasons = gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?;
                 let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
                 let (waiting_on, why) = match ci_status.as_deref() {
                     None if spooled.contains(&(name.clone(), sha.clone())) => ("ci", "CI queued"),
@@ -510,11 +499,10 @@ impl Forge {
                     None => ("run", "no CI yet: mf ci run starts it"),
                     Some("queued") | Some("running") => ("ci", "CI has not finished"),
                     Some("fail") | Some("error") => ("agent", "fix CI"),
+                    // Reviews hold nothing (mf-8n4), but a request for changes is still news.
                     _ if verdict.as_deref() == Some("changes") => ("agent", "address requested changes"),
-                    _ if reasons.is_empty() => ("merge", "approved and green: ready to merge"),
-                    _ if approved(&reviews, &sha) => ("agent", "rebase onto main"),
-                    _ if requested => ("review", "review requested"),
-                    _ => ("agent", "green, not yet requested for review"),
+                    _ if reasons.is_empty() => ("merge", "green: ready to merge"),
+                    _ => ("agent", "rebase onto main"),
                 };
                 items.push(json!({
                     "repo": name,
@@ -553,9 +541,6 @@ impl Forge {
     pub fn ci_run(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
-        if p.role != Role::Owner && !full.starts_with("refs/heads/agent/") {
-            return Err(Error::Forbidden("an agent may run CI only on agent/* branches".into()));
-        }
         let _g = self.write.lock().unwrap();
         let busy = match self.ci_note(&repo, &sha)? {
             Some(n) if n.sha == sha && (n.status == "queued" || n.status == "running") => true,
@@ -572,9 +557,6 @@ impl Forge {
     /// microforge and its message naming who asked; it never moves and is
     /// never deleted, and no push may make one.
     pub fn tag_create(&self, p: &Principal, repo_name: &str, name: &str, rev: &str, message: Option<&str>) -> Result<Value> {
-        if p.role != Role::Owner {
-            return Err(Error::Forbidden("only an owner may tag".into()));
-        }
         let repo = self.repo(repo_name)?;
         let full = git::tag_ref(name).map_err(|e| Error::BadRequest(e.to_string()))?;
         let sha = self.rev(&repo, rev)?.ok_or_else(|| Error::NotFound(format!("no commit {rev} (unknown or ambiguous)")))?;
@@ -590,7 +572,11 @@ impl Forge {
             return Err(Error::Refused(json!({ "error": format!("tag {name} exists, on {}: tags never move", &at[..12]), "sha": at })));
         }
         let subject = message.map(str::trim).filter(|m| !m.is_empty()).unwrap_or(name);
-        let body = format!("{subject}\n\nTagged by {} ({}) through microforge.\n", p.user, p.role);
+        let who = match p.on_behalf_of() {
+            Some(u) => format!("{} for {u}", p.actor()),
+            None => p.user.clone(),
+        };
+        let body = format!("{subject}\n\nTagged by {who} through microforge.\n");
         git::tag_create(&repo, name, &sha, &body)?;
         let audit = self.audit(&repo, p, "tag", json!({ "tag": name, "sha": sha, "message": subject }));
         Ok(json!({ "tag": name, "sha": sha, "by": p.user, "message": subject, "audit": audit }))
@@ -693,7 +679,8 @@ impl Forge {
 }
 
 fn is_owner_verdict(r: &Review) -> bool {
-    r.role == Role::Owner && matches!(r.verdict.as_str(), "approve" | "changes")
+    // Any token's verdict is a verdict: roles are labels only (mf-8n4).
+    matches!(r.verdict.as_str(), "approve" | "changes")
 }
 
 /// Each owner's latest verdict on `sha`, oldest reviewer first.
@@ -724,7 +711,6 @@ fn gate_reasons(
     repo: &std::path::Path,
     sha: &str,
     ci: Option<&CiNote>,
-    reviews: &[Review],
     main: Option<&str>,
 ) -> Result<Vec<String>> {
     let mut reasons = vec![];
@@ -733,11 +719,7 @@ fn gate_reasons(
         Some(n) if n.status == "pass" && n.sha == sha => {}
         Some(n) => reasons.push(format!("CI is {} (run {})", n.status, n.run)),
     }
-    if owner_verdicts(reviews, sha).iter().any(|r| r.verdict == "changes") {
-        reasons.push("changes requested on this commit".to_string());
-    } else if !approved(reviews, sha) {
-        reasons.push("this commit has no owner approval".to_string());
-    }
+    // Reviews are notes for whoever reads them: they don't hold main (mf-8n4).
     if let Some(m) = main {
         if m == sha {
             reasons.push("main is already at this commit".to_string());
@@ -789,8 +771,9 @@ mod tests {
     }
 
     #[test]
-    fn agents_never_approve() {
-        assert!(!approved(&[r("bot", Role::Agent, "approve")], "s"));
-        assert_eq!(owner_verdict(&[r("bot", Role::Agent, "changes")], "s"), None);
+    fn any_tokens_verdict_counts() {
+        // Roles are labels only (mf-8n4): an agent token's verdict is a verdict.
+        assert!(approved(&[r("bot", Role::Agent, "approve")], "s"));
+        assert_eq!(owner_verdict(&[r("bot", Role::Agent, "changes")], "s").as_deref(), Some("changes"));
     }
 }

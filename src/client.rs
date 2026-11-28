@@ -438,18 +438,12 @@ impl Client {
     pub fn whoami(&self) -> Result<()> {
         let v = self.get("/api/whoami")?;
         self.print(&v, |v| {
-            let role = v["role"].as_str().unwrap_or("?");
-            let may = match role {
-                "owner" => "may push branches, request review, review, merge and create repos",
-                "agent" => "may push agent/* branches and request review (not approve, merge or create repos)",
-                "reader" => "may fetch and read (not push or change anything)",
-                _ => "unknown role",
-            };
+            let may = "may push any branch but main, review, merge on green CI, tag, publish and create repos";
             let who = match v["agent"].as_str() {
                 Some(a) => format!("{a} for {}", v["user"].as_str().unwrap_or("?")),
                 None => v["user"].as_str().unwrap_or("?").to_string(),
             };
-            let mut s = format!("{who} ({role})\n{may}");
+            let mut s = format!("{who}\n{may}");
             if let Some(r) = v["repos"].as_array() {
                 let names: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
                 s.push_str(&format!("\nonly the repos {}", names.join(", ")));

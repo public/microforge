@@ -36,11 +36,10 @@ pub fn install(repo: &Path) -> Result<()> {
 
 /// The push rule. `Ok` lets the ref update through; `Err` says why not.
 pub fn check_push(role: Option<Role>, refname: &str) -> std::result::Result<(), String> {
-    let Some(role) = role else {
+    // Every token may push; the role is only a label (mf-8n4). None: the push
+    // didn't come through mf serve.
+    if role.is_none() {
         return Err("no role: pushes must come through mf serve".into());
-    };
-    if role == Role::Reader {
-        return Err("a reader token may not push".into());
     }
     if refname == crate::forge::MAIN {
         return Err("main moves only through `mf merge`".into());
@@ -61,9 +60,6 @@ pub fn check_push(role: Option<Role>, refname: &str) -> std::result::Result<(), 
     }
     if !refname.starts_with("refs/heads/") {
         return Err(format!("only branches may be pushed, not {refname}"));
-    }
-    if role == Role::Agent && !refname.starts_with("refs/heads/agent/") {
-        return Err("agents may push only agent/* branches".into());
     }
     Ok(())
 }
@@ -140,11 +136,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agents_only_push_agent_branches() {
+    fn any_token_pushes_any_branch_but_main() {
         let a = Some(Role::Agent);
         assert!(check_push(a, "refs/heads/agent/mf-1-x").is_ok());
         assert!(check_push(a, "refs/heads/main").is_err());
-        assert!(check_push(a, "refs/heads/feature/x").is_err());
+        assert!(check_push(a, "refs/heads/feature/x").is_ok());
         assert!(check_push(a, "refs/tags/v1").is_err());
         assert!(check_push(a, "refs/notes/ci").is_err());
         assert!(check_push(a, "refs/notes/review").is_err());
@@ -165,8 +161,9 @@ mod tests {
     fn beads_syncs_through_refs_dolt() {
         assert!(check_push(Some(Role::Agent), "refs/dolt/data").is_ok());
         assert!(check_push(Some(Role::Owner), "refs/dolt/data").is_ok());
-        assert!(check_push(Some(Role::Reader), "refs/dolt/data").is_err());
-        assert!(check_push(Some(Role::Reader), "refs/heads/agent/x").is_err());
+        // A token once minted as a reader is a full token now (mf-8n4).
+        assert!(check_push(Some(Role::Reader), "refs/dolt/data").is_ok());
+        assert!(check_push(Some(Role::Reader), "refs/heads/agent/x").is_ok());
         assert!(check_push(None, "refs/dolt/data").is_err());
     }
 

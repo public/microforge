@@ -129,8 +129,9 @@ enum TokenCmd {
     Add {
         #[arg(long)]
         user: String,
-        /// owner, agent or reader (fetch and read only)
-        #[arg(long)]
+        /// A label for the token, kept for older tools: every token may do
+        /// everything (mf-8n4). Default: agent.
+        #[arg(long, default_value = "agent")]
         role: String,
         /// For an agent token: the agent's name, which its records name as the
         /// actor, on behalf of --user.
@@ -338,7 +339,8 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, root } } => {
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
             let root = default_root(root.clone())?;
-            let default = if role == config::Role::Agent { "30d" } else { "never" };
+            // A named agent's token expires by default; a person's doesn't.
+            let default = if agent.is_some() { "30d" } else { "never" };
             let opts = config::NewToken {
                 agent: agent.clone(),
                 repos: (!repos.is_empty()).then(|| repos.clone()),

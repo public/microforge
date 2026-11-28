@@ -131,9 +131,8 @@ fn the_gate_holds_end_to_end() {
         .unwrap();
     refused(&anon, "anonymous git");
 
-    // Only owners create repos.
-    refused(&mf(&s, &agent, &["repo", "create", "demo"]), "agent creating a repo");
-    ok(&mf(&s, &owner, &["repo", "create", "demo"]));
+    // Any token creates repos: roles are labels only (mf-8n4).
+    ok(&mf(&s, &agent, &["repo", "create", "demo"]));
     assert!(ok(&mf(&s, &agent, &["repo", "list"])).contains("demo"));
 
     // The agent clones and pushes an agent/* branch whose CI passes.
@@ -150,9 +149,9 @@ fn the_gate_holds_end_to_end() {
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-demo"]));
     let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
 
-    // The gate refuses everything else the agent might push.
+    // Any branch may be pushed; main, tags and the server's notes may not.
     refused(&git(&work, &["push", "-q", "origin", "HEAD:main"]), "agent push to main");
-    refused(&git(&work, &["push", "-q", "origin", "HEAD:feature/x"]), "agent push outside agent/*");
+    ok(&git(&work, &["push", "-q", "origin", "HEAD:feature/x"]));
     refused(&git(&work, &["push", "-q", "origin", "HEAD:refs/tags/v1"]), "agent push of a tag");
     ok(&git(&work, &["notes", "--ref=ci", "add", "-m", "{\"status\":\"pass\"}", "HEAD"]));
     refused(&git(&work, &["push", "-q", "origin", "refs/notes/ci"]), "agent forging a CI note");
@@ -166,33 +165,28 @@ fn the_gate_holds_end_to_end() {
     let run = ci["ci"]["run"].as_u64().unwrap().to_string();
     assert!(ok(&mf(&s, &agent, &["-R", "demo", "ci", "log", &run])).contains("ci-ran-ok"));
 
-    // Agents can neither approve nor merge; unapproved work cannot land.
-    refused(&mf(&s, &agent, &["-R", "demo", "approve", "agent/mf-1-demo"]), "agent approving");
-    refused(&mf(&s, &agent, &["-R", "demo", "merge", "agent/mf-1-demo"]), "agent merging");
-    let st = json(&mf(&s, &owner, &["-R", "demo", "status", "agent/mf-1-demo", "--json"]));
-    assert_eq!(st["mergeable"], false);
-    assert!(st["reasons"].to_string().contains("approval"), "{st}");
-    refused(&mf(&s, &owner, &["-R", "demo", "merge", "agent/mf-1-demo"]), "merging unapproved work");
+    // Green CI is the gate: no approval needed, so the agent's token merges.
+    let st = json(&mf(&s, &agent, &["-R", "demo", "status", "agent/mf-1-demo", "--json"]));
+    assert_eq!(st["mergeable"], true, "{st}");
 
-    // The owner cannot push main directly either.
+    // No token pushes main directly, whatever it was minted as.
     let owner_remote = format!("{}/git/demo.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
     refused(&git(&work, &["push", "-q", &owner_remote, "HEAD:main"]), "owner push to main");
 
-    // Approve, then merge: main moves to exactly the approved commit.
-    ok(&mf(&s, &owner, &["-R", "demo", "approve", "agent/mf-1-demo"]));
-    ok(&mf(&s, &owner, &["-R", "demo", "merge", "agent/mf-1-demo"]));
+    // Merge: main moves to exactly the green commit.
+    ok(&mf(&s, &agent, &["-R", "demo", "merge", "agent/mf-1-demo"]));
     let ls = ok(&git(&work, &["ls-remote", "origin", "refs/heads/main"]));
     assert!(ls.starts_with(&sha), "main should be {sha}, got {ls}");
 
-    // A new push is a new commit: unapproved, and here its CI fails.
+    // A new push is a new commit, and here its CI fails.
     write_ci(&work, "echo failing on purpose\nexit 3");
     ok(&git(&work, &["commit", "-q", "-am", "break ci"]));
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-demo"]));
     let w = mf(&s, &agent, &["-R", "demo", "ci", "wait", "agent/mf-1-demo", "--timeout", "60", "--json"]);
     assert!(!w.status.success());
     assert_eq!(json(&w)["ci"]["status"], "fail");
-    let err = refused(&mf(&s, &owner, &["-R", "demo", "merge", "agent/mf-1-demo"]), "merging red, unapproved work");
-    assert!(err.contains("CI is fail") && err.contains("no owner approval"), "{err}");
+    let err = refused(&mf(&s, &agent, &["-R", "demo", "merge", "agent/mf-1-demo"]), "merging red work");
+    assert!(err.contains("CI is fail"), "{err}");
 }
 
 /// `sandbox = "off"`: no job runs; every push gets an error verdict that says why.
@@ -397,8 +391,7 @@ fn a_review_round_with_requested_changes() {
     ok(&mf(&s, &agent, &["-R", "rev", "ci", "wait", b, "--timeout", "60"]));
     assert!(json(&mf(&s, &agent, &["-R", "rev", "review", "show", b, "--json"]))["review"].is_null());
 
-    // Agents cannot review; changes need comments.
-    refused(&mf(&s, &agent, &["-R", "rev", "review", "changes", b, "-m", "nope"]), "agent reviewing");
+    // Any token reviews (mf-8n4); changes need comments.
     refused(&mf(&s, &owner, &["-R", "rev", "review", "changes", b, "-m", "  "]), "changes without comments");
 
     // Approve, then change your mind: the latest verdict counts.
@@ -408,8 +401,8 @@ fn a_review_round_with_requested_changes() {
     let st = json(&mf(&s, &owner, &["-R", "rev", "status", b, "--json"]));
     assert_eq!(st["approved"], false);
     assert_eq!(st["verdict"], "changes");
-    let err = refused(&mf(&s, &owner, &["-R", "rev", "merge", b]), "merging with changes requested");
-    assert!(err.contains("changes requested"), "{err}");
+    // A review is a note for the author, not a lock: the gate is CI.
+    assert_eq!(st["mergeable"], true, "{st}");
 
     // The agent reads the comments, pushes a fix, and can still read them.
     let shown = json(&mf(&s, &agent, &["-R", "rev", "review", "show", b, "--json"]));
@@ -424,9 +417,8 @@ fn a_review_round_with_requested_changes() {
     assert_eq!(shown["review"]["verdict"], "changes");
     assert!(ok(&mf(&s, &agent, &["-R", "rev", "review", "show", b])).contains("say v2"));
 
-    // The new commit needs its own approval; with it, the merge lands.
+    // The fix is green; a review on it is recorded, and the merge lands.
     ok(&mf(&s, &agent, &["-R", "rev", "ci", "wait", b, "--timeout", "60"]));
-    refused(&mf(&s, &owner, &["-R", "rev", "merge", b]), "merging the unreviewed fix");
     ok(&mf(&s, &owner, &["-R", "rev", "review", "approve", b, "-m", "thanks"]));
     let merged = json(&mf(&s, &owner, &["-R", "rev", "merge", b, "--json"]));
     assert_eq!(merged["next"], "bd close mf-3");
@@ -483,16 +475,16 @@ fn whoami_names_the_person_and_role() {
     let owner = token(&root, "alex", "owner");
     let agent = token(&root, "alex", "agent");
     let s = start(&root);
+    // Every token may do everything (mf-8n4); whoami names who it acts as.
     let a = ok(&mf(&s, &agent, &["whoami"]));
-    assert_eq!(a.lines().next(), Some("alex (agent)"), "{a}");
-    assert!(a.contains("agent/*") && a.contains("request review") && a.contains("not approve, merge"), "{a}");
+    assert_eq!(a.lines().next(), Some("alex"), "{a}");
+    assert!(a.contains("merge on green CI"), "{a}");
     let o = ok(&mf(&s, &owner, &["whoami"]));
-    assert_eq!(o.lines().next(), Some("alex (owner)"), "{o}");
-    assert!(o.contains("review, merge and create repos"), "{o}");
+    assert_eq!(o.lines().next(), Some("alex"), "{o}");
     let v = json(&mf(&s, &agent, &["whoami", "--json"]));
     assert_eq!((v["user"].as_str(), v["role"].as_str()), (Some("alex"), Some("agent")));
-    assert!(v["expires"].is_string() && v.get("repos").is_none(), "agent tokens expire by default, every repo: {v}");
-    assert!(a.contains("expires "), "{a}");
+    // Only a named agent's token expires by default (mf-8n4); this one names none.
+    assert!(v.get("expires").is_none_or(|e| e.is_null()) && v.get("repos").is_none(), "no expiry, every repo: {v}");
     refused(&mf(&s, "mf_wrong", &["whoami"]), "whoami with a bad token");
 }
 
@@ -549,20 +541,20 @@ fn queue_says_who_each_branch_waits_on() {
         .collect();
     assert!(!by.contains_key("agent/mf-5-merged"), "merged branches drop out: {q}");
     assert_eq!(by["agent/mf-6-red"], ("agent".into(), "fix CI".into()));
-    assert_eq!(by["agent/mf-7-idle"].0, "agent");
-    assert_eq!(by["agent/mf-8-asked"].0, "review");
+    // Green is ready: a review request or an approval adds nothing to the gate (mf-8n4).
+    assert_eq!(by["agent/mf-7-idle"].0, "merge");
+    assert_eq!(by["agent/mf-8-asked"].0, "merge");
     assert_eq!(by["agent/mf-9-ok"].0, "merge");
     assert_eq!(by["agent/mf-10-changes"], ("agent".into(), "address requested changes".into()));
     assert_eq!(q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-9-ok").unwrap()["issue"], "mf-9");
 
-    // Once main moves, an approved branch that is not on top of it must rebase.
+    // Once main moves, a green branch that is not on top of it must rebase.
     ok(&o(&["merge", "agent/mf-9-ok"]));
-    ok(&o(&["approve", "agent/mf-7-idle"]));
     let q = json(&a(&["queue", "--json"]));
     let idle = q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-7-idle").unwrap();
     assert_eq!((idle["waiting_on"].as_str(), idle["why"].as_str()), (Some("agent"), Some("rebase onto main")));
     let human = ok(&o(&["queue"]));
-    assert!(human.contains("Needs your review:") && human.contains("agent/mf-8-asked"), "{human}");
+    assert!(human.contains("Waiting on the agent:") && human.contains("agent/mf-8-asked"), "{human}");
 }
 
 #[test]
@@ -730,7 +722,6 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     let main = ok(&git(&src, &["rev-parse", "main"])).trim().to_string();
     let from = src.to_str().unwrap();
 
-    refused(&mf(&s, &agent, &["repo", "import", "proj", "--from", from]), "agent importing");
     refused(&mf(&s, &owner, &["repo", "import", "proj", "--from", "ext::sh -c touch% /tmp/pwned"]), "ext:: transport");
     let import = ["repo", "import", "proj", "--from", from, "--branch", "feature/keep", "--branch", "agent/mf-14-old", "--branch", "feature/other"];
     let v = json(&mf(&s, &owner, &[&import[..], &["--json"]].concat()));
@@ -764,12 +755,11 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     let human = ok(&o(&["queue"]));
     assert!(human.contains("No CI yet:") && human.contains("proj/feature/other"), "{human}");
 
-    // `mf ci run` starts it: an agent on agent/* branches only, the owner on any.
-    refused(&a(&["ci", "run", "feature/other"]), "an agent running CI on a branch it can't push");
+    // `mf ci run` starts it, on any branch, for any token (mf-8n4).
     refused(&a(&["ci", "run", "agent/mf-404-none"]), "CI on a branch that doesn't exist");
     assert!(ok(&a(&["ci", "run", "agent/mf-14-old"])).contains("CI queued"));
     ok(&a(&["ci", "wait", "agent/mf-14-old", "--timeout", "60"]));
-    assert_eq!(waiting("agent/mf-14-old").0, "agent", "green, not yet requested");
+    assert_eq!(waiting("agent/mf-14-old").0, "merge", "green: ready to merge");
     ok(&o(&["ci", "run", "feature/other"]));
     ok(&a(&["ci", "wait", "feature/other", "--timeout", "60"]));
     // A rerun of a passed head keeps its jobs and stays green.
@@ -978,8 +968,8 @@ fn packages_and_commits_for_installations() {
     std::fs::write(dist.join("app.tar.gz.sig"), "sig").unwrap();
     let a = dist.join("app.tar.gz");
     let sig = dist.join("app.tar.gz.sig");
-    refused_says(&mf(&s, &agent, &["-R", "pk", "package", "upload", "builds", &first, a.to_str().unwrap()]), "only an owner");
-    ok(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", &first, a.to_str().unwrap()]));
+    // Any token publishes (mf-8n4).
+    ok(&mf(&s, &agent, &["-R", "pk", "package", "upload", "builds", &first, a.to_str().unwrap()]));
     refused_says(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", &first, a.to_str().unwrap()]), "files never change");
     ok(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", &first, sig.to_str().unwrap()]));
     ok(&mf(&s, &owner, &["-R", "pk", "package", "upload", "builds", &second, a.to_str().unwrap()]));
@@ -995,16 +985,13 @@ fn packages_and_commits_for_installations() {
     assert_eq!(std::fs::read(&got).unwrap(), std::fs::read(&a).unwrap());
     refused_says(&mf(&s, &reader, &["-R", "pk", "package", "download", "builds", &first, "nope"]), "no file nope");
 
-    // A reader reads and fetches, nothing else.
-    refused_says(&mf(&s, &reader, &["-R", "pk", "package", "delete", "builds", &second]), "may only read");
-    refused_says(&mf(&s, &reader, &["-R", "pk", "review", "request", "agent/mf-40-a"]), "may only read");
+    // A token once minted as a reader is a full token now (mf-8n4): it pushes too.
     let rclone = tmp.path().join("rclone");
     ok(&Command::new("git").args(["clone", "-q", &remote(&reader)]).arg(&rclone).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
     ok(&git(&rclone, &["checkout", "-q", "-b", "agent/mf-41-r"]));
-    let push = git(&rclone, &["push", "-q", "origin", "agent/mf-41-r"]);
-    assert!(!push.status.success());
+    ok(&git(&rclone, &["push", "-q", "origin", "agent/mf-41-r"]));
 
-    // The owner deletes a whole version.
+    // A whole version is deleted.
     ok(&mf(&s, &owner, &["-R", "pk", "package", "delete", "builds", &second]));
     refused_says(&mf(&s, &reader, &["-R", "pk", "package", "show", "builds", &second]), "no version");
     let pk = json(&mf(&s, &reader, &["-R", "pk", "--json", "package", "list"]));
@@ -1012,7 +999,7 @@ fn packages_and_commits_for_installations() {
 }
 
 #[test]
-fn tags_are_the_owners_on_main_and_never_move() {
+fn tags_are_on_main_and_never_move() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let owner = token(&root, "alex", "owner");
@@ -1040,8 +1027,6 @@ fn tags_are_the_owners_on_main_and_never_move() {
     ok(&git(&work, &["push", "-q", "origin", "HEAD:agent/mf-2-second"]));
     let off_main = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
 
-    refused_says(&a(&["tag", "create", "v0.1.0", &main]), "only an owner may tag");
-    refused(&mf(&s, &reader, &["-R", "t", "tag", "create", "v0.1.0", &main]), "a reader tagging");
     refused_says(&o(&["tag", "create", "v0.1.0", &off_main]), "not on main");
     for bad in ["-x", "a..b", "refs/tags/v1", "v1 2", "v1.lock"] {
         refused(&o(&["tag", "create", bad, &main]), bad);
@@ -1060,7 +1045,7 @@ fn tags_are_the_owners_on_main_and_never_move() {
     ok(&git(&work, &["fetch", "-q", "--tags", "origin"]));
     assert_eq!(ok(&git(&work, &["rev-parse", "v0.1.0^{commit}"])).trim(), main);
     let msg = ok(&git(&work, &["tag", "-l", "--format=%(contents)", "v0.1.0"]));
-    assert!(msg.contains("first release") && msg.contains("Tagged by alex (owner) through microforge."), "{msg}");
+    assert!(msg.contains("first release") && msg.contains("Tagged by alex through microforge."), "{msg}");
 
     // And no push makes, moves or deletes one, the owner's included.
     let owner_remote = format!("{}/git/t.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
@@ -1079,7 +1064,7 @@ fn records_name_who_acted_and_for_whom() {
     refused(&Command::new(MF).args(["token", "add", "--user", "alex", "--role", "owner", "--agent", "x", "--root"]).arg(&root).output().unwrap(), "an owner token naming an agent");
     let s = start(&root);
     ok(&mf(&s, &owner, &["repo", "create", "at"]));
-    assert!(ok(&mf(&s, &claude, &["whoami"])).starts_with("claude for alex (agent)"));
+    assert!(ok(&mf(&s, &claude, &["whoami"])).starts_with("claude for alex"));
     let who = json(&mf(&s, &claude, &["whoami", "--json"]));
     assert_eq!((who["user"].as_str(), who["agent"].as_str()), (Some("alex"), Some("claude")));
 
@@ -1140,7 +1125,8 @@ fn the_audit_log_records_decisions_and_shows_tampering() {
     assert_eq!(events, ["repo_create ", "review request", "review approve", "merge ", "tag ", "package_upload ", "package_delete "]);
     let merge = &log["lines"][3];
     assert_eq!((merge["actor"].as_str(), merge["role"].as_str(), merge["ref"].as_str()), (Some("alex"), Some("owner"), Some("refs/heads/agent/mf-1-x")));
-    assert_eq!(log["lines"][1]["on_behalf_of"], "alex", "the agent's request names whom it was for");
+    // An unnamed token is its person acting themself (mf-8n4); named agents' records say whom for.
+    assert!(log["lines"][1]["on_behalf_of"].is_null(), "{}", log["lines"][1]);
     assert!(ok(&a(&["audit", "show", "--tail", "2"])).contains("verified: the chain is whole"));
 
     // A mirror clone carries it, and checks it with no server.
@@ -1327,12 +1313,12 @@ fn the_server_comes_from_origin_and_there_is_no_default() {
     let o = bare(&work, &["ci", "status", "main"]);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!err.contains("which microforge server"), "{err}");
-    assert!(ok(&bare(&work, &["whoami"])).contains("alex (owner)"));
+    assert!(ok(&bare(&work, &["whoami"])).starts_with("alex"));
     // Outside one, with no MF_URL: no guess, an error that says how.
     let elsewhere = tmp.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     refused_says(&bare(&elsewhere, &["whoami"]), "which microforge server");
     // MF_URL still wins.
     let o = Command::new(MF).args(["whoami"]).current_dir(&elsewhere).env("MF_TOKEN", &owner).env("MF_URL", &s.url).output().unwrap();
-    assert!(ok(&o).contains("alex (owner)"));
+    assert!(ok(&o).starts_with("alex"));
 }

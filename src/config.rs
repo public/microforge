@@ -69,10 +69,10 @@ impl Principal {
         self.agent.clone().unwrap_or_else(|| self.user.clone())
     }
 
-    /// For whom: the person an agent token acts for; None when a person
-    /// acted themself (an owner or reader token).
+    /// For whom: the person a named agent's token acts for; None when a person
+    /// acted themself. Decided by the agent's name, not the token's role label (mf-8n4).
     pub fn on_behalf_of(&self) -> Option<String> {
-        (self.role == Role::Agent).then(|| self.user.clone())
+        self.agent.as_ref().map(|_| self.user.clone())
     }
 }
 
@@ -362,7 +362,8 @@ mod tests {
         let o = users.lookup(&owner).unwrap();
         assert_eq!((o.role, o.actor(), o.on_behalf_of()), (Role::Owner, "alex".into(), None));
         let a = users.lookup(&agent).unwrap();
-        assert_eq!((a.role, a.actor(), a.on_behalf_of()), (Role::Agent, "alex".into(), Some("alex".into())));
+        // No agent name: the person acts themself, whatever the role label (mf-8n4).
+        assert_eq!((a.role, a.actor(), a.on_behalf_of()), (Role::Agent, "alex".into(), None));
         let c = users.lookup(&claude).unwrap();
         assert_eq!((c.actor(), c.on_behalf_of()), ("claude".into(), Some("alex".into())));
         assert!(users.lookup("mf_nope").is_none());
