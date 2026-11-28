@@ -30,7 +30,7 @@ for a in "$@"; do
 done
 if [ "$public" = no ]; then
   echo "mf-start: no public name asked for (add --public once a TLS proxy is in front)" >&2
-  exec mf serve --listen 0.0.0.0:8470 --root "$MF_ROOT"
+  exec /workspace/mf serve --listen 0.0.0.0:8470 --root "$MF_ROOT"
 fi
 
 ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"mf","port":8470,"scope":"standing","service":"http","reason":"microforge: git over HTTP and its API"}}}'
@@ -41,4 +41,4 @@ else
   echo "mf-start: couldn't ask for the public name mf: $said" >&2
 fi
 
-exec mf serve --listen 0.0.0.0:8470 --root "$MF_ROOT"
+exec /workspace/mf serve --listen 0.0.0.0:8470 --root "$MF_ROOT"

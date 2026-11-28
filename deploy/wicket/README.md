@@ -7,25 +7,28 @@ own tasks.
 
 | File | What |
 |---|---|
-| `mf.yaml` | The program: `mf-start` in `microforge/mf`, `MF_ROOT` on the kept volume `mf-data`, one run at a time, on the volume's node. |
-| `image/Dockerfile` | The installation's agent image plus `mf`, built from one commit's source on the pinned Rust image wicket's agent image builds its forwarder on (Debian bookworm, so the glibc matches). |
-| `image/mf-start` | Writes `sandbox = "off"` into a fresh data root's `ci.toml`; with `--public`, asks for the standing public name `mf` (port 8470); then `exec mf serve --listen 0.0.0.0:8470 --root /volumes/mf`. |
-| `build.sh` | Stages a commit's tree (`git archive`) and runs `wicket image --dir`; tags `microforge/mf:<commit>`, and `microforge/mf:main` for main's commit. |
+| `mf.yaml` | The program: `program/` as its source on an agent image, `MF_ROOT` on the kept volume `mf-data`, one run at a time, on the volume's node. |
+| `program/mf-start` | Writes `sandbox = "off"` into a fresh data root's `ci.toml`; with `--public`, asks for the standing public name `mf` (port 8470); then `exec /workspace/mf serve --listen 0.0.0.0:8470 --root /volumes/mf`. |
+| `build.sh` | Builds a static (musl) `mf` from one commit's tree (`git archive`) into `program/mf`, and prints the digest to pin as `program.digest`. |
+
+No image is built: mf is static, so it runs on any agent image (it needs only bash and curl there),
+and building it needs no root and no glibc to match. `program.digest` pins the binary.
 
 ## Run it
 
-As a wicket operator who may build images (root, or a passkey in the console):
+As a wicket operator (`wicket-operators`; approving the name needs root or a passkey):
 
 ```sh
-deploy/wicket/build.sh main                    # microforge/mf:<commit> and :main
-wicket zone pin deploy/wicket/mf.yaml          # pin image: and zone.images to the digests
-wicket run --node <node> deploy/wicket/mf.yaml # the first run: the volume is made on that node
+rustup target add x86_64-unknown-linux-musl   # once
+deploy/wicket/build.sh main                    # program/mf from main; prints its digest
+# put that digest in mf.yaml as program.digest, and pin image: (wicket image digest …)
+wicket run deploy/wicket/mf.yaml               # the first run makes the volume (see below)
 ```
 
 **Publishing it.** mf serves plain HTTP and every request carries a token (Basic or Bearer), while
 a public name relays raw bytes with no TLS. So never publish it bare: put a TLS-terminating proxy
 in front of the node's published port first, with a certificate for the name people use. Then
-change the manifest's command to `[mf-start, --public]` and approve the name once:
+change the manifest's command to `[./mf-start, --public]` and approve the name once:
 
 ```sh
 wicket names list                              # mf-start's ask for the public name `mf` (n-…)
@@ -34,7 +37,7 @@ wicket names approve <n-…>                     # once; later runs take it up
 
 **First run on a single-node installation.** A required volume affinity has no node before the
 volume exists, and `--node` refuses this host's built-in node (wicket wk-2aeoc). Until that is
-fixed, the first run needs another enrolled node.
+fixed, leave `placement` out for the first run.
 
 The installation needs `names.public` in its settings (as for examples/forgejo). Later runs need
 no `--node`: the volume's affinity places mf where its data is.
