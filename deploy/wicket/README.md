@@ -44,9 +44,10 @@ wicket names list                              # mf-start's ask for the public n
 wicket names approve <n-…>                     # once; later runs take it up
 ```
 
-**Placement.** mf runs on the node labelled `publish=true` (home1, where its kept volume is). Not a
-volume affinity: wicket gives a program's spawned CI children its placement, and a child has no
-such volume, so every spawn would be refused.
+**Placement.** mf runs on the node labelled `publish=true` (home1), beside its kept volume
+(`affinity` on `mf-data`), and never twice (`anti_affinity` on zone `mf`): a supervisor that
+restarts mf during a wicket update can't start a second one. Spawned CI children inherit neither
+rule (wicket wk-3wnq7). `serve.lock` in the data root backs this up.
 
 The installation needs `names.public` in its settings (as for examples/forgejo).
 
