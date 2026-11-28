@@ -149,6 +149,9 @@ does nothing when `main` is the commit already running, which it records in
 merge is live within a few minutes with no one deploying by hand; it reads `MF_TOKEN_FILE` (a
 reader token is enough) from `~/.config/microforge/deploy.env`.
 
+To run mf as a wicket program instead (a box, its data on a kept volume), see
+[deploy/wicket/README.md](deploy/wicket/README.md).
+
 ## Backups
 
 `deploy/backup.sh` writes one tarball per run to `~/.microforge-backups`

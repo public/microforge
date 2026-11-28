@@ -1,0 +1,24 @@
+#!/bin/bash
+# mf's command in its box (mf-7b2.7): its data root on the kept volume, its public name asked for,
+# then mf serve on every interface of the box, port 8470.
+#
+# 1. **Its data root** is /volumes/mf (zone.volumes: persist node, keep). The first run finds it
+#    empty: mf creates what it needs; tokens are made with `mf token add --root /volumes/mf`, or
+#    restored with deploy/restore.sh (README.md).
+# 2. **Its public name.** The box has no network of its own, so mf reaches people only through a
+#    public name: a host port the node publishes and relays into the box. It is asked for as a
+#    *standing* one: a human approves it once (`wicket names approve <id>`), and every later run
+#    holds it without asking. Asking again for a name already held is harmless.
+set -euo pipefail
+export MF_ROOT=/volumes/mf
+mkdir -p "$MF_ROOT"
+
+ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"mf","port":8470,"scope":"standing","service":"http","reason":"microforge: git over HTTP and its API"}}}'
+if said=$(curl -sS --max-time 15 --noproxy wicket.internal -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+            --data "$ask" http://wicket.internal:8081/mcp 2>&1); then
+  echo "mf-start: public name mf: $said" >&2
+else
+  echo "mf-start: couldn't ask for the public name mf: $said" >&2
+fi
+
+exec mf serve --listen 0.0.0.0:8470 --root "$MF_ROOT"

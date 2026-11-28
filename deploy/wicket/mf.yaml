@@ -1,0 +1,36 @@
+# microforge (mf) as a wicket program (mf-7b2.7), modelled on wicket's examples/forgejo. See
+# README.md beside this file: build the image first, the first run needs --node, its data lives on
+# one node's kept volume (back it up), and it stops at its timeout with nothing restarting it yet.
+#
+# mf serves git over HTTP and its API on port 8470 in the box, published on a host port of its node
+# through a standing public name: mf-start asks for it, a human approves it once (`wicket names
+# approve <id>`), and every later run takes it up. How agents' boxes reach it with a token they
+# never hold is mf-7b2.9 / mf-7b2.12 (wicket injects credentials only over HTTPS).
+program:
+  name: mf
+  command: [mf-start]
+  # Built by build.sh beside this file: microforge/mf:<commit>. Pin it by digest once built
+  # (`wicket image digest`), in image: and zone.images both.
+  image: microforge/mf:main
+placement:
+  # Where its data is: the node whose kept volume holds it.
+  affinity:
+    - volume: mf-data
+      required: true
+  # One mf at a time: two servers on one data root would race on its refs and spool.
+  anti_affinity:
+    - zone: mf
+      required: true
+zone:
+  name: mf
+  images: [microforge/mf:main]
+  # No reach: mf needs none to serve. Notifications (notify.toml) and off-box backups
+  # (MF_BACKUP_DEST, rsync over SSH) can't leave the box yet (mf-7b2.8, wicket wk-wk561).
+  volumes:
+    # Every byte of state: repos, notes, users.toml, ci.toml, logs, packages and the spool. Kept on
+    # its node with no retention.
+    - name: mf-data
+      path: /volumes/mf
+      persist: node
+      keep: true
+  limits: { memory: 2g, cpus: 2, timeout: 720h }
