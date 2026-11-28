@@ -11,6 +11,7 @@ mod notify;
 mod packages;
 mod repoconf;
 mod s3;
+mod serve_lock;
 mod server;
 mod tls;
 mod workflow;
@@ -410,6 +411,8 @@ fn run(cli: Cli) -> Result<i32> {
                 },
             };
             let ci = ci::Settings::load(&root)?; // fail at start on a broken [ci]
+            // One server per data root (mf-74s), before anything touches it.
+            serve_lock::acquire(&root.dir, serve_lock::TIMING)?.keep(serve_lock::TIMING);
             if let Some(b) = backup::BackupConfig::load(&root)? {
                 eprintln!("mf serve: backing up every {}h to {} (bucket {})", b.every_hours, b.s3.endpoint, b.s3.bucket);
                 backup::spawn(root.clone(), b);
