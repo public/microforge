@@ -1,0 +1,77 @@
+#!/bin/sh
+# Deploy main to mf in wicket (mf-7b2.10): build main's commit as mf's wicket program (build.sh:
+# a static mf), pin its digest in mf.yaml, switch the deployed directory to it, restart
+# mf-wicket.service, and switch back if mf doesn't come back healthy over HTTPS.
+# Needs MF_TOKEN or MF_TOKEN_FILE, MF_URL (mf's HTTPS address, e.g. https://home1.local) and
+# MF_CA_FILE (its certificate). Deploys only a commit whose CI passed, and nothing when that
+# commit is already running, so mf-wicket-deploy.timer can run it every few minutes.
+# MF_DEPLOY_PREPARE_ONLY=1: build and pin into $SHARE/<commit>, and switch nothing (the cutover's
+# first step, and a check of a new commit).
+set -eu
+: "${MF_URL:?set MF_URL to mf's HTTPS address}"
+REPO=${MF_DEPLOY_REPO:-microforge}
+SHARE=${MF_SHARE:-$HOME/.local/share/microforge}/wicket
+if [ -z "${MF_TOKEN:-}" ] && [ -n "${MF_TOKEN_FILE:-}" ]; then
+  MF_TOKEN=$(cat "$MF_TOKEN_FILE")
+fi
+: "${MF_TOKEN:?set MF_TOKEN or MF_TOKEN_FILE}"
+export MF_TOKEN MF_URL
+[ -z "${MF_CA_FILE:-}" ] || export MF_CA_FILE GIT_SSL_CAINFO="$MF_CA_FILE"
+helper='!f() { test "$1" = get || exit 0; echo username=mf; echo "password=$MF_TOKEN"; }; f'
+
+main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
+[ -n "$main" ] || { echo "deploy: the forge has no main for $REPO" >&2; exit 1; }
+if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" = "$main" ]; then
+  exit 0
+fi
+
+mkdir -p "$SHARE"
+new=$SHARE/$main
+rm -rf "$new"
+git -c credential.helper="$helper" clone -q --branch main "$MF_URL/git/$REPO.git" "$new.src"
+trap 'rm -rf "$new.src"' EXIT
+sha=$(git -C "$new.src" rev-parse HEAD)
+[ "$sha" = "$main" ] || { echo "deploy: main moved while cloning; next time" >&2; exit 0; }
+# The program: a static mf from this commit beside mf-start, and mf.yaml with its digest pinned.
+sg wicket-operators -c "sh '$new.src/deploy/wicket/build.sh' '$sha'" > "$new.src/build.log" 2>&1 \
+  || { cat "$new.src/build.log" >&2; exit 1; }
+# main only moves to commits whose CI passed; check anyway, with the mf just built.
+if ! "$new.src/deploy/wicket/program/mf" -R "$REPO" ci wait main --timeout 5 >/dev/null; then
+  echo "deploy: main $sha has no passing CI note; not deploying" >&2
+  exit 1
+fi
+digest=$(grep -Eo 'sha256:[0-9a-f]{64}' "$new.src/build.log" | tail -1)
+[ -n "$digest" ] || { echo "deploy: build.sh printed no digest" >&2; exit 1; }
+mkdir -p "$new"
+cp -r "$new.src/deploy/wicket/program" "$new/program"
+sed "s|^  # digest: sha256:.*|  digest: $digest|" "$new.src/deploy/wicket/mf.yaml" > "$new/mf.yaml"
+grep -q "digest: $digest" "$new/mf.yaml" || { echo "deploy: couldn't pin the digest in mf.yaml" >&2; exit 1; }
+install -m 755 "$new.src/deploy/wicket/deploy.sh" "$SHARE/deploy.sh"
+if [ -n "${MF_DEPLOY_PREPARE_ONLY:-}" ]; then
+  echo "prepared $new ($sha, $digest); nothing switched or restarted"
+  exit 0
+fi
+
+prev=$(readlink "$SHARE/current" 2>/dev/null || true)
+ln -sfn "$new" "$SHARE/current.new" && mv -T "$SHARE/current.new" "$SHARE/current"
+systemctl --user restart mf-wicket
+
+healthy() {
+  for _ in $(seq 1 60); do
+    curl -fs ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} "$MF_URL/healthz" >/dev/null && return 0
+    sleep 2
+  done
+  return 1
+}
+if healthy; then
+  printf '%s\n' "$sha" > "$SHARE/deployed.tmp" && mv "$SHARE/deployed.tmp" "$SHARE/deployed"
+  echo "deployed $sha ($digest)"
+elif [ -n "$prev" ]; then
+  echo "deploy: mf did not come back on $sha; switching back to $prev" >&2
+  ln -sfn "$prev" "$SHARE/current.new" && mv -T "$SHARE/current.new" "$SHARE/current"
+  systemctl --user restart mf-wicket
+  exit 1
+else
+  echo "deploy: mf did not come back on $sha, and there is nothing to switch back to" >&2
+  exit 1
+fi

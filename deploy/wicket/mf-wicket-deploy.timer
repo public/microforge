@@ -1,0 +1,9 @@
+[Unit]
+Description=microforge in wicket: deploy main every five minutes if it moved
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

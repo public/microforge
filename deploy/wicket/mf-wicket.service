@@ -1,0 +1,19 @@
+# microforge in wicket, kept running (mf-7b2.10): `wicket run` of the deployed mf.yaml, started
+# again whenever it ends (its box stopped, its timeout, the node restarted). wicket keeps no program
+# running by itself yet (wicket wk-57mdt). A user unit of the user that runs mf: it needs
+# wicket-operators, which a user manager started before the user joined that group doesn't have,
+# so the command runs under sg. Install: copy to ~/.config/systemd/user/, then
+#   systemctl --user enable --now mf-wicket
+[Unit]
+Description=microforge in a wicket box (wicket run mf.yaml)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/share/microforge/wicket/current
+ExecStart=/usr/bin/sg wicket-operators -c "exec wicket run mf.yaml"
+Restart=always
+RestartSec=15
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

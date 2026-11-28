@@ -55,11 +55,31 @@ into the volume before the first serving run (`deploy/restore.sh <tarball> /volu
 one-off box with the volume, or on the node's volume path), then make the owner's and agents'
 tokens there as before (`mf token add --root /volumes/mf ...`).
 
+## Keep it running, deploy main
+
+`mf-wicket.service` (a systemd user unit) runs `wicket run mf.yaml` from
+`~/.local/share/microforge/wicket/current` and starts it again whenever it ends, until wicket keeps
+programs running itself (wicket wk-57mdt). `deploy.sh` with `mf-wicket-deploy.timer` deploys `main`
+when it moves: it builds the commit as the program (`build.sh`), pins its digest in a copy of
+`mf.yaml` under `~/.local/share/microforge/wicket/<commit>/`, points `current` at it, restarts the
+unit, and points `current` back if mf doesn't answer `MF_URL/healthz` over HTTPS within two minutes.
+`~/.config/microforge/deploy.env` gives it `MF_TOKEN_FILE`, `MF_URL` (`https://home1.local`) and
+`MF_CA_FILE` (mf's certificate). `MF_DEPLOY_PREPARE_ONLY=1 deploy.sh` builds and pins a commit's
+directory and switches nothing.
+
+```sh
+cp deploy/wicket/mf-wicket.service deploy/wicket/mf-wicket-deploy.{service,timer} ~/.config/systemd/user/
+install -m 755 deploy/wicket/deploy.sh ~/.local/share/microforge/wicket/
+systemctl --user daemon-reload
+systemctl --user enable --now mf-wicket mf-wicket-deploy.timer
+```
+
+A restart stops a CI run in flight; mf marks it interrupted when it comes back (`mf ci run` reruns it).
+
 ## What it can't do yet
 
-- **Stay up.** A run lives as long as its `wicket run` process and stops at `limits.timeout`
-  (720h). Until wicket keeps a long-lived program running (wicket wk-57mdt), supervise it from
-  outside: a systemd unit running `wicket run deploy/wicket/mf.yaml` with `Restart=always`.
+- **Stay up by itself.** A run lives as long as its `wicket run` process and stops at
+  `limits.timeout` (720h); `mf-wicket.service` above starts it again (wicket wk-57mdt).
 - **CI.** `mf-start` turns it off on a fresh data root (`sandbox = "off"`, from mf-7b2.3):
   `sandbox = "bwrap"` can't nest in a box, and `sandbox = "wicket"` runs `wicket run` on the host.
   From inside a box, mf needs an executor that starts each job's box through the gateway's `spawn`

@@ -1,0 +1,11 @@
+# Deploy main to mf in wicket when it moves (deploy/wicket/deploy.sh does nothing if main is the
+# running commit). With mf-wicket-deploy.timer in ~/.config/systemd/user/; MF_TOKEN_FILE and
+# MF_CA_FILE in ~/.config/microforge/deploy.env.
+[Unit]
+Description=microforge in wicket: deploy main if it moved
+After=mf-wicket.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/microforge/deploy.env
+ExecStart=/bin/sh %h/.local/share/microforge/wicket/deploy.sh
