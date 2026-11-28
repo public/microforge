@@ -194,14 +194,20 @@ pub const CONFIG_FILE: &str = "mf.toml";
 
 /// One table of the config file, e.g. `serve` or `ci`.
 pub fn section(path: &Path, name: &str) -> Result<toml::Value> {
+    let name_ = name;
+    optional_section(path, name_)?.with_context(|| format!("{}: no [{name}] table", path.display()))
+}
+
+/// One table of the config file, or None if it has none (for optional ones, like [backup]).
+pub fn optional_section(path: &Path, name: &str) -> Result<Option<toml::Value>> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {} (mf config example prints one to start from)", path.display()))?;
     let mut doc: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     for key in doc.keys() {
-        if !["serve", "ci"].contains(&key.as_str()) {
-            bail!("{}: unknown table [{key}] (only [serve] and [ci])", path.display());
+        if !["serve", "ci", "backup"].contains(&key.as_str()) {
+            bail!("{}: unknown table [{key}] (only [serve], [ci] and [backup])", path.display());
         }
     }
-    doc.remove(name).with_context(|| format!("{}: no [{name}] table", path.display()))
+    Ok(doc.remove(name))
 }
 
 /// `[serve]`: where mf listens. Every field but TLS is required; TLS is all three or none.

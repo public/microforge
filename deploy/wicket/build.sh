@@ -22,6 +22,8 @@ target=x86_64-unknown-linux-musl
 (cd "$src" && CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-gcc} \
   CARGO_TARGET_DIR="$repo/target" cargo build --release --locked --target "$target")
 install -m 0755 "$repo/target/$target/release/mf" "$here/program/mf"
+# mf's [backup] runs the same backup.sh as a host does, from the same commit.
+git -C "$repo" show "$sha:deploy/backup.sh" > "$here/program/backup.sh"
 strip "$here/program/mf" 2>/dev/null || true
 printf '%s\n' "$sha" > "$here/program/COMMIT"
 "$here/program/mf" --version

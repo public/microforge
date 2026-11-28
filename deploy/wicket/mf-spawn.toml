@@ -51,3 +51,21 @@ memory = "8g"
 cpus = 4
 overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
 env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+
+# Backups (mf-7b2.8): mf runs backup.sh every every_hours and uploads the tarball, and package files
+# the store lacks, to an S3 store, keeping the newest `keep` there. The secret is a file wicket
+# mounts (program.secrets); the zone must reach the endpoint. Uncomment once the store is decided.
+# [backup]
+# every_hours = 24
+# script = "/workspace/backup.sh"
+# dir = "/volumes/mf/backups"
+# keep_local = 2
+# keep = 14
+# [backup.s3]
+# endpoint = "https://s3.example"
+# bucket = "microforge"
+# region = "us-east-1"
+# prefix = "home1/"
+# access_key_id = "..."
+# secret_file = "/run/secrets/<vault secret>"
+# ca_file = "/workspace/s3-ca.pem"        # only for a store with a private certificate

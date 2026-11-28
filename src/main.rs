@@ -1,4 +1,5 @@
 mod audit;
+mod backup;
 mod ci;
 mod ci_spawn;
 mod client;
@@ -9,6 +10,7 @@ mod hooks;
 mod notify;
 mod packages;
 mod repoconf;
+mod s3;
 mod server;
 mod tls;
 mod workflow;
@@ -35,6 +37,17 @@ struct Cli {
     url: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// One backup, as mf serve makes them on its schedule.
+    Now {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -75,6 +88,11 @@ enum Cmd {
         /// Its private key (PEM).
         #[arg(long)]
         tls_key: Option<PathBuf>,
+    },
+    /// Back up the data root to the S3 store mf.toml's [backup] names, now.
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCmd,
     },
     /// The server's config file (mf.toml).
     Config {
@@ -392,6 +410,10 @@ fn run(cli: Cli) -> Result<i32> {
                 },
             };
             let ci = ci::Settings::load(&root)?; // fail at start on a broken [ci]
+            if let Some(b) = backup::BackupConfig::load(&root)? {
+                eprintln!("mf serve: backing up every {}h to {} (bucket {})", b.every_hours, b.s3.endpoint, b.s3.bucket);
+                backup::spawn(root.clone(), b);
+            }
             let forge = Arc::new(forge::Forge::new(root));
             ci::spawn_worker(forge.clone(), ci.jobs);
             if let Some((tl, c, k)) = tls {
@@ -399,6 +421,14 @@ fn run(cli: Cli) -> Result<i32> {
                 tls::serve(&tl, tls::config(&c, &k)?, backend)?;
             }
             server::serve(forge, &listen)?;
+        }
+        Cmd::Backup { cmd: BackupCmd::Now { root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
+            println!("{}", backup::run_once(&root, &b)?);
         }
         Cmd::Config { cmd: ConfigCmd::Example { kind } } => {
             print!(
@@ -415,6 +445,7 @@ fn run(cli: Cli) -> Result<i32> {
             let mut root = config::Root::new(config.parent().unwrap_or(std::path::Path::new(".")));
             root.config = config.clone();
             ci::Settings::load(&root)?;
+            backup::BackupConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
         Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, root } } => {

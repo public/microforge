@@ -1580,3 +1580,96 @@ fn an_old_data_root_gets_its_mf_toml_once() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     ok(&mf(&s, &t, &["repo", "create", "m"]));
 }
+
+/// A stand-in S3 store: PUT, ListObjectsV2 and DELETE on one bucket. Every request must carry a
+/// SigV4 Authorization header, and a PUT's body must match the sha256 it was signed over.
+fn fake_s3() -> (String, std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>) {
+    use sha2::Digest;
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+    let store = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<String, Vec<u8>>::new()));
+    let st = store.clone();
+    std::thread::spawn(move || {
+        for mut r in server.incoming_requests() {
+            let h = |n: &str| r.headers().iter().find(|x| x.field.as_str().as_str().eq_ignore_ascii_case(n)).map(|x| x.value.as_str().to_string());
+            let auth = h("authorization").unwrap_or_default();
+            assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=key-id/") && auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"), "{auth}");
+            let signed_sha = h("x-amz-content-sha256").unwrap_or_default();
+            let url = r.url().to_string();
+            let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+            let key = path.trim_start_matches("/bkt/").to_string();
+            let method = r.method().as_str().to_string();
+            let resp = match method.as_str() {
+                "PUT" => {
+                    let mut body = vec![];
+                    std::io::Read::read_to_end(r.as_reader(), &mut body).unwrap();
+                    assert_eq!(hex::encode(sha2::Sha256::digest(&body)), signed_sha, "the body is what was signed");
+                    st.lock().unwrap().insert(key, body);
+                    String::new()
+                }
+                "GET" => {
+                    let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).unwrap_or("").replace("%2F", "/");
+                    let keys: String = st.lock().unwrap().keys().filter(|k| k.starts_with(&prefix)).map(|k| format!("<Contents><Key>{k}</Key></Contents>")).collect();
+                    format!("<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>")
+                }
+                "DELETE" => {
+                    st.lock().unwrap().remove(&key);
+                    String::new()
+                }
+                m => panic!("unexpected {m}"),
+            };
+            r.respond(tiny_http::Response::from_string(resp)).ok();
+        }
+    });
+    (url, store)
+}
+
+/// [backup]: mf runs backup.sh, uploads the tarball and new package files, keeps the newest
+/// `keep` tarballs in the store; a tarball fetched back restores.
+#[test]
+fn backups_go_to_s3_and_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let t = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &t, &["repo", "create", "bk"]));
+    std::fs::create_dir_all(root.join("packages/bk/builds/v1")).unwrap();
+    std::fs::write(root.join("packages/bk/builds/v1/app.tar.gz"), "a build").unwrap();
+    let (s3url, store) = fake_s3();
+    let secret = tmp.path().join("secret");
+    std::fs::write(&secret, "the-secret\n").unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh");
+    let cfg = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    std::fs::write(
+        root.join("mf.toml"),
+        format!(
+            "{cfg}\n[backup]\nevery_hours = 24\nscript = \"{}\"\ndir = \"{}\"\nkeep_local = 1\nkeep = 2\n[backup.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"mf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
+            script.display(),
+            root.join("backups").display(),
+            secret.display()
+        ),
+    )
+    .unwrap();
+    let now = || Command::new(MF).args(["backup", "now", "--root"]).arg(&root).output().unwrap();
+    for i in 0..3 {
+        let o = now();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let said = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(said.contains(if i == 0 { "1 package file(s) uploaded" } else { "0 package file(s) uploaded" }), "{said}");
+        std::thread::sleep(Duration::from_millis(1100)); // backup.sh names tarballs by the second
+    }
+    let keys: Vec<String> = store.lock().unwrap().keys().cloned().collect();
+    let tarballs: Vec<&String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-")).collect();
+    assert_eq!(tarballs.len(), 2, "the newest two are kept: {keys:?}");
+    assert!(keys.contains(&"mf/packages/bk/builds/v1/app.tar.gz".to_string()), "{keys:?}");
+    assert!(std::fs::read_dir(root.join("backups")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-backup-")).count() == 1, "keep_local");
+
+    // A tarball fetched back from the store restores (restore.sh takes zstd or gzip).
+    let newest = tarballs.last().unwrap().to_string();
+    let fetched = tmp.path().join(newest.trim_start_matches("mf/"));
+    std::fs::write(&fetched, &store.lock().unwrap()[&newest]).unwrap();
+    let restored = tmp.path().join("restored");
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
+    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&fetched).arg(&restored).env("MF_BIN", MF).output().unwrap());
+    assert!(restored.join("repos/bk.git").is_dir() && restored.join("mf.toml").is_file());
+}

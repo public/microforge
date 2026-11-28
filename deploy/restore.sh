@@ -5,7 +5,7 @@
 # Then point mf serve at <new-root>. Refuses to touch a non-empty directory.
 set -eu
 umask 077
-[ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: $0 <backup.tar.zst> <new-root> [<packages-dir>]" >&2; exit 2; }
+[ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: $0 <backup.tar.zst|.tar.gz> <new-root> [<packages-dir>]" >&2; exit 2; }
 backup=$1 root=$2 packages=${3:-}
 MF=${MF_BIN:-mf}
 if [ -e "$root" ] && [ -n "$(ls -A "$root")" ]; then
@@ -15,7 +15,7 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-tar --zstd -xf "$backup" -C "$tmp"
+tar -xf "$backup" -C "$tmp"   # zstd or gzip: tar tells them apart
 src=$(echo "$tmp"/mf-backup-*)
 mkdir -p "$root/repos" "$root/spool" "$root/logs"
 for b in "$src"/repos/*.bundle; do

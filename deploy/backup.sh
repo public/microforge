@@ -34,13 +34,16 @@ for f in users.toml mf.toml ci.toml audit.jsonl; do
 done
 [ -d "$ROOT/logs" ] && cp -r "$ROOT/logs" "$tmp/$name/logs"
 
-tar --zstd -cf "$OUT/$name.tar.zst.part" -C "$tmp" "$name"
-mv "$OUT/$name.tar.zst.part" "$OUT/$name.tar.zst"
-ls -1 "$OUT"/mf-backup-*.tar.zst | sort | head -n -"$KEEP" | xargs -r rm -f
+# zstd where it's installed, else gzip (a wicket box's image has no zstd); restore.sh takes either.
+if command -v zstd >/dev/null 2>&1; then z=--zstd ext=tar.zst; else z=--gzip ext=tar.gz; fi
+tar $z -cf "$OUT/$name.$ext.part" -C "$tmp" "$name"
+mv "$OUT/$name.$ext.part" "$OUT/$name.$ext"
+ls -1 "$OUT"/mf-backup-*.tar.* | grep -v '\.part$' | sort | head -n -"$KEEP" | xargs -r rm -f
+echo "$OUT/$name.$ext"
 
 if [ -n "${MF_BACKUP_DEST:-}" ]; then
   ssh="ssh -i ${MF_BACKUP_KEY:-$HOME/.ssh/mf-backup} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
-  rsync -a --partial -e "$ssh" "$OUT/$name.tar.zst" "$MF_BACKUP_DEST/"
+  rsync -a --partial -e "$ssh" "$OUT/$name.$ext" "$MF_BACKUP_DEST/"
   if [ -d "$ROOT/packages" ]; then
     rsync -a --partial --exclude=.uploads --exclude='*.json.tmp' -e "$ssh" "$ROOT/packages/" "$MF_BACKUP_DEST/packages/"
   fi

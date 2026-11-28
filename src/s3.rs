@@ -1,0 +1,255 @@
+//! A small S3 client for mf's backups (mf-7b2.8): PUT a file, list keys under a
+//! prefix, DELETE a key, each signed with AWS Signature Version 4. Path-style
+//! URLs (`<endpoint>/<bucket>/<key>`), which every S3-compatible store takes.
+//! mf in a wicket box holds the secret itself (wicket's program.secrets, a file
+//! under /run/secrets/), because S3 signs every request with it.
+
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Where backups go: `[backup.s3]` in mf.toml. Nothing has a default.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Config {
+    /// `https://host[:port]` (or `http://` for a store on loopback), no path.
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    /// Keys go under this prefix, e.g. `microforge/`.
+    pub prefix: String,
+    pub access_key_id: String,
+    /// The file holding the secret access key (e.g. /run/secrets/<name>), read at each use.
+    pub secret_file: PathBuf,
+    /// Trust exactly the certificates in this PEM file for the endpoint, instead of the public roots.
+    pub ca_file: Option<PathBuf>,
+}
+
+pub struct Client {
+    cfg: S3Config,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn new(cfg: S3Config) -> Result<Client> {
+        if !(cfg.endpoint.starts_with("https://") || cfg.endpoint.starts_with("http://")) || cfg.endpoint.contains('@') {
+            bail!("[backup.s3] endpoint must be http(s)://host[:port], with no user info");
+        }
+        let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(600)).try_proxy_from_env(true);
+        if let Some(ca) = &cfg.ca_file {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            let mut roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_file_iter(ca).with_context(|| format!("reading {}", ca.display()))? {
+                roots.add(c?)?;
+            }
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            b = b.tls_config(Arc::new(tls));
+        }
+        Ok(Client { cfg, agent: b.build() })
+    }
+
+    fn secret(&self) -> Result<String> {
+        let s = std::fs::read_to_string(&self.cfg.secret_file).with_context(|| format!("reading {}", self.cfg.secret_file.display()))?;
+        Ok(s.trim().to_string())
+    }
+
+    fn host(&self) -> &str {
+        self.cfg.endpoint.split_once("://").map(|(_, h)| h.trim_end_matches('/')).unwrap_or_default()
+    }
+
+    /// The full key for a name under the prefix.
+    pub fn key(&self, name: &str) -> String {
+        format!("{}{name}", self.cfg.prefix)
+    }
+
+    fn request(&self, method: &str, key: &str, query: &[(&str, &str)], payload_sha: &str) -> Result<(ureq::Request, String)> {
+        let path = format!("/{}/{}", uri_encode(&self.cfg.bucket, true), uri_encode(key, false));
+        let path = if key.is_empty() { format!("/{}", uri_encode(&self.cfg.bucket, true)) } else { path };
+        let mut q: Vec<(String, String)> = query.iter().map(|(k, v)| (uri_encode(k, true), uri_encode(v, true))).collect();
+        q.sort();
+        let query_s = q.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+        let amz = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let host = self.host().to_string();
+        let auth = authorization(
+            &self.cfg.access_key_id,
+            &self.secret()?,
+            &self.cfg.region,
+            method,
+            &path,
+            &query_s,
+            &[("host", &host), ("x-amz-content-sha256", payload_sha), ("x-amz-date", &amz)],
+            payload_sha,
+            &amz,
+        );
+        let url = format!("{}{path}{}{query_s}", self.cfg.endpoint.trim_end_matches('/'), if query_s.is_empty() { "" } else { "?" });
+        let r = self.agent.request(method, &url).set("x-amz-date", &amz).set("x-amz-content-sha256", payload_sha).set("authorization", &auth);
+        Ok((r, url))
+    }
+
+    fn check(res: std::result::Result<ureq::Response, ureq::Error>, what: &str) -> Result<ureq::Response> {
+        match res {
+            Ok(r) => Ok(r),
+            Err(ureq::Error::Status(code, r)) => {
+                let body = r.into_string().unwrap_or_default();
+                bail!("{what}: HTTP {code}: {}", body.chars().take(400).collect::<String>())
+            }
+            Err(e) => Err(e).with_context(|| what.to_string()),
+        }
+    }
+
+    /// Upload a file to `key` (signed over its sha256, read once to hash and once to send).
+    pub fn put_file(&self, key: &str, file: &Path) -> Result<()> {
+        let mut h = Sha256::new();
+        let mut f = std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        let sha = hex::encode(h.finalize());
+        let len = std::fs::metadata(file)?.len();
+        let (r, url) = self.request("PUT", key, &[], &sha)?;
+        let body = std::fs::File::open(file)?;
+        Self::check(r.set("content-length", &len.to_string()).send(body), &format!("PUT {url}"))?;
+        Ok(())
+    }
+
+    /// Every key under `prefix` (ListObjectsV2, following continuation tokens).
+    pub fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut keys = vec![];
+        let mut token: Option<String> = None;
+        loop {
+            let mut q = vec![("list-type", "2"), ("prefix", prefix)];
+            if let Some(t) = &token {
+                q.push(("continuation-token", t));
+            }
+            let (r, url) = self.request("GET", "", &q, EMPTY_SHA256)?;
+            let xml = Self::check(r.call(), &format!("GET {url}"))?.into_string()?;
+            keys.extend(xml_values(&xml, "Key"));
+            match (xml_values(&xml, "IsTruncated").first().map(String::as_str), xml_values(&xml, "NextContinuationToken").pop()) {
+                (Some("true"), Some(t)) => token = Some(t),
+                _ => break,
+            }
+        }
+        Ok(keys)
+    }
+
+    pub fn delete(&self, key: &str) -> Result<()> {
+        let (r, url) = self.request("DELETE", key, &[], EMPTY_SHA256)?;
+        Self::check(r.call(), &format!("DELETE {url}"))?;
+        Ok(())
+    }
+}
+
+/// Every `<tag>…</tag>` value in a (flat enough) S3 XML answer, unescaped.
+fn xml_values(xml: &str, tag: &str) -> Vec<String> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let mut out = vec![];
+    let mut rest = xml;
+    while let Some(a) = rest.find(&open) {
+        let after = &rest[a + open.len()..];
+        let Some(b) = after.find(&close) else { break };
+        out.push(after[..b].replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"));
+        rest = &after[b + close.len()..];
+    }
+    out
+}
+
+/// SigV4's URI encoding: everything but unreserved characters (and `/` in a path, unless `slash`).
+fn uri_encode(s: &str, slash: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            b'/' if !slash => out.push('/'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(k.map(|b| b ^ 0x36));
+    inner.update(msg);
+    let mut outer = Sha256::new();
+    outer.update(k.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// The `Authorization` header of a SigV4 request: `headers` are lowercase names with their
+/// values, all of them signed; `path` and `query` already canonical.
+#[allow(clippy::too_many_arguments)]
+fn authorization(key_id: &str, secret: &str, region: &str, method: &str, path: &str, query: &str, headers: &[(&str, &str)], payload: &str, amz: &str) -> String {
+    let mut hs: Vec<(&str, &str)> = headers.to_vec();
+    hs.sort();
+    let canon_h: String = hs.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
+    let signed = hs.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(";");
+    let creq = format!("{method}\n{path}\n{query}\n{canon_h}\n{signed}\n{payload}");
+    let date = &amz[..8];
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let sts = format!("AWS4-HMAC-SHA256\n{amz}\n{scope}\n{}", hex::encode(Sha256::digest(creq.as_bytes())));
+    let k = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k = hmac(&k, region.as_bytes());
+    let k = hmac(&k, b"s3");
+    let k = hmac(&k, b"aws4_request");
+    let sig = hex::encode(hmac(&k, sts.as_bytes()));
+    format!("AWS4-HMAC-SHA256 Credential={key_id}/{scope}, SignedHeaders={signed}, Signature={sig}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AWS's own worked example (S3 API reference, "Signature Calculations for the Authorization
+    /// Header", GET Object): the published signature for the published example credentials.
+    #[test]
+    fn sigv4_matches_the_published_example() {
+        let a = authorization(
+            &["AKIAIOSFODNN7", "EXAMPLE"].concat(),
+            &["wJalrXUtnFEMI/K7MDENG/bPxRfiCY", "EXAMPLEKEY"].concat(),
+            "us-east-1",
+            "GET",
+            "/test.txt",
+            "",
+            &[("host", "examplebucket.s3.amazonaws.com"), ("range", "bytes=0-9"), ("x-amz-content-sha256", EMPTY_SHA256), ("x-amz-date", "20130524T000000Z")],
+            EMPTY_SHA256,
+            "20130524T000000Z",
+        );
+        assert!(a.ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"), "{a}");
+        assert!(a.contains("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date"));
+    }
+
+    #[test]
+    fn hmac_matches_rfc_4231() {
+        assert_eq!(hex::encode(hmac(b"Jefe", b"what do ya want for nothing?")), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    #[test]
+    fn list_answers_and_encoding() {
+        let x = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>p/a&amp;b</Key></Contents><Contents><Key>p/c</Key></Contents><NextContinuationToken>t1</NextContinuationToken></ListBucketResult>";
+        assert_eq!(xml_values(x, "Key"), ["p/a&b", "p/c"]);
+        assert_eq!(xml_values(x, "NextContinuationToken"), ["t1"]);
+        assert_eq!(uri_encode("a b/c+d", false), "a%20b/c%2Bd");
+        assert_eq!(uri_encode("a/b", true), "a%2Fb");
+    }
+}

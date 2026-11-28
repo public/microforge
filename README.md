@@ -175,7 +175,14 @@ logs. With `MF_BACKUP_DEST=user@host:dir` it also rsyncs each one off the
 box, and packages (whose files never change) to `MF_BACKUP_DEST/packages/`
 incrementally rather than in every tarball. `deploy/mf-backup.timer` runs it
 nightly; `deploy/restore.sh <tarball> <new-root> [<packages-dir>]` rebuilds a
-data root you can point `mf serve` at.
+data root you can point `mf serve` at. The tarball is zstd where it's installed, else gzip;
+restore.sh takes either.
+
+Where mf can't reach another machine by ssh (mf in a wicket box), mf.toml's `[backup]` has mf
+serve make one every `every_hours` itself: it runs backup.sh, uploads the tarball and any package
+files the store lacks to an S3 store (`[backup.s3]`: endpoint, bucket, region, prefix, key id,
+and the file holding the secret; signed with SigV4), and keeps the newest `keep` tarballs there.
+`mf backup now` makes one at once.
 
 ## Not yet
 
