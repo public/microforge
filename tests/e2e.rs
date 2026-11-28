@@ -1543,10 +1543,20 @@ fn ci_runs_jobs_side_by_side_up_to_its_limit() {
     let v2 = json(&a(&["ci", "wait", "agent/mf-2-two", "--timeout", "60", "--json"]));
     let took = t0.elapsed();
     assert_eq!((v1["ci"]["status"].as_str(), v2["ci"]["status"].as_str()), (Some("pass"), Some("pass")), "{v1} {v2}");
-    // Six 3-second jobs (three per run) take 18 s one at a time; four at once, well under that.
-    // One at a time they take at least 18 s; anything less means they overlapped (CI in a gVisor
-    // box is slower than a host, so the bound is that, not a guess at overhead).
-    assert!(took < Duration::from_secs(17), "took {took:?}: jobs didn't run side by side");
+    // Side by side, from the notes themselves rather than the wall clock (CI in a gVisor box is
+    // slower, and everything around the jobs takes longer there): some two of the six jobs ran
+    // at the same time, each started before the other ended.
+    let _ = took;
+    let spans: Vec<(i64, i64)> = [&v1, &v2]
+        .iter()
+        .flat_map(|v| v["ci"]["jobs"].as_array().unwrap().iter().filter(|j| j["job"] != "ci/last").cloned().collect::<Vec<_>>())
+        .map(|j| {
+            let s = chrono_secs(j["started"].as_str().unwrap());
+            (s, s + j["duration_s"].as_i64().unwrap_or(0))
+        })
+        .collect();
+    let overlap = spans.iter().enumerate().any(|(i, a)| spans.iter().skip(i + 1).any(|b| a.0 < b.1 && b.0 < a.1));
+    assert!(overlap, "no two jobs ran at once: {spans:?}");
     // The job that needed the others started after all three ended.
     let jobs = v1["ci"]["jobs"].as_array().unwrap();
     let ended_by = |j: &serde_json::Value| j["started"].as_str().map(|s| chrono_secs(s) + j["duration_s"].as_u64().unwrap_or(0) as i64);
