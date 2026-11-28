@@ -1,0 +1,26 @@
+# MF_ROOT/ci.toml for mf running in a wicket box (mf-7b2.13): each job in a child box of mf's own,
+# started through its gateway, on the CI image beside this file. Replace IMAGE with the digest
+# build.sh printed (name@sha256:…), here and in mf.yaml's zone.images. A child's limits must fit
+# within mf's own zone's (spawn only narrows), so mf.yaml's zone.limits must be at least the
+# largest profile's memory and cpus here.
+sandbox = "spawn"
+timeout_s = 1800
+image = "IMAGE"
+memory = "2g"
+cpus = 2
+
+[env]
+PATH = "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"
+CARGO_HOME = "/usr/local/cargo"
+RUSTUP_HOME = "/usr/local/rustup"
+CARGO_NET_OFFLINE = "true"
+
+# runs-on: rust (microforge)
+[profile.rust]
+
+# runs-on: wicket. Its tests run 8 threads (.config/nextest.toml) and its release build is long.
+[profile.wicket]
+timeout_s = 5400
+memory = "8g"
+cpus = 4
+env = { npm_config_cache = "/opt/npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }

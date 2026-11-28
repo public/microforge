@@ -902,6 +902,16 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_in_box_ci_toml_parses() {
+        let s = parse(include_str!("../deploy/wicket/ci-image/ci.toml")).unwrap();
+        assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
+        assert_eq!(s.profiles["wicket"].boxed.memory, "8g");
+        assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("IMAGE"));
+        assert_eq!(s.profiles["wicket"].env["npm_config_offline"], "true");
+        assert_eq!(s.profiles["rust"].env["CARGO_NET_OFFLINE"], "true");
+    }
+
+    #[test]
     fn a_spawned_jobs_prelude_runs_where_its_payload_was_unpacked() {
         let p = box_prelude_in(&BTreeMap::new(), "\"$MF_BOX\"");
         assert!(p.contains("cd \"$MF_BOX\"/work\n"), "{p}");
