@@ -79,7 +79,8 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # sandbox = "spawn"
 # memory = "2g"
 # [spawn]
-# gateway = "http://wicket.internal:8081/mcp"   # default
-# feed_port = 8471                              # default; never mf's own port
+# gateway = "http://wicket.internal:8081/mcp"
+# feed_port = 8471                              # never mf's own port
+# start_timeout_s = 300                         # a job's box must fetch its payload within this
 # [ci.profile.rust]
 # image = "microforge/ci-rust@sha256:..."

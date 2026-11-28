@@ -29,10 +29,12 @@ overlays = [
   "/usr/local/cargo/advisory-dbs:/workspace/.cargo/advisory-dbs",
 ]
 
-# The box's gateway, and the job feed's port (never mf's own).
+# The box's gateway, the job feed's port (never mf's own), and how long a job's box has to fetch
+# its payload before the job ends as an error (a box that never started holds no slot for long).
 [ci.spawn]
 gateway = "http://wicket.internal:8081/mcp"
 feed_port = 8471
+start_timeout_s = 300
 
 [ci.env]
 PATH = "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"

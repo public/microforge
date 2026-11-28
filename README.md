@@ -140,7 +140,9 @@ git config --global credential.http://127.0.0.1:8470.helper \
   itself, as a child through its box's gateway (wicket's `spawn` tool; mf's manifest needs
   `program.max_children`). The child has no reach and holds no token: it links back to mf's job
   feed (`[spawn] feed_port`, 8471, never mf's own port), fetches its checkout and script by a
-  per-job secret, and streams its output and exit status back. Profiles name an `image`, as for
+  per-job secret, and streams its output and exit status back. A box that hasn't fetched its job
+  within `[spawn] start_timeout_s` ends the job as an error; one its node had no room for is
+  asked for again every 30 s until the job's time runs out. Profiles name an `image`, as for
   `"wicket"`.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.

@@ -71,6 +71,7 @@ struct WicketConfig {
 struct SpawnConfig {
     gateway: Option<String>,
     feed_port: Option<u16>,
+    start_timeout_s: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -194,7 +195,11 @@ impl Settings {
                 if feed_port == 0 {
                     bail!("mf.toml: [ci.spawn] feed_port must be a port, not 0");
                 }
-                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port })
+                let start_timeout_s = need(sp.start_timeout_s, "spawn.start_timeout_s")?;
+                if start_timeout_s == 0 {
+                    bail!("mf.toml: [ci.spawn] start_timeout_s must be at least 1");
+                }
+                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port, start_timeout: Duration::from_secs(start_timeout_s) })
             }
             "none" => Sandbox::None,
             "off" => Sandbox::Off,
@@ -966,6 +971,7 @@ mod tests {
                 if let toml::Value::Table(w) = t.entry("spawn").or_insert(toml::Value::Table(toml::Table::new())) {
                     w.entry("gateway").or_insert("http://gw/mcp".into());
                     w.entry("feed_port").or_insert(8471.into());
+                    w.entry("start_timeout_s").or_insert(300.into());
                 }
             }
             _ => {}
@@ -989,8 +995,13 @@ mod tests {
         }
         let spawn = "sandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[env]\nPATH = \"/bin\"\nHOME = \"/tmp\"\n";
         assert!(raw(spawn).unwrap_err().to_string().contains("[ci.spawn]"));
-        assert!(raw(&format!("{spawn}[spawn]\nfeed_port = 8471\n")).unwrap_err().to_string().contains("spawn.gateway"));
-        assert!(raw(&format!("{spawn}[spawn]\ngateway = \"http://g/mcp\"\n")).unwrap_err().to_string().contains("spawn.feed_port"));
+        let keys = ["gateway = \"http://g/mcp\"", "feed_port = 8471", "start_timeout_s = 300"];
+        assert!(raw(&format!("{spawn}[spawn]\n{}\n", keys.join("\n"))).is_ok());
+        for (i, name) in ["spawn.gateway", "spawn.feed_port", "spawn.start_timeout_s"].iter().enumerate() {
+            let rest: Vec<&str> = keys.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, k)| *k).collect();
+            let e = raw(&format!("{spawn}[spawn]\n{}\n", rest.join("\n"))).unwrap_err().to_string();
+            assert!(e.contains(name), "{name}: {e}");
+        }
         let wicket = spawn.replace("\"spawn\"", "\"wicket\"");
         assert!(raw(&format!("{wicket}[wicket]\nnode = \"n\"\n")).unwrap_err().to_string().contains("wicket.bin"));
         assert!(raw(&format!("{}[wicket]\nbin = \"wicket\"\n", wicket.replace("memory = \"1g\"\n", ""))).unwrap_err().to_string().contains("memory"));
@@ -1106,12 +1117,12 @@ mod tests {
 
     #[test]
     fn spawn_settings() {
-        let s = parse("sandbox = \"spawn\"\nmemory = \"2g\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 8471\n[profile.rust]\nimage = \"ci-rust@sha256:00\"\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471 }));
+        let s = parse("sandbox = \"spawn\"\nmemory = \"2g\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 8471\nstart_timeout_s = 300\n[profile.rust]\nimage = \"ci-rust@sha256:00\"\n").unwrap();
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471, start_timeout: Duration::from_secs(300) }));
         assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("ci-rust@sha256:00"));
         assert_eq!(s.profiles["rust"].boxed.memory, "2g");
-        let s = parse("sandbox = \"spawn\"\n[spawn]\ngateway = \"http://gw:1/mcp\"\nfeed_port = 9000\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000 }));
+        let s = parse("sandbox = \"spawn\"\n[spawn]\ngateway = \"http://gw:1/mcp\"\nfeed_port = 9000\nstart_timeout_s = 60\n").unwrap();
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000, start_timeout: Duration::from_secs(60) }));
         for bad in [
             "sandbox = \"spawn\"\n[spawn]\nfeed_port = 0\n",
             "sandbox = \"bwrap\"\n[spawn]\n",

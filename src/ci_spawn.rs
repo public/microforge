@@ -33,6 +33,9 @@ pub struct SpawnRunner {
     pub gateway: String,
     /// The port the job feed listens on, in mf's box.
     pub feed_port: u16,
+    /// How long a job's box has, from `spawn`, to fetch its payload. Past it, the
+    /// job ends as an error instead of holding its slot until its timeout (mf-o1k).
+    pub start_timeout: Duration,
 }
 
 
@@ -80,6 +83,8 @@ struct Slot {
     payload: Arc<std::path::PathBuf>,
     log: Arc<Mutex<File>>,
     exit: Option<i32>,
+    /// Whether its box has asked for its payload yet.
+    fetched: bool,
 }
 
 /// The job feed: every job running now, by its secret (mf runs several at once).
@@ -141,11 +146,24 @@ impl Feed {
     fn exit(&self, secret: &str) -> Option<i32> {
         self.slots.lock().unwrap().get(secret).and_then(|s| s.exit)
     }
+
+    fn fetched(&self, secret: &str) -> bool {
+        self.slots.lock().unwrap().get(secret).is_some_and(|s| s.fetched)
+    }
 }
 
 fn find<'a>(slots: &'a HashMap<String, Slot>, secret: &str) -> Option<&'a Slot> {
     // Compared in constant time, each against the one asked for.
     slots.iter().find(|(k, _)| same(k, secret)).map(|(_, v)| v)
+}
+
+/// Notes that a job's box has asked for its payload.
+fn mark_fetched(slots: &Mutex<HashMap<String, Slot>>, secret: &str) {
+    let mut g = slots.lock().unwrap();
+    let key = g.keys().find(|k| same(k, secret)).cloned();
+    if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
+        s.fetched = true;
+    }
 }
 
 fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
@@ -167,6 +185,9 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
         let _ = req.respond(not_found());
         return;
     };
+    if what == "payload" {
+        mark_fetched(slots, &secret);
+    }
     match what.as_str() {
         "payload" => match File::open(payload.as_path()) {
             Ok(f) => {
@@ -304,14 +325,49 @@ pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File
     }
     let log = Arc::new(Mutex::new(log));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false });
     let ended = run_child(r, feed, child, &secret, &log, timeout);
     feed.slots.lock().unwrap().remove(&secret);
     std::fs::remove_file(&tarball).ok();
     ended
 }
 
+/// What one try at a job's box came to.
+enum Try {
+    Ended(Ended),
+    /// Its node had no room for the box (wicket's "no room on this node"): worth trying again.
+    NoRoom(String),
+}
+
+/// How long mf waits before asking again for a box its node had no room for.
+pub const NO_ROOM_RETRY: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
+
+fn no_room(s: &str) -> bool {
+    s.contains("no room on this node") || s.contains("no room for the box")
+}
+
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
+    let deadline = Instant::now() + timeout + GRACE;
+    loop {
+        // The box gets what is left of the job's time, so it never outlives mf's wait.
+        let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(GRACE).max(Duration::from_secs(60));
+        match try_child(r, feed, child, secret, log, left, deadline)? {
+            Try::Ended(e) => return Ok(e),
+            Try::NoRoom(why) => {
+                if Instant::now() + NO_ROOM_RETRY + r.start_timeout >= deadline {
+                    return Ok(Ended::Box(format!("its node never had room for its box: {why}")));
+                }
+                {
+                    let mut f = log.lock().unwrap();
+                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet; asking again in {}s ({})", NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
+                }
+                std::thread::sleep(NO_ROOM_RETRY);
+            }
+        }
+    }
+}
+
+fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant) -> Result<Try> {
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
         "name": child.name,
@@ -322,26 +378,40 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     if let Some(i) = child.image {
         args["image"] = i.into();
     }
-    let said = call(&r.gateway, "spawn", args, Duration::from_secs(60)).context("starting the job's box")?;
+    let said = match call(&r.gateway, "spawn", args, Duration::from_secs(60)) {
+        Ok(s) => s,
+        Err(e) if no_room(&format!("{e:#}")) => return Ok(Try::NoRoom(format!("{e:#}"))),
+        Err(e) => return Err(e).context("starting the job's box"),
+    };
     let run = first_run_id(&said);
     {
         let mut f = log.lock().unwrap();
         let _ = writeln!(f, "microforge: job box {}", run.as_deref().unwrap_or("(no run id in the answer)"));
     }
-    let deadline = Instant::now() + timeout + GRACE;
+    let start_by = Instant::now() + r.start_timeout;
     let mut ended_at: Option<(Instant, String)> = None;
     loop {
         if let Some(c) = feed.exit(secret) {
-            return Ok(Ended::Exited(c));
+            return Ok(Try::Ended(Ended::Exited(c)));
         }
         if let Some((at, why)) = &ended_at {
+            if !feed.fetched(secret) && no_room(why) {
+                return Ok(Try::NoRoom(why.clone()));
+            }
             // Its status may still be on its way after the box's end is known.
             if at.elapsed() > Duration::from_secs(5) {
-                return Ok(Ended::Box(why.clone()));
+                return Ok(Try::Ended(Ended::Box(why.clone())));
             }
         }
         if Instant::now() >= deadline {
-            return Ok(Ended::TimedOut);
+            return Ok(Try::Ended(Ended::TimedOut));
+        }
+        if ended_at.is_none() && !feed.fetched(secret) && Instant::now() >= start_by {
+            return Ok(Try::Ended(Ended::Box(format!(
+                "its box ({}) never fetched its payload within {}s of starting: it didn't start, or can't reach the job feed",
+                run.as_deref().unwrap_or("no run id"),
+                r.start_timeout.as_secs()
+            ))));
         }
         if ended_at.is_none() {
             // Only this job's own end: whichever job's thread reads a message files
@@ -435,7 +505,7 @@ mod tests {
         let (gw, _) = mock_gateway(feed.port, childdir.path().to_path_buf(), post_status);
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30) };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1 };
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20)).unwrap();
@@ -479,6 +549,7 @@ mod tests {
             }),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
+            fetched: false,
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
         assert_eq!(get("/job/s3cret/payload").unwrap().into_string().unwrap(), "payload");
@@ -525,4 +596,95 @@ mod tests {
         assert_eq!(first_run_id("started program mf-ci-x: run run_01m8abc, zone z").as_deref(), Some("run_01m8abc"));
         assert_eq!(first_run_id("no id"), None);
     }
+    /// A gateway whose children never run: `spawn` answers with a run id (and
+    /// `first_spawn` for the first one), `await_message` with `message(run)` or nothing.
+    fn idle_gateway(first_spawn: Option<&'static str>, message: fn(&str) -> Option<String>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = spawns.clone();
+        std::thread::spawn(move || {
+            let mut last = String::new();
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let (err, text) = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        last = format!("run_01idle{i}");
+                        match (i, first_spawn) {
+                            (0, Some(t)) => (true, t.to_string()),
+                            _ => (false, format!("started {last}")),
+                        }
+                    }
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        (false, message(&last).unwrap_or_else(|| "no message".into()))
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (gw, spawns)
+    }
+
+    fn go_idle(gw: String, start_timeout: Duration, timeout: Duration) -> (Ended, String, Duration) {
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("true");
+        let logdir = tempfile::tempdir().unwrap();
+        let logp = logdir.path().join("log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1 };
+        let t0 = Instant::now();
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), timeout).unwrap();
+        (ended, std::fs::read_to_string(&logp).unwrap(), t0.elapsed())
+    }
+
+    #[test]
+    fn a_box_that_never_fetches_ends_the_job_at_the_start_deadline() {
+        let (gw, _) = idle_gateway(None, |_| None);
+        let (ended, _, took) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        match ended {
+            Ended::Box(why) => assert!(why.contains("never fetched its payload") && why.contains("run_01idle0"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(took < Duration::from_secs(10), "waited {took:?}, not the start deadline");
+    }
+
+    #[test]
+    fn no_room_on_the_node_asks_again_instead_of_failing() {
+        // The first box's run ends at once for want of room; the second is refused at spawn; the third starts (and never fetches).
+        let (gw, spawns) = idle_gateway(None, |run| {
+            (run == "run_01idle0").then(|| format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#))
+        });
+        let (ended, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(log.contains("no room on the node for the job's box yet"), "{log}");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again");
+        match ended {
+            Ended::Box(why) => assert!(why.contains("never fetched"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+
+        let (gw, spawns) = idle_gateway(Some("no room on this node for the box: memory: its limit is 8192 MiB"), |_| None);
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(log.contains("no room on the node"), "{log}");
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a refusal at spawn is asked again too");
+    }
+
+    #[test]
+    fn no_room_until_the_deadline_is_the_boxs_end() {
+        let (gw, _) = idle_gateway(None, |run| {
+            Some(format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"no room on this node for the box"}}"#))
+        });
+        // A 1 s job: no time to ask again.
+        let (ended, _, _) = go_idle(gw, Duration::from_secs(200), Duration::from_secs(1));
+        match ended {
+            Ended::Box(why) => assert!(why.contains("never had room"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
 }
