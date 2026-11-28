@@ -803,6 +803,11 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     let g = |args: &[&str]| -> Result<bool> {
         Ok(Command::new("git").arg("-C").arg(&work).args(args).stdout(Stdio::null()).status()?.success())
     };
+    // One checkout at a time per server: jobs cloning the same bare repo at once
+    // sometimes found the commit missing (seen with jobs side by side). A clone
+    // takes a moment; the jobs themselves still run side by side.
+    static CHECKOUT: Mutex<()> = Mutex::new(());
+    let _one = CHECKOUT.lock().unwrap();
     // --no-hardlinks: the job must not share object files with the bare repo.
     let cloned = Command::new("git")
         .args(["clone", "--quiet", "--no-hardlinks", "--no-checkout"])
@@ -820,6 +825,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     if let Some(m) = ctx.main {
         g(&["branch", "--force", "main", m])?;
     }
+    drop(_one);
     let script = boxdir.join("job.sh");
     std::fs::write(&script, workflow::script(job))?;
 

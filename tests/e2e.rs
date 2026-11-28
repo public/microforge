@@ -57,7 +57,8 @@ fn start_with(root: &Path, ci_toml: &str, sandboxed: bool) -> Server {
         .spawn()
         .unwrap();
     let url = format!("http://{listen}");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Generous: CI runs the suite's servers side by side on a busy machine.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while ureq::get(&format!("{url}/healthz")).call().is_err() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
