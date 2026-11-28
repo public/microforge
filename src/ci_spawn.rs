@@ -313,7 +313,9 @@ fn file_ended(m: &str) {
     let mut g = ENDED.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
     for id in run_ids(m) {
-        map.insert(id, m.chars().take(600).collect());
+        // Whole: wicket's run_finished is JSON, and its cause (e.g. "no room on this node") can
+        // come after the first few hundred characters. The log trims it.
+        map.insert(id, m.to_string());
     }
 }
 
@@ -711,6 +713,20 @@ mod tests {
         let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node"), "{log}");
         assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a refusal at spawn is asked again too");
+    }
+
+    #[test]
+    fn no_room_is_seen_however_long_the_end_message() {
+        // As wicket sends it: the cause after a long "from" block.
+        let (gw, spawns) = idle_gateway(None, |run| {
+            (run == "run_01idle0").then(|| {
+                let pad = "x".repeat(900);
+                format!(r#"{{"message_id":"m-1","kind":"run_finished","from":{{"agent":"mf-ci-ci-rust","run":"{run}","pad":"{pad}"}},"status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#)
+            })
+        });
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(log.contains("no room on the node for the job's box yet"), "{log}");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again");
     }
 
     #[test]

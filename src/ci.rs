@@ -1030,6 +1030,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             ci_spawn::Ended::Exited(c) => Outcome::Exited(c),
             ci_spawn::Ended::Box(why) => {
                 let mut f = std::fs::OpenOptions::new().append(true).open(log_path)?;
+                let why: String = why.chars().take(1500).collect();
                 std::io::Write::write_all(&mut f, format!("\nmicroforge: the job's box ended without a status: {why}\n").as_bytes())?;
                 Outcome::BoxFailed(-1)
             }
