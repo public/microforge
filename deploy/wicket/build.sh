@@ -14,6 +14,10 @@ sha=$(git -C "$repo" rev-parse "$rev^{commit}")
 src=$(mktemp -d)
 trap 'rm -rf "$src"' EXIT
 git -C "$repo" archive "$sha" | tar -x -C "$src"
+# git archive gives files their commit's time, which can be older than what the shared target
+# directory last built: cargo would then keep a stale mf. Now-dated sources always rebuild mf
+# itself (its dependencies stay cached).
+find "$src" -type f -exec touch {} +
 target=x86_64-unknown-linux-musl
 (cd "$src" && CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-gcc} \
   CARGO_TARGET_DIR="$repo/target" cargo build --release --locked --target "$target")
@@ -21,7 +25,7 @@ install -m 0755 "$repo/target/$target/release/mf" "$here/program/mf"
 strip "$here/program/mf" 2>/dev/null || true
 printf '%s\n' "$sha" > "$here/program/COMMIT"
 "$here/program/mf" --version
-echo "built program/mf from $sha"
+echo "built program/mf from $sha ($(sha256sum "$here/program/mf" | cut -c1-12))"
 if command -v wicket >/dev/null; then
   echo "pin it in mf.yaml as program.digest: $(wicket program digest "$here/program" 2>&1)"
 fi

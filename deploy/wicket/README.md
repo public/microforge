@@ -21,7 +21,7 @@ As a wicket operator (`wicket-operators`; approving the name needs root or a pas
 ```sh
 rustup target add x86_64-unknown-linux-musl   # once
 deploy/wicket/build.sh main                    # program/mf from main; prints its digest
-# put that digest in mf.yaml as program.digest, and pin image: (wicket image digest …)
+# put that digest in mf.yaml as program.digest
 wicket run deploy/wicket/mf.yaml               # the first run makes the volume (see below)
 ```
 

@@ -14,10 +14,7 @@ program:
   # /workspace. Pin it: build.sh prints the digest (`wicket program digest program`).
   source: program
   # digest: sha256:…
-  # Any agent image will do: mf is static and needs only bash and curl from it. wicket/claude-code:poc
-  # is NOT the installed build's agent image; it is named because that one isn't built on home1.
-  # Pin it by digest (`wicket image digest wicket/claude-code:poc`).
-  image: wicket/claude-code:poc
+  # No image: the installation's agent image (mf is static and needs only bash and curl from it).
 placement:
   # Where its data is: the node whose kept volume holds it. A first run can't satisfy this, since
   # no node holds the volume yet (wicket wk-2aeoc): leave it out for the first run.
