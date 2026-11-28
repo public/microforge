@@ -299,6 +299,12 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
             .map(|h| h.value.as_str().to_string())
     };
     let exe = std::env::current_exe().context("finding mf binary")?;
+    // mf's own hooks are its push gate and CI trigger: they run whatever the
+    // machine's git config says. A system config may turn hooks off (wicket's
+    // agent image sets core.hooksPath=/dev/null), which would let any push
+    // through unchecked, so this repo's hooks directory is named explicitly.
+    let name = rest.split('/').next().unwrap_or_default();
+    let hooks = forge.repo(name.strip_suffix(".git").unwrap_or(name))?.join("hooks");
     let mut cmd = Command::new("git");
     cmd.arg("http-backend")
         .env_clear()
@@ -315,7 +321,10 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         .env("MF_USER", &p.user)
         .env("MF_ROLE", p.role.to_string())
         .env("MF_ACTOR", p.actor())
-        .env("MF_ON_BEHALF_OF", p.on_behalf_of().unwrap_or_default());
+        .env("MF_ON_BEHALF_OF", p.on_behalf_of().unwrap_or_default())
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", &hooks);
     if let Some(v) = hdr("Content-Type") {
         cmd.env("CONTENT_TYPE", v);
     }
