@@ -40,7 +40,11 @@ impl Client {
         if !(cfg.endpoint.starts_with("https://") || cfg.endpoint.starts_with("http://")) || cfg.endpoint.contains('@') {
             bail!("[backup.s3] endpoint must be http(s)://host[:port], with no user info");
         }
-        let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(600)).try_proxy_from_env(true);
+        // Through the environment's proxy (a wicket box's egress), but never for a store on this
+        // machine's loopback, which the proxy can't reach.
+        let host = cfg.endpoint.split_once("://").map(|(_, h)| h).unwrap_or_default();
+        let local = ["127.0.0.1", "localhost", "[::1]"].iter().any(|l| host.starts_with(l));
+        let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(600)).try_proxy_from_env(!local);
         if let Some(ca) = &cfg.ca_file {
             use rustls::pki_types::{CertificateDer, pem::PemObject};
             let mut roots = rustls::RootCertStore::empty();
