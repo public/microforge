@@ -45,9 +45,12 @@ use std::time::{Duration, Instant};
 ///
 /// With `sandbox = "wicket"` each job runs in a fresh wicket program box
 /// (`wicket run`, so mf's user must be a wicket operator): no reach, so no
-/// network, and nothing of this host but its checkout and script. Host paths
-/// can't be bound into a box, so `ro_binds` and `overlays` are refused; a
-/// profile names the image with the job's tools instead.
+/// network, and nothing of this host but its checkout and script. A profile
+/// names the image with the job's tools. A box can't see host paths, so there
+/// `ro_binds` and `overlays` name paths *in the image*, set up before the job
+/// runs: a read-only path is linked where the job looks for it, an overlay is
+/// copied there, writable (the image's own filesystem is read-only, e.g. a
+/// crate cache whose CARGO_HOME must take locks).
 ///
 /// ```toml
 /// sandbox = "wicket"
@@ -253,9 +256,6 @@ impl Settings {
         profiles.insert("default".to_string(), default);
         let boxed = matches!(sandbox, Sandbox::Wicket(_) | Sandbox::Spawn(_));
         for (name, p) in &profiles {
-            if boxed && !(p.ro_binds.is_empty() && p.overlays.is_empty()) {
-                bail!("ci.toml: profile {name}: a wicket box can't see host paths; drop ro_binds and overlays and name an image with the tools");
-            }
             let set = p.boxed.image.is_some() || p.boxed.memory != "1g" || p.boxed.cpus != 1;
             if !boxed && set {
                 bail!("ci.toml: profile {name}: image, memory and cpus are only for sandbox = \"wicket\" or \"spawn\"");
@@ -596,15 +596,29 @@ fn box_manifest(job: &PlannedJob, b: &BoxSpec, timeout: Duration) -> Result<Stri
 }
 
 /// What the box runs: the job's environment, then its script, in its checkout.
+#[cfg(test)]
 fn box_prelude(env: &BTreeMap<String, String>) -> String {
-    box_prelude_in(env, "/workspace")
+    box_prelude_in(env, "/workspace", &[], &[])
 }
 
 /// The prelude with its box directory given as a shell word (`"$MF_BOX"` for a
 /// spawned child, which unpacks its payload where its bootstrap says).
-fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str) -> String {
+/// `ro` and `overlays` are the profile's paths in the image: each read-only one
+/// linked at its path in the job, each overlay copied there, writable.
+fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, PathBuf)], overlays: &[(PathBuf, PathBuf)]) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
-    let mut s = String::from("#!/bin/bash\n");
+    let qp = |p: &Path| q(&p.to_string_lossy());
+    let mut s = String::from("#!/bin/bash\nset -e\n");
+    for (from, _) in ro.iter().chain(overlays) {
+        s.push_str(&format!("[ -e {f} ] || {{ echo \"microforge: {fs} is not in this image (ci.toml ro_binds/overlays)\" >&2; exit 97; }}\n", f = qp(from), fs = from.display()));
+    }
+    for (from, to) in ro {
+        s.push_str(&format!("mkdir -p \"$(dirname {t})\" && ln -sfn {f} {t}\n", f = qp(from), t = qp(to)));
+    }
+    for (from, to) in overlays {
+        s.push_str(&format!("mkdir -p {t} && cp -a {f}/. {t}/\n", f = qp(from), t = qp(to)));
+    }
+    s.push_str("set +e\n");
     for (k, v) in env {
         s.push_str(&format!("export {k}={}\n", q(v)));
     }
@@ -675,7 +689,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 
     let log = std::fs::File::create(log_path)?;
     if let Sandbox::Spawn(r) = sandbox {
-        std::fs::write(boxdir.join("run.sh"), box_prelude_in(&env, "\"$MF_BOX\""))?;
+        std::fs::write(boxdir.join("run.sh"), box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays))?;
         let feed = ci_spawn::Feed::shared(r.feed_port)?;
         let name = box_name(job);
         let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus };
@@ -715,7 +729,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             c
         }
         Sandbox::Wicket(w) => {
-            std::fs::write(boxdir.join("run.sh"), box_prelude(&env))?;
+            std::fs::write(boxdir.join("run.sh"), box_prelude_in(&env, "/workspace", &profile.ro_binds, &profile.overlays))?;
             let manifest = tmp.path().join("job.yaml");
             std::fs::write(&manifest, box_manifest(job, &profile.boxed, timeout)?)?;
             let mut c = Command::new(&w.bin);
@@ -842,9 +856,9 @@ mod tests {
 
     #[test]
     fn wicket_settings_are_refused_where_they_cant_apply() {
-        // A box can't see host paths.
-        assert!(parse("sandbox = \"wicket\"\nro_binds = [\"/opt/rust\"]").is_err());
-        assert!(parse("sandbox = \"wicket\"\n[profile.rust]\noverlays = [\"/a:/b\"]").is_err());
+        // In a box, ro_binds and overlays are paths in the image.
+        assert!(parse("sandbox = \"wicket\"\nro_binds = [\"/opt/rust\"]").is_ok());
+        assert!(parse("sandbox = \"spawn\"\n[profile.rust]\noverlays = [\"/a:/b\"]").is_ok());
         // Box settings without a box.
         assert!(parse("[wicket]\nbin = \"wicket\"").is_err());
         assert!(parse("image = \"x:1\"").is_err());
@@ -891,7 +905,6 @@ mod tests {
         let s = parse("sandbox = \"spawn\"\n[spawn]\ngateway = \"http://gw:1/mcp\"\nfeed_port = 9000\n").unwrap();
         assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000 }));
         for bad in [
-            "sandbox = \"spawn\"\nro_binds = [\"/opt\"]\n",
             "sandbox = \"spawn\"\n[spawn]\nfeed_port = 0\n",
             "sandbox = \"bwrap\"\n[spawn]\n",
             "sandbox = \"wicket\"\n[spawn]\n",
@@ -908,12 +921,44 @@ mod tests {
         assert_eq!(s.profiles["wicket"].boxed.memory, "8g");
         assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("IMAGE"));
         assert_eq!(s.profiles["wicket"].env["npm_config_offline"], "true");
+        assert_eq!(s.profiles["wicket"].overlays.len(), 3, "the default profile's two and npm's");
+        assert_eq!(s.profiles["rust"].env["CARGO_HOME"], "/workspace/.cargo");
         assert_eq!(s.profiles["rust"].env["CARGO_NET_OFFLINE"], "true");
     }
 
     #[test]
+    fn in_a_box_paths_in_the_image_are_linked_or_copied_before_the_job() {
+        let ro = [(PathBuf::from("/usr/local/cargo/registry/cache"), PathBuf::from("/workspace/cargo/registry/cache"))];
+        let ov = [(PathBuf::from("/opt/npm cache"), PathBuf::from("/workspace/npm"))];
+        let p = box_prelude_in(&BTreeMap::new(), "/workspace", &ro, &ov);
+        assert!(p.contains("[ -e '/usr/local/cargo/registry/cache' ] || "), "{p}");
+        assert!(p.contains("ln -sfn '/usr/local/cargo/registry/cache' '/workspace/cargo/registry/cache'"), "{p}");
+        assert!(p.contains("cp -a '/opt/npm cache'/. '/workspace/npm'/"), "{p}");
+        // They run before the job, which stays last.
+        assert!(p.find("ln -sfn").unwrap() < p.find("exec bash").unwrap());
+        // Run for real: a link and a writable copy appear, the image's originals untouched.
+        let t = tempfile::tempdir().unwrap();
+        let (img, job) = (t.path().join("img"), t.path().join("job"));
+        std::fs::create_dir_all(img.join("ro")).unwrap();
+        std::fs::create_dir_all(img.join("ov")).unwrap();
+        std::fs::write(img.join("ov/f"), "orig").unwrap();
+        std::fs::create_dir_all(job.join("work")).unwrap();
+        std::fs::write(job.join("job.sh"), "test -L ../ro && echo changed > ../ov/f").unwrap();
+        let p = box_prelude_in(&BTreeMap::new(), &job.display().to_string(), &[(img.join("ro"), job.join("ro"))], &[(img.join("ov"), job.join("ov"))]);
+        let st = Command::new("bash").arg("-c").arg(&p).status().unwrap();
+        assert!(st.success());
+        assert_eq!(std::fs::read_to_string(job.join("ov/f")).unwrap().trim(), "changed");
+        assert_eq!(std::fs::read_to_string(img.join("ov/f")).unwrap(), "orig");
+        // A path the image lacks stops the job, saying which.
+        let p = box_prelude_in(&BTreeMap::new(), &job.display().to_string(), &[(img.join("nope"), job.join("x"))], &[]);
+        let o = Command::new("bash").arg("-c").arg(&p).output().unwrap();
+        assert_eq!(o.status.code(), Some(97));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("is not in this image"));
+    }
+
+    #[test]
     fn a_spawned_jobs_prelude_runs_where_its_payload_was_unpacked() {
-        let p = box_prelude_in(&BTreeMap::new(), "\"$MF_BOX\"");
+        let p = box_prelude_in(&BTreeMap::new(), "\"$MF_BOX\"", &[], &[]);
         assert!(p.contains("cd \"$MF_BOX\"/work\n"), "{p}");
         assert!(p.contains("exec bash \"$MF_BOX\"/job.sh\n"), "{p}");
         assert!(box_prelude(&BTreeMap::new()).contains("cd /workspace/work\n"));

@@ -119,8 +119,9 @@ git config --global credential.http://127.0.0.1:8470.helper \
   (`wicket run`, so mf's user must be in `wicket-operators`): a program with no reach, so no
   network, seeing only a copy of its checkout and script, under wicket's isolation (gVisor by
   default). Its exit status and output come back to mf, which alone writes the note. A box can't
-  see host paths, so a profile names an `image` with the job's tools (and `memory`, `cpus`)
-  instead of `ro_binds`. `MF_TEST_WICKET=1 cargo test ci_in_wicket_boxes` runs the gate this way.
+  see host paths, so a profile names an `image` with the job's tools (and `memory`, `cpus`); its
+  `ro_binds` and `overlays` then name paths in that image, linked (read-only) or copied (writable)
+  where the job looks for them, since a box's own filesystem is read-only. `MF_TEST_WICKET=1 cargo test ci_in_wicket_boxes` runs the gate this way.
 - With `sandbox = "spawn"`, mf running in a wicket box (deploy/wicket) starts each job's box
   itself, as a child through its box's gateway (wicket's `spawn` tool; mf's manifest needs
   `program.max_children`). The child has no reach and holds no token: it links back to mf's job
