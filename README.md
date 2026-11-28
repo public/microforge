@@ -119,6 +119,12 @@ git config --global credential.http://127.0.0.1:8470.helper \
   triggered job passes. `runs-on` picks a runner profile in the server's
   `MF_ROOT/ci.toml`, which sets what a job gets (read-only paths such as a
   toolchain, env, the timeout cap); see `deploy/ci.toml.example`.
+- With `sandbox = "wicket"` in `ci.toml`, each job runs instead in a fresh one-job wicket box
+  (`wicket run`, so mf's user must be in `wicket-operators`): a program with no reach, so no
+  network, seeing only a copy of its checkout and script, under wicket's isolation (gVisor by
+  default). Its exit status and output come back to mf, which alone writes the note. A box can't
+  see host paths, so a profile names an `image` with the job's tools (and `memory`, `cpus`)
+  instead of `ro_binds`. `MF_TEST_WICKET=1 cargo test ci_in_wicket_boxes` runs the gate this way.
 - A job that passed for a commit never runs again for it. `mf merge` queues a
   run for `main`, which runs only the jobs `main` adds (a workflow filtered to
   `branches: [main]`, such as a release build) and keeps the rest; with none,
@@ -148,8 +154,8 @@ data root you can point `mf serve` at.
 
 ## Not yet
 
-The CI sandbox runs as your own user and still sees `/etc`, so it isn't
-strong isolation. There is no web UI, no policy file, no merge queue and no
+The bubblewrap CI sandbox runs as your own user and still sees `/etc`, so it isn't
+strong isolation (`sandbox = "wicket"` is). There is no web UI, no policy file, no merge queue and no
 notifications.
 
 ## Notifications

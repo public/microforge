@@ -42,9 +42,13 @@ fn start(root: &Path) -> Server {
     if !sandboxed {
         eprintln!("SKIP: bwrap cannot create a sandbox here; jobs run unsandboxed and sandbox checks are skipped");
     }
-    std::fs::create_dir_all(root).unwrap();
     let sandbox = if sandboxed { "bwrap" } else { "none" };
-    std::fs::write(root.join("ci.toml"), format!("timeout_s = 20\nsandbox = \"{sandbox}\"\n")).unwrap();
+    start_with(root, &format!("timeout_s = 20\nsandbox = \"{sandbox}\"\n"), sandboxed)
+}
+
+fn start_with(root: &Path, ci_toml: &str, sandboxed: bool) -> Server {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("ci.toml"), ci_toml).unwrap();
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     let child = Command::new(MF)
@@ -213,6 +217,52 @@ fn ci_has_no_network() {
     ok(&git(&work, &["push", "-q", "origin", "probe"]));
     let w = mf(&s, &owner, &["-R", "net", "ci", "wait", "probe", "--timeout", "60", "--json"]);
     assert_eq!(json(&w)["ci"]["status"], "pass", "job could reach the network");
+}
+
+/// The same gate with each job in a one-job wicket box (mf-7b2.3). Needs wicket, an agent image
+/// for its build, and this user a wicket operator, so it runs only with MF_TEST_WICKET=1.
+#[test]
+fn ci_in_wicket_boxes() {
+    if std::env::var_os("MF_TEST_WICKET").is_none() {
+        eprintln!("SKIP: set MF_TEST_WICKET=1 to run CI jobs in wicket boxes");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "timeout_s = 300\nsandbox = \"wicket\"\nmemory = \"512m\"\n", true);
+    ok(&mf(&s, &owner, &["repo", "create", "boxed"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/boxed.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    // The job sees its checkout and env, and neither the forge nor its data root.
+    let port = s.url.rsplit(':').next().unwrap().to_string();
+    std::fs::write(work.join("README"), "hello\n").unwrap();
+    let users = root.join("users.toml");
+    write_ci(
+        &work,
+        &format!(
+            "test -f README\ntest \"$MF_JOB\" = ci/ci\ntest -n \"$MF_SHA\"\ntest ! -e {}\n\
+             if (exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null; then echo reached-the-forge; exit 1; fi\necho boxed-ok",
+            users.display()
+        ),
+    );
+    ok(&git(&work, &["checkout", "-q", "-b", "boxed"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "boxed"]));
+    ok(&git(&work, &["push", "-q", "origin", "boxed"]));
+    let w = mf(&s, &owner, &["-R", "boxed", "ci", "wait", "boxed", "--timeout", "600", "--json"]);
+    let ci = json(&w);
+    let run = ci["ci"]["run"].as_u64().unwrap().to_string();
+    let log = ok(&mf(&s, &owner, &["-R", "boxed", "ci", "log", &run]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}\n{log}");
+    assert!(log.contains("boxed-ok"), "the job's own output comes back: {log}");
+    // A job that fails, fails.
+    write_ci(&work, "echo failing; exit 7");
+    ok(&git(&work, &["commit", "-qam", "fail"]));
+    ok(&git(&work, &["push", "-q", "origin", "boxed"]));
+    let w = mf(&s, &owner, &["-R", "boxed", "ci", "wait", "boxed", "--timeout", "600", "--json"]);
+    assert_eq!(json(&w)["ci"]["status"], "fail");
 }
 
 #[test]

@@ -35,3 +35,16 @@ overlays = [
   "/home/alexs/.cache/microforge/npm:/tmp/npm-cache",
 ]
 env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin:/opt/cargo-bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo", CARGO_NET_OFFLINE = "true", npm_config_cache = "/tmp/npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+
+# In wicket boxes instead (mf-7b2.3): each job in a one-job program box with no
+# reach, run by `wicket run` (mf's user in wicket-operators). Host paths can't
+# be bound into a box, so each profile names an image that has its tools.
+#
+# sandbox = "wicket"
+# memory = "2g"
+# [wicket]
+# node = "build1"            # default: wherever wicket places it
+# [profile.rust]
+# image = "registry.example.com/ci-rust@sha256:..."
+# memory = "8g"
+# cpus = 4

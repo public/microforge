@@ -1,8 +1,9 @@
 //! The CI worker. It takes jobs from the spool, reads the commit's workflows
-//! (`.mf/workflows/*.yml`), and runs each triggered job in a fresh checkout
-//! under bubblewrap. It writes every verdict itself, from the exit status it
-//! saw: the job gets no credentials, no network and no view of the data root,
-//! so it cannot write its own result.
+//! (`.mf/workflows/*.yml`), and runs each triggered job in a fresh checkout,
+//! on an executor `ci.toml` names: under bubblewrap on this host, or in a
+//! one-job wicket box (`sandbox = "wicket"`). It writes every verdict itself,
+//! from the exit status it saw: the job gets no credentials, no network and no
+//! view of the data root, so it cannot write its own result.
 //!
 //! What a job gets is the server's business: `MF_ROOT/ci.toml` defines runner
 //! profiles, and a job's `runs-on` picks one. It is re-read for every run and is
@@ -26,7 +27,7 @@ use std::time::{Duration, Instant};
 ///
 /// ```toml
 /// timeout_s = 1800
-/// sandbox = "bwrap"            # or "none": no isolation, for tests only
+/// sandbox = "bwrap"            # "wicket": a one-job wicket box; "none": no isolation, for tests only
 /// # Host paths visible read-only in the job, as "path" or "host:inside".
 /// ro_binds = []
 /// # Host directories the job sees as a writable copy, thrown away after the
@@ -40,11 +41,34 @@ use std::time::{Duration, Instant};
 /// ro_binds = ["/opt/rust", "/home/me/.cargo/registry:/tmp/cargo/registry"]
 /// env = { PATH = "/opt/rust/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo" }
 /// ```
+///
+/// With `sandbox = "wicket"` each job runs in a fresh wicket program box
+/// (`wicket run`, so mf's user must be a wicket operator): no reach, so no
+/// network, and nothing of this host but its checkout and script. Host paths
+/// can't be bound into a box, so `ro_binds` and `overlays` are refused; a
+/// profile names the image with the job's tools instead.
+///
+/// ```toml
+/// sandbox = "wicket"
+/// [wicket]
+/// bin = "wicket"               # default
+/// node = "build1"              # default: where wicket places it
+/// memory = "2g"                # default 1g
+/// cpus = 2                     # default 1
+/// [profile.rust]
+/// image = "registry.example.com/ci-rust@sha256:..."   # one the installation allows
+/// memory = "8g"
+/// cpus = 4
+/// ```
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CiConfig {
     timeout_s: Option<u64>,
     sandbox: Option<String>,
+    wicket: Option<WicketConfig>,
+    image: Option<String>,
+    memory: Option<String>,
+    cpus: Option<u32>,
     #[serde(default)]
     ro_binds: Vec<String>,
     #[serde(default)]
@@ -55,10 +79,21 @@ struct CiConfig {
     profile: BTreeMap<String, ProfileConfig>,
 }
 
+/// `[wicket]`: how mf starts a job's box.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WicketConfig {
+    bin: Option<String>,
+    node: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileConfig {
     timeout_s: Option<u64>,
+    image: Option<String>,
+    memory: Option<String>,
+    cpus: Option<u32>,
     #[serde(default)]
     ro_binds: Vec<String>,
     #[serde(default)]
@@ -67,12 +102,30 @@ struct ProfileConfig {
     env: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Sandbox {
     Bwrap,
+    /// Each job in a one-job wicket box.
+    Wicket(WicketRunner),
     /// Runs the job directly. Only for places bwrap cannot run, such as
     /// microforge's own tests inside its CI.
     None,
+}
+
+/// How jobs reach wicket.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WicketRunner {
+    pub bin: String,
+    pub node: Option<String>,
+}
+
+/// A job's box, for `sandbox = "wicket"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxSpec {
+    /// None: the installation's agent image.
+    pub image: Option<String>,
+    pub memory: String,
+    pub cpus: u32,
 }
 
 /// What a job running on one profile gets.
@@ -85,12 +138,18 @@ pub struct Profile {
     /// (host path, path inside the job): writable in the job, changes discarded.
     pub overlays: Vec<(PathBuf, PathBuf)>,
     pub env: BTreeMap<String, String>,
+    pub boxed: BoxSpec,
 }
 
 #[derive(Debug)]
 pub struct Settings {
     pub sandbox: Sandbox,
     pub profiles: BTreeMap<String, Profile>,
+}
+
+fn valid_memory(m: &str) -> bool {
+    let (n, unit) = m.split_at(m.len().saturating_sub(1));
+    matches!(unit, "k" | "m" | "g") && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
 }
 
 fn binds(list: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
@@ -118,11 +177,19 @@ impl Settings {
     }
 
     fn from_config(cfg: CiConfig) -> Result<Settings> {
+        let has_wicket = cfg.wicket.is_some();
         let sandbox = match cfg.sandbox.as_deref().unwrap_or("bwrap") {
             "bwrap" => Sandbox::Bwrap,
+            "wicket" => {
+                let w = cfg.wicket.unwrap_or_default();
+                Sandbox::Wicket(WicketRunner { bin: w.bin.unwrap_or_else(|| "wicket".into()), node: w.node })
+            }
             "none" => Sandbox::None,
-            other => bail!("ci.toml: sandbox must be \"bwrap\" or \"none\", not {other:?}"),
+            other => bail!("ci.toml: sandbox must be \"bwrap\", \"wicket\" or \"none\", not {other:?}"),
         };
+        if !matches!(sandbox, Sandbox::Wicket(_)) && has_wicket {
+            bail!("ci.toml: [wicket] is only for sandbox = \"wicket\"");
+        }
         let mut env = BTreeMap::from([
             ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
             ("HOME".to_string(), "/tmp".to_string()),
@@ -134,6 +201,7 @@ impl Settings {
             ro_binds: binds(&cfg.ro_binds)?,
             overlays: binds(&cfg.overlays)?,
             env,
+            boxed: BoxSpec { image: cfg.image, memory: cfg.memory.unwrap_or_else(|| "1g".into()), cpus: cfg.cpus.unwrap_or(1) },
         };
         let mut profiles = BTreeMap::new();
         for (name, pc) in cfg.profile {
@@ -147,9 +215,25 @@ impl Settings {
             p.ro_binds.extend(binds(&pc.ro_binds).with_context(|| format!("profile {name}"))?);
             p.overlays.extend(binds(&pc.overlays).with_context(|| format!("profile {name}"))?);
             p.env.extend(pc.env);
+            p.boxed.image = pc.image.or(p.boxed.image);
+            p.boxed.memory = pc.memory.unwrap_or(p.boxed.memory);
+            p.boxed.cpus = pc.cpus.unwrap_or(p.boxed.cpus);
             profiles.insert(name, p);
         }
         profiles.insert("default".to_string(), default);
+        let boxed = matches!(sandbox, Sandbox::Wicket(_));
+        for (name, p) in &profiles {
+            if boxed && !(p.ro_binds.is_empty() && p.overlays.is_empty()) {
+                bail!("ci.toml: profile {name}: a wicket box can't see host paths; drop ro_binds and overlays and name an image with the tools");
+            }
+            let set = p.boxed.image.is_some() || p.boxed.memory != "1g" || p.boxed.cpus != 1;
+            if !boxed && set {
+                bail!("ci.toml: profile {name}: image, memory and cpus are only for sandbox = \"wicket\"");
+            }
+            if p.boxed.cpus == 0 || !valid_memory(&p.boxed.memory) {
+                bail!("ci.toml: profile {name}: memory must be like 512m or 2g and cpus at least 1");
+            }
+        }
         Ok(Settings { sandbox, profiles })
     }
 }
@@ -366,9 +450,10 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         let jt = Instant::now();
         let log = log_file(&logs, run, Some(&pj.id));
         let ctx = JobCtx { repo: &repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref() };
-        let (status, summary) = match execute(&ctx, pj, &log, settings.sandbox, profile, timeout) {
+        let (status, summary) = match execute(&ctx, pj, &log, &settings.sandbox, profile, timeout) {
             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
             Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
+            Ok(Outcome::BoxFailed(c)) => ("fail", format!("its box failed (wicket run exited {c}; the job's own status is in the log)")),
             Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
             Err(e) => {
                 std::fs::write(&log, format!("microforge: {e:#}\n")).ok();
@@ -438,7 +523,59 @@ fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
 
 enum Outcome {
     Exited(i32),
+    /// `wicket run` ended non-zero: the job failed, timed out or was stopped
+    /// (its exit code is wicket's, not the job's).
+    BoxFailed(i32),
     TimedOut,
+}
+
+/// How long past the job's own timeout mf waits for its box to start and stop.
+const BOX_GRACE: Duration = Duration::from_secs(120);
+
+/// The manifest of a job's box: a program with no reach (so no network), in
+/// a zone of its own, within the profile's limits.
+fn box_manifest(job: &PlannedJob, b: &BoxSpec, timeout: Duration) -> Result<String> {
+    let slug: String = job.id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let name: String = format!("mf-ci-{slug}").chars().take(32).collect::<String>().trim_end_matches('-').to_string();
+    let mut program = serde_json::json!({ "name": name, "command": ["bash", "/workspace/run.sh"] });
+    if let Some(i) = &b.image {
+        program["image"] = i.clone().into();
+    }
+    let m = serde_json::json!({
+        "task": format!("mf ci job {}", job.id),
+        "program": program,
+        "zone": {
+            "name": "mf-ci",
+            "limits": { "memory": b.memory, "cpus": b.cpus, "timeout": format!("{}s", timeout.as_secs().max(1)) },
+        },
+    });
+    Ok(serde_yaml::to_string(&m)?)
+}
+
+/// What the box runs: the job's environment, then its script, in its checkout.
+fn box_prelude(env: &BTreeMap<String, String>) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let mut s = String::from("#!/bin/bash\n");
+    for (k, v) in env {
+        s.push_str(&format!("export {k}={}\n", q(v)));
+    }
+    s.push_str("export MF_WORK=/workspace/work\ncd /workspace/work\nexec bash /workspace/job.sh\n");
+    s
+}
+
+/// Asks a process to stop (SIGTERM: `wicket run` then stops its box), and
+/// kills it if it hasn't within 30 s.
+fn stop(child: &mut std::process::Child) {
+    let _ = Command::new("kill").arg("-TERM").arg(child.id().to_string()).status();
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    child.kill().ok();
+    child.wait().ok();
 }
 
 struct JobCtx<'a> {
@@ -450,9 +587,12 @@ struct JobCtx<'a> {
 
 /// One job: a fresh checkout, the job's steps as a script outside it, run in
 /// the sandbox with the profile's paths and env.
-fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
+fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
     let tmp = tempfile::Builder::new().prefix("mf-ci-").tempdir()?;
-    let work = tmp.path().join("work");
+    // A box's /workspace is a copy of `box/`: its checkout, script and prelude, nothing else.
+    let boxdir = tmp.path().join("box");
+    std::fs::create_dir(&boxdir)?;
+    let work = boxdir.join("work");
     let g = |args: &[&str]| -> Result<bool> {
         Ok(Command::new("git").arg("-C").arg(&work).args(args).stdout(Stdio::null()).status()?.success())
     };
@@ -473,7 +613,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: Sandbox, pr
     if let Some(m) = ctx.main {
         g(&["branch", "--force", "main", m])?;
     }
-    let script = tmp.path().join("job.sh");
+    let script = boxdir.join("job.sh");
     std::fs::write(&script, workflow::script(job))?;
 
     let mut env = profile.env.clone();
@@ -510,6 +650,24 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: Sandbox, pr
             c.args(["--setenv", "MF_WORK", "/work"]).args(["bash", "/mf/job.sh"]);
             c
         }
+        Sandbox::Wicket(w) => {
+            std::fs::write(boxdir.join("run.sh"), box_prelude(&env))?;
+            let manifest = tmp.path().join("job.yaml");
+            std::fs::write(&manifest, box_manifest(job, &profile.boxed, timeout)?)?;
+            let mut c = Command::new(&w.bin);
+            c.arg("run").arg("--workdir").arg(&boxdir);
+            if let Some(n) = &w.node {
+                c.arg("--node").arg(n);
+            }
+            c.arg(&manifest).env_clear();
+            // Only what wicket itself needs to find its daemon; never mf's own environment.
+            for k in ["PATH", "HOME", "WICKET_HOME", "WICKET_SOCKET", "XDG_RUNTIME_DIR"] {
+                if let Some(v) = std::env::var_os(k) {
+                    c.env(k, v);
+                }
+            }
+            c
+        }
         Sandbox::None => {
             let mut c = Command::new("bash");
             c.arg(&script).current_dir(&work).env_clear().envs(&env).env("HOME", tmp.path()).env("MF_WORK", &work);
@@ -517,15 +675,31 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: Sandbox, pr
         }
     };
     cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    let mut child = cmd.spawn().context("starting the job (is bubblewrap installed?)")?;
-    let deadline = Instant::now() + timeout;
+    let boxed = matches!(sandbox, Sandbox::Wicket(_));
+    let what = match boxed {
+        true => "starting the job's box (is wicket installed, and mf's user a wicket operator?)",
+        false => "starting the job (is bubblewrap installed?)",
+    };
+    let mut child = cmd.spawn().context(what)?;
+    // A box stops itself at its zone's timeout; mf waits a little longer for it.
+    let deadline = Instant::now() + timeout + if boxed { BOX_GRACE } else { Duration::ZERO };
     loop {
         if let Some(st) = child.try_wait()? {
-            return Ok(Outcome::Exited(st.code().unwrap_or(-1)));
+            let code = st.code().unwrap_or(-1);
+            return Ok(match (boxed, code) {
+                (true, 0) => Outcome::Exited(0),
+                (true, c) => Outcome::BoxFailed(c),
+                (false, c) => Outcome::Exited(c),
+            });
         }
         if Instant::now() >= deadline {
-            child.kill().ok();
-            child.wait().ok();
+            match boxed {
+                true => stop(&mut child),
+                false => {
+                    child.kill().ok();
+                    child.wait().ok();
+                }
+            }
             return Ok(Outcome::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -574,6 +748,70 @@ mod tests {
         assert_eq!(r.env["PATH"], "/opt/rust/bin:/usr/bin");
         assert_eq!(r.env["LANG"], "C.UTF-8");
         assert_eq!(s.profiles["default"].timeout, Duration::from_secs(600));
+    }
+
+    fn job(id: &str) -> PlannedJob {
+        PlannedJob { id: id.into(), runs_on: "default".into(), needs: vec![], env: BTreeMap::new(), timeout_minutes: None, steps: vec![] }
+    }
+
+    #[test]
+    fn wicket_profiles_name_their_box() {
+        let s = parse(
+            r#"
+            sandbox = "wicket"
+            memory = "2g"
+            [wicket]
+            node = "build1"
+            [profile.rust]
+            image = "registry.example.com/ci-rust:1"
+            cpus = 4
+            "#,
+        )
+        .unwrap();
+        assert_eq!(s.sandbox, Sandbox::Wicket(WicketRunner { bin: "wicket".into(), node: Some("build1".into()) }));
+        assert_eq!(s.profiles["default"].boxed, BoxSpec { image: None, memory: "2g".into(), cpus: 1 });
+        let rust = BoxSpec { image: Some("registry.example.com/ci-rust:1".into()), memory: "2g".into(), cpus: 4 };
+        assert_eq!(s.profiles["rust"].boxed, rust);
+    }
+
+    #[test]
+    fn wicket_settings_are_refused_where_they_cant_apply() {
+        // A box can't see host paths.
+        assert!(parse("sandbox = \"wicket\"\nro_binds = [\"/opt/rust\"]").is_err());
+        assert!(parse("sandbox = \"wicket\"\n[profile.rust]\noverlays = [\"/a:/b\"]").is_err());
+        // Box settings without a box.
+        assert!(parse("[wicket]\nbin = \"wicket\"").is_err());
+        assert!(parse("image = \"x:1\"").is_err());
+        assert!(parse("[profile.rust]\ncpus = 2").is_err());
+        // Limits wicket would refuse later.
+        assert!(parse("sandbox = \"wicket\"\nmemory = \"lots\"").is_err());
+        assert!(parse("sandbox = \"wicket\"\ncpus = 0").is_err());
+    }
+
+    /// The box has no reach (so no network) and its own zone, within the job's limits.
+    #[test]
+    fn a_jobs_box_has_no_reach() {
+        let b = BoxSpec { image: Some("ci:1".into()), memory: "2g".into(), cpus: 2 };
+        let y = box_manifest(&job("ci/Rust_Tests.with.a.very.long.name"), &b, Duration::from_secs(600)).unwrap();
+        let m: serde_json::Value = serde_yaml::from_str(&y).unwrap();
+        assert_eq!(m["program"]["name"], "mf-ci-ci-rust-tests-with-a-very");
+        assert_eq!(m["program"]["image"], "ci:1");
+        assert_eq!(m["program"]["command"], serde_json::json!(["bash", "/workspace/run.sh"]));
+        let zone = serde_json::json!({ "name": "mf-ci", "limits": { "memory": "2g", "cpus": 2, "timeout": "600s" } });
+        assert_eq!(m["zone"], zone);
+        assert!(m["zone"].get("reach").is_none() && m["zone"].get("inject").is_none());
+        let none = box_manifest(&job("a/b"), &BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, Duration::ZERO).unwrap();
+        let m: serde_json::Value = serde_yaml::from_str(&none).unwrap();
+        assert!(m["program"].get("image").is_none());
+        assert_eq!(m["zone"]["limits"]["timeout"], "1s");
+    }
+
+    #[test]
+    fn the_box_prelude_quotes_its_env() {
+        let env = BTreeMap::from([("A".to_string(), "it's $HOME".to_string())]);
+        let p = box_prelude(&env);
+        assert!(p.contains("export A='it'\\''s $HOME'\n"), "{p}");
+        assert!(p.ends_with("cd /workspace/work\nexec bash /workspace/job.sh\n"));
     }
 
     #[test]
