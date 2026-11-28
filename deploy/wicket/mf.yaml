@@ -27,7 +27,7 @@ placement:
 zone:
   name: mf
   # The CI image its children run on (mf.toml [ci] image).
-  images: ["microforge/ci@sha256:05508b9530395c9518b2a96bbf32f00cf31f85940487c36e682e6125e7da0ae2"]
+  images: ["microforge/ci@sha256:2b77d837720bff3a4aee639fa23b70338b2636a25da18385cd205e8dcd70b2dd"]
   # No reach: mf needs none to serve. Notifications (notify.toml) and off-box backups
   # (MF_BACKUP_DEST, rsync over SSH) can't leave the box yet (mf-7b2.8, wicket wk-wk561).
   volumes:
