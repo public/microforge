@@ -622,6 +622,10 @@ fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, Pat
     for (k, v) in env {
         s.push_str(&format!("export {k}={}\n", q(v)));
     }
+    // A box's /tmp is a small tmpfs: a profile may point TMPDIR at the workspace's disk.
+    if env.contains_key("TMPDIR") {
+        s.push_str("mkdir -p \"$TMPDIR\"\n");
+    }
     s.push_str(&format!("export MF_WORK={dir}/work\ncd {dir}/work\nexec bash {dir}/job.sh\n"));
     s
 }
@@ -962,6 +966,9 @@ mod tests {
         assert!(p.contains("cd \"$MF_BOX\"/work\n"), "{p}");
         assert!(p.contains("exec bash \"$MF_BOX\"/job.sh\n"), "{p}");
         assert!(box_prelude(&BTreeMap::new()).contains("cd /workspace/work\n"));
+        let t = BTreeMap::from([("TMPDIR".to_string(), "/workspace/.tmp".to_string())]);
+        assert!(box_prelude(&t).contains("mkdir -p \"$TMPDIR\"\n"));
+        assert!(!box_prelude(&BTreeMap::new()).contains("TMPDIR"));
     }
 
     #[test]

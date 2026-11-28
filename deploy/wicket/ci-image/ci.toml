@@ -21,6 +21,8 @@ overlays = [
 [env]
 PATH = "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin"
 CARGO_HOME = "/workspace/.cargo"
+# The box's /tmp is a 512M tmpfs; tests that make temporary repos and servers need more.
+TMPDIR = "/workspace/.tmp"
 RUSTUP_HOME = "/usr/local/rustup"
 CARGO_NET_OFFLINE = "true"
 
