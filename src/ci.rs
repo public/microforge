@@ -808,32 +808,28 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     let boxdir = tmp.path().join("box");
     std::fs::create_dir(&boxdir)?;
     let work = boxdir.join("work");
-    let g = |args: &[&str]| -> Result<bool> {
-        Ok(Command::new("git").arg("-C").arg(&work).args(args).stdout(Stdio::null()).status()?.success())
+    // --no-local: git packs the objects for the clone rather than copying the
+    // bare repo's files, so a gc there (git runs one after pushes and note
+    // writes) can't remove a file mid-copy, which left jobs side by side
+    // finding their commit missing. It also shares no object files with it.
+    let run_git = |args: &[&str], dir: Option<&Path>| -> Result<()> {
+        let mut c = Command::new("git");
+        if let Some(d) = dir {
+            c.arg("-C").arg(d);
+        }
+        let out = c.args(args).output()?;
+        if !out.status.success() {
+            bail!("could not check out {}: git {}: {}", ctx.sha, args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
     };
-    // One checkout at a time per server: jobs cloning the same bare repo at once
-    // sometimes found the commit missing (seen with jobs side by side). A clone
-    // takes a moment; the jobs themselves still run side by side.
-    static CHECKOUT: Mutex<()> = Mutex::new(());
-    let _one = CHECKOUT.lock().unwrap();
-    // --no-hardlinks: the job must not share object files with the bare repo.
-    let cloned = Command::new("git")
-        .args(["clone", "--quiet", "--no-hardlinks", "--no-checkout"])
-        .arg(ctx.repo)
-        .arg(&work)
-        .status()?
-        .success();
-    if !cloned
-        || !g(&["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", ctx.sha])?
-        || !g(&["remote", "remove", "origin"])?
-    {
-        bail!("could not check out {}", ctx.sha);
-    }
+    run_git(&["clone", "--quiet", "--no-local", "--no-checkout", &ctx.repo.to_string_lossy(), &work.to_string_lossy()], None)?;
+    run_git(&["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", ctx.sha], Some(&work))?;
+    run_git(&["remote", "remove", "origin"], Some(&work))?;
     // A local main, so jobs can compare against it (e.g. "what changed").
     if let Some(m) = ctx.main {
-        g(&["branch", "--force", "main", m])?;
+        run_git(&["branch", "--force", "main", m], Some(&work))?;
     }
-    drop(_one);
     let script = boxdir.join("job.sh");
     std::fs::write(&script, workflow::script(job))?;
 
