@@ -415,7 +415,7 @@ impl Forge {
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
         let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of() };
-        if let Err(e) = crate::hooks::spool_job(&self.root.spool_dir(), &job) {
+        if let Err(e) = crate::hooks::spool_job(&self.root.dir, &job) {
             eprintln!("mf merge: queueing main's run: {e:#}");
         }
         let issue = issue_of(&full);
@@ -602,16 +602,9 @@ impl Forge {
     }
 
     fn spooled(&self) -> Result<std::collections::HashSet<(String, String)>> {
-        let mut out = std::collections::HashSet::new();
-        let Ok(rd) = std::fs::read_dir(self.root.spool_dir()) else { return Ok(out) };
-        for e in rd.flatten() {
-            let job = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<crate::hooks::Job>(&b).ok());
-            // A job that will run nothing (a passed commit spooled again after a merge) isn't waiting.
-            if let Some(job) = job.filter(|j| crate::ci::would_run(self, j)) {
-                out.insert((job.repo, job.sha));
-            }
-        }
-        Ok(out)
+        let c = crate::store::open(&self.root.dir)?;
+        // A job that will run nothing (a passed commit spooled again after a merge) isn't waiting.
+        Ok(crate::store::spool_waiting(&c)?.into_iter().filter(|j| crate::ci::would_run(self, j)).map(|j| (j.repo, j.sha)).collect())
     }
 
     /// Run CI on a branch's head: a branch that never had CI (one that came in
@@ -628,7 +621,7 @@ impl Forge {
         };
         if !busy {
             let job = crate::hooks::Job { repo: repo_name.into(), git_ref: full.clone(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of() };
-            crate::hooks::spool_job(&self.root.spool_dir(), &job)?;
+            crate::hooks::spool_job(&self.root.dir, &job)?;
         }
         Ok(json!({ "ref": full, "sha": sha, "queued": !busy, "already": busy }))
     }

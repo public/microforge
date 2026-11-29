@@ -221,7 +221,7 @@ fn step_one(forge: &Forge, e: &mut Entry) -> Result<()> {
             Ok(new) => {
                 git::update_ref(&repo, &e.git_ref, &new, &head, "mf merge queue: rebased onto main")?;
                 let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: new.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None };
-                crate::hooks::spool_job(&forge.root.spool_dir(), &job)?;
+                crate::hooks::spool_job(&forge.root.dir, &job)?;
                 e.sha = Some(new.clone());
                 e.state = "rebased".into();
                 e.why = format!("rebased onto main {}; waiting on CI for {}", &m[..12], &new[..12]);
@@ -247,7 +247,7 @@ fn step_one(forge: &Forge, e: &mut Entry) -> Result<()> {
             // Never run (or run for an older head): ask for it once.
             if !e.why.starts_with("waiting on CI") {
                 let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: head.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None };
-                crate::hooks::spool_job(&forge.root.spool_dir(), &job)?;
+                crate::hooks::spool_job(&forge.root.dir, &job)?;
             }
             e.why = format!("waiting on CI for {}", &head[..12]);
         }

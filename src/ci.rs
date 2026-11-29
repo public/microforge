@@ -380,6 +380,12 @@ pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
         if let Err(e) = interrupted(&forge, since) {
             eprintln!("mf ci: marking interrupted runs: {e:#}");
         }
+        // Jobs a stopped server had claimed: their runs are interrupted (marked above).
+        match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_drop_stale_claims(&c, me())) {
+            Ok(0) => {}
+            Ok(n) => eprintln!("mf ci: dropped {n} job(s) a stopped server had claimed"),
+            Err(e) => eprintln!("mf ci: dropping a stopped server's claims: {e:#}"),
+        }
         match sweep_work(&forge.root.work_dir(), since) {
             Ok(0) => {}
             Ok(n) => eprintln!("mf ci: removed {n} working director(ies) a stopped server left"),
@@ -411,9 +417,12 @@ fn start_workers(forge: Arc<Forge>, jobs: usize) {
         std::thread::spawn(move || {
             loop {
                 match take(&forge) {
-                    Ok(Some(job)) => {
+                    Ok(Some((id, job))) => {
                         if let Err(e) = run_commit(&forge, &job) {
                             eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
+                        }
+                        if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_done(&c, id)) {
+                            eprintln!("mf ci: removing finished job {id} from the spool: {e:#}");
                         }
                         IN_FLIGHT.lock().unwrap().retain(|k| k != &(job.repo.clone(), job.sha.clone()));
                     }
@@ -470,51 +479,26 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>) -> Resul
     Ok(n)
 }
 
-/// The oldest spooled commit no other worker is running, taken out of the spool.
-fn take(forge: &Forge) -> Result<Option<Job>> {
-    static TAKING: Mutex<()> = Mutex::new(());
-    let _g = TAKING.lock().unwrap();
+/// This server's name in the spool's claims: one per process.
+fn me() -> &'static str {
+    static ME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ME.get_or_init(|| format!("{}:{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())))
+}
+
+/// The oldest spooled commit no other worker is running, claimed (mf-chb.1: one transaction in
+/// the server's database, so no two workers or processes take it).
+fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
     if DRAINING.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
-    let mut files: Vec<PathBuf> = std::fs::read_dir(forge.root.spool_dir())?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
-        .collect();
-    files.sort();
-    for f in files {
-        let job: Result<Job> = std::fs::read(&f)
-            .context("reading job")
-            .and_then(|b| serde_json::from_slice(&b).context("parsing job"));
-        match job {
-            Ok(job) => {
-                let key = (job.repo.clone(), job.sha.clone());
-                let mut fl = IN_FLIGHT.lock().unwrap();
-                if fl.contains(&key) {
-                    continue; // its commit is running: later
-                }
-                fl.push(key);
-                std::fs::remove_file(&f).ok();
-                return Ok(Some(job));
-            }
-            Err(e) => {
-                eprintln!("mf ci: dropping {}: {e:#}", f.display());
-                std::fs::remove_file(&f).ok();
-            }
-        }
-    }
-    Ok(None)
+    let c = crate::store::open(&forge.root.dir)?;
+    let Some((id, job)) = crate::store::spool_claim(&c, me())? else { return Ok(None) };
+    IN_FLIGHT.lock().unwrap().push((job.repo.clone(), job.sha.clone()));
+    Ok(Some((id, job)))
 }
 
 fn next_run(forge: &Forge) -> Result<u64> {
-    static NEXT: Mutex<()> = Mutex::new(());
-    let _g = NEXT.lock().unwrap();
-    let p = forge.root.logs_dir().join("next-run");
-    let n: u64 = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(1);
-    std::fs::write(&p, (n + 1).to_string())?;
-    Ok(n)
+    crate::store::next_run(&crate::store::open(&forge.root.dir)?)
 }
 
 /// The log file of one job of a run (`<run>-<workflow>.<job>.log`), or of the

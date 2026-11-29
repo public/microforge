@@ -90,23 +90,17 @@ pub struct Job {
     pub on_behalf_of: Option<String>,
 }
 
-/// Queue a CI job: a file in the spool, renamed into place whole.
-pub fn spool_job(spool: &Path, job: &Job) -> Result<()> {
-    let name = format!(
-        "{}-{}.json",
-        chrono::Utc::now().format("%Y%m%dT%H%M%S%.6f"),
-        &job.sha[..12.min(job.sha.len())]
-    );
-    let tmp = spool.join(format!(".{name}"));
-    std::fs::write(&tmp, serde_json::to_vec(job)?)?;
-    std::fs::rename(&tmp, spool.join(&name))?;
-    Ok(())
+/// Queue a CI job: a row in the server's database (mf-chb.1), so every process on the host
+/// (this hook, mf serve, the shell's mf) queues and claims through one transaction.
+pub fn spool_job(root: &Path, job: &Job) -> Result<()> {
+    let c = crate::store::open(root)?;
+    crate::store::spool_add(&c, job)
 }
 
 /// `mf hook post-receive`: one spool file per updated branch head.
 pub fn run_post_receive() -> Result<()> {
     let root = PathBuf::from(std::env::var("MF_ROOT").context("MF_ROOT not set")?);
-    let spool = root.join("spool");
+
     // Hooks run inside the bare repo.
     let cwd = std::env::current_dir()?.canonicalize()?;
     let repo = cwd
@@ -135,7 +129,7 @@ pub fn run_post_receive() -> Result<()> {
             continue;
         }
         let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone() };
-        spool_job(&spool, &job)?;
+        spool_job(&root, &job)?;
         println!("microforge: CI queued for {refname} at {}", &new[..12]);
     }
     Ok(())

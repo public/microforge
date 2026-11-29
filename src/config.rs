@@ -1,9 +1,9 @@
 //! The data root and the people behind tokens.
 //!
 //! Layout of `MF_ROOT`:
-//!   users.toml        tokens (sha256) -> person + role
+//!   mf.db             the server's bookkeeping in SQLite (store.rs): tokens, CI's spool and
+//!                     run numbers (mf-chb.1); an older users.toml or spool/ is imported once
 //!   repos/<name>.git  bare repos
-//!   spool/            CI jobs queued by post-receive
 //!   logs/<repo>/<run>.log
 
 use anyhow::{Context, Result, bail};

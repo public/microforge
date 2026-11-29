@@ -57,7 +57,7 @@ zone:
       - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
     limits: { memory: 2g, cpus: 2 }
   volumes:
-    # Every byte of state: repos, notes, mf.db (tokens), the TLS certificate, logs, packages and the spool. Kept on
+    # Every byte of state: repos, notes, mf.db (tokens, CI's spool), the TLS certificate, logs and packages. Kept on
     # its node with no retention.
     - name: mf-data
       path: /volumes/mf

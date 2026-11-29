@@ -12,7 +12,7 @@
 
 use crate::config::{Role, TokenEntry};
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::time::Duration;
 
@@ -42,9 +42,21 @@ pub fn open(root: &Path) -> Result<Connection> {
             created   TEXT NOT NULL,
             read_only INTEGER NOT NULL DEFAULT 0
          );
-         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS spool (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo         TEXT NOT NULL,
+            git_ref      TEXT NOT NULL,
+            sha          TEXT NOT NULL,
+            pushed_by    TEXT NOT NULL,
+            on_behalf_of TEXT,
+            added        TEXT NOT NULL,
+            claimed_by   TEXT
+         );
+         CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);",
     )?;
     import_users_toml(&c, root)?;
+    import_spool_files(&c, root)?;
     Ok(c)
 }
 
@@ -220,6 +232,82 @@ mod tests {
         assert_eq!(u.tokens.len(), 40);
     }
 
+    fn job(sha: &str) -> crate::hooks::Job {
+        crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None }
+    }
+
+    /// Workers racing on the spool from separate connections (as separate processes would): every
+    /// job is taken exactly once, and no run number is handed out twice (mf-chb.1).
+    #[test]
+    fn racing_workers_take_each_job_once_and_numbers_never_repeat() {
+        let d = tempfile::tempdir().unwrap();
+        {
+            let c = open(d.path()).unwrap();
+            for i in 0..60 {
+                spool_add(&c, &job(&format!("{i:040}"))).unwrap();
+            }
+        }
+        let taken = std::sync::Mutex::new(vec![]);
+        let numbers = std::sync::Mutex::new(vec![]);
+        std::thread::scope(|s| {
+            for w in 0..6 {
+                let (taken, numbers, root) = (&taken, &numbers, d.path());
+                s.spawn(move || {
+                    let c = open(root).unwrap();
+                    while let Some((id, j)) = spool_claim(&c, &format!("w{w}")).unwrap() {
+                        numbers.lock().unwrap().push(next_run(&c).unwrap());
+                        taken.lock().unwrap().push(j.sha);
+                        spool_done(&c, id).unwrap();
+                    }
+                });
+            }
+        });
+        let mut t = taken.into_inner().unwrap();
+        t.sort();
+        t.dedup();
+        assert_eq!(t.len(), 60, "every job once");
+        let mut n = numbers.into_inner().unwrap();
+        n.sort();
+        assert_eq!(n, (1..=60).collect::<Vec<u64>>(), "run numbers 1..60, none twice");
+    }
+
+    #[test]
+    fn a_commit_being_run_is_not_claimed_again_and_stale_claims_drop() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        spool_add(&c, &job(&"a".repeat(40))).unwrap();
+        spool_add(&c, &job(&"a".repeat(40))).unwrap();
+        spool_add(&c, &job(&"b".repeat(40))).unwrap();
+        let (first, j) = spool_claim(&c, "old").unwrap().unwrap();
+        assert_eq!(j.sha, "a".repeat(40));
+        let (_, j2) = spool_claim(&c, "old").unwrap().unwrap();
+        assert_eq!(j2.sha, "b".repeat(40), "the second job for a running commit waits");
+        assert!(spool_claim(&c, "old").unwrap().is_none());
+        assert_eq!(spool_waiting(&c).unwrap().len(), 1);
+        // A new server drops what the stopped one had claimed; the waiting job stays.
+        assert_eq!(spool_drop_stale_claims(&c, "new").unwrap(), 2);
+        let _ = first;
+        let (_, j3) = spool_claim(&c, "new").unwrap().unwrap();
+        assert_eq!(j3.sha, "a".repeat(40));
+    }
+
+    #[test]
+    fn old_spool_files_and_the_run_counter_are_imported_once() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("spool")).unwrap();
+        std::fs::create_dir_all(d.path().join("logs")).unwrap();
+        std::fs::write(d.path().join("spool/20261129T100000.000000-aaaa.json"), serde_json::to_vec(&job(&"c".repeat(40))).unwrap()).unwrap();
+        std::fs::write(d.path().join("logs/next-run"), "742").unwrap();
+        let c = open(d.path()).unwrap();
+        assert_eq!(spool_waiting(&c).unwrap().iter().map(|j| j.sha.clone()).collect::<Vec<_>>(), vec!["c".repeat(40)]);
+        assert!(std::fs::read_dir(d.path().join("spool")).unwrap().next().is_none(), "the file is gone");
+        assert_eq!(next_run(&c).unwrap(), 742, "numbering carries on");
+        drop(c);
+        let c = open(d.path()).unwrap();
+        assert_eq!(spool_waiting(&c).unwrap().len(), 1, "imported once");
+        assert_eq!(next_run(&c).unwrap(), 743);
+    }
+
     #[test]
     fn a_snapshot_is_a_working_copy() {
         let d = tempfile::tempdir().unwrap();
@@ -230,4 +318,109 @@ mod tests {
         assert!(snapshot(d.path(), &o.path().join(FILE)).is_err(), "never overwrites");
         assert!(Root::new(o.path()).users().unwrap().lookup(&t).is_some());
     }
+}
+
+// ---- CI's spool and run numbers (mf-chb.1, step 2) ----
+//
+// A pushed commit waiting for a worker is a row; a worker claims one with a single transaction, so
+// two workers (or two processes) never take the same job, and a commit is never run twice at once.
+// A finished job's row is deleted. Run numbers come from one counter, incremented in place.
+
+use crate::hooks::Job;
+
+/// Spool files left by an older mf (spool/*.json) become rows, once; logs/next-run seeds the run
+/// counter. The files are removed as they are imported.
+fn import_spool_files(c: &Connection, root: &Path) -> Result<()> {
+    let dir = root.join("spool");
+    let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json") && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect(),
+        Err(_) => vec![],
+    };
+    files.sort();
+    for f in files {
+        match std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Job>(&b).ok()) {
+            Some(job) => spool_add(c, &job)?,
+            None => eprintln!("mf: dropping unreadable spool file {}", f.display()),
+        }
+        std::fs::remove_file(&f).with_context(|| format!("removing {} after importing it", f.display()))?;
+    }
+    let next = root.join("logs").join("next-run");
+    if let Some(n) = std::fs::read_to_string(&next).ok().and_then(|s| s.trim().parse::<i64>().ok()) {
+        c.execute("INSERT INTO counters (name, value) VALUES ('run', ?1) ON CONFLICT(name) DO UPDATE SET value = max(value, ?1)", [n])?;
+        std::fs::rename(&next, root.join("logs").join("next-run.imported"))?;
+    }
+    Ok(())
+}
+
+/// Queue a commit's CI.
+pub fn spool_add(c: &Connection, job: &Job) -> Result<()> {
+    c.execute(
+        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![job.repo, job.git_ref, job.sha, job.pushed_by, job.on_behalf_of, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+fn job_row(r: &rusqlite::Row) -> rusqlite::Result<(i64, Job)> {
+    Ok((r.get(0)?, Job { repo: r.get(1)?, git_ref: r.get(2)?, sha: r.get(3)?, pushed_by: r.get(4)?, on_behalf_of: r.get(5)? }))
+}
+
+/// The oldest waiting job whose commit no one is running, claimed for `me` in one transaction.
+pub fn spool_claim(c: &Connection, me: &str) -> Result<Option<(i64, Job)>> {
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let r = (|| -> Result<Option<(i64, Job)>> {
+        let next = c
+            .query_row(
+                "SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool s
+                 WHERE claimed_by IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM spool t WHERE t.claimed_by IS NOT NULL AND t.repo = s.repo AND t.sha = s.sha)
+                 ORDER BY id LIMIT 1",
+                [],
+                job_row,
+            )
+            .optional()?;
+        if let Some((id, _)) = &next {
+            c.execute("UPDATE spool SET claimed_by = ?1 WHERE id = ?2", params![me, id])?;
+        }
+        Ok(next)
+    })();
+    match r {
+        Ok(v) => {
+            c.execute_batch("COMMIT")?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// A claimed job is done (or given up): its row goes.
+pub fn spool_done(c: &Connection, id: i64) -> Result<()> {
+    c.execute("DELETE FROM spool WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Jobs waiting for a worker, oldest first (claimed ones aren't waiting).
+pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
+    let mut st = c.prepare("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool WHERE claimed_by IS NULL ORDER BY id")?;
+    let v = st.query_map([], job_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v.into_iter().map(|(_, j)| j).collect())
+}
+
+/// At a server's start: jobs a stopped server had claimed are dropped, as their runs are marked
+/// interrupted (`mf ci run` queues one again). Returns how many.
+pub fn spool_drop_stale_claims(c: &Connection, me: &str) -> Result<usize> {
+    Ok(c.execute("DELETE FROM spool WHERE claimed_by IS NOT NULL AND claimed_by != ?1", [me])?)
+}
+
+/// The next run number, from one counter (first run: 1).
+pub fn next_run(c: &Connection) -> Result<u64> {
+    let n: i64 = c.query_row(
+        "INSERT INTO counters (name, value) VALUES ('run', 2) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value - 1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n as u64)
 }
