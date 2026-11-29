@@ -338,6 +338,15 @@ enum CiCmd {
     /// Run CI on the branch's head: one that never had it (an imported
     /// branch), or a rerun. Jobs that passed are kept. Agents: agent/* only.
     Run { branch: String },
+    /// Drain the server's CI before a restart (mf-ils): start no new run (queued ones wait), and
+    /// say what still runs. --off resumes; --wait blocks until nothing runs (exit 2 if it's
+    /// still running after that many seconds). A restarted server starts undrained.
+    Drain {
+        #[arg(long)]
+        off: bool,
+        #[arg(long)]
+        wait: Option<u64>,
+    },
     /// Print a run's log (every job's, or --job <workflow>/<job>).
     Log {
         run: u64,
@@ -635,6 +644,23 @@ fn run(cli: Cli) -> Result<i32> {
             return Ok(if passed { 0 } else { 1 });
         }
         Cmd::Ci { cmd: CiCmd::Run { branch } } => client()?.ci_run(&repo()?, branch)?,
+        Cmd::Ci { cmd: CiCmd::Drain { off, wait } } => {
+            let c = client()?;
+            let mut v = c.ci_drain(!*off)?;
+            if let Some(secs) = wait {
+                let until = std::time::Instant::now() + Duration::from_secs(*secs);
+                while v["running"].as_array().is_some_and(|r| !r.is_empty()) {
+                    if std::time::Instant::now() >= until {
+                        eprintln!("mf: still running after {secs}s: {}", v["running"]);
+                        return Ok(2);
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                    v = c.ci_drain_state()?;
+                }
+            }
+            let n = v["running"].as_array().map_or(0, Vec::len);
+            println!("{}; {n} run(s) still going", if v["draining"] == true { "draining: no new runs start" } else { "not draining" });
+        }
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { targets } => {
             let c = client()?;

@@ -874,6 +874,49 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
 }
 
 #[test]
+fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "dr"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/dr.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "dr"], args].concat());
+    // A slow run is going when draining starts.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-90-slow"]));
+    write_ci(&work, "sleep 4");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "slow"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-90-slow"]));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ok(&a(&["ci", "status", "agent/mf-90-slow"])).contains("running") {
+        assert!(Instant::now() < deadline, "the slow run never started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let said = ok(&mf(&s, &tok, &["ci", "drain"]));
+    assert!(said.contains("draining") && said.contains("1 run(s) still going"), "{said}");
+    // A push while draining waits: its run doesn't start.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-91-later"]));
+    write_ci(&work, "echo later");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "later"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-91-later"]));
+    // --wait returns once the slow run ends.
+    let said = ok(&mf(&s, &tok, &["ci", "drain", "--wait", "60"]));
+    assert!(said.contains("0 run(s) still going"), "{said}");
+    assert!(ok(&a(&["ci", "status", "agent/mf-90-slow"])).contains("pass"));
+    std::thread::sleep(Duration::from_secs(1));
+    let later = String::from_utf8_lossy(&a(&["ci", "status", "agent/mf-91-later"]).stdout).to_string();
+    assert!(!later.contains("pass") && !later.contains("running"), "it waited while draining: {later}");
+    // Off again: it runs.
+    ok(&mf(&s, &tok, &["ci", "drain", "--off"]));
+    let _ = a(&["ci", "wait", "agent/mf-91-later", "--timeout", "60"]);
+    assert!(ok(&a(&["ci", "status", "agent/mf-91-later"])).contains("pass"));
+}
+
+#[test]
 fn queue_says_who_each_branch_waits_on() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

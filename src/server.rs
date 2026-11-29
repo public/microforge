@@ -260,6 +260,12 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let st = forge.status(r, &need(body, query, "ref")?)?;
             json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"] }))
         }
+        (Get, ["api", "ci", "drain"]) | (Post, ["api", "ci", "drain"]) => {
+            let on = if *method == Post { Some(body.get("drain").and_then(Value::as_bool).ok_or_else(|| Error::BadRequest("drain: true or false".into()))?) } else { None };
+            let (draining, running) = crate::ci::drain(on);
+            let running: Vec<Value> = running.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect();
+            json_resp(200, &json!({ "draining": draining, "running": running }))
+        }
         (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci", "log", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;

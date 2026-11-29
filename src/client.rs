@@ -732,6 +732,14 @@ impl Client {
         Ok(())
     }
 
+    pub fn ci_drain(&self, on: bool) -> Result<Value> {
+        self.post("/api/ci/drain", json!({ "drain": on }))
+    }
+
+    pub fn ci_drain_state(&self) -> Result<Value> {
+        self.get("/api/ci/drain")
+    }
+
     pub fn merge_queue(&self, repo: &str, branches: &[String]) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/merge-queue", enc(repo)), json!({ "refs": branches }))?;
         self.print(&v, |v| {

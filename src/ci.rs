@@ -356,6 +356,18 @@ fn permits() -> &'static Permits {
 /// waits in the spool rather than run beside the first (they share a note).
 static IN_FLIGHT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// Draining (mf-ils): no worker takes a new job; queued ones wait in the spool, and a restart
+/// (which starts undrained) picks them up. Running ones finish.
+static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Start or stop draining; then whether draining, and the (repo, commit) of every run still going.
+pub fn drain(on: Option<bool>) -> (bool, Vec<(String, String)>) {
+    if let Some(on) = on {
+        DRAINING.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+    (DRAINING.load(std::sync::atomic::Ordering::SeqCst), IN_FLIGHT.lock().unwrap().clone())
+}
+
 /// The worker: as many runs at once as [ci] jobs allows (each run's
 /// jobs share the same `jobs` permits), each taking the next commit from the
 /// spool.
@@ -462,6 +474,9 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>) -> Resul
 fn take(forge: &Forge) -> Result<Option<Job>> {
     static TAKING: Mutex<()> = Mutex::new(());
     let _g = TAKING.lock().unwrap();
+    if DRAINING.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(None);
+    }
     let mut files: Vec<PathBuf> = std::fs::read_dir(forge.root.spool_dir())?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
