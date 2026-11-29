@@ -3,7 +3,8 @@
 # volume, the password is a vault secret, and a human approves its public name once.
 program:
   name: beads
-  command: [./beads-start, --public]
+  # One --db per repo whose Beads database it serves (mf-tj0.1).
+  command: [./beads-start, --public, --db, microforge, --db, wicket]
   source: program
   # digest: sha256:…
   secrets:
@@ -17,10 +18,10 @@ placement:
       required: true
 zone:
   name: beads
-  # mf, to clone the database the first time and push it back as a backup (git over HTTPS, with
-  # the beads-sync token injected).
+  # mf, to clone each database the first time, pull what reached mf and push back as a backup
+  # (git over HTTPS, with the beads-sync token injected; it is limited to these repos).
   reach:
-    - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**"], allow_dangerous: true }
+    - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**"], allow_dangerous: true }
   inject:
     - { host: home1.local, header: Authorization, format: "Basic {basic:mf}", secret: mf-beads-sync }
   # Agents' boxes that may connect to its port.

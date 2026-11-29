@@ -2,8 +2,9 @@
 # The shared Beads server's command in its box (mf-7b2.6): one dolt sql-server every agent's bd
 # talks to, so a claim is one transaction and two agents can't both take an issue.
 #
-# 1. Its data is on the kept volume /volumes/beads. The first run clones microforge's Beads database
-#    from mf (refs/dolt in microforge.git, the token injected at egress), the issues as they were.
+# 1. Its data is on the kept volume /volumes/beads: one database per --db <name>, each the Beads
+#    database of mf's repo <name> (refs/dolt in <name>.git, the token injected at egress). A
+#    database's first run clones it, the issues as they were.
 # 2. Clients log in as `beads` with the password in /run/secrets/beads-dolt-password (a vault
 #    secret, program.secrets); the server creates or updates that user at each start.
 # 3. Port 3306 is offered to other boxes (expose) and, with --public, asked for as a standing
@@ -20,23 +21,29 @@ dolt=/workspace/dolt
 gw=http://wicket.internal:8081/mcp
 pw=$(cat /run/secrets/beads-dolt-password)
 public=no
-for a in "$@"; do
-  case "$a" in
+dbs=
+while [ $# -gt 0 ]; do
+  case "$1" in
     --public) public=yes ;;
-    *) echo "beads-start: unknown argument $a (only --public)" >&2; exit 2 ;;
+    --db) shift; case "${1:-}" in ''|*[!a-z0-9._-]*) echo "beads-start: --db needs a repo name" >&2; exit 2 ;; esac; dbs="$dbs $1" ;;
+    *) echo "beads-start: unknown argument $1 (--public, --db <repo>)" >&2; exit 2 ;;
   esac
+  shift
 done
+[ -n "$dbs" ] || { echo "beads-start: no --db: name the repos whose Beads databases to serve" >&2; exit 2; }
 "$dolt" config --global --get user.name >/dev/null 2>&1 || {
   "$dolt" config --global --add user.name "beads server" >/dev/null
   "$dolt" config --global --add user.email "beads@localhost" >/dev/null
 }
-if [ ! -d microforge/.dolt ]; then
-  echo "beads-start: first run: cloning microforge's Beads database from mf" >&2
-  "$dolt" clone git+https://home1.local:20000/git/microforge.git microforge
-else
-  # What clones pushed to mf while this server was down (or before it served them).
-  (cd microforge && "$dolt" pull origin main 2>&1 | tail -1 | sed 's/^/beads-start: pull from mf: /' >&2) || true
-fi
+for db in $dbs; do
+  if [ ! -d "$db/.dolt" ]; then
+    echo "beads-start: first run for $db: cloning its Beads database from mf" >&2
+    "$dolt" clone "git+https://home1.local:20000/git/$db.git" "$db"
+  else
+    # What clones pushed to mf while this server was down (or before it served them).
+    (cd "$db" && "$dolt" pull origin main 2>&1 | tail -1 | sed "s/^/beads-start: pull $db from mf: /" >&2) || true
+  fi
+done
 cat > server.yaml <<YAML
 log_level: info
 listener:
@@ -66,8 +73,10 @@ fi
 # Merge what reached mf, then back to mf, every 10 minutes while the server runs; inside the
 # server (its procedures), as it holds the database.
 ( while sleep 600; do
-    for p in "dolt_pull('origin', 'main')" "dolt_push('origin', 'main')"; do
-      "$dolt" sql -q "use microforge; call $p" 2>&1 | tail -1 | sed "s/^/beads-start: ${p%%(*}: /" >&2 || true
+    for db in $dbs; do
+      for p in "dolt_pull('origin', 'main')" "dolt_push('origin', 'main')"; do
+        "$dolt" sql -q "use $db; call $p" 2>&1 | tail -1 | sed "s/^/beads-start: $db: ${p%%(*}: /" >&2 || true
+      done
     done
   done ) &
 wait "$srv"

@@ -18,13 +18,21 @@ Once:
    program/ in ~/.local/share/microforge/beads/, `systemctl --user enable --now beads-wicket`.
 4. Approve its public name once: `wicket names list`, then `wicket names approve <n-…>`.
 
-The first run clones microforge's Beads database from mf. Every 10 minutes it pushes it back
-(refs/dolt in microforge.git), so mf's backups hold it.
+It serves one database per `--db <repo>` in beads.yaml's command (microforge and wicket), each
+named after its repo. A database's first run clones it from mf (refs/dolt in <repo>.git); at each
+start and every 10 minutes it pulls what clones pushed there and pushes back, so mf's backups hold
+it. The sync token must reach every repo listed, and so must the zone.
 
-A clone uses it with `sync.remote` emptied in .beads/config.yaml and
+To add a repo: add `--db <repo>` and its `/git/<repo>.git/**` path to the zone's reach, re-store
+mf-beads-sync with a token whose `--repos` includes it, and restart. Widening the zone changes its
+digest, so the standing public name is approved again (`wicket names` shows the ask). Then, before
+the repo's clones switch: each clone runs a last `bd dolt push`, the server pulls, and the counts
+are compared (mf-tj0.1). Only then does the repo's .beads/metadata.json go to server mode
+(`dolt_mode: server`, host home1.local, port 20001, user beads, its database). Each machine keeps
+the password in ~/.config/beads/credentials:
 
-    BEADS_DOLT_PASSWORD=$(cat ~/.config/beads/password) bd init --server --external \
-      --server-host home1.local --server-port <host port> --server-user beads --database microforge
+    [home1.local:20001]
+    password = <beads-dolt-password>
 
 An agent's box connects through a link (its zone listed in `accept_from`).
 
