@@ -43,7 +43,7 @@ fn enc(s: &str) -> String {
 
 impl Client {
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<ureq::Response> {
-        let req = agent().request(method, &format!("{}{path}", self.url.trim_end_matches('/')))
+        let req = agent(&self.url).request(method, &format!("{}{path}", self.url.trim_end_matches('/')))
             .set_auth(self.token.as_deref())
             .timeout(Duration::from_secs(60));
         let res = match body {
@@ -217,7 +217,7 @@ impl Client {
             let file = std::fs::File::open(f).with_context(|| format!("opening {}", f.display()))?;
             let len = file.metadata()?.len();
             let url = format!("{}/api/repos/{}/packages/{}/{}/{}", self.url.trim_end_matches('/'), enc(repo), enc(package), enc(version), enc(name));
-            let res = agent().put(&url)
+            let res = agent(&self.url).put(&url)
                 .set_auth(self.token.as_deref())
                 .set("Content-Type", "application/octet-stream")
                 .set("Content-Length", &len.to_string())
@@ -250,7 +250,7 @@ impl Client {
             .with_context(|| format!("{package} {version} has no file {file}"))?;
         let dest = output.map(std::path::Path::to_path_buf).unwrap_or_else(|| file.into());
         let url = format!("/api/repos/{}/packages/{}/{}/{}", enc(repo), enc(package), enc(version), enc(file));
-        let res = agent().get(&format!("{}{url}", self.url.trim_end_matches('/')))
+        let res = agent(&self.url).get(&format!("{}{url}", self.url.trim_end_matches('/')))
             .set_auth(self.token.as_deref())
             .timeout(Duration::from_secs(3600))
             .call();
@@ -714,6 +714,19 @@ fn server_of(remote: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+#[cfg(test)]
+mod loopback_tests {
+    #[test]
+    fn loopback_hosts_skip_the_proxy() {
+        for u in ["http://127.0.0.1:8470", "http://localhost:1/x", "https://[::1]:443/git", "http://u:p@127.0.0.2:9"] {
+            assert!(super::is_loopback(u), "{u}");
+        }
+        for u in ["https://home1.local:20000", "http://mf.invalid:8470", "https://192.168.68.62:20000"] {
+            assert!(!super::is_loopback(u), "{u}");
+        }
+    }
+}
+
 /// A branch's merge state, as one phrase (mf-grr.2).
 fn merge_phrase(i: &Value) -> Option<String> {
     match i["merge"].as_str()? {
@@ -835,12 +848,24 @@ impl SetAuth for ureq::Request {
 /// The HTTP agent every client command uses. With `MF_CA_FILE` set (a PEM
 /// file), it trusts exactly the certificates in it, e.g. mf's self-signed
 /// certificate for home1.local; otherwise the usual public roots.
-fn agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| {
-        // Through HTTPS_PROXY / HTTP_PROXY (and NO_PROXY) when set: a wicket box reaches mf only
-        // through its egress proxy (mf-7b2.2).
-        let b = ureq::AgentBuilder::new().try_proxy_from_env(true);
+/// Whether `url`'s host is this machine: never through a proxy (ureq 2 has no NO_PROXY).
+fn is_loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = if let Some(h) = host.strip_prefix('[') { h.split(']').next().unwrap_or("") } else { host.split(':').next().unwrap_or("") };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
+fn agent(url: &str) -> &'static ureq::Agent {
+    static PROXIED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    static DIRECT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    // Through HTTPS_PROXY / HTTP_PROXY when set, as a wicket box reaches mf only through its
+    // egress proxy (mf-7b2.2); never for a server on this machine's loopback.
+    let direct = is_loopback(url);
+    let cell = if direct { &DIRECT } else { &PROXIED };
+    cell.get_or_init(|| {
+        let b = ureq::AgentBuilder::new().try_proxy_from_env(!direct);
         let Some(path) = std::env::var_os("MF_CA_FILE") else { return b.build() };
         match pinned_roots(std::path::Path::new(&path)) {
             Ok(roots) => {

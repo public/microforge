@@ -599,9 +599,14 @@ fn the_client_goes_through_a_proxy_from_the_environment() {
         .args(["whoami", "--json"])
         .env("MF_URL", "http://mf.invalid:8470")
         .env("MF_TOKEN", "t")
-        .env("http_proxy", format!("http://127.0.0.1:{port}"))
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
+        .env("HTTP_PROXY", format!("http://127.0.0.1:{port}"))
+        .env("http_proxy", format!("http://127.0.0.1:{port}"))
         .output()
         .unwrap();
     let out = ok(&o);
