@@ -606,7 +606,8 @@ impl Forge {
         let Ok(rd) = std::fs::read_dir(self.root.spool_dir()) else { return Ok(out) };
         for e in rd.flatten() {
             let job = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<crate::hooks::Job>(&b).ok());
-            if let Some(job) = job {
+            // A job that will run nothing (a passed commit spooled again after a merge) isn't waiting.
+            if let Some(job) = job.filter(|j| crate::ci::would_run(self, j)) {
                 out.insert((job.repo, job.sha));
             }
         }

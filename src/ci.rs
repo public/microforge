@@ -526,6 +526,44 @@ pub fn log_file(logs: &Path, run: u64, job: Option<&str>) -> PathBuf {
     }
 }
 
+/// The jobs a run of `job` keeps from the commit's last note: those that passed, except a
+/// publishing job (mf-22u) that passed on a branch, which runs again on main (only a run on
+/// main publishes, so keeping its branch pass would publish nothing).
+fn kept_jobs(repo: &Path, job: &Job, prior: Option<&CiNote>) -> Vec<JobResult> {
+    let branch = job.git_ref.trim_start_matches("refs/heads/");
+    let mut kept: Vec<JobResult> = prior
+        .iter()
+        .flat_map(|n| n.jobs.iter().filter(|j| j.status == "pass").map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() }))
+        .collect();
+    if job.git_ref == MAIN && prior.is_some_and(|n| n.git_ref != MAIN) {
+        let publishing: Vec<String> = workflow_files(repo, &job.sha)
+            .and_then(|f| workflow::plan(&f, branch))
+            .map(|p| p.into_iter().filter(|j| j.publish.is_some()).map(|j| j.id).collect())
+            .unwrap_or_default();
+        kept.retain(|k| !publishing.contains(&k.job));
+    }
+    kept
+}
+
+/// Whether a run of `job` would run any job: a commit that passed runs only the jobs this ref
+/// adds (main's own, after a merge); with none, its verdict stays as it is.
+fn runs_anything(repo: &Path, job: &Job, prior: Option<&CiNote>, kept: &[JobResult]) -> bool {
+    if !prior.is_some_and(|n| n.status == "pass") {
+        return true;
+    }
+    let branch = job.git_ref.trim_start_matches("refs/heads/");
+    workflow_files(repo, &job.sha).and_then(|f| workflow::plan(&f, branch)).map(|p| p.iter().any(|j| !kept.iter().any(|k| k.job == j.id))).unwrap_or(false)
+}
+
+/// Whether a spooled job will run anything when a worker takes it (a merge spools main's head,
+/// which usually adds nothing): one that won't is no run waiting, for status, wait and the queue.
+pub fn would_run(forge: &Forge, job: &Job) -> bool {
+    let Ok(repo) = forge.repo(&job.repo) else { return true };
+    let prior = forge.ci_note(&repo, &job.sha).ok().flatten();
+    let kept = kept_jobs(&repo, job, prior.as_ref());
+    runs_anything(&repo, job, prior.as_ref(), &kept)
+}
+
 /// Run every job a push of this commit triggers, and record one verdict.
 fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let repo = forge.repo(&job.repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -534,27 +572,9 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     // passed runs only the jobs this ref adds (main's own jobs, after a merge);
     // with none, its verdict stays as it is.
     let prior = forge.ci_note(&repo, &job.sha).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let mut kept: Vec<JobResult> = prior
-        .iter()
-        .flat_map(|n| n.jobs.iter().filter(|j| j.status == "pass").map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() }))
-        .collect();
-    // A job that publishes (mf-22u) and passed on a branch runs again on main: only a run on main
-    // publishes, so keeping its branch pass would publish nothing.
-    if job.git_ref == MAIN && prior.as_ref().is_some_and(|n| n.git_ref != MAIN) {
-        let publishing: Vec<String> = workflow_files(&repo, &job.sha)
-            .and_then(|f| workflow::plan(&f, branch))
-            .map(|p| p.into_iter().filter(|j| j.publish.is_some()).map(|j| j.id).collect())
-            .unwrap_or_default();
-        kept.retain(|k| !publishing.contains(&k.job));
-    }
-    if prior.as_ref().is_some_and(|n| n.status == "pass") {
-        let adds = workflow_files(&repo, &job.sha)
-            .and_then(|f| workflow::plan(&f, branch))
-            .map(|p| p.iter().any(|j| !kept.iter().any(|k| k.job == j.id)))
-            .unwrap_or(false);
-        if !adds {
-            return Ok(());
-        }
+    let kept = kept_jobs(&repo, job, prior.as_ref());
+    if !runs_anything(&repo, job, prior.as_ref(), &kept) {
+        return Ok(());
     }
     let run = next_run(forge)?;
     let logs = forge.root.logs_dir().join(&job.repo);

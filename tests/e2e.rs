@@ -1008,6 +1008,33 @@ fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
 }
 
 #[test]
+fn a_merged_commit_that_runs_nothing_more_reads_as_passed_not_queued() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "nq"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/nq.git", s.url.replace("http://", &format!("http://alex:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "nq"], args].concat());
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-93-x"]));
+    write_ci(&work, "true");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "x"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-93-x"]));
+    ok(&a(&["ci", "wait", "agent/mf-93-x", "--timeout", "60"]));
+    // No worker takes anything: the merge spools main's head, which adds no job.
+    ok(&mf(&s, &tok, &["ci", "drain"]));
+    ok(&a(&["merge", "agent/mf-93-x"]));
+    let st = ok(&a(&["ci", "status", "main"]));
+    assert!(st.contains("pass") && !st.contains("queued"), "a merge that runs nothing more isn't waiting: {st}");
+    ok(&a(&["ci", "wait", "main", "--timeout", "5"]));
+    // A real rerun still waits as queued.
+    ok(&mf(&s, &tok, &["ci", "drain", "--off"]));
+}
+
+#[test]
 fn a_rerun_waiting_for_a_worker_reads_as_queued_not_as_the_last_verdict() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
