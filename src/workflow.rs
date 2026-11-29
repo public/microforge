@@ -324,6 +324,27 @@ pub fn check_env_keys(jobs: &[PlannedJob]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// mf's own workflows (.mf/workflows): its build, which deploy/wicket/build.sh downloads,
+    /// runs and publishes on main only, and every push runs the tests.
+    #[test]
+    fn microforges_own_workflows_build_on_main_only() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/.mf/workflows");
+        let files: Vec<(String, String)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.file_stem().unwrap().to_string_lossy().to_string(), std::fs::read_to_string(&p).unwrap()))
+            .collect();
+        let main = plan(&files, "main").unwrap();
+        let ids: Vec<&str> = main.iter().map(|j| j.id.as_str()).collect();
+        let b = main.iter().find(|j| j.id == "build/build").unwrap_or_else(|| panic!("a build job on main: {ids:?}"));
+        let p = b.publish.as_ref().expect("it publishes");
+        assert_eq!((p.package.as_str(), p.files.clone()), ("mf-main", vec!["dist/mf".to_string(), "dist/mf.sha256".to_string()]));
+        assert!(main.iter().any(|j| j.id == "ci/test"));
+        let branch = plan(&files, "agent/mf-1-x").unwrap();
+        assert!(branch.iter().all(|j| j.id != "build/build"), "no release build on a branch");
+        assert!(branch.iter().any(|j| j.id == "ci/test"));
+    }
+
     use super::*;
 
     const WF: &str = r#"

@@ -1,0 +1,23 @@
+# mf's own build, for mf in wicket (deploy/wicket): on main, CI builds mf (release, glibc) in the
+# CI image, and mf publishes it as version <commit> of the package mf-main. The CI image is built
+# from wicket's agent image, which mf's box runs on, so the binary links against the same glibc;
+# deploy/wicket/build.sh downloads it instead of building on the host, whose glibc is newer.
+on:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: rust
+    timeout-minutes: 30
+    steps:
+      - name: release build
+        run: |
+          cargo build --offline --locked --release
+          mkdir -p dist && cp target/release/mf dist/mf
+          (cd dist && sha256sum mf > mf.sha256)
+          ldd dist/mf
+    publish:
+      package: mf-main
+      version: ${MF_SHA}
+      files: [dist/mf, dist/mf.sha256]
