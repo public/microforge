@@ -1,0 +1,66 @@
+#!/bin/bash
+# The shared Beads server's command in its box (mf-7b2.6): one dolt sql-server every agent's bd
+# talks to, so a claim is one transaction and two agents can't both take an issue.
+#
+# 1. Its data is on the kept volume /volumes/beads. The first run clones microforge's Beads database
+#    from mf (refs/dolt in microforge.git, the token injected at egress), the issues as they were.
+# 2. Clients log in as `beads` with the password in /run/secrets/beads-dolt-password (a vault
+#    secret, program.secrets); the server creates or updates that user at each start.
+# 3. Port 3306 is offered to other boxes (expose) and, with --public, asked for as a standing
+#    public name (a human approves it once) for clones on the LAN.
+# 4. Every 10 minutes it pushes the database back to mf (refs/dolt), so mf's backups hold it.
+set -euo pipefail
+D=/volumes/beads
+mkdir -p "$D"
+cd "$D"
+export HOME=$D/.home
+mkdir -p "$HOME"
+dolt=/workspace/dolt
+gw=http://wicket.internal:8081/mcp
+pw=$(cat /run/secrets/beads-dolt-password)
+public=no
+for a in "$@"; do
+  case "$a" in
+    --public) public=yes ;;
+    *) echo "beads-start: unknown argument $a (only --public)" >&2; exit 2 ;;
+  esac
+done
+"$dolt" config --global --get user.name >/dev/null 2>&1 || {
+  "$dolt" config --global --add user.name "beads server" >/dev/null
+  "$dolt" config --global --add user.email "beads@localhost" >/dev/null
+}
+if [ ! -d microforge/.dolt ]; then
+  echo "beads-start: first run: cloning microforge's Beads database from mf" >&2
+  "$dolt" clone git+https://home1.local:20000/git/microforge.git microforge
+fi
+cat > server.yaml <<YAML
+log_level: info
+listener:
+  host: 0.0.0.0
+  port: 3306
+behavior:
+  autocommit: true
+YAML
+"$dolt" sql-server --config server.yaml &
+srv=$!
+for i in $(seq 60); do
+  "$dolt" sql -q "select 1" >/dev/null 2>&1 && break
+  sleep 1
+done
+# The clients' user, its password as the secret says now.
+q=$(printf '%s' "$pw" | sed "s/'/''/g")
+"$dolt" sql -q "CREATE USER IF NOT EXISTS 'beads'@'%' IDENTIFIED BY '$q'; ALTER USER 'beads'@'%' IDENTIFIED BY '$q'; GRANT ALL ON *.* TO 'beads'@'%';" >/dev/null
+echo "beads-start: serving $(ls -d */.dolt 2>/dev/null | cut -d/ -f1 | tr '\n' ' ')on 3306" >&2
+call() {
+  curl -sS --max-time 15 --noproxy wicket.internal -H 'content-type: application/json' \
+    -H 'accept: application/json, text/event-stream' --data "$1" "$gw" 2>&1 || true
+}
+echo "beads-start: expose 3306: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"expose","arguments":{"port":3306}}}')" >&2
+if [ "$public" = yes ]; then
+  echo "beads-start: public name beads: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"beads","port":3306,"scope":"standing","service":"mysql","reason":"Beads: the shared issue database for microforge"}}}')" >&2
+fi
+# Back to mf every 10 minutes, while the server runs.
+( while sleep 600; do
+    (cd microforge && "$dolt" push origin main 2>&1 | tail -1 | sed 's/^/beads-start: push to mf: /' >&2) || true
+  done ) &
+wait "$srv"

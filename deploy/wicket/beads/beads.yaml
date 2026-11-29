@@ -1,0 +1,32 @@
+# The shared Beads server (mf-7b2.6) as a wicket program: one dolt sql-server every agent's bd
+# talks to. See README.md beside this file: build.sh puts dolt in program/, the data is on a kept
+# volume, the password is a vault secret, and a human approves its public name once.
+program:
+  name: beads
+  command: [./beads-start, --public]
+  source: program
+  # digest: sha256:…
+  secrets:
+    - { name: beads-dolt-password }    # /run/secrets/beads-dolt-password
+placement:
+  # On home1, beside its kept volume, and never twice.
+  node_selector: { publish: "true" }
+  affinity:
+    - volume: beads-data
+      required: true
+  anti_affinity:
+    - zone: beads
+      required: true
+zone:
+  name: beads
+  # mf, to clone the database the first time and push it back as a backup (git over HTTPS, with
+  # the beads-sync token injected).
+  reach:
+    - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**"], allow_dangerous: true }
+  inject:
+    - { host: home1.local, header: Authorization, format: "Basic {basic:mf}", secret: mf-beads-sync }
+  # Agents' boxes that may connect to its port.
+  accept_from: [mf-dev]
+  volumes:
+    - { name: beads-data, path: /volumes/beads, persist: node, keep: true }
+  limits: { memory: 1g, cpus: 1, timeout: 720h }
