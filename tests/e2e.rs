@@ -917,6 +917,41 @@ fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
 }
 
 #[test]
+fn a_rerun_waiting_for_a_worker_reads_as_queued_not_as_the_last_verdict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "rq"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/rq.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "rq"], args].concat());
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-92-flaky"]));
+    write_ci(&work, "exit 1");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "flaky"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-92-flaky"]));
+    let _ = a(&["ci", "wait", "agent/mf-92-flaky", "--timeout", "60"]);
+    assert!(ok(&a(&["ci", "status", "agent/mf-92-flaky"])).contains("fail"));
+    // No worker takes it (as when every worker is busy): the rerun waits in the spool.
+    ok(&mf(&s, &tok, &["ci", "drain"]));
+    assert!(ok(&a(&["ci", "run", "agent/mf-92-flaky"])).contains("CI queued"));
+    let st = ok(&a(&["ci", "status", "agent/mf-92-flaky"]));
+    assert!(st.contains("queued (run 1, waiting for a free CI worker (run 1 before it: fail))"), "{st}");
+    assert!(st.contains("queued    ci/ci (default) — runs again (was fail: exit 1)"), "{st}");
+    let q = ok(&a(&["queue"]));
+    assert!(q.contains("CI queued") && !q.contains("fix CI"), "{q}");
+    // ci wait waits for the rerun, rather than returning the old failure at once.
+    let w = a(&["ci", "wait", "agent/mf-92-flaky", "--timeout", "2"]);
+    assert!(String::from_utf8_lossy(&w.stderr).contains("timed out"), "{}", String::from_utf8_lossy(&w.stderr));
+    ok(&mf(&s, &tok, &["ci", "drain", "--off"]));
+    let _ = a(&["ci", "wait", "agent/mf-92-flaky", "--timeout", "60"]);
+    let st = ok(&a(&["ci", "status", "agent/mf-92-flaky"]));
+    assert!(st.contains("fail") && !st.contains("queued"), "{st}");
+}
+
+#[test]
 fn queue_says_who_each_branch_waits_on() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

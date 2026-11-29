@@ -297,7 +297,7 @@ impl Forge {
     pub fn status(&self, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
-        let ci = self.ci_note(&repo, &sha)?;
+        let ci = self.ci_seen(repo_name, self.ci_note(&repo, &sha)?, &sha, &self.spooled()?);
         let reviews = self.reviews(&repo, &sha)?;
         let main = git::resolve(&repo, MAIN)?;
         let reasons = gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?;
@@ -521,7 +521,7 @@ impl Forge {
                 let reasons = gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?;
                 let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
                 let (waiting_on, why) = match ci_status.as_deref() {
-                    None if spooled.contains(&(name.clone(), sha.clone())) => ("ci", "CI queued"),
+                    _ if spooled.contains(&(name.clone(), sha.clone())) && !matches!(ci_status.as_deref(), Some("queued") | Some("running")) => ("ci", "CI queued"),
                     // Never built: a branch that came in by import, or a push before CI saw it.
                     None => ("run", "no CI yet: mf ci run starts it"),
                     Some("queued") | Some("running") => ("ci", "CI has not finished"),
@@ -564,6 +564,28 @@ impl Forge {
 
     /// The (repo, sha) of every CI job waiting in the spool, which has no CI
     /// note until the worker reaches it.
+    /// A commit's CI note as people (and `mf ci wait`) should read it: while a run of it waits
+    /// in the spool for a free worker, it is `queued`, not the verdict of the run before it.
+    fn ci_seen(&self, repo_name: &str, note: Option<CiNote>, sha: &str, spooled: &std::collections::HashSet<(String, String)>) -> Option<CiNote> {
+        let mut n = note?;
+        let in_progress = n.sha == sha && (n.status == "queued" || n.status == "running");
+        let key = (repo_name.to_string(), sha.to_string());
+        // Taken from the spool but not started yet: its run hasn't written its note.
+        let taken = || crate::ci::drain(None).1.contains(&key);
+        if !in_progress && (spooled.contains(&key) || taken()) {
+            n.summary = Some(format!("waiting for a free CI worker (run {} before it: {})", n.run, n.status));
+            n.status = "queued".into();
+            // Its jobs that didn't pass run again; those that passed are kept.
+            for j in n.jobs.iter_mut().filter(|j| j.status != "pass") {
+                j.summary = Some(format!("runs again (was {}{})", j.status, j.summary.as_deref().map(|x| format!(": {x}")).unwrap_or_default()));
+                j.status = "queued".into();
+            }
+            n.sha = sha.to_string();
+            n.duration_s = None;
+        }
+        Some(n)
+    }
+
     fn spooled(&self) -> Result<std::collections::HashSet<(String, String)>> {
         let mut out = std::collections::HashSet::new();
         let Ok(rd) = std::fs::read_dir(self.root.spool_dir()) else { return Ok(out) };
