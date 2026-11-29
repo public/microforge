@@ -73,3 +73,6 @@
 
 sync:
     remote: "git+https://home1.local:20000/git/microforge.git"
+dolt:
+    port: 20001
+    host: home1.local

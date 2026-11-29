@@ -9,7 +9,9 @@ requests on the way out (`MF_TOKEN_INJECTED=1`), so you have no token and need n
 helper: plain `git clone`, `git push` and mf commands are authenticated for you.
 
 1. `git clone "$MF_URL/git/microforge.git" /workspace/microforge && cd /workspace/microforge`
-2. `/workspace/tools/bd bootstrap`, then `/workspace/tools/bd show @ISSUE@` and `/workspace/tools/bd update @ISSUE@ --claim`.
+2. `cp /workspace/tools/metadata.embedded.json .beads/metadata.json && git update-index --skip-worktree .beads/metadata.json`
+   (your box can't log in to the shared Beads server yet, so your bd keeps its own copy, synced
+   through mf; never commit that file), then `/workspace/tools/bd bootstrap`, then `/workspace/tools/bd show @ISSUE@` and `/workspace/tools/bd update @ISSUE@ --claim`.
 3. If `git ls-remote origin 'refs/heads/agent/@ISSUE@-*'` shows a branch, an earlier run started it:
    `git switch` to it and carry on from where it is (its CI may already be green). Otherwise
    `git switch -c agent/@ISSUE@-<slug>`. Make the change the issue asks for, and nothing else.
