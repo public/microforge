@@ -1552,11 +1552,11 @@ fn packages_and_commits_for_installations() {
     assert_eq!(std::fs::read(&got).unwrap(), std::fs::read(&a).unwrap());
     refused_says(&mf(&s, &reader, &["-R", "pk", "package", "download", "builds", &first, "nope"]), "no file nope");
 
-    // A token once minted as a reader is a full token now (mf-8n4): it pushes too.
+    // A reader clones, and never pushes (mf-gah.1).
     let rclone = tmp.path().join("rclone");
     ok(&Command::new("git").args(["clone", "-q", &remote(&reader)]).arg(&rclone).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
     ok(&git(&rclone, &["checkout", "-q", "-b", "agent/mf-41-r"]));
-    ok(&git(&rclone, &["push", "-q", "origin", "agent/mf-41-r"]));
+    assert!(!git(&rclone, &["push", "-q", "origin", "agent/mf-41-r"]).status.success(), "a reader pushed");
 
     // A whole version is deleted.
     ok(&mf(&s, &owner, &["-R", "pk", "package", "delete", "builds", &second]));
