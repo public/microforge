@@ -37,6 +37,7 @@ git clone http://alex:$MF_TOKEN@127.0.0.1:8470/git/demo.git
 
 # as an agent (MF_TOKEN=<agent token>), inside the clone:
 mf whoami                                  # e.g. "alex (agent)": who your token acts as
+mf prime                                   # start of a session: the repo's rules (.mf/prime.md on main), your claimed issues and their branches, what's ready
 git push origin agent/mf-1-fix-thing       # queues CI
 mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>

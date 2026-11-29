@@ -197,6 +197,13 @@ enum Cmd {
         #[arg(long)]
         by_state: bool,
     },
+    /// What a session needs first (mf-tj0.2): the repo's rules (.mf/prime.md on main), your
+    /// claimed issues with their branches, CI and review, then the top of bd ready.
+    Prime {
+        /// How many ready issues to show.
+        #[arg(long, default_value_t = 5)]
+        ready: usize,
+    },
     /// Which person and role your token acts as.
     Whoami,
     /// Block until CI finishes, a review lands, the branch merges or moves.
@@ -710,6 +717,7 @@ fn run(cli: Cli) -> Result<i32> {
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };
             client()?.queue(one.as_deref(), *by_state)?
         }
+        Cmd::Prime { ready } => client()?.prime(&repo()?, *ready)?,
         Cmd::Whoami => client()?.whoami()?,
         Cmd::Wait { branch, timeout } => {
             let happened = client()?.wait(&repo()?, branch, Duration::from_secs(*timeout))?;

@@ -557,6 +557,57 @@ impl Client {
         Ok(())
     }
 
+    /// `mf prime` (mf-tj0.2): the repo's rules from main, this identity's claimed issues with their
+    /// branches (CI, review, what each waits on), then the top of `bd ready`. bd's own sections
+    /// are skipped, saying why, when bd isn't there.
+    pub fn prime(&self, repo: &str, ready: usize) -> Result<()> {
+        let p = self.get(&format!("/api/repos/{}/prime", enc(repo)))?;
+        let rules = p["text"].as_str().map(str::to_string).unwrap_or_else(|| DEFAULT_PRIME.to_string());
+        let actor = bd_actor();
+        let claimed = bd_json(&["list", "--status", "in_progress", "--assignee", &actor, "--json"]);
+        let top = bd_json(&["ready", "--json"]);
+        let queue = self.get(&format!("/api/queue?repo={}", enc(repo))).unwrap_or(Value::Null);
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&json!({ "repo": repo, "rules": rules, "actor": actor, "claimed": claimed.as_ref().ok(), "ready": top.as_ref().ok(), "queue": queue }))?);
+            return Ok(());
+        }
+        println!("{}", rules.trim_end());
+        println!("\n## Your claimed issues ({actor})");
+        match &claimed {
+            Err(e) => println!("(bd: {e})"),
+            Ok(v) if v.as_array().is_none_or(|a| a.is_empty()) => println!("none"),
+            Ok(v) => {
+                for i in v.as_array().into_iter().flatten() {
+                    let id = i["id"].as_str().unwrap_or("?");
+                    println!("- {id} P{} {}", i["priority"], i["title"].as_str().unwrap_or(""));
+                    let mine: Vec<&Value> = queue.as_array().into_iter().flatten().filter(|b| b["issue"].as_str() == Some(id)).collect();
+                    if mine.is_empty() {
+                        println!("    no branch yet");
+                    }
+                    for b in mine {
+                        let ci = b["ci"].as_str().unwrap_or("none");
+                        let verdict = b["verdict"].as_str().map(|v| format!(", review {v}")).unwrap_or_default();
+                        println!("    {} CI {ci}{verdict}: {}", b["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/"), b["why"].as_str().unwrap_or(""));
+                    }
+                }
+            }
+        }
+        println!("\n## Ready (bd ready, top {ready})");
+        match &top {
+            Err(e) => println!("(bd: {e})"),
+            Ok(v) => {
+                let items: Vec<&Value> = v.as_array().into_iter().flatten().filter(|i| i["issue_type"] != "epic").take(ready).collect();
+                if items.is_empty() {
+                    println!("none");
+                }
+                for i in items {
+                    println!("- {} P{} {}", i["id"].as_str().unwrap_or("?"), i["priority"], i["title"].as_str().unwrap_or(""));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn queue(&self, repo: Option<&str>, by_state: bool) -> Result<()> {
         let path = match repo {
             Some(r) => format!("/api/queue?repo={}", enc(r)),
@@ -826,6 +877,37 @@ fn merge_phrase(i: &Value) -> Option<String> {
 /// `mf queue`'s default view (mf-grr.1): each repo's branches under their issue, issues under
 /// their epic, with counts; each branch with what it waits on and how it stands against main.
 /// Branches no one has run CI on are counted, not listed (`--json` lists them).
+/// Where a repo keeps its session rules, read from main (mf prime).
+pub const PRIME_PATH: &str = ".mf/prime.md";
+
+/// mf prime's rules for a repo without .mf/prime.md on main.
+const DEFAULT_PRIME: &str = "# Working here\n\n\
+- Claim an issue before you start (bd update <id> --claim) and work on agent/<id>-<slug>.\n\
+- Push your branch; CI runs on every push. main moves only by mf merge, on green CI and a fast-forward.\n\
+- mf queue shows what each branch waits on; mf merge --queue lands siblings in turn.\n\
+- Close your issue with what you did (bd close <id> --reason ...) once it is merged.\n";
+
+/// The actor bd records for claims: $BEADS_ACTOR, else git's user.name, else $USER (as bd's --actor says).
+fn bd_actor() -> String {
+    if let Ok(a) = std::env::var("BEADS_ACTOR") {
+        if !a.is_empty() {
+            return a;
+        }
+    }
+    let git = std::process::Command::new("git").args(["config", "user.name"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty());
+    git.or_else(|| std::env::var("USER").ok()).unwrap_or_default()
+}
+
+/// A bd command's JSON, or why it couldn't be had.
+fn bd_json(args: &[&str]) -> std::result::Result<Value, String> {
+    let bd = std::env::var("MF_BD").unwrap_or_else(|_| "bd".into());
+    let o = std::process::Command::new(&bd).args(args).output().map_err(|e| format!("{bd} isn't available here ({e})"))?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("failed").to_string());
+    }
+    serde_json::from_slice(&o.stdout).map_err(|e| format!("unreadable output: {e}"))
+}
+
 pub fn queue_by_issue(v: &Value) -> String {
     use std::collections::BTreeMap;
     let items = v.as_array().cloned().unwrap_or_default();

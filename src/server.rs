@@ -268,6 +268,12 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             json_resp(201, &forge.repo_import(p, &need(body, query, "name")?, &need(body, query, "from")?, &branches)?)
         }
         (Post, ["api", "repos"]) => json_resp(201, &forge.repo_create(p, &need(body, query, "name")?)?),
+        // The repo's session rules, from main only (mf-tj0.2): null without .mf/prime.md.
+        (Get, ["api", "repos", r, "prime"]) => {
+            let repo = forge.repo(r)?;
+            let text = crate::git::read_blob(&repo, &format!("{}:{}", crate::forge::MAIN, crate::client::PRIME_PATH))?;
+            json_resp(200, &json!({ "repo": r, "path": crate::client::PRIME_PATH, "text": text }))
+        }
         (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci"]) => {
             let st = forge.status(r, &need(body, query, "ref")?)?;

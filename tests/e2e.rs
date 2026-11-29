@@ -1008,6 +1008,50 @@ fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
 }
 
 #[test]
+fn prime_shows_mains_rules_your_claimed_issues_and_whats_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "pr"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/pr.git", s.url.replace("http://", &format!("http://alex:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    // A stand-in bd: alex has claimed mf-50; mf-51 is ready.
+    let bd = tmp.path().join("bd");
+    std::fs::write(&bd, "#!/bin/sh\ncase \"$1\" in\n list) echo '[{\"id\":\"mf-50\",\"title\":\"the claimed one\",\"priority\":1,\"issue_type\":\"task\"}]' ;;\n ready) echo '[{\"id\":\"mf-51\",\"title\":\"the next one\",\"priority\":2,\"issue_type\":\"task\"}]' ;;\nesac\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let prime = || {
+        let o = Command::new(MF).args(["-R", "pr", "prime"]).env("MF_URL", &s.url).env("MF_TOKEN", &tok).env("MF_BD", &bd).env("BEADS_ACTOR", "alex").output().unwrap();
+        ok(&o)
+    };
+    // No .mf/prime.md on main yet: the default rules.
+    let p = prime();
+    assert!(p.contains("# Working here") && p.contains("mf merge"), "{p}");
+    // main's own rules, never a branch's.
+    ok(&git(&work, &["checkout", "-q", "-b", "main"]));
+    std::fs::create_dir_all(work.join(".mf")).unwrap();
+    std::fs::write(work.join(".mf/prime.md"), "# The house rules\nOne: be kind.\n").unwrap();
+    write_ci(&work, "true");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "rules"]));
+    ok(&git(&work, &["push", "-q", "origin", "HEAD:refs/heads/agent/mf-49-rules"]));
+    ok(&mf(&s, &tok, &["-R", "pr", "ci", "wait", "agent/mf-49-rules", "--timeout", "60"]));
+    ok(&mf(&s, &tok, &["-R", "pr", "merge", "agent/mf-49-rules"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-50-claimed"]));
+    std::fs::write(work.join(".mf/prime.md"), "# A branch's rules\n").unwrap();
+    ok(&git(&work, &["commit", "-q", "-am", "branch rules"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-50-claimed"]));
+    let p = prime();
+    assert!(p.contains("One: be kind.") && !p.contains("A branch's rules"), "{p}");
+    // The claimed issue with its branch, then what's ready.
+    assert!(p.contains("## Your claimed issues (alex)") && p.contains("- mf-50 P1 the claimed one"), "{p}");
+    assert!(p.contains("agent/mf-50-claimed CI "), "{p}");
+    assert!(p.contains("- mf-51 P2 the next one"), "{p}");
+}
+
+#[test]
 fn a_merged_commit_that_runs_nothing_more_reads_as_passed_not_queued() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
