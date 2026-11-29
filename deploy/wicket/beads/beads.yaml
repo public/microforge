@@ -9,11 +9,9 @@ program:
   secrets:
     - { name: beads-dolt-password }    # /run/secrets/beads-dolt-password
 placement:
-  # On home1, beside its kept volume, and never twice.
+  # On home1, where its kept volume is, and never twice. No volume affinity: the volume doesn't
+  # exist before the first run, and a required affinity to it would rule out every node.
   node_selector: { publish: "true" }
-  affinity:
-    - volume: beads-data
-      required: true
   anti_affinity:
     - zone: beads
       required: true
