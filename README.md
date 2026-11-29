@@ -198,6 +198,11 @@ does nothing when `main` is the commit already running, which it records in
 merge is live within a few minutes with no one deploying by hand; it reads `MF_TOKEN_FILE` (any
 token) from `~/.config/microforge/deploy.env`.
 
+Before a restart, `mf ci drain` stops mf starting new CI runs (queued ones wait in the spool) and
+names the ones still going; `mf ci drain --wait <secs>` blocks until they end, and `--off` resumes.
+A restarted server starts undrained, and picks the queue up. deploy/wicket/deploy.sh drains
+before each restart.
+
 To run mf as a wicket program instead (a box, its data on a kept volume), see
 [deploy/wicket/README.md](deploy/wicket/README.md).
 
