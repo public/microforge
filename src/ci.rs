@@ -1674,14 +1674,20 @@ mod tests {
         assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
         assert_eq!(s.profiles["wicket"].boxed.memory, "8g");
         // What mf spawns must be what mf.yaml lets it: the CI image among zone.images, and every
-        // profile's box within program.children, or wicket refuses the spawn at run time.
+        // profile's box within the zone's limits (each child's ceiling; mf's own box is zone.own's,
+        // wicket wk-avss5), or wicket refuses the spawn at run time.
         let y: serde_yaml::Value = serde_yaml::from_str(include_str!("../deploy/wicket/mf.yaml")).unwrap();
         let images: Vec<&str> = y["zone"]["images"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
         let gib = |m: &str| m.trim_end_matches('g').parse::<u64>().unwrap();
-        let (max_mem, max_cpus) = (gib(y["program"]["children"]["memory"].as_str().unwrap()), y["program"]["children"]["cpus"].as_u64().unwrap());
+        assert!(y["program"].get("children").is_none(), "program.children and zone.own are refused together");
+        let (max_mem, max_cpus) = (gib(y["zone"]["limits"]["memory"].as_str().unwrap()), y["zone"]["limits"]["cpus"].as_u64().unwrap());
+        // mf's own box stays small, and reaches B2 alone: the secrets it holds are bound to that.
+        assert_eq!(y["zone"]["own"]["limits"]["memory"].as_str(), Some("2g"));
+        let own: Vec<&str> = y["zone"]["own"]["reach"].as_sequence().unwrap().iter().filter_map(|r| r["host"].as_str()).collect();
+        assert_eq!(own, ["s3.eu-central-003.backblazeb2.com"]);
         for (name, p) in &s.profiles {
             assert!(images.contains(&p.boxed.image.as_deref().unwrap()), "profile {name}'s image isn't in mf.yaml's zone.images");
-            assert!(gib(&p.boxed.memory) <= max_mem && u64::from(p.boxed.cpus) <= max_cpus, "profile {name} is bigger than program.children");
+            assert!(gib(&p.boxed.memory) <= max_mem && u64::from(p.boxed.cpus) <= max_cpus, "profile {name} is bigger than mf.yaml's zone.limits");
         }
         assert_eq!(s.profiles["wicket"].env["npm_config_offline"], "true");
         assert_eq!(s.profiles["wicket"].overlays.len(), 3, "the default profile's two and npm's");

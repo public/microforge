@@ -10,17 +10,16 @@ program:
   name: mf
   command: [./mf-start, --public]
   # CI: each job in a child box (mf.toml [ci] sandbox = "spawn"), at most this many at once, each
-  # within these limits rather than mf's own (wicket wk-t0w0s), so mf's own box stays small.
+  # within the zone's limits; mf's own box is zone.own's, so it stays small (wicket wk-avss5).
   max_children: 4
-  children: { memory: 8g, cpus: 4 }
   # program/: mf-start and a static (musl) mf that build.sh builds from one commit. Copied into
   # /workspace. Pin it: build.sh prints the digest (`wicket program digest program`).
   source: program
   # digest: sha256:…
   # No image: the installation's agent image (mf is static and needs only bash and curl from it).
   # Backups (mf.toml [backup]): mf signs its own S3 requests to B2, so its box holds the key, as a
-  # read-only file (wicket program.secrets). The secret is bound to B2's S3 host, which is all this
-  # zone reaches; a spawned CI child holds no secret.
+  # read-only file (wicket program.secrets). The secret is bound to B2's S3 host, which is all mf's
+  # own box reaches (zone.own); a spawned CI child holds no secret.
   secrets:
     - { name: backblaze-microforge }      # /run/secrets/backblaze-microforge
 placement:
@@ -40,16 +39,20 @@ zone:
   name: mf
   # The CI image its children run on (mf.toml [ci] image).
   images: ["microforge/ci@sha256:2b77d837720bff3a4aee639fa23b70338b2636a25da18385cd205e8dcd70b2dd"]
-  # Only B2's S3 endpoint, for backups (mf-7b2.8). Spliced (every method, allow_dangerous): the
-  # proxy would drop the Authorization header mf signs on an inspected host. mf needs no reach to
+  # What mf's box and its CI children may reach. B2's S3 endpoint, for backups (mf-7b2.8): spliced
+  # (every method, allow_dangerous), as the proxy would drop the Authorization header mf signs on an
+  # inspected host. The crate registry, for CI's fetch boxes ([ci.spawn.fetch]). mf needs no reach to
   # serve; notifications (notify.toml) can't leave the box yet (wicket wk-wk561).
   reach:
     - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
-    # For CI's fetch boxes ([ci.spawn.fetch]): a child's reach fits within mf's. Until wicket's
-    # zone.own (wk-avss5) lets mf's own box reach less than its children, mf's box reaches these
-    # too, and backblaze-microforge is bound to them as well as the s3 host.
     - { host: index.crates.io, methods: [GET, HEAD] }
     - { host: static.crates.io, methods: [GET, HEAD] }
+  # What mf's own box has (wicket wk-avss5): B2 alone, so the secrets it holds are bound to the s3
+  # host alone, and a small box. Its children may have anything within the zone.
+  own:
+    reach:
+      - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
+    limits: { memory: 2g, cpus: 2 }
   volumes:
     # Every byte of state: repos, notes, users.toml, the TLS certificate, logs, packages and the spool. Kept on
     # its node with no retention.
@@ -57,4 +60,5 @@ zone:
       path: /volumes/mf
       persist: node
       keep: true
-  limits: { memory: 2g, cpus: 2, timeout: 720h }
+  # Each CI child's ceiling (mf.toml's profiles ask within it); mf's own are zone.own's.
+  limits: { memory: 8g, cpus: 4, timeout: 720h }

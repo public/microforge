@@ -3,8 +3,8 @@
 # program and is pinned with it (program.digest). Nothing in it has a built-in default.
 #
 # CI: each job in a child box of mf's own (sandbox = "spawn"), on the CI image (ci-image/; its
-# digest here and in mf.yaml's zone.images). mf.yaml's program.children bounds each child's limits
-# (wicket wk-t0w0s), and max_children how many run at once.
+# digest here and in mf.yaml's zone.images). mf.yaml's zone.limits bound each child's limits
+# (mf's own box is zone.own's, wicket wk-avss5), and max_children how many run at once.
 
 [serve]
 listen = "127.0.0.1:8470"
