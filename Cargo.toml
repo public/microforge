@@ -24,3 +24,14 @@ ureq = { version = "2", features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [dev-dependencies]
+
+# Dev builds (mf-9lc): line tables only for our code; no debug info and a little optimisation for
+# dependencies, which rarely change. Measured 2026-11-29 (16 cores): clean build 36.4 -> 29.3 s,
+# clean test build and run 39.2 -> 32.0 s, target dir 876 -> 440 MB, one-change test rebuild 2.2 -> 2.1 s.
+# CI and agents' boxes always build from clean, so that's most of what they gain.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
