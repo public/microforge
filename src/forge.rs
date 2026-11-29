@@ -57,6 +57,9 @@ pub struct JobResult {
     /// job that passed in an earlier run of the commit and was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
+    /// This job's attempt at this commit, 1 the first time (mf-22u: a signed release's claims).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
 }
 
 /// One review of one commit. A commit's note holds a list of these.

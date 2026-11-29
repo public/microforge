@@ -156,6 +156,26 @@ git config --global credential.http://127.0.0.1:8470.helper \
   within `[spawn] start_timeout_s` ends the job as an error; one its node had no room for is
   asked for again every 30 s until the job's time runs out. Profiles name an `image`, as for
   `"wicket"`.
+- **Signed releases (mf-22u).** A job may say what it publishes, and mf signs it with a CI
+  release key no job holds (`[release]` in mf.toml; `mf release keygen` makes one):
+
+  ```yaml
+  jobs:
+    build:
+      steps:
+        - run: ci/package.sh   # leaves dist/<name>.tar.gz and dist/<name>.tar.gz.sha256
+      publish:
+        package: wicket-main
+        version: ${MF_SHA}
+        files: [dist/*.tar.gz, dist/*.tar.gz.sha256]
+        sign: [dist/*.tar.gz]
+  ```
+
+  Only when the job passes in a run on main, of a commit on main, does mf publish those files
+  as that version (a new one: versions never change) and add `<file>.sig` for each `sign`
+  names, last. The signature is wicket's release format: Ed25519 over `wicket-ci-release-v1\0`
+  and claims naming the repo, commit, ref, workflow, run and attempt. On a branch the job runs
+  as usual and publishes nothing; a publishing job that passed on a branch runs again on main.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
 - Up to `[ci] jobs` CI jobs run at once, across all runs: several commits'

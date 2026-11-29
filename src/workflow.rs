@@ -69,6 +69,35 @@ pub struct Job {
     #[serde(rename = "timeout-minutes")]
     pub timeout_minutes: Option<u64>,
     pub steps: Vec<Step>,
+    /// Files this job publishes when it passes on main (mf-22u).
+    pub publish: Option<Publish>,
+}
+
+/// `publish:` in a job (mf-22u): when the job passes in a run on the repo's main, mf publishes
+/// these files (paths in the checkout, a `*` matching within one name) as `version` of
+/// `package`, and signs those `sign` names with its CI release key ([release] in mf.toml).
+/// On any other ref the job runs as usual and publishes nothing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Publish {
+    pub package: String,
+    /// `${MF_SHA}` (or `$MF_SHA`) is the commit.
+    pub version: String,
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub sign: Vec<String>,
+}
+
+impl Publish {
+    pub fn version_for(&self, sha: &str) -> String {
+        self.version.replace("${MF_SHA}", sha).replace("$MF_SHA", sha)
+    }
+}
+
+/// Whether `name` (a path) matches `pattern`, where `*` matches within one path segment.
+pub fn path_match(pattern: &str, name: &str) -> bool {
+    let (ps, ns): (Vec<&str>, Vec<&str>) = (pattern.split('/').collect(), name.split('/').collect());
+    ps.len() == ns.len() && ps.iter().zip(&ns).all(|(p, n)| glob_match(p, n))
 }
 
 fn default_profile() -> String {
@@ -116,6 +145,7 @@ pub struct PlannedJob {
     pub env: BTreeMap<String, String>,
     pub timeout_minutes: Option<u64>,
     pub steps: Vec<PlannedStep>,
+    pub publish: Option<Publish>,
 }
 
 #[derive(Debug)]
@@ -173,6 +203,24 @@ pub fn glob_match(glob: &str, name: &str) -> bool {
 /// The jobs that a push of `branch` triggers, across the commit's workflow
 /// files (`(file stem, text)`), in an order where every job comes after its
 /// needs. Errors name the file.
+fn check_publish(p: &Publish) -> Result<Publish> {
+    if !crate::packages::valid_name(&p.package) {
+        bail!("package {:?} isn't a package name", p.package);
+    }
+    if p.files.is_empty() {
+        bail!("files is empty");
+    }
+    for f in p.files.iter().chain(&p.sign) {
+        if f.is_empty() || f.starts_with('/') || f.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+            bail!("{f:?}: a path in the checkout, with no . or .. parts");
+        }
+    }
+    if let Some(s) = p.sign.iter().find(|s| !p.files.contains(s)) {
+        bail!("sign names {s:?}, which files doesn't");
+    }
+    Ok(p.clone())
+}
+
 pub fn plan(files: &[(String, String)], branch: &str) -> Result<Vec<PlannedJob>> {
     let mut jobs = vec![];
     for (stem, text) in files {
@@ -199,6 +247,10 @@ pub fn plan(files: &[(String, String)], branch: &str) -> Result<Vec<PlannedJob>>
                 needs: needs.iter().map(|n| format!("{stem}/{n}")).collect(),
                 env,
                 timeout_minutes: j.timeout_minutes,
+                publish: match &j.publish {
+                    None => None,
+                    Some(p) => Some(check_publish(p).with_context(|| format!("{DIR}/{stem}.yml: job {id:?}: publish"))?),
+                },
                 steps: j
                     .steps
                     .iter()
@@ -341,4 +393,24 @@ jobs:
         assert!(s.contains("cd \"$MF_WORK\"/'sub'"), "{s}");
         assert!(check_env_keys(&p).is_ok());
     }
+
+    #[test]
+    fn publish_is_checked_when_planned() {
+        let wf = |publish: &str| format!("jobs:\n  b:\n    steps:\n      - run: true\n    publish:\n{publish}");
+        let ok = plan(&[("build".into(), wf("      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz]\n      sign: [dist/*.tar.gz]\n"))], "main").unwrap();
+        let p = ok[0].publish.as_ref().unwrap();
+        assert_eq!(p.version_for("abc"), "abc");
+        for (bad, why) in [
+            ("      package: w-main\n      version: v\n      files: []\n", "files is empty"),
+            ("      package: w-main\n      version: v\n      files: [../x]\n", "no . or .. parts"),
+            ("      package: w-main\n      version: v\n      files: [a]\n      sign: [b]\n", "which files doesn't"),
+            ("      package: 'bad name'\n      version: v\n      files: [a]\n", "isn't a package name"),
+            ("      package: w\n      version: v\n      files: [a]\n      extra: 1\n", "unknown field"),
+        ] {
+            let e = format!("{:#}", plan(&[("build".into(), wf(bad))], "main").unwrap_err());
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert!(path_match("dist/*.tar.gz", "dist/w-1.tar.gz") && !path_match("dist/*.tar.gz", "dist/x/w.tar.gz") && !path_match("*.tar.gz", "dist/w.tar.gz"));
+    }
+
 }

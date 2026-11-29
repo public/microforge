@@ -679,6 +679,81 @@ fn merge_by_issue_or_epic_merges_a_stack_in_order_and_stops_where_one_cant() {
 }
 
 #[test]
+fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
+    use base64::Engine;
+    use ring::signature::{ED25519, UnparsedPublicKey};
+    let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    // The CI release key, and [release] naming it.
+    let key = root.join("release.pem");
+    let made = ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let public = made.lines().find_map(|l| l.strip_prefix("public key ")).unwrap().to_string();
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display()));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+
+    ok(&mf(&s, &tok, &["repo", "create", "rel"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/rel.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "rel"], args].concat());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(
+        work.join(".mf/workflows/build.yml"),
+        "jobs:\n  build:\n    steps:\n      - run: mkdir -p dist && echo built > dist/w-1-x.tar.gz && (cd dist && sha256sum w-1-x.tar.gz > w-1-x.tar.gz.sha256)\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n      sign: [dist/*.tar.gz]\n",
+    )
+    .unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-70-build"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "build"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-70-build"]));
+    let sha = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
+    let _ = a(&["ci", "wait", "agent/mf-70-build", "--timeout", "60"]);
+    // On a branch: the job passes and publishes nothing.
+    assert!(ok(&a(&["ci", "status", "agent/mf-70-build"])).contains("pass"));
+    let listed = ok(&a(&["package", "list"]));
+    assert!(!listed.contains("w-main"), "{listed}");
+    // Merged: main's run builds again and publishes the version, the archive signed.
+    ok(&a(&["merge", "agent/mf-70-build"]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let info = loop {
+        let o = a(&["package", "show", "w-main", &sha, "--json"]);
+        if o.status.success() {
+            let v = json(&o);
+            if v["files"].as_array().is_some_and(|f| f.len() == 3) {
+                break v;
+            }
+        }
+        assert!(Instant::now() < deadline, "main's run never published w-main {sha}");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let mut names: Vec<String> = info["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["w-1-x.tar.gz", "w-1-x.tar.gz.sha256", "w-1-x.tar.gz.sig"]);
+    assert_eq!(info["files"].as_array().unwrap().last().unwrap()["name"], "w-1-x.tar.gz.sig", "the signature last");
+    let get = |file: &str| {
+        ureq::get(&format!("{}/api/repos/rel/packages/w-main/{sha}/{file}", s.url)).set("Authorization", &format!("Bearer {tok}")).call().unwrap().into_string().unwrap()
+    };
+    let archive = get("w-1-x.tar.gz");
+    let archive_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(archive.as_bytes()));
+    // The signature as wicket verifies it: Ed25519 over the domain and the payload's bytes.
+    let sig: serde_json::Value = serde_json::from_str(&get("w-1-x.tar.gz.sig")).unwrap();
+    assert_eq!((sig["alg"].as_str(), sig["key"].as_str(), sig["sha256"].as_str()), (Some("ed25519"), Some(public.as_str()), Some(archive_sha.as_str())));
+    let payload = b64(sig["payload"].as_str().unwrap());
+    let msg = [b"wicket-ci-release-v1\0".as_slice(), &payload].concat();
+    UnparsedPublicKey::new(&ED25519, b64(&public)).verify(&msg, &b64(sig["sig"].as_str().unwrap())).expect("the signature verifies");
+    let claims: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(claims["artifact"], "w-1-x.tar.gz");
+    assert_eq!(claims["sha256"], archive_sha.as_str());
+    assert_eq!((claims["repo"].as_str(), claims["commit"].as_str(), claims["ref"].as_str()), (Some("rel"), Some(sha.as_str()), Some("refs/heads/main")));
+    assert_eq!((claims["workflow"].as_str(), claims["run_attempt"].as_u64(), claims["environment"].as_str()), (Some(".mf/workflows/build.yml"), Some(1), Some("mf-ci")));
+    assert!(claims["run_id"].as_u64().is_some_and(|r| r > 0));
+}
+
+#[test]
 fn queue_says_who_each_branch_waits_on() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

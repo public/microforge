@@ -78,6 +78,12 @@ timeout_s = 1800
 memory = "2g"
 cpus = 2
 
+# Signed releases (mf-22u): the CI release key, a vault secret mf.yaml mounts (program.secrets),
+# made with `mf release keygen`. Uncomment once the secret exists, or mf's box won't start.
+# [release]
+# key_file = "/run/secrets/mf-release-key"
+# environment = "mf-ci"
+
 # Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day, plus the package files
 # the store lacks; the newest 14 tarballs kept there. The key is the vault secret mf.yaml mounts
 # (program.secrets); its zone reaches the endpoint.

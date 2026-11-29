@@ -10,7 +10,7 @@
 //! never read from the branch under test.
 
 use crate::ci_spawn::{self, SpawnRunner};
-use crate::config::Root;
+use crate::config::{Principal, Root};
 use crate::forge::{CiNote, Forge, JobResult, MAIN, now};
 use crate::git;
 use crate::hooks::Job;
@@ -519,10 +519,19 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     // passed runs only the jobs this ref adds (main's own jobs, after a merge);
     // with none, its verdict stays as it is.
     let prior = forge.ci_note(&repo, &job.sha).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let kept: Vec<JobResult> = prior
+    let mut kept: Vec<JobResult> = prior
         .iter()
         .flat_map(|n| n.jobs.iter().filter(|j| j.status == "pass").map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() }))
         .collect();
+    // A job that publishes (mf-22u) and passed on a branch runs again on main: only a run on main
+    // publishes, so keeping its branch pass would publish nothing.
+    if job.git_ref == MAIN && prior.as_ref().is_some_and(|n| n.git_ref != MAIN) {
+        let publishing: Vec<String> = workflow_files(&repo, &job.sha)
+            .and_then(|f| workflow::plan(&f, branch))
+            .map(|p| p.into_iter().filter(|j| j.publish.is_some()).map(|j| j.id).collect())
+            .unwrap_or_default();
+        kept.retain(|k| !publishing.contains(&k.job));
+    }
     if prior.as_ref().is_some_and(|n| n.status == "pass") {
         let adds = workflow_files(&repo, &job.sha)
             .and_then(|f| workflow::plan(&f, branch))
@@ -601,6 +610,14 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                 duration_s: None,
                 summary: None,
                 run: None,
+                // One more than the last run of this commit on this ref had for it, if it had it.
+                attempt: Some(
+                    prior
+                        .as_ref()
+                        .filter(|n| n.git_ref == job.git_ref)
+                        .and_then(|n| n.jobs.iter().find(|r| r.job == j.id))
+                        .map_or(1, |r| r.attempt.unwrap_or(1) + 1),
+                ),
             },
         })
         .collect();
@@ -660,7 +677,9 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         }
                         let jt = Instant::now();
                         let log = log_file(logs, run, Some(&pj.id));
-                        let ctx = JobCtx { repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir };
+                        let attempt = note_m.lock().unwrap().jobs[i].attempt.unwrap_or(1);
+                        let may_publish = job.git_ref == MAIN && main.as_deref().is_some_and(|m| m == job.sha || git::is_ancestor(repo, &job.sha, m).unwrap_or(false));
+                        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir };
                         let (status, summary) = match execute(&ctx, pj, &log, &settings.sandbox, profile, timeout) {
                             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
                             Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
@@ -805,6 +824,128 @@ fn box_prelude(env: &BTreeMap<String, String>) -> String {
 /// spawned child, which unpacks its payload where its bootstrap says).
 /// `ro` and `overlays` are the profile's paths in the image: each read-only one
 /// linked at its path in the job, each overlay copied there, writable.
+/// The job box's script, sending the files a passed job publishes to mf's feed before it ends
+/// (mf-22u). Patterns are expanded in the checkout; one that matches nothing fails the job.
+fn with_publish_upload(prelude: &str, dir: &str, patterns: &[String]) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let pats: Vec<String> = patterns.iter().map(|p| q(p)).collect();
+    let tail = format!("exec bash {dir}/job.sh\n");
+    let body = format!(
+        r#"bash {dir}/job.sh
+code=$?
+if [ "$code" = 0 ]; then
+  cd {dir}/work
+  files=()
+  for p in {pats}; do
+    m=$(compgen -G "$p") || {{ echo "microforge: publish: $p matched no file" >&2; exit 96; }}
+    while IFS= read -r f; do files+=("$f"); done <<< "$m"
+  done
+  tar -cf {dir}/.mf-publish.tar -- "${{files[@]}}" && curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-publish.tar "$MF_FEED/result" \
+    || {{ echo "microforge: publish: sending the files to mf failed" >&2; exit 96; }}
+  echo "microforge: sent ${{#files[@]}} file(s) to publish"
+fi
+exit "$code"
+"#,
+        pats = pats.join(" ")
+    );
+    match prelude.strip_suffix(&tail) {
+        Some(head) => format!("{head}{body}"),
+        None => format!("{prelude}\n{body}"),
+    }
+}
+
+/// The files under `dir` each pattern matches (`*` within one name), as (path in the checkout,
+/// file). Every pattern must match one or more; the same file name twice is refused, since a
+/// package's files sit side by side.
+fn publish_matches(dir: &Path, patterns: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    fn walk(base: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(base.join(rel)) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let r = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let ft = match e.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if depth > 1 && ft.is_dir() {
+                walk(base, &r, depth - 1, out);
+            } else if depth == 1 && ft.is_file() {
+                out.push(r);
+            }
+        }
+    }
+    let mut found: Vec<(String, PathBuf)> = vec![];
+    for p in patterns {
+        let mut names = vec![];
+        walk(dir, "", p.split('/').count(), &mut names);
+        let mut hits: Vec<String> = names.into_iter().filter(|n| workflow::path_match(p, n)).collect();
+        hits.sort();
+        if hits.is_empty() {
+            bail!("publish: {p} matched no file");
+        }
+        for h in hits {
+            if !found.iter().any(|(r, _)| *r == h) {
+                found.push((h.clone(), dir.join(&h)));
+            }
+        }
+    }
+    let mut names: Vec<&str> = found.iter().map(|(r, _)| r.rsplit('/').next().unwrap_or(r)).collect();
+    names.sort();
+    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+        bail!("publish: two files named {} (a package's files sit side by side)", w[0]);
+    }
+    Ok(found)
+}
+
+/// Publishes a passed job's files on main (mf-22u): each as a file of `version` of the package,
+/// and a `<file>.sig` for each `sign` names, signed with [release]'s key, the signatures last.
+fn publish_files(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Path, log_path: &Path) -> Result<()> {
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
+    let mut say = |s: String| {
+        std::io::Write::write_all(&mut log, format!("microforge: {s}\n").as_bytes()).ok();
+    };
+    let files = publish_matches(dir, &p.files)?;
+    let signing: Vec<&(String, PathBuf)> = files.iter().filter(|(r, _)| p.sign.iter().any(|s| workflow::path_match(s, r))).collect();
+    let key = if signing.is_empty() {
+        None
+    } else {
+        let rc = crate::release::ReleaseConfig::load(&ctx.forge.root)?.context("publish: sign needs [release] in the server's mf.toml (its key)")?;
+        Some((crate::release::load_key(&rc.key_file)?, rc.environment))
+    };
+    let version = p.version_for(ctx.sha);
+    if ctx.forge.package_version(ctx.repo_name, &p.package, &version).is_ok() {
+        bail!("publish: {} {version} exists already (versions never change: delete it to publish again)", p.package);
+    }
+    let ci = Principal { user: "mf-ci".into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None };
+    let up = |name: &str, body: &mut dyn std::io::Read| ctx.forge.package_upload(&ci, ctx.repo_name, &p.package, &version, name, body).map_err(|e| anyhow::anyhow!("publish: {name}: {e:?}"));
+    let mut sums = vec![];
+    for (rel, path) in &files {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let info = up(name, &mut std::fs::File::open(path)?)?;
+        say(format!("published {} {version}: {name} ({} bytes, sha256 {})", p.package, info.size, info.sha256));
+        sums.push((rel.clone(), name.to_string(), info.sha256));
+    }
+    if let Some((key, environment)) = key {
+        let stem = job.id.split('/').next().unwrap_or("");
+        let workflow = [".yml", ".yaml"]
+            .iter()
+            .map(|ext| format!("{}/{stem}{ext}", workflow::DIR))
+            .find(|f| git::read_blob(ctx.repo, &format!("{}:{f}", ctx.sha)).ok().flatten().is_some())
+            .unwrap_or_else(|| format!("{}/{stem}.yml", workflow::DIR));
+        let prov = crate::release::Provenance { repo: ctx.repo_name, commit: ctx.sha, git_ref: ctx.git_ref, workflow: &workflow, run_id: ctx.run, run_attempt: ctx.attempt, environment: &environment };
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        for (rel, name, sha) in &sums {
+            if !signing.iter().any(|(r, _)| r == rel) {
+                continue;
+            }
+            let sig = crate::release::sign(&key, name, sha, &prov, at);
+            up(&format!("{name}.sig"), &mut sig.as_bytes())?;
+            say(format!("signed {name}: {name}.sig (key {})", crate::release::public(&key).1));
+        }
+    }
+    Ok(())
+}
+
 /// The file a fetch box's crates come back in, in the job's box directory (and so its payload).
 pub const FETCHED: &str = ".mf-fetched.tar";
 
@@ -964,6 +1105,13 @@ fn stop(child: &mut std::process::Child) {
 }
 
 struct JobCtx<'a> {
+    forge: &'a Forge,
+    repo_name: &'a str,
+    run: u64,
+    /// This job's attempt at this commit: 1 the first time (mf-22u's claims).
+    attempt: u32,
+    /// Whether a job here may publish: a run on main, of a commit on main (mf-22u).
+    may_publish: bool,
     repo: &'a Path,
     sha: &'a str,
     git_ref: &'a str,
@@ -1015,8 +1163,16 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     }
 
     let log = std::fs::File::create(log_path)?;
+    let publish = job.publish.as_ref().filter(|_| ctx.may_publish);
+    if job.publish.is_some() && !ctx.may_publish {
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(log_path)?, b"microforge: this job publishes only in a run on main; it publishes nothing here\n")?;
+    }
     if let Sandbox::Spawn(r) = sandbox {
-        std::fs::write(boxdir.join("run.sh"), box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays))?;
+        let mut prelude = box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays);
+        if let Some(p) = publish {
+            prelude = with_publish_upload(&prelude, "\"$MF_BOX\"", &p.files);
+        }
+        std::fs::write(boxdir.join("run.sh"), prelude)?;
         let feed = ci_spawn::Feed::shared(r.feed_port)?;
         feed.offer_to_children(&r.gateway)?;
         let name = box_name(job);
@@ -1026,7 +1182,18 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             }
         }
         let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[] };
-        return Ok(match ci_spawn::run(r, feed, &child, &boxdir, log, timeout, None)? {
+        let sent = tmp.path().join("publish.tar");
+        return Ok(match ci_spawn::run(r, feed, &child, &boxdir, log, timeout, publish.map(|_| sent.as_path()))? {
+            ci_spawn::Ended::Exited(0) if publish.is_some() => {
+                let files = tmp.path().join("published");
+                std::fs::create_dir_all(&files)?;
+                let out = Command::new("tar").arg("-xf").arg(&sent).arg("-C").arg(&files).arg("--no-same-owner").output().context("unpacking the files to publish")?;
+                if !out.status.success() {
+                    bail!("unpacking the files to publish: {}", String::from_utf8_lossy(&out.stderr).trim());
+                }
+                publish_files(ctx, job, publish.unwrap(), &files, log_path)?;
+                Outcome::Exited(0)
+            }
             ci_spawn::Ended::Exited(c) => Outcome::Exited(c),
             ci_spawn::Ended::Box(why) => {
                 let mut f = std::fs::OpenOptions::new().append(true).open(log_path)?;
@@ -1100,11 +1267,18 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     loop {
         if let Some(st) = child.try_wait()? {
             let code = st.code().unwrap_or(-1);
-            return Ok(match (boxed, code) {
+            let outcome = match (boxed, code) {
                 (true, 0) => Outcome::Exited(0),
                 (true, c) => Outcome::BoxFailed(c),
                 (false, c) => Outcome::Exited(c),
-            });
+            };
+            if let (Some(p), Outcome::Exited(0)) = (publish, &outcome) {
+                if boxed {
+                    bail!("publish: needs sandbox = \"spawn\", \"bwrap\" or \"none\" (a wicket run's files stay in its box)");
+                }
+                publish_files(ctx, job, p, &work, log_path)?;
+            }
+            return Ok(outcome);
         }
         if Instant::now() >= deadline {
             match boxed {
@@ -1122,6 +1296,57 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_job_box_sends_what_it_publishes_only_when_it_passes() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let sent = t.path().join("sent.tar");
+        std::fs::write(bin.join("curl"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -T ] && cp \"$2\" {}; shift; done\n", sent.display())).unwrap();
+        Command::new("chmod").arg("+x").arg(bin.join("curl")).status().unwrap();
+        let run = |exit: &str, pats: &[&str]| {
+            let b = t.path().join(format!("box-{exit}-{}", pats.len()));
+            std::fs::create_dir_all(b.join("work/dist")).unwrap();
+            std::fs::write(b.join("work/dist/a.tar.gz"), "a").unwrap();
+            std::fs::write(b.join("work/dist/a.tar.gz.sha256"), "h").unwrap();
+            std::fs::write(b.join("work/dist/other"), "o").unwrap();
+            std::fs::write(b.join("job.sh"), format!("exit {exit}\n")).unwrap();
+            let pats: Vec<String> = pats.iter().map(|s| s.to_string()).collect();
+            let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &b.display().to_string(), &[], &[]), &b.display().to_string(), &pats);
+            std::fs::remove_file(&sent).ok();
+            let o = Command::new("bash").arg("-c").arg(&script).env("MF_FEED", "http://feed").env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+            (o.status.code(), String::from_utf8_lossy(&o.stderr).to_string())
+        };
+        let (code, _) = run("0", &["dist/*.tar.gz", "dist/*.sha256"]);
+        assert_eq!(code, Some(0));
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        let mut names: Vec<&str> = listed.lines().collect();
+        names.sort();
+        assert_eq!(names, ["dist/a.tar.gz", "dist/a.tar.gz.sha256"], "only what the patterns match");
+        // A failed job sends nothing and keeps its exit code.
+        let (code, _) = run("3", &["dist/*.tar.gz"]);
+        assert_eq!(code, Some(3));
+        assert!(!sent.exists());
+        // A pattern that matches nothing fails the job.
+        let (code, err) = run("0", &["dist/*.zip"]);
+        assert_eq!(code, Some(96), "{err}");
+        assert!(err.contains("dist/*.zip matched no file"), "{err}");
+    }
+
+    #[test]
+    fn publish_matches_needs_every_pattern_and_distinct_names() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["dist/a.tar.gz", "dist/a.tar.gz.sha256", "x/a.tar.gz"] {
+            std::fs::create_dir_all(d.path().join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.path().join(f), "z").unwrap();
+        }
+        let got = publish_matches(d.path(), &["dist/*.tar.gz".into(), "dist/*.sha256".into()]).unwrap();
+        assert_eq!(got.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["dist/a.tar.gz", "dist/a.tar.gz.sha256"]);
+        assert!(format!("{:#}", publish_matches(d.path(), &["dist/*.zip".into()]).unwrap_err()).contains("matched no file"));
+        assert!(format!("{:#}", publish_matches(d.path(), &["dist/*.tar.gz".into(), "x/*.tar.gz".into()]).unwrap_err()).contains("two files named a.tar.gz"));
+    }
+
 
     fn fetch_cfg(seed: &Path) -> ci_spawn::Fetch {
         ci_spawn::Fetch {
@@ -1330,7 +1555,7 @@ mod tests {
     }
 
     fn job(id: &str) -> PlannedJob {
-        PlannedJob { id: id.into(), runs_on: "default".into(), needs: vec![], env: BTreeMap::new(), timeout_minutes: None, steps: vec![] }
+        PlannedJob { id: id.into(), runs_on: "default".into(), needs: vec![], env: BTreeMap::new(), timeout_minutes: None, publish: None, steps: vec![] }
     }
 
     #[test]

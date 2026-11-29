@@ -9,6 +9,7 @@ mod git;
 mod hooks;
 mod notify;
 mod packages;
+mod release;
 mod repoconf;
 mod s3;
 mod serve_lock;
@@ -39,6 +40,21 @@ struct Cli {
     url: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum ReleaseCmd {
+    /// Make a CI release key (Ed25519, PKCS#8 PEM, 0600) at --out, which must not exist, and print
+    /// its public key and id. Keep it where only mf's server reads it ([release] key_file).
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print a key's public key (base64url) and id (the first 16 hex digits of its sha256).
+    Pubkey {
+        #[arg(long)]
+        key: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -110,6 +126,11 @@ enum Cmd {
         /// Its private key (PEM).
         #[arg(long)]
         tls_key: Option<PathBuf>,
+    },
+    /// CI release keys (mf-22u): make one, or show one's public key for wicket's trust records.
+    Release {
+        #[command(subcommand)]
+        cmd: ReleaseCmd,
     },
     /// Back up the data root to the S3 store mf.toml's [backup] names, now.
     Backup {
@@ -449,6 +470,11 @@ fn run(cli: Cli) -> Result<i32> {
                 },
             };
             let ci = ci::Settings::load(&root)?; // fail at start on a broken [ci]
+            // CI-signed releases (mf-22u): the key's public half, once, for wicket's trust records.
+            if let Some(rc) = release::ReleaseConfig::load(&root)? {
+                let (public, id) = release::public(&release::load_key(&rc.key_file)?);
+                eprintln!("mf serve: signing CI releases (environment {}) with key {id}: {public}", rc.environment);
+            }
             // One server per data root (mf-74s), before anything touches it.
             serve_lock::acquire(&root.dir, serve_lock::TIMING)?.keep(serve_lock::TIMING);
             if let Some(b) = backup::BackupConfig::load(&root)? {
@@ -470,6 +496,15 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
             println!("{}", backup::run_once(&root, &b)?);
+        }
+        Cmd::Release { cmd: ReleaseCmd::Keygen { out } } => {
+            let key = release::keygen(out)?;
+            let (public, id) = release::public(&key);
+            println!("wrote {} (keep it secret)\npublic key {public}\nkey id {id}", out.display());
+        }
+        Cmd::Release { cmd: ReleaseCmd::Pubkey { key } } => {
+            let (public, id) = release::public(&release::load_key(key)?);
+            println!("public key {public}\nkey id {id}");
         }
         Cmd::Backup { cmd: BackupCmd::Fetch { into, name, root, config } } => {
             let mut root = default_root(root.clone())?;

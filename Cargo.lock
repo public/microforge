@@ -575,6 +575,7 @@ dependencies = [
  "clap",
  "hex",
  "rand",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
