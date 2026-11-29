@@ -45,16 +45,25 @@ pub fn serve(listen: &str, cfg: Arc<rustls::ServerConfig>, backend: SocketAddr) 
             let Ok(c) = c else { continue };
             let cfg = cfg.clone();
             std::thread::spawn(move || {
+                LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Err(e) = relay(c, cfg, backend) {
                     eprintln!("mf tls: {e:#}");
                 }
+                LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
         }
     });
     Ok(())
 }
 
+/// Relays running now, in this process.
+pub static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 const TICK: Duration = Duration::from_millis(20);
+/// An open connection with nothing moving either way ends after this.
+const IDLE: Duration = Duration::from_secs(300);
+/// After the client has closed its side: how long mf may still be sending before the relay ends.
+const AFTER_CLIENT: Duration = Duration::from_secs(2);
 
 fn would_block(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
@@ -104,7 +113,11 @@ fn relay(client: TcpStream, cfg: Arc<rustls::ServerConfig>, backend: SocketAddr)
             Err(e) => return Err(e).context("reading from mf"),
         }
         idle = if moved { Duration::ZERO } else { idle + TICK };
-        if idle > Duration::from_secs(300) {
+        // Once the client has gone, finish passing on what mf is still sending, then close: mf's
+        // listener keeps a connection open for the next request, so waiting for it to close held
+        // a thread and one of its connections per finished request, until a burst stalled (mf-re8).
+        let limit = if client_open { IDLE } else { AFTER_CLIENT };
+        if idle > limit {
             break;
         }
     }
@@ -161,6 +174,37 @@ mod tests {
         // Plain HTTP to the TLS port is no request at all.
         let plain = std::process::Command::new("curl").args(["-sS", "--max-time", "5"]).arg(format!("http://localhost:{port}/healthz")).output().unwrap();
         assert!(!String::from_utf8_lossy(&plain.stdout).contains("you asked"));
+    }
+
+    #[test]
+    fn a_relay_ends_soon_after_its_client_closes_though_mf_keeps_the_connection_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((c, k)) = cert(dir.path()) else {
+            eprintln!("SKIP: no openssl here");
+            return;
+        };
+        // A keep-alive backend: it answers, then holds the connection open, half-closed or not.
+        let back = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend = back.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = back.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            drop(s);
+        });
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        serve(&format!("127.0.0.1:{port}"), config(&c, &k).unwrap(), backend).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let out = std::process::Command::new("curl").args(["-sS", "--max-time", "10", "--cacert"]).arg(&c).arg(format!("https://localhost:{port}/x")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok", "{}", String::from_utf8_lossy(&out.stderr));
+        // curl has exited: the relay ends within a few seconds, not when mf closes.
+        let t0 = std::time::Instant::now();
+        while LIVE.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert!(t0.elapsed() < AFTER_CLIENT + Duration::from_secs(4), "a relay still runs {:?} after its client left", t0.elapsed());
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]
