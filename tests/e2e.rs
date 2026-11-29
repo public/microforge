@@ -560,6 +560,31 @@ fn tokens_are_minted_over_the_api_no_wider_than_the_minting_one() {
 }
 
 #[test]
+fn the_client_finds_its_token_in_mf_token_then_mf_token_file_or_is_told_it_is_injected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "owner");
+    let s = start(&root);
+    let run = |env: &[(&str, &str)]| {
+        let mut c = Command::new(MF);
+        c.args(["whoami"]).env("MF_URL", &s.url).env_remove("MF_TOKEN").env_remove("MF_TOKEN_FILE").env_remove("MF_TOKEN_INJECTED").env_remove("MF_REPO");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    let file = tmp.path().join("token");
+    std::fs::write(&file, format!("{tok}\n")).unwrap();
+    assert!(ok(&run(&[("MF_TOKEN_FILE", file.to_str().unwrap())])).starts_with("alex"));
+    // MF_TOKEN wins over the file.
+    refused(&run(&[("MF_TOKEN", "mf_wrong"), ("MF_TOKEN_FILE", file.to_str().unwrap())]), "MF_TOKEN before MF_TOKEN_FILE");
+    // Neither: it says where it looked.
+    refused_says(&run(&[]), "looked at MF_TOKEN, then MF_TOKEN_FILE");
+    // Injected: no Authorization header leaves the client, so this server (with nothing in between) refuses it.
+    refused_says(&run(&[("MF_TOKEN_INJECTED", "1")]), "401");
+}
+
+#[test]
 fn whoami_names_the_person_and_role() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

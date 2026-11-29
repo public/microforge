@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 pub struct Client {
     pub url: String,
-    pub token: String,
+    pub token: Option<String>,
     pub json: bool,
 }
 
@@ -44,7 +44,7 @@ fn enc(s: &str) -> String {
 impl Client {
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<ureq::Response> {
         let req = agent().request(method, &format!("{}{path}", self.url.trim_end_matches('/')))
-            .set("Authorization", &format!("Bearer {}", self.token))
+            .set_auth(self.token.as_deref())
             .timeout(Duration::from_secs(60));
         let res = match body {
             Some(b) => req.send_json(b),
@@ -218,7 +218,7 @@ impl Client {
             let len = file.metadata()?.len();
             let url = format!("{}/api/repos/{}/packages/{}/{}/{}", self.url.trim_end_matches('/'), enc(repo), enc(package), enc(version), enc(name));
             let res = agent().put(&url)
-                .set("Authorization", &format!("Bearer {}", self.token))
+                .set_auth(self.token.as_deref())
                 .set("Content-Type", "application/octet-stream")
                 .set("Content-Length", &len.to_string())
                 .timeout(Duration::from_secs(3600))
@@ -251,7 +251,7 @@ impl Client {
         let dest = output.map(std::path::Path::to_path_buf).unwrap_or_else(|| file.into());
         let url = format!("/api/repos/{}/packages/{}/{}/{}", enc(repo), enc(package), enc(version), enc(file));
         let res = agent().get(&format!("{}{url}", self.url.trim_end_matches('/')))
-            .set("Authorization", &format!("Bearer {}", self.token))
+            .set_auth(self.token.as_deref())
             .timeout(Duration::from_secs(3600))
             .call();
         let mut body = match res {
@@ -794,6 +794,42 @@ pub fn queue_by_issue(v: &Value) -> String {
         }
     }
     out.join("\n")
+}
+
+/// Where a client command's token comes from (mf-i0f.2, mf-7b2.2): MF_TOKEN, else the file
+/// MF_TOKEN_FILE names, else none at all when MF_TOKEN_INJECTED=1 (in a wicket box whose egress
+/// adds the Authorization header, so the box never holds the token).
+pub fn token_from_env() -> Result<Option<String>> {
+    if let Ok(t) = std::env::var("MF_TOKEN") {
+        if !t.trim().is_empty() {
+            return Ok(Some(t.trim().to_string()));
+        }
+    }
+    if let Some(f) = std::env::var_os("MF_TOKEN_FILE") {
+        let t = std::fs::read_to_string(&f).with_context(|| format!("reading MF_TOKEN_FILE ({})", std::path::Path::new(&f).display()))?;
+        if t.trim().is_empty() {
+            anyhow::bail!("MF_TOKEN_FILE ({}) is empty", std::path::Path::new(&f).display());
+        }
+        return Ok(Some(t.trim().to_string()));
+    }
+    if std::env::var("MF_TOKEN_INJECTED").as_deref() == Ok("1") {
+        return Ok(None);
+    }
+    anyhow::bail!("no microforge token: looked at MF_TOKEN, then MF_TOKEN_FILE (neither is set); in a box whose egress adds it, set MF_TOKEN_INJECTED=1")
+}
+
+/// `Authorization: Bearer <token>`, or nothing when the token is added on the way (MF_TOKEN_INJECTED).
+trait SetAuth {
+    fn set_auth(self, token: Option<&str>) -> Self;
+}
+
+impl SetAuth for ureq::Request {
+    fn set_auth(self, token: Option<&str>) -> Self {
+        match token {
+            Some(t) => self.set("Authorization", &format!("Bearer {t}")),
+            None => self,
+        }
+    }
 }
 
 /// The HTTP agent every client command uses. With `MF_CA_FILE` set (a PEM

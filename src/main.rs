@@ -402,7 +402,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<i32> {
     let client = || -> Result<client::Client> {
-        let token = std::env::var("MF_TOKEN").context("set MF_TOKEN to your microforge token")?;
+        let token = client::token_from_env()?;
         let url = cli.url.clone().or_else(client::url_from_origin).context(
             "which microforge server? run this in a clone whose origin is an mf remote (<server>/git/<repo>.git), or set MF_URL or --url",
         )?;
