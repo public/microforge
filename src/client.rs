@@ -914,15 +914,107 @@ fn is_loopback(url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
 }
 
+/// The proxy the environment names for `url`'s scheme, as host:port.
+fn proxy_for(url: &str) -> Option<String> {
+    let names: &[&str] = if url.starts_with("https://") {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    let v = names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))?;
+    let rest = v.trim().split_once("://").map_or(v.trim(), |(_, r)| r);
+    let hostport = rest.split('/').next()?.rsplit_once('@').map_or(rest.split('/').next()?, |(_, h)| h);
+    Some(if hostport.contains(':') { hostport.to_string() } else { format!("{hostport}:80") })
+}
+
+/// `url`'s host:port, the port its scheme's when it names none.
+fn netloc(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let has_port = if host.starts_with('[') { host.contains("]:") } else { host.contains(':') };
+    if has_port { host.to_string() } else { format!("{host}:{}", if scheme == "https" { 443 } else { 80 }) }
+}
+
+/// A loopback listener whose every connection is a CONNECT tunnel to `target` through `proxy`
+/// (mf-7b2.2). ureq 2, given a proxy, sends its request inside the tunnel in absolute form
+/// (`GET https://host:port/path`), which wicket's inspecting egress refused (it compared the
+/// URL's host:port with a tunnel target it holds without the port); so ureq instead connects
+/// here, believing this is the server, and sends the usual origin form; the tunnel does the
+/// CONNECT. TLS and the request are ureq's own, end to end.
+fn tunnel(proxy: String, target: String) -> std::io::Result<std::net::SocketAddr> {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let local = l.local_addr()?;
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let (proxy, target) = (proxy.clone(), target.clone());
+            std::thread::spawn(move || {
+                let open = || -> std::io::Result<std::net::TcpStream> {
+                    let mut up = std::net::TcpStream::connect(&proxy)?;
+                    write!(up, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")?;
+                    // The proxy's answer, up to the blank line, a byte at a time so nothing after it is eaten.
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if up.read(&mut b)? == 0 || head.len() > 16 * 1024 {
+                            return Err(std::io::Error::other("the proxy closed before answering CONNECT"));
+                        }
+                        head.push(b[0]);
+                    }
+                    let status = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+                    if status.split_whitespace().nth(1) != Some("200") {
+                        return Err(std::io::Error::other(format!("the proxy refused CONNECT {target}: {status}")));
+                    }
+                    Ok(up)
+                };
+                let up = match open() {
+                    Ok(u) => u,
+                    Err(e) => {
+                        eprintln!("mf: {e}");
+                        return;
+                    }
+                };
+                let (mut a, mut b) = (c, up);
+                let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else { return };
+                let t = std::thread::spawn(move || {
+                    std::io::copy(&mut a2, &mut b2).ok();
+                    b2.shutdown(std::net::Shutdown::Write).ok();
+                });
+                std::io::copy(&mut b, &mut a).ok();
+                a.shutdown(std::net::Shutdown::Write).ok();
+                t.join().ok();
+            });
+        }
+    });
+    Ok(local)
+}
+
 fn agent(url: &str) -> &'static ureq::Agent {
     static PROXIED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     static DIRECT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    // Through HTTPS_PROXY / HTTP_PROXY when set, as a wicket box reaches mf only through its
-    // egress proxy (mf-7b2.2); never for a server on this machine's loopback.
+    // Through the proxy the environment names (HTTPS_PROXY, HTTP_PROXY), as a wicket box reaches
+    // mf only through its egress proxy (mf-7b2.2), by a CONNECT tunnel of our own; never for a
+    // server on this machine's loopback. A process talks to one server, so one tunnel will do.
     let direct = is_loopback(url);
     let cell = if direct { &DIRECT } else { &PROXIED };
     cell.get_or_init(|| {
-        let b = ureq::AgentBuilder::new().try_proxy_from_env(!direct);
+        let mut b = ureq::AgentBuilder::new();
+        if let (false, Some(proxy)) = (direct, proxy_for(url)) {
+            let target = netloc(url);
+            match tunnel(proxy, target.clone()) {
+                Ok(local) => {
+                    b = b.resolver(move |netloc: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+                        if netloc == target {
+                            Ok(vec![local])
+                        } else {
+                            std::net::ToSocketAddrs::to_socket_addrs(netloc).map(|a| a.collect())
+                        }
+                    });
+                }
+                Err(e) => eprintln!("mf: a tunnel through the proxy: {e}"),
+            }
+        }
         let Some(path) = std::env::var_os("MF_CA_FILE") else { return b.build() };
         match pinned_roots(std::path::Path::new(&path)) {
             Ok(roots) => {

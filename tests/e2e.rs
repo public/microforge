@@ -585,32 +585,65 @@ fn the_client_finds_its_token_in_mf_token_then_mf_token_file_or_is_told_it_is_in
 }
 
 #[test]
-fn the_client_goes_through_a_proxy_from_the_environment() {
-    // A stand-in proxy: it answers every request itself, naming the URL it was asked for.
-    let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let port = proxy.server_addr().to_ip().unwrap().port();
+fn the_client_goes_through_a_proxy_by_a_connect_tunnel() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "px"]));
+    let server_port: u16 = s.url.rsplit(':').next().unwrap().parse().unwrap();
+    // A stand-in CONNECT proxy: it records each CONNECT line and splices the tunnel to the real server.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let pport = proxy.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
     std::thread::spawn(move || {
-        for r in proxy.incoming_requests() {
-            let body = serde_json::json!({ "user": format!("proxied {}", r.url()), "role": "agent" }).to_string();
-            r.respond(tiny_http::Response::from_string(body)).ok();
+        for c in proxy.incoming().flatten() {
+            let seen = seen2.clone();
+            std::thread::spawn(move || {
+                let mut c = c;
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if c.read(&mut b).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(b[0]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+                seen.lock().unwrap().push(line.clone());
+                if !line.starts_with("CONNECT mf.invalid:") {
+                    c.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").ok();
+                    return;
+                }
+                let up = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+                c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+                let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    std::io::copy(&mut c2, &mut up2).ok();
+                    up2.shutdown(std::net::Shutdown::Write).ok();
+                });
+                let mut up = up;
+                std::io::copy(&mut up, &mut c).ok();
+                c.shutdown(std::net::Shutdown::Write).ok();
+            });
         }
     });
-    let o = Command::new(MF)
-        .args(["whoami", "--json"])
-        .env("MF_URL", "http://mf.invalid:8470")
-        .env("MF_TOKEN", "t")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("https_proxy")
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .env_remove("NO_PROXY")
-        .env_remove("no_proxy")
-        .env("HTTP_PROXY", format!("http://127.0.0.1:{port}"))
-        .env("http_proxy", format!("http://127.0.0.1:{port}"))
-        .output()
-        .unwrap();
-    let out = ok(&o);
-    assert!(out.contains("proxied http://mf.invalid:8470/api/whoami"), "{out}");
+    let run = |args: &[&str]| {
+        let mut c = Command::new(MF);
+        c.args(args).env("MF_URL", format!("http://mf.invalid:{server_port}")).env("MF_TOKEN", &tok).env_remove("MF_REPO");
+        for k in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "http_proxy"] {
+            c.env_remove(k);
+        }
+        c.env("HTTP_PROXY", format!("http://127.0.0.1:{pport}"));
+        c.output().unwrap()
+    };
+    assert!(ok(&run(&["whoami"])).starts_with("alex"));
+    // A call with a query string (the queue of one repo) goes the same way.
+    ok(&run(&["queue", "-R", "px"]));
+    let lines = seen.lock().unwrap().clone();
+    assert!(!lines.is_empty() && lines.iter().all(|l| l == &format!("CONNECT mf.invalid:{server_port} HTTP/1.1")), "{lines:?}");
 }
 
 #[test]

@@ -128,6 +128,9 @@ fn relay(client: TcpStream, cfg: Arc<rustls::ServerConfig>, backend: SocketAddr)
 mod tests {
     use super::*;
 
+    /// The tests that start relays run one at a time: one counts LIVE, which the others' change.
+    static RELAYS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A self-signed certificate for localhost, made with openssl as mf-start makes its own.
     fn cert(dir: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         let (c, k) = (dir.join("cert.pem"), dir.join("key.pem"));
@@ -146,6 +149,7 @@ mod tests {
 
     #[test]
     fn relays_https_to_the_plain_listener() {
+        let _one = RELAYS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let Some((c, k)) = cert(dir.path()) else {
             eprintln!("SKIP: no openssl here");
@@ -178,6 +182,7 @@ mod tests {
 
     #[test]
     fn a_relay_ends_soon_after_its_client_closes_though_mf_keeps_the_connection_open() {
+        let _one = RELAYS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let Some((c, k)) = cert(dir.path()) else {
             eprintln!("SKIP: no openssl here");
