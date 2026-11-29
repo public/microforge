@@ -5,14 +5,15 @@
 //! was; microforge is the committer, Alex's call), updates the branch, and its CI
 //! runs again; a conflict or a failed run drops it from the queue with the reason.
 //!
-//! State: `<root>/merge-queue.json`, one list of entries, worked by one thread.
+//! State: the `merge_queue` table in mf.db (mf-chb.1), one row per entry, worked by one thread;
+//! an older `<root>/merge-queue.json` is imported once.
 
 use crate::config::{Principal, Role};
 use crate::forge::{Forge, MAIN};
 use crate::git;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -35,6 +36,9 @@ pub struct Entry {
     /// The commit mf is waiting on (its rebase, or the branch's head when queued).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
+    /// Its row in mf.db (0 before it has one).
+    #[serde(skip)]
+    pub id: i64,
 }
 
 impl Entry {
@@ -45,40 +49,64 @@ impl Entry {
 
 static FILE: Mutex<()> = Mutex::new(());
 
-fn path(forge: &Forge) -> PathBuf {
-    forge.root.dir.join("merge-queue.json")
+fn db(forge: &Forge) -> Result<rusqlite::Connection> {
+    let c = crate::store::open(&forge.root.dir)?;
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS merge_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, by TEXT NOT NULL,
+            on_behalf_of TEXT, added TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL, sha TEXT)",
+    )?;
+    // The file an older mf kept, once.
+    let old = forge.root.dir.join("merge-queue.json");
+    if old.exists() {
+        let s = std::fs::read_to_string(&old).with_context(|| format!("reading {}", old.display()))?;
+        let q: Vec<Entry> = serde_json::from_str(&s).with_context(|| format!("parsing {}", old.display()))?;
+        let tx = c.unchecked_transaction()?;
+        for e in &q {
+            insert(&tx, e)?;
+        }
+        tx.commit()?;
+        std::fs::rename(&old, forge.root.dir.join("merge-queue.json.imported"))?;
+    }
+    Ok(c)
+}
+
+fn insert(c: &rusqlite::Connection, e: &Entry) -> Result<i64> {
+    c.execute(
+        "INSERT INTO merge_queue (repo, git_ref, by, on_behalf_of, added, state, why, sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        rusqlite::params![e.repo, e.git_ref, e.by, e.on_behalf_of, e.added, e.state, e.why, e.sha],
+    )?;
+    Ok(c.last_insert_rowid())
 }
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
-    let p = path(forge);
-    if !p.exists() {
-        return Ok(vec![]);
-    }
-    let s = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-    serde_json::from_str(&s).with_context(|| format!("parsing {}", p.display()))
+    let c = db(forge)?;
+    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha FROM merge_queue ORDER BY id")?;
+    let v = st
+        .query_map([], |r| {
+            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)? })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
 }
 
-/// The most finished entries (merged or dropped) the file keeps, newest last.
-const KEEP_DONE: usize = 50;
+/// The most finished entries (merged or dropped) kept, newest last.
+const KEEP_DONE: i64 = 50;
 
-fn save(forge: &Forge, q: &[Entry]) -> Result<()> {
-    let done = q.iter().filter(|e| !e.open()).count();
-    let mut skip = done.saturating_sub(KEEP_DONE);
-    let q: Vec<&Entry> = q
-        .iter()
-        .filter(|e| {
-            if !e.open() && skip > 0 {
-                skip -= 1;
-                false
-            } else {
-                true
-            }
-        })
-        .collect();
-    let p = path(forge);
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&q)?)?;
-    std::fs::rename(&tmp, &p)?;
+/// Write back the entries `step` changed, each its own row; then forget all but the newest
+/// KEEP_DONE finished ones.
+fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
+    let c = db(forge)?;
+    let tx = c.unchecked_transaction()?;
+    for e in changed {
+        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3 WHERE id = ?4", rusqlite::params![e.state, e.why, e.sha, e.id])?;
+    }
+    tx.execute(
+        "DELETE FROM merge_queue WHERE state NOT IN ('queued', 'rebased') AND id NOT IN
+           (SELECT id FROM merge_queue WHERE state NOT IN ('queued', 'rebased') ORDER BY id DESC LIMIT ?1)",
+        [KEEP_DONE],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -86,7 +114,9 @@ fn save(forge: &Forge, q: &[Entry]) -> Result<()> {
 pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<Vec<Entry>> {
     let _g = FILE.lock().unwrap();
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let mut q = load(forge)?;
+    let q = load(forge)?;
+    let c = db(forge)?;
+    let tx = c.unchecked_transaction()?;
     let mut added = vec![];
     for b in refs {
         let full = if b.starts_with("refs/") { b.clone() } else { format!("refs/heads/{b}") };
@@ -97,7 +127,10 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<
         if q.iter().any(|e| e.open() && e.repo == repo && e.git_ref == full) {
             continue;
         }
-        let e = Entry {
+        if added.iter().any(|e: &Entry| e.git_ref == full) {
+            continue;
+        }
+        let mut e = Entry {
             repo: repo.into(),
             git_ref: full,
             by: p.actor(),
@@ -106,11 +139,12 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<
             state: "queued".into(),
             why: "waiting its turn".into(),
             sha: Some(sha),
+            id: 0,
         };
-        q.push(e.clone());
+        e.id = insert(&tx, &e)?;
         added.push(e);
     }
-    save(forge, &q)?;
+    tx.commit()?;
     Ok(added)
 }
 
@@ -172,17 +206,19 @@ pub fn step(forge: &Forge) -> Result<()> {
         r.dedup();
         r
     };
-    let mut changed = false;
+    let mut changed = vec![];
     for name in repos {
         let Some(i) = q.iter().position(|e| e.open() && e.repo == name) else { continue };
         let before = q[i].clone();
         if let Err(e) = step_one(forge, &mut q[i]) {
             q[i].why = format!("{e:#}");
         }
-        changed |= q[i] != before;
+        if q[i] != before {
+            changed.push(i);
+        }
     }
-    if changed {
-        save(forge, &q)?;
+    if !changed.is_empty() {
+        save_changed(forge, &changed.iter().map(|&i| &q[i]).collect::<Vec<_>>())?;
     }
     Ok(())
 }
@@ -263,4 +299,31 @@ pub fn spawn(forge: std::sync::Arc<Forge>) {
         }
         std::thread::sleep(Duration::from_secs(3));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_merge_queue_file_is_imported_once() {
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::config::Root::new(d.path());
+        root.ensure().unwrap();
+        let forge = Forge::new(root);
+        let old = r#"[{"repo":"r","ref":"refs/heads/agent/x","by":"alex","added":"2026-11-29T10:00:00Z","state":"queued","why":"waiting its turn","sha":"aaaa"},
+                      {"repo":"r","ref":"refs/heads/agent/y","by":"alex","added":"2026-11-29T09:00:00Z","state":"merged","why":"merged aaaa"}]"#;
+        std::fs::write(d.path().join("merge-queue.json"), old).unwrap();
+        let q = load(&forge).unwrap();
+        assert_eq!(q.iter().map(|e| (e.git_ref.as_str(), e.state.as_str())).collect::<Vec<_>>(), [("refs/heads/agent/x", "queued"), ("refs/heads/agent/y", "merged")]);
+        assert!(!d.path().join("merge-queue.json").exists());
+        assert_eq!(load(&forge).unwrap().len(), 2, "imported once");
+        // A change step makes is its own row's, nothing else's.
+        let mut e = q[0].clone();
+        e.state = "dropped".into();
+        e.why = "test".into();
+        save_changed(&forge, &[&e]).unwrap();
+        let q = load(&forge).unwrap();
+        assert_eq!((q[0].state.as_str(), q[1].state.as_str()), ("dropped", "merged"));
+    }
 }

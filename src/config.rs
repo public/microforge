@@ -1,8 +1,8 @@
 //! The data root and the people behind tokens.
 //!
 //! Layout of `MF_ROOT`:
-//!   mf.db             the server's bookkeeping in SQLite (store.rs): tokens, CI's spool and
-//!                     run numbers (mf-chb.1); an older users.toml or spool/ is imported once
+//!   mf.db             the server's bookkeeping in SQLite (store.rs): tokens, CI's spool, the
+//!                     merge queue and run numbers (mf-chb.1); older files are imported once
 //!   repos/<name>.git  bare repos
 //!   logs/<repo>/<run>.log
 

@@ -957,11 +957,12 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
     assert!(who.lines().all(|l| l.starts_with("Ada Author|")), "{who}");
     assert!(who.lines().any(|l| l.contains("|microforge|")), "a rebased one has microforge as committer: {who}");
     // d is out of the queue, saying why.
-    let state = std::fs::read_to_string(root.join("merge-queue.json")).unwrap();
-    let q: serde_json::Value = serde_json::from_str(&state).unwrap();
-    let d = q.as_array().unwrap().iter().find(|e| e["ref"] == "refs/heads/agent/mf-81-d").unwrap();
-    assert_eq!(d["state"], "dropped", "{d}");
-    assert!(d["why"].as_str().unwrap().contains("conflicts with main: shared"), "{d}");
+    // (The queue is the merge_queue table in mf.db, mf-chb.1.)
+    let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    let (state, why): (String, String) = db.query_row("SELECT state, why FROM merge_queue WHERE git_ref = 'refs/heads/agent/mf-81-d'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(state, "dropped", "{why}");
+    assert!(why.contains("conflicts with main: shared"), "{why}");
 }
 
 #[test]
