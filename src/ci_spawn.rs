@@ -91,6 +91,12 @@ rm -f "$dir/.payload.tar"
 export MF_BOX=$dir MF_FEED=$u
 bash "$dir/run.sh" 2>&1 | curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log"
 code=${PIPESTATUS[0]}
+# The job's build output stays on the node's disk with the run's files: ~5 GB
+# a Rust job. Drop it, passed or failed, before saying the job ended (the box
+# may be stopped then). The checkout stays. A cache directory is one with a
+# CACHEDIR.TAG, as cargo's target/ has.
+rm -rf "$dir/.cargo" "$dir/.tmp"
+find "$dir" -name CACHEDIR.TAG -type f 2>/dev/null | while read -r t; do rm -rf "${t%/*}"; done
 curl -sS --noproxy '*' --data "$code" "$u/exit"
 exit "$code"
 "#;
@@ -552,6 +558,25 @@ mod tests {
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20), None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap())
+    }
+
+    #[test]
+    fn a_job_leaves_its_checkout_but_not_its_build_output() {
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("mkdir -p target/debug \"$MF_BOX/.cargo/registry\" \"$MF_BOX/.tmp\"; touch target/CACHEDIR.TAG target/debug/big; exit 1");
+        let childdir = tempfile::tempdir().unwrap();
+        let (gw, _) = mock_gateway(feed.port, childdir.path().to_path_buf(), true);
+        let logdir = tempfile::tempdir().unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(20), None).unwrap();
+        assert_eq!(ended, Ended::Exited(1), "a failed job is cleaned too, and its status kept");
+        let d = childdir.path();
+        assert!(d.join("work/file.txt").exists(), "the checkout stays");
+        for gone in ["work/target", ".cargo", ".tmp"] {
+            assert!(!d.join(gone).exists(), "{gone} is left behind");
+        }
     }
 
     #[test]
