@@ -362,7 +362,6 @@ impl Forge {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         let _g = self.write.lock().unwrap();
-        let mut reviews = self.reviews(&repo, &sha)?;
         let review = Review {
             verdict: verdict.into(),
             actor: p.actor(),
@@ -372,8 +371,24 @@ impl Forge {
             at: now(),
             comments,
         };
-        reviews.push(review.clone());
-        git::note_write(&repo, REVIEW_NOTES, &sha, &serde_json::to_string(&reviews).unwrap())?;
+        // Appended to the note as it is when written (compare-and-swap, mf-chb.2): another
+        // writer's verdict is never lost.
+        let mut bad = None;
+        git::note_update(&repo, REVIEW_NOTES, &sha, |cur| {
+            let mut reviews: Vec<Review> = match cur.as_deref().map(serde_json::from_str) {
+                None => vec![],
+                Some(Ok(r)) => r,
+                Some(Err(e)) => {
+                    bad = Some(e.to_string());
+                    return None;
+                }
+            };
+            reviews.push(review.clone());
+            Some(serde_json::to_string(&reviews).unwrap())
+        })?;
+        if let Some(e) = bad {
+            return Err(Error::Internal(anyhow::anyhow!("bad review note: {e}")));
+        }
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
     }
@@ -686,7 +701,12 @@ impl Forge {
                 at: now(),
                 comments: None,
             });
-            git::note_write(&repo, REVIEW_NOTES, &sha, &serde_json::to_string(&reviews).unwrap())?;
+            let req = reviews.last().cloned().unwrap();
+            git::note_update(&repo, REVIEW_NOTES, &sha, |cur| {
+                let mut now_: Vec<Review> = cur.as_deref().and_then(|c| serde_json::from_str(c).ok()).unwrap_or_default();
+                now_.push(req.clone());
+                Some(serde_json::to_string(&now_).unwrap())
+            })?;
             self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": "request" }));
             let issue = issue_of(&full);
             let branch = full.trim_start_matches("refs/heads/");

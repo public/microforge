@@ -154,7 +154,64 @@ pub fn note_list(repo: &Path, notes_ref: &str) -> Result<Vec<String>> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().nth(1)).map(str::to_string).collect())
 }
 
+/// Set `sha`'s note to `body`, never losing another writer's note (mf-chb.2).
 pub fn note_write(repo: &Path, notes_ref: &str, sha: &str, body: &str) -> Result<()> {
+    note_update(repo, notes_ref, sha, |_| Some(body.to_string())).map(|_| ())
+}
+
+/// How many times a note or audit write is tried when another writer moved its ref first.
+pub const CAS_TRIES: usize = 50;
+
+/// After a clash: a short random pause, so racing writers don't retry in step.
+pub fn cas_backoff() {
+    std::thread::sleep(std::time::Duration::from_millis(5 + u64::from(rand::random::<u8>() % 45)));
+}
+
+/// Read-modify-write `sha`'s note by compare-and-swap (mf-chb.2): `f` gets the note as it is
+/// at the notes ref's tip and returns the new body (None: leave it). The change is made on a
+/// private ref pointing at that tip (git notes handles the fan-out), then the notes ref moves
+/// only if it is still at that tip; otherwise `f` runs again on the newer note. Returns the
+/// body written, or None if `f` left it.
+pub fn note_update(repo: &Path, notes_ref: &str, sha: &str, mut f: impl FnMut(Option<String>) -> Option<String>) -> Result<Option<String>> {
+    let tmp = format!("refs/notes/mf-tmp/{}-{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>()));
+    let result = (|| {
+        for _ in 0..CAS_TRIES {
+            let old = resolve(repo, notes_ref)?;
+            match &old {
+                Some(o) => {
+                    run({
+                        let mut c = git(repo);
+                        c.args(["update-ref", &tmp, o]);
+                        c
+                    })?;
+                }
+                None => {
+                    let _ = run({
+                        let mut c = git(repo);
+                        c.args(["update-ref", "-d", &tmp]);
+                        c
+                    });
+                }
+            }
+            let Some(body) = f(note_show(repo, &tmp, sha)?) else { return Ok(None) };
+            note_add_on(repo, &tmp, sha, &body)?;
+            let new = resolve(repo, &tmp)?.context("the notes commit just made")?;
+            if update_ref(repo, notes_ref, &new, old.as_deref().unwrap_or(ZERO), "mf notes").is_ok() {
+                return Ok(Some(body));
+            }
+            cas_backoff();
+        }
+        bail!("{notes_ref}: another writer kept moving it ({CAS_TRIES} tries)")
+    })();
+    let _ = run({
+        let mut c = git(repo);
+        c.args(["update-ref", "-d", &tmp]);
+        c
+    });
+    result
+}
+
+fn note_add_on(repo: &Path, notes_ref: &str, sha: &str, body: &str) -> Result<()> {
     let mut child = git(repo)
         .args(["notes", "--ref", notes_ref, "add", "-f", "-F", "-", sha])
         .stdin(Stdio::piped())
@@ -347,5 +404,52 @@ mod merge_state_tests {
         commit("a", "main\n", "main moves");
         assert_eq!(merge_state(&git_dir, "main", &clean).unwrap(), MergeState { behind: 1, conflicts: vec![] });
         assert_eq!(merge_state(&git_dir, "main", &clash).unwrap(), MergeState { behind: 1, conflicts: vec!["a".into()] });
+    }
+}
+
+#[cfg(test)]
+mod cas_tests {
+    use super::*;
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git").current_dir(dir).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// Writers racing on one notes ref, each a separate git process as two servers' would be:
+    /// no note is lost, and no line appended to a shared note (mf-chb.2).
+    #[test]
+    fn racing_note_writers_lose_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path();
+        sh(w, &["init", "-q", "-b", "main"]);
+        let mut shas = vec![];
+        for i in 0..8 {
+            sh(w, &["commit", "-q", "--allow-empty", "-m", &format!("c{i}")]);
+            shas.push(sh(w, &["rev-parse", "HEAD"]));
+        }
+        let repo = w.join(".git");
+        let shared = shas[0].clone();
+        std::thread::scope(|s| {
+            for (i, sha) in shas.iter().enumerate() {
+                let (repo, shared) = (&repo, &shared);
+                s.spawn(move || {
+                    for j in 0..5 {
+                        note_write(repo, "refs/notes/t", sha, &format!("own {i}")).unwrap();
+                        note_update(repo, "refs/notes/t2", shared, |cur| Some(format!("{}{i}.{j}\n", cur.map(|c| c + "\n").unwrap_or_default()))).unwrap();
+                    }
+                });
+            }
+        });
+        for (i, sha) in shas.iter().enumerate() {
+            assert_eq!(note_show(&repo, "refs/notes/t", sha).unwrap().as_deref(), Some(format!("own {i}").as_str()), "note of commit {i}");
+        }
+        let all = note_show(&repo, "refs/notes/t2", &shared).unwrap().unwrap();
+        assert_eq!(all.lines().filter(|l| !l.is_empty()).count(), 40, "{all}");
+        // No private ref is left behind (git notes keeps its refs under refs/notes/).
+        assert_eq!(sh(w, &["for-each-ref", "refs/notes/mf-tmp/"]), "");
     }
 }

@@ -75,14 +75,20 @@ pub fn read(repo: &Path) -> Result<(String, Option<String>)> {
 
 /// Append one event to the repo's log. The caller holds the forge's write lock.
 pub fn append(repo: &Path, p: &Principal, event: &str, details: Value) -> Result<Value> {
-    let (text, head) = read(repo)?;
-    let line = next_line(text.lines().last(), event, who(p), details)?;
-    let body = format!("{text}{line}\n");
-    let blob = git::write_blob(repo, body.as_bytes())?;
-    let tree = git::mktree_one(repo, FILE, &blob)?;
-    let commit = git::commit_tree(repo, &tree, head.as_deref(), &format!("{event}\n\n{line}\n"))?;
-    git::update_ref(repo, AUDIT_REF, &commit, head.as_deref().unwrap_or(git::ZERO), &format!("mf audit {event}"))?;
-    Ok(serde_json::from_str(&line)?)
+    // Compare-and-swap (mf-chb.2): if another writer appended first, chain onto theirs.
+    for _ in 0..git::CAS_TRIES {
+        let (text, head) = read(repo)?;
+        let line = next_line(text.lines().last(), event, who(p), details.clone())?;
+        let body = format!("{text}{line}\n");
+        let blob = git::write_blob(repo, body.as_bytes())?;
+        let tree = git::mktree_one(repo, FILE, &blob)?;
+        let commit = git::commit_tree(repo, &tree, head.as_deref(), &format!("{event}\n\n{line}\n"))?;
+        if git::update_ref(repo, AUDIT_REF, &commit, head.as_deref().unwrap_or(git::ZERO), &format!("mf audit {event}")).is_ok() {
+            return Ok(serde_json::from_str(&line)?);
+        }
+        git::cas_backoff();
+    }
+    anyhow::bail!("{AUDIT_REF}: another writer kept moving it ({} tries)", git::CAS_TRIES)
 }
 
 /// Append one event to a log file (the server's token log).
