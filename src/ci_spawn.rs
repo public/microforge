@@ -379,8 +379,10 @@ enum Try {
 /// How long mf waits before asking again for a box its node had no room for.
 pub const NO_ROOM_RETRY: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
 
+/// Whether a box was refused for something that frees up: room on its node, or one of this box's
+/// child slots (`max_children`; a child that ends gives its slot back).
 fn no_room(s: &str) -> bool {
-    s.contains("no room on this node") || s.contains("no room for the box")
+    s.contains("no room on this node") || s.contains("no room for the box") || (s.contains("may start at most") && s.contains("boxes"))
 }
 
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
@@ -396,7 +398,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
                 }
                 {
                     let mut f = log.lock().unwrap();
-                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet; asking again in {}s ({})", NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
+                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet (or no free child slot); asking again in {}s ({})", NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
                 }
                 std::thread::sleep(NO_ROOM_RETRY);
             }
@@ -713,6 +715,12 @@ mod tests {
         let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node"), "{log}");
         assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a refusal at spawn is asked again too");
+
+        // All of this box's child slots taken: asked again too, as one frees when a child ends.
+        let (gw, spawns) = idle_gateway(Some("not started: this box may start at most 4 boxes (theirs included), and has used 4"), |_| None);
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(log.contains("no room on the node"), "{log}");
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a full set of child slots is asked again");
     }
 
     #[test]
