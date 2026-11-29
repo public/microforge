@@ -164,8 +164,7 @@ mod tests {
                 r.respond(tiny_http::Response::from_string(body)).ok();
             }
         });
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        serve(&format!("127.0.0.1:{port}"), config(&c, &k).unwrap(), backend).unwrap();
+        let port = serve_on_a_free_port(config(&c, &k).unwrap(), backend);
         std::thread::sleep(Duration::from_millis(100));
         let out = std::process::Command::new("curl")
             .args(["-sS", "--max-time", "10", "--cacert"])
@@ -178,6 +177,20 @@ mod tests {
         // Plain HTTP to the TLS port is no request at all.
         let plain = std::process::Command::new("curl").args(["-sS", "--max-time", "5"]).arg(format!("http://localhost:{port}/healthz")).output().unwrap();
         assert!(!String::from_utf8_lossy(&plain.stdout).contains("you asked"));
+    }
+
+    /// The relay on a port free a moment ago: another test may take it in between (seen in CI,
+    /// "Address already in use"), so pick again then.
+    fn serve_on_a_free_port(cfg: Arc<rustls::ServerConfig>, backend: SocketAddr) -> u16 {
+        for _ in 0..50 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            match serve(&format!("127.0.0.1:{port}"), cfg.clone(), backend) {
+                Ok(()) => return port,
+                Err(e) if format!("{e:#}").contains("Address already in use") => continue,
+                Err(e) => panic!("{e:#}"),
+            }
+        }
+        panic!("no free port for the relay in 50 tries")
     }
 
     #[test]
@@ -199,8 +212,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(60));
             drop(s);
         });
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        serve(&format!("127.0.0.1:{port}"), config(&c, &k).unwrap(), backend).unwrap();
+        let port = serve_on_a_free_port(config(&c, &k).unwrap(), backend);
         std::thread::sleep(Duration::from_millis(100));
         let out = std::process::Command::new("curl").args(["-sS", "--max-time", "10", "--cacert"]).arg(&c).arg(format!("https://localhost:{port}/x")).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok", "{}", String::from_utf8_lossy(&out.stderr));
