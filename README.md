@@ -85,8 +85,22 @@ any token may push that ref, it never passes through the merge gate, and backups
 and mirror clones carry it. Every clone has its own embedded copy (`.beads/`), loaded once with
 `bd bootstrap --yes` and kept in step with `bd sync` (pull, conflict check, push, with retries
 when another clone pushed first). That is the model Beads documents for several machines and a
-few agents. When many agents write at once, a shared `dolt sql-server` next to mf (mf-7b2.6)
-gives one live database instead, still pushed to `refs/dolt/data` as its backup.
+few agents.
+
+microforge's own issues are on a shared Beads server instead (mf-7b2.6): a wicket box serving
+dolt on `home1.local:20001` (deploy/wicket/beads/), which `.beads/metadata.json` points every
+clone at, so a claim is one transaction and two agents can't both take an issue. The server
+pulls from and pushes to `refs/dolt/data` every 10 minutes, which stays its backup. Once per
+machine, put the server's password in bd's credentials file (0600):
+
+```
+# ~/.config/beads/credentials
+[home1.local:20001]
+password = <the beads-dolt-password vault secret>
+```
+
+An agent in a wicket box can't hold that password, so the agent kit gives its checkout an
+embedded `metadata.json` (skip-worktree) and it syncs through `refs/dolt/data` as before.
 
 ## Credentials
 
