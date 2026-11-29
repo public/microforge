@@ -47,6 +47,7 @@ mf queue                                   # this clone's repo: ready to merge, 
 mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
+mf merge mf-7b2                            # every open branch of an issue or epic, a stack ancestors first
 mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
 
 # the agent reads the newest review, even after pushing fixes:

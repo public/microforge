@@ -634,6 +634,51 @@ fn whoami_names_the_person_and_role() {
 }
 
 #[test]
+fn merge_by_issue_or_epic_merges_a_stack_in_order_and_stops_where_one_cant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "st"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/st.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "st"], args].concat());
+    let commit = |branch: &str, base: Option<&str>, file: &str| {
+        match base {
+            None => ok(&git(&work, &["checkout", "-q", "-b", branch])),
+            Some(b) => ok(&git(&work, &["checkout", "-q", "-B", branch, b])),
+        };
+        write_ci(&work, "echo ok");
+        std::fs::write(work.join(file), branch).unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+    };
+    commit("agent/mf-60-base", None, "base");
+    ok(&a(&["merge", "agent/mf-60-base"]));
+    // A stack under epic mf-61: .2 on top of .1, each with its own CI.
+    commit("agent/mf-61.1-first", Some("agent/mf-60-base"), "one");
+    commit("agent/mf-61.2-second", Some("agent/mf-61.1-first"), "two");
+    // By epic: both, the ancestor first, each a fast-forward.
+    let o = a(&["merge", "mf-61"]);
+    let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "{said}");
+    assert!(said.contains("merge 2 branch(es), in this order: agent/mf-61.1-first, agent/mf-61.2-second"), "{said}");
+    // Two siblings under issue mf-62: the second can't fast-forward once the first lands; the batch stops there.
+    commit("agent/mf-62-a", Some("agent/mf-61.2-second"), "a");
+    commit("agent/mf-62-b", Some("agent/mf-61.2-second"), "b");
+    commit("agent/mf-62-c", Some("agent/mf-61.2-second"), "c");
+    let o = a(&["merge", "mf-62"]);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(!o.status.success(), "{err}");
+    assert!(err.contains("merge stopped at agent/mf-62-b; not done: agent/mf-62-c"), "{err}");
+    // A name that is no issue with branches is taken as a branch.
+    refused(&a(&["merge", "mf-999"]), "an id with no branches, taken as a branch that doesn't exist");
+}
+
+#[test]
 fn queue_says_who_each_branch_waits_on() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

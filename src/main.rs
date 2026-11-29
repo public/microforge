@@ -179,14 +179,23 @@ enum Cmd {
         timeout: u64,
     },
     /// Approve a branch's head commit (owner). Same as `mf review approve`.
-    Approve { branch: String },
+    /// Each a branch, or an issue or epic id, as for merge.
+    Approve {
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
     /// Review verdicts and comments.
     Review {
         #[command(subcommand)]
         cmd: ReviewCmd,
     },
     /// Fast-forward main to a branch, if the gate allows it (owner).
-    Merge { branch: String },
+    /// Each a branch, or an issue or epic id (every open branch for it, ancestors first). A batch
+    /// stops at the first branch that can't merge, saying why (mf-grr.3).
+    Merge {
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
     /// Git credential helper: answers git's `get` with your token, so no
     /// token goes in a URL. Configure:
     ///   git config --global credential.http://HOST:PORT.helper \
@@ -586,8 +595,16 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Ci { cmd: CiCmd::Run { branch } } => client()?.ci_run(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
-        Cmd::Approve { branch } => client()?.approve(&repo()?, branch)?,
-        Cmd::Merge { branch } => client()?.merge(&repo()?, branch)?,
+        Cmd::Approve { targets } => {
+            let c = client()?;
+            let r = repo()?;
+            c.each(&r, targets, "approve", |b| c.approve(&r, b))?
+        }
+        Cmd::Merge { targets } => {
+            let c = client()?;
+            let r = repo()?;
+            c.each(&r, targets, "merge", |b| c.merge(&r, b))?
+        }
         Cmd::Queue { all, by_state } => {
             // This clone's repo (or -R's) unless --all: in a clone, its own queue.
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };

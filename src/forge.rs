@@ -530,9 +530,15 @@ impl Forge {
                 let issue = issue_of(&full);
                 // A branch no one has run CI on (an import's, say) can be one of many: skip the merge check.
                 let merge = if waiting_on == "run" { json!({}) } else { merge_json(&repo, main.as_deref(), &sha) };
+                // How many commits it has that main lacks: a stacked branch's ancestors have fewer (mf-grr.3).
+                let ahead = match &main {
+                    Some(m) => git::count_between(&repo, m, &sha).ok(),
+                    None => None,
+                };
                 items.push(json!({
                     "repo": name,
                     "ref": full,
+                    "ahead": ahead,
                     "epic": issue.as_deref().and_then(epic_of),
                     "merge": merge["merge"],
                     "behind": merge["behind"],

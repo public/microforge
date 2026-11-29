@@ -456,6 +456,63 @@ impl Client {
         Ok(())
     }
 
+    /// The branches `targets` name, in order: a branch as given; an issue or epic id, every open
+    /// branch for it in `repo`, those with fewer commits ahead of main first (a stack's ancestors).
+    pub fn resolve(&self, repo: &str, targets: &[String]) -> Result<Vec<String>> {
+        let mut out: Vec<String> = vec![];
+        let mut queue: Option<Vec<Value>> = None;
+        for t in targets {
+            let looks_like_id = !t.contains('/') && t.contains('-') && crate::forge::issue_of(&format!("refs/heads/agent/{t}-x")).as_deref() == Some(t.as_str());
+            if !looks_like_id {
+                out.push(t.clone());
+                continue;
+            }
+            let items = match &queue {
+                Some(q) => q.clone(),
+                None => {
+                    let q = self.get(&format!("/api/queue?repo={}", enc(repo)))?.as_array().cloned().unwrap_or_default();
+                    queue = Some(q.clone());
+                    q
+                }
+            };
+            let mut hits: Vec<&Value> = items
+                .iter()
+                .filter(|i| i["repo"] == repo && (i["issue"].as_str() == Some(t.as_str()) || i["epic"].as_str() == Some(t.as_str())))
+                .collect();
+            if hits.is_empty() {
+                // Not an issue with branches: perhaps a branch with no slash in its name.
+                out.push(t.clone());
+                continue;
+            }
+            hits.sort_by_key(|i| (i["ahead"].as_u64().unwrap_or(u64::MAX), i["ref"].as_str().unwrap_or("").to_string()));
+            for i in hits {
+                let b = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/").to_string();
+                if !out.contains(&b) {
+                    out.push(b);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `act` on each branch `targets` names (see resolve), stopping at the first that fails.
+    pub fn each(&self, repo: &str, targets: &[String], verb: &str, act: impl Fn(&str) -> Result<()>) -> Result<()> {
+        let branches = self.resolve(repo, targets)?;
+        if branches.len() > 1 && !self.json {
+            eprintln!("mf: {verb} {} branch(es), in this order: {}", branches.len(), branches.join(", "));
+        }
+        for (n, b) in branches.iter().enumerate() {
+            if let Err(e) = act(b) {
+                let rest = &branches[n + 1..];
+                if rest.is_empty() {
+                    return Err(e).with_context(|| format!("{verb} {b}"));
+                }
+                return Err(e).with_context(|| format!("{verb} stopped at {b}; not done: {}", rest.join(", ")));
+            }
+        }
+        Ok(())
+    }
+
     pub fn approve(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/approve", enc(repo)), json!({ "ref": branch }))?;
         self.print(&v, |v| format!("approved {} at {}", v["ref"].as_str().unwrap_or(""), v["sha"].as_str().unwrap_or("")));
