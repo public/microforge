@@ -16,6 +16,9 @@ agent:
     MF_CA_FILE: /tmp/ca-bundle.pem
     CARGO_HTTP_CAINFO: /tmp/ca-bundle.pem
     CARGO_HOME: /workspace/.cargo
+    # The CI image runs jobs offline (crates come from fetch boxes); the agent's zone reaches the
+    # registry itself, so its own `cargo test` fetches what it needs.
+    CARGO_NET_OFFLINE: "false"
     CARGO_BUILD_JOBS: "2"
     CARGO_TERM_COLOR: never
     GIT_AUTHOR_NAME: Alex Stapleton
