@@ -26,7 +26,9 @@ work once it's green.
 
 ## Setup
 
-`MF_TOKEN` must be set. Inside a clone, mf finds the server and the repo from
+`MF_TOKEN` (or `MF_TOKEN_FILE`) must be set, except in a wicket box whose egress adds your token
+to requests to mf: there `MF_TOKEN_INJECTED=1` is set, you hold no token, and plain `git` and `mf`
+commands are authenticated for you (no credential helper). Inside a clone, mf finds the server and the repo from
 `origin` (`<server>/git/<repo>.git`). Elsewhere, such as before the first clone,
 set `MF_URL` (the server, e.g. `http://127.0.0.1:8470`) and pass `-R <repo>`;
 there is no default server.

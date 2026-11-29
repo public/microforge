@@ -72,4 +72,4 @@
 # - github.token    → use GITHUB_TOKEN env var instead
 
 sync:
-    remote: "git+http://127.0.0.1:8470/git/microforge.git"
+    remote: "git+https://home1.local:20000/git/microforge.git"

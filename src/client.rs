@@ -838,7 +838,9 @@ impl SetAuth for ureq::Request {
 fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
-        let b = ureq::AgentBuilder::new();
+        // Through HTTPS_PROXY / HTTP_PROXY (and NO_PROXY) when set: a wicket box reaches mf only
+        // through its egress proxy (mf-7b2.2).
+        let b = ureq::AgentBuilder::new().try_proxy_from_env(true);
         let Some(path) = std::env::var_os("MF_CA_FILE") else { return b.build() };
         match pinned_roots(std::path::Path::new(&path)) {
             Ok(roots) => {

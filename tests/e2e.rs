@@ -585,6 +585,30 @@ fn the_client_finds_its_token_in_mf_token_then_mf_token_file_or_is_told_it_is_in
 }
 
 #[test]
+fn the_client_goes_through_a_proxy_from_the_environment() {
+    // A stand-in proxy: it answers every request itself, naming the URL it was asked for.
+    let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = proxy.server_addr().to_ip().unwrap().port();
+    std::thread::spawn(move || {
+        for r in proxy.incoming_requests() {
+            let body = serde_json::json!({ "user": format!("proxied {}", r.url()), "role": "agent" }).to_string();
+            r.respond(tiny_http::Response::from_string(body)).ok();
+        }
+    });
+    let o = Command::new(MF)
+        .args(["whoami", "--json"])
+        .env("MF_URL", "http://mf.invalid:8470")
+        .env("MF_TOKEN", "t")
+        .env("http_proxy", format!("http://127.0.0.1:{port}"))
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    let out = ok(&o);
+    assert!(out.contains("proxied http://mf.invalid:8470/api/whoami"), "{out}");
+}
+
+#[test]
 fn whoami_names_the_person_and_role() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

@@ -1,0 +1,54 @@
+# A Claude agent working on microforge, as a wicket run on home1 (mf-7b2.2). See README.md:
+# prepare.sh builds the workspace (mf, bd, the microforge skill, AGENTS.md); run it with
+#   sg wicket-operators -c "wicket run --node local --workdir <dir> deploy/wicket/agent/mf-dev.yaml"
+task: |
+  Read /workspace/AGENTS.md and do what it says, start to finish.
+agent:
+  name: mf-dev
+  # microforge's CI image: Rust, cargo-nextest, git and Claude Code (it is built FROM the agent image).
+  image: microforge/ci@sha256:2b77d837720bff3a4aee639fa23b70338b2636a25da18385cd205e8dcd70b2dd
+  max_turns: 150
+  env:
+    MF_URL: https://home1.local:20000
+    # wicket's egress adds the agent's mf token (inject below): the box never holds it.
+    MF_TOKEN_INJECTED: "1"
+    # Egress inspects mf's host, so the box sees wicket's certificate for it, not mf's.
+    MF_CA_FILE: /tmp/ca-bundle.pem
+    CARGO_HTTP_CAINFO: /tmp/ca-bundle.pem
+    CARGO_HOME: /workspace/.cargo
+    CARGO_BUILD_JOBS: "2"
+    CARGO_TERM_COLOR: never
+    GIT_AUTHOR_NAME: Alex Stapleton
+    GIT_COMMITTER_NAME: Alex Stapleton
+    GIT_AUTHOR_EMAIL: alexs@prol.etari.at
+    GIT_COMMITTER_EMAIL: alexs@prol.etari.at
+  # microforge's commits carry no AI attribution trailers.
+  adapter_settings:
+    includeCoAuthoredBy: false
+    attribution: { commit: "", pr: "" }
+placement:
+  # home1: the node whose egress-private.json lets boxes reach mf on home1.local.
+  node_selector: { publish: "true" }
+zone:
+  name: mf-dev
+  isolation: gvisor
+  reach:
+    # mf: git (fetch and push) and its API (CI, queue, merge). mf's gate decides what lands.
+    - { host: home1.local, methods: [GET, HEAD, POST, PUT, DELETE], paths: ["/**"], allow_dangerous: true }
+    # Crates (read-only), for builds whose lockfile gained one.
+    - { host: index.crates.io }
+    - { host: static.crates.io }
+  inject:
+    # The agent's own mf token, minted over mf's API (mf token add --agent mf-dev --repos microforge).
+    - { host: home1.local, header: Authorization, format: "Basic {basic:mf}", secret: mf-dev }
+  images: ["microforge/ci@sha256:2b77d837720bff3a4aee639fa23b70338b2636a25da18385cd205e8dcd70b2dd"]
+  llm:
+    secret: claude-oauth
+    max_requests: 200
+    max_output_tokens: 300000
+  limits:
+    memory: 6g
+    cpus: 2
+    timeout: 2h
+    pids: 4096
+    memory_advice: "Build with one job (CARGO_BUILD_JOBS=1), one cargo build or test at a time."
