@@ -7,6 +7,7 @@ mod config;
 mod forge;
 mod git;
 mod hooks;
+mod merge_queue;
 mod notify;
 mod packages;
 mod release;
@@ -216,6 +217,10 @@ enum Cmd {
     Merge {
         #[arg(required = true)]
         targets: Vec<String>,
+        /// Put them in the merge queue instead: mf rebases each onto main in turn when it must,
+        /// reruns its CI, and fast-forwards when green (mf-grr.4).
+        #[arg(long)]
+        queue: bool,
     },
     /// Git credential helper: answers git's `get` with your token, so no
     /// token goes in a URL. Configure:
@@ -483,6 +488,7 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let forge = Arc::new(forge::Forge::new(root));
             ci::spawn_worker(forge.clone(), ci.jobs);
+            merge_queue::spawn(forge.clone());
             if let Some((tl, c, k)) = tls {
                 let backend = std::net::ToSocketAddrs::to_socket_addrs(listen.as_str())?.next().context("[serve] listen: no address")?;
                 tls::serve(&tl, tls::config(&c, &k)?, backend)?;
@@ -635,7 +641,13 @@ fn run(cli: Cli) -> Result<i32> {
             let r = repo()?;
             c.each(&r, targets, "approve", |b| c.approve(&r, b))?
         }
-        Cmd::Merge { targets } => {
+        Cmd::Merge { targets, queue: true } => {
+            let c = client()?;
+            let r = repo()?;
+            let branches = c.resolve(&r, targets)?;
+            c.merge_queue(&r, &branches)?
+        }
+        Cmd::Merge { targets, queue: false } => {
             let c = client()?;
             let r = repo()?;
             c.each(&r, targets, "merge", |b| c.merge(&r, b))?

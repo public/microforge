@@ -223,6 +223,14 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
     use Method::*;
     Ok(match (method, segs.as_slice()) {
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
+        (Post, ["api", "repos", r, "merge-queue"]) => {
+            let refs: Vec<String> = body.get("refs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if refs.is_empty() {
+                return Err(Error::BadRequest("refs: the branches to queue".into()));
+            }
+            let added = crate::merge_queue::add(forge, p, r, &refs).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+            json_resp(200, &json!({ "added": added, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
+        }
         (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, p, body)?),
         (Get, ["api", "tokens"]) => json_resp(200, &crate::token_api::list(&forge.root, p)?),
         (Delete, ["api", "tokens", id]) => json_resp(200, &crate::token_api::revoke(&forge.root, p, id)?),

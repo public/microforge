@@ -732,6 +732,17 @@ impl Client {
         Ok(())
     }
 
+    pub fn merge_queue(&self, repo: &str, branches: &[String]) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/merge-queue", enc(repo)), json!({ "refs": branches }))?;
+        self.print(&v, |v| {
+            v["queue"].as_array().into_iter().flatten().map(|q| {
+                let e = &q["entry"];
+                format!("#{} {} — {}", q["place"], e["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/"), e["why"].as_str().unwrap_or(""))
+            }).collect::<Vec<_>>().join("\n")
+        });
+        Ok(())
+    }
+
     pub fn merge(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/merge", enc(repo)), json!({ "ref": branch }))?;
         self.print(&v, |v| {
@@ -853,6 +864,9 @@ pub fn queue_by_issue(v: &Value) -> String {
                         let mut said = i["why"].as_str().unwrap_or("").to_string();
                         if let Some(m) = merge_phrase(i) {
                             said = format!("{said}; {m}");
+                        }
+                        if let Some(q) = i["merge_queue"].as_object() {
+                            said = format!("{said}; merge queue #{}: {}", q["place"], q["why"].as_str().unwrap_or(""));
                         }
                         out.push(format!("{indent}{branch} {} — {said}", &sha[..8.min(sha.len())]));
                     }

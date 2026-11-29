@@ -787,6 +787,68 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
 }
 
 #[test]
+fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "mq"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/mq.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "mq"], args].concat());
+    let commit = |branch: &str, base: Option<&str>, file: &str, body: &str| {
+        match base {
+            None => ok(&git(&work, &["checkout", "-q", "-b", branch])),
+            Some(b) => ok(&git(&work, &["checkout", "-q", "-B", branch, b])),
+        };
+        write_ci(&work, "echo ok");
+        std::fs::write(work.join(file), body).unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&Command::new("git").current_dir(&work).args(["-c", "user.name=Ada Author", "-c", "user.email=ada@example.invalid", "commit", "-q", "-m", branch]).output().unwrap());
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+    };
+    commit("agent/mf-80-base", None, "shared", "base\n");
+    ok(&a(&["merge", "agent/mf-80-base"]));
+    // Three siblings that touch different files, and one that changes the same line as another.
+    commit("agent/mf-81-a", Some("agent/mf-80-base"), "a", "a\n");
+    commit("agent/mf-81-b", Some("agent/mf-80-base"), "b", "b\n");
+    commit("agent/mf-81-c", Some("agent/mf-80-base"), "shared", "c's change\n");
+    commit("agent/mf-81-d", Some("agent/mf-80-base"), "shared", "d's change\n");
+    let o = a(&["merge", "--queue", "mf-81"]);
+    let said = ok(&o);
+    assert!(said.contains("#1 agent/mf-81-a") && said.contains("#4 agent/mf-81-d"), "{said}");
+    // The queue works them in turn: a fast-forwards, b and c are rebased and run CI again, d conflicts with c.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let q = json(&a(&["queue", "--json"]));
+        let open = q.as_array().unwrap().iter().filter(|i| !i["merge_queue"].is_null()).count();
+        if open == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the queue never emptied: {q}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let main = String::from_utf8(git(&work, &["fetch", "-q", "origin"]).stdout).unwrap();
+    let _ = main;
+    let files = String::from_utf8(git(&work, &["ls-tree", "--name-only", "origin/main"]).stdout).unwrap();
+    assert!(files.lines().any(|f| f == "a") && files.lines().any(|f| f == "b"), "{files}");
+    let shared = String::from_utf8(git(&work, &["show", "origin/main:shared"]).stdout).unwrap();
+    assert_eq!(shared, "c's change\n", "c landed; d, which conflicts with it, didn't");
+    // Rebased commits keep their author; microforge commits them.
+    let who = String::from_utf8(git(&work, &["log", "-3", "--format=%an|%cn|%s", "origin/main"]).stdout).unwrap();
+    assert!(who.lines().all(|l| l.starts_with("Ada Author|")), "{who}");
+    assert!(who.lines().any(|l| l.contains("|microforge|")), "a rebased one has microforge as committer: {who}");
+    // d is out of the queue, saying why.
+    let state = std::fs::read_to_string(root.join("merge-queue.json")).unwrap();
+    let q: serde_json::Value = serde_json::from_str(&state).unwrap();
+    let d = q.as_array().unwrap().iter().find(|e| e["ref"] == "refs/heads/agent/mf-81-d").unwrap();
+    assert_eq!(d["state"], "dropped", "{d}");
+    assert!(d["why"].as_str().unwrap().contains("conflicts with main: shared"), "{d}");
+}
+
+#[test]
 fn queue_says_who_each_branch_waits_on() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

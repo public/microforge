@@ -499,6 +499,7 @@ impl Forge {
         };
         let mut items = vec![];
         let spooled = self.spooled()?;
+        let places = crate::merge_queue::places(self);
         for name in repos {
             let repo = self.repo(&name)?;
             let main = git::resolve(&repo, MAIN)?;
@@ -538,9 +539,11 @@ impl Forge {
                     Some(m) => git::count_between(&repo, m, &sha).ok(),
                     None => None,
                 };
+                let queued = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| json!({ "place": n, "state": e.state, "why": e.why }));
                 items.push(json!({
                     "repo": name,
                     "ref": full,
+                    "merge_queue": queued,
                     "ahead": ahead,
                     "epic": issue.as_deref().and_then(epic_of),
                     "merge": merge["merge"],
