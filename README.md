@@ -43,7 +43,8 @@ mf ci log <run>
 mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imported), or a rerun
 mf review request agent/mf-1-fix-thing     # ask someone to look (needs green CI); optional
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
-mf queue                                   # this clone's repo: ready to merge, waiting on CI or its author, no CI yet (--all: every repo)
+mf queue                                   # this clone's repo, grouped by repo, epic and issue, each branch with its merge state against main (--all: every repo)
+mf queue --by-state                        # the old view: grouped by what each branch waits on (review, merge, CI, the agent)
 mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
