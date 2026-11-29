@@ -90,6 +90,12 @@ gives one live database instead, still pushed to `refs/dolt/data` as its backup.
 
 ## Credentials
 
+Every token may do everything but move main (mf-8n4), unless it is read-only: `mf token add
+--agent wicket-follow --repos wicket --expires 90d --read-only` mints one that may GET, HEAD and
+git fetch, and nothing that writes (push, merge, CI runs, reviews, publishing, minting). It is
+for a credential held outside the forge's own user, such as an installation pulling builds. A
+read-only token mints only read-only tokens, so none ever widens.
+
 Never put a token in a remote URL: `bd` copies the URL into
 `.beads/config.yaml`, which is tracked. Use `mf` as git's credential helper
 instead. Configure it globally, since `bd sync` (and `bd dolt push`) runs git

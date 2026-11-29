@@ -293,8 +293,11 @@ impl Client {
     }
 
     /// `mf token add` over the API: prints the token alone (or the whole answer with --json).
-    pub fn token_add(&self, user: Option<&str>, agent: &str, repos: &[String], expires: &str) -> Result<()> {
+    pub fn token_add(&self, user: Option<&str>, agent: &str, repos: &[String], expires: &str, read_only: bool) -> Result<()> {
         let mut body = json!({ "agent": agent, "expires": expires });
+        if read_only {
+            body["read_only"] = true.into();
+        }
         if let Some(u) = user {
             body["user"] = u.into();
         }
@@ -307,7 +310,8 @@ impl Client {
         } else {
             println!("{}", v["token"].as_str().unwrap_or_default());
             let repos = v["repos"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "all repos".into());
-            eprintln!("mf: token {} for {} as {}, {repos}, expires {}", v["id"].as_str().unwrap_or(""), v["user"].as_str().unwrap_or(""), agent, v["expires"].as_str().unwrap_or("never"));
+            let ro = if v["read_only"] == true { ", read-only" } else { "" };
+            eprintln!("mf: token {} for {} as {}, {repos}{ro}, expires {}", v["id"].as_str().unwrap_or(""), v["user"].as_str().unwrap_or(""), agent, v["expires"].as_str().unwrap_or("never"));
         }
         Ok(())
     }
@@ -319,7 +323,8 @@ impl Client {
                 let who = match t["agent"].as_str() { Some(a) => format!("{a} for {}", t["user"].as_str().unwrap_or("")), None => t["user"].as_str().unwrap_or("").to_string() };
                 let repos = t["repos"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "all repos".into());
                 let exp = match t["expires"].as_str() { None => "never expires".to_string(), Some(e) if t["expired"] == true => format!("EXPIRED {e}"), Some(e) => format!("expires {e}") };
-                format!("{} {who} ({}) {repos}, {exp}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
+                let ro = if t["read_only"] == true { ", read-only" } else { "" };
+                format!("{} {who} ({}) {repos}{ro}, {exp}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
             }).collect::<Vec<_>>().join("\n")
         });
         Ok(())

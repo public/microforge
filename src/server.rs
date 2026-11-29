@@ -152,6 +152,19 @@ fn handle(forge: &Forge, mut req: Request) {
         }
     }
 
+    // A read-only token reads: GET and HEAD, and git's fetch (a POST to git-upload-pack), and
+    // nothing that writes.
+    if principal.read_only {
+        let fetch = *req.method() == Method::Post && path.starts_with("/git/") && path.ends_with("/git-upload-pack");
+        let get = matches!(req.method(), Method::Get | Method::Head) && !path.ends_with("/git-receive-pack") && !query.contains("service=git-receive-pack");
+        let reads = fetch || get;
+        if !reads {
+            let why = format!("this token is read-only: {} {path} writes", req.method());
+            let _ = req.respond(error_resp(Error::Forbidden(why)));
+            return;
+        }
+    }
+
     if let Some(rest) = path.strip_prefix("/git/") {
         // A reader fetches; it never pushes.
         match git_cgi(forge, &principal, &mut req, rest, &query) {

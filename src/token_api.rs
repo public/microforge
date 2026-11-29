@@ -9,6 +9,9 @@
 //! - expiring no later than itself (a token that never expires may mint one
 //!   that never expires; any other must give a time).
 //!
+//! - read-only if asked (`"read_only": true`), and always when it is read-only
+//!   itself; a read-only token mints nothing, since minting is a write.
+//!
 //! It lists and revokes only its own person's tokens. Every change goes in the
 //! token log (`audit.jsonl`), naming the token that made it.
 
@@ -55,14 +58,24 @@ pub fn limits(p: &Principal, body: &Value, now: chrono::DateTime<chrono::Utc>) -
         (Some(t), _) if t <= now => return Err(bad("that expiry is already past")),
         _ => {}
     }
-    Ok(NewToken { agent: Some(agent.to_string()), repos, expires })
+    let read_only = match body.get("read_only") {
+        None | Some(Value::Null) => p.read_only,
+        Some(Value::Bool(b)) => {
+            if p.read_only && !b {
+                return Err(Error::Forbidden("this token is read-only, so it can't mint one that writes".into()));
+            }
+            *b
+        }
+        Some(_) => return Err(bad("read_only is true or false")),
+    };
+    Ok(NewToken { agent: Some(agent.to_string()), repos, expires, read_only })
 }
 
 fn details(id: &str, user: &str, o: &NewToken, by: &Principal) -> Value {
     json!({
         "token": id, "user": user, "role": Role::Agent.to_string(), "agent": o.agent, "repos": o.repos,
         "expires": o.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        "via": "api", "by": by.actor(),
+        "read_only": o.read_only, "via": "api", "by": by.actor(),
     })
 }
 
@@ -74,7 +87,7 @@ pub fn mint(root: &Root, p: &Principal, body: &Value) -> Result<Value, Error> {
     crate::audit::append_file(&root.audit_path(), &p.actor(), "token_add", details(&id, &p.user, &o, p))?;
     Ok(json!({
         "token": token, "id": id, "user": p.user, "agent": o.agent, "repos": o.repos,
-        "expires": o.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "expires": o.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)), "read_only": o.read_only,
     }))
 }
 
@@ -86,7 +99,7 @@ pub fn list(root: &Root, p: &Principal) -> Result<Value, Error> {
         .tokens
         .iter()
         .filter(|t| t.user == p.user)
-        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now) }))
+        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only }))
         .collect();
     Ok(json!(v))
 }
@@ -116,6 +129,7 @@ mod tests {
             agent: Some("lead".into()),
             repos: repos.map(|r| r.into_iter().map(String::from).collect()),
             expires: expires.map(String::from),
+            read_only: false,
         }
     }
 
@@ -147,6 +161,16 @@ mod tests {
         assert!(e(p(), json!({ "agent": "a", "expires": "never" })).contains("never does"));
         // An expiry is always given.
         assert!(e(who(None, None), json!({ "agent": "a" })).contains("expires is required"));
+    }
+
+    #[test]
+    fn read_only_is_asked_for_or_inherited_and_never_dropped() {
+        let ro = || Principal { read_only: true, ..who(None, None) };
+        assert!(limits(&who(None, None), &json!({ "agent": "f", "expires": "1d", "read_only": true }), now()).unwrap().read_only);
+        assert!(!limits(&who(None, None), &json!({ "agent": "f", "expires": "1d" }), now()).unwrap().read_only);
+        assert!(limits(&ro(), &json!({ "agent": "f", "expires": "1d" }), now()).unwrap().read_only, "inherited");
+        let e = format!("{:?}", limits(&ro(), &json!({ "agent": "f", "expires": "1d", "read_only": false }), now()).unwrap_err());
+        assert!(e.contains("read-only"), "{e}");
     }
 
     #[test]

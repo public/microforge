@@ -266,6 +266,10 @@ enum TokenCmd {
         /// Default: 30d for agent tokens, never for owner and reader tokens.
         #[arg(long)]
         expires: Option<String>,
+        /// Reads only: GET and HEAD, git fetch; never push, merge, publish or mint. For an
+        /// installation that pulls builds.
+        #[arg(long)]
+        read_only: bool,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
@@ -554,13 +558,13 @@ fn run(cli: Cli) -> Result<i32> {
             backup::BackupConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
-        Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, root: None, .. } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, read_only, root: None, .. } } => {
             let agent = agent.as_deref().context("over the API a token is an agent's: give --agent <name>")?;
-            client()?.token_add(user.as_deref(), agent, repos, expires.as_deref().unwrap_or("30d"))?;
+            client()?.token_add(user.as_deref(), agent, repos, expires.as_deref().unwrap_or("30d"), *read_only)?;
         }
         Cmd::Token { cmd: TokenCmd::List { root: None } } => client()?.token_list()?,
         Cmd::Token { cmd: TokenCmd::Revoke { id, root: None } } => client()?.token_revoke(id)?,
-        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, root: Some(root) } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, read_only, root: Some(root) } } => {
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
             let user = user.as_deref().context("--user is required with --root")?;
             let root = default_root(Some(root.clone()))?;
@@ -570,12 +574,13 @@ fn run(cli: Cli) -> Result<i32> {
                 agent: agent.clone(),
                 repos: (!repos.is_empty()).then(|| repos.clone()),
                 expires: config::parse_expiry(expires.as_deref().unwrap_or(default), chrono::Utc::now())?,
+                read_only: *read_only,
             };
             let token = root.add_token(user, role, &opts)?;
             let id = &config::hash_token(&token)[..12];
             let details = serde_json::json!({
                 "token": id, "user": user, "role": role.to_string(), "agent": agent, "repos": opts.repos,
-                "expires": opts.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                "expires": opts.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)), "read_only": opts.read_only,
             });
             audit::append_file(&root.audit_path(), &config::shell_actor(), "token_add", details)?;
             println!("{token}");
@@ -587,7 +592,7 @@ fn run(cli: Cli) -> Result<i32> {
                 let v: Vec<_> = users
                     .tokens
                     .iter()
-                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now) }))
+                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only }))
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
@@ -602,7 +607,8 @@ fn run(cli: Cli) -> Result<i32> {
                         Some(e) if t.expired_at(now) => format!("EXPIRED {e}"),
                         Some(e) => format!("expires {e}"),
                     };
-                    println!("{} {who} ({}) {repos}, {exp}", t.id(), t.role);
+                    let ro = if t.read_only { ", read-only" } else { "" };
+                    println!("{} {who} ({}) {repos}{ro}, {exp}", t.id(), t.role);
                 }
             }
         }

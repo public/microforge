@@ -232,7 +232,7 @@ fn step_one(forge: &Forge, e: &mut Entry) -> Result<()> {
     let ci = forge.ci_note(&repo, &head).map_err(|x| anyhow::anyhow!("{x:?}"))?;
     match ci.as_ref().filter(|n| n.sha == head).map(|n| n.status.as_str()) {
         Some("pass") => {
-            let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, expires: None };
+            let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, expires: None, read_only: false };
             match forge.merge(&p, &e.repo, &e.git_ref) {
                 Ok(_) => {
                     e.state = "merged".into();

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub enum Role {
     Owner,
     Agent,
-    /// Fetches and reads, nothing else: what an installation pulling builds holds.
+    /// A label only, like the others (mf-8n4): a token that must only read is `read_only`.
     Reader,
 }
 
@@ -56,6 +56,9 @@ pub struct Principal {
     pub repos: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
+    /// Reads only (GET and HEAD, git fetch): never pushes, merges, publishes or mints.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 impl Principal {
@@ -91,6 +94,9 @@ pub struct TokenEntry {
     pub expires: Option<String>,
     pub sha256: String,
     pub created: String,
+    /// Reads only: GET and HEAD, git fetch. For an installation pulling builds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 impl TokenEntry {
@@ -119,6 +125,7 @@ pub struct NewToken {
     pub agent: Option<String>,
     pub repos: Option<Vec<String>>,
     pub expires: Option<chrono::DateTime<chrono::Utc>>,
+    pub read_only: bool,
 }
 
 /// `30d`, `12h`, `never`, or an RFC 3339 time: when a new token expires,
@@ -178,7 +185,7 @@ impl Users {
         if t.expired_at(now) {
             return Lookup::Expired(t.expires.clone().unwrap_or_default());
         }
-        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), expires: t.expires.clone() })
+        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), expires: t.expires.clone(), read_only: t.read_only })
     }
 }
 
@@ -364,6 +371,7 @@ impl Root {
             expires: opts.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             sha256: hash_token(&token),
             created: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            read_only: opts.read_only,
         });
         write_private(&self.users_path(), &toml::to_string(&users)?)?;
         Ok(token)
@@ -451,7 +459,7 @@ mod tests {
         assert_eq!(root.users().unwrap().find(&t, now), Lookup::Unknown);
         // An expiry that doesn't parse fails closed.
         let mut e = root.users().unwrap();
-        e.tokens.push(TokenEntry { user: "x".into(), role: Role::Agent, agent: None, repos: None, expires: Some("garbage".into()), sha256: hash_token("mf_x"), created: String::new() });
+        e.tokens.push(TokenEntry { user: "x".into(), role: Role::Agent, agent: None, repos: None, expires: Some("garbage".into()), sha256: hash_token("mf_x"), created: String::new(), read_only: false });
         assert!(matches!(e.find("mf_x", now), Lookup::Expired(_)));
     }
 

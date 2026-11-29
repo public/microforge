@@ -520,6 +520,55 @@ fn review_requests_need_green_ci() {
 }
 
 #[test]
+fn a_read_only_token_fetches_and_reads_and_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "wicket"]));
+    // Something to read: a branch, and a package version with a file.
+    let work = tmp.path().join("work");
+    let remote = |t: &str| format!("{}/git/wicket.git", s.url.replace("http://", &format!("http://alex:{t}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote(&owner)]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-x"]));
+    write_ci(&work, "true");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "x"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-x"]));
+    let build = tmp.path().join("build.tar.gz");
+    std::fs::write(&build, b"bytes").unwrap();
+    ok(&mf(&s, &owner, &["-R", "wicket", "package", "upload", "builds", "v1", build.to_str().unwrap()]));
+
+    let o = mf(&s, &owner, &["token", "add", "--agent", "follower", "--repos", "wicket", "--expires", "2d", "--read-only"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("read-only"), "{}", String::from_utf8_lossy(&o.stderr));
+    let ro = ok(&o).trim().to_string();
+    assert!(ok(&mf(&s, &owner, &["token", "list"])).contains("follower for alex (agent) wicket, read-only"));
+    // It reads: the API's GETs, package files, and a git clone.
+    let r = |args: &[&str]| mf(&s, &ro, &[&["-R", "wicket"], args].concat());
+    ok(&r(&["queue"]));
+    ok(&r(&["ci", "status", "agent/mf-1-x"]));
+    ok(&r(&["package", "list"]));
+    let got = tmp.path().join("got");
+    ok(&r(&["package", "download", "builds", "v1", "build.tar.gz", "-o", got.to_str().unwrap()]));
+    assert_eq!(std::fs::read(&got).unwrap(), b"bytes");
+    let mine = tmp.path().join("mine");
+    ok(&Command::new("git").args(["clone", "-q", &remote(&ro)]).arg(&mine).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    // It writes nothing: no push, merge, CI run, review, publish, delete or mint.
+    ok(&git(&mine, &["checkout", "-q", "-b", "agent/mf-2-y"]));
+    std::fs::write(mine.join("y"), "y").unwrap();
+    ok(&git(&mine, &["add", "-A"]));
+    ok(&git(&mine, &["commit", "-q", "-m", "y"]));
+    let push = git(&mine, &["push", "-q", "origin", "agent/mf-2-y"]);
+    assert!(!push.status.success(), "a read-only token pushed");
+    refused_says(&r(&["merge", "agent/mf-1-x"]), "read-only");
+    refused_says(&r(&["ci", "run", "agent/mf-1-x"]), "read-only");
+    refused_says(&r(&["review", "request", "agent/mf-1-x"]), "read-only");
+    refused_says(&r(&["package", "upload", "builds", "v2", build.to_str().unwrap()]), "read-only");
+    refused_says(&r(&["token", "add", "--agent", "x", "--expires", "1h", "--read-only"]), "read-only");
+    // A writing token may mint a read-only one; a read-only token is never widened (unit tests).
+}
+
+#[test]
 fn tokens_are_minted_over_the_api_no_wider_than_the_minting_one() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
