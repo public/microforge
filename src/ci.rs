@@ -909,8 +909,16 @@ fn publish_files(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Pa
     let key = if signing.is_empty() {
         None
     } else {
-        let rc = crate::release::ReleaseConfig::load(&ctx.forge.root)?.context("publish: sign needs [release] in the server's mf.toml (its key)")?;
-        Some((crate::release::load_key(&rc.key_file)?, rc.environment))
+        match crate::release::ReleaseConfig::load(&ctx.forge.root)? {
+            // No signing set up on this server yet: publish nothing, rather than a version with
+            // files and no .sig (which installers take for an upload cut short), and pass.
+            None => {
+                say(format!("publish: {} would be signed, but this server has no [release] (its key) yet: published nothing", p.package));
+                return Ok(());
+            }
+            // Set up but its key unreadable: a real fault, so the job errors.
+            Some(rc) => Some((crate::release::load_key(&rc.key_file)?, rc.environment)),
+        }
     };
     let version = p.version_for(ctx.sha);
     if ctx.forge.package_version(ctx.repo_name, &p.package, &version).is_ok() {

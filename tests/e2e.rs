@@ -720,6 +720,7 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     let root = tmp.path().join("root");
     let tok = token(&root, "alex", "agent");
     let s = start(&root);
+    // Before the server has a key, a main run publishes nothing and passes (tested at the end).
     // The CI release key, and [release] naming it.
     let key = root.join("release.pem");
     let made = ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
@@ -784,6 +785,30 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     assert_eq!((claims["repo"].as_str(), claims["commit"].as_str(), claims["ref"].as_str()), (Some("rel"), Some(sha.as_str()), Some("refs/heads/main")));
     assert_eq!((claims["workflow"].as_str(), claims["run_attempt"].as_u64(), claims["environment"].as_str()), (Some(".mf/workflows/build.yml"), Some(1), Some("mf-ci")));
     assert!(claims["run_id"].as_u64().is_some_and(|r| r > 0));
+
+    // Without [release], a signing job on main publishes nothing, says so, and passes.
+    let conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    std::fs::write(root.join("mf.toml"), conf.split("\n[release]").next().unwrap()).unwrap();
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-71-again", "origin/main"]));
+    std::fs::write(work.join("again"), "x").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "again"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-71-again"]));
+    let sha2 = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
+    let _ = a(&["ci", "wait", "agent/mf-71-again", "--timeout", "60"]);
+    ok(&a(&["merge", "agent/mf-71-again"]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = json(&a(&["commit", &sha2, "--json"]));
+        if st["ci"]["ref"] == "refs/heads/main" && st["ci"]["status"] != "running" && st["ci"]["status"] != "queued" {
+            assert_eq!(st["ci"]["status"], "pass", "{st}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "main's run of {sha2} never finished: {st}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(!a(&["package", "show", "w-main", &sha2]).status.success(), "nothing published without a key");
 }
 
 #[test]
