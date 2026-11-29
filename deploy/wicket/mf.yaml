@@ -11,7 +11,7 @@ program:
   command: [./mf-start, --public]
   # CI: each job in a child box (mf.toml [ci] sandbox = "spawn"), at most this many at once, each
   # within the zone's limits; mf's own box is zone.own's, so it stays small (wicket wk-avss5).
-  max_children: 4
+  max_children: 8
   # program/: mf-start and the mf CI built for one commit (build.sh fetches it). Copied into
   # /workspace. Pin it: build.sh prints the digest (`wicket program digest program`).
   source: program

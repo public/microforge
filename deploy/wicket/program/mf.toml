@@ -14,7 +14,7 @@ tls_key = "/volumes/mf/tls/key.pem"
 
 [ci]
 sandbox = "spawn"
-jobs = 4
+jobs = 8
 timeout_s = 1800
 image = "microforge/ci@sha256:2b77d837720bff3a4aee639fa23b70338b2636a25da18385cd205e8dcd70b2dd"
 memory = "2g"
@@ -61,32 +61,34 @@ CARGO_NET_OFFLINE = "true"
 [ci.profile.rust]
 fetch = true
 
-# runs-on: wicket. Its tests run 8 threads (.config/nextest.toml) and its release build is long.
+# runs-on: wicket. Its tests run 8 threads (.config/nextest.toml) and its release build is long;
+# its tests peaked at 6.4 GiB (wicket wk-e84pw.1, 8 build jobs).
 [ci.profile.wicket]
 fetch = true
 timeout_s = 5400
-memory = "8g"
+memory = "7g"
 cpus = 4
 overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
 env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+
+# runs-on: wicket-medium. wicket's clippy: it peaked at 3 GiB (wk-e84pw.1).
+[ci.profile.wicket-medium]
+fetch = true
+timeout_s = 3600
+memory = "4g"
+cpus = 4
+overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
+env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+
 # wicket's light jobs (deny, vendor): its toolchain and caches in a box the size of the default.
-# Only `wicket`'s full test run needs 8g: home1 has about 25 GiB for boxes, so three 8g jobs
-# beside mf don't fit, and the node refuses the third.
+# home1 has about 25 GiB for boxes: three 7g test jobs and a few 2g ones fit beside mf; a job the
+# node has no room for waits and is tried again.
 [ci.profile.wicket-small]
 fetch = true
 timeout_s = 1800
 memory = "2g"
 cpus = 2
 
-# Signed releases (mf-22u): the CI release key, a vault secret mf.yaml mounts (program.secrets),
-# made with `mf release keygen`. Uncomment once the secret exists, or mf's box won't start.
-# [release]
-# key_file = "/run/secrets/mf-release-key"
-# environment = "mf-ci"
-
-# Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day, plus the package files
-# the store lacks; the newest 14 tarballs kept there. The key is the vault secret mf.yaml mounts
-# (program.secrets); its zone reaches the endpoint.
 # CI-signed releases (mf-22u): a job on main with `publish: sign:` has its files signed with this
 # key (the vault secret mf.yaml mounts) in wicket's release format; wicket trusts its public half,
 # key id f61351c279efc4b6, as a CI key for environment mf-ci and repo wicket.
@@ -94,6 +96,9 @@ cpus = 2
 key_file = "/run/secrets/mf-release-key"
 environment = "mf-ci"
 
+# Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day, plus the package files
+# the store lacks; the newest 14 tarballs kept there. The key is the vault secret mf.yaml mounts
+# (program.secrets); its zone reaches the endpoint.
 [backup]
 every_hours = 24
 script = "/workspace/backup.sh"

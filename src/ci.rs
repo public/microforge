@@ -1692,7 +1692,8 @@ mod tests {
         let doc: toml::Table = toml::from_str(include_str!("../deploy/wicket/program/mf.toml")).unwrap();
         let s = Settings::from_config(doc["ci"].clone().try_into().unwrap()).unwrap();
         assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
-        assert_eq!(s.profiles["wicket"].boxed.memory, "8g");
+        assert_eq!(s.profiles["wicket"].boxed.memory, "7g");
+        assert_eq!(s.profiles["wicket-medium"].boxed.memory, "4g");
         // What mf spawns must be what mf.yaml lets it: the CI image among zone.images, and every
         // profile's box within the zone's limits (each child's ceiling; mf's own box is zone.own's,
         // wicket wk-avss5), or wicket refuses the spawn at run time.
