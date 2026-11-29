@@ -22,6 +22,9 @@ program:
   # own box reaches (zone.own); a spawned CI child holds no secret.
   secrets:
     - { name: backblaze-microforge }      # /run/secrets/backblaze-microforge
+    # CI-signed releases (mf-22u, mf.toml [release]): the CI release key, which signs what a main
+    # run publishes. No job ever holds it; wicket trusts its public half for builds of wicket.
+    - { name: mf-release-key }            # /run/secrets/mf-release-key
 placement:
   # On home1, where its kept volume is: the node with the publish label (cutover.sh step 4), and
   # the volume's own node.
