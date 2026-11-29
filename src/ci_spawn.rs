@@ -93,12 +93,24 @@ export MF_BOX=$dir MF_FEED=$u
 # log is kept in the box too, and streamed to mf best-effort: if the link breaks (a wicket update,
 # mf-5nu), the job carries on and the rest of the log goes after it.
 joblog="$dir/.mf-job.log"
+# gVisor exposes no cgroup memory peak, so a sampler keeps the highest MemTotal - MemAvailable
+# /proc/meminfo shows (every 2 s) as a fallback.
+peakf="$dir/.mf-peak"
+echo 0 > "$peakf"
+( while sleep 2; do
+    m=$(awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t && a) print int((t - a) / 1024)}' /proc/meminfo 2>/dev/null)
+    [ -n "$m" ] && [ "$m" -gt "$(cat "$peakf")" ] && echo "$m" > "$peakf"
+  done ) &
+sampler=$!
 {
   bash "$dir/run.sh"
   c=$?
+  kill "$sampler" 2>/dev/null
+  said=
   for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
-    if [ -r "$f" ]; then echo "mf-ci: peak memory $(( $(cat "$f") / 1048576 )) MiB ($f)"; break; fi
+    if [ -r "$f" ]; then echo "mf-ci: peak memory $(( $(cat "$f") / 1048576 )) MiB ($f)"; said=1; break; fi
   done
+  [ -n "$said" ] || [ "$(cat "$peakf")" = 0 ] || echo "mf-ci: peak memory $(cat "$peakf") MiB (sampled from /proc/meminfo every 2 s)"
   exit "$c"
 } 2>&1 | tee "$joblog" | { curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || { say "log stream broke; the rest of the log goes after the job"; cat >/dev/null; }; }
 code=${PIPESTATUS[0]}
@@ -109,7 +121,7 @@ for i in $(seq 30); do
   [ "$have" -lt "$total" ] || break
   tail -c +"$((have + 1))" "$joblog" | curl -sSf --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || sleep 2
 done
-rm -f "$joblog"
+rm -f "$joblog" "$peakf"
 # The job's build output stays on the node's disk with the run's files: ~5 GB
 # a Rust job. Drop it, passed or failed, before saying the job ended (the box
 # may be stopped then). The checkout stays. A cache directory is one with a
@@ -609,6 +621,13 @@ mod tests {
         assert_eq!(ended, Ended::Exited(4), "the job ran to its own end, not SIGPIPE: {log}");
         assert!(log.contains("line-1\n") && log.contains("line-200\n"), "the whole log arrived: {log}");
         assert_eq!(log.matches("line-100\n").count(), 1, "nothing sent twice");
+    }
+
+    #[test]
+    fn a_job_long_enough_to_sample_reports_its_peak_memory() {
+        let (ended, log) = go("sleep 3; exit 0", true);
+        assert_eq!(ended, Ended::Exited(0));
+        assert!(log.lines().any(|l| l.starts_with("mf-ci: peak memory ") && l.contains(" MiB (")), "{log}");
     }
 
     #[test]
