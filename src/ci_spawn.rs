@@ -89,7 +89,10 @@ done
 tar -xf "$dir/.payload.tar" -C "$dir" || { say "no payload from $u"; exit 97; }
 rm -f "$dir/.payload.tar"
 export MF_BOX=$dir MF_FEED=$u
-# The job, then the box's memory high-water mark (for sizing profiles), both into the log.
+# The job, then the box's memory high-water mark (for sizing profiles), both into the log. The
+# log is kept in the box too, and streamed to mf best-effort: if the link breaks (a wicket update,
+# mf-5nu), the job carries on and the rest of the log goes after it.
+joblog="$dir/.mf-job.log"
 {
   bash "$dir/run.sh"
   c=$?
@@ -97,15 +100,26 @@ export MF_BOX=$dir MF_FEED=$u
     if [ -r "$f" ]; then echo "mf-ci: peak memory $(( $(cat "$f") / 1048576 )) MiB ($f)"; break; fi
   done
   exit "$c"
-} 2>&1 | curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log"
+} 2>&1 | tee "$joblog" | { curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || { say "log stream broke; the rest of the log goes after the job"; cat >/dev/null; }; }
 code=${PIPESTATUS[0]}
+# What mf hasn't got of the log, then the status: each tried for a while if the link is down.
+for i in $(seq 30); do
+  have=$(curl -sSf --noproxy '*' "$u/logsize" 2>/dev/null) || { sleep 2; continue; }
+  total=$(wc -c < "$joblog")
+  [ "$have" -lt "$total" ] || break
+  tail -c +"$((have + 1))" "$joblog" | curl -sSf --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || sleep 2
+done
+rm -f "$joblog"
 # The job's build output stays on the node's disk with the run's files: ~5 GB
 # a Rust job. Drop it, passed or failed, before saying the job ended (the box
 # may be stopped then). The checkout stays. A cache directory is one with a
 # CACHEDIR.TAG, as cargo's target/ has.
 rm -rf "$dir/.cargo" "$dir/.tmp"
 find "$dir" -name CACHEDIR.TAG -type f 2>/dev/null | while read -r t; do rm -rf "${t%/*}"; done
-curl -sS --noproxy '*' --data "$code" "$u/exit"
+for i in $(seq 30); do
+  curl -sSf --noproxy '*' --data "$code" "$u/exit" >/dev/null && break
+  sleep 2
+done
 exit "$code"
 "#;
 
@@ -119,6 +133,8 @@ struct Slot {
     fetched: bool,
     /// Where a box's `result` upload goes (a fetch box's crates), if it may send one.
     result: Option<Arc<std::path::PathBuf>>,
+    /// How many log bytes the box has sent (`logsize`), so a box whose stream broke sends the rest.
+    received: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The job feed: every job running now, by its secret (mf runs several at once).
@@ -213,9 +229,9 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
     };
     let found = {
         let g = slots.lock().unwrap();
-        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone()))
+        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone()))
     };
-    let Some((payload, log, result)) = found else {
+    let Some((payload, log, result, received)) = found else {
         let _ = req.respond(not_found());
         return;
     };
@@ -241,10 +257,15 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
                         let mut f = log.lock().unwrap();
                         let _ = f.write_all(&buf[..n]);
                         let _ = f.flush();
+                        received.fetch_add(n as u64, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
             }
             let _ = req.respond(tiny_http::Response::from_string("ok\n"));
+        }
+        // How much of its log the box has sent: after a broken stream it sends the rest.
+        "logsize" => {
+            let _ = req.respond(tiny_http::Response::from_string(received.load(std::sync::atomic::Ordering::SeqCst).to_string()));
         }
         "result" => {
             let Some(dest) = result else {
@@ -376,7 +397,7 @@ pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File
     }
     let log = Arc::new(Mutex::new(log));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())) });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), received: Default::default() });
     let ended = run_child(r, feed, child, &secret, &log, timeout);
     feed.slots.lock().unwrap().remove(&secret);
     std::fs::remove_file(&tarball).ok();
@@ -500,6 +521,11 @@ mod tests {
     /// `connect` answers with the feed's loopback address, and `await_message`
     /// reports the child's end once its process has exited.
     fn mock_gateway(feed_port: u16, dir: std::path::PathBuf, post_status: bool) -> (String, Arc<AtomicBool>) {
+        mock_gateway_with(feed_port, dir, post_status, false)
+    }
+
+    /// `break_stream`: the link drops as the job streams its log (mf-5nu), so the first upload fails.
+    fn mock_gateway_with(feed_port: u16, dir: std::path::PathBuf, post_status: bool, break_stream: bool) -> (String, Arc<AtomicBool>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
         let done = Arc::new(AtomicBool::new(false));
@@ -518,7 +544,12 @@ mod tests {
                         args[4] = dir.display().to_string();
                         let mut boot = BOOT.to_string();
                         if !post_status {
-                            boot = boot.replace("curl -sS --noproxy '*' --data \"$code\"", "true");
+                            boot = boot.replace("curl -sSf --noproxy '*' --data \"$code\" \"$u/exit\" >/dev/null", "true");
+                        }
+                        if break_stream {
+                            let broken = boot.replace("{ curl -sS --noproxy '*' -H 'Expect:' -T - \"$u/log\" >/dev/null ||", "{ false ||");
+                            assert_ne!(broken, boot, "the stream's upload is where the test breaks it");
+                            boot = broken;
                         }
                         let d = d.clone();
                         let mut child = Command::new("bash").arg("-c").arg(boot).args(&args).spawn().unwrap();
@@ -555,10 +586,14 @@ mod tests {
     }
 
     fn go(script: &str, post_status: bool) -> (Ended, String) {
+        go_with(script, post_status, false)
+    }
+
+    fn go_with(script: &str, post_status: bool, break_stream: bool) -> (Ended, String) {
         let feed = Feed::start(0).unwrap();
         let boxdir = job_dir(script);
         let childdir = tempfile::tempdir().unwrap();
-        let (gw, _) = mock_gateway(feed.port, childdir.path().to_path_buf(), post_status);
+        let (gw, _) = mock_gateway_with(feed.port, childdir.path().to_path_buf(), post_status, break_stream);
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
@@ -566,6 +601,14 @@ mod tests {
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20), None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap())
+    }
+
+    #[test]
+    fn a_job_whose_log_stream_breaks_carries_on_and_its_log_arrives_after() {
+        let (ended, log) = go_with("for i in $(seq 200); do echo line-$i; done; exit 4", true, true);
+        assert_eq!(ended, Ended::Exited(4), "the job ran to its own end, not SIGPIPE: {log}");
+        assert!(log.contains("line-1\n") && log.contains("line-200\n"), "the whole log arrived: {log}");
+        assert_eq!(log.matches("line-100\n").count(), 1, "nothing sent twice");
     }
 
     #[test]
@@ -630,6 +673,7 @@ mod tests {
             exit: None,
             fetched: false,
             result: None,
+            received: Default::default(),
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
         assert_eq!(get("/job/s3cret/payload").unwrap().into_string().unwrap(), "payload");
