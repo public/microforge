@@ -26,6 +26,8 @@ work once it's green.
 
 ## Setup
 
+Set `DO_NOT_TRACK=1` (or run `bd metrics off` once): bd's usage metrics stay off here.
+
 `MF_TOKEN` (or `MF_TOKEN_FILE`) must be set, except in a wicket box whose egress adds your token
 to requests to mf: there `MF_TOKEN_INJECTED=1` is set, you hold no token, and plain `git` and `mf`
 commands are authenticated for you (no credential helper). Inside a clone, mf finds the server and the repo from

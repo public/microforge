@@ -12,6 +12,8 @@ agent:
     MF_URL: https://home1.local:20000
     # wicket's egress adds the agent's mf token (inject below): the box never holds it.
     MF_TOKEN_INJECTED: "1"
+    # bd sends no usage metrics (Alex, 2026-11-29).
+    DO_NOT_TRACK: "1"
     # Egress inspects mf's host, so the box sees wicket's certificate for it, not mf's.
     MF_CA_FILE: /tmp/ca-bundle.pem
     CARGO_HTTP_CAINFO: /tmp/ca-bundle.pem
