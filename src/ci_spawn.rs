@@ -89,7 +89,15 @@ done
 tar -xf "$dir/.payload.tar" -C "$dir" || { say "no payload from $u"; exit 97; }
 rm -f "$dir/.payload.tar"
 export MF_BOX=$dir MF_FEED=$u
-bash "$dir/run.sh" 2>&1 | curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log"
+# The job, then the box's memory high-water mark (for sizing profiles), both into the log.
+{
+  bash "$dir/run.sh"
+  c=$?
+  for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
+    if [ -r "$f" ]; then echo "mf-ci: peak memory $(( $(cat "$f") / 1048576 )) MiB ($f)"; break; fi
+  done
+  exit "$c"
+} 2>&1 | curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log"
 code=${PIPESTATUS[0]}
 # The job's build output stays on the node's disk with the run's files: ~5 GB
 # a Rust job. Drop it, passed or failed, before saying the job ended (the box
@@ -586,6 +594,10 @@ mod tests {
         assert!(log.contains("job box run_01testchild"), "{log}");
         assert!(log.contains("from the checkout"), "{log}");
         assert!(log.contains("to-stderr"), "{log}");
+        // The box's peak memory follows the job's output, where the box exposes it (mf-dzc).
+        if std::fs::read_to_string("/sys/fs/cgroup/memory.peak").is_ok() {
+            assert!(log.contains("mf-ci: peak memory ") && log.contains(" MiB"), "{log}");
+        }
     }
 
     #[test]
