@@ -74,13 +74,33 @@ if [ -z "${MF_DEPLOY_FORCE:-}" ]; then
   fi
 fi
 
+# The run serving mf now: the holder of its zone's live public name. Stopping mf-wicket's
+# `wicket run` doesn't end the box (wicket's reconciler keeps a program's run going without its
+# supervisor), and a second mf can't start while it runs (zone anti-affinity): so stop the run
+# itself, then start the new one, and count it up only once another run holds the name.
+zone=$(sed -n '/^zone:/,/^[a-z]/s/^  name: *//p' "$new/mf.yaml" | head -1)
+[ -n "$zone" ] || { echo "deploy: no zone.name in $new/mf.yaml" >&2; exit 1; }
+serving() {
+  sg wicket-operators -c "wicket names list --json" 2>/dev/null \
+    | jq -r --arg z "$zone" '[.[] | select(.kind == "public" and .status == "live" and .owner.zone == $z) | .owner.holder // empty] | first // empty'
+}
+old_run=$(serving)
+
 prev=$(readlink "$SHARE/current" 2>/dev/null || true)
 ln -sfn "$new" "$SHARE/current.new" && mv -T "$SHARE/current.new" "$SHARE/current"
+if [ -n "$old_run" ]; then
+  sg wicket-operators -c "wicket stop $old_run" >/dev/null 2>&1 \
+    || echo "deploy: wicket stop $old_run failed; restarting anyway" >&2
+fi
 systemctl --user restart mf-wicket
 
 healthy() {
-  for _ in $(seq 1 60); do
-    curl -fs ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} "$MF_URL/healthz" >/dev/null && return 0
+  for _ in $(seq 1 90); do
+    now=$(serving)
+    if [ -n "$now" ] && [ "$now" != "$old_run" ] \
+      && curl -fs ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} "$MF_URL/healthz" >/dev/null; then
+      return 0
+    fi
     sleep 2
   done
   return 1
@@ -91,6 +111,8 @@ if healthy; then
 elif [ -n "$prev" ]; then
   echo "deploy: mf did not come back on $sha; switching back to $prev" >&2
   ln -sfn "$prev" "$SHARE/current.new" && mv -T "$SHARE/current.new" "$SHARE/current"
+  bad=$(serving)
+  [ -z "$bad" ] || sg wicket-operators -c "wicket stop $bad" >/dev/null 2>&1 || true
   systemctl --user restart mf-wicket
   exit 1
 else
