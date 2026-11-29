@@ -520,6 +520,48 @@ fn review_requests_need_green_ci() {
 }
 
 #[test]
+fn a_reader_token_is_refused_every_write_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    // A token kept as role = "reader" (older users.toml, or --role reader) is read-only (mf-gah.1).
+    let reader = token(&root, "nodes", "reader");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "w"]));
+    ok(&mf(&s, &reader, &["-R", "w", "queue"]));
+    let call = |method: &str, path: &str| -> String {
+        let o = Command::new("curl")
+            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, "-H", &format!("Authorization: Bearer {reader}"), "-H", "content-type: application/json", "--data", "{}"])
+            .arg(format!("{}{path}", s.url))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    for (m, p) in [
+        ("POST", "/api/repos"),
+        ("POST", "/api/repos/import"),
+        ("POST", "/api/repos/w/approve"),
+        ("POST", "/api/repos/w/ci/run"),
+        ("POST", "/api/repos/w/merge"),
+        ("POST", "/api/repos/w/merge-queue"),
+        ("POST", "/api/repos/w/request"),
+        ("POST", "/api/repos/w/review"),
+        ("POST", "/api/repos/w/tags"),
+        ("POST", "/api/tokens"),
+        ("POST", "/api/ci/drain"),
+        ("DELETE", "/api/tokens/0123456789ab"),
+        ("DELETE", "/api/repos/w/packages/p/v1"),
+        ("PUT", "/api/repos/w/packages/p/v1/f.tar.gz"),
+        ("POST", "/git/w.git/git-receive-pack"),
+        ("GET", "/git/w.git/info/refs?service=git-receive-pack"),
+    ] {
+        assert_eq!(call(m, p), "403", "{m} {p}");
+    }
+    // Reads still work.
+    assert_eq!(call("GET", "/api/whoami"), "200");
+}
+
+#[test]
 fn a_read_only_token_fetches_and_reads_and_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

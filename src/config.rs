@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub enum Role {
     Owner,
     Agent,
-    /// A label only, like the others (mf-8n4): a token that must only read is `read_only`.
+    /// Reads only (mf-gah.1): a token kept as a reader is read-only, as `read_only` makes any.
     Reader,
 }
 
@@ -185,7 +185,7 @@ impl Users {
         if t.expired_at(now) {
             return Lookup::Expired(t.expires.clone().unwrap_or_default());
         }
-        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), expires: t.expires.clone(), read_only: t.read_only })
+        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), expires: t.expires.clone(), read_only: t.read_only || t.role == Role::Reader })
     }
 }
 
