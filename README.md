@@ -48,6 +48,7 @@ mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
 mf merge mf-7b2                            # every open branch of an issue or epic, a stack ancestors first
+mf merge --queue agent/a agent/b           # the merge queue: in turn, each rebased onto main on the server if it moved, CI rerun, then fast-forwarded
 mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
 
 # the agent reads the newest review, even after pushing fixes:
@@ -221,8 +222,7 @@ and the file holding the secret; signed with SigV4), and keeps the newest `keep`
 ## Not yet
 
 The bubblewrap CI sandbox runs as your own user and still sees `/etc`, so it isn't
-strong isolation (`sandbox = "wicket"` is). There is no web UI, no policy file, no merge queue and no
-notifications.
+strong isolation (`sandbox = "wicket"` is). There is no web UI, no policy file and no notifications.
 
 ## Notifications
 
