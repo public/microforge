@@ -177,7 +177,7 @@ fn the_gate_holds_end_to_end() {
     let remote = format!("{}/git/demo.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
     ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
     std::fs::write(work.join("README"), "hello\n").unwrap();
-    let hidden = if s.sandboxed { format!("test ! -e {}\n", root.join("users.toml").display()) } else { String::new() };
+    let hidden = if s.sandboxed { format!("test ! -e {}\n", root.join("mf.db").display()) } else { String::new() };
     write_ci(&work, &format!("test -f README\n{hidden}echo ci-ran-ok"));
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-demo"]));
     ok(&git(&work, &["add", "-A"]));
@@ -292,7 +292,7 @@ fn ci_in_wicket_boxes() {
     // The job sees its checkout and env, and neither the forge nor its data root.
     let port = s.url.rsplit(':').next().unwrap().to_string();
     std::fs::write(work.join("README"), "hello\n").unwrap();
-    let users = root.join("users.toml");
+    let users = root.join("mf.db");
     write_ci(
         &work,
         &format!(
@@ -381,7 +381,7 @@ fn backup_and_restore_keep_the_gate_state() {
     // are restored from the data root itself.
     let rsync = Command::new("rsync").arg("--version").output().is_ok_and(|o| o.status.success());
     let mut backup = Command::new("sh");
-    backup.arg(scripts.join("backup.sh")).current_dir(tmp.path()).env("MF_ROOT", &root).env("MF_BACKUP_DIR", &backups);
+    backup.arg(scripts.join("backup.sh")).current_dir(tmp.path()).env("MF_ROOT", &root).env("MF", MF).env("MF_BACKUP_DIR", &backups);
     if rsync {
         backup.env("MF_BACKUP_DEST", &dest);
     } else {
@@ -1778,8 +1778,8 @@ fn tokens_limited_to_repos_expire_and_can_be_revoked() {
     // The list shows ids, never tokens; revoking one ends it at once.
     let list = json(&Command::new(MF).args(["--json", "token", "list", "--root"]).arg(&root).output().unwrap());
     let row = list.as_array().unwrap().iter().find(|t| t["repos"] == serde_json::json!(["a"])).unwrap().clone();
-    let raw = std::fs::read_to_string(root.join("users.toml")).unwrap();
-    assert!(!list.to_string().contains(&scoped) && !raw.contains(&scoped));
+    let raw = std::fs::read(root.join("mf.db")).unwrap();
+    assert!(!list.to_string().contains(&scoped) && !raw.windows(scoped.len()).any(|w| w == scoped.as_bytes()));
     ok(&Command::new(MF).args(["token", "revoke", row["id"].as_str().unwrap(), "--root"]).arg(&root).output().unwrap());
     refused_says(&mf(&s, &scoped, &["whoami"]), "a valid token is required");
     let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
@@ -1787,14 +1787,11 @@ fn tokens_limited_to_repos_expire_and_can_be_revoked() {
 
     // An expired token is told so.
     let late = ok(&add(&["--user", "alex", "--role", "agent", "--expires", "1h"])).trim().to_string();
-    let users = std::fs::read_to_string(root.join("users.toml")).unwrap();
-    let mut doc: toml::Value = toml::from_str(&users).unwrap();
-    for t in doc["token"].as_array_mut().unwrap() {
-        if t.get("expires").is_some() {
-            t.as_table_mut().unwrap().insert("expires".into(), toml::Value::String("2001-01-01T00:00:00Z".into()));
-        }
-    }
-    std::fs::write(root.join("users.toml"), toml::to_string(&doc).unwrap()).unwrap();
+    // Its expiry moved into the past, in the server's database (mf.db, mf-chb.1).
+    let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute("UPDATE tokens SET expires = '2001-01-01T00:00:00Z' WHERE expires IS NOT NULL", []).unwrap();
+    drop(db);
     refused_says(&mf(&s, &late, &["whoami"]), "expired");
     ok(&mf(&s, &owner, &["whoami"]));
 }

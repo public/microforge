@@ -14,6 +14,7 @@ mod release;
 mod repoconf;
 mod s3;
 mod serve_lock;
+mod store;
 mod server;
 mod tls;
 mod token_api;
@@ -138,6 +139,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: BackupCmd,
     },
+    /// The server's own database (mf.db: tokens), on the server's machine (mf-chb.1).
+    Db {
+        #[command(subcommand)]
+        cmd: DbCmd,
+    },
     /// The server's config file (mf.toml).
     Config {
         #[command(subcommand)]
@@ -239,6 +245,17 @@ enum Cmd {
     Hook {
         #[command(subcommand)]
         cmd: HookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DbCmd {
+    /// Write a consistent copy of mf.db to OUT (which must not exist) while the server runs:
+    /// what backup.sh puts in the tarball.
+    Snapshot {
+        out: PathBuf,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
     },
 }
 
@@ -507,6 +524,10 @@ fn run(cli: Cli) -> Result<i32> {
                 tls::serve(&tl, tls::config(&c, &k)?, backend)?;
             }
             server::serve(forge, &listen)?;
+        }
+        Cmd::Db { cmd: DbCmd::Snapshot { out, root } } => {
+            let root = default_root(root.clone())?;
+            store::snapshot(&root.dir, out)?;
         }
         Cmd::Backup { cmd: BackupCmd::Now { root, config } } => {
             let mut root = default_root(root.clone())?;

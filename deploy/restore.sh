@@ -33,9 +33,10 @@ for e in "$src"/repos/*.empty; do
   git init -q --bare -b main "$root/repos/$repo.git"
   "$MF" hook install "$root/repos/$repo.git"
 done
-for f in users.toml mf.toml ci.toml audit.jsonl; do
+for f in users.toml mf.toml ci.toml audit.jsonl mf.db; do
   [ -e "$src/$f" ] && cp "$src/$f" "$root/$f"
 done
+[ ! -e "$root/mf.db" ] || chmod 600 "$root/mf.db"
 [ -d "$src/logs" ] && cp -r "$src/logs/." "$root/logs/"
 if [ -n "$packages" ]; then
   mkdir -p "$root/packages"

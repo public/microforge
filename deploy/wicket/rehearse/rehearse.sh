@@ -29,7 +29,7 @@ if [ -f "$R/audit.jsonl" ]; then
   if ./mf audit verify --file "$R/audit.jsonl" >a.out 2>&1; then pass "token log ($(tail -1 a.out))"; else fail "token log"; tail -3 a.out; fi
 fi
 nt=$(./mf token list --root "$R" 2>/dev/null | grep -c . || true)
-[ "$nt" -gt 0 ] && pass "tokens: users.toml lists $nt line(s)" || fail "tokens: none listed"
+[ "$nt" -gt 0 ] && pass "tokens: mf.db lists $nt line(s)" || fail "tokens: none listed"
 np=$(find "$R/packages" -type f | wc -l); nf=$(find f/packages -type f | wc -l)
 [ "$np" = "$nf" ] && [ "$np" -gt 0 ] && pass "packages: $np file(s) restored" || fail "packages: $np restored of $nf"
 # Serve the restored root and clone each repo over HTTP at main.

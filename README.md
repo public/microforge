@@ -104,7 +104,9 @@ embedded `metadata.json` (skip-worktree) and it syncs through `refs/dolt/data` a
 
 ## Credentials
 
-Every token may do everything but move main (mf-8n4), unless it is read-only: `mf token add
+Tokens live in the server's SQLite database, `MF_ROOT/mf.db` (mf-chb.1; an older `users.toml`
+is imported once on first start and then ignored). Every token may do everything but move main
+(mf-8n4), unless it is read-only: `mf token add
 --agent wicket-follow --repos wicket --expires 90d --read-only` mints one that may GET, HEAD and
 git fetch, and nothing that writes (push, merge, CI runs, reviews, publishing, minting). It is
 for a credential held outside the forge's own user, such as an installation pulling builds. A
@@ -124,8 +126,8 @@ git config --global credential.http://127.0.0.1:8470.helper \
 
 ## The rules
 
-- Every token may do everything: there are no roles (a token's `role` in `users.toml` is an old
-  label, ignored). No token can push `main`, tags or `refs/notes/*`: `main` moves only through
+- Every token may do everything but a read-only one: there are no roles (a token's `role` is an old
+  label, except `reader`, which is read-only, mf-gah.1). No token can push `main`, tags or `refs/notes/*`: `main` moves only through
   `mf merge`.
 - A token made with `--repos` reaches only those repos, by git and the API. Agent tokens expire after
   30 days unless `--expires` says otherwise (`12h`, `90d`, an RFC 3339 time, `never`); a token with
@@ -231,8 +233,9 @@ To run mf as a wicket program instead (a box, its data on a kept volume), see
 
 `deploy/backup.sh` writes one tarball per run to `~/.microforge-backups`
 (newest 14 kept): a git bundle per repo with every ref (branches, CI and
-review notes, Beads' `refs/dolt`), plus `users.toml`, `mf.toml` and the CI
-logs. With `MF_BACKUP_DEST=user@host:dir` it also rsyncs each one off the
+review notes, Beads' `refs/dolt`), plus a consistent copy of `mf.db` (tokens; `mf db
+snapshot`, so `MF` must name the mf binary, which mf serve sets for its own backups), `mf.toml`
+and the CI logs. With `MF_BACKUP_DEST=user@host:dir` it also rsyncs each one off the
 box, and packages (whose files never change) to `MF_BACKUP_DEST/packages/`
 incrementally rather than in every tarball. `deploy/mf-backup.timer` runs it
 nightly; `deploy/restore.sh <tarball> <new-root> [<packages-dir>]` rebuilds a

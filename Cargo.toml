@@ -23,6 +23,7 @@ ureq = { version = "2", features = ["json"] }
 # Already in the tree through ureq; serves --tls-listen (src/tls.rs).
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [dev-dependencies]
 

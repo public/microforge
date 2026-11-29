@@ -302,9 +302,6 @@ impl Root {
         Ok(())
     }
 
-    pub fn users_path(&self) -> PathBuf {
-        self.dir.join("users.toml")
-    }
     /// The token changes' audit log (a repo's own is in its refs/mf/audit).
     pub fn audit_path(&self) -> PathBuf {
         self.dir.join("audit.jsonl")
@@ -329,19 +326,15 @@ impl Root {
         Ok(self.repos_dir().join(format!("{name}.git")))
     }
 
-    /// Read on every request, so token changes apply without a restart.
+    /// Read on every request, so token changes apply without a restart. From mf.db (mf-chb.1);
+    /// a users.toml there is imported once on the first open.
     pub fn users(&self) -> Result<Users> {
-        let p = self.users_path();
-        if !p.exists() {
-            return Ok(Users::default());
-        }
-        let s = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-        toml::from_str(&s).with_context(|| format!("parsing {}", p.display()))
+        let c = crate::store::open(&self.dir)?;
+        Ok(Users { tokens: crate::store::tokens(&c)? })
     }
 
     /// Mint a token, store only its hash, and return the token itself once.
     pub fn add_token(&self, user: &str, role: Role, opts: &NewToken) -> Result<String> {
-        let _held = TOKENS.lock().unwrap_or_else(|e| e.into_inner());
         let agent = opts.agent.as_deref();
         let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
         if !name_ok(user) {
@@ -362,8 +355,8 @@ impl Root {
         let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
         let token = format!("mf_{}", hex::encode(bytes));
-        let mut users = self.users()?;
-        users.tokens.push(TokenEntry {
+        let c = crate::store::open(&self.dir)?;
+        crate::store::add(&c, &TokenEntry {
             user: user.to_string(),
             role,
             agent: agent.map(str::to_string),
@@ -372,51 +365,22 @@ impl Root {
             sha256: hash_token(&token),
             created: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             read_only: opts.read_only,
-        });
-        write_private(&self.users_path(), &toml::to_string(&users)?)?;
+        })?;
         Ok(token)
     }
 
     /// Remove the one token whose id starts with `prefix` (at least 8 hex
     /// digits), and return it.
     pub fn revoke_token(&self, prefix: &str) -> Result<TokenEntry> {
-        let _held = TOKENS.lock().unwrap_or_else(|e| e.into_inner());
         if prefix.len() < 8 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("a token id is at least 8 hex digits (mf token list shows them)");
         }
         let prefix = prefix.to_ascii_lowercase();
-        let mut users = self.users()?;
-        let hits: Vec<usize> = users.tokens.iter().enumerate().filter(|(_, t)| t.sha256.starts_with(&prefix)).map(|(i, _)| i).collect();
-        let i = match hits[..] {
-            [i] => i,
-            [] => bail!("no token {prefix}"),
-            _ => bail!("{prefix} matches {} tokens: give more digits", hits.len()),
-        };
-        let gone = users.tokens.remove(i);
-        write_private(&self.users_path(), &toml::to_string(&users)?)?;
-        Ok(gone)
+        let mut c = crate::store::open(&self.dir)?;
+        crate::store::revoke(&mut c, &prefix)
     }
 }
 
-/// users.toml is read, changed and written whole: one change at a time in this process
-/// (the API can mint two at once).
-static TOKENS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn write_private(path: &Path, contents: &str) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("toml.tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(contents.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
 
 pub fn valid_repo_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
@@ -481,8 +445,8 @@ mod tests {
         let c = users.lookup(&claude).unwrap();
         assert_eq!((c.actor(), c.on_behalf_of()), ("claude".into(), Some("alex".into())));
         assert!(users.lookup("mf_nope").is_none());
-        let raw = std::fs::read_to_string(root.users_path()).unwrap();
-        assert!(!raw.contains(&owner), "token must not be stored in clear");
+        let raw = std::fs::read(root.dir.join(crate::store::FILE)).unwrap();
+        assert!(!raw.windows(owner.len()).any(|w| w == owner.as_bytes()), "token must not be stored in clear");
     }
 
     #[test]

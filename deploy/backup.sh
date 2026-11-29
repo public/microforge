@@ -1,6 +1,6 @@
 #!/bin/sh
 # Back up MF_ROOT: one git bundle per repo (every ref: branches, CI and review
-# notes, Beads' refs/dolt, the audit log), plus users.toml, mf.toml (ci.toml on older roots), the token
+# notes, Beads' refs/dolt, the audit log), plus mf.db (tokens), mf.toml (ci.toml on older roots), the token
 # audit log and the CI logs, in one
 # dated tarball. Keeps the newest $MF_BACKUP_KEEP locally and copies each new
 # one off the box with rsync when MF_BACKUP_DEST (user@host:dir) is set.
@@ -32,6 +32,11 @@ done
 for f in users.toml mf.toml ci.toml audit.jsonl; do
   [ -e "$ROOT/$f" ] && cp "$ROOT/$f" "$tmp/$name/"
 done
+# The server's database (tokens, mf-chb.1): a consistent copy, made by mf while it runs. MF is
+# the mf binary (mf serve sets it for its own backups).
+if [ -e "$ROOT/mf.db" ]; then
+  "${MF:?set MF to the mf binary: mf.db needs mf db snapshot}" db snapshot --root "$ROOT" "$tmp/$name/mf.db"
+fi
 [ -d "$ROOT/logs" ] && cp -r "$ROOT/logs" "$tmp/$name/logs"
 
 # MF_BACKUP_FORMAT gzip or zstd; unset: zstd where it's installed, else gzip (a wicket box's image

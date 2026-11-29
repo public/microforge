@@ -52,6 +52,8 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
     let out = Command::new("sh")
         .arg(&c.script)
         .env("MF_ROOT", &root.dir)
+        // backup.sh snapshots mf.db with this same binary (mf db snapshot).
+        .env("MF", std::env::current_exe().context("finding mf's own path")?)
         .env("MF_BACKUP_DIR", &c.dir)
         .env("MF_BACKUP_KEEP", c.keep_local.to_string())
         .env_remove("MF_BACKUP_DEST")

@@ -24,7 +24,7 @@
 One `mf` binary, one data root (`MF_ROOT`), no web UI:
 
 - `mf serve` — git smart-HTTP via `git http-backend`, token auth, a small JSON API.
-- `users.toml` — tokens (stored hashed) → person + role (`owner` | `agent`).
+- `mf.db` — the server's bookkeeping in SQLite (mf-chb.1): tokens (stored hashed) → person, agent, repos, expiry, read-only. A `users.toml` is imported once on first open, then ignored (left for a rollback).
 - `update` hook — agents may push only `agent/*`; no token push may touch
   `main`, tags or `refs/notes/*`.
 - CI — `post-receive` queues the pushed SHA; a worker outside the jobs runs
