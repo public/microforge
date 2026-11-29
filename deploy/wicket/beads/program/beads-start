@@ -57,7 +57,7 @@ call() {
 }
 echo "beads-start: expose 3306: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"expose","arguments":{"port":3306}}}')" >&2
 if [ "$public" = yes ]; then
-  echo "beads-start: public name beads: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"beads","port":3306,"scope":"standing","service":"mysql","reason":"Beads: the shared issue database for microforge"}}}')" >&2
+  echo "beads-start: public name beads: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"beads","port":3306,"scope":"standing","service":"mysql","speaks_first":"server","reason":"Beads: the shared issue database for microforge"}}}')" >&2
 fi
 # Back to mf every 10 minutes, while the server runs.
 ( while sleep 600; do
