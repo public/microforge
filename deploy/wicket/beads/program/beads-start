@@ -84,7 +84,7 @@ if [ -x "$bd" ]; then
   printf '[127.0.0.1:3306]\npassword = %s\n' "$pw" > "$HOME/.config/beads/credentials"
   umask 022
   for db in $dbs; do
-    mkdir -p "$D/.bd/$db/.beads"
+    mkdir -p "$D/.bd/$db/.beads" && chmod 700 "$D/.bd/$db/.beads"
     printf '{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_server_host":"127.0.0.1","dolt_server_port":3306,"dolt_server_user":"beads","dolt_database":"%s"}\n' "$db" > "$D/.bd/$db/.beads/metadata.json"
   done
 else
