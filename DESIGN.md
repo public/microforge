@@ -49,3 +49,32 @@ One `mf` binary, one data root (`MF_ROOT`), no web UI:
 
 Not in the micro version: web UI, passkeys, policy files, Beads integration
 inside `mf` beyond `mf prime`.
+
+## What one process may still assume (mf-chb.7)
+
+mf runs as one `mf serve` per data root: `serve.lock` (a heartbeat file) refuses a second, and
+the holder is the *leader*. The state that can be shared lives in git (refs, notes by
+compare-and-swap) and `mf.db` (SQLite: tokens, the spool, counters, the merge queue, pins). What
+is still process-local, and why it's safe while there is one process:
+
+| Where | What | Why it holds with one process | The seam if there are more |
+|---|---|---|---|
+| `serve_lock.rs` `LEADER` | whether this process leads the root | only the lock's holder sets it | a lease row in the database (mf-chb.5's `is_leader()`) |
+| `merge_queue.rs` `FILE` | serialises queue steps and adds | only the leader steps; adds are one transaction each | the queue's rows, claimed by transaction |
+| `ci.rs` `PERMITS` | this process's job slots (`[ci] jobs`) | a per-process cap | per-worker caps, with a worker id (mf-chb.3) |
+| `ci.rs` `IN_FLIGHT` | runs this process is running, for "running" vs "queued" | one process runs every job | claims naming their worker (mf-chb.3) |
+| `ci.rs` `DRAINING` | whether this server starts new runs | one server to drain | a drain row in the database |
+| `ci.rs` `ME` | this process's id for spool claims | per process by design | already per process |
+| `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |
+| `ci_spawn.rs` `ENDED` | ends of child boxes this process started | per process by design | per worker |
+| `http.rs` `RT` | the HTTP runtime | per process by design | none needed |
+| `client.rs` `PROXIED`, `DIRECT` | the CLI's HTTP agents | the client, not the server | none needed |
+| `forge.rs` `Forge::write` | read-check-write sequences on refs | one server writes; main moves by compare-and-swap | compare-and-swap everywhere (notes already are, mf-chb.2) |
+
+Also local to the data root's disk: CI logs and `$MF_OUT` (`logs/`), packages (`packages/`),
+the backup stamp. A second process would need them on shared storage (object storage, mf-chb.8's
+store interface for the rest).
+
+A test (`serve_lock::tests::every_process_wide_static_is_listed_in_design`) fails on any new
+process-wide `static` holding a `Mutex`, `OnceLock`, `RwLock`, `Condvar` or atomic in mf's own
+code that this table doesn't name: add it here, with why it's safe, or keep the state elsewhere.

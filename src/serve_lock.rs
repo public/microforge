@@ -158,6 +158,48 @@ mod tests {
         }
     }
 
+    /// Every process-wide static that holds state in mf's own code (outside tests) is in
+    /// DESIGN.md's table of what one process may assume, with why (mf-chb.7).
+    #[test]
+    fn every_process_wide_static_is_listed_in_design() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let design = std::fs::read_to_string(root.join("DESIGN.md")).unwrap();
+        let mut found = vec![];
+        for e in std::fs::read_dir(root.join("src")).unwrap().flatten() {
+            let file = e.file_name().to_string_lossy().to_string();
+            if !file.ends_with(".rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(e.path()).unwrap();
+            // Skip test modules: from `#[cfg(test)]` before a `mod` to its closing brace.
+            let (mut in_test, mut prev_cfg) = (false, false);
+            for line in text.lines() {
+                if in_test {
+                    in_test = line != "}";
+                    continue;
+                }
+                if prev_cfg && line.starts_with("mod ") {
+                    in_test = true;
+                    continue;
+                }
+                prev_cfg = line.starts_with("#[cfg(test)]");
+                let l = line.trim_start();
+                let Some(rest) = l.strip_prefix("static ").or_else(|| l.strip_prefix("pub static ")).or_else(|| l.strip_prefix("pub(crate) static ")) else { continue };
+                let Some((name, ty)) = rest.split_once(':') else { continue };
+                if ["Mutex", "OnceLock", "RwLock", "Condvar", "Atomic", "LazyLock"].iter().any(|t| ty.contains(t)) {
+                    found.push((file.clone(), name.trim().to_string()));
+                }
+            }
+        }
+        assert!(found.len() >= 10, "the scan found too little: {found:?}");
+        let unlisted: Vec<String> = found
+            .iter()
+            .filter(|(f, n)| !design.lines().any(|l| l.starts_with('|') && l.contains(&format!("`{f}`")) && l.contains(&format!("`{n}`"))))
+            .map(|(f, n)| format!("{f} {n}"))
+            .collect();
+        assert!(unlisted.is_empty(), "process-wide state DESIGN.md's one-process table doesn't name: {unlisted:?}");
+    }
+
     #[test]
     fn a_fresh_root_is_taken_at_once() {
         let d = tempfile::tempdir().unwrap();
