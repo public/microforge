@@ -29,7 +29,7 @@ fi
 
 mkdir -p "$SHARE"
 new=$SHARE/$main
-rm -rf "$new"
+rm -rf "$new" "$new.src"   # a killed run leaves its clone: git clone refuses an existing directory
 git -c credential.helper="$helper" clone -q --branch main "$MF_URL/git/$REPO.git" "$new.src"
 trap 'rm -rf "$new.src"' EXIT
 sha=$(git -C "$new.src" rev-parse HEAD)
