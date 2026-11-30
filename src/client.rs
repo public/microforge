@@ -436,6 +436,18 @@ impl Client {
                     j["summary"].as_str().map(|x| format!(" — {x}")).unwrap_or_default(),
                     j["run"].as_u64().map(|r| format!(" [run {r}]")).unwrap_or_default()
                 ));
+                // A job that failed lists its steps: which failed, and what never ran.
+                if j["status"] == "fail" {
+                    for (i, st) in j["steps"].as_array().into_iter().flatten().enumerate() {
+                        s.push_str(&format!(
+                            "\n      {:<8} step {}: {}{}",
+                            st["status"].as_str().unwrap_or("?"),
+                            i + 1,
+                            st["name"].as_str().unwrap_or("?"),
+                            st["duration_s"].as_u64().map(|d| format!(" ({d}s)")).unwrap_or_default()
+                        ));
+                    }
+                }
             }
             s
         });

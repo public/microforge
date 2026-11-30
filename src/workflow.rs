@@ -298,14 +298,17 @@ pub fn script(job: &PlannedJob) -> String {
         s.push_str(&format!("export {k}={}\n", q(v)));
     }
     for (i, step) in job.steps.iter().enumerate() {
-        s.push_str(&format!("echo {}\n", q(&format!("::: step {}: {}", i + 1, step.name))));
-        s.push_str("(\n");
+        let n = i + 1;
+        s.push_str(&format!("echo {}\n", q(&format!("::: step {n}: {}", step.name))));
+        // Each step's end, for the worker to read back (mf-pvx.4): `::: step N: exit C after Ss`.
+        s.push_str("t0=$SECONDS; c=0\n(\n");
         s.push_str(&format!("  cd \"$MF_WORK\"/{}\n", q(step.working_directory.as_deref().unwrap_or("."))));
         for (k, v) in &step.env {
             s.push_str(&format!("  export {k}={}\n", q(v)));
         }
         s.push_str(&format!("  bash -eo pipefail -c {}\n", q(&step.run)));
-        s.push_str(")\n");
+        s.push_str(") || c=$?\n");
+        s.push_str(&format!("echo \"::: step {n}: exit $c after $((SECONDS - t0))s\"\n[ \"$c\" = 0 ] || exit \"$c\"\n"));
     }
     s
 }

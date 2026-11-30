@@ -753,6 +753,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         .and_then(|n| n.jobs.iter().find(|r| r.job == j.id))
                         .map_or(1, |r| r.attempt.unwrap_or(1) + 1),
                 ),
+                steps: vec![],
             },
         })
         .collect();
@@ -832,8 +833,18 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         };
                         // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
                         // words for a timeout, a box failure or an error win.
+                        let steps = step_results(&log, pj);
+                        // A failed job without its own summary says which step failed.
+                        // (One step is the job: "exit N" says it all.)
+                        let failed_step = steps.iter().position(|s| s.status == "fail").filter(|_| steps.len() > 1).map(|i| {
+                            let n = i + 1;
+                            match steps[i].name == format!("step {n}") {
+                                true => format!("step {n} failed: {summary}"),
+                                false => format!("step {n} ({}) failed: {summary}", steps[i].name),
+                            }
+                        });
                         let summary = match (status, summary.starts_with("exit ")) {
-                            ("pass" | "fail", true) => job_summary(&log).unwrap_or(summary),
+                            ("pass" | "fail", true) => job_summary(&log).or(failed_step).unwrap_or(summary),
                             _ => summary,
                         };
                         // Its annotations (mf-pvx.2), checked, on the commit; what was wrong, in its log.
@@ -854,6 +865,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         let mut n = note_m.lock().unwrap();
                         n.jobs[i].status = status.into();
                         n.jobs[i].summary = Some(summary);
+                        n.jobs[i].steps = steps;
                         n.jobs[i].duration_s = Some(jt.elapsed().as_secs());
                         write_m(&n).ok();
                         done_tx.send(i).ok();
@@ -1196,6 +1208,39 @@ pub fn one_line(md: &str) -> Option<String> {
         Some((i, _)) => format!("{}…", &out[..i]),
         None => out,
     })
+}
+
+/// Each planned step's outcome, from the markers the job's script wrote to its log (mf-pvx.4):
+/// a step that ended says its exit; one that started and never ended failed (killed, timed
+/// out); one that never started was skipped. The markers come from the job's own output, so
+/// they inform; the job's status still comes from its exit.
+pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::forge::StepResult> {
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    let mut started = vec![false; job.steps.len()];
+    let mut ended: Vec<Option<(i32, u64)>> = vec![None; job.steps.len()];
+    for line in log.lines() {
+        let Some(rest) = line.strip_prefix("::: step ") else { continue };
+        let Some((n, tail)) = rest.split_once(": ") else { continue };
+        let Some(i) = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|i| *i < job.steps.len()) else { continue };
+        let end = tail.strip_prefix("exit ").and_then(|t| t.split_once(" after ")).and_then(|(c, d)| Some((c.parse().ok()?, d.strip_suffix('s')?.parse().ok()?)));
+        match end {
+            Some(e) => ended[i] = Some(e),
+            None => started[i] = true,
+        }
+    }
+    job.steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let (status, duration_s) = match (ended[i], started[i]) {
+                (Some((0, d)), _) => ("pass", Some(d)),
+                (Some((_, d)), _) => ("fail", Some(d)),
+                (None, true) => ("fail", None),
+                (None, false) => ("skipped", None),
+            };
+            crate::forge::StepResult { name: s.name.clone(), status: status.into(), duration_s }
+        })
+        .collect()
 }
 
 /// Where mf records main as it was before a commit was merged onto it (mf-spl.6).
@@ -1849,7 +1894,8 @@ mod tests {
     fn recovery_leaves_a_live_workers_directories_and_runs_alone() {
         let t = tempfile::tempdir().unwrap();
         let work = t.path().join("work");
-        let since = chrono::Utc::now();
+        // A little back: a file's time can be coarser than the clock's.
+        let since = chrono::Utc::now() - chrono::Duration::seconds(10);
         let mk = |name: &str| std::fs::create_dir_all(work.join(name)).unwrap();
         // This worker's, a live peer's, a gone worker's (all newer than this server), and an
         // older mf's unnamed one, older than this server.

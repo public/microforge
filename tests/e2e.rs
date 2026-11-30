@@ -276,6 +276,32 @@ fn a_jobs_mf_out_reaches_the_worker_without_its_links() {
 }
 
 #[test]
+fn a_failed_job_names_its_failed_step_and_the_steps_after_it_are_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "steps"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/steps.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  t:\n    steps:\n      - name: fmt\n        run: 'true'\n      - name: test\n        run: exit 3\n      - name: build\n        run: 'true'\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-11-steps"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "steps"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-11-steps"]));
+    let ci = json(&mf(&s, &owner, &["-R", "steps", "ci", "wait", "agent/mf-11-steps", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "fail", "{ci}");
+    let j = &ci["ci"]["jobs"][0];
+    assert_eq!(j["summary"], "step 2 (test) failed: exit 3", "{j}");
+    let st: Vec<(&str, &str)> = j["steps"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap(), x["status"].as_str().unwrap())).collect();
+    assert_eq!(st, [("fmt", "pass"), ("test", "fail"), ("build", "skipped")]);
+    let out = String::from_utf8(mf(&s, &owner, &["-R", "steps", "ci", "status", "agent/mf-11-steps"]).stdout).unwrap();
+    assert!(out.contains("fail     step 2: test") && out.contains("skipped  step 3: build"), "{out}");
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

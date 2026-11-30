@@ -63,6 +63,18 @@ pub struct JobResult {
     /// This job's attempt at this commit, 1 the first time (mf-22u: a signed release's claims).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<u32>,
+    /// Each step's outcome, in order (mf-pvx.4): from the markers the job's script logs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepResult>,
+}
+
+/// One step of a job: its name, pass | fail | skipped, and how long it took.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StepResult {
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<u64>,
 }
 
 /// One review of one commit. A commit's note holds a list of these.
