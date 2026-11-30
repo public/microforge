@@ -160,7 +160,7 @@ impl Forge {
         let _g = self.write.lock().unwrap();
         // Every process on the host shares version.json: hold its lock across the read and write.
         let lockf = self.packages_dir(repo)?.join(".lock");
-        let info = crate::store::with_file_lock(&lockf, || Ok(self.record_upload(p, &dir, package, version, file, info, tmp)))
+        let info = crate::store::with_file_lock(&lockf, || Ok(self.record_upload(p, repo, &dir, package, version, file, info, tmp)))
             .map_err(Error::Internal)??;
         let details = serde_json::json!({ "package": package, "version": version, "file": file, "size": info.size, "sha256": info.sha256 });
         self.audit(&self.repo(repo)?, p, "package_upload", details);
@@ -169,9 +169,23 @@ impl Forge {
 
     /// Add an uploaded file to its version's version.json, the file put in place: called with
     /// the packages' lock held.
-    fn record_upload(&self, p: &Principal, dir: &std::path::Path, package: &str, version: &str, file: &str, info: FileInfo, tmp: tempfile::NamedTempFile) -> Result<FileInfo> {
+    #[allow(clippy::too_many_arguments)]
+    fn record_upload(&self, p: &Principal, repo: &str, dir: &std::path::Path, package: &str, version: &str, file: &str, info: FileInfo, tmp: tempfile::NamedTempFile) -> Result<FileInfo> {
         let mut v = match read_version(dir)? {
+            // A version is its creator's (mf-gah.2): no one else adds a file to it, a signed build included.
+            Some(v) if v.created_by != p.actor() => {
+                return Err(Error::Refused(serde_json::json!({
+                    "error": format!("{package} {version} was made by {}: only it adds files to it", v.created_by)
+                })));
+            }
             Some(v) => v,
+            // A package main's workflows publish is CI's: a token can't create a version in it, so
+            // none can take a version (a commit id) before CI's run publishes it.
+            None if p.user != crate::ci::CI_PUBLISHER && crate::ci::ci_packages(&self.repo(repo)?).iter().any(|c| c == package) => {
+                return Err(Error::Refused(serde_json::json!({
+                    "error": format!("{package} is published by CI from main's workflows: only CI creates its versions")
+                })));
+            }
             None => VersionInfo {
                 package: package.into(),
                 version: version.into(),

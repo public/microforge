@@ -562,6 +562,40 @@ fn a_reader_token_is_refused_every_write_route() {
 }
 
 #[test]
+fn a_version_is_its_makers_and_cis_packages_are_cis() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let other = token(&root, "bob", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "pv"]));
+    let f = tmp.path().join("a.tar.gz");
+    std::fs::write(&f, b"a").unwrap();
+    let g = tmp.path().join("b.tar.gz");
+    std::fs::write(&g, b"b").unwrap();
+    // alex makes v1; bob can't add to it, alex can.
+    ok(&mf(&s, &owner, &["-R", "pv", "package", "upload", "builds", "v1", f.to_str().unwrap()]));
+    refused_says(&mf(&s, &other, &["-R", "pv", "package", "upload", "builds", "v1", g.to_str().unwrap()]), "only it adds files");
+    ok(&mf(&s, &owner, &["-R", "pv", "package", "upload", "builds", "v1", g.to_str().unwrap()]));
+    // A package main's workflow publishes is CI's: no token creates a version in it (mf-gah.2).
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/pv.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/build.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: default\n    steps:\n      - run: mkdir -p dist && echo x > dist/x\n    publish:\n      package: pv-main\n      version: ${MF_SHA}\n      files: [dist/x]\n").unwrap();
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-60-ci-pkg"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "publish"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-60-ci-pkg"]));
+    ok(&mf(&s, &owner, &["-R", "pv", "ci", "wait", "agent/mf-60-ci-pkg", "--timeout", "60"]));
+    ok(&mf(&s, &owner, &["-R", "pv", "merge", "agent/mf-60-ci-pkg"]));
+    refused_says(&mf(&s, &owner, &["-R", "pv", "package", "upload", "pv-main", &"f".repeat(40), f.to_str().unwrap()]), "published by CI");
+    // Other packages are as before.
+    ok(&mf(&s, &other, &["-R", "pv", "package", "upload", "bobs", "v1", f.to_str().unwrap()]));
+}
+
+#[test]
 fn a_read_only_token_fetches_and_reads_and_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

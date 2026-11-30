@@ -783,6 +783,22 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
 
 /// The commit's workflow files, `(file stem, text)`, read from git (not a
 /// checkout), sorted by name.
+/// The user CI publishes as: a version in a package main's workflows publish is made only by it.
+pub const CI_PUBLISHER: &str = "mf-ci";
+
+/// The packages main's workflows publish (`publish: package:`), read from main itself, never a
+/// branch (mf-gah.2): their versions are CI's.
+pub fn ci_packages(repo: &Path) -> Vec<String> {
+    let Ok(Some(main)) = git::resolve(repo, MAIN) else { return vec![] };
+    let mut v: Vec<String> = workflow_files(repo, &main)
+        .and_then(|f| workflow::plan(&f, "main"))
+        .map(|p| p.into_iter().filter_map(|j| j.publish.map(|p| p.package)).collect())
+        .unwrap_or_default();
+    v.sort();
+    v.dedup();
+    v
+}
+
 fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
     let listing = Command::new("git")
         .arg("--git-dir")
@@ -956,7 +972,7 @@ fn publish_files(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Pa
     if ctx.forge.package_version(ctx.repo_name, &p.package, &version).is_ok() {
         bail!("publish: {} {version} exists already (versions never change: delete it to publish again)", p.package);
     }
-    let ci = Principal { user: "mf-ci".into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false };
+    let ci = Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false };
     let up = |name: &str, body: &mut dyn std::io::Read| ctx.forge.package_upload(&ci, ctx.repo_name, &p.package, &version, name, body).map_err(|e| anyhow::anyhow!("publish: {name}: {e:?}"));
     let mut sums = vec![];
     for (rel, path) in &files {
