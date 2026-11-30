@@ -763,11 +763,16 @@ impl Client {
         }
     }
 
-    pub fn ci_run(&self, repo: &str, branch: &str) -> Result<()> {
-        let v = self.post(&format!("/api/repos/{}/ci/run", enc(repo)), json!({ "ref": branch }))?;
+    pub fn ci_run(&self, repo: &str, branch: &str, first: bool) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/ci/run", enc(repo)), json!({ "ref": branch, "first": first }))?;
         self.print(&v, |v| {
             let sha = v["sha"].as_str().unwrap_or("");
-            let state = if v["already"] == true { "already queued or running" } else { "CI queued" };
+            let state = match (v["already"] == true, v["first"] == true, first) {
+                (_, true, _) => "CI queued first, ahead of everything waiting",
+                (true, false, true) => "already running (nothing waits to move)",
+                (true, _, _) => "already queued or running",
+                _ => "CI queued",
+            };
             format!("{} at {}: {state} (mf ci wait {branch})", v["ref"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
         });
         Ok(())
@@ -821,8 +826,8 @@ impl Client {
         self.get("/api/ci/drain")
     }
 
-    pub fn merge_queue(&self, repo: &str, branches: &[String]) -> Result<()> {
-        let v = self.post(&format!("/api/repos/{}/merge-queue", enc(repo)), json!({ "refs": branches }))?;
+    pub fn merge_queue(&self, repo: &str, branches: &[String], first: bool) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/merge-queue", enc(repo)), json!({ "refs": branches, "first": first }))?;
         self.print(&v, |v| {
             v["queue"].as_array().into_iter().flatten().map(|q| {
                 let e = &q["entry"];

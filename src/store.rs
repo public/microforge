@@ -57,7 +57,8 @@ pub fn open(root: &Path) -> Result<Connection> {
             pushed_by    TEXT NOT NULL,
             on_behalf_of TEXT,
             added        TEXT NOT NULL,
-            claimed_by   TEXT
+            claimed_by   TEXT,
+            first_at     INTEGER
          );
          CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS mints (user TEXT NOT NULL, at INTEGER NOT NULL);
@@ -73,6 +74,7 @@ pub fn open(root: &Path) -> Result<Connection> {
         )
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "spool", "first_at", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
     import_spool_files(&c, root)?;
     Ok(c)
@@ -212,6 +214,31 @@ pub fn snapshot(root: &Path, out: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::{NewToken, Root};
+
+    #[test]
+    fn a_commit_moved_first_is_claimed_next_then_the_rest_oldest_first() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let job = |repo: &str, sha: &str| Job { repo: repo.into(), git_ref: format!("refs/heads/agent/{sha}"), sha: sha.into(), pushed_by: "x".into(), on_behalf_of: None };
+        for (r, s) in [("wicket", "a1"), ("wicket", "a2"), ("microforge", "b1"), ("wicket", "a3")] {
+            spool_add(&c, &job(r, s)).unwrap();
+        }
+        assert_eq!(spool_first(&c, "microforge", "b1", 1).unwrap(), 1);
+        assert_eq!(spool_first(&c, "wicket", "a3", 2).unwrap(), 1);
+        assert_eq!(spool_first(&c, "wicket", "nope", 3).unwrap(), 0);
+        let order: Vec<String> = spool_waiting(&c).unwrap().into_iter().map(|j| j.sha).collect();
+        assert_eq!(order, ["a3", "b1", "a1", "a2"], "the newest moved first, then the rest oldest first");
+        let (_, next) = spool_claim(&c, "me").unwrap().unwrap();
+        assert_eq!(next.sha, "a3");
+        // A database from before the column gets it on open.
+        let old = tempfile::tempdir().unwrap();
+        let oc = Connection::open(old.path().join(FILE)).unwrap();
+        oc.execute_batch("CREATE TABLE spool (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, pushed_by TEXT NOT NULL, on_behalf_of TEXT, added TEXT NOT NULL, claimed_by TEXT)").unwrap();
+        drop(oc);
+        let c = open(old.path()).unwrap();
+        spool_add(&c, &job("wicket", "z")).unwrap();
+        assert_eq!(spool_first(&c, "wicket", "z", 1).unwrap(), 1);
+    }
 
     #[test]
     fn users_toml_is_imported_once_and_set_aside() {
@@ -481,7 +508,7 @@ pub fn spool_claim(c: &Connection, me: &str) -> Result<Option<(i64, Job)>> {
                 "SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool s
                  WHERE claimed_by IS NULL
                    AND NOT EXISTS (SELECT 1 FROM spool t WHERE t.claimed_by IS NOT NULL AND t.repo = s.repo AND t.sha = s.sha)
-                 ORDER BY id LIMIT 1",
+                 ORDER BY first_at IS NULL, first_at DESC, id LIMIT 1",
                 [],
                 job_row,
             )
@@ -511,7 +538,7 @@ pub fn spool_done(c: &Connection, id: i64) -> Result<()> {
 
 /// Jobs waiting for a worker, oldest first (claimed ones aren't waiting).
 pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
-    let mut st = c.prepare("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool WHERE claimed_by IS NULL ORDER BY id")?;
+    let mut st = c.prepare("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool WHERE claimed_by IS NULL ORDER BY first_at IS NULL, first_at DESC, id")?;
     let v = st.query_map([], job_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v.into_iter().map(|(_, j)| j).collect())
 }
@@ -552,6 +579,25 @@ pub fn next_package_id(c: &Connection, root: &Path) -> Result<u64> {
         |r| r.get(0),
     )?;
     Ok(n as u64)
+}
+
+/// Add a column to a table made before it existed (a no-op once it's there).
+pub fn add_column(c: &Connection, table: &str, column: &str, ty: &str) -> rusqlite::Result<()> {
+    let have: bool = c.query_row(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), [column], |r| r.get::<_, i64>(0)).map(|n| n > 0)?;
+    if !have {
+        match c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}")) {
+            // Another process added it between the look and the add.
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            r => r?,
+        }
+    }
+    Ok(())
+}
+
+/// Move a commit's waiting CI to the front of the spool (mf-62g): the newest moved goes first,
+/// then the rest oldest first. How many entries moved (0: none waits for it).
+pub fn spool_first(c: &Connection, repo: &str, sha: &str, now: i64) -> Result<usize> {
+    Ok(c.execute("UPDATE spool SET first_at = ?1 WHERE claimed_by IS NULL AND repo = ?2 AND sha = ?3", rusqlite::params![now, repo, sha])?)
 }
 
 /// A package version kept from retention (mf-gah.7): who pinned it and when.

@@ -633,7 +633,7 @@ impl Forge {
     /// by import), or a head whose run failed for a reason outside the commit.
     /// Jobs that passed before are kept, as on any run. An agent may start it
     /// only on the branches it may push, `agent/*`.
-    pub fn ci_run(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
+    pub fn ci_run(&self, p: &Principal, repo_name: &str, branch: &str, first: bool) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         let _g = self.write.lock().unwrap();
@@ -645,7 +645,16 @@ impl Forge {
             let job = crate::hooks::Job { repo: repo_name.into(), git_ref: full.clone(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of() };
             crate::hooks::spool_job(&self.root.dir, &job)?;
         }
-        Ok(json!({ "ref": full, "sha": sha, "queued": !busy, "already": busy }))
+        // To the front of the spool (mf-62g), if it waits there; a run already going stays as is.
+        let mut moved = false;
+        if first {
+            let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+            moved = crate::store::spool_first(&c, repo_name, &sha, chrono::Utc::now().timestamp_micros()).map_err(Error::Internal)? > 0;
+            if moved {
+                self.audit(&repo, p, "ci_first", json!({ "ref": full, "sha": sha }));
+            }
+        }
+        Ok(json!({ "ref": full, "sha": sha, "queued": !busy, "already": busy, "first": moved }))
     }
 
     /// Tag a commit on main (owner). The tag is annotated, its tagger

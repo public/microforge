@@ -52,6 +52,7 @@ mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty c
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
 mf merge mf-7b2                            # every open branch of an issue or epic, a stack ancestors first
 mf merge --queue agent/a agent/b           # the merge queue: in turn, each rebased onto main on the server if it moved, CI rerun, then fast-forwarded
+mf merge --queue --first agent/urgent     # to the front, behind only a branch already in its CI (audited); mf ci run --first does the same for a CI slot
 mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
 
 # the agent reads the newest review, even after pushing fixes:

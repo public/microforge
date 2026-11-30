@@ -54,8 +54,9 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS merge_queue (
             id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, by TEXT NOT NULL,
-            on_behalf_of TEXT, added TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL, sha TEXT)",
+            on_behalf_of TEXT, added TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL, sha TEXT, first_at INTEGER)",
     )?;
+    crate::store::add_column(&c, "merge_queue", "first_at", "INTEGER")?;
     // The file an older mf kept, once.
     let old = forge.root.dir.join("merge-queue.json");
     if old.exists() {
@@ -81,7 +82,8 @@ fn insert(c: &rusqlite::Connection, e: &Entry) -> Result<i64> {
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
     let c = db(forge)?;
-    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha FROM merge_queue ORDER BY id")?;
+    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha FROM merge_queue
+         ORDER BY CASE WHEN state = 'rebased' THEN 0 WHEN first_at IS NOT NULL THEN 1 ELSE 2 END, first_at DESC, id")?;
     let v = st
         .query_map([], |r| {
             Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)? })
@@ -146,6 +148,26 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<
     }
     tx.commit()?;
     Ok(added)
+}
+
+/// Move queued branches to the front of their repo's queue (mf-62g): behind only an entry
+/// already rebased and in CI, which keeps its turn; the newest moved goes first. Audited.
+pub fn first(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<Vec<String>> {
+    let _g = FILE.lock().unwrap();
+    let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let c = db(forge)?;
+    let now = chrono::Utc::now().timestamp_micros();
+    let mut moved = vec![];
+    for (i, b) in refs.iter().enumerate() {
+        let full = if b.starts_with("refs/") { b.clone() } else { format!("refs/heads/{b}") };
+        // Earlier in the list goes nearer the front.
+        let n = c.execute("UPDATE merge_queue SET first_at = ?1 WHERE repo = ?2 AND git_ref = ?3 AND state = 'queued'", rusqlite::params![now - i as i64, repo, full])?;
+        if n > 0 {
+            forge.audit(&r, p, "merge_queue_first", serde_json::json!({ "ref": full }));
+            moved.push(full);
+        }
+    }
+    Ok(moved)
 }
 
 /// Each open entry's place in its repo's queue (1 is being worked), by (repo, ref).
@@ -304,6 +326,26 @@ pub fn spawn(forge: std::sync::Arc<Forge>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_goes_behind_the_entry_in_ci_and_ahead_of_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::config::Root::new(d.path());
+        root.ensure().unwrap();
+        let forge = Forge::new(root);
+        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, expires: None, read_only: false };
+        forge.repo_create(&owner, "r").unwrap();
+        let c = db(&forge).unwrap();
+        for (b, state) in [("a", "rebased"), ("b", "queued"), ("c", "queued"), ("d", "merged")] {
+            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, id: 0 };
+            insert(&c, &e).unwrap();
+        }
+        let moved = first(&forge, &owner, "r", &["agent/c".into(), "agent/a".into(), "agent/d".into()]).unwrap();
+        assert_eq!(moved, ["refs/heads/agent/c"], "only a queued entry moves");
+        let open: Vec<String> = places(&forge).into_iter().map(|(_, r, n, _)| format!("{n} {r}")).collect();
+        assert_eq!(open, ["1 refs/heads/agent/a", "2 refs/heads/agent/c", "3 refs/heads/agent/b"]);
+        assert!(forge.audit_show("r").map_err(|e| format!("{e:?}")).unwrap().to_string().contains("merge_queue_first"));
+    }
 
     #[test]
     fn an_old_merge_queue_file_is_imported_once() {

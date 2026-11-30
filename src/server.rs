@@ -249,7 +249,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 return Err(Error::BadRequest("refs: the branches to queue".into()));
             }
             let added = crate::merge_queue::add(forge, p, r, &refs).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
-            json_resp(200, &json!({ "added": added, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
+            let first = if body.get("first").and_then(Value::as_bool).unwrap_or(false) { crate::merge_queue::first(forge, p, r, &refs)? } else { vec![] };
+            json_resp(200, &json!({ "added": added, "first": first, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
         }
         (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, &forge.limits, p, body)?),
         (Get, ["api", "tokens"]) => json_resp(200, &crate::token_api::list(&forge.root, p)?),
@@ -292,7 +293,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let running: Vec<Value> = running.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect();
             json_resp(200, &json!({ "draining": draining, "running": running }))
         }
-        (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?)?),
+        (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),
         (Get, ["api", "repos", r, "ci", "log", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
             text_resp(200, forge.run_log(r, run, query_param(query, "job").as_deref())?)

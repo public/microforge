@@ -249,6 +249,9 @@ enum Cmd {
         /// reruns its CI, and fast-forwards when green (mf-grr.4).
         #[arg(long)]
         queue: bool,
+        /// With --queue: to the front of the queue, behind only a branch already in its CI (mf-62g).
+        #[arg(long, requires = "queue")]
+        first: bool,
     },
     /// Git credential helper: answers git's `get` with your token, so no
     /// token goes in a URL. Configure:
@@ -380,7 +383,12 @@ enum CiCmd {
     },
     /// Run CI on the branch's head: one that never had it (an imported
     /// branch), or a rerun. Jobs that passed are kept. Agents: agent/* only.
-    Run { branch: String },
+    Run {
+        branch: String,
+        /// Ahead of everything waiting for a CI slot, across repos (mf-62g). Audited.
+        #[arg(long)]
+        first: bool,
+    },
     /// Drain the server's CI before a restart (mf-ils): start no new run (queued ones wait), and
     /// say what still runs. --off resumes; --wait blocks until nothing runs (exit 2 if it's
     /// still running after that many seconds). A restarted server starts undrained.
@@ -717,7 +725,7 @@ fn run(cli: Cli) -> Result<i32> {
             let passed = client()?.ci_wait(&repo()?, branch, Duration::from_secs(*timeout))?;
             return Ok(if passed { 0 } else { 1 });
         }
-        Cmd::Ci { cmd: CiCmd::Run { branch } } => client()?.ci_run(&repo()?, branch)?,
+        Cmd::Ci { cmd: CiCmd::Run { branch, first } } => client()?.ci_run(&repo()?, branch, *first)?,
         Cmd::Ci { cmd: CiCmd::Drain { off, wait } } => {
             let c = client()?;
             let mut v = c.ci_drain(!*off)?;
@@ -741,13 +749,13 @@ fn run(cli: Cli) -> Result<i32> {
             let r = repo()?;
             c.each(&r, targets, "approve", |b| c.approve(&r, b))?
         }
-        Cmd::Merge { targets, queue: true } => {
+        Cmd::Merge { targets, queue: true, first } => {
             let c = client()?;
             let r = repo()?;
             let branches = c.resolve(&r, targets)?;
-            c.merge_queue(&r, &branches)?
+            c.merge_queue(&r, &branches, *first)?
         }
-        Cmd::Merge { targets, queue: false } => {
+        Cmd::Merge { targets, queue: false, .. } => {
             let c = client()?;
             let r = repo()?;
             c.each(&r, targets, "merge", |b| c.merge(&r, b))?
