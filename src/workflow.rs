@@ -136,7 +136,7 @@ pub struct Step {
 }
 
 /// One job to run, with everything needed to run it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PlannedJob {
     /// `<workflow file stem>/<job id>`, unique within the commit.
     pub id: String,
@@ -146,9 +146,11 @@ pub struct PlannedJob {
     pub timeout_minutes: Option<u64>,
     pub steps: Vec<PlannedStep>,
     pub publish: Option<Publish>,
+    /// What mf says at the top of the job's log: why it runs as it does (mf-spl.6).
+    pub notice: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PlannedStep {
     pub name: String,
     pub run: String,
@@ -251,6 +253,7 @@ pub fn plan(files: &[(String, String)], branch: &str) -> Result<Vec<PlannedJob>>
                     None => None,
                     Some(p) => Some(check_publish(p).with_context(|| format!("{DIR}/{stem}.yml: job {id:?}: publish"))?),
                 },
+                notice: None,
                 steps: j
                     .steps
                     .iter()

@@ -210,6 +210,11 @@ git config --global credential.http://127.0.0.1:8470.helper \
   names, last. The signature is wicket's release format: Ed25519 over `wicket-ci-release-v1\0`
   and claims naming the repo, commit, ref, workflow, run and attempt. On a branch the job runs
   as usual and publishes nothing; a publishing job that passed on a branch runs again on main.
+  On main, a publishing job runs as main's workflow had it *before* that commit was merged
+  (mf-spl.6; `mf merge` records main before in `refs/mf/base/<sha>`): a branch that changes
+  what a job builds or signs takes effect from the next merge, never its own. A publishing job
+  main didn't have before publishes nothing that time, and nor does a commit merged before mf
+  kept that record (except a repo's first).
 - **A job's own output (mf-pvx.1).** Each job gets an empty directory, `$MF_OUT`, beside its
   checkout. After the job, whatever its status, mf copies out what it holds to
   `MF_ROOT/logs/<repo>/<run>-<job>.out/`: plain files and directories only (symlinks and hard

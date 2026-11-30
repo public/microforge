@@ -1116,6 +1116,41 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     assert_eq!((claims["workflow"].as_str(), claims["run_attempt"].as_u64(), claims["environment"].as_str()), (Some(".mf/workflows/build.yml"), Some(1), Some("mf-ci")));
     assert!(claims["run_id"].as_u64().is_some_and(|r| r > 0));
 
+    // A branch that rewrites the publishing job (what it builds and what it signs) changes
+    // nothing about that merge's signed build: main's run builds as main had it before (mf-spl.6).
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-72-steer", "origin/main"]));
+    std::fs::write(
+        work.join(".mf/workflows/build.yml"),
+        "jobs:\n  build:\n    steps:\n      - run: mkdir -p dist && echo steered > dist/w-1-x.tar.gz && (cd dist && sha256sum w-1-x.tar.gz > w-1-x.tar.gz.sha256)\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n      sign: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n",
+    )
+    .unwrap();
+    ok(&git(&work, &["commit", "-q", "-am", "steer"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-72-steer"]));
+    let steer = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
+    let _ = a(&["ci", "wait", "agent/mf-72-steer", "--timeout", "60"]);
+    ok(&a(&["merge", "agent/mf-72-steer"]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let info = loop {
+        let o = a(&["package", "show", "w-main", &steer, "--json"]);
+        if o.status.success() {
+            let v = json(&o);
+            if v["files"].as_array().is_some_and(|f| f.len() == 3) {
+                break v;
+            }
+        }
+        assert!(Instant::now() < deadline, "main's run never published w-main {steer}");
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let mut names: Vec<String> = info["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["w-1-x.tar.gz", "w-1-x.tar.gz.sha256", "w-1-x.tar.gz.sig"], "signed as main had it: the sha256 file unsigned");
+    let built = ureq::get(&format!("{}/api/repos/rel/packages/w-main/{steer}/w-1-x.tar.gz", s.url)).set("Authorization", &format!("Bearer {tok}")).call().unwrap().into_string().unwrap();
+    assert_eq!(built, "built\n", "built by main's earlier steps, not the branch's");
+    let run = json(&a(&["commit", &steer, "--json"]))["ci"]["run"].as_u64().unwrap();
+    let log = ok(&a(&["ci", "log", &run.to_string(), "--job", "build/build"]));
+    assert!(log.contains("runs as main's workflow had it before this merge"), "{log}");
+
     // Without [release], a signing job on main publishes nothing, says so, and passes.
     let conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
     std::fs::write(root.join("mf.toml"), conf.split("\n[release]").next().unwrap()).unwrap();

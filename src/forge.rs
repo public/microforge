@@ -433,6 +433,13 @@ impl Forge {
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
+        // Main as it was before this merge (mf-spl.6): the workflows a publishing job on main
+        // runs from, so a branch can't change what gets signed by merging.
+        if let Some(m) = &main {
+            if let Err(e) = git::update_ref(&repo, &crate::ci::base_ref(&sha), m, git::ZERO, "mf merge: main before") {
+                eprintln!("mf merge: recording main before {}: {e:#}", &sha[..12]);
+            }
+        }
         let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main }));
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.

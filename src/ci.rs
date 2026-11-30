@@ -620,11 +620,14 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         Ok(f) => f,
         Err(e) => return fail_early(&mut note, format!("{e:#}")),
     };
-    let plan = match workflow::plan(&files, branch).and_then(|p| workflow::check_env_keys(&p).map(|_| p)) {
+    let mut plan = match workflow::plan(&files, branch).and_then(|p| workflow::check_env_keys(&p).map(|_| p)) {
         Ok(p) if p.is_empty() => return fail_early(&mut note, format!("no workflow job runs on a push to {branch}")),
         Ok(p) => p,
         Err(e) => return fail_early(&mut note, format!("{e:#}")),
     };
+    if job.git_ref == MAIN {
+        publish_from_main_before(&repo, &job.sha, &mut plan);
+    }
     if let Some(j) = plan.iter().find(|j| !settings.profiles.contains_key(&j.runs_on)) {
         return fail_early(&mut note, format!("job {}: runs-on {:?} is not a runner profile on this server", j.id, j.runs_on));
     }
@@ -1096,6 +1099,45 @@ pub fn one_line(md: &str) -> Option<String> {
     })
 }
 
+/// Where mf records main as it was before a commit was merged onto it (mf-spl.6).
+pub fn base_ref(sha: &str) -> String {
+    format!("refs/mf/base/{sha}")
+}
+
+/// On main, a job that publishes (and so may sign) runs as main's workflows had it before this
+/// commit was merged, never as the merged commit says (mf-spl.6): a branch can't change what
+/// gets signed by merging. One main didn't have as a publishing job publishes nothing this time,
+/// and so does every publishing job of a commit mf has no record of main before (one merged by
+/// an older mf), except a repo's first commit.
+pub fn publish_from_main_before(repo: &Path, sha: &str, plan: &mut [PlannedJob]) {
+    if !plan.iter().any(|j| j.publish.is_some()) {
+        return;
+    }
+    let base = git::resolve(repo, &base_ref(sha)).ok().flatten();
+    let root = Command::new("git").arg("--git-dir").arg(repo).args(["rev-parse", "--verify", "-q", &format!("{sha}^")]).output().map(|o| !o.status.success()).unwrap_or(false);
+    let before: Option<Vec<PlannedJob>> = base.as_ref().and_then(|b| workflow_files(repo, b).ok()).and_then(|f| workflow::plan(&f, "main").ok());
+    for j in plan.iter_mut().filter(|j| j.publish.is_some()) {
+        match (&base, &before) {
+            (Some(b), Some(bp)) => match bp.iter().find(|x| x.id == j.id && x.publish.is_some()) {
+                Some(was) => {
+                    let mut was = was.clone();
+                    was.notice = Some(format!("microforge: this job publishes, so it runs as main's workflow had it before this merge ({}), not as this commit has it", &b[..12]));
+                    *j = was;
+                }
+                None => {
+                    j.publish = None;
+                    j.notice = Some(format!("microforge: main before this merge ({}) had no publishing job {}: it publishes nothing until a later merge", &b[..12], j.id));
+                }
+            },
+            _ if root => {}
+            _ => {
+                j.publish = None;
+                j.notice = Some("microforge: mf has no record of main before this commit was merged, so this job publishes nothing (mf-spl.6)".into());
+            }
+        }
+    }
+}
+
 /// Where CI's annotations live (mf-pvx.2): one note per commit, `{ "<wf>/<job>": { run, annotations } }`.
 pub const ANNOTATION_NOTES: &str = "refs/notes/ci-annotations";
 /// Per job: annotations kept, and the longest a title and a message may be.
@@ -1551,6 +1593,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     }
 
     let log = std::fs::File::create(log_path)?;
+    if let Some(n) = &job.notice {
+        std::io::Write::write_all(&mut &log, format!("{n}\n").as_bytes())?;
+    }
     let publish = job.publish.as_ref().filter(|_| ctx.may_publish);
     if job.publish.is_some() && !ctx.may_publish {
         std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(log_path)?, b"microforge: this job publishes only in a run on main; it publishes nothing here\n")?;
@@ -1700,6 +1745,48 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_publishing_job_on_main_follows_main_before_the_merge_or_publishes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("r.git");
+        assert!(Command::new("git").args(["init", "-q", "--bare"]).arg(&repo).status().unwrap().success());
+        let w = t.path().join("w");
+        assert!(Command::new("git").args(["clone", "-q"]).arg(&repo).arg(&w).status().unwrap().success());
+        let commit = |steps: &str, publish: bool| {
+            std::fs::create_dir_all(w.join(".mf/workflows")).unwrap();
+            let p = if publish { "    publish:\n      package: p\n      version: v\n      files: [a]\n" } else { "" };
+            std::fs::write(w.join(".mf/workflows/b.yml"), format!("jobs:\n  b:\n    steps:\n      - run: {steps}\n{p}")).unwrap();
+            assert!(Command::new("git").arg("-C").arg(&w).args(["add", "-A"]).status().unwrap().success());
+            assert!(Command::new("git").arg("-C").arg(&w).args(["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "-m", steps]).status().unwrap().success());
+            assert!(Command::new("git").arg("-C").arg(&w).args(["push", "-q", "origin", "HEAD:refs/heads/main"]).status().unwrap().success());
+            git::resolve(&repo, "refs/heads/main").unwrap().unwrap()
+        };
+        let plan_of = |sha: &str| {
+            let mut p = workflow::plan(&workflow_files(&repo, sha).unwrap(), "main").unwrap();
+            publish_from_main_before(&repo, sha, &mut p);
+            p
+        };
+        // A repo's first commit publishes from its own workflows.
+        let first = commit("echo one", true);
+        let p = plan_of(&first);
+        assert!(p[0].publish.is_some() && p[0].notice.is_none());
+        // A later one with no record of main before it publishes nothing, saying why.
+        let second = commit("echo two", true);
+        let p = plan_of(&second);
+        assert!(p[0].publish.is_none() && p[0].notice.as_deref().unwrap().contains("no record"));
+        // With the record: main before's steps, whatever this commit's say.
+        git::update_ref(&repo, &base_ref(&second), &first, git::ZERO, "test").unwrap();
+        let p = plan_of(&second);
+        assert_eq!(p[0].steps[0].run, "echo one");
+        assert!(p[0].publish.is_some() && p[0].notice.as_deref().unwrap().contains("before this merge"));
+        // A publishing job main didn't have before publishes nothing.
+        let third_base = commit("echo three", false);
+        let third = commit("echo four", true);
+        git::update_ref(&repo, &base_ref(&third), &third_base, git::ZERO, "test").unwrap();
+        let p = plan_of(&third);
+        assert!(p[0].publish.is_none() && p[0].notice.as_deref().unwrap().contains("had no publishing job"));
+    }
 
     #[test]
     fn annotations_are_checked_capped_and_kept_per_job_on_the_commit() {
@@ -2107,7 +2194,7 @@ mod tests {
     }
 
     fn job(id: &str) -> PlannedJob {
-        PlannedJob { id: id.into(), runs_on: "default".into(), needs: vec![], env: BTreeMap::new(), timeout_minutes: None, publish: None, steps: vec![] }
+        PlannedJob { id: id.into(), runs_on: "default".into(), needs: vec![], env: BTreeMap::new(), timeout_minutes: None, publish: None, steps: vec![], notice: None }
     }
 
     #[test]

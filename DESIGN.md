@@ -16,10 +16,12 @@
    `refs/mf/*`.
 
    So a CI release signature (mf-22u) attests that mf's worker built the file from a
-   commit on `main`, by that commit's workflow, in the run its claims name. It does
-   not attest that anyone reviewed that commit or its workflow: a branch that changes
-   `.mf/workflows/` merges on its own green CI like any other, until mf-spl.6 makes
-   publishing and signing follow `main`'s workflows and workflow changes human-only.
+   commit on `main`, in the run its claims name, by the publishing job as `main` had it
+   before that commit was merged (mf-spl.6): a branch can't change what is built and
+   signed by merging, only what a later merge builds. It does not attest that anyone
+   reviewed the commit or the workflow change: a branch that changes `.mf/workflows/`
+   still merges on its own green CI, until such changes are human-only paths
+   (mf-spl.6's second part, with passkeys and policy).
 
 4. **CI can't grade itself.** Jobs come from the repo's `.mf/workflows/` and
    run in a sandbox. Only the worker outside it writes the CI note.
