@@ -37,31 +37,45 @@ there is no default server.
 Add `--json` to any mf command when you need to parse its output, and run
 `mf whoami` to see which person and role your token acts as.
 
-Clone with mf as the credential helper, and keep it for the clone:
+Clone with mf as the credential helper, then let `mf setup` ready the clone:
 
 ```sh
 git -c credential.helper='!mf git-credential' clone "$MF_URL/git/<repo>.git"
-cd <repo> && git config credential.helper '!mf git-credential'
+cd <repo> && mf setup        # mf setup --check says what's missing; --remove undoes it
 ```
 
-Issues: run `bd bootstrap --yes` once in the clone; it loads the issues from
-the forge (they live in the repo's `refs/dolt/data`; `bd init` would start an
-empty database instead). `bd` talks to the forge through git but outside the
-clone, so unless the helper is in your global git config, give it to bd
-through the environment for `bd bootstrap` and `bd sync`:
+`mf setup` keeps the credential helper for the clone, checks the repo's Beads config, installs
+this skill, and adds Claude Code hooks that run `mf prime` when a session starts and before it
+compacts (with `BEADS_ACTOR` set to your agent, so `bd` and mf agree on whose claims are whose).
 
-```sh
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='!mf git-credential'
-```
+Issues are Beads (`bd`). The repo's `.beads/metadata.json` (from main) points `bd` at the shared
+Beads server, so claims and closes are seen by everyone at once: there is nothing to sync.
+
+## Start of a session
+
+`mf prime`: the repo's rules (`.mf/prime.md` on main), the issues you've claimed with their
+branches, CI and reviews, then the top of `bd ready`. Start from what it says.
+
+## An issue's life, and its branch's
+
+| Issue (bd) | Branch (mf) | Who | Next step | When it goes wrong |
+|---|---|---|---|---|
+| ready | none | anyone | `bd update <id> --claim` | claimed by someone else: pick another from `bd ready` |
+| in progress (claimed) | none yet | you | `git checkout --no-track -b agent/<id>-<slug> origin/main` | a claim nobody works on: ask its owner before taking it (`bd show <id>` says who and since when) |
+| in progress | pushed, CI queued or running | mf | `mf ci wait <branch>` | queued long: `mf queue` says who it waits on |
+| in progress | CI fail | you | `mf ci status`, then `mf ci summary <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <wf>/<job> --tail 200`; fix, push | a failure outside the commit (a box that died): `mf ci run <branch>` reruns it |
+| in progress | CI pass | you | read `git diff origin/main...HEAD` as a reviewer would | |
+| in progress | review requested (optional) | a reviewer | `mf wait <branch>` for the verdict | changes requested: `mf review show <branch>`, fix, push |
+| in progress | green, on main's head | you | `mf merge <branch>`, or `mf merge --queue <branch>` | "not a fast-forward": the queue rebases for you; by hand, `git rebase origin/main`, push, CI again |
+| in progress | merged | you | `bd close <id> --reason "<what landed>"` | the queue dropped it (a conflict): `mf queue` says why; rebase and queue again |
+| closed | merged | | | |
+
+A review is a note, not a lock: it never holds a merge. CI is the gate.
 
 ## The loop
 
-1. **Pick work.** `bd sync` first, then `bd ready`, choose an issue,
-   `bd update <id> --claim`, then `bd sync` straight away so other agents see
-   the claim. (`bd sync` pulls, checks for conflicts, fixes `bd ready`'s
-   blocked flags and pushes, retrying if another agent pushed first; it stops
-   with exit 2 on a conflict it can't settle: report it, don't force.) Read it
-   with `bd show <id>`: its acceptance criteria are what "done" means.
+1. **Pick work.** `bd ready`, choose an issue, `bd update <id> --claim`. Read it with
+   `bd show <id>`: its acceptance criteria are what "done" means.
 2. **Branch from main.**
    `git fetch origin && git checkout --no-track -b agent/<id>-<slug> origin/main`.
 3. **Do the work.** Keep the change to what the issue asks. Run the commands
@@ -69,25 +83,31 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
    with `Part of <id>.` so history links back to the issue.
 4. **Push and wait for CI.** `git push -u origin <branch>`, then
    `mf ci wait <branch>` (exit 0 only on pass). On failure, `mf ci status`
-   shows which job failed; read it with `mf ci log <run> --job <workflow>/<job>
-   --tail 200`, fix, push, wait again.
+   shows which job failed and its summary line; `mf ci summary <run>` and
+   `mf ci annotations <branch>` say what the job itself reported, and
+   `mf ci log <run> --job <workflow>/<job> --tail 200` has the rest. Fix, push, wait again.
 5. **Review your own diff.** `git diff origin/main...HEAD`: read it as a
    reviewer would, against the issue's acceptance criteria, and fix what you
    find in new commits (push, `mf ci wait` again).
-6. **Merge.** `mf merge <branch>` once CI is green; it fast-forwards `main` and
-   prints the issue to close. Then `bd close <id> --reason "<what landed>"` and
-   `bd sync`. If you want another pair of eyes first, `mf review request
-   <branch>` and `mf wait <branch>` for the verdict; a review is a note, not a
-   lock, so it never holds the merge.
-7. **If main moved.** When `mf status <branch>` says "not a fast-forward",
-   `git fetch origin && git rebase origin/main`, then
-   `git push --force-with-lease`, `mf ci wait` for the new commit, and merge.
+6. **Merge.** `mf merge <branch>` once CI is green, or `mf merge --queue <branch>` to have mf
+   rebase it onto main when main moved, rerun its CI and fast-forward when green. Never
+   force-push a queued branch: the queue may have rebased it on the server (`git fetch` first).
+   Then `bd close <id> --reason "<what landed>"`. If you want another pair of eyes first,
+   `mf review request <branch>` and `mf wait <branch>` for the verdict.
+
+## A job's own report
+
+A CI job may leave files in `$MF_OUT`: `summary.md` (Markdown; its first heading becomes the
+job's line in `mf status`) and `annotations.jsonl` (one finding per line: `level`, `message`,
+optionally `gate`, `file`, `line`, `title`). Write them when you add checks to a workflow, so a
+failure says what failed rather than `exit 1`.
 
 ## Useful reads
 
 - `mf status <branch>`: CI, verdict, whether it is merged, whether it can
   merge and why not (`--json` has `merged`).
-- `mf queue`: every open branch and who it waits on ("no CI yet": a branch
+- `mf queue`: every open branch and who it waits on; `--first` (on `mf merge --queue` and
+  `mf ci run`) puts one at the front, audited, for a change that unblocks others ("no CI yet": a branch
   CI never ran on, such as an imported one; `mf ci run <branch>` starts it on
   your `agent/*` branches, and reruns a head whose run failed for a reason
   outside the commit).
