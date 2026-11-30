@@ -263,6 +263,12 @@ fn a_jobs_mf_out_reaches_the_worker_without_its_links() {
     assert!(std::fs::symlink_metadata(kept.join("passwd")).is_err(), "the symlink isn't copied out");
     let log = ok(&mf(&s, &owner, &["-R", "out", "ci", "log", &run.to_string()]));
     assert!(log.contains("$MF_OUT: kept 2 file(s)") && log.contains("refused 1") && log.contains("passwd"), "{log}");
+    // Its summary.md (mf-pvx.3): its heading is the job's line, in place of "exit 0"...
+    assert_eq!(ci["ci"]["jobs"][0]["summary"], "all good", "{ci}");
+    // ...and mf ci summary prints it as text.
+    assert_eq!(ok(&mf(&s, &owner, &["-R", "out", "ci", "summary", &run.to_string()])), "===== ci/ci\n# all good\n");
+    assert_eq!(ok(&mf(&s, &owner, &["-R", "out", "ci", "summary", &run.to_string(), "--job", "ci/ci"])), "# all good\n");
+    refused_says(&mf(&s, &owner, &["-R", "out", "ci", "summary", "999"]), "no job of run 999 left a summary");
 }
 
 #[test]

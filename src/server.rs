@@ -294,6 +294,10 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             json_resp(200, &json!({ "draining": draining, "running": running }))
         }
         (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),
+        (Get, ["api", "repos", r, "ci", "summary", run]) => {
+            let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
+            text_resp(200, forge.run_summary(r, run, query_param(query, "job").as_deref())?)
+        }
         (Get, ["api", "repos", r, "ci", "log", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
             text_resp(200, forge.run_log(r, run, query_param(query, "job").as_deref())?)

@@ -406,6 +406,13 @@ enum CiCmd {
         #[arg(long)]
         tail: Option<usize>,
     },
+    /// A run's job summaries ($MF_OUT/summary.md, mf-pvx.3), as Markdown text: one job's with
+    /// --job <workflow>/<job>, else each job's under a header.
+    Summary {
+        run: u64,
+        #[arg(long)]
+        job: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -743,6 +750,7 @@ fn run(cli: Cli) -> Result<i32> {
             let n = v["running"].as_array().map_or(0, Vec::len);
             println!("{}; {n} run(s) still going", if v["draining"] == true { "draining: no new runs start" } else { "not draining" });
         }
+        Cmd::Ci { cmd: CiCmd::Summary { run, job } } => client()?.ci_summary(&repo()?, *run, job.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { targets } => {
             let c = client()?;

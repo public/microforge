@@ -216,6 +216,11 @@ git config --global credential.http://127.0.0.1:8470.helper \
   links are refused and named in the log), and nothing at all past 64 MiB or 1000 files. The
   job's log ends saying what was kept. With `sandbox = "wicket"` a job's files stay in its box,
   so it gets no `$MF_OUT`. Retention expires these with the logs.
+- **A job's summary (mf-pvx.3).** A job may leave Markdown in `$MF_OUT/summary.md` (headings,
+  tables, code blocks; kept up to 64 KiB). Its first heading, as plain text of at most 200
+  characters, is the job's line in `mf status` and the queue in place of `exit N` (mf's own
+  words for a timeout or a failed box still win); `mf ci summary <run> [--job wf/job]` prints
+  it, as text. It comes from the job, so it's untrusted: nothing renders it as HTML.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
 - Up to `[ci] jobs` CI jobs run at once, across all runs: several commits'

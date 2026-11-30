@@ -728,6 +728,12 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                                 ("error", format!("{e:#}"))
                             }
                         };
+                        // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
+                        // words for a timeout, a box failure or an error win.
+                        let summary = match (status, summary.starts_with("exit ")) {
+                            ("pass" | "fail", true) => job_summary(&log).unwrap_or(summary),
+                            _ => summary,
+                        };
                         let mut n = note_m.lock().unwrap();
                         n.jobs[i].status = status.into();
                         n.jobs[i].summary = Some(summary);
@@ -1009,6 +1015,70 @@ pub fn unpack_out(tarball: &Path, staging: &Path, dest: &Path) -> Result<OutKept
         return Ok(OutKept::Dropped(format!("unpacking it failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
     collect_out(staging, dest)
+}
+
+/// The most of a job's `$MF_OUT/summary.md` mf keeps (mf-pvx.3).
+pub const SUMMARY_MAX: usize = 64 << 10;
+
+/// A job's own summary, if it left one: cut to SUMMARY_MAX (with a note saying so) in place,
+/// and its one-line form for `mf status` and the queue.
+pub fn job_summary(log_path: &Path) -> Option<String> {
+    let p = out_dir(log_path).join("summary.md");
+    let text = std::fs::read(&p).ok()?;
+    let mut text = String::from_utf8_lossy(&text).into_owned();
+    if text.len() > SUMMARY_MAX {
+        let mut cut = SUMMARY_MAX;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str(&format!("\n\n*(cut by microforge: the summary is over {} KiB)*\n", SUMMARY_MAX >> 10));
+        std::fs::write(&p, &text).ok()?;
+    }
+    one_line(&text)
+}
+
+/// A summary's first heading, or else its first line with text, as plain text of at most 200
+/// characters: Markdown's marks dropped, so `## **3** tests failed` reads `3 tests failed`.
+pub fn one_line(md: &str) -> Option<String> {
+    let lines: Vec<&str> = md.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with("<!--")).collect();
+    let pick = lines.iter().find(|l| l.starts_with('#')).or(lines.first())?;
+    let mut s = pick.trim_start_matches('#').trim().to_string();
+    // Links keep their text; images, emphasis, code marks and HTML-ish brackets go.
+    let mut out = String::new();
+    let mut chars = s.drain(..).peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '_' | '`' | '>' | '\\' => {}
+            // An HTML tag goes whole.
+            '<' => {
+                for c in chars.by_ref() {
+                    if c == '>' {
+                        break;
+                    }
+                }
+            }
+            '!' if chars.peek() == Some(&'[') => {}
+            '[' => {}
+            ']' if chars.peek() == Some(&'(') => {
+                for c in chars.by_ref() {
+                    if c == ')' {
+                        break;
+                    }
+                }
+            }
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.is_empty() {
+        return None;
+    }
+    Some(match out.char_indices().nth(200) {
+        Some((i, _)) => format!("{}…", &out[..i]),
+        None => out,
+    })
 }
 
 /// Where a job's $MF_OUT is kept: beside its log, `<run>-<job>.out/`.
@@ -1522,6 +1592,25 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_summarys_line_is_its_first_heading_as_plain_text() {
+        assert_eq!(one_line("intro\n\n## **3** tests `failed`\nmore").as_deref(), Some("3 tests failed"));
+        assert_eq!(one_line("```\ncode\n```\nplain [link](https://x.example) and ![img](y.png)").as_deref(), Some("code"));
+        assert_eq!(one_line("plain [link](https://x.example) <b>bold</b>").as_deref(), Some("plain link bold"));
+        assert_eq!(one_line("\n\n"), None);
+        let long = format!("# {}", "x".repeat(300));
+        assert_eq!(one_line(&long).unwrap().chars().count(), 201);
+        // Cut to 64 KiB in place, saying so; the line comes from what's left.
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("1-ci.test.log");
+        std::fs::create_dir_all(out_dir(&log)).unwrap();
+        std::fs::write(out_dir(&log).join("summary.md"), format!("# Big\n{}", "é".repeat(SUMMARY_MAX))).unwrap();
+        assert_eq!(job_summary(&log).as_deref(), Some("Big"));
+        let kept = std::fs::read_to_string(out_dir(&log).join("summary.md")).unwrap();
+        assert!(kept.len() < SUMMARY_MAX + 200 && kept.ends_with("over 64 KiB)*\n"), "{}", kept.len());
+        assert_eq!(job_summary(&t.path().join("2-ci.none.log")), None);
+    }
 
     #[test]
     fn mf_out_keeps_plain_files_refuses_links_and_drops_everything_over_the_caps() {

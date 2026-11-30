@@ -461,6 +461,21 @@ impl Client {
         }
     }
 
+    /// A run's job summaries, printed as the Markdown text they are (never rendered).
+    pub fn ci_summary(&self, repo: &str, run: u64, job: Option<&str>) -> Result<()> {
+        let path = match job {
+            Some(j) => format!("/api/repos/{}/ci/summary/{run}?job={}", enc(repo), enc(j)),
+            None => format!("/api/repos/{}/ci/summary/{run}", enc(repo)),
+        };
+        let text = self.call("GET", &path, None)?.into_string()?;
+        if self.json {
+            println!("{}", json!({ "run": run, "summary": text }));
+        } else {
+            print!("{text}");
+        }
+        Ok(())
+    }
+
     pub fn ci_log(&self, repo: &str, run: u64, job: Option<&str>, tail: Option<usize>) -> Result<()> {
         let path = match job {
             Some(j) => format!("/api/repos/{}/ci/log/{run}?job={}", enc(repo), enc(j)),

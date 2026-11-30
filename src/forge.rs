@@ -750,6 +750,46 @@ impl Forge {
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": already }))
     }
 
+    /// A run's job summaries (`$MF_OUT/summary.md`, mf-pvx.3): one job's, or each job's under a
+    /// header. Markdown, from the job: untrusted text.
+    pub fn run_summary(&self, repo_name: &str, run: u64, job: Option<&str>) -> Result<String> {
+        self.repo(repo_name)?;
+        let dir = self.root.logs_dir().join(repo_name);
+        if let Some(j) = job {
+            if !j.chars().all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c)) {
+                return Err(Error::BadRequest("invalid job name".into()));
+            }
+            let p = crate::ci::out_dir(&crate::ci::log_file(&dir, run, Some(j))).join("summary.md");
+            return std::fs::read_to_string(p).map_err(|_| Error::NotFound(format!("job {j} of run {run} left no summary")));
+        }
+        let prefix = format!("{run}-");
+        let mut parts: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().to_str()?.to_string();
+                        let job = name.strip_prefix(&prefix)?.strip_suffix(".out")?.replacen('.', "/", 1);
+                        let p = e.path().join("summary.md");
+                        p.is_file().then_some((job, p))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        parts.sort();
+        if parts.is_empty() {
+            return Err(Error::NotFound(format!("no job of run {run} left a summary")));
+        }
+        let mut out = String::new();
+        for (job, path) in parts {
+            out.push_str(&format!("===== {job}\n"));
+            out.push_str(&std::fs::read_to_string(path).unwrap_or_default());
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
+
     /// A run's log: one job's (`job` = `<workflow>/<job>`), or every log the
     /// run wrote, each under a header.
     pub fn run_log(&self, repo_name: &str, run: u64, job: Option<&str>) -> Result<String> {
