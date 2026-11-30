@@ -76,10 +76,18 @@ pub const BOOT: &str = r#"set -u
 gw=$1 port=$2 secret=$3 dir=$4
 say() { echo "mf-ci: $*" >&2; }
 ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connect","arguments":{"box":"parent","port":'"$port"'}}}'
-out=$(curl -sS --max-time 150 --noproxy '*' -H 'content-type: application/json' \
-      -H 'accept: application/json, text/event-stream' --data "$ask" "$gw" 2>&1) || { say "connect: $out"; exit 97; }
-addr=$(printf '%s' "$out" | grep -Eo '[A-Za-z0-9.-]+\.wicket\.internal:[0-9]+|127\.0\.0\.1:[0-9]+' | head -1)
-[ -n "$addr" ] || { say "connect gave no address: $out"; exit 97; }
+# The link to mf's job feed: tried a few times, as a node busy starting boxes can be slow to
+# answer (mf-lac). 97 means the job never reached mf, which mf reports as such.
+addr=
+for i in 1 2 3 4 5; do
+  out=$(curl -sS --max-time 150 --noproxy '*' -H 'content-type: application/json' \
+        -H 'accept: application/json, text/event-stream' --data "$ask" "$gw" 2>&1) || { say "connect (try $i): $out"; sleep 5; continue; }
+  addr=$(printf '%s' "$out" | grep -Eo '[A-Za-z0-9.-]+\.wicket\.internal:[0-9]+|127\.0\.0\.1:[0-9]+' | head -1)
+  [ -n "$addr" ] && break
+  say "connect gave no address (try $i): $out"
+  sleep 5
+done
+[ -n "$addr" ] || exit 97
 u=http://$addr/job/$secret
 mkdir -p "$dir"
 for i in $(seq 60); do

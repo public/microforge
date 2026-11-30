@@ -548,6 +548,19 @@ pub fn would_run(forge: &Forge, job: &Job) -> bool {
     runs_anything(&repo, job, prior.as_ref(), &kept)
 }
 
+/// What wicket said of a box that ended without posting a status, with mf's own reading added
+/// where it knows better (mf-lac): exit 97 is the child's bootstrap, which never reached mf's job
+/// feed or got its job, so nothing of the job ran.
+fn explain_box_end(why: &str) -> String {
+    let w = why.to_ascii_lowercase();
+    let exit_97 = w.contains("exit") && w.split(|c: char| !c.is_ascii_digit()).any(|n| n == "97");
+    if exit_97 {
+        format!("{why} (exit 97: the box couldn't reach mf's job feed or fetch its job, so nothing of the job ran; a rerun usually passes)")
+    } else {
+        why.to_string()
+    }
+}
+
 /// Run every job a push of this commit triggers, and record one verdict.
 fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let repo = forge.repo(&job.repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -1071,7 +1084,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
         ci_spawn::Ended::Exited(0) if dest.is_file() => return Ok(None),
         ci_spawn::Ended::Exited(0) => "it sent no crates".to_string(),
         ci_spawn::Ended::Exited(c) => format!("it exited {c}"),
-        ci_spawn::Ended::Box(why) => why,
+        ci_spawn::Ended::Box(why) => explain_box_end(&why),
         ci_spawn::Ended::TimedOut => format!("it took longer than {}s", f.timeout.as_secs()),
     };
     std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates failed: {why}\n").as_bytes())?;
@@ -1224,7 +1237,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             ci_spawn::Ended::Exited(c) => Outcome::Exited(c),
             ci_spawn::Ended::Box(why) => {
                 let mut f = std::fs::OpenOptions::new().append(true).open(log_path)?;
-                let why: String = why.chars().take(1500).collect();
+                let why: String = explain_box_end(&why).chars().take(1700).collect();
                 std::io::Write::write_all(&mut f, format!("\nmicroforge: the job's box ended without a status: {why}\n").as_bytes())?;
                 Outcome::BoxFailed(-1)
             }
@@ -1669,6 +1682,14 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_box_end_with_exit_97_says_the_job_never_reached_mf() {
+        let e = explain_box_end(r#"{"kind":"run_finished","status":"failed","exit_status":97,"output_tail":""}"#);
+        assert!(e.contains("couldn't reach mf's job feed"), "{e}");
+        assert_eq!(explain_box_end(r#"{"status":"failed","cause":"oom","exit_status":137}"#), r#"{"status":"failed","cause":"oom","exit_status":137}"#);
+        assert!(!explain_box_end("ran for 97 seconds").contains("job feed"), "97 alone isn't the bootstrap's exit");
     }
 
     #[test]
