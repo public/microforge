@@ -14,6 +14,7 @@ mod release;
 mod repoconf;
 mod s3;
 mod serve_lock;
+mod maintenance;
 mod store;
 mod server;
 mod tls;
@@ -524,6 +525,10 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: backing up every {}h to {} (bucket {})", b.every_hours, b.s3.endpoint, b.s3.bucket);
                 backup::spawn(root.clone(), b);
             }
+            if let Some(m) = maintenance::MaintenanceConfig::load(&root)? {
+                eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable for {} day(s)", m.every_hours, m.prune_days);
+                maintenance::spawn(root.clone(), m);
+            }
             let forge = Arc::new(forge::Forge::new(root));
             ci::spawn_worker(forge.clone(), ci.jobs);
             merge_queue::spawn(forge.clone());
@@ -585,6 +590,7 @@ fn run(cli: Cli) -> Result<i32> {
             root.config = config.clone();
             ci::Settings::load(&root)?;
             backup::BackupConfig::load(&root)?;
+            maintenance::MaintenanceConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
         Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, read_only, root: None, .. } } => {

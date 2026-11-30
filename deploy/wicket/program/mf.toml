@@ -112,3 +112,9 @@ region = "eu-central-003"
 prefix = "home1/"
 access_key_id = "00375ac6a7f0ead0000000004"
 secret_file = "/run/secrets/backblaze-microforge"
+
+# Repo upkeep (mf-abr): git gc on every repo once a day, pruning objects unreachable for 3 days,
+# and clearing gc.log, so pushes stop warning "too many unreachable loose objects".
+[maintenance]
+every_hours = 24
+prune_days = 3
