@@ -594,7 +594,10 @@ mod tests {
                             boot = broken;
                         }
                         let d = d.clone();
-                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&args).spawn().unwrap();
+                        // Its own words stay out of the test's output: a bootstrap's "log stream
+                        // broke" (the break this mock makes on purpose) read, in CI's log, as the
+                        // job's own stream breaking (mf-ezc).
+                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
                         std::thread::spawn(move || {
                             child.wait().unwrap();
                             d.store(true, Ordering::SeqCst);
