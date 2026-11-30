@@ -406,6 +406,18 @@ enum CiCmd {
         #[arg(long)]
         tail: Option<usize>,
     },
+    /// A run's artifacts ($MF_OUT/artifacts/, mf-pvx.5): listed, or one fetched by its path.
+    Artifact {
+        run: u64,
+        /// A path inside the job's artifacts/; without it, every artifact is listed.
+        path: Option<String>,
+        /// <workflow>/<job>, when more than one job kept that path.
+        #[arg(long)]
+        job: Option<String>,
+        /// Where to save it (default: its file name, here).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// A branch's (or commit's) CI annotations ($MF_OUT/annotations.jsonl, mf-pvx.2), by job.
     Annotations { branch: String },
     /// A run's job summaries ($MF_OUT/summary.md, mf-pvx.3), as Markdown text: one job's with
@@ -752,6 +764,7 @@ fn run(cli: Cli) -> Result<i32> {
             let n = v["running"].as_array().map_or(0, Vec::len);
             println!("{}; {n} run(s) still going", if v["draining"] == true { "draining: no new runs start" } else { "not draining" });
         }
+        Cmd::Ci { cmd: CiCmd::Artifact { run, path, job, output } } => client()?.ci_artifact(&repo()?, *run, job.as_deref(), path.as_deref(), output.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Annotations { branch } } => client()?.ci_annotations(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Summary { run, job } } => client()?.ci_summary(&repo()?, *run, job.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,

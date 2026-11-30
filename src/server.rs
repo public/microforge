@@ -294,6 +294,14 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             json_resp(200, &json!({ "draining": draining, "running": running }))
         }
         (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),
+        (Get, ["api", "repos", r, "ci", "artifact", run]) => {
+            let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
+            let (job, path) = (query_param(query, "job"), query_param(query, "path"));
+            match forge.run_artifact(r, run, job.as_deref(), path.as_deref())? {
+                crate::forge::ArtifactAnswer::List(v) => json_resp(200, &v),
+                crate::forge::ArtifactAnswer::File(f, size) => Response::new(200, vec![header("Content-Type", "application/octet-stream")], Box::new(std::fs::File::open(f)?), Some(size)),
+            }
+        }
         (Get, ["api", "repos", r, "ci", "annotations"]) => json_resp(200, &forge.ci_annotations(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci", "summary", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;

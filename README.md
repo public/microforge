@@ -221,6 +221,10 @@ git config --global credential.http://127.0.0.1:8470.helper \
   links are refused and named in the log), and nothing at all past 64 MiB or 1000 files. The
   job's log ends saying what was kept. With `sandbox = "wicket"` a job's files stay in its box,
   so it gets no `$MF_OUT`. Retention expires these with the logs.
+- **Artifacts (mf-pvx.5).** What a job leaves in `$MF_OUT/artifacts/` (coverage, reports,
+  binaries) is kept with its run: `mf ci artifact <run>` lists them, `mf ci artifact <run>
+  <path> [--job wf/job] [-o file]` fetches one. Any token that reads the repo may. Not packages:
+  no versions, no signing, and they expire with the run's logs under `[retention]`.
 - **A job's summary (mf-pvx.3).** A job may leave Markdown in `$MF_OUT/summary.md` (headings,
   tables, code blocks; kept up to 64 KiB). Its first heading, as plain text of at most 200
   characters, is the job's line in `mf status` and the queue in place of `exit N` (mf's own

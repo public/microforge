@@ -249,7 +249,7 @@ fn a_jobs_mf_out_reaches_the_worker_without_its_links() {
     let work = tmp.path().join("work");
     let remote = format!("{}/git/out.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
     ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
-    write_ci(&work, "mkdir -p \"$MF_OUT/reports\"\necho '# all good' > \"$MF_OUT/summary.md\"\necho r > \"$MF_OUT/reports/r.txt\"\nln -s /etc/passwd \"$MF_OUT/passwd\"\necho '{\"level\":\"warning\",\"gate\":\"lint\",\"file\":\"src/a.rs\",\"line\":7,\"title\":\"tidy\",\"message\":\"do X\"}' > \"$MF_OUT/annotations.jsonl\"\necho 'nonsense' >> \"$MF_OUT/annotations.jsonl\"");
+    write_ci(&work, "mkdir -p \"$MF_OUT/reports\" \"$MF_OUT/artifacts/cov\"\necho 91% > \"$MF_OUT/artifacts/cov/total.txt\"\necho '# all good' > \"$MF_OUT/summary.md\"\necho r > \"$MF_OUT/reports/r.txt\"\nln -s /etc/passwd \"$MF_OUT/passwd\"\necho '{\"level\":\"warning\",\"gate\":\"lint\",\"file\":\"src/a.rs\",\"line\":7,\"title\":\"tidy\",\"message\":\"do X\"}' > \"$MF_OUT/annotations.jsonl\"\necho 'nonsense' >> \"$MF_OUT/annotations.jsonl\"");
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-9-out"]));
     ok(&git(&work, &["add", "-A"]));
     ok(&git(&work, &["commit", "-q", "-m", "out"]));
@@ -262,7 +262,16 @@ fn a_jobs_mf_out_reaches_the_worker_without_its_links() {
     assert_eq!(std::fs::read_to_string(kept.join("reports/r.txt")).unwrap(), "r\n");
     assert!(std::fs::symlink_metadata(kept.join("passwd")).is_err(), "the symlink isn't copied out");
     let log = ok(&mf(&s, &owner, &["-R", "out", "ci", "log", &run.to_string()]));
-    assert!(log.contains("$MF_OUT: kept 3 file(s)") && log.contains("refused 1") && log.contains("passwd"), "{log}");
+    assert!(log.contains("$MF_OUT: kept 4 file(s)") && log.contains("refused 1") && log.contains("passwd"), "{log}");
+    // Its artifacts (mf-pvx.5): listed and fetched by run and path, with an agent's token.
+    let agent = token(&root, "alex", "agent");
+    let listed = ok(&mf(&s, &agent, &["-R", "out", "ci", "artifact", &run.to_string()]));
+    assert!(listed.contains("ci/ci  cov/total.txt  4 bytes"), "{listed}");
+    let to = tmp.path().join("total.txt");
+    ok(&mf(&s, &agent, &["-R", "out", "ci", "artifact", &run.to_string(), "cov/total.txt", "-o", to.to_str().unwrap()]));
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "91%\n");
+    refused_says(&mf(&s, &agent, &["-R", "out", "ci", "artifact", &run.to_string(), "../summary.md"]), "a path inside");
+    refused_says(&mf(&s, &agent, &["-R", "out", "ci", "artifact", &run.to_string(), "nope.txt"]), "has no artifact nope.txt");
     // Its annotations (mf-pvx.2): the good one kept on the commit, the bad line named in the log.
     assert!(log.contains("1 annotation(s) kept") && log.contains("line 2: not JSON"), "{log}");
     let a = ok(&mf(&s, &owner, &["-R", "out", "ci", "annotations", "agent/mf-9-out"]));

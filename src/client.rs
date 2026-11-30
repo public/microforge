@@ -475,6 +475,40 @@ impl Client {
         }
     }
 
+    /// A run's artifacts: listed, or one fetched to `output` (default: its own file name here).
+    pub fn ci_artifact(&self, repo: &str, run: u64, job: Option<&str>, path: Option<&str>, output: Option<&std::path::Path>) -> Result<()> {
+        let mut url = format!("/api/repos/{}/ci/artifact/{run}?", enc(repo));
+        if let Some(j) = job {
+            url.push_str(&format!("job={}&", enc(j)));
+        }
+        let Some(p) = path else {
+            let v = self.get(&url)?;
+            self.print(&v, |v| {
+                let rows: Vec<String> = v.as_array().into_iter().flatten().map(|a| format!("{}  {}  {} bytes", a["job"].as_str().unwrap_or("?"), a["path"].as_str().unwrap_or("?"), a["size"])).collect();
+                if rows.is_empty() { format!("run {run} kept no artifacts") } else { rows.join("\n") }
+            });
+            return Ok(());
+        };
+        url.push_str(&format!("path={}", enc(p)));
+        let res = agent(&self.url).get(&format!("{}{url}", self.url.trim_end_matches('/'))).set_auth(self.token.as_deref()).timeout(Duration::from_secs(3600)).call();
+        let mut body = match res {
+            Ok(r) => r.into_reader(),
+            Err(ureq::Error::Status(status, r)) => return Err(ApiError { status, body: r.into_json().unwrap_or(Value::Null) }.into()),
+            Err(e) => return Err(e).with_context(|| format!("talking to {}", self.url)),
+        };
+        let dest = output.map(std::path::Path::to_path_buf).unwrap_or_else(|| p.rsplit('/').next().unwrap_or(p).into());
+        let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let n = std::io::copy(&mut body, &mut tmp)?;
+        tmp.persist(&dest).map_err(|e| e.error)?;
+        if self.json {
+            println!("{}", json!({ "run": run, "path": p, "saved": dest, "size": n }));
+        } else {
+            println!("saved {} ({n} bytes)", dest.display());
+        }
+        Ok(())
+    }
+
     /// A branch's CI annotations: one line each (level, gate, place, title), the message below
     /// as the text it is.
     pub fn ci_annotations(&self, repo: &str, rev: &str) -> Result<()> {

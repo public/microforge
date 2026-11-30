@@ -77,6 +77,12 @@ pub struct StepResult {
     pub duration_s: Option<u64>,
 }
 
+/// What `run_artifact` found: a listing, or one file and its size.
+pub enum ArtifactAnswer {
+    List(Value),
+    File(PathBuf, u64),
+}
+
 /// One review of one commit. A commit's note holds a list of these.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Review {
@@ -770,6 +776,68 @@ impl Forge {
             });
         }
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": already }))
+    }
+
+    /// A run's artifacts (mf-pvx.5): the files its jobs left in `$MF_OUT/artifacts/`. With a
+    /// path, that file (its job's, or the one job's that has it); without, every one, by job.
+    pub fn run_artifact(&self, repo_name: &str, run: u64, job: Option<&str>, path: Option<&str>) -> Result<ArtifactAnswer> {
+        self.repo(repo_name)?;
+        let logs = self.root.logs_dir().join(repo_name);
+        if let Some(j) = job {
+            if !j.chars().all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c)) {
+                return Err(Error::BadRequest("invalid job name".into()));
+            }
+        }
+        if let Some(p) = path {
+            if p.is_empty() || p.starts_with('/') || p.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+                return Err(Error::BadRequest(format!("{p:?}: a path inside the job's artifacts/")));
+            }
+        }
+        // Each job of the run that kept artifacts: (job, its artifacts directory).
+        let prefix = format!("{run}-");
+        let mut jobs: Vec<(String, PathBuf)> = std::fs::read_dir(&logs)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().to_str()?.to_string();
+                        let j = name.strip_prefix(&prefix)?.strip_suffix(".out")?.replacen('.', "/", 1);
+                        let d = e.path().join("artifacts");
+                        d.is_dir().then_some((j, d))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        jobs.retain(|(j, _)| job.is_none_or(|want| want == j));
+        jobs.sort();
+        match path {
+            None => {
+                let mut all = vec![];
+                for (j, d) in &jobs {
+                    let mut stack = vec![PathBuf::new()];
+                    while let Some(rel) = stack.pop() {
+                        for e in std::fs::read_dir(d.join(&rel)).into_iter().flatten().flatten() {
+                            let r = rel.join(e.file_name());
+                            let m = std::fs::symlink_metadata(e.path())?;
+                            if m.is_dir() {
+                                stack.push(r);
+                            } else if m.is_file() {
+                                all.push(json!({ "job": j, "path": r.to_string_lossy(), "size": m.len() }));
+                            }
+                        }
+                    }
+                }
+                all.sort_by(|a, b| (a["job"].as_str(), a["path"].as_str()).cmp(&(b["job"].as_str(), b["path"].as_str())));
+                Ok(ArtifactAnswer::List(Value::Array(all)))
+            }
+            Some(p) => {
+                let hits: Vec<(String, PathBuf)> = jobs.iter().map(|(j, d)| (j.clone(), d.join(p))).filter(|(_, f)| std::fs::symlink_metadata(f).is_ok_and(|m| m.is_file())).collect();
+                match hits.as_slice() {
+                    [] => Err(Error::NotFound(format!("run {run} has no artifact {p}{}", job.map(|j| format!(" from {j}")).unwrap_or_default()))),
+                    [(_, f)] => Ok(ArtifactAnswer::File(f.clone(), std::fs::metadata(f)?.len())),
+                    many => Err(Error::BadRequest(format!("{p} is in more than one job's artifacts ({}): say which with --job", many.iter().map(|(j, _)| j.as_str()).collect::<Vec<_>>().join(", ")))),
+                }
+            }
+        }
     }
 
     /// A branch's (or commit's) CI annotations, by job (mf-pvx.2). Untrusted text from jobs.
