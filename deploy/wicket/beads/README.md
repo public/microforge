@@ -36,5 +36,12 @@ the password in ~/.config/beads/credentials:
 
 An agent's box connects through a link (its zone listed in `accept_from`).
 
+Stale claims (mf-tj0.5): a claim takes a 5-minute lease, renewed by `bd heartbeat`, which `mf
+prime` (each session start and compaction) and every mf command on an issue's branch run. Every
+10 minutes the server runs `bd reclaim --older-than 2h` (`RECLAIM_AFTER`) on each database, so an
+issue whose session died is back in `bd ready` within about two and a quarter hours, with a
+recovery note naming its old holder; a session that's alive keeps its claims. build.sh copies
+`bd` into program/ for this; without it the server says so and reclaims nothing.
+
 The sync token (mf-beads-sync) expires: renew it before then (`mf token add --agent beads-sync
 --repos microforge --expires <...>` and the second command of step 2).

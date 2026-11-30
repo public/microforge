@@ -11,6 +11,10 @@
 #    public name (a human approves it once) for clones on the LAN.
 # 4. At each start, and every 10 minutes, it pulls from mf (clones that still sync through
 #    refs/dolt write there) and pushes the merged database back, so mf's backups hold it.
+# 5. Every 10 minutes it reclaims stale claims (mf-tj0.5): an in_progress issue whose lease
+#    (5 minutes, renewed by bd heartbeat, which mf prime and mf's branch commands run) ran out
+#    more than RECLAIM_AFTER ago goes back to ready, a note saying whose it was. A session that
+#    died mid-issue frees it; one that's alive keeps it.
 set -euo pipefail
 D=/volumes/beads
 mkdir -p "$D"
@@ -70,13 +74,32 @@ echo "beads-start: expose 3306: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/
 if [ "$public" = yes ]; then
   echo "beads-start: public name beads: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"public","name":"beads","port":3306,"scope":"standing","service":"mysql","speaks_first":"server","reason":"Beads: the shared issue database for microforge"}}}')" >&2
 fi
+# bd talks to this server as a client does: a project directory per database, and the password
+# where bd looks for it.
+bd=/workspace/bd
+reclaim_after=${RECLAIM_AFTER:-2h}
+if [ -x "$bd" ]; then
+  mkdir -p "$HOME/.config/beads"
+  umask 077
+  printf '[127.0.0.1:3306]\npassword = %s\n' "$pw" > "$HOME/.config/beads/credentials"
+  umask 022
+  for db in $dbs; do
+    mkdir -p "$D/.bd/$db/.beads"
+    printf '{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_server_host":"127.0.0.1","dolt_server_port":3306,"dolt_server_user":"beads","dolt_database":"%s"}\n' "$db" > "$D/.bd/$db/.beads/metadata.json"
+  done
+else
+  echo "beads-start: no bd in the program: stale claims aren't reclaimed (build.sh copies it)" >&2
+fi
 # Merge what reached mf, then back to mf, every 10 minutes while the server runs; inside the
-# server (its procedures), as it holds the database.
+# server (its procedures), as it holds the database. Then reclaim stale claims.
 ( while sleep 600; do
     for db in $dbs; do
       for p in "dolt_pull('origin', 'main')" "dolt_push('origin', 'main')"; do
         "$dolt" sql -q "use $db; call $p" 2>&1 | tail -1 | sed "s/^/beads-start: $db: ${p%%(*}: /" >&2 || true
       done
+      if [ -x "$bd" ]; then
+        (cd "$D/.bd/$db" && BEADS_ACTOR="beads server" DO_NOT_TRACK=1 "$bd" reclaim --older-than "$reclaim_after" 2>&1 | grep -v '^ *$' | tail -3 | sed "s/^/beads-start: $db: reclaim: /" >&2) || true
+      fi
     done
   done ) &
 wait "$srv"

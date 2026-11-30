@@ -845,8 +845,12 @@ fn a_client_that_goes_quiet_is_cut_off_and_its_slot_comes_back() {
         got.push_str(&String::from_utf8_lossy(&buf[..n]));
     }
     assert!(got.starts_with("HTTP/1.1 400"), "{got}");
-    let r = ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap();
-    assert_eq!(r.status(), 200);
+    // The slot frees just after the answer goes out: allow it a moment.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call().is_err() {
+        assert!(Instant::now() < deadline, "the slot never came back after the stalled push");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // A client that stops reading a big answer doesn't hold its slot either: a clone of a repo
     // that's too big to buffer is out of scope here, so a slow reader of a package will do.
     let big = tmp.path().join("big");
@@ -1294,7 +1298,8 @@ fn prime_shows_mains_rules_your_claimed_issues_and_whats_ready() {
     ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
     // A stand-in bd: alex has claimed mf-50; mf-51 is ready.
     let bd = tmp.path().join("bd");
-    std::fs::write(&bd, "#!/bin/sh\ncase \"$1\" in\n list) echo '[{\"id\":\"mf-50\",\"title\":\"the claimed one\",\"priority\":1,\"issue_type\":\"task\"}]' ;;\n ready) echo '[{\"id\":\"mf-51\",\"title\":\"the next one\",\"priority\":2,\"issue_type\":\"task\"}]' ;;\nesac\n").unwrap();
+    let beats = tmp.path().join("heartbeats");
+    std::fs::write(&bd, format!("#!/bin/sh\ncase \"$1\" in\n list) echo '[{{\"id\":\"mf-50\",\"title\":\"the claimed one\",\"priority\":1,\"issue_type\":\"task\"}}]' ;;\n ready) echo '[{{\"id\":\"mf-51\",\"title\":\"the next one\",\"priority\":2,\"issue_type\":\"task\"}}]' ;;\n heartbeat) echo \"$2\" >> {} ;;\nesac\n", beats.display())).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&bd, std::fs::Permissions::from_mode(0o755)).unwrap();
     let prime = || {
@@ -1304,6 +1309,8 @@ fn prime_shows_mains_rules_your_claimed_issues_and_whats_ready() {
     // No .mf/prime.md on main yet: the default rules.
     let p = prime();
     assert!(p.contains("# Working here") && p.contains("mf merge"), "{p}");
+    // A session priming is alive: its claim's lease is renewed (mf-tj0.5).
+    assert_eq!(std::fs::read_to_string(&beats).unwrap(), "mf-50\n");
     // main's own rules, never a branch's.
     ok(&git(&work, &["checkout", "-q", "-b", "main"]));
     std::fs::create_dir_all(work.join(".mf")).unwrap();
@@ -1312,7 +1319,10 @@ fn prime_shows_mains_rules_your_claimed_issues_and_whats_ready() {
     ok(&git(&work, &["add", "-A"]));
     ok(&git(&work, &["commit", "-q", "-m", "rules"]));
     ok(&git(&work, &["push", "-q", "origin", "HEAD:refs/heads/agent/mf-49-rules"]));
-    ok(&mf(&s, &tok, &["-R", "pr", "ci", "wait", "agent/mf-49-rules", "--timeout", "60"]));
+    // An mf command on an issue's branch renews that issue's lease.
+    let o = Command::new(MF).args(["-R", "pr", "ci", "wait", "agent/mf-49-rules", "--timeout", "60"]).env("MF_URL", &s.url).env("MF_TOKEN", &tok).env("MF_BD", &bd).output().unwrap();
+    ok(&o);
+    assert_eq!(std::fs::read_to_string(&beats).unwrap(), "mf-50\nmf-49\n");
     ok(&mf(&s, &tok, &["-R", "pr", "merge", "agent/mf-49-rules"]));
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-50-claimed"]));
     std::fs::write(work.join(".mf/prime.md"), "# A branch's rules\n").unwrap();

@@ -61,7 +61,7 @@ branches, CI and reviews, then the top of `bd ready`. Start from what it says.
 | Issue (bd) | Branch (mf) | Who | Next step | When it goes wrong |
 |---|---|---|---|---|
 | ready | none | anyone | `bd update <id> --claim` | claimed by someone else: pick another from `bd ready` |
-| in progress (claimed) | none yet | you | `git checkout --no-track -b agent/<id>-<slug> origin/main` | a claim nobody works on: ask its owner before taking it (`bd show <id>` says who and since when) |
+| in progress (claimed) | none yet | you | `git checkout --no-track -b agent/<id>-<slug> origin/main` | a claim nobody works on comes back to `bd ready` by itself two hours after its session stops (mf prime and mf commands on the branch keep a live one's) |
 | in progress | pushed, CI queued or running | mf | `mf ci wait <branch>` | queued long: `mf queue` says who it waits on |
 | in progress | CI fail | you | `mf ci status`, then `mf ci summary <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <wf>/<job> --tail 200`; fix, push | a failure outside the commit (a box that died): `mf ci run <branch>` reruns it |
 | in progress | CI pass | you | read `git diff origin/main...HEAD` as a reviewer would | |

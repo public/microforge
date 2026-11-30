@@ -379,6 +379,7 @@ impl Client {
     }
 
     pub fn status(&self, repo: &str, branch: &str) -> Result<()> {
+        heartbeat_branch(branch);
         let v = self.get(&format!("/api/repos/{}/status?ref={}", enc(repo), enc(branch)))?;
         self.print(&v, |v| {
             let sha = v["sha"].as_str().unwrap_or("");
@@ -444,6 +445,7 @@ impl Client {
     /// Block until the branch head's CI result is final. Exits non-zero
     /// unless it passed, so agents can `mf ci wait x && ...`.
     pub fn ci_wait(&self, repo: &str, branch: &str, timeout: Duration) -> Result<bool> {
+        heartbeat_branch(branch);
         let deadline = Instant::now() + timeout;
         loop {
             let v = self.ci(repo, branch)?;
@@ -632,6 +634,12 @@ impl Client {
         let rules = p["text"].as_str().map(str::to_string).unwrap_or_else(|| DEFAULT_PRIME.to_string());
         let actor = bd_actor();
         let claimed = bd_json(&["list", "--status", "in_progress", "--assignee", &actor, "--json"]);
+        // A session starting (or compacting) is alive: renew its claims' leases.
+        if let Ok(list) = &claimed {
+            for id in list.as_array().into_iter().flatten().filter_map(|i| i["id"].as_str()) {
+                heartbeat(id);
+            }
+        }
         let top = bd_json(&["ready", "--json"]);
         let queue = self.get(&format!("/api/queue?repo={}", enc(repo))).unwrap_or(Value::Null);
         if self.json {
@@ -806,6 +814,7 @@ impl Client {
     }
 
     pub fn ci_run(&self, repo: &str, branch: &str, first: bool) -> Result<()> {
+        heartbeat_branch(branch);
         let v = self.post(&format!("/api/repos/{}/ci/run", enc(repo)), json!({ "ref": branch, "first": first }))?;
         self.print(&v, |v| {
             let sha = v["sha"].as_str().unwrap_or("");
@@ -821,6 +830,7 @@ impl Client {
     }
 
     pub fn request_review(&self, repo: &str, branch: &str) -> Result<()> {
+        heartbeat_branch(branch);
         let v = self.post(&format!("/api/repos/{}/request", enc(repo)), json!({ "ref": branch }))?;
         self.print(&v, |v| {
             let sha = v["sha"].as_str().unwrap_or("");
@@ -869,6 +879,9 @@ impl Client {
     }
 
     pub fn merge_queue(&self, repo: &str, branches: &[String], first: bool) -> Result<()> {
+        for b in branches {
+            heartbeat_branch(b);
+        }
         let v = self.post(&format!("/api/repos/{}/merge-queue", enc(repo)), json!({ "refs": branches, "first": first }))?;
         self.print(&v, |v| {
             v["queue"].as_array().into_iter().flatten().map(|q| {
@@ -880,6 +893,7 @@ impl Client {
     }
 
     pub fn merge(&self, repo: &str, branch: &str) -> Result<()> {
+        heartbeat_branch(branch);
         let v = self.post(&format!("/api/repos/{}/merge", enc(repo)), json!({ "ref": branch }))?;
         self.print(&v, |v| {
             let mut s = format!("main is now {}", v["merged"].as_str().unwrap_or(""));
@@ -968,6 +982,32 @@ fn bd_actor() -> String {
     }
     let git = std::process::Command::new("git").args(["config", "user.name"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty());
     git.or_else(|| std::env::var("USER").ok()).unwrap_or_default()
+}
+
+/// Renew the lease on a claimed issue (mf-tj0.5): best effort and silent. bd's lease is short
+/// (5 minutes) and the beads server reclaims leases stale for two hours, so a live session's
+/// mf commands keep its claim; a dead session's comes back to `bd ready`.
+pub fn heartbeat(issue: &str) {
+    let bd = std::env::var("MF_BD").unwrap_or_else(|_| "bd".into());
+    let Ok(mut child) = std::process::Command::new(&bd).args(["heartbeat", issue]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else { return };
+    // Never hold the command up for long: a server that doesn't answer is skipped.
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Renew the lease on the issue a branch works on (`agent/<issue>-…`), if it names one.
+pub fn heartbeat_branch(branch: &str) {
+    let full = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{branch}") };
+    if let Some(issue) = crate::forge::issue_of(&full) {
+        heartbeat(&issue);
+    }
 }
 
 /// A bd command's JSON, or why it couldn't be had.
