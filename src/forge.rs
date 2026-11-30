@@ -37,6 +37,9 @@ pub struct CiNote {
     /// One entry per workflow job, in the order they run.
     #[serde(default)]
     pub jobs: Vec<JobResult>,
+    /// The CI worker running it (mf-chb.3): only it, or recovery after it's gone, ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
 }
 
 /// One job of a commit's CI run.

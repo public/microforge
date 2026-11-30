@@ -377,44 +377,132 @@ pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
     // Off the server's own thread, so it listens at once; the workers start
     // only once the sweep is done, so none of them takes a job first.
     let since = chrono::Utc::now();
+    // This worker's heartbeat (mf-chb.3), first thing, so no recovery takes it for gone.
+    let beat = |f: &Forge| crate::store::open(&f.root.dir).and_then(|c| crate::store::worker_beat(&c, me(), crate::serve_lock::holder(), chrono::Utc::now().timestamp()));
+    if let Err(e) = beat(&forge) {
+        eprintln!("mf ci: worker heartbeat: {e:#}");
+    }
+    let f = forge.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(WORKER_BEAT);
+        if let Err(e) = beat(&f) {
+            eprintln!("mf ci: worker heartbeat: {e:#}");
+        }
+    });
+    // The leader recovers what gone workers left: at start, then whenever one goes stale.
+    let f = forge.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(300));
+        crate::serve_lock::as_leader(|| {
+            let stale = crate::store::open(&f.root.dir).and_then(|c| crate::store::workers(&c)).map(|w| w.iter().any(|w| !worker_alive(w)));
+            if stale.unwrap_or(false) {
+                recover(&f, since);
+            }
+        });
+    });
     std::thread::spawn(move || {
-        // Recovery is the leader's alone (mf-chb.5): another process would take a live
-        // server's runs for interrupted and sweep its jobs' directories.
+        // Recovery is the leader's alone (mf-chb.5), and touches only what this worker or a
+        // gone one left (mf-chb.3): never a live peer's runs, claims or directories.
         crate::serve_lock::as_leader(|| recover(&forge, since));
         start_workers(forge, jobs);
     });
 }
 
-/// What a stopped server left: its runs marked interrupted, its claims dropped, its jobs'
-/// working directories removed.
+/// How often a CI worker beats, and how long without one before it's taken for gone.
+const WORKER_BEAT: Duration = Duration::from_secs(10);
+const WORKER_STALE: Duration = Duration::from_secs(60);
+
+/// Whether a worker is alive: this one; not one inside an mf serve that no longer holds the
+/// data root's serve.lock (only the holder serves, so that server is gone, however fresh its
+/// last heartbeat); and one whose heartbeat is fresh.
+fn worker_alive(w: &crate::store::Worker) -> bool {
+    if w.id == me() {
+        return true;
+    }
+    if let (Some(theirs), Some(mine)) = (w.serve.as_deref(), crate::serve_lock::holder()) {
+        if theirs != mine {
+            return false;
+        }
+    }
+    chrono::Utc::now().timestamp() - w.beat < WORKER_STALE.as_secs() as i64
+}
+
+/// A job's working directory's name starts with its worker's (mf-chb.3).
+fn work_prefix(worker: &str) -> String {
+    format!("mf-ci-{}-", worker.replace(':', "_"))
+}
+
+/// The workers alive now (this one always), and those gone.
+fn workers_now(forge: &Forge) -> Result<(Vec<String>, Vec<String>)> {
+    let c = crate::store::open(&forge.root.dir)?;
+    let (mut alive, mut gone) = (vec![me().to_string()], vec![]);
+    for w in crate::store::workers(&c)? {
+        if worker_alive(&w) {
+            if w.id != me() {
+                alive.push(w.id);
+            }
+        } else {
+            gone.push(w.id);
+        }
+    }
+    Ok((alive, gone))
+}
+
+/// What gone workers left: their runs marked interrupted, their claims dropped, their jobs'
+/// working directories removed; then they're forgotten. Leftovers naming no worker (from an
+/// older mf) count as gone when they're older than this server.
 fn recover(forge: &Forge, since: chrono::DateTime<chrono::Utc>) {
-    {
-        if let Err(e) = interrupted(forge, since) {
-            eprintln!("mf ci: marking interrupted runs: {e:#}");
+    let (alive, gone) = match workers_now(forge) {
+        Ok(w) => w,
+        Err(e) => return eprintln!("mf ci: recovery: reading the workers: {e:#}"),
+    };
+    if let Err(e) = interrupted(forge, since, &alive) {
+        eprintln!("mf ci: marking interrupted runs: {e:#}");
+    }
+    // Jobs a gone worker had claimed: their runs are interrupted (marked above).
+    match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_drop_claims_but(&c, &alive)) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("mf ci: dropped {n} job(s) a stopped worker had claimed"),
+        Err(e) => eprintln!("mf ci: dropping a stopped worker's claims: {e:#}"),
+    }
+    match sweep_work(&forge.root.work_dir(), since, &alive) {
+        Ok(0) => {}
+        Ok(n) => eprintln!("mf ci: removed {n} working director(ies) a stopped worker left"),
+        Err(e) => eprintln!("mf ci: sweeping old working directories: {e:#}"),
+    }
+    if let Ok(c) = crate::store::open(&forge.root.dir) {
+        for g in &gone {
+            let _ = crate::store::worker_forget(&c, g);
         }
-        // Jobs a stopped server had claimed: their runs are interrupted (marked above).
-        match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_drop_stale_claims(&c, me())) {
-            Ok(0) => {}
-            Ok(n) => eprintln!("mf ci: dropped {n} job(s) a stopped server had claimed"),
-            Err(e) => eprintln!("mf ci: dropping a stopped server's claims: {e:#}"),
-        }
-        match sweep_work(&forge.root.work_dir(), since) {
-            Ok(0) => {}
-            Ok(n) => eprintln!("mf ci: removed {n} working director(ies) a stopped server left"),
-            Err(e) => eprintln!("mf ci: sweeping old working directories: {e:#}"),
-        }
+    }
+}
+
+/// Whether a leftover's owner is gone: a worker not alive, or none named (an older mf's) and
+/// the leftover older than this server.
+fn owner_gone(owner: Option<&str>, before_since: bool, alive: &[String]) -> bool {
+    match owner {
+        Some(w) => !alive.iter().any(|a| a == w),
+        None => before_since,
     }
 }
 
 /// Remove the jobs' working directories made before `since` (this server's
 /// start): their jobs died with the server that made them. Returns how many.
-pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>) -> Result<usize> {
+pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[String]) -> Result<usize> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Ok(0) };
     let since = std::time::SystemTime::from(since);
+    let prefixes: Vec<String> = alive.iter().map(|a| work_prefix(a)).collect();
     let mut n = 0;
     for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("mf-ci-") || prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+            continue;
+        }
+        // A worker-named directory whose worker isn't alive goes; an unnamed one (an older
+        // mf's) only if it's older than this server.
+        let named = name.strip_prefix("mf-ci-").is_some_and(|r| r.split('-').next().is_some_and(|w| w.contains('_')));
         let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < since);
-        if old && e.file_name().to_string_lossy().starts_with("mf-ci-") {
+        if named || old {
             std::fs::remove_dir_all(e.path()).with_context(|| format!("removing {}", e.path().display()))?;
             n += 1;
         }
@@ -459,7 +547,7 @@ pub const INTERRUPTED: &str = "interrupted: the server stopped during this run (
 /// that passed stay passed. Only notes started before `since` (this worker's
 /// start) are marked: one started later is another live server's, should two
 /// ever share a data root. Returns how many notes it marked.
-pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>) -> Result<usize> {
+pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String]) -> Result<usize> {
     let mut n = 0;
     for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let repo = forge.repo(&name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -470,7 +558,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>) -> Resul
             }
             // A time this worker can't read isn't one it wrote: the note predates it.
             let before = chrono::DateTime::parse_from_rfc3339(&note.started).map_or(true, |t| t < since);
-            if !before {
+            if !owner_gone(note.worker.as_deref(), before, alive) {
                 continue;
             }
             for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
@@ -599,6 +687,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         pushed_by: Some(job.pushed_by.clone()).filter(|s| !s.is_empty()),
         on_behalf_of: job.on_behalf_of.clone(),
         jobs: vec![],
+        worker: Some(me().to_string()),
     };
     let write = |n: &CiNote| forge.write_ci_note(&repo, n).map_err(|e| anyhow::anyhow!("{e:?}"));
     write(&note)?;
@@ -1564,7 +1653,7 @@ struct JobCtx<'a> {
 /// the sandbox with the profile's paths and env.
 fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
     std::fs::create_dir_all(ctx.work)?;
-    let tmp = tempfile::Builder::new().prefix("mf-ci-").tempdir_in(ctx.work)?;
+    let tmp = tempfile::Builder::new().prefix(&work_prefix(me())).tempdir_in(ctx.work)?;
     // A box's /workspace is a copy of `box/`: its checkout, script and prelude, nothing else.
     let boxdir = tmp.path().join("box");
     std::fs::create_dir(&boxdir)?;
@@ -1755,6 +1844,33 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn recovery_leaves_a_live_workers_directories_and_runs_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let work = t.path().join("work");
+        let since = chrono::Utc::now();
+        let mk = |name: &str| std::fs::create_dir_all(work.join(name)).unwrap();
+        // This worker's, a live peer's, a gone worker's (all newer than this server), and an
+        // older mf's unnamed one, older than this server.
+        mk(&format!("{}abc", work_prefix(me())));
+        mk(&format!("{}abc", work_prefix("77:aaaaaaaaaaaa")));
+        mk(&format!("{}abc", work_prefix("88:bbbbbbbbbbbb")));
+        mk("mf-ci-XyZ123");
+        std::fs::File::open(work.join("mf-ci-XyZ123")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        mk("mf-ci-Fresh9");
+        let alive = vec![me().to_string(), "77:aaaaaaaaaaaa".to_string()];
+        assert_eq!(sweep_work(&work, since, &alive).unwrap(), 2);
+        let mut left: Vec<String> = std::fs::read_dir(&work).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        let mut want = vec![format!("{}abc", work_prefix(me())), format!("{}abc", work_prefix("77:aaaaaaaaaaaa")), "mf-ci-Fresh9".to_string()];
+        want.sort();
+        assert_eq!(left, want, "the gone worker's and the old unnamed one go");
+        // A run note: a live worker's stays running; a gone one's, or an old unnamed one's, ends.
+        assert!(!owner_gone(Some("77:aaaaaaaaaaaa"), true, &alive));
+        assert!(owner_gone(Some("88:bbbbbbbbbbbb"), false, &alive));
+        assert!(owner_gone(None, true, &alive) && !owner_gone(None, false, &alive));
+    }
 
     #[test]
     fn a_publishing_job_on_main_follows_main_before_the_merge_or_publishes_nothing() {

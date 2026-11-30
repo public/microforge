@@ -60,6 +60,7 @@ is still process-local, and why it's safe while there is one process:
 | Where | What | Why it holds with one process | The seam if there are more |
 |---|---|---|---|
 | `serve_lock.rs` `LEADER` | whether this process leads the root | only the lock's holder sets it | a lease row in the database (mf-chb.5's `is_leader()`) |
+| `serve_lock.rs` `HOLDER` | this process's serve.lock identity, which its CI workers record | one holder at a time | the same lease row |
 | `merge_queue.rs` `FILE` | serialises queue steps and adds | only the leader steps; adds are one transaction each | the queue's rows, claimed by transaction |
 | `ci.rs` `PERMITS` | this process's job slots (`[ci] jobs`) | a per-process cap | per-worker caps, with a worker id (mf-chb.3) |
 | `ci.rs` `IN_FLIGHT` | runs this process is running, for "running" vs "queued" | one process runs every job | claims naming their worker (mf-chb.3) |

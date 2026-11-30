@@ -70,7 +70,8 @@ pub fn open(root: &Path) -> Result<Connection> {
             at      TEXT NOT NULL,
             PRIMARY KEY (repo, package, version)
          );
-         CREATE TABLE IF NOT EXISTS package_gone (rel TEXT PRIMARY KEY);",
+         CREATE TABLE IF NOT EXISTS package_gone (rel TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, beat INTEGER NOT NULL, serve TEXT);",
         )
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
@@ -333,6 +334,20 @@ mod tests {
     }
 
     #[test]
+    fn workers_beat_and_are_forgotten() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        worker_beat(&c, "1:a", Some("s1"), 100).unwrap();
+        worker_beat(&c, "2:b", None, 100).unwrap();
+        worker_beat(&c, "1:a", Some("s1"), 160).unwrap();
+        let w = workers(&c).unwrap();
+        assert_eq!((w[0].id.as_str(), w[0].beat, w[0].serve.as_deref()), ("1:a", 160, Some("s1")));
+        assert_eq!((w[1].id.as_str(), w[1].serve.as_deref()), ("2:b", None));
+        worker_forget(&c, "2:b").unwrap();
+        assert_eq!(workers(&c).unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_commit_being_run_is_not_claimed_again_and_stale_claims_drop() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path()).unwrap();
@@ -345,8 +360,9 @@ mod tests {
         assert_eq!(j2.sha, "b".repeat(40), "the second job for a running commit waits");
         assert!(spool_claim(&c, "old").unwrap().is_none());
         assert_eq!(spool_waiting(&c).unwrap().len(), 1);
-        // A new server drops what the stopped one had claimed; the waiting job stays.
-        assert_eq!(spool_drop_stale_claims(&c, "new").unwrap(), 2);
+        // A live peer's claims stay; a gone worker's go, and the waiting job stays.
+        assert_eq!(spool_drop_claims_but(&c, &["new".into(), "old".into()]).unwrap(), 0);
+        assert_eq!(spool_drop_claims_but(&c, &["new".into()]).unwrap(), 2);
         let _ = first;
         let (_, j3) = spool_claim(&c, "new").unwrap().unwrap();
         assert_eq!(j3.sha, "a".repeat(40));
@@ -545,8 +561,51 @@ pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
 
 /// At a server's start: jobs a stopped server had claimed are dropped, as their runs are marked
 /// interrupted (`mf ci run` queues one again). Returns how many.
-pub fn spool_drop_stale_claims(c: &Connection, me: &str) -> Result<usize> {
-    Ok(c.execute("DELETE FROM spool WHERE claimed_by IS NOT NULL AND claimed_by != ?1", [me])?)
+/// Drop the spool's claims of every worker but `alive` (mf-chb.3): a claim by a worker that's
+/// gone (stale heartbeat, or none on record) never finishes.
+pub fn spool_drop_claims_but(c: &Connection, alive: &[String]) -> Result<usize> {
+    let claimed: Vec<String> = {
+        let mut st = c.prepare("SELECT DISTINCT claimed_by FROM spool WHERE claimed_by IS NOT NULL")?;
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    let mut n = 0;
+    for w in claimed.iter().filter(|w| !alive.contains(w)) {
+        n += c.execute("DELETE FROM spool WHERE claimed_by = ?1", [w])?;
+    }
+    Ok(n)
+}
+
+/// A CI worker's heartbeat (mf-chb.3): `now` in unix seconds, and the serve.lock holder it runs
+/// inside, if any.
+pub fn worker_beat(c: &Connection, id: &str, serve: Option<&str>, now: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO workers (id, beat, serve) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET beat = excluded.beat, serve = excluded.serve",
+        rusqlite::params![id, now, serve],
+    )?;
+    Ok(())
+}
+
+/// One worker on record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Worker {
+    pub id: String,
+    /// Its last heartbeat, unix seconds.
+    pub beat: i64,
+    /// The serve.lock holder it runs inside (None: a worker outside mf serve).
+    pub serve: Option<String>,
+}
+
+/// Every worker on record.
+pub fn workers(c: &Connection) -> Result<Vec<Worker>> {
+    let mut st = c.prepare("SELECT id, beat, serve FROM workers ORDER BY id")?;
+    let v = st.query_map([], |r| Ok(Worker { id: r.get(0)?, beat: r.get(1)?, serve: r.get(2)? }))?.collect::<rusqlite::Result<_>>()?;
+    Ok(v)
+}
+
+/// Forget a worker whose leftovers were recovered.
+pub fn worker_forget(c: &Connection, id: &str) -> Result<()> {
+    c.execute("DELETE FROM workers WHERE id = ?1", [id])?;
+    Ok(())
 }
 
 /// Hold an exclusive lock on `path` (created if need be) while `f` runs: for a read-modify-write

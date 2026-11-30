@@ -18,6 +18,14 @@ pub const FILE: &str = "serve.lock";
 /// Whether this process leads its data root: it holds serve.lock and keeps it fresh (mf-chb.5).
 static LEADER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// This process's serve.lock identity, once it keeps the lock.
+static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The serve.lock identity this process holds, if it holds it.
+pub fn holder() -> Option<&'static str> {
+    HOLDER.get().map(String::as_str)
+}
+
 /// Whether this process is the data root's leader. Today that's the one mf serve holding
 /// serve.lock; a second server or a worker-only process never is.
 pub fn is_leader() -> bool {
@@ -121,6 +129,7 @@ impl Lock {
 
     /// mf serve's heartbeat: exits the process if another server took the root.
     pub fn keep(self, t: Timing) {
+        let _ = HOLDER.set(self.me.clone());
         LEADER.store(true, std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || loop {
             std::thread::sleep(t.beat);
