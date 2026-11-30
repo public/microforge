@@ -123,3 +123,9 @@ secret_file = "/run/secrets/backblaze-microforge"
 [maintenance]
 every_hours = 24
 prune_days = 3
+
+# mf-gah.7: wicket-main is ~120 MB a merge. Pin a build an installation still runs
+# (mf -R wicket package pin wicket-main <version>) and it stays past the newest 20.
+[retention]
+log_days = 14
+versions = 20

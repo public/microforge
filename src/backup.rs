@@ -69,7 +69,20 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
 
     // Package files: uploaded once each (a published file never changes).
     let pk_prefix = s3.key("packages/");
-    let have: std::collections::HashSet<String> = s3.list(&pk_prefix)?.into_iter().collect();
+    let mut have: std::collections::HashSet<String> = s3.list(&pk_prefix)?.into_iter().collect();
+    // Files of versions deleted or expired since (mf-gah.7) leave the store first: only those
+    // mf.db lists, so a data root that lost its packages never empties the store's copies. One
+    // published again since under the same name is uploaded afresh below.
+    let db = crate::store::open(&root.dir)?;
+    let mut removed = 0;
+    for rel in crate::store::gone(&db)? {
+        let key = format!("{pk_prefix}{rel}");
+        if have.remove(&key) {
+            s3.delete(&key)?;
+            removed += 1;
+        }
+        crate::store::gone_done(&db, &rel)?;
+    }
     let mut sent = 0;
     for (rel, path) in package_files(&root.dir.join("packages"))? {
         let key = format!("{pk_prefix}{rel}");
@@ -86,7 +99,7 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
     for k in &tarballs[..gone] {
         s3.delete(k)?;
     }
-    Ok(format!("{name} uploaded; {sent} package file(s) uploaded; {gone} old tarball(s) removed from the store"))
+    Ok(format!("{name} uploaded; {sent} package file(s) uploaded, {removed} removed; {gone} old tarball(s) removed from the store"))
 }
 
 /// What the store holds under the prefix: one line per tarball (newest last), then the package files in all.
@@ -197,4 +210,94 @@ pub fn spawn(root: Root, c: BackupConfig) {
             std::thread::sleep(Duration::from_secs(300));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    /// Just enough of S3 (path style) for a backup: list, put, get, delete. Signatures go unchecked.
+    fn fake_s3() -> (String, Arc<Mutex<BTreeMap<String, Vec<u8>>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+        let o = objects.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let url = req.url().to_string();
+                let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+                let key = path.trim_start_matches('/').split_once('/').map(|(_, k)| crate::server::percent_decode(k)).unwrap_or_default();
+                let mut m = o.lock().unwrap();
+                let resp = match req.method() {
+                    tiny_http::Method::Get if query.contains("list-type=2") => {
+                        let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
+                        let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len())).collect();
+                        tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
+                    }
+                    tiny_http::Method::Get => match m.get(&key) {
+                        Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
+                        None => tiny_http::Response::from_string("").with_status_code(404),
+                    },
+                    tiny_http::Method::Put => {
+                        let mut b = vec![];
+                        req.as_reader().read_to_end(&mut b).unwrap();
+                        m.insert(key, b);
+                        tiny_http::Response::from_string("")
+                    }
+                    tiny_http::Method::Delete => {
+                        m.remove(&key);
+                        tiny_http::Response::from_string("").with_status_code(204)
+                    }
+                    _ => tiny_http::Response::from_string("").with_status_code(400),
+                };
+                drop(m);
+                let _ = req.respond(resp);
+            }
+        });
+        (url, objects)
+    }
+
+    #[test]
+    fn a_backup_removes_from_the_store_only_the_files_of_versions_that_went() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let pk = root.dir.join("packages/proj/builds");
+        for v in ["v1", "v2"] {
+            std::fs::create_dir_all(pk.join(v)).unwrap();
+            std::fs::write(pk.join(v).join("mf"), v).unwrap();
+        }
+        let script = d.path().join("backup.sh");
+        std::fs::write(&script, "touch \"$MF_BACKUP_DIR/mf-backup-20261130T000000Z.tar.gz\"\n").unwrap();
+        let secret = d.path().join("secret");
+        std::fs::write(&secret, "s").unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = BackupConfig {
+            every_hours: 1,
+            script,
+            dir: d.path().join("backups"),
+            keep_local: 2,
+            keep: 2,
+            s3: S3Config { endpoint, bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
+        };
+        let said = run_once(&root, &c).unwrap();
+        assert!(said.contains("2 package file(s) uploaded, 0 removed"), "{said}");
+        // v1 goes (expired or deleted); a file the data root merely lacks stays in the store.
+        std::fs::remove_dir_all(pk.join("v1")).unwrap();
+        std::fs::remove_dir_all(pk.join("v2")).unwrap();
+        crate::store::gone_add(&crate::store::open(&root.dir).unwrap(), &["proj/builds/v1/mf".into()]).unwrap();
+        let said = run_once(&root, &c).unwrap();
+        assert!(said.contains("0 package file(s) uploaded, 1 removed"), "{said}");
+        let keys: Vec<String> = objects.lock().unwrap().keys().filter(|k| k.starts_with("mf/packages/")).cloned().collect();
+        assert_eq!(keys, ["mf/packages/proj/builds/v2/mf"]);
+        assert!(crate::store::gone(&crate::store::open(&root.dir).unwrap()).unwrap().is_empty());
+        // Published again under the same name, it's uploaded afresh, not left stale.
+        std::fs::create_dir_all(pk.join("v2")).unwrap();
+        std::fs::write(pk.join("v2/mf"), "v2 again").unwrap();
+        crate::store::gone_add(&crate::store::open(&root.dir).unwrap(), &["proj/builds/v2/mf".into()]).unwrap();
+        run_once(&root, &c).unwrap();
+        assert_eq!(objects.lock().unwrap()["mf/packages/proj/builds/v2/mf"], b"v2 again");
+    }
 }

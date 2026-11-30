@@ -284,6 +284,27 @@ impl Client {
         Ok(())
     }
 
+    pub fn package_pin(&self, repo: &str, package: &str, version: &str, pin: bool) -> Result<()> {
+        let v: Value = if pin {
+            self.call("POST", &format!("/api/repos/{}/pins", enc(repo)), Some(serde_json::json!({ "package": package, "version": version })))?.into_json()?
+        } else {
+            self.call("DELETE", &format!("/api/repos/{}/pins/{}/{}", enc(repo), enc(package), enc(version)), None)?.into_json()?
+        };
+        self.print(&v, |_| format!("{} {package} {version}", if pin { "pinned" } else { "unpinned" }));
+        Ok(())
+    }
+
+    pub fn package_pins(&self, repo: &str) -> Result<()> {
+        let v = self.get(&format!("/api/repos/{}/pins", enc(repo)))?;
+        self.print(&v, |v| {
+            let rows: Vec<String> = v.as_array().into_iter().flatten()
+                .map(|p| format!("{} {}  pinned by {} at {}", p["package"].as_str().unwrap_or("?"), p["version"].as_str().unwrap_or("?"), p["by"].as_str().unwrap_or("?"), p["at"].as_str().unwrap_or("?")))
+                .collect();
+            if rows.is_empty() { "no pins".into() } else { rows.join("\n") }
+        });
+        Ok(())
+    }
+
     pub fn repo_list(&self) -> Result<()> {
         let v = self.get("/api/repos")?;
         self.print(&v, |v| {

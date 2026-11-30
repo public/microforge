@@ -76,7 +76,7 @@ fn token_from(req: &Request) -> Option<String> {
     Some(pass.to_string())
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -337,6 +337,9 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Get, ["api", "repos", r, "packages", pkg]) => json_resp(200, &json!(forge.package_versions(r, pkg)?)),
         (Get, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &json!(forge.package_version(r, pkg, ver)?)),
         (Delete, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &forge.package_delete(p, r, pkg, ver)?),
+        (Get, ["api", "repos", r, "pins"]) => json_resp(200, &json!(forge.package_pins(r)?)),
+        (Post, ["api", "repos", r, "pins"]) => json_resp(201, &forge.package_pin(p, r, &need(body, query, "package")?, &need(body, query, "version")?)?),
+        (Delete, ["api", "repos", r, "pins", pkg, ver]) => json_resp(200, &forge.package_unpin(p, r, pkg, ver)?),
         _ => return Err(Error::NotFound(format!("no route {method} {path}"))),
     })
 }

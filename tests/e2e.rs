@@ -767,6 +767,30 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
 }
 
 #[test]
+fn a_pinned_version_is_listed_and_kept_from_deletion_until_unpinned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "proj"]));
+    let build = tmp.path().join("build.tar.gz");
+    std::fs::write(&build, "a build").unwrap();
+    ok(&mf(&s, &owner, &["-R", "proj", "package", "upload", "builds", "v1", build.to_str().unwrap()]));
+    assert_eq!(ok(&mf(&s, &owner, &["-R", "proj", "package", "pins"])).trim(), "no pins");
+    ok(&mf(&s, &owner, &["-R", "proj", "package", "pin", "builds", "v1"]));
+    refused_says(&mf(&s, &owner, &["-R", "proj", "package", "pin", "builds", "v9"]), "no version v9");
+    assert!(ok(&mf(&s, &owner, &["-R", "proj", "package", "pins"])).contains("builds v1  pinned by alex"));
+    refused_says(&mf(&s, &owner, &["-R", "proj", "package", "delete", "builds", "v1"]), "is pinned");
+    ok(&mf(&s, &owner, &["-R", "proj", "package", "unpin", "builds", "v1"]));
+    refused_says(&mf(&s, &owner, &["-R", "proj", "package", "unpin", "builds", "v1"]), "isn't pinned");
+    ok(&mf(&s, &owner, &["-R", "proj", "package", "delete", "builds", "v1"]));
+    // mf.toml's [retention] is checked like the rest, and named at start.
+    let conf = root.join("mf.toml");
+    std::fs::write(&conf, format!("{}\n[retention]\nlog_days = 14\n", std::fs::read_to_string(&conf).unwrap())).unwrap();
+    refused_says(&Command::new(MF).args(["config", "check", "--config"]).arg(&conf).output().unwrap(), "versions");
+}
+
+#[test]
 fn the_client_finds_its_token_in_mf_token_then_mf_token_file_or_is_told_it_is_injected() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

@@ -62,6 +62,10 @@ fn read_version(dir: &Path) -> Result<Option<VersionInfo>> {
     }
 }
 
+pub(crate) fn files_json(v: &VersionInfo) -> Vec<serde_json::Value> {
+    v.files.iter().map(|f| serde_json::json!({ "file": f.name, "sha256": f.sha256 })).collect()
+}
+
 fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(v).map_err(|e| Error::Internal(e.into()))?)?;
@@ -208,22 +212,71 @@ impl Forge {
         Ok(info)
     }
 
-    /// Delete a whole version (an upload cut short, a wrong build).
+    /// Delete a whole version (an upload cut short, a wrong build). A pinned one stays until
+    /// it's unpinned.
     pub fn package_delete(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.version_dir(repo, package, version)?;
+        if let Some(pin) = self.pin_of(repo, package, version)? {
+            return Err(Error::Refused(serde_json::json!({
+                "error": format!("{package} {version} is pinned (by {}, {}): unpin it first (mf package unpin)", pin.by, pin.at),
+            })));
+        }
+        let v = self.remove_version(repo, package, version)?;
+        self.audit(&self.repo(repo)?, p, "package_delete", serde_json::json!({ "package": package, "version": version, "files": files_json(&v) }));
+        Ok(serde_json::json!({ "deleted": v }))
+    }
+
+    /// Remove a version's directory, under the packages lock, and list its files for the next
+    /// backup to remove from the store.
+    pub(crate) fn remove_version(&self, repo: &str, package: &str, version: &str) -> Result<VersionInfo> {
         let dir = self.version_dir(repo, package, version)?;
         let _g = self.write.lock().unwrap();
         let lockf = self.packages_dir(repo)?.join(".lock");
         let v = crate::store::with_file_lock(&lockf, || {
             Ok((|| -> Result<VersionInfo> {
                 let v = read_version(&dir)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;
+                let mut rels: Vec<String> = v.files.iter().map(|f| format!("{repo}/{package}/{version}/{}", f.name)).collect();
+                rels.push(format!("{repo}/{package}/{version}/version.json"));
+                let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+                crate::store::gone_add(&c, &rels).map_err(Error::Internal)?;
                 std::fs::remove_dir_all(&dir)?;
                 Ok(v)
             })())
         })
         .map_err(Error::Internal)??;
-        let files: Vec<_> = v.files.iter().map(|f| serde_json::json!({ "file": f.name, "sha256": f.sha256 })).collect();
-        self.audit(&self.repo(repo)?, p, "package_delete", serde_json::json!({ "package": package, "version": version, "files": files }));
-        Ok(serde_json::json!({ "deleted": v }))
+        Ok(v)
+    }
+
+    pub fn pin_of(&self, repo: &str, package: &str, version: &str) -> Result<Option<crate::store::Pin>> {
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        let pins = crate::store::pins(&c, repo).map_err(Error::Internal)?;
+        Ok(pins.into_iter().find(|p| p.package == package && p.version == version))
+    }
+
+    /// Keep a version from retention, e.g. the build an installation runs (mf-gah.7).
+    pub fn package_pin(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.package_version(repo, package, version)?;
+        let pin = crate::store::Pin { repo: repo.into(), package: package.into(), version: version.into(), by: p.actor(), at: now() };
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::pin(&c, &pin).map_err(Error::Internal)?;
+        self.audit(&self.repo(repo)?, p, "package_pin", serde_json::json!({ "package": package, "version": version }));
+        Ok(serde_json::json!(pin))
+    }
+
+    pub fn package_unpin(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.version_dir(repo, package, version)?;
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        if !crate::store::unpin(&c, repo, package, version).map_err(Error::Internal)? {
+            return Err(Error::NotFound(format!("{package} {version} isn't pinned")));
+        }
+        self.audit(&self.repo(repo)?, p, "package_unpin", serde_json::json!({ "package": package, "version": version }));
+        Ok(serde_json::json!({ "unpinned": { "package": package, "version": version } }))
+    }
+
+    pub fn package_pins(&self, repo: &str) -> Result<Vec<crate::store::Pin>> {
+        self.repo(repo)?;
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::pins(&c, repo).map_err(Error::Internal)
     }
 
     /// The next package id, from mf.db's counter (mf-chb.1): never handed out twice.

@@ -11,6 +11,7 @@ mod merge_queue;
 mod notify;
 mod packages;
 mod release;
+mod retention;
 mod repoconf;
 mod s3;
 mod serve_lock;
@@ -443,8 +444,14 @@ enum PackageCmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Delete a whole version (owner), e.g. an upload cut short.
+    /// Delete a whole version (owner), e.g. an upload cut short. A pinned one is refused until unpinned.
     Delete { package: String, version: String },
+    /// Keep a version from [retention], e.g. the build an installation runs.
+    Pin { package: String, version: String },
+    /// Let retention expire a version again.
+    Unpin { package: String, version: String },
+    /// The repo's pinned versions.
+    Pins,
 }
 
 #[derive(Subcommand)]
@@ -532,6 +539,13 @@ fn run(cli: Cli) -> Result<i32> {
             let mut forge = forge::Forge::new(root);
             forge.limits = file.limits();
             let forge = Arc::new(forge);
+            match retention::RetentionConfig::load(&forge.root)? {
+                Some(r) => {
+                    eprintln!("mf serve: expiring CI logs after {} day(s) and all but the newest {} version(s) of each package (and pinned ones)", r.log_days, r.versions);
+                    retention::spawn(forge.clone(), r);
+                }
+                None => eprintln!("mf serve: no [retention]: nothing is expired, so logs and packages grow"),
+            }
             ci::spawn_worker(forge.clone(), ci.jobs);
             merge_queue::spawn(forge.clone());
             if let Some((tl, c, k)) = tls {
@@ -593,6 +607,7 @@ fn run(cli: Cli) -> Result<i32> {
             ci::Settings::load(&root)?;
             backup::BackupConfig::load(&root)?;
             maintenance::MaintenanceConfig::load(&root)?;
+            retention::RetentionConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
         Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, read_only, root: None, .. } } => {
@@ -681,6 +696,9 @@ fn run(cli: Cli) -> Result<i32> {
             client()?.package_download(&repo()?, package, version, file, output.as_deref())?
         }
         Cmd::Package { cmd: PackageCmd::Delete { package, version } } => client()?.package_delete(&repo()?, package, version)?,
+        Cmd::Package { cmd: PackageCmd::Pin { package, version } } => client()?.package_pin(&repo()?, package, version, true)?,
+        Cmd::Package { cmd: PackageCmd::Unpin { package, version } } => client()?.package_pin(&repo()?, package, version, false)?,
+        Cmd::Package { cmd: PackageCmd::Pins } => client()?.package_pins(&repo()?)?,
         Cmd::Ci { cmd: CiCmd::Status { branch } } => client()?.ci_status(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Wait { branch, timeout } } => {
             let passed = client()?.ci_wait(&repo()?, branch, Duration::from_secs(*timeout))?;

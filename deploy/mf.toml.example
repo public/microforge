@@ -89,3 +89,11 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # start_timeout_s = 300                         # a job's box must fetch its payload within this
 # [ci.profile.rust]
 # image = "microforge/ci-rust@sha256:..."
+
+# [retention]: without it nothing is ever removed. With it, every six hours (the first an hour
+# after start): CI logs older than log_days go, and every version of each package but the
+# newest `versions`, unless pinned (mf package pin). Each expiry is audited (package_expire), and
+# the next backup removes the expired files' copies from the store.
+# [retention]
+# log_days = 30
+# versions = 20

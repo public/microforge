@@ -60,7 +60,16 @@ pub fn open(root: &Path) -> Result<Connection> {
             claimed_by   TEXT
          );
          CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS mints (user TEXT NOT NULL, at INTEGER NOT NULL);",
+         CREATE TABLE IF NOT EXISTS mints (user TEXT NOT NULL, at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS pins (
+            repo    TEXT NOT NULL,
+            package TEXT NOT NULL,
+            version TEXT NOT NULL,
+            by      TEXT NOT NULL,
+            at      TEXT NOT NULL,
+            PRIMARY KEY (repo, package, version)
+         );
+         CREATE TABLE IF NOT EXISTS package_gone (rel TEXT PRIMARY KEY);",
         )
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
@@ -543,6 +552,58 @@ pub fn next_package_id(c: &Connection, root: &Path) -> Result<u64> {
         |r| r.get(0),
     )?;
     Ok(n as u64)
+}
+
+/// A package version kept from retention (mf-gah.7): who pinned it and when.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Pin {
+    pub repo: String,
+    pub package: String,
+    pub version: String,
+    pub by: String,
+    pub at: String,
+}
+
+pub fn pin(c: &Connection, p: &Pin) -> Result<()> {
+    c.execute(
+        "INSERT INTO pins (repo, package, version, by, at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(repo, package, version) DO UPDATE SET by = excluded.by, at = excluded.at",
+        rusqlite::params![p.repo, p.package, p.version, p.by, p.at],
+    )?;
+    Ok(())
+}
+
+/// Whether there was a pin to take away.
+pub fn unpin(c: &Connection, repo: &str, package: &str, version: &str) -> Result<bool> {
+    Ok(c.execute("DELETE FROM pins WHERE repo = ?1 AND package = ?2 AND version = ?3", [repo, package, version])? > 0)
+}
+
+/// A repo's pins, by package then version.
+pub fn pins(c: &Connection, repo: &str) -> Result<Vec<Pin>> {
+    let mut st = c.prepare("SELECT repo, package, version, by, at FROM pins WHERE repo = ?1 ORDER BY package, version")?;
+    let rows = st.query_map([repo], |r| Ok(Pin { repo: r.get(0)?, package: r.get(1)?, version: r.get(2)?, by: r.get(3)?, at: r.get(4)? }))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Package files (paths under MF_ROOT/packages) whose version was deleted or expired: the next
+/// backup removes their copies from the store, then forgets them (mf-gah.7). The backup removes
+/// only what's listed here, never "whatever isn't on disk", so a lost data root can't empty the bucket.
+pub fn gone_add(c: &Connection, rels: &[String]) -> Result<()> {
+    for r in rels {
+        c.execute("INSERT OR IGNORE INTO package_gone (rel) VALUES (?1)", [r])?;
+    }
+    Ok(())
+}
+
+pub fn gone(c: &Connection) -> Result<Vec<String>> {
+    let mut st = c.prepare("SELECT rel FROM package_gone ORDER BY rel")?;
+    let rows = st.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn gone_done(c: &Connection, rel: &str) -> Result<()> {
+    c.execute("DELETE FROM package_gone WHERE rel = ?1", [rel])?;
+    Ok(())
 }
 
 /// Record a token minted over the API for `user` at `now` (unix seconds), if they've minted fewer

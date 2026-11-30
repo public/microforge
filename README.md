@@ -75,9 +75,14 @@ Any token publishes, e.g. a signed build of a commit on main:
 ```sh
 mf package upload builds <commit> dist/app.tar.gz dist/app.tar.gz.sig
 mf package delete builds <commit>     # an upload cut short; files never change otherwise
+mf package pin builds <commit>        # kept from [retention], e.g. the build an installation runs
+mf package pins                       # unpin with mf package unpin builds <commit>
 ```
 
-Packages live in `MF_ROOT/packages/<repo>/<package>/<version>/`.
+Packages live in `MF_ROOT/packages/<repo>/<package>/<version>/`. With `[retention]` in mf.toml
+(`log_days`, `versions`), mf serve removes CI logs older than `log_days` and every version of a
+package but the newest `versions` and the pinned ones, auditing each (`package_expire`); the
+next backup removes their files' copies from the store. Without it nothing is removed.
 
 ## Issues (Beads)
 
