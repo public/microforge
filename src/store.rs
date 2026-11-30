@@ -29,9 +29,15 @@ pub fn open(root: &Path) -> Result<Connection> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     c.busy_timeout(Duration::from_secs(10))?;
-    c.pragma_update(None, "journal_mode", "WAL")?;
-    c.pragma_update(None, "synchronous", "NORMAL")?;
-    c.execute_batch(
+    // Setting up a fresh database (WAL, the schema) while other connections do the same can be
+    // refused at once as "database is locked", without waiting for the busy timeout: try again.
+    let setup = || -> rusqlite::Result<()> {
+        let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            c.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        c.pragma_update(None, "synchronous", "NORMAL")?;
+        c.execute_batch(
         "CREATE TABLE IF NOT EXISTS tokens (
             sha256    TEXT PRIMARY KEY,
             user      TEXT NOT NULL,
@@ -54,10 +60,28 @@ pub fn open(root: &Path) -> Result<Connection> {
             claimed_by   TEXT
          );
          CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);",
-    )?;
+        )
+    };
+    retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
     import_spool_files(&c, root)?;
     Ok(c)
+}
+
+/// Run `f` again (up to ~10 s) while SQLite says the database is busy or locked: for steps
+/// SQLite refuses at once rather than waiting out the busy timeout.
+fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let t0 = std::time::Instant::now();
+    loop {
+        match f() {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) && t0.elapsed() < Duration::from_secs(10) =>
+            {
+                std::thread::sleep(Duration::from_millis(20 + u64::from(rand::random::<u8>() % 80)));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// users.toml's tokens, imported once (recorded in `meta`). The file is left as it was, so a
@@ -351,6 +375,25 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "200");
     }
 
+    /// Many connections opening a fresh root at once, as a busy server's requests do: none is
+    /// refused as locked, and an old spool file is imported exactly once (seen in CI's gVisor box).
+    #[test]
+    fn many_connections_opening_a_fresh_root_at_once_all_succeed() {
+        for _ in 0..5 {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("spool")).unwrap();
+            std::fs::write(d.path().join("spool/20261130T000000.000000-aaaa.json"), serde_json::to_vec(&job(&"d".repeat(40))).unwrap()).unwrap();
+            std::thread::scope(|s| {
+                for _ in 0..12 {
+                    s.spawn(|| {
+                        open(d.path()).unwrap();
+                    });
+                }
+            });
+            assert_eq!(spool_waiting(&open(d.path()).unwrap()).unwrap().len(), 1, "imported once");
+        }
+    }
+
     #[test]
     fn a_snapshot_is_a_working_copy() {
         let d = tempfile::tempdir().unwrap();
@@ -381,16 +424,27 @@ fn import_spool_files(c: &Connection, root: &Path) -> Result<()> {
     };
     files.sort();
     for f in files {
-        match std::fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Job>(&b).ok()) {
+        // Claim the file first (a rename is atomic): two connections opening at once must not
+        // both import it, or the job would be queued twice.
+        let claimed = f.with_extension(format!("importing.{}", std::process::id()));
+        match std::fs::rename(&f, &claimed) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("claiming {}", f.display())),
+        }
+        match std::fs::read(&claimed).ok().and_then(|b| serde_json::from_slice::<Job>(&b).ok()) {
             Some(job) => spool_add(c, &job)?,
             None => eprintln!("mf: dropping unreadable spool file {}", f.display()),
         }
-        std::fs::remove_file(&f).with_context(|| format!("removing {} after importing it", f.display()))?;
+        std::fs::remove_file(&claimed).with_context(|| format!("removing {} after importing it", claimed.display()))?;
     }
     let next = root.join("logs").join("next-run");
     if let Some(n) = std::fs::read_to_string(&next).ok().and_then(|s| s.trim().parse::<i64>().ok()) {
         c.execute("INSERT INTO counters (name, value) VALUES ('run', ?1) ON CONFLICT(name) DO UPDATE SET value = max(value, ?1)", [n])?;
-        std::fs::rename(&next, root.join("logs").join("next-run.imported"))?;
+        match std::fs::rename(&next, root.join("logs").join("next-run.imported")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -476,7 +530,11 @@ pub fn next_package_id(c: &Connection, root: &Path) -> Result<u64> {
     let old = root.join("packages").join("next-id");
     if let Some(n) = std::fs::read_to_string(&old).ok().and_then(|s| s.trim().parse::<i64>().ok()) {
         c.execute("INSERT INTO counters (name, value) VALUES ('package', ?1) ON CONFLICT(name) DO UPDATE SET value = max(value, ?1)", [n])?;
-        std::fs::rename(&old, root.join("packages").join("next-id.imported"))?;
+        // Another connection may have imported it a moment ago.
+        match std::fs::rename(&old, root.join("packages").join("next-id.imported")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
     }
     let n: i64 = c.query_row(
         "INSERT INTO counters (name, value) VALUES ('package', 2) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value - 1",
