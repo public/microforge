@@ -7,6 +7,7 @@ mod config;
 mod forge;
 mod git;
 mod hooks;
+mod http;
 mod merge_queue;
 mod notify;
 mod packages;
@@ -548,11 +549,11 @@ fn run(cli: Cli) -> Result<i32> {
             }
             ci::spawn_worker(forge.clone(), ci.jobs);
             merge_queue::spawn(forge.clone());
-            if let Some((tl, c, k)) = tls {
-                let backend = std::net::ToSocketAddrs::to_socket_addrs(listen.as_str())?.next().context("[serve] listen: no address")?;
-                tls::serve(&tl, tls::config(&c, &k)?, backend)?;
-            }
-            server::serve(forge, &listen)?;
+            let tls = match tls {
+                Some((tl, c, k)) => Some((tl, tls::config(&c, &k)?)),
+                None => None,
+            };
+            server::serve(forge, &listen, tls, file.timeouts())?;
         }
         Cmd::Db { cmd: DbCmd::Snapshot { out, root } } => {
             let root = default_root(root.clone())?;

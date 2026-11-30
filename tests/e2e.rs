@@ -709,9 +709,7 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
     // A push over max_push_mib is refused by its declared length, before any of it is read.
     let mut c = std::net::TcpStream::connect(&addr).unwrap();
     write!(c, "POST /git/proj.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 2 << 20).unwrap();
-    // Read the answer, not to the end: tiny_http won't close the connection until it has read
-    // the rest of the body (mf-gah.9), which never comes. Its slot comes back when the client
-    // goes. (Outside, the TLS relay cuts a client that goes quiet.)
+    // The answer comes before any of the body, and the connection isn't kept for more.
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut got = String::new();
     let mut buf = [0u8; 4096];
@@ -764,6 +762,70 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
     let id = json(&mf(&s, &owner, &["token", "list", "--json"])).as_array().unwrap().iter().find(|t| t["agent"] == "a").unwrap()["id"].as_str().unwrap().to_string();
     ok(&mf(&s, &owner, &["token", "revoke", &id]));
     refused_says(&mf(&s, &owner, &["token", "add", "--agent", "c", "--expires", "1h"]), "mints_per_hour");
+}
+
+#[test]
+fn a_client_that_goes_quiet_is_cut_off_and_its_slot_comes_back() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_serving(&root, "sandbox = \"none\"\n", "max_requests = 1\nheader_timeout_s = 1\nio_timeout_s = 2\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "proj"]));
+    let addr = s.url.strip_prefix("http://").unwrap().to_string();
+    // Closed by mf, within `within`: a read sees the end (or a reset), not a timeout of its own.
+    let closed_within = |c: &mut std::net::TcpStream, within: Duration| {
+        let t0 = Instant::now();
+        c.set_read_timeout(Some(within + Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 4096];
+        loop {
+            match c.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(e) => panic!("still open after {:?}: {e}", t0.elapsed()),
+            }
+        }
+        assert!(t0.elapsed() <= within + Duration::from_secs(2), "closed only after {:?}", t0.elapsed());
+    };
+    // Connected, sending nothing; then half a request's headers.
+    let mut c = std::net::TcpStream::connect(&addr).unwrap();
+    closed_within(&mut c, Duration::from_secs(1));
+    let mut c = std::net::TcpStream::connect(&addr).unwrap();
+    write!(c, "GET /api/repos HTTP/1.1\r\nHo").unwrap();
+    closed_within(&mut c, Duration::from_secs(1));
+    // A push whose body stops: its read fails after io_timeout_s, the push is refused, and the
+    // one request slot comes back while the client is still connected.
+    let auth = format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("x:{owner}")));
+    let mut slow = std::net::TcpStream::connect(&addr).unwrap();
+    write!(slow, "POST /git/proj.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 100000\r\n\r\n0123456789").unwrap();
+    slow.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut got = String::new();
+    let mut buf = [0u8; 4096];
+    while !got.contains("stalled") {
+        let n = slow.read(&mut buf).unwrap();
+        assert!(n > 0, "closed without an answer: {got}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(got.starts_with("HTTP/1.1 400"), "{got}");
+    let r = ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap();
+    assert_eq!(r.status(), 200);
+    // A client that stops reading a big answer doesn't hold its slot either: a clone of a repo
+    // that's too big to buffer is out of scope here, so a slow reader of a package will do.
+    let big = tmp.path().join("big");
+    std::fs::write(&big, vec![7u8; 16 << 20]).unwrap();
+    ok(&mf(&s, &owner, &["-R", "proj", "package", "upload", "big", "v1", big.to_str().unwrap()]));
+    let mut reader = std::net::TcpStream::connect(&addr).unwrap();
+    write!(reader, "GET /api/repos/proj/packages/big/v1/big HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {owner}\r\n\r\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        match ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call() {
+            Ok(r) if r.status() == 200 => break,
+            other => assert!(Instant::now() < deadline, "the slot never came back: {:?}", other.map(|r| r.status())),
+        }
+    }
+    drop(reader);
 }
 
 #[test]

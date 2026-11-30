@@ -237,6 +237,16 @@ pub struct Serve {
     /// Tokens one person may mint through the API in an hour.
     #[serde(default = "Limits::default_mints")]
     pub mints_per_hour: usize,
+    /// Seconds a client has to send a request's headers (and finish a TLS handshake); a kept-alive
+    /// connection idle this long closes (mf-gah.9).
+    #[serde(default = "Serve::default_header_timeout")]
+    pub header_timeout_s: u64,
+    /// Seconds a body may stall, either way, before the request fails.
+    #[serde(default = "Serve::default_io_timeout")]
+    pub io_timeout_s: u64,
+    /// Connections at once, per listener; past it, new ones are closed at once.
+    #[serde(default = "Serve::default_max_conns")]
+    pub max_conns: usize,
 }
 
 /// What one server takes on at once, from `[serve]` (mf-gah.4).
@@ -275,6 +285,24 @@ impl Default for Limits {
 }
 
 impl Serve {
+    fn default_header_timeout() -> u64 {
+        30
+    }
+    fn default_io_timeout() -> u64 {
+        300
+    }
+    fn default_max_conns() -> usize {
+        512
+    }
+
+    pub fn timeouts(&self) -> crate::http::Timeouts {
+        crate::http::Timeouts {
+            header: std::time::Duration::from_secs(self.header_timeout_s),
+            io: std::time::Duration::from_secs(self.io_timeout_s),
+            max_conns: self.max_conns,
+        }
+    }
+
     pub fn limits(&self) -> Limits {
         Limits { max_requests: self.max_requests, max_push: self.max_push_mib << 20, max_tokens: self.max_tokens, mints_per_hour: self.mints_per_hour }
     }
@@ -285,8 +313,8 @@ impl Serve {
         if n != 0 && n != 3 {
             bail!("{}: [serve] tls_listen, tls_cert and tls_key go together", path.display());
         }
-        if s.max_requests == 0 || s.max_push_mib == 0 || s.max_tokens == 0 || s.mints_per_hour == 0 {
-            bail!("{}: [serve] max_requests, max_push_mib, max_tokens and mints_per_hour are at least 1", path.display());
+        if [s.max_requests as u64, s.max_push_mib, s.max_tokens as u64, s.mints_per_hour as u64, s.header_timeout_s, s.io_timeout_s, s.max_conns as u64].contains(&0) {
+            bail!("{}: [serve] max_requests, max_push_mib, max_tokens, mints_per_hour, header_timeout_s, io_timeout_s and max_conns are at least 1", path.display());
         }
         Ok(s)
     }

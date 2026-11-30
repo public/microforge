@@ -173,17 +173,13 @@ impl Feed {
     /// Listens on every interface of the box: a link arrives at the box's own
     /// address, not at its loopback.
     pub fn start(port: u16) -> Result<Feed> {
-        let server = tiny_http::Server::http(("0.0.0.0", port)).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e}"))?;
-        let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(port);
         let slots: Arc<Mutex<HashMap<String, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
         let s = slots.clone();
-        let server = Arc::new(server);
-        std::thread::spawn(move || {
-            for req in server.incoming_requests() {
-                let s = s.clone();
-                std::thread::spawn(move || serve(&s, req));
-            }
-        });
+        // A job's log can go quiet for a long while (a long build): its stream may stall that
+        // long, where mf's own API allows minutes.
+        let t = crate::http::Timeouts { header: Duration::from_secs(30), io: Duration::from_secs(3600), max_conns: 256 };
+        let server = crate::http::serve(&format!("0.0.0.0:{port}"), None, t, Arc::new(move |req| serve(&s, req))).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e:#}"))?;
+        let port = server.addr.port();
         Ok(Feed { port, slots, offered: std::sync::atomic::AtomicBool::new(false) })
     }
 
@@ -236,10 +232,10 @@ fn mark_fetched(slots: &Mutex<HashMap<String, Slot>>, secret: &str) {
     }
 }
 
-fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
+fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
     let url = req.url().to_string();
     let parts: Vec<&str> = url.trim_start_matches('/').split('/').collect();
-    let not_found = || tiny_http::Response::from_string("not found\n").with_status_code(404);
+    let not_found = || crate::http::Response::from_string("not found\n").with_status_code(404);
     let (secret, what) = match parts.as_slice() {
         ["job", s, w] => (s.to_string(), w.to_string()),
         _ => {
@@ -261,7 +257,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
     match what.as_str() {
         "payload" => match File::open(payload.as_path()) {
             Ok(f) => {
-                let _ = req.respond(tiny_http::Response::from_file(f));
+                let _ = req.respond(crate::http::Response::from_file(f));
             }
             Err(_) => {
                 let _ = req.respond(not_found());
@@ -281,11 +277,11 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
                     }
                 }
             }
-            let _ = req.respond(tiny_http::Response::from_string("ok\n"));
+            let _ = req.respond(crate::http::Response::from_string("ok\n"));
         }
         // How much of its log the box has sent: after a broken stream it sends the rest.
         "logsize" => {
-            let _ = req.respond(tiny_http::Response::from_string(received.load(std::sync::atomic::Ordering::SeqCst).to_string()));
+            let _ = req.respond(crate::http::Response::from_string(received.load(std::sync::atomic::Ordering::SeqCst).to_string()));
         }
         "result" => {
             let Some(dest) = result else {
@@ -295,8 +291,8 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
             let part = dest.with_extension("part");
             let ok = File::create(&part).and_then(|mut f| std::io::copy(req.as_reader(), &mut f)).and_then(|_| std::fs::rename(&part, dest.as_path()));
             let _ = req.respond(match ok {
-                Ok(()) => tiny_http::Response::from_string("ok\n"),
-                Err(e) => tiny_http::Response::from_string(format!("{e}\n")).with_status_code(500),
+                Ok(()) => crate::http::Response::from_string("ok\n"),
+                Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
             });
         }
         "exit" => {
@@ -308,7 +304,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: tiny_http::Request) {
             if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
                 s.exit = s.exit.or(code);
             }
-            let _ = req.respond(tiny_http::Response::from_string("ok\n"));
+            let _ = req.respond(crate::http::Response::from_string("ok\n"));
         }
         _ => {
             let _ = req.respond(not_found());

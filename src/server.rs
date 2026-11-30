@@ -11,40 +11,28 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tiny_http::{Header, Method, Request, Response, StatusCode};
+use crate::http::{Method, Request, Response};
 
-type Resp = Response<Box<dyn Read + Send>>;
+type Resp = Response;
 
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+fn header(name: &str, value: &str) -> (String, String) {
+    (name.to_string(), value.to_string())
 }
 
 fn json_resp(code: u16, v: &Value) -> Resp {
     let body = serde_json::to_vec_pretty(v).unwrap();
-    let len = body.len();
-    Response::new(
-        StatusCode(code),
-        vec![header("Content-Type", "application/json")],
-        Box::new(std::io::Cursor::new(body)) as Box<dyn Read + Send>,
-        Some(len),
-        None,
-    )
+    let len = body.len() as u64;
+    Response::new(code, vec![header("Content-Type", "application/json")], Box::new(std::io::Cursor::new(body)), Some(len))
 }
 
 fn text_resp(code: u16, s: String) -> Resp {
-    let len = s.len();
-    Response::new(
-        StatusCode(code),
-        vec![header("Content-Type", "text/plain; charset=utf-8")],
-        Box::new(std::io::Cursor::new(s.into_bytes())) as Box<dyn Read + Send>,
-        Some(len),
-        None,
-    )
+    let len = s.len() as u64;
+    Response::new(code, vec![header("Content-Type", "text/plain; charset=utf-8")], Box::new(std::io::Cursor::new(s.into_bytes())), Some(len))
 }
 
 fn unauthorized() -> Resp {
     let mut r = json_resp(401, &json!({ "error": "a valid token is required" }));
-    r.add_header(header("WWW-Authenticate", "Basic realm=\"microforge\""));
+    r.add_header("WWW-Authenticate", "Basic realm=\"microforge\"");
     r
 }
 
@@ -64,8 +52,7 @@ fn error_resp(e: Error) -> Resp {
 }
 
 fn token_from(req: &Request) -> Option<String> {
-    let auth = req.headers().iter().find(|h| h.field.equiv("Authorization"))?;
-    let v = auth.value.as_str();
+    let v = req.header("Authorization")?;
     if let Some(t) = v.strip_prefix("Bearer ") {
         return Some(t.trim().to_string());
     }
@@ -110,39 +97,37 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
-pub fn serve(forge: Arc<Forge>, listen: &str) -> Result<()> {
-    let server = tiny_http::Server::http(listen).map_err(|e| anyhow::anyhow!("listening on {listen}: {e}"))?;
-    eprintln!("mf serve: listening on http://{listen} (root {})", forge.root.dir.display());
-    for req in server.incoming_requests() {
-        let forge = forge.clone();
-        if req.url() == "/healthz" {
-            let _ = req.respond(text_resp(200, "ok\n".into()));
-            continue;
-        }
-        // A bounded number at once (mf-gah.4): past it, a request gets 503 at once rather than a
-        // thread, so a flood of slow clients can't pile threads up without end.
-        if forge.busy.fetch_add(1, Ordering::SeqCst) >= forge.limits.max_requests {
-            forge.busy.fetch_sub(1, Ordering::SeqCst);
-            // On a thread of its own, never this loop's: once answered, tiny_http reads the rest
-            // of the request's body before letting go, and a client that never sends it would
-            // stop the whole server (mf-gah.9). The TLS relay bounds how many such there can be.
-            std::thread::spawn(move || {
-                let _ = req.respond(text_resp(503, "mf is busy: too many requests at once; try again shortly\n".into()).with_header(header("Retry-After", "5")));
-            });
-            continue;
-        }
-        std::thread::spawn(move || {
-            struct Done<'a>(&'a Forge);
-            impl Drop for Done<'_> {
-                fn drop(&mut self) {
-                    self.0.busy.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            let _done = Done(&forge);
-            handle(&forge, req)
-        });
+/// Serve on `listen`, and over TLS on `tls`'s address when given, until the process ends.
+pub fn serve(forge: Arc<Forge>, listen: &str, tls: Option<(String, Arc<rustls::ServerConfig>)>, t: crate::http::Timeouts) -> Result<()> {
+    let h: crate::http::Handler = Arc::new(move |req| dispatch(&forge, req));
+    let plain = crate::http::serve(listen, None, t, h.clone())?;
+    eprintln!("mf serve: listening on http://{}", plain.addr);
+    if let Some((tl, cfg)) = tls {
+        let s = crate::http::serve(&tl, Some(cfg), t, h)?;
+        eprintln!("mf serve: TLS on {}", s.addr);
     }
-    Ok(())
+    plain.wait_forever()
+}
+
+fn dispatch(forge: &Forge, req: Request) {
+    if req.url() == "/healthz" {
+        let _ = req.respond(text_resp(200, "ok\n".into()));
+        return;
+    }
+    // A bounded number at once (mf-gah.4): past it, a request gets 503 at once.
+    if forge.busy.fetch_add(1, Ordering::SeqCst) >= forge.limits.max_requests {
+        forge.busy.fetch_sub(1, Ordering::SeqCst);
+        let _ = req.respond(text_resp(503, "mf is busy: too many requests at once; try again shortly\n".into()).with_header("Retry-After", "5"));
+        return;
+    }
+    struct Done<'a>(&'a Forge);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.busy.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _done = Done(forge);
+    handle(forge, req)
 }
 
 fn handle(forge: &Forge, mut req: Request) {
@@ -163,7 +148,7 @@ fn handle(forge: &Forge, mut req: Request) {
         crate::config::Lookup::Valid(p) => p,
         crate::config::Lookup::Expired(at) => {
             let mut r = json_resp(401, &json!({ "error": format!("this token expired at {at}: ask for a new one") }));
-            r.add_header(header("WWW-Authenticate", "Basic realm=\"microforge\""));
+            r.add_header("WWW-Authenticate", "Basic realm=\"microforge\"");
             let _ = req.respond(r);
             return;
         }
@@ -216,13 +201,7 @@ fn handle(forge: &Forge, mut req: Request) {
                 .map(|info| json_resp(201, &json!(info))),
             Method::Get => forge.package_file(r, pkg, ver, file).and_then(|(path, size)| {
                 let f = std::fs::File::open(&path)?;
-                Ok(Response::new(
-                    StatusCode(200),
-                    vec![header("Content-Type", "application/octet-stream")],
-                    Box::new(f) as Box<dyn Read + Send>,
-                    Some(size as usize),
-                    None,
-                ))
+                Ok(Response::new(200, vec![header("Content-Type", "application/octet-stream")], Box::new(f), Some(size)))
             }),
             _ => Err(Error::NotFound(format!("no route {method} {path}"))),
         };
@@ -364,7 +343,10 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
     let spool = forge.root.work_dir();
     std::fs::create_dir_all(&spool)?;
     let mut body = tempfile::tempfile_in(&spool)?;
-    let got = std::io::copy(&mut req.as_reader().take(max + 1), &mut body)?;
+    let got = std::io::copy(&mut req.as_reader().take(max + 1), &mut body).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => Error::BadRequest(format!("the push stalled: {e}")),
+        _ => e.into(),
+    })?;
     if got > max {
         return Err(too_big());
     }
@@ -375,12 +357,7 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
     use std::io::Seek;
     body.rewind()?;
 
-    let hdr = |n: &str| {
-        req.headers()
-            .iter()
-            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(n))
-            .map(|h| h.value.as_str().to_string())
-    };
+    let hdr = |n: &str| req.header(n).map(str::to_string);
     let exe = std::env::current_exe().context("finding mf binary")?;
     // mf's own hooks are its push gate and CI trigger: they run whatever the
     // machine's git config says. A system config may turn hooks off (wicket's
@@ -453,7 +430,7 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(Response::new(StatusCode(code), headers, Box::new(out) as Box<dyn Read + Send>, None, None))
+    Ok(Response::new(code, headers, Box::new(out), None))
 }
 
 #[cfg(test)]

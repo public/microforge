@@ -16,6 +16,9 @@ tls_key = "/volumes/mf/tls/key.pem"
 # max_push_mib = 2048    # the largest push, spooled under the data root's work/ first
 # max_tokens = 100       # live tokens one person may hold
 # mints_per_hour = 30    # tokens one person may mint over the API in an hour
+# header_timeout_s = 30  # to send a request's headers; an idle kept-alive connection closes after it
+# io_timeout_s = 300     # the longest a body may stall, either way
+# max_conns = 512        # connections at once per listener; more are closed at once
 
 [ci]
 sandbox = "spawn"

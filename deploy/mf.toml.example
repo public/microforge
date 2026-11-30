@@ -4,7 +4,7 @@
 [serve]
 # Where mf serves git and its API. Keep it on loopback when tls_listen serves HTTPS in front.
 listen = "127.0.0.1:8470"
-# tls_listen = "0.0.0.0:443"            # HTTPS, relayed to listen; all three or none
+# tls_listen = "0.0.0.0:443"            # HTTPS too, from the same server; all three or none
 # tls_cert = "/path/to/cert.pem"
 # tls_key = "/path/to/key.pem"
 # What one server takes on (each has this default when left out):
@@ -12,6 +12,9 @@ listen = "127.0.0.1:8470"
 # max_push_mib = 2048    # the largest push, spooled under the data root's work/ first
 # max_tokens = 100       # live tokens one person may hold
 # mints_per_hour = 30    # tokens one person may mint over the API in an hour
+# header_timeout_s = 30  # to send a request's headers; an idle kept-alive connection closes after it
+# io_timeout_s = 300     # the longest a body may stall, either way
+# max_conns = 512        # connections at once per listener; more are closed at once
 
 # [ci]: runner profiles for CI jobs. [ci] itself is the `default` profile; a job picks another
 # with `runs-on:` in its workflow. Workflows (in the repo) say what runs; this file (on the

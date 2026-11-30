@@ -147,8 +147,8 @@ git config --global credential.http://127.0.0.1:8470.helper \
 - Every record names who acted and for whom: CI notes (`pushed_by`, `on_behalf_of`), reviews
   (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
   `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.
-- `mf serve --tls-listen 0.0.0.0:443 --tls-cert C --tls-key K` also serves HTTPS, relayed to
-  `--listen` (then keep that on loopback). A client trusts a self-signed certificate with
+- `mf serve --tls-listen 0.0.0.0:443 --tls-cert C --tls-key K` also serves HTTPS, beside
+  plain HTTP on `--listen` (then keep that on loopback). A client trusts a self-signed certificate with
   `MF_CA_FILE=<cert.pem>`; git with `http.sslCAInfo`.
 - A repo's own settings are `.mf/config.toml` on `main` (never a branch's copy):
   `ignore_branches = ["__dolt_*"]` gives the branches it matches no CI and leaves them out of the
@@ -166,7 +166,8 @@ git config --global credential.http://127.0.0.1:8470.helper \
   toolchain, env, the timeout cap).
 - **The server's config is `MF_ROOT/mf.toml`** (or `mf serve --config FILE`): `[serve]` (where it
   listens, optional TLS, and caps on what it takes on: requests at once, push size, tokens per
-  person and mints per hour) and `[ci]` (sandbox, jobs at once, timeouts, env, profiles). Only
+  person and mints per hour, and how long a client may take: `header_timeout_s` to send a
+  request's headers, `io_timeout_s` for a body to stall either way) and `[ci]` (sandbox, jobs at once, timeouts, env, profiles). Only
   `[serve]`'s caps have built-in defaults, and mf serve refuses to start without the file. `mf config example --for
   host|box` prints a complete one; `mf config check --config FILE` checks one. A data
   root from before mf.toml gets one written once, by its first `mf serve --listen ADDR`, from
