@@ -94,6 +94,10 @@ fi
 # server (its procedures), as it holds the database. Then reclaim stale claims.
 ( while sleep 600; do
     for db in $dbs; do
+      # What clients left uncommitted (bd writes metadata such as repo_id outside its commits)
+      # would stop the pull: commit it first, saying so.
+      "$dolt" sql -q "use $db; call dolt_commit('-Am', 'beads-start: what clients left uncommitted, before pulling from mf')" 2>&1 \
+        | grep -qi 'nothing to commit' || echo "beads-start: $db: committed what clients left uncommitted" >&2
       for p in "dolt_pull('origin', 'main')" "dolt_push('origin', 'main')"; do
         "$dolt" sql -q "use $db; call $p" 2>&1 | tail -1 | sed "s/^/beads-start: $db: ${p%%(*}: /" >&2 || true
       done
