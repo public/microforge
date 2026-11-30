@@ -28,18 +28,37 @@ fi
 
 
 mkdir -p "$SHARE"
-new=$SHARE/$main
-rm -rf "$new" "$new.src"   # a killed run leaves its clone: git clone refuses an existing directory
-git -c credential.helper="$helper" clone -q --branch main "$MF_URL/git/$REPO.git" "$new.src"
+work=$SHARE/clone.src
+rm -rf "$work"   # a killed run leaves its clone: git clone refuses an existing directory
+git -c credential.helper="$helper" clone -q --branch main "$MF_URL/git/$REPO.git" "$work"
+trap 'rm -rf "$work"' EXIT
+[ "$(git -C "$work" rev-parse HEAD)" = "$main" ] || { echo "deploy: main moved while cloning; next time" >&2; exit 0; }
+# The newest commit on main whose build CI has published (mf-main <commit>): with steady merges,
+# main's head is often still building, and waiting for it would chase main forever.
+built() {
+  curl -fsS ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} -H "Authorization: Bearer $MF_TOKEN" \
+    "$MF_URL/api/repos/$REPO/packages/mf-main/$1" >/dev/null 2>&1
+}
+sha=
+for c in $(git -C "$work" rev-list --first-parent -n 30 main); do
+  if built "$c"; then sha=$c; break; fi
+done
+[ -n "$sha" ] || { echo "deploy: no build of main's last 30 commits is published yet; next time" >&2; exit 0; }
+if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" = "$sha" ]; then
+  exit 0   # main's newer commits are still building
+fi
+[ "$sha" = "$main" ] || echo "deploy: main's head is still building; deploying $sha, its newest built commit" >&2
+git -C "$work" checkout -q --detach "$sha"
+new=$SHARE/$sha
+rm -rf "$new" "$new.src"
+mv "$work" "$new.src"
 trap 'rm -rf "$new.src"' EXIT
-sha=$(git -C "$new.src" rev-parse HEAD)
-[ "$sha" = "$main" ] || { echo "deploy: main moved while cloning; next time" >&2; exit 0; }
-# The program: a static mf from this commit beside mf-start, and mf.yaml with its digest pinned.
+# The program: the mf CI built for this commit beside mf-start, and mf.yaml with its digest pinned.
 sg wicket-operators -c "sh '$new.src/deploy/wicket/build.sh' '$sha'" > "$new.src/build.log" 2>&1 \
   || { cat "$new.src/build.log" >&2; exit 1; }
-# main only moves to commits whose CI passed; check anyway, with the mf just built.
-if ! "$new.src/deploy/wicket/program/mf" -R "$REPO" ci wait main --timeout 5 >/dev/null; then
-  echo "deploy: main $sha has no passing CI note; not deploying" >&2
+# main only moves to commits whose CI passed; check this one anyway, with the mf just fetched.
+if [ "$("$new.src/deploy/wicket/program/mf" -R "$REPO" --json commit "$sha" 2>/dev/null | jq -r '.ci.status // empty')" != pass ]; then
+  echo "deploy: $sha has no passing CI note; not deploying" >&2
   exit 1
 fi
 digest=$(grep -Eo 'sha256:[0-9a-f]{64}' "$new.src/build.log" | tail -1)
@@ -75,7 +94,7 @@ if [ -z "${MF_DEPLOY_FORCE:-}" ]; then
   waited=$(age_of "$pending")
   n=$(running_now)
   if [ "$n" != 0 ] && [ "${waited:-0}" -lt "${MF_DEPLOY_PATIENCE_S:-10800}" ]; then
-    echo "deploy: ${n:-?} CI run(s) going; waiting for a quiet moment to deploy $main (${waited}s of ${MF_DEPLOY_PATIENCE_S:-10800}s)" >&2
+    echo "deploy: ${n:-?} CI run(s) going; waiting for a quiet moment to deploy $sha (${waited}s of ${MF_DEPLOY_PATIENCE_S:-10800}s)" >&2
     exit 0
   fi
   last=$(age_of "$SHARE/drain-gave-up")
@@ -87,11 +106,11 @@ if [ -z "${MF_DEPLOY_FORCE:-}" ]; then
     if ! "$new/program/mf" ci drain --wait "${MF_DEPLOY_DRAIN_S:-6000}" >&2; then
       "$new/program/mf" ci drain --off >/dev/null 2>&1 || true
       : > "$SHARE/drain-gave-up"
-      echo "deploy: CI still running after draining ${MF_DEPLOY_DRAIN_S:-6000}s; trying $main again later" >&2
+      echo "deploy: CI still running after draining ${MF_DEPLOY_DRAIN_S:-6000}s; trying $sha again later" >&2
       exit 0
     fi
   elif "$cur" queue --json 2>/dev/null | grep -Eq '"waiting_on": *"ci"'; then
-    echo "deploy: CI is running or queued (and this mf can't drain); deploying $main when it's quiet" >&2
+    echo "deploy: CI is running or queued (and this mf can't drain); deploying $sha when it's quiet" >&2
     exit 0
   fi
 fi
