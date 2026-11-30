@@ -82,10 +82,22 @@ fn edit_ci(root: &Path, f: impl FnOnce(&mut toml::Table)) {
 }
 
 fn start_with(root: &Path, ci_toml: &str, sandboxed: bool) -> Server {
+    start_serving(root, ci_toml, "", sandboxed)
+}
+
+/// As start_with, with more `[serve]` keys (`max_requests = 1`...).
+fn start_serving(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: bool) -> Server {
     std::fs::create_dir_all(root).unwrap();
     let port = free_port();
     let listen = format!("127.0.0.1:{port}");
     write_config(root, &listen, ci_toml);
+    if !serve_extra.is_empty() {
+        let p = root.join("mf.toml");
+        let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let extra: toml::Table = toml::from_str(serve_extra).unwrap();
+        doc.get_mut("serve").unwrap().as_table_mut().unwrap().extend(extra);
+        std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
+    }
     let child = Command::new(MF)
         .args(["serve", "--root"])
         .arg(root)
@@ -682,6 +694,60 @@ fn tokens_are_minted_over_the_api_no_wider_than_the_minting_one() {
     let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
     assert!(log.contains("\"via\":\"api\"") && log.contains("token_revoke"), "{log}");
     ok(&Command::new(MF).args(["audit", "verify", "--file"]).arg(root.join("audit.jsonl")).output().unwrap());
+}
+
+#[test]
+fn serve_caps_requests_at_once_push_size_and_token_minting() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_serving(&root, "sandbox = \"none\"\n", "max_requests = 1\nmax_push_mib = 1\nmax_tokens = 3\nmints_per_hour = 2\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "proj"]));
+    let addr = s.url.strip_prefix("http://").unwrap().to_string();
+    let auth = format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("x:{owner}")));
+    // A push over max_push_mib is refused by its declared length, before any of it is read.
+    let mut c = std::net::TcpStream::connect(&addr).unwrap();
+    write!(c, "POST /git/proj.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 2 << 20).unwrap();
+    let mut got = String::new();
+    c.read_to_string(&mut got).unwrap();
+    assert!(got.starts_with("HTTP/1.1 413") && got.contains("max_push_mib"), "{got}");
+    // tiny_http reads what's left of a body before letting the connection go: its slot comes
+    // back when the client does. (Outside, the TLS relay cuts a client that goes quiet.)
+    drop(c);
+    // A slow client holds the one request slot (its body never comes): the next request is
+    // turned away at once with 503, health checks still answer, and once it's gone all is well.
+    let mut slow = std::net::TcpStream::connect(&addr).unwrap();
+    write!(slow, "POST /git/proj.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 100000\r\n\r\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call() {
+            Err(ureq::Error::Status(503, r)) => {
+                assert!(r.into_string().unwrap().contains("too many requests"));
+                break;
+            }
+            other => {
+                assert!(Instant::now() < deadline, "never busy: {:?}", other.map(|r| r.status()));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    assert_eq!(ureq::get(&format!("{}/healthz", s.url)).call().unwrap().status(), 200);
+    drop(slow);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call().is_err() {
+        assert!(Instant::now() < deadline, "the slot never came back");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The owner's own token (made on the host, not minted) and two minted ones make three live
+    // tokens, the most allowed...
+    ok(&mf(&s, &owner, &["token", "add", "--agent", "a", "--expires", "1h"]));
+    ok(&mf(&s, &owner, &["token", "add", "--agent", "b", "--expires", "1h"]));
+    refused_says(&mf(&s, &owner, &["token", "add", "--agent", "c", "--expires", "1h"]), "max_tokens");
+    // ...and revoking one makes room, but not this hour: two were minted in it.
+    let id = json(&mf(&s, &owner, &["token", "list", "--json"])).as_array().unwrap().iter().find(|t| t["agent"] == "a").unwrap()["id"].as_str().unwrap().to_string();
+    ok(&mf(&s, &owner, &["token", "revoke", &id]));
+    refused_says(&mf(&s, &owner, &["token", "add", "--agent", "c", "--expires", "1h"]), "mints_per_hour");
 }
 
 #[test]

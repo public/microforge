@@ -225,14 +225,68 @@ pub struct Serve {
     pub tls_listen: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// Requests handled at once; more get 503 until one ends (mf-gah.4).
+    #[serde(default = "Limits::default_requests")]
+    pub max_requests: usize,
+    /// The largest git push body, in MiB: it's spooled to disk under the data root first.
+    #[serde(default = "Limits::default_push_mib")]
+    pub max_push_mib: u64,
+    /// Live (unexpired) tokens one person may hold.
+    #[serde(default = "Limits::default_tokens")]
+    pub max_tokens: usize,
+    /// Tokens one person may mint through the API in an hour.
+    #[serde(default = "Limits::default_mints")]
+    pub mints_per_hour: usize,
+}
+
+/// What one server takes on at once, from `[serve]` (mf-gah.4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    pub max_requests: usize,
+    pub max_push: u64,
+    pub max_tokens: usize,
+    pub mints_per_hour: usize,
+}
+
+impl Limits {
+    fn default_requests() -> usize {
+        64
+    }
+    fn default_push_mib() -> u64 {
+        2048
+    }
+    fn default_tokens() -> usize {
+        100
+    }
+    fn default_mints() -> usize {
+        30
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            max_requests: Limits::default_requests(),
+            max_push: Limits::default_push_mib() << 20,
+            max_tokens: Limits::default_tokens(),
+            mints_per_hour: Limits::default_mints(),
+        }
+    }
 }
 
 impl Serve {
+    pub fn limits(&self) -> Limits {
+        Limits { max_requests: self.max_requests, max_push: self.max_push_mib << 20, max_tokens: self.max_tokens, mints_per_hour: self.mints_per_hour }
+    }
+
     pub fn load(path: &Path) -> Result<Serve> {
         let s: Serve = section(path, "serve")?.try_into().with_context(|| format!("{}: [serve]", path.display()))?;
         let n = [s.tls_listen.is_some(), s.tls_cert.is_some(), s.tls_key.is_some()].iter().filter(|x| **x).count();
         if n != 0 && n != 3 {
             bail!("{}: [serve] tls_listen, tls_cert and tls_key go together", path.display());
+        }
+        if s.max_requests == 0 || s.max_push_mib == 0 || s.max_tokens == 0 || s.mints_per_hour == 0 {
+            bail!("{}: [serve] max_requests, max_push_mib, max_tokens and mints_per_hour are at least 1", path.display());
         }
         Ok(s)
     }

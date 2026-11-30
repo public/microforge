@@ -59,7 +59,8 @@ pub fn open(root: &Path) -> Result<Connection> {
             added        TEXT NOT NULL,
             claimed_by   TEXT
          );
-         CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);",
+         CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS mints (user TEXT NOT NULL, at INTEGER NOT NULL);",
         )
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
@@ -542,6 +543,32 @@ pub fn next_package_id(c: &Connection, root: &Path) -> Result<u64> {
         |r| r.get(0),
     )?;
     Ok(n as u64)
+}
+
+/// Record a token minted over the API for `user` at `now` (unix seconds), if they've minted fewer
+/// than `per_hour` in the hour before it; otherwise how many they have (mf-gah.4). Revoking a
+/// token doesn't take its mint back, so the rate holds however tokens come and go.
+pub fn take_mint(c: &Connection, user: &str, now: i64, per_hour: usize) -> Result<std::result::Result<(), usize>> {
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let r = (|| -> Result<std::result::Result<(), usize>> {
+        c.execute("DELETE FROM mints WHERE at <= ?1", [now - 3600])?;
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM mints WHERE user = ?1", [user], |r| r.get(0))?;
+        if n as usize >= per_hour {
+            return Ok(Err(n as usize));
+        }
+        c.execute("INSERT INTO mints (user, at) VALUES (?1, ?2)", rusqlite::params![user, now])?;
+        Ok(Ok(()))
+    })();
+    match r {
+        Ok(v) => {
+            c.execute_batch("COMMIT")?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /// The next run number, from one counter (first run: 1).

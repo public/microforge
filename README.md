@@ -160,8 +160,9 @@ git config --global credential.http://127.0.0.1:8470.helper \
   the server's config, which sets what a job gets (read-only paths such as a
   toolchain, env, the timeout cap).
 - **The server's config is `MF_ROOT/mf.toml`** (or `mf serve --config FILE`): `[serve]` (where it
-  listens, optional TLS) and `[ci]` (sandbox, jobs at once, timeouts, env, profiles). Nothing in
-  it has a built-in default, and mf serve refuses to start without it. `mf config example --for
+  listens, optional TLS, and caps on what it takes on: requests at once, push size, tokens per
+  person and mints per hour) and `[ci]` (sandbox, jobs at once, timeouts, env, profiles). Only
+  `[serve]`'s caps have built-in defaults, and mf serve refuses to start without the file. `mf config example --for
   host|box` prints a complete one; `mf config check --config FILE` checks one. A data
   root from before mf.toml gets one written once, by its first `mf serve --listen ADDR`, from
   its `ci.toml` and that address, with the values that server ran with spelled out; `ci.toml`

@@ -504,10 +504,10 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
             let file = config::Serve::load(&root.config)?;
-            let listen = listen.clone().unwrap_or(file.listen);
+            let listen = listen.clone().unwrap_or_else(|| file.listen.clone());
             let tls = match (tls_listen, tls_cert, tls_key) {
                 (Some(l), Some(c), Some(k)) => Some((l.clone(), c.clone(), k.clone())),
-                _ => match (file.tls_listen, file.tls_cert, file.tls_key) {
+                _ => match (file.tls_listen.clone(), file.tls_cert.clone(), file.tls_key.clone()) {
                     (Some(l), Some(c), Some(k)) => Some((l, c, k)),
                     _ => None,
                 },
@@ -529,7 +529,9 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable for {} day(s)", m.every_hours, m.prune_days);
                 maintenance::spawn(root.clone(), m);
             }
-            let forge = Arc::new(forge::Forge::new(root));
+            let mut forge = forge::Forge::new(root);
+            forge.limits = file.limits();
+            let forge = Arc::new(forge);
             ci::spawn_worker(forge.clone(), ci.jobs);
             merge_queue::spawn(forge.clone());
             if let Some((tl, c, k)) = tls {

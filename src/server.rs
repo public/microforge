@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 
 type Resp = Response<Box<dyn Read + Send>>;
@@ -53,6 +54,8 @@ fn error_resp(e: Error) -> Resp {
         Error::Forbidden(m) => json_resp(403, &json!({ "error": m })),
         Error::NotFound(m) => json_resp(404, &json!({ "error": m })),
         Error::Refused(v) => json_resp(409, &v),
+        Error::TooLarge(m) => json_resp(413, &json!({ "error": m })),
+        Error::TooMany(m) => json_resp(429, &json!({ "error": m })),
         Error::Internal(e) => {
             eprintln!("mf serve: {e:#}");
             json_resp(500, &json!({ "error": "internal error" }))
@@ -112,7 +115,27 @@ pub fn serve(forge: Arc<Forge>, listen: &str) -> Result<()> {
     eprintln!("mf serve: listening on http://{listen} (root {})", forge.root.dir.display());
     for req in server.incoming_requests() {
         let forge = forge.clone();
-        std::thread::spawn(move || handle(&forge, req));
+        if req.url() == "/healthz" {
+            let _ = req.respond(text_resp(200, "ok\n".into()));
+            continue;
+        }
+        // A bounded number at once (mf-gah.4): past it, a request gets 503 at once rather than a
+        // thread, so a flood of slow clients can't pile threads up without end.
+        if forge.busy.fetch_add(1, Ordering::SeqCst) >= forge.limits.max_requests {
+            forge.busy.fetch_sub(1, Ordering::SeqCst);
+            let _ = req.respond(text_resp(503, "mf is busy: too many requests at once; try again shortly\n".into()).with_header(header("Retry-After", "5")));
+            continue;
+        }
+        std::thread::spawn(move || {
+            struct Done<'a>(&'a Forge);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    self.0.busy.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _done = Done(&forge);
+            handle(&forge, req)
+        });
     }
     Ok(())
 }
@@ -244,7 +267,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let added = crate::merge_queue::add(forge, p, r, &refs).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             json_resp(200, &json!({ "added": added, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
         }
-        (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, p, body)?),
+        (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, &forge.limits, p, body)?),
         (Get, ["api", "tokens"]) => json_resp(200, &crate::token_api::list(&forge.root, p)?),
         (Delete, ["api", "tokens", id]) => json_resp(200, &crate::token_api::revoke(&forge.root, p, id)?),
         (Get, ["api", "queue"]) => {
@@ -323,8 +346,24 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         .ok_or_else(|| Error::NotFound("git URLs look like /git/<repo>.git".into()))?;
     forge.repo(name)?;
 
-    let mut body = tempfile::tempfile()?;
-    std::io::copy(req.as_reader(), &mut body)?;
+    // Spooled under the data root, beside CI's work (mf-gah.4): /tmp may be a small RAM disk.
+    // Capped at [serve] max_push_mib, by what's declared and by what actually arrives.
+    let max = forge.limits.max_push;
+    let too_big = || Error::TooLarge(format!("a push is at most {} MiB here ([serve] max_push_mib)", max >> 20));
+    if req.body_length().is_some_and(|n| n as u64 > max) {
+        return Err(too_big());
+    }
+    let spool = forge.root.work_dir();
+    std::fs::create_dir_all(&spool)?;
+    let mut body = tempfile::tempfile_in(&spool)?;
+    let got = std::io::copy(&mut req.as_reader().take(max + 1), &mut body)?;
+    if got > max {
+        return Err(too_big());
+    }
+    // Short of what it declared: the client went away mid-body, so git gets nothing to act on.
+    if req.body_length().is_some_and(|n| (n as u64) != got) {
+        return Err(Error::BadRequest(format!("the body ended after {got} of {} bytes", req.body_length().unwrap_or(0))));
+    }
     use std::io::Seek;
     body.rewind()?;
 

@@ -43,6 +43,11 @@ pub fn serve(listen: &str, cfg: Arc<rustls::ServerConfig>, backend: SocketAddr) 
     std::thread::spawn(move || {
         for c in l.incoming() {
             let Ok(c) = c else { continue };
+            // Bounded (mf-gah.4): past MAX_RELAYS a connection is closed at once, not given a thread.
+            if LIVE.load(std::sync::atomic::Ordering::SeqCst) >= MAX_RELAYS {
+                drop(c);
+                continue;
+            }
             let cfg = cfg.clone();
             std::thread::spawn(move || {
                 LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -59,6 +64,10 @@ pub fn serve(listen: &str, cfg: Arc<rustls::ServerConfig>, backend: SocketAddr) 
 /// Relays running now, in this process.
 pub static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Relays at once. Each holds a thread; mf's own listener bounds the requests behind them.
+const MAX_RELAYS: usize = 512;
+/// The relay is mf's read and write timeout: a client that goes quiet for IDLE is cut off, and
+/// with it the request it held a slot for behind the relay (mf-gah.4).
 const TICK: Duration = Duration::from_millis(20);
 /// An open connection with nothing moving either way ends after this.
 const IDLE: Duration = Duration::from_secs(300);

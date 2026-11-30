@@ -11,6 +11,11 @@ listen = "127.0.0.1:8470"
 tls_listen = "0.0.0.0:443"
 tls_cert = "/volumes/mf/tls/cert.pem"
 tls_key = "/volumes/mf/tls/key.pem"
+# What one server takes on (each has this default when left out):
+# max_requests = 64      # requests at once; more get 503 until one ends
+# max_push_mib = 2048    # the largest push, spooled under the data root's work/ first
+# max_tokens = 100       # live tokens one person may hold
+# mints_per_hour = 30    # tokens one person may mint over the API in an hour
 
 [ci]
 sandbox = "spawn"

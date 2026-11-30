@@ -87,6 +87,10 @@ pub enum Error {
     NotFound(String),
     /// The gate said no; the body explains why.
     Refused(Value),
+    /// Over a size cap ([serve] max_push_mib): 413.
+    TooLarge(String),
+    /// Over a count or rate cap ([serve] max_tokens, mints_per_hour): 429.
+    TooMany(String),
     Internal(anyhow::Error),
 }
 
@@ -148,12 +152,16 @@ pub struct Forge {
     /// Serialises the server's own writes (notes, main). Pushes are guarded
     /// by git's ref locking; this covers read-check-write sequences.
     pub(crate) write: Mutex<()>,
+    /// `[serve]`'s limits; the defaults outside `mf serve`.
+    pub limits: crate::config::Limits,
+    /// Requests being handled now, against `limits.max_requests`.
+    pub(crate) busy: std::sync::atomic::AtomicUsize,
 }
 
 
 impl Forge {
     pub fn new(root: Root) -> Forge {
-        Forge { root, write: Mutex::new(()) }
+        Forge { root, write: Mutex::new(()), limits: Default::default(), busy: Default::default() }
     }
 
     pub fn repo(&self, name: &str) -> Result<PathBuf> {

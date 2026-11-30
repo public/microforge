@@ -80,8 +80,26 @@ fn details(id: &str, user: &str, o: &NewToken, by: &Principal) -> Value {
 }
 
 /// `POST /api/tokens`: the new token, once, with its id and limits.
-pub fn mint(root: &Root, p: &Principal, body: &Value) -> Result<Value, Error> {
-    let o = limits(p, body, chrono::Utc::now())?;
+pub fn mint(root: &Root, caps: &config::Limits, p: &Principal, body: &Value) -> Result<Value, Error> {
+    let now = chrono::Utc::now();
+    let o = limits(p, body, now)?;
+    // Caps (mf-gah.4): a leaked or looping agent token can't fill the store with tokens.
+    let users = root.users()?;
+    let mine: Vec<_> = users.tokens.iter().filter(|t| t.user == p.user && !t.expired_at(now)).collect();
+    if mine.len() >= caps.max_tokens {
+        return Err(Error::TooMany(format!(
+            "{} holds {} live tokens, the most [serve] max_tokens allows: revoke some first (mf token list)",
+            p.user,
+            mine.len()
+        )));
+    }
+    let c = crate::store::open(&root.dir)?;
+    if let Err(n) = crate::store::take_mint(&c, &p.user, now.timestamp(), caps.mints_per_hour)? {
+        return Err(Error::TooMany(format!(
+            "{} made {n} tokens in the last hour, the most [serve] mints_per_hour allows: try again later",
+            p.user
+        )));
+    }
     let token = root.add_token(&p.user, Role::Agent, &o).map_err(|e| bad(format!("{e:#}")))?;
     let id = config::hash_token(&token)[..12].to_string();
     crate::audit::append_file(&root.audit_path(), &p.actor(), "token_add", details(&id, &p.user, &o, p))?;
