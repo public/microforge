@@ -69,10 +69,10 @@ pub fn spawn(root: Root, c: MaintenanceConfig) {
         let mut wait = Duration::from_secs(600);
         loop {
             std::thread::sleep(wait);
-            match run_once(&root, &c) {
+            crate::serve_lock::as_leader(|| match run_once(&root, &c) {
                 Ok(s) => eprintln!("mf maintenance: {s}"),
                 Err(e) => eprintln!("mf maintenance: {e:#}"),
-            }
+            });
             wait = Duration::from_secs(c.every_hours * 3600);
         }
     });

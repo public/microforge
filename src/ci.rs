@@ -378,7 +378,18 @@ pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
     // only once the sweep is done, so none of them takes a job first.
     let since = chrono::Utc::now();
     std::thread::spawn(move || {
-        if let Err(e) = interrupted(&forge, since) {
+        // Recovery is the leader's alone (mf-chb.5): another process would take a live
+        // server's runs for interrupted and sweep its jobs' directories.
+        crate::serve_lock::as_leader(|| recover(&forge, since));
+        start_workers(forge, jobs);
+    });
+}
+
+/// What a stopped server left: its runs marked interrupted, its claims dropped, its jobs'
+/// working directories removed.
+fn recover(forge: &Forge, since: chrono::DateTime<chrono::Utc>) {
+    {
+        if let Err(e) = interrupted(forge, since) {
             eprintln!("mf ci: marking interrupted runs: {e:#}");
         }
         // Jobs a stopped server had claimed: their runs are interrupted (marked above).
@@ -392,8 +403,7 @@ pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
             Ok(n) => eprintln!("mf ci: removed {n} working director(ies) a stopped server left"),
             Err(e) => eprintln!("mf ci: sweeping old working directories: {e:#}"),
         }
-        start_workers(forge, jobs);
-    });
+    }
 }
 
 /// Remove the jobs' working directories made before `since` (this server's

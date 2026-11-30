@@ -119,10 +119,10 @@ pub fn spawn(forge: std::sync::Arc<Forge>, c: RetentionConfig) {
         let mut wait = Duration::from_secs(3600);
         loop {
             std::thread::sleep(wait);
-            match run_once(&forge, &c, SystemTime::now()) {
+            crate::serve_lock::as_leader(|| match run_once(&forge, &c, SystemTime::now()) {
                 Ok(s) => eprintln!("mf retention: {s}"),
                 Err(e) => eprintln!("mf retention: {e:#}"),
-            }
+            });
             wait = Duration::from_secs(6 * 3600);
         }
     });

@@ -15,6 +15,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const FILE: &str = "serve.lock";
 
+/// Whether this process leads its data root: it holds serve.lock and keeps it fresh (mf-chb.5).
+static LEADER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process is the data root's leader. Today that's the one mf serve holding
+/// serve.lock; a second server or a worker-only process never is.
+pub fn is_leader() -> bool {
+    LEADER.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Run `f` only in the leader: the one place every once-per-root loop goes through (the merge
+/// queue, backups, gc, retention, CI's startup recovery). Whether it ran.
+pub fn as_leader(f: impl FnOnce()) -> bool {
+    if is_leader() {
+        f();
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Timing {
     /// How often the holder rewrites its stamp.
@@ -101,9 +121,11 @@ impl Lock {
 
     /// mf serve's heartbeat: exits the process if another server took the root.
     pub fn keep(self, t: Timing) {
+        LEADER.store(true, std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || loop {
             std::thread::sleep(t.beat);
             if let Err(e) = self.beat() {
+                LEADER.store(false, std::sync::atomic::Ordering::SeqCst);
                 eprintln!("mf serve: {e:#}; stopping, so as not to share the data root");
                 std::process::exit(1);
             }
@@ -116,6 +138,25 @@ mod tests {
     use super::*;
 
     const FAST: Timing = Timing { beat: Duration::from_millis(100), stale: Duration::from_secs(1) };
+
+    /// A process that never kept serve.lock (a second server, a worker-only process, this test)
+    /// runs none of the once-per-root loops: each goes through as_leader (mf-chb.5).
+    #[test]
+    fn a_process_that_isnt_leader_runs_no_singleton_loop() {
+        assert!(!is_leader());
+        let mut ran = false;
+        assert!(!as_leader(|| ran = true));
+        assert!(!ran);
+        for (file, src) in [
+            ("merge_queue.rs", include_str!("merge_queue.rs")),
+            ("backup.rs", include_str!("backup.rs")),
+            ("maintenance.rs", include_str!("maintenance.rs")),
+            ("retention.rs", include_str!("retention.rs")),
+            ("ci.rs", include_str!("ci.rs")),
+        ] {
+            assert!(src.contains("crate::serve_lock::as_leader("), "{file}'s singleton loop doesn't go through as_leader");
+        }
+    }
 
     #[test]
     fn a_fresh_root_is_taken_at_once() {

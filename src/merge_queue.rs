@@ -316,9 +316,11 @@ fn step_one(forge: &Forge, e: &mut Entry) -> Result<()> {
 /// mf serve's queue worker: a step every few seconds.
 pub fn spawn(forge: std::sync::Arc<Forge>) {
     std::thread::spawn(move || loop {
-        if let Err(e) = step(&forge) {
-            eprintln!("mf merge queue: {e:#}");
-        }
+        crate::serve_lock::as_leader(|| {
+            if let Err(e) = step(&forge) {
+                eprintln!("mf merge queue: {e:#}");
+            }
+        });
         std::thread::sleep(Duration::from_secs(3));
     });
 }

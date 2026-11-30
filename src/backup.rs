@@ -199,13 +199,13 @@ pub fn spawn(root: Root, c: BackupConfig) {
                 t.elapsed().unwrap_or_default() >= Duration::from_secs(c.every_hours * 3600)
             });
             if due {
-                match run_once(&root, &c) {
+                crate::serve_lock::as_leader(|| match run_once(&root, &c) {
                     Ok(done) => {
                         eprintln!("mf backup: {done}");
                         std::fs::write(&stamp, chrono::Utc::now().to_rfc3339()).ok();
                     }
                     Err(e) => eprintln!("mf backup: {e:#}"),
-                }
+                });
             }
             std::thread::sleep(Duration::from_secs(300));
         }
