@@ -709,16 +709,32 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
     // A push over max_push_mib is refused by its declared length, before any of it is read.
     let mut c = std::net::TcpStream::connect(&addr).unwrap();
     write!(c, "POST /git/proj.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 2 << 20).unwrap();
+    // Read the answer, not to the end: tiny_http won't close the connection until it has read
+    // the rest of the body (mf-gah.9), which never comes. Its slot comes back when the client
+    // goes. (Outside, the TLS relay cuts a client that goes quiet.)
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut got = String::new();
-    c.read_to_string(&mut got).unwrap();
-    assert!(got.starts_with("HTTP/1.1 413") && got.contains("max_push_mib"), "{got}");
-    // tiny_http reads what's left of a body before letting the connection go: its slot comes
-    // back when the client does. (Outside, the TLS relay cuts a client that goes quiet.)
+    let mut buf = [0u8; 4096];
+    while !got.contains("max_push_mib") {
+        let n = c.read(&mut buf).unwrap();
+        assert!(n > 0, "closed early: {got}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(got.starts_with("HTTP/1.1 413"), "{got}");
     drop(c);
     // A slow client holds the one request slot (its body never comes): the next request is
     // turned away at once with 503, health checks still answer, and once it's gone all is well.
-    let mut slow = std::net::TcpStream::connect(&addr).unwrap();
-    write!(slow, "POST /git/proj.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 100000\r\n\r\n").unwrap();
+    // It's the slow one that holds the slot only once nothing else was in it: one turned away
+    // (with 503 at once) tries again.
+    let slow = loop {
+        let mut slow = std::net::TcpStream::connect(&addr).unwrap();
+        write!(slow, "POST /git/proj.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: 100000\r\n\r\n").unwrap();
+        slow.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        match slow.read(&mut buf) {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break slow,
+            _ => continue,
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call() {

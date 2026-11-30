@@ -123,7 +123,12 @@ pub fn serve(forge: Arc<Forge>, listen: &str) -> Result<()> {
         // thread, so a flood of slow clients can't pile threads up without end.
         if forge.busy.fetch_add(1, Ordering::SeqCst) >= forge.limits.max_requests {
             forge.busy.fetch_sub(1, Ordering::SeqCst);
-            let _ = req.respond(text_resp(503, "mf is busy: too many requests at once; try again shortly\n".into()).with_header(header("Retry-After", "5")));
+            // On a thread of its own, never this loop's: once answered, tiny_http reads the rest
+            // of the request's body before letting go, and a client that never sends it would
+            // stop the whole server (mf-gah.9). The TLS relay bounds how many such there can be.
+            std::thread::spawn(move || {
+                let _ = req.respond(text_resp(503, "mf is busy: too many requests at once; try again shortly\n".into()).with_header(header("Retry-After", "5")));
+            });
             continue;
         }
         std::thread::spawn(move || {
