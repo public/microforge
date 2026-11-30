@@ -461,6 +461,33 @@ impl Client {
         }
     }
 
+    /// A branch's CI annotations: one line each (level, gate, place, title), the message below
+    /// as the text it is.
+    pub fn ci_annotations(&self, repo: &str, rev: &str) -> Result<()> {
+        let v = self.get(&format!("/api/repos/{}/ci/annotations?ref={}", enc(repo), enc(rev)))?;
+        self.print(&v, |v| {
+            let mut out = vec![];
+            for (job, j) in v["jobs"].as_object().into_iter().flatten() {
+                out.push(format!("===== {job} (run {})", j["run"]));
+                for a in j["annotations"].as_array().into_iter().flatten() {
+                    let place = match (a["file"].as_str(), a["line"].as_u64()) {
+                        (Some(f), Some(l)) => format!(" {f}:{l}"),
+                        (Some(f), None) => format!(" {f}"),
+                        _ => String::new(),
+                    };
+                    let gate = a["gate"].as_str().map(|g| format!(" [{g}]")).unwrap_or_default();
+                    let title = a["title"].as_str().map(|t| format!(": {t}")).unwrap_or_default();
+                    out.push(format!("{}{gate}{place}{title}", a["level"].as_str().unwrap_or("?")));
+                    for l in a["message"].as_str().unwrap_or("").lines() {
+                        out.push(format!("    {l}"));
+                    }
+                }
+            }
+            if out.is_empty() { format!("no annotations on {}", &v["sha"].as_str().unwrap_or("")[..12.min(v["sha"].as_str().unwrap_or("").len())]) } else { out.join("\n") }
+        });
+        Ok(())
+    }
+
     /// A run's job summaries, printed as the Markdown text they are (never rendered).
     pub fn ci_summary(&self, repo: &str, run: u64, job: Option<&str>) -> Result<()> {
         let path = match job {

@@ -734,6 +734,21 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                             ("pass" | "fail", true) => job_summary(&log).unwrap_or(summary),
                             _ => summary,
                         };
+                        // Its annotations (mf-pvx.2), checked, on the commit; what was wrong, in its log.
+                        let (list, wrong) = job_annotations(&log);
+                        let mut said = vec![];
+                        if !list.is_empty() {
+                            said.push(format!("microforge: {} annotation(s) kept (mf ci annotations)", list.len()));
+                        }
+                        said.extend(wrong.iter().map(|w| format!("microforge: annotations.jsonl: {w}")));
+                        if let Err(e) = store_annotations(repo, &job.sha, &pj.id, run, &list) {
+                            said.push(format!("microforge: storing the annotations failed: {e:#}"));
+                        }
+                        if !said.is_empty() {
+                            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log) {
+                                let _ = std::io::Write::write_all(&mut f, format!("{}\n", said.join("\n")).as_bytes());
+                            }
+                        }
                         let mut n = note_m.lock().unwrap();
                         n.jobs[i].status = status.into();
                         n.jobs[i].summary = Some(summary);
@@ -1079,6 +1094,99 @@ pub fn one_line(md: &str) -> Option<String> {
         Some((i, _)) => format!("{}…", &out[..i]),
         None => out,
     })
+}
+
+/// Where CI's annotations live (mf-pvx.2): one note per commit, `{ "<wf>/<job>": { run, annotations } }`.
+pub const ANNOTATION_NOTES: &str = "refs/notes/ci-annotations";
+/// Per job: annotations kept, and the longest a title and a message may be.
+pub const ANNOTATIONS_MAX: usize = 200;
+const TITLE_MAX: usize = 200;
+const MESSAGE_MAX: usize = 8 << 10;
+
+/// The annotations a job left in `$MF_OUT/annotations.jsonl`, checked, and what was wrong with
+/// the rest (for its log). One JSON object per line: `level` (error, warning or notice),
+/// `message` (Markdown), and optionally `gate`, `file`, `line` and `title` (plain text).
+pub fn job_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>) {
+    let Ok(text) = std::fs::read_to_string(out_dir(log_path).join("annotations.jsonl")) else { return (vec![], vec![]) };
+    let mut kept = vec![];
+    let mut wrong = vec![];
+    for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        let n = i + 1;
+        if kept.len() == ANNOTATIONS_MAX {
+            wrong.push(format!("more than {ANNOTATIONS_MAX}: the rest from line {n} are dropped"));
+            break;
+        }
+        match check_annotation(line) {
+            Ok(a) => kept.push(a),
+            Err(e) => wrong.push(format!("line {n}: {e}")),
+        }
+    }
+    (kept, wrong)
+}
+
+fn check_annotation(line: &str) -> std::result::Result<serde_json::Value, String> {
+    let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("not JSON ({e})"))?;
+    let o = v.as_object().ok_or("not a JSON object")?;
+    let s = |k: &str| -> std::result::Result<Option<String>, String> {
+        match o.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("{k} must be a string")),
+        }
+    };
+    let level = s("level")?.ok_or("no level")?;
+    if !["error", "warning", "notice"].contains(&level.as_str()) {
+        return Err(format!("level {level:?}: error, warning or notice"));
+    }
+    let message = s("message")?.ok_or("no message")?;
+    if message.len() > MESSAGE_MAX {
+        return Err(format!("message over {} KiB", MESSAGE_MAX >> 10));
+    }
+    let title = s("title")?;
+    if let Some(t) = &title {
+        if t.chars().count() > TITLE_MAX || t.chars().any(char::is_control) {
+            return Err(format!("title: one line of at most {TITLE_MAX} characters"));
+        }
+    }
+    let gate = s("gate")?;
+    if gate.as_ref().is_some_and(|g| g.len() > 64 || !g.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))) {
+        return Err("gate: at most 64 letters, digits, '-', '_', '.' or '/'".into());
+    }
+    let file = s("file")?;
+    if let Some(f) = &file {
+        if f.len() > 1024 || f.starts_with('/') || f.split('/').any(|p| p == "..") || f.chars().any(char::is_control) {
+            return Err("file: a path in the checkout".into());
+        }
+    }
+    let line_no = match o.get("line") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(l) => Some(l.as_u64().filter(|n| *n >= 1).ok_or("line: a number from 1")?),
+    };
+    let mut out = serde_json::json!({ "level": level, "message": message });
+    for (k, v) in [("gate", gate), ("file", file), ("title", title)] {
+        if let Some(v) = v {
+            out[k] = serde_json::json!(v);
+        }
+    }
+    if let Some(l) = line_no {
+        out["line"] = serde_json::json!(l);
+    }
+    Ok(out)
+}
+
+/// Record a job's annotations on its commit, beside other jobs' (compare-and-swap: jobs
+/// finishing together each keep theirs). A job with none clears its earlier ones.
+pub fn store_annotations(repo: &Path, sha: &str, job: &str, run: u64, list: &[serde_json::Value]) -> Result<()> {
+    git::note_update(repo, ANNOTATION_NOTES, sha, |cur| {
+        let mut all: serde_json::Map<String, serde_json::Value> = cur.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
+        if list.is_empty() {
+            all.remove(job);
+        } else {
+            all.insert(job.to_string(), serde_json::json!({ "run": run, "annotations": list }));
+        }
+        if all.is_empty() { None } else { Some(serde_json::to_string(&all).unwrap()) }
+    })?;
+    Ok(())
 }
 
 /// Where a job's $MF_OUT is kept: beside its log, `<run>-<job>.out/`.
@@ -1592,6 +1700,49 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn annotations_are_checked_capped_and_kept_per_job_on_the_commit() {
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("1-ci.lint.log");
+        std::fs::create_dir_all(out_dir(&log)).unwrap();
+        let lines = [
+            r#"{"level":"error","gate":"clippy","file":"src/a.rs","line":3,"title":"unused","message":"```rust\nlet x = 1;\n```"}"#,
+            r#"{"level":"fatal","message":"m"}"#,
+            r#"{"level":"notice","file":"../etc/passwd","message":"m"}"#,
+            r#"{"level":"warning","line":0,"message":"m"}"#,
+            "not json",
+            "",
+            r#"{"level":"notice","message":"plain"}"#,
+        ];
+        std::fs::write(out_dir(&log).join("annotations.jsonl"), lines.join("\n")).unwrap();
+        let (kept, wrong) = job_annotations(&log);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0]["file"], "src/a.rs");
+        assert_eq!(kept[0]["line"], 3);
+        assert_eq!(wrong.len(), 4, "{wrong:?}");
+        assert!(wrong[0].starts_with("line 2: level") && wrong[1].starts_with("line 3: file") && wrong[3].starts_with("line 5: not JSON"), "{wrong:?}");
+        // Past the cap the rest are dropped, saying so.
+        let many: Vec<String> = (0..ANNOTATIONS_MAX + 5).map(|_| r#"{"level":"notice","message":"m"}"#.to_string()).collect();
+        std::fs::write(out_dir(&log).join("annotations.jsonl"), many.join("\n")).unwrap();
+        let (kept, wrong) = job_annotations(&log);
+        assert_eq!(kept.len(), ANNOTATIONS_MAX);
+        assert!(wrong[0].contains("dropped"), "{wrong:?}");
+        // Stored per job beside the others; a job with none clears its own.
+        let repo = t.path().join("r.git");
+        assert!(Command::new("git").args(["init", "-q", "--bare"]).arg(&repo).status().unwrap().success());
+        let w = t.path().join("w");
+        assert!(Command::new("git").args(["clone", "-q"]).arg(&repo).arg(&w).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&w).args(["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "--allow-empty", "-m", "x"]).status().unwrap().success());
+        assert!(Command::new("git").arg("-C").arg(&w).args(["push", "-q", "origin", "HEAD:refs/heads/main"]).status().unwrap().success());
+        let sha = git::resolve(&repo, "refs/heads/main").unwrap().unwrap();
+        let a = vec![serde_json::json!({"level": "error", "message": "m"})];
+        store_annotations(&repo, &sha, "ci/lint", 1, &a).unwrap();
+        store_annotations(&repo, &sha, "ci/test", 1, &a).unwrap();
+        store_annotations(&repo, &sha, "ci/lint", 2, &[]).unwrap();
+        let note: serde_json::Value = serde_json::from_str(&git::note_show(&repo, ANNOTATION_NOTES, &sha).unwrap().unwrap()).unwrap();
+        assert_eq!(note.as_object().unwrap().keys().collect::<Vec<_>>(), ["ci/test"]);
+    }
 
     #[test]
     fn a_summarys_line_is_its_first_heading_as_plain_text() {

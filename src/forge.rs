@@ -750,6 +750,18 @@ impl Forge {
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": already }))
     }
 
+    /// A branch's (or commit's) CI annotations, by job (mf-pvx.2). Untrusted text from jobs.
+    pub fn ci_annotations(&self, repo_name: &str, rev: &str) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let sha = match self.head(&repo, rev) {
+            Ok((_, sha)) => sha,
+            Err(_) => self.rev(&repo, rev)?.ok_or_else(|| Error::NotFound(format!("no branch or commit {rev}")))?,
+        };
+        let note = git::note_show(&repo, crate::ci::ANNOTATION_NOTES, &sha)?;
+        let all: Value = note.and_then(|n| serde_json::from_str(&n).ok()).unwrap_or_else(|| json!({}));
+        Ok(json!({ "sha": sha, "jobs": all }))
+    }
+
     /// A run's job summaries (`$MF_OUT/summary.md`, mf-pvx.3): one job's, or each job's under a
     /// header. Markdown, from the job: untrusted text.
     pub fn run_summary(&self, repo_name: &str, run: u64, job: Option<&str>) -> Result<String> {

@@ -221,6 +221,11 @@ git config --global credential.http://127.0.0.1:8470.helper \
   characters, is the job's line in `mf status` and the queue in place of `exit N` (mf's own
   words for a timeout or a failed box still win); `mf ci summary <run> [--job wf/job]` prints
   it, as text. It comes from the job, so it's untrusted: nothing renders it as HTML.
+- **Annotations (mf-pvx.2).** One JSON object per line in `$MF_OUT/annotations.jsonl`:
+  `level` (`error`, `warning`, `notice`), `message` (Markdown), and optionally `gate`, `file`
+  (a path in the checkout), `line` and `title` (one line of plain text). mf checks each (a bad
+  line is named in the job's log), keeps up to 200 a job, and records them on the commit in
+  `refs/notes/ci-annotations`, by job; `mf ci annotations <branch>` lists them.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
 - Up to `[ci] jobs` CI jobs run at once, across all runs: several commits'

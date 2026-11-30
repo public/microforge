@@ -406,6 +406,8 @@ enum CiCmd {
         #[arg(long)]
         tail: Option<usize>,
     },
+    /// A branch's (or commit's) CI annotations ($MF_OUT/annotations.jsonl, mf-pvx.2), by job.
+    Annotations { branch: String },
     /// A run's job summaries ($MF_OUT/summary.md, mf-pvx.3), as Markdown text: one job's with
     /// --job <workflow>/<job>, else each job's under a header.
     Summary {
@@ -750,6 +752,7 @@ fn run(cli: Cli) -> Result<i32> {
             let n = v["running"].as_array().map_or(0, Vec::len);
             println!("{}; {n} run(s) still going", if v["draining"] == true { "draining: no new runs start" } else { "not draining" });
         }
+        Cmd::Ci { cmd: CiCmd::Annotations { branch } } => client()?.ci_annotations(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Summary { run, job } } => client()?.ci_summary(&repo()?, *run, job.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { targets } => {
