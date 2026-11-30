@@ -249,13 +249,33 @@ pub fn branches(repo: &Path) -> Result<Vec<(String, String)>> {
 
 /// Fetch refspecs from `from` into `repo`, with only ordinary transports
 /// allowed (never ext::, which runs commands). Runs no hooks.
-pub fn fetch_refs(repo: &Path, from: &str, refspecs: &[String]) -> Result<()> {
+/// The transport git would use for `from`: https, http, git, ssh (`ssh://` or scp-like
+/// `host:path`) or file (a path or `file://`). None for anything else (ext::, fd::, …).
+pub fn transport_of(from: &str) -> Option<&'static str> {
+    for (prefix, t) in [("https://", "https"), ("http://", "http"), ("git://", "git"), ("ssh://", "ssh"), ("git+ssh://", "ssh"), ("file://", "file")] {
+        if from.starts_with(prefix) {
+            return Some(t);
+        }
+    }
+    if from.contains("::") {
+        return None;
+    }
+    // scp-like user@host:path (a colon before any slash).
+    match (from.find(':'), from.find('/')) {
+        (Some(c), s) if s.is_none_or(|s| c < s) => Some("ssh"),
+        _ => Some("file"),
+    }
+}
+
+/// Fetch refspecs from `from` into `repo` over one of `allowed` transports only (never ext::,
+/// which runs commands). Runs no hooks.
+pub fn fetch_refs(repo: &Path, from: &str, refspecs: &[String], allowed: &[String]) -> Result<()> {
     if from.starts_with('-') {
         bail!("invalid source {from:?}");
     }
     let mut c = git(repo);
     c.args(["-c", "protocol.allow=never"]);
-    for p in ["file", "http", "https", "git", "ssh"] {
+    for p in allowed {
         c.args(["-c", &format!("protocol.{p}.allow=always")]);
     }
     c.args(["fetch", "--quiet", "--no-write-fetch-head", from]).args(refspecs);
@@ -404,6 +424,24 @@ mod merge_state_tests {
         commit("a", "main\n", "main moves");
         assert_eq!(merge_state(&git_dir, "main", &clean).unwrap(), MergeState { behind: 1, conflicts: vec![] });
         assert_eq!(merge_state(&git_dir, "main", &clash).unwrap(), MergeState { behind: 1, conflicts: vec!["a".into()] });
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::transport_of;
+
+    #[test]
+    fn sources_are_told_by_their_transport() {
+        assert_eq!(transport_of("https://github.com/a/b.git"), Some("https"));
+        assert_eq!(transport_of("http://x/y"), Some("http"));
+        assert_eq!(transport_of("ssh://git@x/y"), Some("ssh"));
+        assert_eq!(transport_of("git@github.com:a/b.git"), Some("ssh"));
+        assert_eq!(transport_of("/srv/repos/a.git"), Some("file"));
+        assert_eq!(transport_of("./a"), Some("file"));
+        assert_eq!(transport_of("file:///srv/a"), Some("file"));
+        assert_eq!(transport_of("ext::sh -c x"), None);
+        assert_eq!(transport_of("fd::3"), None);
     }
 }
 

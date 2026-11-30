@@ -226,6 +226,20 @@ impl Forge {
         if path.exists() {
             return Err(Error::BadRequest(format!("repo {name:?} already exists: import is for new repos")));
         }
+        // Over https only, unless mf.toml's [import] allows more (mf-gah.3): file would read any
+        // repo the server can (others in MF_ROOT among them, round a token's repo limits), and
+        // ssh would use the server's own keys.
+        let allowed = import_transports(&self.root).map_err(|e| Error::Internal(e))?;
+        match git::transport_of(from) {
+            Some(t) if allowed.iter().any(|a| a == t) => {}
+            Some(t) => {
+                return Err(Error::Forbidden(format!(
+                    "importing over {t} isn't allowed here: only {} (mf.toml [import] transports = [...] allows more)",
+                    allowed.join(", ")
+                )))
+            }
+            None => return Err(Error::BadRequest(format!("{from:?} isn't a source mf imports from: use an https:// URL"))),
+        }
         let mut refspecs = vec!["+refs/heads/main:refs/heads/main".to_string(), "+refs/tags/*:refs/tags/*".to_string()];
         for b in branches {
             let full = git::branch_ref(b).map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -239,7 +253,7 @@ impl Forge {
         let _ = std::fs::remove_dir_all(&tmp);
         let result = (|| -> anyhow::Result<()> {
             git::init_bare(&tmp)?;
-            git::fetch_refs(&tmp, from, &refspecs)?;
+            git::fetch_refs(&tmp, from, &refspecs, &allowed)?;
             if git::resolve(&tmp, MAIN)?.is_none() {
                 anyhow::bail!("the source has no main branch");
             }
@@ -854,4 +868,27 @@ mod tests {
         assert!(approved(&[r("bot", Role::Agent, "approve")], "s"));
         assert_eq!(owner_verdict(&[r("bot", Role::Agent, "changes")], "s").as_deref(), Some("changes"));
     }
+}
+
+/// The transports `mf repo import` may fetch over: https, plus what mf.toml's
+/// `[import] transports` lists (of http, git, ssh, file).
+fn import_transports(root: &crate::config::Root) -> anyhow::Result<Vec<String>> {
+    let mut out = vec!["https".to_string()];
+    if let Some(v) = crate::config::optional_section(&root.config, "import")? {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Import {
+            transports: Vec<String>,
+        }
+        let i: Import = v.try_into().map_err(|e| anyhow::anyhow!("{}: [import]: {e}", root.config.display()))?;
+        for t in i.transports {
+            if !["https", "http", "git", "ssh", "file"].contains(&t.as_str()) {
+                anyhow::bail!("{}: [import] transports: {t:?} isn't one of https, http, git, ssh, file", root.config.display());
+            }
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    Ok(out)
 }

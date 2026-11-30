@@ -1389,6 +1389,11 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     let from = src.to_str().unwrap();
 
     refused(&mf(&s, &owner, &["repo", "import", "proj", "--from", "ext::sh -c touch% /tmp/pwned"]), "ext:: transport");
+    // A local path is file transport: refused unless mf.toml allows it (mf-gah.3).
+    refused_says(&mf(&s, &owner, &["repo", "import", "proj", "--from", from]), "mf.toml [import]");
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str("\n[import]\ntransports = [\"file\"]\n");
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
     let import = ["repo", "import", "proj", "--from", from, "--branch", "feature/keep", "--branch", "agent/mf-14-old", "--branch", "feature/other"];
     let v = json(&mf(&s, &owner, &[&import[..], &["--json"]].concat()));
     assert_eq!(v["main"], main.as_str());

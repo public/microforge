@@ -32,7 +32,7 @@ mf token revoke 3f2a9c01
 ```sh
 export MF_URL=http://127.0.0.1:8470 MF_TOKEN=<a token>   # MF_URL outside a clone; inside one, mf reads it from origin
 mf repo create demo
-mf repo import wicket --from /path/to/clone --branch some/branch   # once, for an existing project
+mf repo import wicket --from https://host/wicket.git --branch some/branch   # once, for an existing project (https only, unless mf.toml's [import] transports = ["file", "ssh", ...] allows more)
 git clone http://alex:$MF_TOKEN@127.0.0.1:8470/git/demo.git
 
 # as an agent (MF_TOKEN=<agent token>), inside the clone:
