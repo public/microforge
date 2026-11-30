@@ -1708,6 +1708,32 @@ mod tests {
         assert!(!explain_box_end("ran for 97 seconds").contains("job feed"), "97 alone isn't the bootstrap's exit");
     }
 
+    /// mf serve refuses a [release] key CI jobs could read (mf-gah.6).
+    #[test]
+    fn a_release_key_jobs_could_read_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let shared = d.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let hidden = d.path().join("hidden.pem");
+        let exposed = shared.join("key.pem");
+        std::fs::write(&hidden, "k").unwrap();
+        std::fs::write(&exposed, "k").unwrap();
+        let rc = |k: &std::path::Path| crate::release::ReleaseConfig { key_file: k.to_path_buf(), environment: "mf-ci".into() };
+        let bwrap = parse(&format!("ro_binds = [\"{}:/cache\"]", shared.display())).unwrap();
+        let e = format!("{:#}", crate::release::check_key_hidden(&rc(&exposed), &bwrap).unwrap_err());
+        assert!(e.contains("every CI job could read it"), "{e}");
+        crate::release::check_key_hidden(&rc(&hidden), &bwrap).expect("a key outside what jobs see");
+        let etc_key = std::path::Path::new("/etc/hostname");
+        if etc_key.exists() {
+            assert!(crate::release::check_key_hidden(&rc(etc_key), &bwrap).is_err(), "/etc is bound into every bwrap job");
+        }
+        let none = parse("sandbox = \"none\"").unwrap();
+        let e = format!("{:#}", crate::release::check_key_hidden(&rc(&hidden), &none).unwrap_err());
+        assert!(e.contains("sandbox = \"none\""), "{e}");
+        let off = parse("sandbox = \"off\"").unwrap();
+        crate::release::check_key_hidden(&rc(&exposed), &off).unwrap();
+    }
+
     #[test]
     fn the_shipped_in_box_spawn_config_parses() {
         let doc: toml::Table = toml::from_str(include_str!("../deploy/wicket/program/mf.toml")).unwrap();

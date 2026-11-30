@@ -51,6 +51,37 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Refuse a [release] key that CI jobs could read (mf-gah.6): "a key no job holds" holds only
+/// when jobs can't see the key file. With sandbox = none jobs run as mf's own user and can read
+/// it anywhere; with bwrap they see /etc and /usr and every profile's ro_binds and overlays.
+/// Spawn, wicket and off keep jobs away from mf's files.
+pub fn check_key_hidden(c: &ReleaseConfig, ci: &crate::ci::Settings) -> Result<()> {
+    use crate::ci::Sandbox;
+    match &ci.sandbox {
+        Sandbox::None => bail!(
+            "[release] is set but [ci] sandbox = \"none\": jobs run as mf's own user and could read the signing key {}. Use sandbox = \"bwrap\" (or spawn/wicket), or turn [release] off",
+            c.key_file.display()
+        ),
+        Sandbox::Bwrap => {
+            let key = c.key_file.canonicalize().with_context(|| format!("[release] key_file {}", c.key_file.display()))?;
+            let mut seen: Vec<(PathBuf, String)> = vec![(PathBuf::from("/etc"), "bwrap's read-only /etc".into()), (PathBuf::from("/usr"), "bwrap's read-only /usr".into())];
+            for (name, p) in &ci.profiles {
+                for (host, _) in p.ro_binds.iter().chain(&p.overlays) {
+                    seen.push((host.clone(), format!("profile {name}'s ro_binds/overlays")));
+                }
+            }
+            for (dir, why) in seen {
+                let dir = dir.canonicalize().unwrap_or(dir);
+                if key.starts_with(&dir) {
+                    bail!("[release] key_file {} is under {} ({why}): every CI job could read it. Keep the key outside what jobs see", key.display(), dir.display());
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A key from a PKCS#8 PEM file.
 pub fn load_key(path: &Path) -> Result<Ed25519KeyPair> {
     let pem = std::fs::read_to_string(path).with_context(|| format!("reading the release key {}", path.display()))?;
