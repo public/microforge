@@ -158,7 +158,19 @@ impl Forge {
         let info = FileInfo { name: file.into(), size, sha256: hex::encode(hash.finalize()) };
 
         let _g = self.write.lock().unwrap();
-        let mut v = match read_version(&dir)? {
+        // Every process on the host shares version.json: hold its lock across the read and write.
+        let lockf = self.packages_dir(repo)?.join(".lock");
+        let info = crate::store::with_file_lock(&lockf, || Ok(self.record_upload(p, &dir, package, version, file, info, tmp)))
+            .map_err(Error::Internal)??;
+        let details = serde_json::json!({ "package": package, "version": version, "file": file, "size": info.size, "sha256": info.sha256 });
+        self.audit(&self.repo(repo)?, p, "package_upload", details);
+        Ok(info)
+    }
+
+    /// Add an uploaded file to its version's version.json, the file put in place: called with
+    /// the packages' lock held.
+    fn record_upload(&self, p: &Principal, dir: &std::path::Path, package: &str, version: &str, file: &str, info: FileInfo, tmp: tempfile::NamedTempFile) -> Result<FileInfo> {
+        let mut v = match read_version(dir)? {
             Some(v) => v,
             None => VersionInfo {
                 package: package.into(),
@@ -175,12 +187,10 @@ impl Forge {
                 "error": format!("{package} {version} already has {file}: files never change (delete the version to publish it again)")
             })));
         }
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(dir)?;
         tmp.persist(dir.join(file)).map_err(|e| Error::Internal(e.error.into()))?;
         v.files.push(info.clone());
         write_json(&dir.join("version.json"), &v)?;
-        let details = serde_json::json!({ "package": package, "version": version, "file": file, "size": info.size, "sha256": info.sha256 });
-        self.audit(&self.repo(repo)?, p, "package_upload", details);
         Ok(info)
     }
 
@@ -188,21 +198,24 @@ impl Forge {
     pub fn package_delete(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
         let dir = self.version_dir(repo, package, version)?;
         let _g = self.write.lock().unwrap();
-        let v = read_version(&dir)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;
-        std::fs::remove_dir_all(&dir)?;
+        let lockf = self.packages_dir(repo)?.join(".lock");
+        let v = crate::store::with_file_lock(&lockf, || {
+            Ok((|| -> Result<VersionInfo> {
+                let v = read_version(&dir)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;
+                std::fs::remove_dir_all(&dir)?;
+                Ok(v)
+            })())
+        })
+        .map_err(Error::Internal)??;
         let files: Vec<_> = v.files.iter().map(|f| serde_json::json!({ "file": f.name, "sha256": f.sha256 })).collect();
         self.audit(&self.repo(repo)?, p, "package_delete", serde_json::json!({ "package": package, "version": version, "files": files }));
         Ok(serde_json::json!({ "deleted": v }))
     }
 
-    /// Called with the write lock held.
+    /// The next package id, from mf.db's counter (mf-chb.1): never handed out twice.
     fn next_package_id(&self) -> Result<u64> {
-        let dir = self.root.dir.join("packages");
-        std::fs::create_dir_all(&dir)?;
-        let p = dir.join("next-id");
-        let n: u64 = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(1);
-        std::fs::write(&p, (n + 1).to_string())?;
-        Ok(n)
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::next_package_id(&c, &self.root.dir).map_err(Error::Internal)
     }
 }
 

@@ -161,7 +161,8 @@ fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
         for e in rd.flatten() {
             let p = e.path();
             let n = e.file_name().to_string_lossy().to_string();
-            if n == ".uploads" || n.ends_with(".tmp") {
+            // mf's own working files beside the packages: uploads in progress, locks, imported counters.
+            if n.starts_with('.') || n.ends_with(".tmp") || n.ends_with(".imported") {
                 continue;
             }
             if p.is_dir() {

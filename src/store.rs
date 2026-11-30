@@ -309,6 +309,49 @@ mod tests {
     }
 
     #[test]
+    fn package_ids_carry_on_from_next_id_and_never_repeat() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("packages")).unwrap();
+        std::fs::write(d.path().join("packages/next-id"), "17").unwrap();
+        let ids = std::sync::Mutex::new(vec![]);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let c = open(d.path()).unwrap();
+                    for _ in 0..10 {
+                        ids.lock().unwrap().push(next_package_id(&c, d.path()).unwrap());
+                    }
+                });
+            }
+        });
+        let mut v = ids.into_inner().unwrap();
+        v.sort();
+        assert_eq!(v, (17..57).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_file_lock_serialises_racing_read_modify_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("n");
+        std::fs::write(&f, "0").unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        with_file_lock(&d.path().join(".lock"), || {
+                            let n: u64 = std::fs::read_to_string(&f)?.parse()?;
+                            std::fs::write(&f, (n + 1).to_string())?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "200");
+    }
+
+    #[test]
     fn a_snapshot_is_a_working_copy() {
         let d = tempfile::tempdir().unwrap();
         let root = Root::new(d.path());
@@ -413,6 +456,34 @@ pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
 /// interrupted (`mf ci run` queues one again). Returns how many.
 pub fn spool_drop_stale_claims(c: &Connection, me: &str) -> Result<usize> {
     Ok(c.execute("DELETE FROM spool WHERE claimed_by IS NOT NULL AND claimed_by != ?1", [me])?)
+}
+
+/// Hold an exclusive lock on `path` (created if need be) while `f` runs: for a read-modify-write
+/// of files every process on this host shares (mf-chb.1). Released when `f` returns.
+pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).with_context(|| format!("opening {}", path.display()))?;
+    lock.lock().with_context(|| format!("locking {}", path.display()))?;
+    let r = f();
+    let _ = lock.unlock();
+    r
+}
+
+/// The next package id, from one counter; an older packages/next-id seeds it, once.
+pub fn next_package_id(c: &Connection, root: &Path) -> Result<u64> {
+    let old = root.join("packages").join("next-id");
+    if let Some(n) = std::fs::read_to_string(&old).ok().and_then(|s| s.trim().parse::<i64>().ok()) {
+        c.execute("INSERT INTO counters (name, value) VALUES ('package', ?1) ON CONFLICT(name) DO UPDATE SET value = max(value, ?1)", [n])?;
+        std::fs::rename(&old, root.join("packages").join("next-id.imported"))?;
+    }
+    let n: i64 = c.query_row(
+        "INSERT INTO counters (name, value) VALUES ('package', 2) ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value - 1",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n as u64)
 }
 
 /// The next run number, from one counter (first run: 1).

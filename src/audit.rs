@@ -93,6 +93,13 @@ pub fn append(repo: &Path, p: &Principal, event: &str, details: Value) -> Result
 
 /// Append one event to a log file (the server's token log).
 pub fn append_file(path: &Path, actor: &str, event: &str, details: Value) -> Result<()> {
+    // The shell's mf token and mf serve both append: hold the log's lock across reading its last
+    // line and writing the next, or two writers chain from the same line and fork it (mf-chb.1).
+    let lock = path.with_extension("jsonl.lock");
+    crate::store::with_file_lock(&lock, || append_file_locked(path, actor, event, details))
+}
+
+fn append_file_locked(path: &Path, actor: &str, event: &str, details: Value) -> Result<()> {
     use std::io::Write;
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
