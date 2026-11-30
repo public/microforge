@@ -18,6 +18,7 @@ use crate::workflow::{self, PlannedJob};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -902,6 +903,159 @@ exit "$code"
     }
 }
 
+/// The most a job's $MF_OUT may hold (mf-pvx.1): over either cap, none of it is kept.
+pub const OUT_MAX_BYTES: u64 = 64 << 20;
+pub const OUT_MAX_FILES: usize = 1000;
+
+/// What came of a job's $MF_OUT, for its log.
+#[derive(Debug, PartialEq)]
+pub enum OutKept {
+    Empty,
+    Kept { files: usize, bytes: u64, refused: Vec<String> },
+    Dropped(String),
+}
+
+impl OutKept {
+    pub fn say(&self) -> Option<String> {
+        match self {
+            OutKept::Empty => None,
+            OutKept::Kept { files, bytes, refused } if refused.is_empty() => Some(format!("microforge: $MF_OUT: kept {files} file(s), {bytes} bytes")),
+            OutKept::Kept { files, bytes, refused } => Some(format!(
+                "microforge: $MF_OUT: kept {files} file(s), {bytes} bytes; refused {} (symlinks, hard links and special files aren't copied out): {}",
+                refused.len(),
+                refused.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+            )),
+            OutKept::Dropped(why) => Some(format!("microforge: $MF_OUT: kept nothing: {why}")),
+        }
+    }
+}
+
+/// Copy a job's output directory `src` to `dest` (mf-pvx.1): regular files and directories
+/// only, never through a link; a symlink, a file with other hard links or anything else is
+/// refused and named. Over OUT_MAX_FILES files or OUT_MAX_BYTES bytes, nothing is copied.
+pub fn collect_out(src: &Path, dest: &Path) -> Result<OutKept> {
+    use std::os::unix::fs::MetadataExt;
+    let mut files: Vec<(PathBuf, u64)> = vec![];
+    let mut dirs: Vec<PathBuf> = vec![];
+    let mut refused = vec![];
+    let mut bytes = 0u64;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(src.join(&rel)) else { continue };
+        for e in rd.flatten() {
+            let r = rel.join(e.file_name());
+            let m = std::fs::symlink_metadata(e.path())?;
+            let ft = m.file_type();
+            if ft.is_dir() {
+                dirs.push(r.clone());
+                stack.push(r);
+            } else if ft.is_file() && m.nlink() == 1 {
+                bytes += m.len();
+                files.push((r, m.len()));
+            } else {
+                refused.push(r.display().to_string());
+            }
+            if files.len() > OUT_MAX_FILES {
+                return Ok(OutKept::Dropped(format!("more than {OUT_MAX_FILES} files")));
+            }
+            if bytes > OUT_MAX_BYTES {
+                return Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20)));
+            }
+        }
+    }
+    if files.is_empty() && refused.is_empty() {
+        return Ok(OutKept::Empty);
+    }
+    refused.sort();
+    std::fs::create_dir_all(dest)?;
+    dirs.sort();
+    for d in &dirs {
+        std::fs::create_dir_all(dest.join(d))?;
+    }
+    for (r, _) in &files {
+        // Opened without following a link the job might have swapped in since the walk.
+        let mut from = std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(src.join(r)).with_context(|| format!("$MF_OUT/{}", r.display()))?;
+        let mut to = std::fs::File::create(dest.join(r))?;
+        std::io::copy(&mut std::io::Read::take(&mut from, OUT_MAX_BYTES), &mut to)?;
+    }
+    Ok(OutKept::Kept { files: files.len(), bytes, refused })
+}
+
+/// O_NOFOLLOW on Linux (x86_64 and aarch64 differ; mf builds for x86_64).
+#[cfg(target_arch = "x86_64")]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(not(target_arch = "x86_64"))]
+const O_NOFOLLOW: i32 = 0o100000;
+
+/// Unpack a spawned box's $MF_OUT tarball into `dest` (mf-pvx.1). The listing is checked first:
+/// only regular files and directories, with relative names and no `..`; anything else refuses
+/// the whole of it, so nothing is unpacked through a link the archive made.
+pub fn unpack_out(tarball: &Path, staging: &Path, dest: &Path) -> Result<OutKept> {
+    let listing = Command::new("tar").arg("-tvf").arg(tarball).output().context("listing $MF_OUT's tarball")?;
+    if !listing.status.success() {
+        return Ok(OutKept::Dropped(format!("its tarball doesn't read: {}", String::from_utf8_lossy(&listing.stderr).trim())));
+    }
+    let names = Command::new("tar").arg("-tf").arg(tarball).output().context("listing $MF_OUT's tarball")?;
+    for (long, name) in String::from_utf8_lossy(&listing.stdout).lines().zip(String::from_utf8_lossy(&names.stdout).lines()) {
+        let kind = long.chars().next().unwrap_or('?');
+        let bad_name = name.starts_with('/') || name.split('/').any(|p| p == "..");
+        if !matches!(kind, '-' | 'd') || bad_name {
+            return Ok(OutKept::Dropped(format!("{name}: only plain files and directories, by relative names, are copied out (symlinks and hard links are refused)")));
+        }
+    }
+    std::fs::create_dir_all(staging)?;
+    let out = Command::new("tar").arg("-xf").arg(tarball).arg("-C").arg(staging).args(["--no-same-owner", "--no-same-permissions"]).output().context("unpacking $MF_OUT")?;
+    if !out.status.success() {
+        return Ok(OutKept::Dropped(format!("unpacking it failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    collect_out(staging, dest)
+}
+
+/// Where a job's $MF_OUT is kept: beside its log, `<run>-<job>.out/`.
+pub fn out_dir(log_path: &Path) -> PathBuf {
+    log_path.with_extension("out")
+}
+
+/// Say in the job's log what came of its $MF_OUT.
+fn log_out(log_path: &Path, kept: Result<OutKept>) {
+    let line = match kept {
+        Ok(k) => k.say(),
+        Err(e) => Some(format!("microforge: $MF_OUT: kept nothing: {e:#}")),
+    };
+    if let Some(l) = line {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+            let _ = std::io::Write::write_all(&mut f, format!("\n{l}\n").as_bytes());
+        }
+    }
+}
+
+/// A spawned box's script, with $MF_OUT (mf-pvx.1): an empty directory for the job, sent to mf's
+/// feed after the job, whatever its status.
+fn with_out_upload(prelude: &str, dir: &str) -> String {
+    let setup = format!("mkdir -p {dir}/out && export MF_OUT={dir}/out\n");
+    let send = format!(
+        r#"if [ -n "$(ls -A {dir}/out 2>/dev/null)" ]; then
+  tar -C {dir}/out -cf {dir}/.mf-out.tar . && curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-out.tar "$MF_FEED/out" \
+    || echo "microforge: sending \$MF_OUT to mf failed" >&2
+fi
+"#
+    );
+    let exec = format!("exec bash {dir}/job.sh\n");
+    let run = format!("bash {dir}/job.sh\ncode=$?\n");
+    let exit = "exit \"$code\"\n";
+    if let Some(head) = prelude.strip_suffix(&exec) {
+        return format!("{head}{setup}{run}{send}{exit}");
+    }
+    // The publishing form: the job's run, then what it publishes, then its exit.
+    match (prelude.split_once(&run), prelude.strip_suffix(exit)) {
+        (Some((head, _)), Some(body)) => {
+            let rest = &body[head.len() + run.len()..];
+            format!("{head}{setup}{run}{rest}{send}{exit}")
+        }
+        _ => prelude.to_string(),
+    }
+}
+
 /// The files under `dir` each pattern matches (`*` within one name), as (path in the checkout,
 /// file). Every pattern must match one or more; the same file name twice is refused, since a
 /// package's files sit side by side.
@@ -1094,7 +1248,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
     let fname = format!("{name}-fetch");
     let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach };
     let dest = boxdir.join(FETCHED);
-    let ended = ci_spawn::run(r, feed, &child, &dir, log.try_clone()?, f.timeout, Some(&dest));
+    let ended = ci_spawn::run(r, feed, &child, &dir, log.try_clone()?, f.timeout, Some(&dest), None);
     std::fs::remove_dir_all(&dir).ok();
     let why = match ended? {
         ci_spawn::Ended::Exited(0) if dest.is_file() => return Ok(None),
@@ -1228,6 +1382,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         if let Some(p) = publish {
             prelude = with_publish_upload(&prelude, "\"$MF_BOX\"", &p.files);
         }
+        prelude = with_out_upload(&prelude, "\"$MF_BOX\"");
         std::fs::write(boxdir.join("run.sh"), prelude)?;
         let feed = ci_spawn::Feed::shared(r.feed_port)?;
         feed.offer_to_children(&r.gateway)?;
@@ -1239,7 +1394,14 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         }
         let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[] };
         let sent = tmp.path().join("publish.tar");
-        return Ok(match ci_spawn::run(r, feed, &child, &boxdir, log, timeout, publish.map(|_| sent.as_path()))? {
+        let out_tar = tmp.path().join("out.tar");
+        let ended = ci_spawn::run(r, feed, &child, &boxdir, log, timeout, publish.map(|_| sent.as_path()), Some(&out_tar))?;
+        if out_tar.with_extension("toobig").exists() {
+            log_out(log_path, Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20))));
+        } else if out_tar.exists() {
+            log_out(log_path, unpack_out(&out_tar, &tmp.path().join("out"), &out_dir(log_path)));
+        }
+        return Ok(match ended {
             ci_spawn::Ended::Exited(0) if publish.is_some() => {
                 let files = tmp.path().join("published");
                 std::fs::create_dir_all(&files)?;
@@ -1260,6 +1422,10 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             ci_spawn::Ended::TimedOut => Outcome::TimedOut,
         });
     }
+    // $MF_OUT (mf-pvx.1): beside the checkout, not in it. A wicket run's files stay in its box,
+    // so that sandbox gets none.
+    let out = boxdir.join("out");
+    std::fs::create_dir(&out)?;
     let mut cmd = match sandbox {
         Sandbox::Bwrap => {
             let mut c = Command::new("bwrap");
@@ -1277,12 +1443,13 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 c.arg("--overlay-src").arg(host).arg("--tmp-overlay").arg(inside);
             }
             c.arg("--bind").arg(&work).arg("/work");
+            c.arg("--bind").arg(&out).arg("/mf/out");
             c.arg("--ro-bind").arg(&script).arg("/mf/job.sh");
             c.args(["--chdir", "/work", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]);
             for (k, v) in &env {
                 c.arg("--setenv").arg(k).arg(v);
             }
-            c.args(["--setenv", "MF_WORK", "/work"]).args(["bash", "/mf/job.sh"]);
+            c.args(["--setenv", "MF_WORK", "/work", "--setenv", "MF_OUT", "/mf/out"]).args(["bash", "/mf/job.sh"]);
             c
         }
         Sandbox::Wicket(w) => {
@@ -1307,7 +1474,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         Sandbox::Spawn(_) => unreachable!("handled above"),
         Sandbox::None => {
             let mut c = Command::new("bash");
-            c.arg(&script).current_dir(&work).env_clear().envs(&env).env("HOME", tmp.path()).env("MF_WORK", &work);
+            c.arg(&script).current_dir(&work).env_clear().envs(&env).env("HOME", tmp.path()).env("MF_WORK", &work).env("MF_OUT", &out);
             c
         }
     };
@@ -1328,6 +1495,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 (true, c) => Outcome::BoxFailed(c),
                 (false, c) => Outcome::Exited(c),
             };
+            if !boxed {
+                log_out(log_path, collect_out(&out, &out_dir(log_path)));
+            }
             if let (Some(p), Outcome::Exited(0)) = (publish, &outcome) {
                 if boxed {
                     bail!("publish: needs sandbox = \"spawn\", \"bwrap\" or \"none\" (a wicket run's files stay in its box)");
@@ -1352,6 +1522,92 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mf_out_keeps_plain_files_refuses_links_and_drops_everything_over_the_caps() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, dest) = (t.path().join("out"), t.path().join("kept"));
+        std::fs::create_dir_all(src.join("reports")).unwrap();
+        std::fs::write(src.join("summary.md"), "# ok").unwrap();
+        std::fs::write(src.join("reports/a.xml"), "<a/>").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", src.join("passwd")).unwrap();
+        std::fs::write(t.path().join("elsewhere"), "x").unwrap();
+        std::fs::hard_link(t.path().join("elsewhere"), src.join("linked")).unwrap();
+        match collect_out(&src, &dest).unwrap() {
+            OutKept::Kept { files, bytes, refused } => {
+                assert_eq!((files, bytes), (2, 8));
+                assert_eq!(refused, ["linked", "passwd"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(dest.join("reports/a.xml")).unwrap(), "<a/>");
+        assert!(!dest.join("passwd").exists() && !dest.join("linked").exists());
+        // Empty: nothing to say.
+        let empty = t.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert_eq!(collect_out(&empty, &t.path().join("e2")).unwrap(), OutKept::Empty);
+        assert_eq!(OutKept::Empty.say(), None);
+        // Over the file count: nothing kept, and why.
+        let many = t.path().join("many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..=OUT_MAX_FILES {
+            std::fs::write(many.join(i.to_string()), "").unwrap();
+        }
+        let k = collect_out(&many, &t.path().join("m2")).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("files")), "{k:?}");
+        assert!(!t.path().join("m2").exists());
+        assert!(k.say().unwrap().contains("kept nothing"));
+    }
+
+    #[test]
+    fn mf_out_from_a_box_is_unpacked_only_when_it_holds_plain_files() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        std::fs::create_dir_all(src.join("d")).unwrap();
+        std::fs::write(src.join("d/f"), "hi").unwrap();
+        let tar = |name: &str, extra: &dyn Fn(&Path)| {
+            extra(&src);
+            let p = t.path().join(name);
+            assert!(Command::new("tar").arg("-C").arg(&src).arg("-cf").arg(&p).arg(".").status().unwrap().success());
+            p
+        };
+        let good = tar("good.tar", &|_| {});
+        let k = unpack_out(&good, &t.path().join("s1"), &t.path().join("k1")).unwrap();
+        assert!(matches!(k, OutKept::Kept { files: 1, bytes: 2, .. }), "{k:?}");
+        assert_eq!(std::fs::read_to_string(t.path().join("k1/d/f")).unwrap(), "hi");
+        // A symlink in the archive refuses all of it: nothing is unpacked through it.
+        let bad = tar("bad.tar", &|s| std::os::unix::fs::symlink("/etc", s.join("etc")).unwrap());
+        let k = unpack_out(&bad, &t.path().join("s2"), &t.path().join("k2")).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("symlinks")), "{k:?}");
+        assert!(!t.path().join("s2").exists() && !t.path().join("k2").exists());
+    }
+
+    #[test]
+    fn a_box_sends_its_mf_out_whatever_its_status() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let sent = t.path().join("sent.tar");
+        std::fs::write(bin.join("curl"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -T ] && cp \"$2\" {}; shift; done\n", sent.display())).unwrap();
+        Command::new("chmod").arg("+x").arg(bin.join("curl")).status().unwrap();
+        for (exit, publish) in [("3", false), ("0", true)] {
+            let b = t.path().join(format!("box-{exit}"));
+            std::fs::create_dir_all(b.join("work/dist")).unwrap();
+            std::fs::write(b.join("work/dist/a"), "a").unwrap();
+            std::fs::write(b.join("job.sh"), format!("echo report > \"$MF_OUT/r.txt\"\nexit {exit}\n")).unwrap();
+            let dir = b.display().to_string();
+            let mut script = box_prelude_in(&BTreeMap::new(), &dir, &[], &[]);
+            if publish {
+                script = with_publish_upload(&script, &dir, &["dist/a".to_string()]);
+            }
+            let script = with_out_upload(&script, &dir);
+            std::fs::remove_file(&sent).ok();
+            let o = Command::new("bash").arg("-c").arg(&script).env("MF_FEED", "http://feed").env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+            assert_eq!(o.status.code(), Some(exit.parse().unwrap()), "{}", String::from_utf8_lossy(&o.stderr));
+            let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+            assert!(listed.lines().any(|l| l == "./r.txt"), "{listed}");
+        }
+    }
 
     #[test]
     fn a_job_box_sends_what_it_publishes_only_when_it_passes() {

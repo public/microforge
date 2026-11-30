@@ -67,10 +67,15 @@ pub fn run_once(forge: &Forge, c: &RetentionConfig, now: SystemTime) -> Result<S
     for (_, d) in dirs(&forge.root.logs_dir()) {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
-            if !p.is_file() || p.extension().is_none_or(|x| x != "log") {
+            let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+            // A job's log, and what it kept from $MF_OUT beside it (mf-pvx.1).
+            let (log, out) = (p.is_file() && ext == "log", p.is_dir() && ext == "out");
+            if !(log || out) || !e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff) {
                 continue;
             }
-            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < cutoff) {
+            if out {
+                std::fs::remove_dir_all(&p).with_context(|| format!("removing {}", p.display()))?;
+            } else {
                 std::fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))?;
                 logs += 1;
             }
@@ -150,10 +155,14 @@ mod tests {
             let f = std::fs::File::create(logs.join(n)).unwrap();
             f.set_modified(SystemTime::now() - Duration::from_secs(age_days * 86400)).unwrap();
         }
+        // An old job's $MF_OUT goes with its log.
+        std::fs::create_dir_all(logs.join("1-ci_test.out/x")).unwrap();
+        std::fs::File::open(logs.join("1-ci_test.out")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(10 * 86400)).unwrap();
         let c = RetentionConfig { log_days: 7, versions: 2 };
         let said = run_once(&forge, &c, SystemTime::now()).unwrap();
         assert!(said.contains("removed 1 CI log") && said.contains("expired 1 package version(s): proj/builds v2"), "{said}");
         assert!(!logs.join("1-ci_test.log").exists() && logs.join("2-ci_test.log").exists());
+        assert!(!logs.join("1-ci_test.out").exists());
         let left: Vec<_> = forge.package_versions("proj", "builds").unwrap().into_iter().map(|v| v.version).collect();
         assert_eq!(left, ["v4", "v3", "v1"]);
         // Its files are listed for the backup to remove from the store, and the expiry is audited.

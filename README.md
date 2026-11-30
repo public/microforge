@@ -210,6 +210,12 @@ git config --global credential.http://127.0.0.1:8470.helper \
   names, last. The signature is wicket's release format: Ed25519 over `wicket-ci-release-v1\0`
   and claims naming the repo, commit, ref, workflow, run and attempt. On a branch the job runs
   as usual and publishes nothing; a publishing job that passed on a branch runs again on main.
+- **A job's own output (mf-pvx.1).** Each job gets an empty directory, `$MF_OUT`, beside its
+  checkout. After the job, whatever its status, mf copies out what it holds to
+  `MF_ROOT/logs/<repo>/<run>-<job>.out/`: plain files and directories only (symlinks and hard
+  links are refused and named in the log), and nothing at all past 64 MiB or 1000 files. The
+  job's log ends saying what was kept. With `sandbox = "wicket"` a job's files stay in its box,
+  so it gets no `$MF_OUT`. Retention expires these with the logs.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
 - Up to `[ci] jobs` CI jobs run at once, across all runs: several commits'

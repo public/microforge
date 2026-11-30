@@ -239,6 +239,33 @@ fn the_gate_holds_end_to_end() {
 
 /// `sandbox = "off"`: no job runs; every push gets an error verdict that says why.
 #[test]
+fn a_jobs_mf_out_reaches_the_worker_without_its_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    // bwrap where it works (MF_OUT bound in), else none (MF_OUT on the host).
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "out"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/out.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "mkdir -p \"$MF_OUT/reports\"\necho '# all good' > \"$MF_OUT/summary.md\"\necho r > \"$MF_OUT/reports/r.txt\"\nln -s /etc/passwd \"$MF_OUT/passwd\"");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-9-out"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "out"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-9-out"]));
+    let ci = json(&mf(&s, &owner, &["-R", "out", "ci", "wait", "agent/mf-9-out", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let run = ci["ci"]["run"].as_u64().unwrap();
+    let kept = root.join(format!("logs/out/{run}-ci.ci.out"));
+    assert_eq!(std::fs::read_to_string(kept.join("summary.md")).unwrap(), "# all good\n");
+    assert_eq!(std::fs::read_to_string(kept.join("reports/r.txt")).unwrap(), "r\n");
+    assert!(std::fs::symlink_metadata(kept.join("passwd")).is_err(), "the symlink isn't copied out");
+    let log = ok(&mf(&s, &owner, &["-R", "out", "ci", "log", &run.to_string()]));
+    assert!(log.contains("$MF_OUT: kept 2 file(s)") && log.contains("refused 1") && log.contains("passwd"), "{log}");
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

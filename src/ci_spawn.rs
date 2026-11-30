@@ -153,6 +153,8 @@ struct Slot {
     fetched: bool,
     /// Where a box's `result` upload goes (a fetch box's crates), if it may send one.
     result: Option<Arc<std::path::PathBuf>>,
+    /// Where a box's `out` upload (its $MF_OUT, mf-pvx.1) goes, if it may send one.
+    out: Option<Arc<std::path::PathBuf>>,
     /// How many log bytes the box has sent (`logsize`), so a box whose stream broke sends the rest.
     received: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -245,9 +247,9 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
     };
     let found = {
         let g = slots.lock().unwrap();
-        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone()))
+        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone()))
     };
-    let Some((payload, log, result, received)) = found else {
+    let Some((payload, log, result, received, out)) = found else {
         let _ = req.respond(not_found());
         return;
     };
@@ -282,6 +284,30 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
         // How much of its log the box has sent: after a broken stream it sends the rest.
         "logsize" => {
             let _ = req.respond(crate::http::Response::from_string(received.load(std::sync::atomic::Ordering::SeqCst).to_string()));
+        }
+        // A job's $MF_OUT, as a tarball (mf-pvx.1). Past the cap (with room for tar's headers)
+        // none of it is kept, and a `.toobig` beside it says so.
+        "out" => {
+            let Some(dest) = out else {
+                let _ = req.respond(not_found());
+                return;
+            };
+            let cap = crate::ci::OUT_MAX_BYTES + crate::ci::OUT_MAX_FILES as u64 * 1024 + (1 << 20);
+            let part = dest.with_extension("part");
+            let ok = File::create(&part).and_then(|mut f| std::io::copy(&mut std::io::Read::take(req.as_reader(), cap + 1), &mut f));
+            let resp = match ok {
+                Ok(n) if n > cap => {
+                    let _ = std::fs::remove_file(&part);
+                    let _ = File::create(dest.with_extension("toobig"));
+                    crate::http::Response::from_string("too big\n").with_status_code(413)
+                }
+                Ok(_) => match std::fs::rename(&part, dest.as_path()) {
+                    Ok(()) => crate::http::Response::from_string("ok\n"),
+                    Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
+                },
+                Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
+            };
+            let _ = req.respond(resp);
         }
         "result" => {
             let Some(dest) = result else {
@@ -404,7 +430,7 @@ pub const GRACE: Duration = Duration::from_secs(120);
 /// its payload, `log` gets its output. The child's zone has no reach and its
 /// timeout is the job's plus time to fetch its payload.
 /// `result`: where a `result` upload from the box goes (a fetch box's crates), or None.
-pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File, timeout: Duration, result: Option<&Path>) -> Result<Ended> {
+pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>) -> Result<Ended> {
     // Beside the box directory, not in it, so the tarball doesn't pack itself.
     let tarball = boxdir.with_extension("tar");
     let out = Command::new("tar").arg("-C").arg(boxdir).arg("-cf").arg(&tarball).arg(".").output().context("packing the job")?;
@@ -413,7 +439,7 @@ pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File
     }
     let log = Arc::new(Mutex::new(log));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), received: Default::default() });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), received: Default::default() });
     let ended = run_child(r, feed, child, &secret, &log, timeout);
     feed.slots.lock().unwrap().remove(&secret);
     std::fs::remove_file(&tarball).ok();
@@ -615,7 +641,7 @@ mod tests {
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
         feed.offer_to_children(&r.gateway).unwrap();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20), None).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20), None, None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap())
     }
 
@@ -644,7 +670,7 @@ mod tests {
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
         feed.offer_to_children(&r.gateway).unwrap();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(20), None).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(20), None, None).unwrap();
         assert_eq!(ended, Ended::Exited(1), "a failed job is cleaned too, and its status kept");
         let d = childdir.path();
         assert!(d.join("work/file.txt").exists(), "the checkout stays");
@@ -696,6 +722,7 @@ mod tests {
             exit: None,
             fetched: false,
             result: None,
+            out: None,
             received: Default::default(),
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
@@ -786,7 +813,7 @@ mod tests {
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
         let t0 = Instant::now();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), timeout, None).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), timeout, None, None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap(), t0.elapsed())
     }
 
