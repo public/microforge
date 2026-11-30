@@ -557,6 +557,10 @@ impl Client {
         Ok(())
     }
 
+    pub fn whoami_json(&self) -> Result<Value> {
+        self.get("/api/whoami")
+    }
+
     pub fn whoami(&self) -> Result<()> {
         let v = self.get("/api/whoami")?;
         self.print(&v, |v| {

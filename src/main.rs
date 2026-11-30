@@ -19,6 +19,7 @@ mod serve_lock;
 mod maintenance;
 mod store;
 mod server;
+mod setup;
 mod tls;
 mod token_api;
 mod workflow;
@@ -209,6 +210,17 @@ enum Cmd {
     },
     /// Which person and role your token acts as.
     Whoami,
+    /// Ready this clone for an agent session (mf-tj0.3): git's credential helper, Beads' config,
+    /// Claude Code hooks that run mf prime (and BEADS_ACTOR for an agent token), the microforge
+    /// skill. Idempotent.
+    Setup {
+        /// Only report what's in place; exit 1 if anything is missing.
+        #[arg(long, conflicts_with = "remove")]
+        check: bool,
+        /// Undo what mf setup set.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Block until CI finishes, a review lands, the branch merges or moves.
     Wait {
         branch: String,
@@ -744,6 +756,23 @@ fn run(cli: Cli) -> Result<i32> {
             // This clone's repo (or -R's) unless --all: in a clone, its own queue.
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };
             client()?.queue(one.as_deref(), *by_state)?
+        }
+        Cmd::Setup { check, remove } => {
+            let mode = if *remove { setup::Mode::Remove } else if *check { setup::Mode::Check } else { setup::Mode::Apply };
+            // The agent this token acts as names whose issues are whose (BEADS_ACTOR).
+            let agent = if mode == setup::Mode::Remove {
+                None
+            } else {
+                let who = client()?.whoami_json().context("asking the forge who this token is (mf setup needs MF_TOKEN or MF_TOKEN_FILE)")?;
+                who["agent"].as_str().map(str::to_string)
+            };
+            let r = setup::run(&setup::want(agent)?, mode)?;
+            for l in &r.lines {
+                println!("{l}");
+            }
+            if !r.ok {
+                return Ok(1);
+            }
         }
         Cmd::Prime { ready } => client()?.prime(&repo()?, *ready)?,
         Cmd::Whoami => client()?.whoami()?,

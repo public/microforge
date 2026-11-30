@@ -1,0 +1,360 @@
+//! `mf setup` (mf-tj0.3): one command that readies a clone of an mf repo for an agent session,
+//! like `bd setup` but for mf and Beads together. Idempotent; `--check` only reports (exit 1 if
+//! anything is missing); `--remove` undoes what it set. Run inside the clone. It:
+//!
+//! - points git's credential helper for the forge at `mf git-credential`, so no token goes in a
+//!   URL (and git trusts `MF_CA_FILE` when that's set);
+//! - checks the repo's Beads config is there (`.beads/metadata.json`, from main) and that Beads'
+//!   own files are ignored by git;
+//! - writes Claude Code's `.claude/settings.local.json`: SessionStart and PreCompact hooks that
+//!   run `mf prime`, and, for an agent token, `BEADS_ACTOR` set to the agent, so `bd` and
+//!   `mf prime` agree on whose issues are whose;
+//! - installs the microforge skill (`.claude/skills/microforge/SKILL.md`).
+//!
+//! The files under `.claude/` it writes are kept out of git through `.git/info/exclude`.
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SKILL: &str = include_str!("../skills/microforge/SKILL.md");
+const SKILL_PATH: &str = ".claude/skills/microforge/SKILL.md";
+const SETTINGS_PATH: &str = ".claude/settings.local.json";
+const EXCLUDES: [&str; 2] = ["/.claude/settings.local.json", "/.claude/skills/microforge/"];
+const HOOK_EVENTS: [&str; 2] = ["SessionStart", "PreCompact"];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Apply,
+    Check,
+    Remove,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<Option<String>> {
+    let o = Command::new("git").arg("-C").arg(dir).args(args).output().context("running git")?;
+    Ok(o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
+}
+
+/// What one run found or did, line by line, and whether all is in place.
+pub struct Report {
+    pub lines: Vec<String>,
+    pub ok: bool,
+}
+
+impl Report {
+    fn note(&mut self, good: bool, what: String) {
+        self.ok &= good;
+        self.lines.push(format!("{} {what}", if good { "ok     " } else { "missing" }));
+    }
+
+    fn did(&mut self, line: String) {
+        self.lines.push(line);
+    }
+}
+
+/// What the clone should have: where it is, the forge, the command that runs mf, and the agent
+/// (None for a person's own token).
+pub struct Want {
+    pub top: PathBuf,
+    pub server: String,
+    pub mf: String,
+    pub token_file: Option<PathBuf>,
+    pub ca_file: Option<PathBuf>,
+    pub agent: Option<String>,
+}
+
+fn helper(w: &Want) -> String {
+    match &w.token_file {
+        Some(f) => format!("!{} git-credential --token-file {}", w.mf, f.display()),
+        None => format!("!{} git-credential", w.mf),
+    }
+}
+
+fn prime_cmd(w: &Want) -> String {
+    format!("{} prime", w.mf)
+}
+
+/// Whether a hook command is one mf setup wrote (any mf binary's `prime`).
+fn is_ours(cmd: &str) -> bool {
+    cmd.ends_with(" prime") && cmd.rsplit(' ').nth(1).is_some_and(|exe| exe == "mf" || exe.ends_with("/mf"))
+}
+
+fn read_settings(top: &Path) -> Result<Value> {
+    match std::fs::read_to_string(top.join(SETTINGS_PATH)) {
+        Ok(s) if s.trim().is_empty() => Ok(json!({})),
+        Ok(s) => serde_json::from_str(&s).with_context(|| format!("{SETTINGS_PATH} isn't JSON")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `settings` with our hooks and BEADS_ACTOR set (`want`) or taken out (`!want`), anything
+/// else in it as it was.
+fn settings_with(mut s: Value, w: &Want, want: bool) -> Value {
+    if !s.is_object() {
+        s = json!({});
+    }
+    let hooks = s.as_object_mut().unwrap().entry("hooks").or_insert_with(|| json!({}));
+    if !hooks.is_object() {
+        *hooks = json!({});
+    }
+    for ev in HOOK_EVENTS {
+        let list = hooks.as_object_mut().unwrap().entry(ev).or_insert_with(|| json!([]));
+        let mut entries: Vec<Value> = list.as_array().cloned().unwrap_or_default();
+        // Drop ours (from any mf binary), keep everyone else's.
+        entries.retain(|e| !e["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| h["command"].as_str().is_some_and(is_ours))));
+        if want {
+            entries.push(json!({ "hooks": [{ "type": "command", "command": prime_cmd(w) }] }));
+        }
+        *list = Value::Array(entries);
+    }
+    let obj = s.as_object_mut().unwrap();
+    for ev in HOOK_EVENTS {
+        if obj["hooks"][ev].as_array().is_some_and(Vec::is_empty) {
+            obj["hooks"].as_object_mut().unwrap().remove(ev);
+        }
+    }
+    if obj["hooks"].as_object().is_some_and(|h| h.is_empty()) {
+        obj.remove("hooks");
+    }
+    let env = obj.entry("env").or_insert_with(|| json!({}));
+    if !env.is_object() {
+        *env = json!({});
+    }
+    match (&w.agent, want) {
+        (Some(a), true) => {
+            env["BEADS_ACTOR"] = json!(a);
+        }
+        _ => {
+            env.as_object_mut().unwrap().remove("BEADS_ACTOR");
+        }
+    }
+    if obj["env"].as_object().is_some_and(|e| e.is_empty()) {
+        obj.remove("env");
+    }
+    s
+}
+
+fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("mf-setup.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn exclude_path(top: &Path) -> Result<PathBuf> {
+    let common = git(top, &["rev-parse", "--git-common-dir"])?.context("not a git clone")?;
+    let common = if Path::new(&common).is_absolute() { PathBuf::from(common) } else { top.join(common) };
+    Ok(common.join("info").join("exclude"))
+}
+
+pub fn run(w: &Want, mode: Mode) -> Result<Report> {
+    let mut r = Report { lines: vec![], ok: true };
+    let top = &w.top;
+
+    // The credential helper (and the CA), in this clone's own git config.
+    let key = format!("credential.{}.helper", w.server);
+    let ca_key = format!("http.{}/.sslCAInfo", w.server);
+    // What git will use, from any scope: a helper set globally counts.
+    let have = git(top, &["config", "--get", &key])?;
+    let have_ca = git(top, &["config", "--get", &ca_key])?;
+    match mode {
+        Mode::Remove => {
+            // This clone's own setting only: a global one is the person's.
+            if git(top, &["config", "--local", "--unset-all", &key])?.is_some() {
+                r.did(format!("removed  git's credential helper for {}", w.server));
+            }
+            git(top, &["config", "--local", "--unset-all", &ca_key])?;
+        }
+        _ => {
+            let want = helper(w);
+            let want_ca = w.ca_file.as_ref().map(|p| p.display().to_string());
+            // Any mf's git-credential will do (one set globally, another binary).
+            let is_mf_helper = |h: &str| {
+                let mut words = h.trim_start_matches('!').split_whitespace();
+                words.next().is_some_and(|exe| exe == "mf" || exe.ends_with("/mf")) && words.next() == Some("git-credential")
+            };
+            let good = have.as_deref().is_some_and(is_mf_helper) && (want_ca.is_none() || have_ca == want_ca);
+            if !good && mode == Mode::Apply {
+                git(top, &["config", "--local", "--replace-all", &key, &want])?.context("setting git's credential helper")?;
+                if let Some(ca) = &want_ca {
+                    git(top, &["config", "--local", &ca_key, ca])?.context("setting git's CA file")?;
+                }
+                r.did(format!("set      git's credential helper for {} (mf git-credential)", w.server));
+            } else {
+                r.note(good, format!("git's credential helper for {} is mf git-credential{}", w.server, if want_ca.is_some() { ", trusting MF_CA_FILE" } else { "" }));
+            }
+        }
+    }
+
+    // Beads: its config comes from main; mf setup only checks it.
+    if mode != Mode::Remove {
+        r.note(top.join(".beads/metadata.json").is_file(), "Beads config .beads/metadata.json (from main; bd init if this repo has none)".into());
+        let ignored = git(top, &["check-ignore", "-q", ".beads/dolt/x"])?.is_some() && git(top, &["check-ignore", "-q", ".beads/embeddeddolt/x"])?.is_some();
+        r.note(ignored, "Beads' databases are ignored by git (.beads/.gitignore)".into());
+    }
+
+    // .claude/ files, kept out of git.
+    let excl = exclude_path(top)?;
+    let text = std::fs::read_to_string(&excl).unwrap_or_default();
+    let missing: Vec<&str> = EXCLUDES.iter().copied().filter(|e| !text.lines().any(|l| l.trim() == *e)).collect();
+    match mode {
+        Mode::Remove => {
+            let kept: Vec<&str> = text.lines().filter(|l| !EXCLUDES.contains(&l.trim())).collect();
+            if kept.len() != text.lines().count() {
+                write_atomic(&excl, format!("{}\n", kept.join("\n")).trim_start().as_bytes())?;
+            }
+        }
+        Mode::Apply if !missing.is_empty() => {
+            let mut t = text.clone();
+            if !t.is_empty() && !t.ends_with('\n') {
+                t.push('\n');
+            }
+            for m in &missing {
+                t.push_str(m);
+                t.push('\n');
+            }
+            write_atomic(&excl, t.as_bytes())?;
+            r.did("set      .git/info/exclude keeps mf setup's .claude files out of git".into());
+        }
+        _ => r.note(missing.is_empty(), "mf setup's .claude files are kept out of git (.git/info/exclude)".into()),
+    }
+
+    // Claude Code's hooks and BEADS_ACTOR.
+    let cur = read_settings(top)?;
+    let want_s = settings_with(cur.clone(), w, mode != Mode::Remove);
+    match mode {
+        Mode::Check => r.note(cur == want_s, format!("{SETTINGS_PATH}: SessionStart and PreCompact run mf prime{}", w.agent.as_ref().map(|a| format!(", BEADS_ACTOR={a}")).unwrap_or_default())),
+        _ if cur == want_s => r.note(true, format!("{SETTINGS_PATH} as wanted")),
+        _ => {
+            if want_s.as_object().is_some_and(|o| o.is_empty()) {
+                let _ = std::fs::remove_file(top.join(SETTINGS_PATH));
+            } else {
+                write_atomic(&top.join(SETTINGS_PATH), format!("{}\n", serde_json::to_string_pretty(&want_s)?).as_bytes())?;
+            }
+            r.did(format!("{} {SETTINGS_PATH}", if mode == Mode::Remove { "removed " } else { "set     " }));
+        }
+    }
+
+    // The skill.
+    let skill = top.join(SKILL_PATH);
+    let have_skill = std::fs::read_to_string(&skill).ok();
+    match mode {
+        Mode::Remove => {
+            if have_skill.is_some() {
+                std::fs::remove_file(&skill)?;
+                // Directories left empty go too (remove_dir leaves one that isn't).
+                for d in [".claude/skills/microforge", ".claude/skills", ".claude"] {
+                    let _ = std::fs::remove_dir(top.join(d));
+                }
+                r.did(format!("removed  {SKILL_PATH}"));
+            }
+        }
+        Mode::Apply if have_skill.as_deref() != Some(SKILL) => {
+            write_atomic(&skill, SKILL.as_bytes())?;
+            r.did(format!("set      {SKILL_PATH} (this mf's microforge skill)"));
+        }
+        _ => r.note(have_skill.as_deref() == Some(SKILL), format!("{SKILL_PATH} is this mf's microforge skill")),
+    }
+
+    Ok(r)
+}
+
+/// The clone this runs in, and what it needs: from git, the environment and the server.
+pub fn want(agent: Option<String>) -> Result<Want> {
+    let here = std::env::current_dir()?;
+    let top = PathBuf::from(git(&here, &["rev-parse", "--show-toplevel"])?.context("mf setup runs inside a clone of an mf repo")?);
+    let server = match std::env::var("MF_URL") {
+        Ok(u) if !u.is_empty() => u.trim_end_matches('/').to_string(),
+        _ => match crate::client::url_from_origin() {
+            Some(u) => u,
+            None => bail!("this clone's origin isn't an mf repo (…/git/<repo>.git) and MF_URL isn't set"),
+        },
+    };
+    let exe = std::env::current_exe().context("finding mf's own path")?;
+    Ok(Want {
+        top,
+        server,
+        mf: exe.display().to_string(),
+        token_file: std::env::var_os("MF_TOKEN_FILE").map(PathBuf::from),
+        ca_file: std::env::var_os("MF_CA_FILE").map(PathBuf::from),
+        agent,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clone_with_beads() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path();
+        assert!(Command::new("git").args(["init", "-q"]).arg(t).status().unwrap().success());
+        std::fs::create_dir_all(t.join(".beads")).unwrap();
+        std::fs::write(t.join(".beads/metadata.json"), "{}").unwrap();
+        std::fs::write(t.join(".beads/.gitignore"), "dolt/\nembeddeddolt/\n").unwrap();
+        d
+    }
+
+    fn want(top: &Path, agent: Option<&str>) -> Want {
+        Want { top: top.into(), server: "https://forge.example:8443".into(), mf: "/opt/mf/mf".into(), token_file: Some("/home/a/.config/microforge/token".into()), ca_file: Some("/home/a/ca.pem".into()), agent: agent.map(str::to_string) }
+    }
+
+    #[test]
+    fn setup_then_check_then_remove_leaves_the_clone_as_it_was() {
+        let d = clone_with_beads();
+        let t = d.path();
+        // Someone else's hook and setting stay through all of it.
+        std::fs::create_dir_all(t.join(".claude")).unwrap();
+        let theirs = json!({ "model": "x", "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "echo hi" }] }] } });
+        std::fs::write(t.join(SETTINGS_PATH), serde_json::to_string(&theirs).unwrap()).unwrap();
+        let w = want(t, Some("builder"));
+        assert!(!run(&w, Mode::Check).unwrap().ok);
+        run(&w, Mode::Apply).unwrap();
+        let r = run(&w, Mode::Check).unwrap();
+        assert!(r.ok, "{:?}", r.lines);
+        // Idempotent: a second apply changes nothing.
+        let before = std::fs::read_to_string(t.join(SETTINGS_PATH)).unwrap();
+        run(&w, Mode::Apply).unwrap();
+        assert_eq!(std::fs::read_to_string(t.join(SETTINGS_PATH)).unwrap(), before);
+        let s: Value = serde_json::from_str(&before).unwrap();
+        assert_eq!(s["env"]["BEADS_ACTOR"], "builder");
+        assert_eq!(s["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+        assert_eq!(s["hooks"]["PreCompact"][0]["hooks"][0]["command"], "/opt/mf/mf prime");
+        assert_eq!(git(t, &["config", "--local", "--get", "credential.https://forge.example:8443.helper"]).unwrap().as_deref(), Some("!/opt/mf/mf git-credential --token-file /home/a/.config/microforge/token"));
+        assert_eq!(git(t, &["config", "--local", "--get", "http.https://forge.example:8443/.sslCAInfo"]).unwrap().as_deref(), Some("/home/a/ca.pem"));
+        assert_eq!(std::fs::read_to_string(t.join(SKILL_PATH)).unwrap(), SKILL);
+        assert!(git(t, &["check-ignore", "-q", SETTINGS_PATH]).unwrap().is_some() && git(t, &["check-ignore", "-q", SKILL_PATH]).unwrap().is_some());
+        // A newer mf binary elsewhere replaces the hook, not adds a second.
+        let w2 = Want { mf: "/usr/local/bin/mf".into(), ..want(t, Some("builder")) };
+        assert!(!run(&w2, Mode::Check).unwrap().ok);
+        run(&w2, Mode::Apply).unwrap();
+        let s: Value = serde_json::from_str(&std::fs::read_to_string(t.join(SETTINGS_PATH)).unwrap()).unwrap();
+        assert_eq!(s["hooks"]["PreCompact"].as_array().unwrap().len(), 1);
+        // Remove: back to theirs alone.
+        run(&w2, Mode::Remove).unwrap();
+        let s: Value = serde_json::from_str(&std::fs::read_to_string(t.join(SETTINGS_PATH)).unwrap()).unwrap();
+        assert_eq!(s, theirs);
+        assert!(!t.join(SKILL_PATH).exists() && !t.join(".claude/skills").exists());
+        assert!(git(t, &["config", "--local", "--get", "credential.https://forge.example:8443.helper"]).unwrap().is_none());
+        assert!(git(t, &["check-ignore", "-q", SETTINGS_PATH]).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_persons_own_token_sets_no_actor_and_missing_beads_config_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path();
+        assert!(Command::new("git").args(["init", "-q"]).arg(t).status().unwrap().success());
+        let w = want(t, None);
+        run(&w, Mode::Apply).unwrap();
+        let r = run(&w, Mode::Check).unwrap();
+        assert!(!r.ok);
+        assert!(r.lines.iter().any(|l| l.starts_with("missing") && l.contains(".beads/metadata.json")), "{:?}", r.lines);
+        let s: Value = serde_json::from_str(&std::fs::read_to_string(t.join(SETTINGS_PATH)).unwrap()).unwrap();
+        assert!(s.get("env").is_none(), "{s}");
+    }
+}
