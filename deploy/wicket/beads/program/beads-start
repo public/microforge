@@ -19,7 +19,8 @@
 #    server on port 3000, over bd on 127.0.0.1, each --db a project. Its settings are on the kept
 #    volume and its usage statistics off. It is asked for as a standing public name, which the edge
 #    serves at <host name> behind its login (Pocket ID); Scotty answers only that host name and
-#    addresses. Scotty itself has no login: never give it a public name nothing guards.
+#    addresses, and its folder picker sees only the projects' directories (BEADS_FS_ROOT), never
+#    the box's secrets. Scotty itself has no login: never give it a public name nothing guards.
 set -euo pipefail
 D=/volumes/beads
 mkdir -p "$D"
@@ -104,7 +105,8 @@ if [ -n "$scotty_host" ]; then
     mkdir -p "$XDG_CONFIG_HOME/bead-me-up-scotty"
     printf '{"enabled":false}\n' > "$XDG_CONFIG_HOME/bead-me-up-scotty/telemetry.json"
     (cd /workspace/scotty && NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 BD_BIN="$bd" POSTHOG_KEY= \
-      NEXT_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 SCOTTY_ALLOWED_HOSTS="$scotty_host" exec node server.js) &
+      NEXT_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1 SCOTTY_ALLOWED_HOSTS="$scotty_host" \
+      BEADS_FS_ROOT="$D/.bd" exec node server.js) &
     for i in $(seq 60); do
       curl -fsS -o /dev/null http://127.0.0.1:3000/api/projects 2>/dev/null && break
       sleep 1
