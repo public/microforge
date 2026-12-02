@@ -6,5 +6,6 @@
   "dolt_server_port": 20001,
   "dolt_server_user": "beads",
   "dolt_database": "microforge",
-  "project_id": "2fbfcc19-ee1b-4f88-90de-87ed907c0e8d"
+  "project_id": "2fbfcc19-ee1b-4f88-90de-87ed907c0e8d",
+  "dolt_server_tls": true
 }
