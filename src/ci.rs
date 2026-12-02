@@ -441,14 +441,29 @@ static TURN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i6
 /// after TURN_LEASE (mf-ils): a deploy that died or lost mf mid-wait can't hold CI back.
 static TURN_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 pub const TURN_LEASE: i64 = if cfg!(test) { 3 } else { 120 };
+/// When the turn in force was taken (unix seconds), and until when none may be taken again after
+/// one hit TURN_MAX (mf-7b2.28): however its holder renews it, a turn holds CI back at most
+/// TURN_MAX, and then CI runs freely for TURN_COOLDOWN, whatever waits on it.
+static TURN_SINCE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static TURN_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub const TURN_MAX: i64 = if cfg!(test) { 6 } else { 90 * 60 };
+pub const TURN_COOLDOWN: i64 = if cfg!(test) { 6 } else { 10 * 60 };
 
 /// The turn in force: i64::MAX when there's none or it lapsed (and then it's dropped).
 fn live_turn() -> i64 {
     use std::sync::atomic::Ordering::SeqCst;
     let t = TURN.load(SeqCst);
-    if t != i64::MAX && chrono::Utc::now().timestamp() - TURN_SEEN.load(SeqCst) > TURN_LEASE {
+    let now = chrono::Utc::now().timestamp();
+    if t != i64::MAX && now - TURN_SEEN.load(SeqCst) > TURN_LEASE {
         if TURN.compare_exchange(t, i64::MAX, SeqCst, SeqCst).is_ok() {
             eprintln!("mf ci: a drain in turn lapsed (its holder stopped asking for {TURN_LEASE}s); CI goes on");
+        }
+        return i64::MAX;
+    }
+    if t != i64::MAX && now - TURN_SINCE.load(SeqCst) > TURN_MAX {
+        if TURN.compare_exchange(t, i64::MAX, SeqCst, SeqCst).is_ok() {
+            TURN_COOLDOWN_UNTIL.store(now + TURN_COOLDOWN, SeqCst);
+            eprintln!("mf ci: a drain in turn held CI for {TURN_MAX}s, its most: dropped, and none taken for {TURN_COOLDOWN}s");
         }
         return i64::MAX;
     }
@@ -471,11 +486,19 @@ pub fn drain(on: Option<bool>) -> (bool, Vec<(String, String)>) {
 /// those spooled from now on wait for the restarted server. A turn already taken stays where it
 /// is. Returns it.
 pub fn drain_in_turn(forge: &Forge) -> anyhow::Result<i64> {
+    use std::sync::atomic::Ordering::SeqCst;
     live_turn();
-    TURN_SEEN.store(chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::SeqCst);
+    let now = chrono::Utc::now().timestamp();
+    TURN_SEEN.store(now, SeqCst);
+    // Just after a turn hit TURN_MAX, none is taken: CI runs (the waiter keeps waiting, untaken).
+    if now < TURN_COOLDOWN_UNTIL.load(SeqCst) {
+        return Ok(i64::MAX);
+    }
     let last = crate::store::spool_last_id(&crate::store::open(&forge.root.dir)?)?;
-    let _ = TURN.compare_exchange(i64::MAX, last, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
-    Ok(TURN.load(std::sync::atomic::Ordering::SeqCst))
+    if TURN.compare_exchange(i64::MAX, last, SeqCst, SeqCst).is_ok() {
+        TURN_SINCE.store(now, SeqCst);
+    }
+    Ok(TURN.load(SeqCst))
 }
 
 /// A queued drain's turn, and how many commits before it no worker has taken yet; None: no turn.
@@ -2644,11 +2667,30 @@ mod tests {
         assert!(e.contains("only for runner = true"), "{e}");
     }
 
+    /// The turn is process-wide: its tests take turns.
+    static TURN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_turn_holds_ci_at_most_turn_max_however_renewed() {
+        let _g = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = chrono::Utc::now().timestamp();
+        TURN_COOLDOWN_UNTIL.store(0, SeqCst);
+        TURN.store(9, SeqCst);
+        TURN_SEEN.store(now, SeqCst); // renewed just now
+        TURN_SINCE.store(now - TURN_MAX - 1, SeqCst); // but taken longer ago than its most
+        assert_eq!(live_turn(), i64::MAX, "dropped at TURN_MAX though renewed");
+        assert!(TURN_COOLDOWN_UNTIL.load(SeqCst) > now, "and a cooldown starts");
+        TURN_COOLDOWN_UNTIL.store(0, SeqCst);
+    }
+
     #[test]
     fn a_turn_nobody_asks_for_lapses() {
+        let _g = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering::SeqCst;
         let now = chrono::Utc::now().timestamp();
         TURN.store(7, SeqCst);
+        TURN_SINCE.store(now, SeqCst);
         TURN_SEEN.store(now, SeqCst);
         assert_eq!(live_turn(), 7, "asked for just now: in force");
         TURN_SEEN.store(now - TURN_LEASE - 1, SeqCst);

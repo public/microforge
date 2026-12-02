@@ -558,6 +558,80 @@ fn a_developer_token_pushes_its_branches_and_never_merges_and_a_reviewer_merges(
 }
 
 #[test]
+fn two_deploys_on_a_one_slot_runner_never_wait_on_each_other() {
+    // mf-7b2.28: 2026-12-02 a deploy job held the only deploy runner while its drain waited for the
+    // next commit's run, whose deploy job was queued behind it on that runner. Now a drain leaves
+    // runner-only runs out of its wait, so two deploys merged back to back both finish.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.deploy]\nrunner = true\nrepos = [\"dd\"]\nworkflows = [\"deploy\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.deploy.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    let mf_dir = Path::new(MF).parent().unwrap().display().to_string();
+    let url = s.url.clone();
+    let tok = owner.clone();
+    edit_ci(&root, move |ci| {
+        let env = ci["profile"]["deploy"]["env"].as_table_mut().unwrap();
+        env.insert("PATH".into(), format!("{mf_dir}:/usr/local/bin:/usr/bin:/bin").into());
+        env.insert("MF_URL".into(), url.into());
+        env.insert("MF_TOKEN".into(), tok.into());
+    });
+    ok(&mf(&s, &owner, &["repo", "create", "dd"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/dd.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    // As deploy.sh does: take a turn, wait for what's ahead (not its own run), then "restart".
+    std::fs::write(
+        work.join(".mf/workflows/deploy.yml"),
+        "on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n    runs-on: deploy\n    steps:\n      - run: mf ci drain --in-turn --wait 60 --except \"dd@$MF_SHA\" && echo deployed-$MF_SHA\n",
+    )
+    .unwrap();
+    let land = |branch: &str, file: &str| -> String {
+        std::fs::write(work.join(file), "x\n").unwrap();
+        ok(&git(&work, &["checkout", "-q", "-B", branch]));
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        assert_eq!(json(&mf(&s, &owner, &["-R", "dd", "ci", "wait", branch, "--timeout", "60", "--json"]))["ci"]["status"], "pass");
+        ok(&mf(&s, &owner, &["-R", "dd", "merge", branch]));
+        ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string()
+    };
+    // Two merges back to back: two deploy jobs for one runner slot.
+    let first = land("agent/mf-19-one", "one");
+    let second = land("agent/mf-19-two", "two");
+    let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.deploy", "--repos", "dd", "--expires", "1d"])).trim().to_string();
+    // Killed however the test ends, so a failure can't leave it holding the test's output open.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _runner = Reap(
+        Command::new(MF)
+            .args(["runner", "--profile", "deploy", "--local", "--workdir"])
+            .arg(tmp.path().join("runner"))
+            .env("MF_URL", &s.url)
+            .env("MF_TOKEN", &rtok)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let status = |sha: &str| json(&mf(&s, &owner, &["-R", "dd", "commit", sha, "--json"]))["ci"]["status"].as_str().unwrap_or("").to_string();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while status(&first) != "pass" || status(&second) != "pass" {
+        assert!(Instant::now() < deadline, "the two deploys never both finished: {} {}", status(&first), status(&second));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // And the turn is gone: CI isn't held.
+    let d: serde_json::Value = ureq::get(&format!("{}/api/ci/drain", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap().into_json().unwrap();
+    assert!(d["turn"].is_null() || d["running"].as_array().unwrap().is_empty(), "{d}");
+}
+
+#[test]
 fn a_continue_on_error_job_fails_on_its_own_and_the_run_still_passes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

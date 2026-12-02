@@ -68,6 +68,7 @@ is still process-local, and why it's safe while there is one process:
 | `forge.rs` `AGAINST` | the queue's answers for a branch head against a main commit (already on main, merge state, ahead), worked out once | none: each process works them out again | none needed |
 | `ci.rs` `TURN` | where a drain in turn (a deploy) waits in the spool: workers take commits only up to it | one server to drain | a turn row in the database |
 | `ci.rs` `TURN_SEEN` | when the turn's holder last asked for it; a turn nobody asks for lapses (TURN_LEASE) | one server to drain | the turn row's lease |
+| `ci.rs` `TURN_SINCE`, `TURN_COOLDOWN_UNTIL` | when the turn was taken, and until when none may be (mf-7b2.28): a turn holds CI at most TURN_MAX, then none for TURN_COOLDOWN | one server to drain | the turn row's times |
 | `ci.rs` `ME` | this process's id for spool claims | per process by design | already per process |
 | `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |
 | `ci_spawn.rs` `ENDED` | ends of child boxes this process started | per process by design | per worker |
