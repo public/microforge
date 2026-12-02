@@ -374,6 +374,61 @@ fn a_runner_profile_runs_on_main_through_mf_runner_and_never_on_a_branch() {
 }
 
 #[test]
+fn a_warm_profile_takes_mains_jobs_and_a_branch_builds_cold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.rust]\nwarm = \"warm\"\n[profile.warm]\nrunner = true\nrepos = [\"wm\"]\nworkflows = [\"build\"]\nrefs = [\"refs/heads/main\"]\n[profile.warm.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\nCARGO_TARGET_DIR = \"/kept/target\"\n";
+    let s = start_with(&root, ci, false);
+    ok(&mf(&s, &owner, &["repo", "create", "wm"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/wm.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    // The tests on every branch; the release build on main only, as mf's own workflows.
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  test:\n    runs-on: rust\n    steps:\n      - run: echo \"target=${CARGO_TARGET_DIR:-cold}\"\n").unwrap();
+    std::fs::write(work.join(".mf/workflows/build.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: rust\n    steps:\n      - run: echo \"target=${CARGO_TARGET_DIR:-cold}\"\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-15-warm"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "warm"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-15-warm"]));
+    // A branch: in this server's sandbox, cold, never the warm runner's cache.
+    let br = json(&mf(&s, &owner, &["-R", "wm", "ci", "wait", "agent/mf-15-warm", "--timeout", "60", "--json"]));
+    assert_eq!(br["ci"]["status"], "pass", "{br}");
+    let run = br["ci"]["run"].as_u64().unwrap().to_string();
+    let log = ok(&mf(&s, &owner, &["-R", "wm", "ci", "log", &run, "--job", "ci/test"]));
+    assert!(log.contains("target=cold") && !log.contains("waiting for a runner"), "{log}");
+    // Main: the same job waits for the warm runner, which runs it with its kept cache.
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&mf(&s, &owner, &["-R", "wm", "merge", "agent/mf-15-warm"]));
+    let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.warm", "--repos", "wm", "--expires", "1d"])).trim().to_string();
+    let note = |sha: &str| json(&mf(&s, &owner, &["-R", "wm", "commit", sha, "--json"]));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while note(&sha)["ci"]["jobs"].as_array().map_or(true, |j| !j.iter().any(|x| x["job"] == "build/build" && x["status"] == "running")) {
+        assert!(Instant::now() < deadline, "main's run never started: {}", note(&sha));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let staged = tmp.path().join("runner");
+    let r = Command::new(MF).args(["runner", "--profile", "warm", "--local", "--once", "--workdir"]).arg(&staged).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let main_ci = loop {
+        let n = note(&sha);
+        if !matches!(n["ci"]["status"].as_str(), Some("running" | "queued")) {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "main's run never finished: {n}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(main_ci["ci"]["status"], "pass", "{main_ci}");
+    let run = main_ci["ci"]["run"].as_u64().unwrap().to_string();
+    let log = ok(&mf(&s, &owner, &["-R", "wm", "ci", "log", &run, "--job", "build/build"]));
+    assert!(log.contains("waiting for a runner of profile warm") && log.contains("target=/kept/target"), "{log}");
+    let jobs: Vec<(&str, &str)> = main_ci["ci"]["jobs"].as_array().unwrap().iter().map(|j| (j["job"].as_str().unwrap(), j["runs_on"].as_str().unwrap())).collect();
+    assert_eq!(jobs, [("build/build", "warm"), ("ci/test", "rust")], "the branch's tests kept; the build warm");
+}
+
+#[test]
 fn a_continue_on_error_job_fails_on_its_own_and_the_run_still_passes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

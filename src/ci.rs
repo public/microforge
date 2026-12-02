@@ -109,6 +109,9 @@ struct ProfileConfig {
     repos: Option<Vec<String>>,
     workflows: Option<Vec<String>>,
     refs: Option<Vec<String>>,
+    /// On main, this profile's jobs go to this runner profile instead, whose machine keeps a warm
+    /// build cache (mf-7b2.5); everywhere else they run here, cold.
+    warm: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +162,8 @@ pub struct Profile {
     pub fetch: bool,
     /// Run by an outside runner, and what it serves (mf-chb.9).
     pub runner: Option<RunnerScope>,
+    /// On main, run by this runner profile instead: a warm cache for trusted runs (mf-7b2.5).
+    pub warm: Option<String>,
 }
 
 /// What a runner profile serves: jobs of these repos, from these workflow files, on these refs.
@@ -298,6 +303,7 @@ impl Settings {
             boxed: boxspec,
             fetch: false,
             runner: None,
+            warm: None,
         };
         let mut profiles = BTreeMap::new();
         for (name, pc) in cfg.profile {
@@ -312,6 +318,7 @@ impl Settings {
                 p.timeout = Duration::from_secs(t);
             }
             let pc_env = pc.env.clone();
+            p.warm = pc.warm.clone();
             let has_box_keys = !pc.ro_binds.is_empty() || !pc.overlays.is_empty() || pc.image.is_some() || pc.memory.is_some() || pc.cpus.is_some() || pc.fetch.is_some();
             p.ro_binds.extend(binds(&pc.ro_binds).with_context(|| format!("profile {name}"))?);
             p.overlays.extend(binds(&pc.overlays).with_context(|| format!("profile {name}"))?);
@@ -361,6 +368,20 @@ impl Settings {
             profiles.insert(name, p);
         }
         profiles.insert("default".to_string(), default);
+        // A warm profile's cache is written by main's runs only, so no branch's code ever reads or
+        // writes it: its runner serves main and nothing else.
+        for (name, p) in &profiles {
+            let Some(w) = &p.warm else { continue };
+            let Some(scope) = profiles.get(w).and_then(|wp| wp.runner.as_ref()) else {
+                bail!("mf.toml: [ci.profile.{name}] warm = {w:?}: no runner profile of that name");
+            };
+            if p.runner.is_some() {
+                bail!("mf.toml: [ci.profile.{name}] a runner profile has no warm profile of its own");
+            }
+            if scope.refs != [MAIN.to_string()] {
+                bail!("mf.toml: [ci.profile.{w}] is warm for {name}, so it must serve refs = [\"{MAIN}\"] and nothing else: a warm cache is for main's runs only");
+            }
+        }
         if boxed {
             for (name, p) in &profiles {
                 if p.boxed.cpus == 0 || !valid_memory(&p.boxed.memory) {
@@ -781,6 +802,16 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     }
     if let Some(j) = plan.iter().find(|j| !settings.profiles.contains_key(&j.runs_on)) {
         return fail_early(&mut note, format!("job {}: runs-on {:?} is not a runner profile on this server", j.id, j.runs_on));
+    }
+    // On main, a job whose profile has a warm runner (mf-7b2.5) goes to it, where that runner
+    // serves the job's repo and workflow file; elsewhere it stays as planned, cold.
+    for j in plan.iter_mut() {
+        let Some(w) = settings.profiles[&j.runs_on].warm.clone() else { continue };
+        let stem = j.id.split('/').next().unwrap_or("").to_string();
+        let serves = settings.profiles[&w].runner.as_ref().is_some_and(|s| s.refs.iter().any(|r| r == &job.git_ref) && s.repos.iter().any(|r| r == &job.repo) && s.workflows.iter().any(|x| x == &stem));
+        if serves {
+            j.runs_on = w;
+        }
     }
     // Runner profiles (mf-chb.9) serve only their repos, workflow files and refs. A job on a ref
     // its profile doesn't serve doesn't run here (main-only suites on a branch); one in a repo or
@@ -2453,6 +2484,17 @@ mod tests {
         assert!(e.contains("full ref names"), "{e}");
         let e = parse("[profile.box]\nrepos = [\"wicket\"]\n").unwrap_err().to_string();
         assert!(e.contains("only for runner = true"), "{e}");
+    }
+
+    #[test]
+    fn a_warm_profile_is_a_runner_of_main_only() {
+        let runner = |refs: &str| format!("[profile.warm]\nrunner = true\nrepos = [\"r\"]\nworkflows = [\"ci\"]\nrefs = [{refs}]\n[profile.warm.env]\nPATH = \"/bin\"\nHOME = \"/h\"\n");
+        let ok = parse(&format!("[profile.rust]\nwarm = \"warm\"\n{}", runner("\"refs/heads/main\""))).unwrap();
+        assert_eq!(ok.profiles["rust"].warm.as_deref(), Some("warm"));
+        let e = parse("[profile.rust]\nwarm = \"nope\"\n").unwrap_err().to_string();
+        assert!(e.contains("no runner profile"), "{e}");
+        let e = parse(&format!("[profile.rust]\nwarm = \"warm\"\n{}", runner("\"refs/heads/main\", \"refs/heads/agent/x\""))).unwrap_err().to_string();
+        assert!(e.contains("for main's runs only"), "{e}");
     }
 
     #[test]

@@ -242,6 +242,13 @@ git config --global credential.http://127.0.0.1:8470.helper \
   job no runner takes in 6 hours, or whose runner goes quiet for 2 minutes, ends as an error. Its
   environment is only `CI=1` and the profile's own `env` (`PATH` and `HOME` required). wicket's
   Docker/gVisor suites run this way, in a VM on home1: see deploy/ci-vm.
+- **A warm cache for main (mf-7b2.5):** `warm = "<runner profile>"` on a profile sends that
+  profile's jobs on main to the runner profile, where the runner's machine keeps a build cache
+  between runs (say where in its env, e.g. `CARGO_TARGET_DIR`); everywhere else they run as before,
+  cold. mf checks the warm runner serves `refs = ["refs/heads/main"]` and nothing else, so no
+  branch's code reads or writes the cache. A job the warm runner's repos or workflows don't name
+  stays cold on main too. Main keeps the jobs its commit passed on the branch, so the warm runner
+  speeds up main-only jobs, such as a release build.
 - **`continue-on-error: true` on a job (mf-pvx.9):** its own verdict still shows (`fail`, its
   log, its summary), but it doesn't decide the run's: the run passes when every other job does,
   saying which jobs it let through. For checks still being brought to green, such as new suites.
