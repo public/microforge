@@ -110,6 +110,16 @@ if [ -z "${MF_DEPLOY_FORCE:-}" ]; then
     echo "deploy: CI before its turn still running after ${MF_DEPLOY_DRAIN_S:-6000}s; trying $sha again later" >&2
     exit 0
   fi
+  # A deploy job may have waited a long while: if main or what runs moved past it meanwhile, a
+  # restart now would go backwards. Give the turn back and leave it to the newer one.
+  if [ -n "${MF_JOB:-}" ]; then
+    now_main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
+    if [ "$now_main" != "$sha" ] || { [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" != "$sha" ] && git -C "$new.src" merge-base --is-ancestor "$sha" "$(cat "$SHARE/deployed")" 2>/dev/null; }; then
+      "$new/program/mf" ci drain --off >/dev/null 2>&1 || true
+      echo "deploy: main or the deployed commit moved past $sha while it waited; not restarting" >&2
+      exit 0
+    fi
+  fi
 fi
 
 # The run serving mf now: the holder of its zone's live public name. Stopping mf-wicket's
