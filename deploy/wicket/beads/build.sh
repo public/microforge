@@ -29,6 +29,10 @@ if [ -n "${SCOTTY_SRC:-}" ]; then
   cp -a "$w/public" "$here/program/scotty/public"
   echo "scotty: $(du -sh "$here/program/scotty" | cut -f1) in program/scotty"
 fi
+# TLS (mf-7b2.26): the server's certificate and its CA (public), made by tls.sh.
+for f in server.pem:tls-cert.pem ca.pem:tls-ca.pem; do
+  [ -f "${BEADS_TLS_DIR:-$HOME/.config/beads/tls}/${f%%:*}" ] && install -m 0644 "${BEADS_TLS_DIR:-$HOME/.config/beads/tls}/${f%%:*}" "$here/program/${f##*:}"
+done
 "$here/program/dolt" version
 "$here/program/bd" --version
 if command -v wicket >/dev/null; then

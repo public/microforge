@@ -10,6 +10,7 @@ program:
   # digest: sha256:…
   secrets:
     - { name: beads-dolt-password }    # /run/secrets/beads-dolt-password
+    - { name: beads-dolt-tls-key }     # /run/secrets/beads-dolt-tls-key (mf-7b2.26)
 placement:
   # On home1, where its kept volume is, and never twice. No volume affinity: the volume doesn't
   # exist before the first run, and a required affinity to it would rule out every node.

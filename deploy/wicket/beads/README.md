@@ -63,3 +63,24 @@ forge.prol.etari.at, since Scotty has no login of its own.
   (`wicket names list`, `wicket names approve <n-…>`). The edge serves beads.prol.etari.at, behind
   Pocket ID, relayed to that name's port on home1. Scotty answers only `--scotty`'s host name (and
   addresses), so another name that reaches the port gets a refusal, not the UI.
+
+## TLS (mf-7b2.26)
+
+Alex, 2026-12-02: "why dont we just turn TLs on?". dolt serves TLS for home1.local with a
+certificate from a small CA of its own, name-constrained to home1.local, localhost, 127.0.0.1 and
+192.168.68.62 (so trusting it vouches for nothing else). On home1, as the agent user:
+`~/.config/beads/tls/` holds the CA (`ca.pem`, key `ca-key.pem` 0600) and the server's
+certificate (`server.pem`, 825 days) and key (`server-key.pem` 0600); build.sh copies the two
+public files into program/ (`tls-cert.pem`, `tls-ca.pem`).
+
+- The server's key is a vault secret, as root:
+  `sudo sh -c 'wicket secret set beads-dolt-tls-key --hosts home1.local < ~agent/.config/beads/tls/server-key.pem'`.
+  beads-start turns TLS on when it's there (and refuses `--require-tls` without it).
+- Clients: bd verifies the server by default (Go's TLS against the system's CAs: an unknown CA is
+  refused) once TLS is on for it: `"dolt_server_tls": true` in a clone's `.beads/metadata.json`,
+  or `BEADS_DOLT_SERVER_TLS=1`. Trust the CA in the system store
+  (`/usr/local/share/ca-certificates/beads-dolt-ca.crt`, `update-ca-certificates`) or point Go at
+  it with `SSL_CERT_FILE`. A box dials home1.local so the name verifies.
+- Once every client speaks TLS, add `--require-tls` to beads.yaml's command: plaintext is refused.
+- Renewal: before the server certificate's expiry, sign a new one with the CA (same SANs), store
+  the new key in the vault, rebuild and restart. Clients keep trusting the CA.

@@ -21,6 +21,10 @@
 #    serves at <host name> behind its login (Pocket ID); Scotty answers only that host name and
 #    addresses, and its folder picker sees only the projects' directories (BEADS_FS_ROOT), never
 #    the box's secrets. Scotty itself has no login: never give it a public name nothing guards.
+# 7. TLS (mf-7b2.26): with the vault secret beads-dolt-tls-key and program/tls-cert.pem, dolt
+#    serves TLS for home1.local (certificate from a CA limited to home1.local, localhost and
+#    home1's addresses: program/tls-ca.pem, which clients trust). --require-tls refuses plaintext
+#    clients. bd here verifies it like any client (SSL_CERT_FILE).
 set -euo pipefail
 D=/volumes/beads
 mkdir -p "$D"
@@ -31,11 +35,13 @@ dolt=/workspace/dolt
 gw=http://wicket.internal:8081/mcp
 pw=$(cat /run/secrets/beads-dolt-password)
 public=no
+require_tls=no
 scotty_host=
 dbs=
 while [ $# -gt 0 ]; do
   case "$1" in
     --public) public=yes ;;
+    --require-tls) require_tls=yes ;;
     --db) shift; case "${1:-}" in ''|*[!a-z0-9._-]*) echo "beads-start: --db needs a repo name" >&2; exit 2 ;; esac; dbs="$dbs $1" ;;
     --scotty) shift; case "${1:-}" in ''|*[!a-z0-9.-]*) echo "beads-start: --scotty needs the host name it is served at" >&2; exit 2 ;; esac; scotty_host=$1 ;;
     *) echo "beads-start: unknown argument $1 (--public, --db <repo>, --scotty <host>)" >&2; exit 2 ;;
@@ -64,6 +70,20 @@ listener:
 behavior:
   autocommit: true
 YAML
+# TLS (mf-7b2.26), when the key and certificate are here.
+tls=no
+if [ -f /run/secrets/beads-dolt-tls-key ] && [ -f /workspace/tls-cert.pem ]; then
+  tls=yes
+  sed -i "s|^  port: 3306$|  port: 3306\n  tls_key: /run/secrets/beads-dolt-tls-key\n  tls_cert: /workspace/tls-cert.pem|" server.yaml
+  [ "$require_tls" = yes ] && sed -i "s|^  tls_cert: .*|&\n  require_secure_transport: true|" server.yaml
+  echo "beads-start: TLS on (require_secure_transport: $require_tls)" >&2
+elif [ "$require_tls" = yes ]; then
+  echo "beads-start: --require-tls, but no beads-dolt-tls-key secret or tls-cert.pem: refusing to serve plaintext only" >&2
+  exit 2
+fi
+# bd here: no usage metrics; and verifying the server like any client.
+export BD_DISABLE_METRICS=1
+[ "$tls" = yes ] && [ -f /workspace/tls-ca.pem ] && export SSL_CERT_FILE=/workspace/tls-ca.pem
 "$dolt" sql-server --config server.yaml &
 srv=$!
 for i in $(seq 60); do
@@ -93,7 +113,7 @@ if [ -x "$bd" ]; then
   umask 022
   for db in $dbs; do
     mkdir -p "$D/.bd/$db/.beads" && chmod 700 "$D/.bd/$db/.beads"
-    printf '{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_server_host":"127.0.0.1","dolt_server_port":3306,"dolt_server_user":"beads","dolt_database":"%s"}\n' "$db" > "$D/.bd/$db/.beads/metadata.json"
+    printf '{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_server_host":"127.0.0.1","dolt_server_port":3306,"dolt_server_user":"beads","dolt_database":"%s","dolt_server_tls":%s}\n' "$db" "$([ "$tls" = yes ] && echo true || echo false)" > "$D/.bd/$db/.beads/metadata.json"
   done
 else
   echo "beads-start: no bd in the program: stale claims aren't reclaimed (build.sh copies it)" >&2
