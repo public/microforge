@@ -21,3 +21,17 @@ jobs:
       package: mf-main
       version: ${MF_SHA}
       files: [dist/mf, dist/mf.sha256]
+
+  # mf's own deploy (mf-7b2.24): a job like any other, after the build that published mf-main
+  # <commit>, run by `mf runner` on home1 (deploy-home1, main only). deploy.sh takes its turn in
+  # CI's queue, restarts mf onto this commit, and reports to the restarted mf, which takes this
+  # run over. A commit older than what runs deploys nothing.
+  deploy:
+    needs: build
+    runs-on: deploy-home1
+    timeout-minutes: 150
+    steps:
+      - name: deploy
+        run: |
+          set -a; . "$HOME/.config/microforge/deploy.env"; set +a
+          sh deploy/wicket/deploy.sh
