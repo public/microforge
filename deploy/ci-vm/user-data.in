@@ -10,7 +10,7 @@ users:
     ssh_authorized_keys: ["@SSH_PUBKEY@"]
 ssh_pwauth: false
 package_update: true
-packages: [docker.io, docker-buildx, git, curl, jq, ca-certificates, gnupg, build-essential, pkg-config, libssl-dev, unzip]
+packages: [docker.io, docker-buildx, git, curl, jq, ca-certificates, gnupg, build-essential, pkg-config, libssl-dev, unzip, musl-tools]
 runcmd:
   - curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
   - echo "deb [arch=amd64 signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" > /etc/apt/sources.list.d/gvisor.list
@@ -18,4 +18,6 @@ runcmd:
   - runsc install && systemctl restart docker
   - usermod -aG docker ci
   - su - ci -c 'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal'
+  # wicket's box helpers are built for musl (wk-867: smoke failed to compile without it).
+  - su - ci -c '~/.cargo/bin/rustup target add x86_64-unknown-linux-musl'
   - touch /var/lib/ci-vm-ready
