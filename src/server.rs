@@ -30,9 +30,13 @@ fn text_resp(code: u16, s: String) -> Resp {
     Response::new(code, vec![header("Content-Type", "text/plain; charset=utf-8")], Box::new(std::io::Cursor::new(s.into_bytes())), Some(len))
 }
 
-fn unauthorized() -> Resp {
+/// No valid token. Only git is asked for one by a Basic challenge: a browser shown it elsewhere
+/// pops up a password box that no password of a person's answers.
+fn unauthorized(path: &str) -> Resp {
     let mut r = json_resp(401, &json!({ "error": "a valid token is required" }));
-    r.add_header("WWW-Authenticate", "Basic realm=\"microforge\"");
+    if path.starts_with("/git/") {
+        r.add_header("WWW-Authenticate", "Basic realm=\"microforge\"");
+    }
     r
 }
 
@@ -152,6 +156,12 @@ fn handle(forge: &Forge, mut req: Request) {
         return;
     }
 
+    // mf's front door is its CI page, for now (mf-ys9.4).
+    if matches!(path.as_str(), "/" | "/ui" | "/ui/") && *req.method() == Method::Get {
+        let _ = req.respond(Response::new(303, vec![header("Location", "/ui/ci")], Box::new(std::io::empty()), Some(0)));
+        return;
+    }
+
     // Passkey pages and their ceremony endpoints (mf-ys9.1): no token. An enrolment needs its
     // one-time code; an approval needs a passkey of the person it names.
     if let Some(resp) = public_passkey_route(forge, &mut req, &path) {
@@ -175,7 +185,9 @@ fn handle(forge: &Forge, mut req: Request) {
         crate::config::Lookup::Valid(p) => p,
         crate::config::Lookup::Expired(at) => {
             let mut r = json_resp(401, &json!({ "error": format!("this token expired at {at}: ask for a new one") }));
-            r.add_header("WWW-Authenticate", "Basic realm=\"microforge\"");
+            if path.starts_with("/git/") {
+                r.add_header("WWW-Authenticate", "Basic realm=\"microforge\"");
+            }
             let _ = req.respond(r);
             return;
         }
@@ -186,7 +198,7 @@ fn handle(forge: &Forge, mut req: Request) {
             return;
         }
         crate::config::Lookup::Unknown => {
-            let _ = req.respond(unauthorized());
+            let _ = req.respond(unauthorized(&path));
             return;
         }
     };

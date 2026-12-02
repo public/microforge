@@ -518,6 +518,17 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let agent = ureq::builder().redirects(0).build();
     let r = agent.get(&format!("{}/ui/ci/pg/agent/mf-14-page", s.url)).call().unwrap();
     assert_eq!((r.status(), r.header("Location")), (303, Some("/ui/signin?next=/ui/ci/pg/agent/mf-14-page")), "not signed in: to sign in, and back");
+    let r = agent.get(&format!("{}/", s.url)).call().unwrap();
+    assert_eq!((r.status(), r.header("Location")), (303, Some("/ui/ci")), "the front door is the CI page");
+    // No token: git is asked for one (Basic), a browser elsewhere isn't (no password box).
+    match agent.get(&format!("{}/api/repos", s.url)).call() {
+        Err(ureq::Error::Status(401, r)) => assert!(r.header("WWW-Authenticate").is_none()),
+        other => panic!("{other:?}"),
+    }
+    match agent.get(&format!("{}/git/pg.git/info/refs?service=git-upload-pack", s.url)).call() {
+        Err(ureq::Error::Status(401, r)) => assert!(r.header("WWW-Authenticate").is_some()),
+        other => panic!("{other:?}"),
+    }
     let page = agent.get(&format!("{}/ui/ci/pg/agent/mf-14-page", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(page.contains("/ci/branches") && page.contains("textContent"));
     let bs: serde_json::Value = ureq::get(&format!("{}/api/repos/pg/ci/branches", s.url)).set("Cookie", &cookie).call().unwrap().into_json().unwrap();
