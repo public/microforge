@@ -679,8 +679,16 @@ impl Forge {
     pub fn ci_branches(&self, repo_name: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let spooled = self.spooled()?;
-        let mut rows: Vec<(String, String, Option<CiNote>)> =
-            git::branches(&repo)?.into_iter().map(|(r, sha)| (r, sha.clone(), self.ci_seen(repo_name, self.ci_note(&repo, &sha).ok().flatten(), &sha, &spooled))).collect();
+        let branches = git::branches(&repo)?;
+        let shas: Vec<String> = branches.iter().map(|(_, s)| s.clone()).collect();
+        let notes = git::notes_for(&repo, CI_NOTES, &shas)?;
+        let mut rows: Vec<(String, String, Option<CiNote>)> = branches
+            .into_iter()
+            .map(|(r, sha)| {
+                let note = notes.get(&sha).and_then(|n| serde_json::from_str::<CiNote>(n).ok());
+                (r, sha.clone(), self.ci_seen(repo_name, note, &sha, &spooled))
+            })
+            .collect();
         let main = format!("refs/heads/{MAIN}");
         rows.sort_by(|a, b| (b.0 == main).cmp(&(a.0 == main)).then_with(|| b.2.as_ref().map(|n| n.started.as_str()).cmp(&a.2.as_ref().map(|n| n.started.as_str()))));
         Ok(json!(

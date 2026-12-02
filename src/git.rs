@@ -156,6 +156,47 @@ pub fn note_list(repo: &Path, notes_ref: &str) -> Result<Vec<String>> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().nth(1)).map(str::to_string).collect())
 }
 
+/// The notes under `notes_ref` of those of `shas` that have one, read in two git processes
+/// however many there are (a page of 265 branches read one at a time took seconds).
+pub fn notes_for(repo: &Path, notes_ref: &str, shas: &[String]) -> Result<std::collections::HashMap<String, String>> {
+    use std::io::{BufRead, Read, Write};
+    let want: std::collections::HashSet<&str> = shas.iter().map(String::as_str).collect();
+    let out = git(repo).args(["notes", "--ref", notes_ref, "list"]).stderr(Stdio::null()).output()?;
+    if !out.status.success() {
+        return Ok(Default::default()); // no notes yet
+    }
+    let pairs: Vec<(String, String)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, c)| want.contains(c))
+        .map(|(b, c)| (b.to_string(), c.to_string()))
+        .collect();
+    let mut found = std::collections::HashMap::new();
+    if pairs.is_empty() {
+        return Ok(found);
+    }
+    let mut child = git(repo).args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut stdin = child.stdin.take().context("cat-file's stdin")?;
+    let blobs: String = pairs.iter().map(|(b, _)| format!("{b}\n")).collect();
+    let writer = std::thread::spawn(move || stdin.write_all(blobs.as_bytes()));
+    let mut r = std::io::BufReader::new(child.stdout.take().context("cat-file's stdout")?);
+    for (_, commit) in &pairs {
+        let mut head = String::new();
+        r.read_line(&mut head)?;
+        let size: usize = match head.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [_, "blob", n] => n.parse().context("cat-file's size")?,
+            _ => continue, // missing: no note after all
+        };
+        let mut body = vec![0u8; size + 1]; // and its newline
+        r.read_exact(&mut body)?;
+        body.pop();
+        found.insert(commit.clone(), String::from_utf8_lossy(&body).trim().to_string());
+    }
+    let _ = writer.join();
+    child.wait()?;
+    Ok(found)
+}
+
 /// Set `sha`'s note to `body`, never losing another writer's note (mf-chb.2).
 pub fn note_write(repo: &Path, notes_ref: &str, sha: &str, body: &str) -> Result<()> {
     note_update(repo, notes_ref, sha, |_| Some(body.to_string())).map(|_| ())
