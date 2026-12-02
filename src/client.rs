@@ -976,8 +976,8 @@ impl Client {
         Ok(())
     }
 
-    pub fn ci_drain(&self, on: bool) -> Result<Value> {
-        self.post("/api/ci/drain", json!({ "drain": on }))
+    pub fn ci_drain(&self, on: bool, in_turn: bool) -> Result<Value> {
+        self.post("/api/ci/drain", json!({ "drain": on, "in_turn": in_turn }))
     }
 
     pub fn ci_drain_state(&self) -> Result<Value> {

@@ -74,43 +74,24 @@ if [ -n "${MF_DEPLOY_PREPARE_ONLY:-}" ]; then
 fi
 
 # A restart ends every CI job running in mf's children (theirs included: the Wicket session's
-# runs), and draining stops new runs starting while it waits, so it's a CI outage of its own.
-# So: deploy at once when nothing runs; else wait for such a moment, up to MF_DEPLOY_PATIENCE_S
-# (3 h) since mf first fell behind main; only then drain (mf-ils): mf starts no new run (queued
-# ones wait, and the restarted mf takes them), and the restart waits for the running ones, up to
-# MF_DEPLOY_DRAIN_S (100 min). A drain that times out isn't tried again for MF_DEPLOY_REDRAIN_S
-# (1 h), so CI isn't kept drained back to back. A server too old to drain gets the old rule:
-# deploy only when nothing runs or waits. MF_DEPLOY_FORCE=1 restarts at once.
-running_now() {
-  curl -fsS ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} -H "Authorization: Bearer $MF_TOKEN" "$MF_URL/api/ci/drain" 2>/dev/null \
-    | jq -r '.running | length' 2>/dev/null
-}
+# runs). So a deploy waits its turn like a job (Alex, 2026-12-02): it drains in turn (mf-ils), so
+# the commits queued before it still run, in their order, and those queued after it wait for the
+# restarted mf, which takes them; then it waits for every run before its turn to end, up to
+# MF_DEPLOY_DRAIN_S (100 min). One that times out gives its turn back and isn't tried again for
+# MF_DEPLOY_REDRAIN_S (1 h), so CI isn't held back to back. A server that can't drain in turn
+# drains whole (no new run starts) and waits the same way. MF_DEPLOY_FORCE=1 restarts at once.
 age_of() { [ -f "$1" ] && echo $(( $(date +%s) - $(stat -c %Y "$1") )) || echo ""; }
-# Since mf first fell behind main (whatever main is now): steady merges don't reset the wait.
-pending="$SHARE/pending-since"
-[ -f "$pending" ] || : > "$pending"
 if [ -z "${MF_DEPLOY_FORCE:-}" ]; then
-  cur="$SHARE/current/program/mf"
-  waited=$(age_of "$pending")
-  n=$(running_now)
-  if [ "$n" != 0 ] && [ "${waited:-0}" -lt "${MF_DEPLOY_PATIENCE_S:-10800}" ]; then
-    echo "deploy: ${n:-?} CI run(s) going; waiting for a quiet moment to deploy $sha (${waited}s of ${MF_DEPLOY_PATIENCE_S:-10800}s)" >&2
-    exit 0
-  fi
   last=$(age_of "$SHARE/drain-gave-up")
-  if [ "$n" != 0 ] && [ -n "$last" ] && [ "$last" -lt "${MF_DEPLOY_REDRAIN_S:-3600}" ]; then
+  if [ -n "$last" ] && [ "$last" -lt "${MF_DEPLOY_REDRAIN_S:-3600}" ]; then
     echo "deploy: the last drain gave up ${last}s ago; not draining again yet (MF_DEPLOY_REDRAIN_S)" >&2
     exit 0
   fi
-  if "$cur" ci drain >/dev/null 2>&1 || "$new/program/mf" ci drain >/dev/null 2>&1; then
-    if ! "$new/program/mf" ci drain --wait "${MF_DEPLOY_DRAIN_S:-6000}" >&2; then
-      "$new/program/mf" ci drain --off >/dev/null 2>&1 || true
-      : > "$SHARE/drain-gave-up"
-      echo "deploy: CI still running after draining ${MF_DEPLOY_DRAIN_S:-6000}s; trying $sha again later" >&2
-      exit 0
-    fi
-  elif "$cur" queue --json 2>/dev/null | grep -Eq '"waiting_on": *"ci"'; then
-    echo "deploy: CI is running or queued (and this mf can't drain); deploying $sha when it's quiet" >&2
+  echo "deploy: $sha takes its turn in CI's queue: $("$new/program/mf" ci drain --in-turn 2>&1)" >&2
+  if ! "$new/program/mf" ci drain --in-turn --wait "${MF_DEPLOY_DRAIN_S:-6000}" >&2; then
+    "$new/program/mf" ci drain --off >/dev/null 2>&1 || true
+    : > "$SHARE/drain-gave-up"
+    echo "deploy: CI before its turn still running after ${MF_DEPLOY_DRAIN_S:-6000}s; trying $sha again later" >&2
     exit 0
   fi
 fi

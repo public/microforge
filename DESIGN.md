@@ -65,6 +65,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci.rs` `PERMITS` | this process's job slots (`[ci] jobs`) | a per-process cap | per-worker caps, with a worker id (mf-chb.3) |
 | `ci.rs` `IN_FLIGHT` | runs this process is running, for "running" vs "queued" | one process runs every job | claims naming their worker (mf-chb.3) |
 | `ci.rs` `DRAINING` | whether this server starts new runs | one server to drain | a drain row in the database |
+| `ci.rs` `TURN` | where a drain in turn (a deploy) waits in the spool: workers take commits only up to it | one server to drain | a turn row in the database |
 | `ci.rs` `ME` | this process's id for spool claims | per process by design | already per process |
 | `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |
 | `ci_spawn.rs` `ENDED` | ends of child boxes this process started | per process by design | per worker |

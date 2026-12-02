@@ -434,12 +434,38 @@ static IN_FLIGHT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 /// (which starts undrained) picks them up. Running ones finish.
 static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A queued drain's turn (mf-ils): workers still take commits spooled up to this id, none after.
+/// i64::MAX: none.
+static TURN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MAX);
+
 /// Start or stop draining; then whether draining, and the (repo, commit) of every run still going.
+/// Stopping also drops a queued drain's turn.
 pub fn drain(on: Option<bool>) -> (bool, Vec<(String, String)>) {
     if let Some(on) = on {
         DRAINING.store(on, std::sync::atomic::Ordering::SeqCst);
+        if !on {
+            TURN.store(i64::MAX, std::sync::atomic::Ordering::SeqCst);
+        }
     }
     (DRAINING.load(std::sync::atomic::Ordering::SeqCst), IN_FLIGHT.lock().unwrap().clone())
+}
+
+/// Drain in turn, as a deploy waits (mf-ils): the commits spooled now still run, in their order;
+/// those spooled from now on wait for the restarted server. A turn already taken stays where it
+/// is. Returns it.
+pub fn drain_in_turn(forge: &Forge) -> anyhow::Result<i64> {
+    let last = crate::store::spool_last_id(&crate::store::open(&forge.root.dir)?)?;
+    let _ = TURN.compare_exchange(i64::MAX, last, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+    Ok(TURN.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// A queued drain's turn, and how many commits before it no worker has taken yet; None: no turn.
+pub fn turn(forge: &Forge) -> anyhow::Result<Option<(i64, usize)>> {
+    let t = TURN.load(std::sync::atomic::Ordering::SeqCst);
+    if t == i64::MAX {
+        return Ok(None);
+    }
+    Ok(Some((t, crate::store::spool_unclaimed_upto(&crate::store::open(&forge.root.dir)?, t)?)))
 }
 
 /// The worker: as many runs at once as [ci] jobs allows (each run's
@@ -664,7 +690,7 @@ fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
         return Ok(None);
     }
     let c = crate::store::open(&forge.root.dir)?;
-    let Some((id, job)) = crate::store::spool_claim(&c, me())? else { return Ok(None) };
+    let Some((id, job)) = crate::store::spool_claim(&c, me(), TURN.load(std::sync::atomic::Ordering::SeqCst))? else { return Ok(None) };
     IN_FLIGHT.lock().unwrap().push((job.repo.clone(), job.sha.clone()));
     Ok(Some((id, job)))
 }

@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(spool_first(&c, "wicket", "nope", 3).unwrap(), 0);
         let order: Vec<String> = spool_waiting(&c).unwrap().into_iter().map(|j| j.sha).collect();
         assert_eq!(order, ["a3", "b1", "a1", "a2"], "the newest moved first, then the rest oldest first");
-        let (_, next) = spool_claim(&c, "me").unwrap().unwrap();
+        let (_, next) = spool_claim(&c, "me", i64::MAX).unwrap().unwrap();
         assert_eq!(next.sha, "a3");
         // A database from before the column gets it on open.
         let old = tempfile::tempdir().unwrap();
@@ -381,7 +381,7 @@ mod tests {
                 let (taken, numbers, root) = (&taken, &numbers, d.path());
                 s.spawn(move || {
                     let c = open(root).unwrap();
-                    while let Some((id, j)) = spool_claim(&c, &format!("w{w}")).unwrap() {
+                    while let Some((id, j)) = spool_claim(&c, &format!("w{w}"), i64::MAX).unwrap() {
                         numbers.lock().unwrap().push(next_run(&c).unwrap());
                         taken.lock().unwrap().push(j.sha);
                         spool_done(&c, id).unwrap();
@@ -447,18 +447,36 @@ mod tests {
         spool_add(&c, &job(&"a".repeat(40))).unwrap();
         spool_add(&c, &job(&"a".repeat(40))).unwrap();
         spool_add(&c, &job(&"b".repeat(40))).unwrap();
-        let (first, j) = spool_claim(&c, "old").unwrap().unwrap();
+        let (first, j) = spool_claim(&c, "old", i64::MAX).unwrap().unwrap();
         assert_eq!(j.sha, "a".repeat(40));
-        let (_, j2) = spool_claim(&c, "old").unwrap().unwrap();
+        let (_, j2) = spool_claim(&c, "old", i64::MAX).unwrap().unwrap();
         assert_eq!(j2.sha, "b".repeat(40), "the second job for a running commit waits");
-        assert!(spool_claim(&c, "old").unwrap().is_none());
+        assert!(spool_claim(&c, "old", i64::MAX).unwrap().is_none());
         assert_eq!(spool_waiting(&c).unwrap().len(), 1);
         // A live peer's claims stay; a gone worker's go, and the waiting job stays.
         assert_eq!(spool_drop_claims_but(&c, &["new".into(), "old".into()]).unwrap(), 0);
         assert_eq!(spool_drop_claims_but(&c, &["new".into()]).unwrap(), 2);
         let _ = first;
-        let (_, j3) = spool_claim(&c, "new").unwrap().unwrap();
+        let (_, j3) = spool_claim(&c, "new", i64::MAX).unwrap().unwrap();
         assert_eq!(j3.sha, "a".repeat(40));
+    }
+
+    #[test]
+    fn a_drain_in_turn_lets_what_was_queued_run_and_holds_the_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        spool_add(&c, &job(&"a".repeat(40))).unwrap();
+        spool_add(&c, &job(&"b".repeat(40))).unwrap();
+        let turn = spool_last_id(&c).unwrap();
+        spool_add(&c, &job(&"c".repeat(40))).unwrap();
+        assert_eq!(spool_unclaimed_upto(&c, turn).unwrap(), 2);
+        let (_, a) = spool_claim(&c, "w", turn).unwrap().unwrap();
+        let (_, b) = spool_claim(&c, "w", turn).unwrap().unwrap();
+        assert_eq!((a.sha.as_str(), b.sha.as_str()), ("a".repeat(40).as_str(), "b".repeat(40).as_str()));
+        assert!(spool_claim(&c, "w", turn).unwrap().is_none(), "c came after the turn: it waits");
+        assert_eq!(spool_unclaimed_upto(&c, turn).unwrap(), 0);
+        assert_eq!(spool_claim(&c, "w", i64::MAX).unwrap().unwrap().1.sha, "c".repeat(40));
+        assert_eq!(spool_last_id(&open(tempfile::tempdir().unwrap().path()).unwrap()).unwrap(), 0);
     }
 
     #[test]
@@ -609,16 +627,16 @@ fn job_row(r: &rusqlite::Row) -> rusqlite::Result<(i64, Job)> {
 }
 
 /// The oldest waiting job whose commit no one is running, claimed for `me` in one transaction.
-pub fn spool_claim(c: &Connection, me: &str) -> Result<Option<(i64, Job)>> {
+pub fn spool_claim(c: &Connection, me: &str, upto: i64) -> Result<Option<(i64, Job)>> {
     c.execute_batch("BEGIN IMMEDIATE")?;
     let r = (|| -> Result<Option<(i64, Job)>> {
         let next = c
             .query_row(
                 "SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool s
-                 WHERE claimed_by IS NULL
+                 WHERE claimed_by IS NULL AND s.id <= ?1
                    AND NOT EXISTS (SELECT 1 FROM spool t WHERE t.claimed_by IS NOT NULL AND t.repo = s.repo AND t.sha = s.sha)
                  ORDER BY first_at IS NULL, first_at DESC, id LIMIT 1",
-                [],
+                [upto],
                 job_row,
             )
             .optional()?;
@@ -646,6 +664,16 @@ pub fn spool_done(c: &Connection, id: i64) -> Result<()> {
 }
 
 /// Jobs waiting for a worker, oldest first (claimed ones aren't waiting).
+/// The spool's newest entry's id (0 when it's empty): where a queued drain's turn is.
+pub fn spool_last_id(c: &Connection) -> Result<i64> {
+    Ok(c.query_row("SELECT COALESCE(MAX(id), 0) FROM spool", [], |r| r.get(0))?)
+}
+
+/// How many spooled commits up to `upto` no worker has taken yet.
+pub fn spool_unclaimed_upto(c: &Connection, upto: i64) -> Result<usize> {
+    Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE claimed_by IS NULL AND id <= ?1", [upto], |r| r.get::<_, i64>(0))? as usize)
+}
+
 pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
     let mut st = c.prepare("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool WHERE claimed_by IS NULL ORDER BY first_at IS NULL, first_at DESC, id")?;
     let v = st.query_map([], job_row)?.collect::<rusqlite::Result<Vec<_>>>()?;

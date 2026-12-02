@@ -295,8 +295,10 @@ token) from `~/.config/microforge/deploy.env`.
 
 Before a restart, `mf ci drain` stops mf starting new CI runs (queued ones wait in the spool) and
 names the ones still going; `mf ci drain --wait <secs>` blocks until they end, and `--off` resumes.
-A restarted server starts undrained, and picks the queue up. deploy/wicket/deploy.sh drains
-before each restart.
+`mf ci drain --status` only says. `mf ci drain --in-turn` takes a turn in the queue instead: the
+commits queued now still run, in their order, and only later ones wait, so a restart waits like a
+job rather than for an idle moment that a busy forge never has. A restarted server starts
+undrained, and picks the queue up. deploy/wicket/deploy.sh drains in turn before each restart.
 
 To run mf as a wicket program instead (a box, its data on a kept volume), see
 [deploy/wicket/README.md](deploy/wicket/README.md).

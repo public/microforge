@@ -426,11 +426,17 @@ enum CiCmd {
         first: bool,
     },
     /// Drain the server's CI before a restart (mf-ils): start no new run (queued ones wait), and
-    /// say what still runs. --off resumes; --wait blocks until nothing runs (exit 2 if it's
-    /// still running after that many seconds). A restarted server starts undrained.
+    /// say what still runs. --in-turn: take a turn in the queue instead, so what's queued now
+    /// still runs first and only later commits wait (a deploy waits like a job). --off resumes;
+    /// --status only says; --wait blocks until nothing runs or waits before the turn (exit 2 if
+    /// something does after that many seconds). A restarted server starts undrained.
     Drain {
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["status", "in_turn"])]
         off: bool,
+        #[arg(long, conflicts_with_all = ["off", "in_turn", "wait"])]
+        status: bool,
+        #[arg(long)]
+        in_turn: bool,
         #[arg(long)]
         wait: Option<u64>,
     },
@@ -804,12 +810,13 @@ fn run(cli: Cli) -> Result<i32> {
             return Ok(if passed { 0 } else { 1 });
         }
         Cmd::Ci { cmd: CiCmd::Run { branch, first } } => client()?.ci_run(&repo()?, branch, *first)?,
-        Cmd::Ci { cmd: CiCmd::Drain { off, wait } } => {
+        Cmd::Ci { cmd: CiCmd::Drain { off, status, in_turn, wait } } => {
             let c = client()?;
-            let mut v = c.ci_drain(!*off)?;
+            let mut v = if *status { c.ci_drain_state()? } else { c.ci_drain(!*off, *in_turn)? };
+            let busy = |v: &serde_json::Value| v["running"].as_array().is_some_and(|r| !r.is_empty()) || v["before_turn"].as_u64().unwrap_or(0) > 0;
             if let Some(secs) = wait {
                 let until = std::time::Instant::now() + Duration::from_secs(*secs);
-                while v["running"].as_array().is_some_and(|r| !r.is_empty()) {
+                while busy(&v) {
                     if std::time::Instant::now() >= until {
                         eprintln!("mf: still running after {secs}s: {}", v["running"]);
                         return Ok(2);
@@ -819,7 +826,12 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
             let n = v["running"].as_array().map_or(0, Vec::len);
-            println!("{}; {n} run(s) still going", if v["draining"] == true { "draining: no new runs start" } else { "not draining" });
+            let state = match (v["draining"] == true, v["turn"].as_i64()) {
+                (true, _) => "draining: no new runs start".to_string(),
+                (false, Some(_)) => format!("draining in turn: {} queued commit(s) still run first, later ones wait", v["before_turn"].as_u64().unwrap_or(0)),
+                (false, None) => "not draining".to_string(),
+            };
+            println!("{state}; {n} run(s) still going");
         }
         Cmd::Ci { cmd: CiCmd::Artifact { run, path, job, output } } => client()?.ci_artifact(&repo()?, *run, job.as_deref(), path.as_deref(), output.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Annotations { branch } } => client()?.ci_annotations(&repo()?, branch)?,
