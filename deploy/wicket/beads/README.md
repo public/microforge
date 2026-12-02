@@ -45,3 +45,21 @@ recovery note naming its old holder; a session that's alive keeps its claims. bu
 
 The sync token (mf-beads-sync) expires: renew it before then (`mf token add --agent beads-sync
 --repos microforge --expires <...>` and the second command of step 2).
+
+## The web UI (mf-ufy.2)
+
+Bead Me Up, Scotty runs in the same box (`--scotty <host name>` in beads.yaml's command): bd
+reaches dolt on 127.0.0.1 with the password the box already has, each `--db` is a project, and its
+settings stay on the kept volume (`/volumes/beads/.scotty`) with usage statistics off. Alex,
+2026-12-02: one box rather than two, and reached behind the edge's Pocket ID login like
+forge.prol.etari.at, since Scotty has no login of its own.
+
+- Build: `SCOTTY_SRC=<a git checkout of github.com/brendan-appstart/bead-me-up-scotty>
+  deploy/wicket/beads/build.sh` builds tag v0.4.0 with `scotty.patch` (the Demo project hidden;
+  Next.js 16.4.6, since 16.4.1 has advisories and its build refuses to run) standalone into
+  program/scotty. It runs on the agent image's node. Upgrades: a new tag, the patch redone
+  against it, and a rebuild; Scotty's in-app "Update now" doesn't apply.
+- Its public name `scotty` (port 3000) is asked for at each start; approve it once
+  (`wicket names list`, `wicket names approve <n-…>`). The edge serves beads.prol.etari.at, behind
+  Pocket ID, relayed to that name's port on home1. Scotty answers only `--scotty`'s host name (and
+  addresses), so another name that reaches the port gets a refusal, not the UI.
