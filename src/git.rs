@@ -117,6 +117,13 @@ pub fn resolve(repo: &Path, full_ref: &str) -> Result<Option<String>> {
     }
 }
 
+/// The branches whose head isn't in `main`'s history, with their heads: one git process for them all.
+pub fn branches_not_merged(repo: &Path, main: &str) -> Result<Vec<(String, String)>> {
+    let mut c = git(repo);
+    c.args(["for-each-ref", "--format=%(refname) %(objectname)", &format!("--no-merged={main}"), "refs/heads/"]);
+    Ok(run(c)?.lines().filter_map(|l| l.split_once(' ').map(|(r, s)| (r.to_string(), s.to_string()))).collect())
+}
+
 pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     let st = git(repo)
         .args(["merge-base", "--is-ancestor", ancestor, descendant])

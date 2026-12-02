@@ -139,6 +139,33 @@ pub fn epic_of(issue: &str) -> Option<String> {
 }
 
 /// A branch's merge state against main, as the queue and status show it (mf-grr.2).
+/// What the queue works out about a branch head against a main commit (mf-ys9.4): the same for
+/// that pair for good, so worked out once. Keyed by (repo dir, main, head).
+#[derive(Clone)]
+struct Against {
+    all_in: bool,
+    merge: Value,
+    ahead: Option<u64>,
+}
+
+static AGAINST: Mutex<Option<std::collections::HashMap<(std::path::PathBuf, String, String), Against>>> = Mutex::new(None);
+
+fn against(repo: &std::path::Path, main: &str, sha: &str) -> Result<Against> {
+    let key = (repo.to_path_buf(), main.to_string(), sha.to_string());
+    if let Some(a) = AGAINST.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        return Ok(a.clone());
+    }
+    let all_in = git::patches_all_in(repo, main, sha)?;
+    let a = Against { all_in, merge: if all_in { json!({}) } else { merge_json(repo, Some(main), sha) }, ahead: git::count_between(repo, main, sha).ok() };
+    let mut g = AGAINST.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() > 20_000 {
+        m.clear(); // old mains' answers: never asked for again
+    }
+    m.insert(key, a.clone());
+    Ok(a)
+}
+
 fn merge_json(repo: &std::path::Path, main: Option<&str>, sha: &str) -> Value {
     let Some(m) = main else { return json!({ "merge": "no main yet" }) };
     match git::merge_state(repo, m, sha) {
@@ -587,18 +614,44 @@ impl Forge {
             let repo = self.repo(&name)?;
             let main = git::resolve(&repo, MAIN)?;
             let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
-            for (full, sha) in git::branches(&repo)? {
-                if full == MAIN || conf.ignores(full.trim_start_matches("refs/heads/")) {
-                    continue;
-                }
-                if let Some(m) = &main {
-                    // Merged, or every change already on main (a rebased copy landed).
-                    if git::is_ancestor(&repo, &sha, m)? || git::patches_all_in(&repo, m, &sha)? {
-                        continue;
+            // Merged branches drop out in one git process; the rest's notes are read in a batch,
+            // and what each head is against main is worked out once per (main, head).
+            let branches = match &main {
+                Some(m) => git::branches_not_merged(&repo, m)?,
+                None => git::branches(&repo)?,
+            };
+            let branches: Vec<(String, String)> = branches.into_iter().filter(|(full, _)| full != MAIN && !conf.ignores(full.trim_start_matches("refs/heads/"))).collect();
+            let shas: Vec<String> = branches.iter().map(|(_, s)| s.clone()).collect();
+            let ci_notes = git::notes_for(&repo, CI_NOTES, &shas)?;
+            let review_notes = git::notes_for(&repo, REVIEW_NOTES, &shas)?;
+            // What isn't known yet for this main, worked out eight branches at a time.
+            if let Some(m) = &main {
+                let todo: Vec<&String> = {
+                    let g = AGAINST.lock().unwrap();
+                    shas.iter().filter(|s| g.as_ref().is_none_or(|c| !c.contains_key(&(repo.clone(), m.clone(), (*s).clone())))).collect()
+                };
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|sc| {
+                    for _ in 0..8.min(todo.len()) {
+                        sc.spawn(|| loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let Some(sha) = todo.get(i) else { break };
+                            let _ = against(&repo, m, sha);
+                        });
                     }
-                }
-                let ci = self.ci_note(&repo, &sha)?;
-                let reviews = self.reviews(&repo, &sha)?;
+                });
+            }
+            for (full, sha) in branches {
+                let known = match &main {
+                    // Every change already on main (a rebased copy landed).
+                    Some(m) => match against(&repo, m, &sha)? {
+                        a if a.all_in => continue,
+                        a => Some(a),
+                    },
+                    None => None,
+                };
+                let ci: Option<CiNote> = ci_notes.get(&sha).map(|n| serde_json::from_str(n).context("bad CI note")).transpose()?;
+                let reviews: Vec<Review> = review_notes.get(&sha).map(|n| serde_json::from_str(n).context("bad review note")).transpose()?.unwrap_or_default();
                 let verdict = owner_verdict(&reviews, &sha);
                 let requested = reviews.iter().any(|r| r.verdict == "request" && r.sha == sha);
                 let reasons = gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?;
@@ -616,12 +669,13 @@ impl Forge {
                 };
                 let issue = issue_of(&full);
                 // A branch no one has run CI on (an import's, say) can be one of many: skip the merge check.
-                let merge = if waiting_on == "run" { json!({}) } else { merge_json(&repo, main.as_deref(), &sha) };
-                // How many commits it has that main lacks: a stacked branch's ancestors have fewer (mf-grr.3).
-                let ahead = match &main {
-                    Some(m) => git::count_between(&repo, m, &sha).ok(),
-                    None => None,
+                let merge = match (&known, waiting_on) {
+                    (_, "run") => json!({}),
+                    (Some(a), _) => a.merge.clone(),
+                    (None, _) => merge_json(&repo, main.as_deref(), &sha),
                 };
+                // How many commits it has that main lacks: a stacked branch's ancestors have fewer (mf-grr.3).
+                let ahead = known.as_ref().and_then(|a| a.ahead);
                 let queued = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| json!({ "place": n, "state": e.state, "why": e.why }));
                 items.push(json!({
                     "repo": name,
