@@ -15,7 +15,9 @@ runcmd:
   - curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
   - echo "deb [arch=amd64 signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" > /etc/apt/sources.list.d/gvisor.list
   - apt-get update && apt-get install -y runsc
-  - runsc install && systemctl restart docker
+  # --host-uds=open: wicket's gVisor boxes reach wicket's sockets (the Wicket session, 2026-12-02;
+  # without it every such connection is refused, as home1's runsc has it).
+  - runsc install -- --host-uds=open && systemctl restart docker
   - usermod -aG docker ci
   - su - ci -c 'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal'
   # wicket's box helpers are built for musl (wk-867: smoke failed to compile without it).
