@@ -437,6 +437,23 @@ static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// A queued drain's turn (mf-ils): workers still take commits spooled up to this id, none after.
 /// i64::MAX: none.
 static TURN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MAX);
+/// When its holder last asked for the turn (unix seconds). A turn nobody keeps asking for lapses
+/// after TURN_LEASE (mf-ils): a deploy that died or lost mf mid-wait can't hold CI back.
+static TURN_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub const TURN_LEASE: i64 = if cfg!(test) { 3 } else { 120 };
+
+/// The turn in force: i64::MAX when there's none or it lapsed (and then it's dropped).
+fn live_turn() -> i64 {
+    use std::sync::atomic::Ordering::SeqCst;
+    let t = TURN.load(SeqCst);
+    if t != i64::MAX && chrono::Utc::now().timestamp() - TURN_SEEN.load(SeqCst) > TURN_LEASE {
+        if TURN.compare_exchange(t, i64::MAX, SeqCst, SeqCst).is_ok() {
+            eprintln!("mf ci: a drain in turn lapsed (its holder stopped asking for {TURN_LEASE}s); CI goes on");
+        }
+        return i64::MAX;
+    }
+    t
+}
 
 /// Start or stop draining; then whether draining, and the (repo, commit) of every run still going.
 /// Stopping also drops a queued drain's turn.
@@ -454,6 +471,8 @@ pub fn drain(on: Option<bool>) -> (bool, Vec<(String, String)>) {
 /// those spooled from now on wait for the restarted server. A turn already taken stays where it
 /// is. Returns it.
 pub fn drain_in_turn(forge: &Forge) -> anyhow::Result<i64> {
+    live_turn();
+    TURN_SEEN.store(chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::SeqCst);
     let last = crate::store::spool_last_id(&crate::store::open(&forge.root.dir)?)?;
     let _ = TURN.compare_exchange(i64::MAX, last, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     Ok(TURN.load(std::sync::atomic::Ordering::SeqCst))
@@ -461,7 +480,7 @@ pub fn drain_in_turn(forge: &Forge) -> anyhow::Result<i64> {
 
 /// A queued drain's turn, and how many commits before it no worker has taken yet; None: no turn.
 pub fn turn(forge: &Forge) -> anyhow::Result<Option<(i64, usize)>> {
-    let t = TURN.load(std::sync::atomic::Ordering::SeqCst);
+    let t = live_turn();
     if t == i64::MAX {
         return Ok(None);
     }
@@ -780,7 +799,7 @@ fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
         return Ok(None);
     }
     let c = crate::store::open(&forge.root.dir)?;
-    let Some((id, job)) = crate::store::spool_claim(&c, me(), TURN.load(std::sync::atomic::Ordering::SeqCst))? else { return Ok(None) };
+    let Some((id, job)) = crate::store::spool_claim(&c, me(), live_turn())? else { return Ok(None) };
     IN_FLIGHT.lock().unwrap().push((job.repo.clone(), job.sha.clone()));
     Ok(Some((id, job)))
 }
@@ -2608,6 +2627,18 @@ mod tests {
         assert!(e.contains("full ref names"), "{e}");
         let e = parse("[profile.box]\nrepos = [\"wicket\"]\n").unwrap_err().to_string();
         assert!(e.contains("only for runner = true"), "{e}");
+    }
+
+    #[test]
+    fn a_turn_nobody_asks_for_lapses() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = chrono::Utc::now().timestamp();
+        TURN.store(7, SeqCst);
+        TURN_SEEN.store(now, SeqCst);
+        assert_eq!(live_turn(), 7, "asked for just now: in force");
+        TURN_SEEN.store(now - TURN_LEASE - 1, SeqCst);
+        assert_eq!(live_turn(), i64::MAX, "its holder stopped asking: lapsed");
+        assert_eq!(TURN.load(SeqCst), i64::MAX, "and dropped");
     }
 
     #[test]

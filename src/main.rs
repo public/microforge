@@ -827,7 +827,15 @@ fn run(cli: Cli) -> Result<i32> {
                         return Ok(2);
                     }
                     std::thread::sleep(Duration::from_secs(5));
-                    v = c.ci_drain_state()?;
+                    // A turn is a lease (mf-ils): waiting in turn asks for it again each time, so
+                    // it lapses if this waiter dies. A failed ask is tried again, not fatal.
+                    v = match if *in_turn { c.ci_drain(true, true) } else { c.ci_drain_state() } {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("mf: asking about the drain: {e:#}; trying again");
+                            continue;
+                        }
+                    };
                 }
             }
             let n = v["running"].as_array().map_or(0, Vec::len);
