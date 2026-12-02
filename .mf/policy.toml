@@ -1,0 +1,8 @@
+# microforge's merge policy (mf-spl.1), read from main. A merge changing a human-only path waits
+# for a person's passkey approval of exactly that merge; everything else merges on green CI.
+# Alex, 2026-12-02: the workflows, and the [release] config, which is in mf's own deployed
+# config file, so that whole file. This file is always human-only too.
+human_only = [
+  ".mf/workflows/**",
+  "deploy/wicket/program/mf.toml",
+]
