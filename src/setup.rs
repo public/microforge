@@ -275,7 +275,12 @@ pub fn want(agent: Option<String>) -> Result<Want> {
             None => bail!("this clone's origin isn't an mf repo (…/git/<repo>.git) and MF_URL isn't set"),
         },
     };
-    let exe = std::env::current_exe().context("finding mf's own path")?;
+    // The path mf was run by, when that's absolute (`~/.local/bin/mf`, a link that follows mf's
+    // deploys), so the hooks keep calling the current mf; else the binary's own path.
+    let exe = match std::env::args_os().next().map(PathBuf::from) {
+        Some(p) if p.is_absolute() && p.exists() => p,
+        _ => std::env::current_exe().context("finding mf's own path")?,
+    };
     Ok(Want {
         top,
         server,
