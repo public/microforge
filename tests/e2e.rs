@@ -608,6 +608,70 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let out = ureq::post(&format!("{}/api/signout", s.url)).set("Cookie", &cookie).call().unwrap();
     assert!(out.header("Set-Cookie").unwrap().contains("Max-Age=0"));
     assert!(matches!(ureq::get(&format!("{}/api/whoami", s.url)).set("Cookie", &cookie).call(), Err(ureq::Error::Status(401, _))));
+    // Human-only paths (mf-spl.1): main's .mf/policy.toml names them; a merge changing one waits
+    // for the person's passkey approval of exactly that merge.
+    let approve = |id: &str, count: u32| {
+        let o: serde_json::Value = ureq::get(&format!("{}/api/approvals/{id}/options", s.url)).call().unwrap().into_json().unwrap();
+        let c = cdj("webauthn.get", o["challenge"].as_str().unwrap(), &origin);
+        let mut a = rp_hash.clone();
+        a.push(0x05);
+        a.extend_from_slice(&count.to_be_bytes());
+        let mut msg = a.clone();
+        msg.extend_from_slice(&sha2::Sha256::digest(&c));
+        let sig: p256::ecdsa::Signature = key.sign(&msg);
+        let body = serde_json::json!({ "id": b64u(&cred_id), "clientDataJSON": b64u(&c), "authenticatorData": b64u(&a), "signature": b64u(sig.to_der().as_bytes()) });
+        post(&format!("/api/approvals/{id}/finish"), body).unwrap();
+        o["action"].as_str().unwrap().to_string()
+    };
+    ok(&mf(&s, &owner, &["repo", "create", "hp"]));
+    let hp = tmp.path().join("hp");
+    let remote = format!("{}/git/hp.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&hp).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let land = |branch: &str, files: &[(&str, &str)]| {
+        ok(&git(&hp, &["checkout", "-q", "-B", branch]));
+        for (p, body) in files {
+            let f = hp.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        }
+        ok(&git(&hp, &["add", "-A"]));
+        ok(&git(&hp, &["commit", "-q", "-m", branch]));
+        ok(&git(&hp, &["push", "-q", "origin", branch]));
+        let ci = json(&mf(&s, &owner, &["-R", "hp", "ci", "wait", branch, "--timeout", "60", "--json"]));
+        assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+        mf(&s, &owner, &["-R", "hp", "merge", branch])
+    };
+    // No policy yet: an ordinary merge goes through.
+    ok(&land("agent/mf-16-ci", &[(".mf/workflows/ci.yml", "jobs:\n  ci:\n    steps:\n      - run: 'true'\n")]));
+    // The policy itself is human-only from the start.
+    // A held merge says which paths and links its approval; the id is the link's last part.
+    let held = |r: &Output| -> (String, String) {
+        let t = String::from_utf8_lossy(&r.stderr).to_string();
+        assert!(!r.status.success() && t.contains("waits for alex's passkey approval"), "{t}");
+        let id = t.split("/ui/approve/").nth(1).unwrap().split(',').next().unwrap().trim().to_string();
+        (t, id)
+    };
+    // The policy itself is human-only from the start.
+    let (t, id) = held(&land("agent/mf-16-policy", &[(".mf/policy.toml", "human_only = [\".mf/workflows/**\"]\n")]));
+    assert!(t.contains("human-only paths (.mf/policy.toml)"), "{t}");
+    // Asked again, the same approval (no second one); approved, the merge goes through.
+    let (_, id2) = held(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-policy"]));
+    assert_eq!(id2, id);
+    let action = approve(&id, 10);
+    assert!(action.contains("into main of hp") && action.contains(".mf/policy.toml"), "{action}");
+    ok(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-policy"]));
+    // Now a workflow change waits, and a change elsewhere doesn't.
+    ok(&git(&hp, &["fetch", "-q", "origin", "main"]));
+    ok(&git(&hp, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]));
+    ok(&land("agent/mf-16-readme", &[("README", "hi\n")]));
+    ok(&git(&hp, &["fetch", "-q", "origin", "main"]));
+    ok(&git(&hp, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]));
+    let (t, other) = held(&land("agent/mf-16-wf", &[(".mf/workflows/ci.yml", "jobs:\n  ci:\n    steps:\n      - run: echo changed\n")]));
+    assert!(t.contains("human-only paths (.mf/workflows/ci.yml)"), "{t}");
+    // Its own approval, not the policy merge's.
+    assert_ne!(other, id);
+    approve(&other, 11);
+    ok(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-wf"]));
     let _ = unb64u;
     let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
     assert!(log.contains("passkey_add") && log.contains("\"approval\"") && log.contains("\"signin\""), "{log}");

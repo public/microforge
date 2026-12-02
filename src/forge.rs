@@ -452,6 +452,24 @@ impl Forge {
                 "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons
             })));
         }
+        // Human-only paths (mf-spl.1, mf-spl.6): a merge changing one needs the person's passkey
+        // approval of exactly this merge; the policy is main's, never the branch's.
+        let human_only = crate::policy::human_only_changes(&repo, main.as_deref(), &sha)?;
+        let mut approval = None;
+        if !human_only.is_empty() {
+            let action = crate::policy::merge_action(repo_name, &full, &sha, &human_only);
+            match crate::passkeys::approval_for(self, &p.user, &p.actor(), &action)? {
+                Ok(id) => approval = Some(id),
+                Err(ask) => {
+                    return Err(Error::Refused(json!({
+                        "error": format!("merge waits for {}'s passkey approval: it changes human-only paths", p.user),
+                        "ref": full, "sha": sha, "human_only": human_only,
+                        "reasons": [format!("changes human-only paths ({}): approve it with your passkey at {}, then merge again", human_only.join(", "), ask["url"].as_str().unwrap_or("?"))],
+                        "approval": ask,
+                    })));
+                }
+            }
+        }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
         // Main as it was before this merge (mf-spl.6): the workflows a publishing job on main
@@ -461,7 +479,7 @@ impl Forge {
                 eprintln!("mf merge: recording main before {}: {e:#}", &sha[..12]);
             }
         }
-        let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main }));
+        let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main, "human_only": human_only, "approval": approval }));
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
         let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of() };

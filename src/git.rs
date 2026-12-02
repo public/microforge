@@ -7,6 +7,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const ZERO: &str = "0000000000000000000000000000000000000000";
+/// The empty tree, to diff a first commit against.
+pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 fn git(repo: &Path) -> Command {
     let mut c = Command::new("git");
@@ -337,6 +339,13 @@ pub fn first_parent_chain(repo: &Path, head: &str) -> Result<Vec<String>> {
     let mut c = git(repo);
     c.args(["rev-list", "--first-parent", "--reverse", head, "--"]);
     Ok(run(c)?.lines().map(str::to_string).collect())
+}
+
+/// The paths that differ between two commits (renames as a delete and an add, so both sides count).
+pub fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let mut c = git(repo);
+    c.args(["diff", "--name-only", "--no-renames", "-z", from, to, "--"]);
+    Ok(run(c)?.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
 }
 
 /// The names in a commit's top tree.

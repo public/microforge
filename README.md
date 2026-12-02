@@ -149,6 +149,12 @@ git config --global credential.http://127.0.0.1:8470.helper \
 - Every record names who acted and for whom: CI notes (`pushed_by`, `on_behalf_of`), reviews
   (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
   `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.
+- **Human-only paths (mf-spl.1, mf-spl.6).** `.mf/policy.toml` on main lists paths a merge may
+  change only with a person's passkey approval: `human_only = [".mf/workflows/**", ...]` (`**` any
+  segments, `*` within one). The policy file itself always is. `mf merge` of a branch that changes
+  one is held, and asks the token's person to approve exactly that merge (repo, branch, commit and
+  paths) at a link; once approved, the same `mf merge` goes through, and the audit names the
+  approval. The policy is always main's, never the branch's. Everything else merges on green CI.
 - **Passkeys (mf-ys9.1).** With `[web]` in mf.toml (`origin`, the https:// origin mf's pages are
   served at, and `rp_id`, its host), a person can enrol a passkey: `mf passkey enrol` prints a
   one-time link (10 minutes) to open in their browser. Approvals ask that person to approve one

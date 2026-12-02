@@ -226,6 +226,25 @@ pub fn ask(forge: &Forge, user: &str, asked_by: &str, action: &str) -> Result<Va
     Ok(json!({ "id": id, "user": user, "action": action, "url": format!("{}/ui/approve/{id}", w.origin), "state": "waiting" }))
 }
 
+/// For mf's own checks (mf-spl.1): `user`'s approval of exactly `action`. Ok(id) if they gave
+/// it; otherwise Err with the approval they're asked for, the waiting one if there is one, else
+/// a new one.
+pub fn approval_for(forge: &Forge, user: &str, asked_by: &str, action: &str) -> Result<Result<String, Value>, Error> {
+    let c = db(forge)?;
+    let rows: Vec<(String, String, i64)> = {
+        let mut st = c.prepare("SELECT id, state, expires FROM approvals WHERE user = ?1 AND action = ?2 ORDER BY created DESC").map_err(|e| Error::Internal(e.into()))?;
+        st.query_map(rusqlite::params![user, action], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| Error::Internal(e.into()))?.filter_map(|r| r.ok()).collect()
+    };
+    if let Some((id, _, _)) = rows.iter().find(|(_, s, _)| s == "approved") {
+        return Ok(Ok(id.clone()));
+    }
+    if let Some((id, _, _)) = rows.iter().find(|(_, s, e)| s == "waiting" && *e > now()) {
+        let w = web(forge)?;
+        return Ok(Err(json!({ "id": id, "user": user, "action": action, "url": format!("{}/ui/approve/{id}", w.origin), "state": "waiting" })));
+    }
+    ask(forge, user, asked_by, action).map(Err)
+}
+
 /// `POST /api/approvals {action}`: an approval the token's person is asked for.
 pub fn ask_api(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error> {
     principal_may(p)?;
