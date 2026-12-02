@@ -40,9 +40,19 @@ built() {
     "$MF_URL/api/repos/$REPO/packages/mf-main/$1" >/dev/null 2>&1
 }
 sha=
-for c in $(git -C "$work" rev-list --first-parent -n 30 main); do
-  if built "$c"; then sha=$c; break; fi
-done
+if [ -n "${MF_JOB:-}" ]; then
+  # A deploy job of main's CI (mf-7b2.24): exactly its own commit, which its build published.
+  built "$MF_SHA" || { echo "deploy: $MF_SHA's build isn't published" >&2; exit 1; }
+  if [ -f "$SHARE/deployed" ] && git -C "$work" merge-base --is-ancestor "$MF_SHA" "$(cat "$SHARE/deployed")" 2>/dev/null; then
+    echo "deploy: $(cat "$SHARE/deployed") is deployed already, at or past $MF_SHA; nothing to do" >&2
+    exit 0
+  fi
+  sha=$MF_SHA
+else
+  for c in $(git -C "$work" rev-list --first-parent -n 30 main); do
+    if built "$c"; then sha=$c; break; fi
+  done
+fi
 [ -n "$sha" ] || { echo "deploy: no build of main's last 30 commits is published yet; next time" >&2; exit 0; }
 if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" = "$sha" ]; then
   exit 0   # main's newer commits are still building
@@ -57,7 +67,8 @@ trap 'rm -rf "$new.src"' EXIT
 sg wicket-operators -c "sh '$new.src/deploy/wicket/build.sh' '$sha'" > "$new.src/build.log" 2>&1 \
   || { cat "$new.src/build.log" >&2; exit 1; }
 # main only moves to commits whose CI passed; check this one anyway, with the mf just fetched.
-if [ "$("$new.src/deploy/wicket/program/mf" -R "$REPO" --json commit "$sha" 2>/dev/null | jq -r '.ci.status // empty')" != pass ]; then
+# (A deploy job is part of its commit's run, which can't have passed yet: its build did.)
+if [ -z "${MF_JOB:-}" ] && [ "$("$new.src/deploy/wicket/program/mf" -R "$REPO" --json commit "$sha" 2>/dev/null | jq -r '.ci.status // empty')" != pass ]; then
   echo "deploy: $sha has no passing CI note; not deploying" >&2
   exit 1
 fi
@@ -88,7 +99,7 @@ if [ -z "${MF_DEPLOY_FORCE:-}" ]; then
     exit 0
   fi
   echo "deploy: $sha takes its turn in CI's queue: $("$new/program/mf" ci drain --in-turn 2>&1)" >&2
-  if ! "$new/program/mf" ci drain --in-turn --wait "${MF_DEPLOY_DRAIN_S:-6000}" >&2; then
+  if ! "$new/program/mf" ci drain --in-turn --wait "${MF_DEPLOY_DRAIN_S:-6000}" ${MF_JOB:+--except "$REPO@$MF_SHA"} >&2; then
     "$new/program/mf" ci drain --off >/dev/null 2>&1 || true
     : > "$SHARE/drain-gave-up"
     echo "deploy: CI before its turn still running after ${MF_DEPLOY_DRAIN_S:-6000}s; trying $sha again later" >&2

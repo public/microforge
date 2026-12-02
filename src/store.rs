@@ -848,6 +848,13 @@ pub fn remote_get(c: &Connection, id: i64) -> Result<Option<RemoteJob>> {
     Ok(rows.next().transpose()?)
 }
 
+/// The newest runner job for one job of one run, if any.
+pub fn remote_for(c: &Connection, repo: &str, sha: &str, run: i64, job: &str) -> Result<Option<RemoteJob>> {
+    let mut st = c.prepare(&format!("SELECT {REMOTE_COLS} FROM remote_jobs WHERE repo = ?1 AND sha = ?2 AND run = ?3 AND job = ?4 ORDER BY id DESC LIMIT 1"))?;
+    let mut rows = st.query_map(rusqlite::params![repo, sha, run, job], remote_row)?;
+    Ok(rows.next().transpose()?)
+}
+
 /// The oldest queued job of a profile, claimed by `who` (one transaction: no two runners take it).
 pub fn remote_claim(c: &Connection, profile: &str, who: &str, now: i64) -> Result<Option<RemoteJob>> {
     c.execute_batch("BEGIN IMMEDIATE")?;

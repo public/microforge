@@ -550,13 +550,23 @@ fn workers_now(forge: &Forge) -> Result<(Vec<String>, Vec<String>)> {
 /// What gone workers left: their runs marked interrupted, their claims dropped, their jobs'
 /// working directories removed; then they're forgotten. Leftovers naming no worker (from an
 /// older mf) count as gone when they're older than this server.
-fn recover(forge: &Forge, since: chrono::DateTime<chrono::Utc>) {
+fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) {
     let (alive, gone) = match workers_now(forge) {
         Ok(w) => w,
         Err(e) => return eprintln!("mf ci: recovery: reading the workers: {e:#}"),
     };
-    if let Err(e) = interrupted(forge, since, &alive) {
-        eprintln!("mf ci: marking interrupted runs: {e:#}");
+    match interrupted(forge, since, &alive) {
+        Ok((_, adopted)) => {
+            for (name, sha) in adopted {
+                let f = forge.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = adopt(&f, &name, &sha) {
+                        eprintln!("mf ci: {name}@{}: finishing an adopted run: {e:#}", &sha[..12.min(sha.len())]);
+                    }
+                });
+            }
+        }
+        Err(e) => eprintln!("mf ci: marking interrupted runs: {e:#}"),
     }
     // Jobs a gone worker had claimed: their runs are interrupted (marked above).
     match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_drop_claims_but(&c, &alive)) {
@@ -646,8 +656,9 @@ pub const INTERRUPTED: &str = "interrupted: the server stopped during this run (
 /// that passed stay passed. Only notes started before `since` (this worker's
 /// start) are marked: one started later is another live server's, should two
 /// ever share a data root. Returns how many notes it marked.
-pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String]) -> Result<usize> {
+pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String]) -> Result<(usize, Vec<(String, String)>)> {
     let mut n = 0;
+    let mut adopted = vec![];
     for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let repo = forge.repo(&name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         for sha in git::note_list(&repo, crate::forge::CI_NOTES)? {
@@ -658,6 +669,15 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             // A time this worker can't read isn't one it wrote: the note predates it.
             let before = chrono::DateTime::parse_from_rfc3339(&note.started).map_or(true, |t| t < since);
             if !owner_gone(note.worker.as_deref(), before, alive) {
+                continue;
+            }
+            // A run whose every unfinished job is a runner's, still beating (mf-7b2.24: the deploy
+            // job that restarted this server), isn't cut off: this server takes it over.
+            if adoptable(forge, &name, &note) {
+                note.worker = Some(me().to_string());
+                forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                eprintln!("mf ci: {name}@{}: run {} goes on with its runner job(s); taken over", &sha[..12.min(sha.len())], note.run);
+                adopted.push((name.clone(), sha.clone()));
                 continue;
             }
             for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
@@ -674,7 +694,77 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             n += 1;
         }
     }
-    Ok(n)
+    Ok((n, adopted))
+}
+
+/// How long after its runner's last beat a runner job may still be taken over by a restarted
+/// server: a restart takes a minute or two; the runner beats again once mf answers.
+const ADOPT_WINDOW: i64 = 600;
+
+/// Whether every unfinished job of `note`'s run is a runner job: waiting for a runner, done, or
+/// claimed by one that beat lately.
+fn adoptable(forge: &Forge, repo: &str, note: &CiNote) -> bool {
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return false };
+    let now = chrono::Utc::now().timestamp();
+    let open: Vec<&JobResult> = note.jobs.iter().filter(|j| j.status == "queued" || j.status == "running").collect();
+    !open.is_empty()
+        && open.iter().all(|j| match crate::store::remote_for(&c, repo, &note.sha, note.run as i64, &j.job) {
+            Ok(Some(r)) => r.state != "claimed" || now - r.beat.or(r.claimed_at).unwrap_or(0) <= ADOPT_WINDOW,
+            _ => false,
+        })
+}
+
+/// Finishes a run taken over after a restart (mf-7b2.24): waits for its runner jobs, records
+/// each as the run would have, then the run's verdict.
+fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
+    let repo = forge.repo(repo_name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
+    IN_FLIGHT.lock().unwrap().push((repo_name.to_string(), sha.to_string()));
+    struct Out<'a>(&'a str, &'a str);
+    impl Drop for Out<'_> {
+        fn drop(&mut self) {
+            IN_FLIGHT.lock().unwrap().retain(|k| k != &(self.0.to_string(), self.1.to_string()));
+        }
+    }
+    let _out = Out(repo_name, sha);
+    let c = crate::store::open(&forge.root.dir)?;
+    let adopted_at = chrono::Utc::now().timestamp();
+    let open: Vec<String> = note.jobs.iter().filter(|j| j.status == "queued" || j.status == "running").map(|j| j.job.clone()).collect();
+    for job in open {
+        let r = crate::store::remote_for(&c, repo_name, sha, note.run as i64, &job)?.context("its runner job is gone")?;
+        let outcome = await_remote(&c, r.id, &r.profile, Duration::from_secs(r.timeout_s.max(0) as u64), adopted_at);
+        let (status, summary) = match outcome {
+            Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
+            Ok(Outcome::Exited(code)) => ("fail", format!("exit {code}")),
+            Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", r.timeout_s)),
+            Ok(Outcome::BoxFailed(code)) => ("fail", format!("its runner reported {code}")),
+            Err(e) => ("error", format!("{e:#}")),
+        };
+        let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
+        if let Some(j) = note.jobs.iter_mut().find(|j| j.job == job) {
+            j.status = status.into();
+            j.summary = Some(summary);
+            j.duration_s = r.claimed_at.map(|t| (chrono::Utc::now().timestamp() - t).max(0) as u64);
+        }
+        forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
+    let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
+    let count = |s: &str| note.jobs.iter().filter(|j| j.status == s).count();
+    let total = note.jobs.len();
+    let (status, summary) = if count("error") > 0 {
+        ("error", format!("{} of {total} jobs errored", count("error")))
+    } else if count("pass") == total {
+        ("pass", format!("{total} job(s) passed"))
+    } else {
+        let failed: Vec<&str> = note.jobs.iter().filter(|j| j.status != "pass").map(|j| j.job.as_str()).collect();
+        ("fail", format!("not passed: {}", failed.join(", ")))
+    };
+    note.status = status.into();
+    note.summary = Some(format!("{summary} (finished after a restart)"));
+    note.duration_s = chrono::DateTime::parse_from_rfc3339(&note.started).ok().map(|t| (chrono::Utc::now().timestamp() - t.timestamp()).max(0) as u64);
+    forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    eprintln!("mf ci: {repo_name}@{}: run {} taken over after a restart: {status}", &sha[..12.min(sha.len())], note.run);
+    Ok(())
 }
 
 /// This server's name in the spool's claims: one per process.
@@ -1441,10 +1531,18 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
             created: chrono::Utc::now().timestamp(),
         },
     )?;
+    await_remote(&c, id, profile_name, timeout, 0)
+}
+
+/// Waits for runner job `id` to end (mf-chb.9): its outcome; or mf ends it when no runner takes
+/// it, its runner goes quiet, or it runs past its time. A runner's last beat counts as no
+/// earlier than `quiet_from` (a time): a run adopted after a restart (mf-7b2.24) gives its runner
+/// time to beat again.
+fn await_remote(c: &rusqlite::Connection, id: i64, profile_name: &str, timeout: Duration, quiet_from: i64) -> Result<Outcome> {
     let t0 = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 2 }).max(Duration::from_millis(200)));
-        let j = crate::store::remote_get(&c, id)?.context("its runner job vanished from mf.db")?;
+        let j = crate::store::remote_get(c, id)?.context("its runner job vanished from mf.db")?;
         let now = chrono::Utc::now().timestamp();
         match j.state.as_str() {
             "done" => {
@@ -1458,17 +1556,17 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
             }
             "queued" if t0.elapsed() > REMOTE_QUEUE_MAX => {
                 let why = format!("no runner of profile {profile_name} took it in {}h", REMOTE_QUEUE_MAX.as_secs() / 3600);
-                crate::store::remote_end(&c, id, &why)?;
+                crate::store::remote_end(c, id, &why)?;
                 bail!("{why}");
             }
             "claimed" => {
-                if now - j.beat.unwrap_or(now) > REMOTE_QUIET_MAX {
+                if now - j.beat.unwrap_or(now).max(quiet_from) > REMOTE_QUIET_MAX {
                     let why = format!("its runner ({}) stopped answering", j.claimed_by.unwrap_or_default());
-                    crate::store::remote_end(&c, id, &why)?;
+                    crate::store::remote_end(c, id, &why)?;
                     bail!("{why}");
                 }
                 if now - j.claimed_at.unwrap_or(now) > timeout.as_secs() as i64 + REMOTE_QUIET_MAX {
-                    crate::store::remote_end(&c, id, "ran past its time")?;
+                    crate::store::remote_end(c, id, "ran past its time")?;
                     return Ok(Outcome::TimedOut);
                 }
             }

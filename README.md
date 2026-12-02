@@ -306,6 +306,14 @@ commits queued now still run, in their order, and only later ones wait, so a res
 job rather than for an idle moment that a busy forge never has. A restarted server starts
 undrained, and picks the queue up. deploy/wicket/deploy.sh drains in turn before each restart.
 
+A runner's job outlives a restart of mf (mf-7b2.24): the restarted server takes over a run whose
+unfinished jobs are all runners' jobs (waiting, or claimed by a runner that beat in the last ten
+minutes), waits for them, and gives the run its verdict ("… (finished after a restart)"). So mf's
+own deploy can be a job of main's CI, after the build, though it restarts the server running it:
+`deploy.sh` run as a job (`MF_JOB` set) deploys exactly its own commit, never one older than what
+runs, and drains in turn without waiting for its own run (`mf ci drain --wait S --except
+<repo>@<commit>`).
+
 To run mf as a wicket program instead (a box, its data on a kept volume), see
 [deploy/wicket/README.md](deploy/wicket/README.md).
 

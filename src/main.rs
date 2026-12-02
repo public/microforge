@@ -440,6 +440,9 @@ enum CiCmd {
         in_turn: bool,
         #[arg(long)]
         wait: Option<u64>,
+        /// With --wait: not waiting for this run (`<repo>@<commit>`): a deploy job's own.
+        #[arg(long, requires = "wait")]
+        except: Option<String>,
     },
     /// Print a run's log (every job's, or --job <workflow>/<job>).
     Log {
@@ -811,10 +814,11 @@ fn run(cli: Cli) -> Result<i32> {
             return Ok(if passed { 0 } else { 1 });
         }
         Cmd::Ci { cmd: CiCmd::Run { branch, first } } => client()?.ci_run(&repo()?, branch, *first)?,
-        Cmd::Ci { cmd: CiCmd::Drain { off, status, in_turn, wait } } => {
+        Cmd::Ci { cmd: CiCmd::Drain { off, status, in_turn, wait, except } } => {
             let c = client()?;
             let mut v = if *status { c.ci_drain_state()? } else { c.ci_drain(!*off, *in_turn)? };
-            let busy = |v: &serde_json::Value| v["running"].as_array().is_some_and(|r| !r.is_empty()) || v["before_turn"].as_u64().unwrap_or(0) > 0;
+            let mine = |r: &serde_json::Value| except.as_deref().is_some_and(|e| e.split_once('@').is_some_and(|(repo, sha)| r["repo"] == repo && r["sha"] == sha));
+            let busy = |v: &serde_json::Value| v["running"].as_array().is_some_and(|r| r.iter().any(|x| !mine(x))) || v["before_turn"].as_u64().unwrap_or(0) > 0;
             if let Some(secs) = wait {
                 let until = std::time::Instant::now() + Duration::from_secs(*secs);
                 while busy(&v) {

@@ -429,6 +429,78 @@ fn a_warm_profile_takes_mains_jobs_and_a_branch_builds_cold() {
 }
 
 #[test]
+fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
+    // mf-7b2.24: a deploy job restarts the server that runs its CI run; the restarted server takes
+    // the run over, and the job's result lands there.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.deploy]\nrunner = true\nrepos = [\"dj\"]\nworkflows = [\"deploy\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.deploy.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    ok(&mf(&s, &owner, &["repo", "create", "dj"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/dj.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    let marker = tmp.path().join("restarted");
+    let started = tmp.path().join("started");
+    std::fs::write(
+        work.join(".mf/workflows/deploy.yml"),
+        format!("on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n    runs-on: deploy\n    steps:\n      - run: |\n          touch {}\n          while [ ! -e {} ]; do sleep 0.2; done\n          echo deployed-after-the-restart\n", started.display(), marker.display()),
+    )
+    .unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-17-deploy"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "deploy"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-17-deploy"]));
+    assert_eq!(json(&mf(&s, &owner, &["-R", "dj", "ci", "wait", "agent/mf-17-deploy", "--timeout", "60", "--json"]))["ci"]["status"], "pass");
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&mf(&s, &owner, &["-R", "dj", "merge", "agent/mf-17-deploy"]));
+    let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.deploy", "--repos", "dj", "--expires", "1d"])).trim().to_string();
+    let mut runner = Command::new(MF)
+        .args(["runner", "--profile", "deploy", "--local", "--once", "--workdir"])
+        .arg(tmp.path().join("runner"))
+        .env("MF_URL", &s.url)
+        .env("MF_TOKEN", &rtok)
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let note = |s: &Server| json(&mf(s, &owner, &["-R", "dj", "commit", &sha, "--json"]));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the deploy job never started: {}", note(&s));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // The restart, as a deploy's: the same address, a new process.
+    let url = s.url.clone();
+    drop(s);
+    let child = Command::new(MF).args(["serve", "--root"]).arg(&root).spawn().unwrap();
+    let s = Server { child, url, sandboxed: false };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
+        assert!(Instant::now() < deadline, "the server did not come back");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let n = note(&s);
+    assert_eq!(n["ci"]["status"], "running", "taken over, not marked interrupted: {n}");
+    std::fs::write(&marker, "").unwrap();
+    assert!(runner.wait().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let n = loop {
+        let n = note(&s);
+        if n["ci"]["status"] != "running" {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "the restarted server never finished the run: {n}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(n["ci"]["status"], "pass", "{n}");
+    assert!(n["ci"]["summary"].as_str().unwrap().contains("after a restart"), "{n}");
+    let log = ok(&mf(&s, &owner, &["-R", "dj", "ci", "log", &n["ci"]["run"].to_string(), "--job", "deploy/deploy"]));
+    assert!(log.contains("deployed-after-the-restart"), "{log}");
+}
+
+#[test]
 fn a_continue_on_error_job_fails_on_its_own_and_the_run_still_passes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

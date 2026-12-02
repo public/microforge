@@ -97,6 +97,21 @@ timeout_s = 1800
 memory = "2g"
 cpus = 2
 
+# mf's own deploy (mf-7b2.24): the deploy job of main's build workflow, after the build, run by
+# `mf runner --local` on home1 as the agent user (deploy/wicket/mf-runner-deploy.service), which
+# runs deploy/wicket/deploy.sh for that commit. Main only: a deploy is trusted code. The restart
+# it makes ends this server; the next one takes the run over and the job reports to it.
+[ci.profile.deploy-home1]
+runner = true
+repos = ["microforge"]
+workflows = ["build"]
+refs = ["refs/heads/main"]
+timeout_s = 9000
+
+[ci.profile.deploy-home1.env]
+PATH = "/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/agent"
+
 # wicket's Docker/gVisor suites (wk-867, mf-chb.9): jobs that need a whole machine, run by
 # `mf runner` on home1 into ci-vm (deploy/ci-vm), never in a box. Main only (Alex, 2026-12-02):
 # on a branch these jobs aren't planned at all. None of [ci.env] applies there: ci-vm's own paths.
