@@ -225,6 +225,9 @@ git config --global credential.http://127.0.0.1:8470.helper \
   job no runner takes in 6 hours, or whose runner goes quiet for 2 minutes, ends as an error. Its
   environment is only `CI=1` and the profile's own `env` (`PATH` and `HOME` required). wicket's
   Docker/gVisor suites run this way, in a VM on home1: see deploy/ci-vm.
+- **`continue-on-error: true` on a job (mf-pvx.9):** its own verdict still shows (`fail`, its
+  log, its summary), but it doesn't decide the run's: the run passes when every other job does,
+  saying which jobs it let through. For checks still being brought to green, such as new suites.
 - **A job's own output (mf-pvx.1).** Each job gets an empty directory, `$MF_OUT`, beside its
   checkout. After the job, whatever its status, mf copies out what it holds to
   `MF_ROOT/logs/<repo>/<run>-<job>.out/`: plain files and directories only (symlinks and hard

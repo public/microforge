@@ -975,15 +975,22 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     })?;
     let mut note = note_m.into_inner().unwrap();
 
-    let count = |s: &str| note.jobs.iter().filter(|j| j.status == s).count();
-    let (status, summary) = if count("error") > 0 {
-        ("error", format!("{} of {} jobs errored", count("error"), note.jobs.len()))
-    } else if count("pass") == note.jobs.len() {
-        ("pass", format!("{} job(s) passed", note.jobs.len()))
+    // A job marked continue-on-error (mf-pvx.9) keeps its own verdict but doesn't decide the run's.
+    let allowed: Vec<&str> = plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.as_str()).collect();
+    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !allowed.contains(&j.job.as_str())).collect();
+    let let_through: Vec<&str> = note.jobs.iter().filter(|j| allowed.contains(&j.job.as_str()) && j.status != "pass").map(|j| j.job.as_str()).collect();
+    let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
+    let (status, mut summary) = if count("error") > 0 {
+        ("error", format!("{} of {} jobs errored", count("error"), counted.len()))
+    } else if count("pass") == counted.len() {
+        ("pass", format!("{} job(s) passed", counted.len()))
     } else {
-        let failed: Vec<&str> = note.jobs.iter().filter(|j| j.status != "pass").map(|j| j.job.as_str()).collect();
+        let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass").map(|j| j.job.as_str()).collect();
         ("fail", format!("not passed: {}", failed.join(", ")))
     };
+    if !let_through.is_empty() {
+        summary.push_str(&format!("; not passed but continue-on-error: {}", let_through.join(", ")));
+    }
     finish(&mut note, status, summary.clone())?;
 
     // A failure on a branch already put up for review needs the owner to know
@@ -2557,7 +2564,7 @@ mod tests {
     }
 
     fn job(id: &str) -> PlannedJob {
-        PlannedJob { id: id.into(), runs_on: "default".into(), needs: vec![], env: BTreeMap::new(), timeout_minutes: None, publish: None, steps: vec![], notice: None }
+        PlannedJob { id: id.into(), runs_on: "default".into(), needs: vec![], env: BTreeMap::new(), timeout_minutes: None, continue_on_error: false, publish: None, steps: vec![], notice: None }
     }
 
     #[test]

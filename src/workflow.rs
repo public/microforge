@@ -71,6 +71,10 @@ pub struct Job {
     pub steps: Vec<Step>,
     /// Files this job publishes when it passes on main (mf-22u).
     pub publish: Option<Publish>,
+    /// Its failure shows as its own, but doesn't fail the run (mf-pvx.9): for checks still
+    /// being brought to green, such as new suites.
+    #[serde(rename = "continue-on-error", default)]
+    pub continue_on_error: bool,
 }
 
 /// `publish:` in a job (mf-22u): when the job passes in a run on the repo's main, mf publishes
@@ -144,6 +148,8 @@ pub struct PlannedJob {
     pub needs: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub timeout_minutes: Option<u64>,
+    /// See Job::continue_on_error.
+    pub continue_on_error: bool,
     pub steps: Vec<PlannedStep>,
     pub publish: Option<Publish>,
     /// What mf says at the top of the job's log: why it runs as it does (mf-spl.6).
@@ -249,6 +255,7 @@ pub fn plan(files: &[(String, String)], branch: &str) -> Result<Vec<PlannedJob>>
                 needs: needs.iter().map(|n| format!("{stem}/{n}")).collect(),
                 env,
                 timeout_minutes: j.timeout_minutes,
+                continue_on_error: j.continue_on_error,
                 publish: match &j.publish {
                     None => None,
                     Some(p) => Some(check_publish(p).with_context(|| format!("{DIR}/{stem}.yml: job {id:?}: publish"))?),

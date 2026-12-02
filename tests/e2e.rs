@@ -374,6 +374,31 @@ fn a_runner_profile_runs_on_main_through_mf_runner_and_never_on_a_branch() {
 }
 
 #[test]
+fn a_continue_on_error_job_fails_on_its_own_and_the_run_still_passes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "coe"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/coe.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  test:\n    steps:\n      - run: 'true'\n  suites:\n    continue-on-error: true\n    steps:\n      - run: exit 2\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-13-coe"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "coe"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-13-coe"]));
+    let ci = json(&mf(&s, &owner, &["-R", "coe", "ci", "wait", "agent/mf-13-coe", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let st: Vec<(&str, &str)> = ci["ci"]["jobs"].as_array().unwrap().iter().map(|j| (j["job"].as_str().unwrap(), j["status"].as_str().unwrap())).collect();
+    assert_eq!(st, [("ci/suites", "fail"), ("ci/test", "pass")]);
+    assert!(ci["ci"]["summary"].as_str().unwrap().contains("not passed but continue-on-error: ci/suites"), "{ci}");
+    // It merges: the run passed.
+    ok(&mf(&s, &owner, &["-R", "coe", "merge", "agent/mf-13-coe"]));
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
@@ -2290,10 +2315,16 @@ fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
         assert!(Instant::now() < deadline, "slow never started: {}", note());
         std::thread::sleep(Duration::from_millis(100));
     }
-    drop(s); // killed mid-job, as a restart does
-    // The job's working directory is on the data root's disk, left behind by the kill.
+    // The job's working directory is on the data root's disk (made just after "running", so
+    // wait for it: under load it can lag), and the kill leaves it behind.
     let work = root.join("work");
     let left = || std::fs::read_dir(&work).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while left() == 0 {
+        assert!(Instant::now() < deadline, "the job's directory never appeared under MF_ROOT/work");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(s); // killed mid-job, as a restart does
     assert!(left() >= 1, "the killed job's directory is under MF_ROOT/work");
 
     // Before restarting: the note still says running, and nothing would rerun it.
