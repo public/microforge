@@ -503,6 +503,39 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert_eq!((who["user"].as_str(), who["role"].as_str(), who["read_only"].as_bool()), (Some("alex"), Some("owner"), Some(true)), "{who}");
     let ask = ureq::post(&format!("{}/api/approvals", s.url)).set("Cookie", &cookie).send_json(serde_json::json!({ "action": "x" }));
     assert!(matches!(ask, Err(ureq::Error::Status(403, _))), "a session changes nothing");
+    // The CI page (mf-ys9.4): a repo's branches and their runs, to the signed-in person.
+    ok(&mf(&s, &owner, &["repo", "create", "pg"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/pg.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "echo page-log-line");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-14-page"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "page"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-14-page"]));
+    let ci = json(&mf(&s, &owner, &["-R", "pg", "ci", "wait", "agent/mf-14-page", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let agent = ureq::builder().redirects(0).build();
+    let r = agent.get(&format!("{}/ui/ci/pg/agent/mf-14-page", s.url)).call().unwrap();
+    assert_eq!((r.status(), r.header("Location")), (303, Some("/ui/signin?next=/ui/ci/pg/agent/mf-14-page")), "not signed in: to sign in, and back");
+    let page = agent.get(&format!("{}/ui/ci/pg/agent/mf-14-page", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(page.contains("/ci/branches") && page.contains("textContent"));
+    let bs: serde_json::Value = ureq::get(&format!("{}/api/repos/pg/ci/branches", s.url)).set("Cookie", &cookie).call().unwrap().into_json().unwrap();
+    assert_eq!((bs[0]["ref"].as_str(), bs[0]["status"].as_str()), (Some("refs/heads/agent/mf-14-page"), Some("pass")), "{bs}");
+    let run = bs[0]["run"].as_u64().unwrap();
+    let log = ureq::get(&format!("{}/api/repos/pg/ci/log/{run}?job=ci/ci", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(log.contains("page-log-line"), "{log}");
+    // A rerun from the page: only with the page's header.
+    let rerun = |hdr: bool| {
+        let mut q = ureq::post(&format!("{}/api/repos/pg/ci/run", s.url)).set("Cookie", &cookie);
+        if hdr {
+            q = q.set("X-MF-Page", "1");
+        }
+        q.send_json(serde_json::json!({ "ref": "agent/mf-14-page" }))
+    };
+    assert!(matches!(rerun(false), Err(ureq::Error::Status(403, _))));
+    let again: serde_json::Value = rerun(true).unwrap().into_json().unwrap();
+    assert_eq!(again["ref"], "refs/heads/agent/mf-14-page", "{again}");
     // Never for git.
     assert!(matches!(ureq::get(&format!("{}/git/rr.git/info/refs?service=git-upload-pack", s.url)).set("Cookie", &cookie).call(), Err(ureq::Error::Status(401, _))));
     // Signed out, the cookie is nothing.

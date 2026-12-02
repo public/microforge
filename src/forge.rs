@@ -657,6 +657,29 @@ impl Forge {
         Ok(crate::store::spool_waiting(&c)?.into_iter().filter(|j| crate::ci::would_run(self, j)).map(|j| (j.repo, j.sha)).collect())
     }
 
+    /// Every branch's head and its CI (mf-ys9.4): main first, then the latest started.
+    pub fn ci_branches(&self, repo_name: &str) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let spooled = self.spooled()?;
+        let mut rows: Vec<(String, String, Option<CiNote>)> =
+            git::branches(&repo)?.into_iter().map(|(r, sha)| (r, sha.clone(), self.ci_seen(repo_name, self.ci_note(&repo, &sha).ok().flatten(), &sha, &spooled))).collect();
+        let main = format!("refs/heads/{MAIN}");
+        rows.sort_by(|a, b| (b.0 == main).cmp(&(a.0 == main)).then_with(|| b.2.as_ref().map(|n| n.started.as_str()).cmp(&a.2.as_ref().map(|n| n.started.as_str()))));
+        Ok(json!(
+            rows.into_iter()
+                .map(|(r, sha, ci)| json!({
+                    "ref": r,
+                    "sha": sha,
+                    "status": ci.as_ref().map(|n| n.status.clone()),
+                    "summary": ci.as_ref().and_then(|n| n.summary.clone()),
+                    "run": ci.as_ref().map(|n| n.run),
+                    "started": ci.as_ref().map(|n| n.started.clone()),
+                    "duration_s": ci.as_ref().and_then(|n| n.duration_s),
+                }))
+                .collect::<Vec<_>>()
+        ))
+    }
+
     /// Run CI on a branch's head: a branch that never had CI (one that came in
     /// by import), or a head whose run failed for a reason outside the commit.
     /// Jobs that passed before are kept, as on any run. An agent may start it

@@ -25,6 +25,7 @@ mod setup;
 mod tls;
 mod webauthn;
 mod passkeys;
+mod web;
 mod token_api;
 mod workflow;
 

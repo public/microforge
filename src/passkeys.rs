@@ -412,7 +412,7 @@ pub fn signout(forge: &Forge, secret: Option<&str>) -> Result<Value, Error> {
     Ok(json!({ "signed_out": true }))
 }
 
-const PAGE_HEAD: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+pub(crate) const PAGE_HEAD: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>microforge</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:40em;margin:3em auto;padding:0 1em}
 pre{white-space:pre-wrap;background:#f4f4f4;padding:1em;border-radius:6px}button{font-size:1em;padding:.5em 1.2em}#out{margin-top:1em}</style>
 <script>

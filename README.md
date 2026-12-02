@@ -161,6 +161,11 @@ git config --global credential.http://127.0.0.1:8470.helper \
   Secure, SameSite=Strict) that acts as the person, read-only, for mf's pages and API but never
   git. The person's role is that of their own live tokens, checked on every request, so revoking
   their tokens ends their sessions. Changes still take a passkey approval each time.
+- **The CI page (mf-ys9.4).** `<origin>/ui/ci` lists the repos; `/ui/ci/<repo>` its branches with
+  their CI (main first, then the latest), refreshed while any runs; `/ui/ci/<repo>/<branch>` the
+  head's run, its jobs, and a log that follows a running job, with "Run CI again". A browser that
+  isn't signed in is sent to `/ui/signin` and back. `GET /api/repos/<repo>/ci/branches` is the
+  same list for a token.
 - `mf serve --tls-listen 0.0.0.0:443 --tls-cert C --tls-key K` also serves HTTPS, beside
   plain HTTP on `--listen` (then keep that on loopback). A client trusts a self-signed certificate with
   `MF_CA_FILE=<cert.pem>`; git with `http.sslCAInfo`.

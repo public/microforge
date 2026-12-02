@@ -165,6 +165,7 @@ fn handle(forge: &Forge, mut req: Request) {
         .then(|| cookie_from(&req, crate::passkeys::SESSION_COOKIE))
         .flatten()
         .and_then(|s| crate::passkeys::session_principal(forge, &s));
+    let via_session = session.is_some();
     let found = match (session, token_from(&req), forge.root.users()) {
         (Some(p), _, _) => crate::config::Lookup::Valid(p),
         (None, Some(t), Ok(users)) => users.find(&t, chrono::Utc::now()),
@@ -176,6 +177,12 @@ fn handle(forge: &Forge, mut req: Request) {
             let mut r = json_resp(401, &json!({ "error": format!("this token expired at {at}: ask for a new one") }));
             r.add_header("WWW-Authenticate", "Basic realm=\"microforge\"");
             let _ = req.respond(r);
+            return;
+        }
+        // mf's pages send a browser that isn't signed in to sign in, and back.
+        crate::config::Lookup::Unknown if path.starts_with("/ui/") && *req.method() == Method::Get => {
+            let next: String = path.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            let _ = req.respond(Response::new(303, vec![header("Location", &format!("/ui/signin?next={next}"))], Box::new(std::io::empty()), Some(0)));
             return;
         }
         crate::config::Lookup::Unknown => {
@@ -196,7 +203,11 @@ fn handle(forge: &Forge, mut req: Request) {
     if principal.read_only {
         let fetch = *req.method() == Method::Post && path.starts_with("/git/") && path.ends_with("/git-upload-pack");
         let get = matches!(req.method(), Method::Get | Method::Head) && !path.ends_with("/git-receive-pack") && !query.contains("service=git-receive-pack");
-        let reads = fetch || get;
+        // A signed-in page may rerun CI (mf-ys9.4): it changes no code. The header is one a
+        // cross-site form can't send, and the cookie is SameSite=Strict besides.
+        let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let rerun = via_session && *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"]) && req.header("X-MF-Page") == Some("1");
+        let reads = fetch || get || rerun;
         if !reads {
             let why = format!("this token is read-only: {} {path} writes", req.method());
             let _ = req.respond(error_resp(Error::Forbidden(why)));
@@ -399,6 +410,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 crate::forge::ArtifactAnswer::File(f, size) => Response::new(200, vec![header("Content-Type", "application/octet-stream")], Box::new(std::fs::File::open(f)?), Some(size)),
             }
         }
+        (Get, ["api", "repos", r, "ci", "branches"]) => json_resp(200, &forge.ci_branches(r)?),
+        (Get, ["ui", "ci", ..]) => html_resp(crate::web::ci_page()),
         (Get, ["api", "repos", r, "ci", "annotations"]) => json_resp(200, &forge.ci_annotations(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci", "summary", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
