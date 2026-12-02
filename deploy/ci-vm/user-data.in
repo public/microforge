@@ -20,4 +20,9 @@ runcmd:
   - su - ci -c 'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal'
   # wicket's box helpers are built for musl (wk-867: smoke failed to compile without it).
   - su - ci -c '~/.cargo/bin/rustup target add x86_64-unknown-linux-musl'
+  # wicket's agent image (wicket/claude-code:poc) is built per job from the checkout; its base
+  # images, pinned by digest in images/claude-code/Dockerfile, are pulled ahead to save each run
+  # the download. A Dockerfile bump just pulls the new one.
+  - docker pull rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd
+  - docker pull node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1
   - touch /var/lib/ci-vm-ready
