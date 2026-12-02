@@ -42,6 +42,11 @@ built() {
 sha=
 if [ -n "${MF_JOB:-}" ]; then
   # A deploy job of main's CI (mf-7b2.24): exactly its own commit, which its build published.
+  # Main moved on: its newer commit's own deploy job deploys that, so this one restarts nothing.
+  if [ "$main" != "$MF_SHA" ]; then
+    echo "deploy: main is at $main now, past $MF_SHA; its own deploy job deploys it" >&2
+    exit 0
+  fi
   built "$MF_SHA" || { echo "deploy: $MF_SHA's build isn't published" >&2; exit 1; }
   if [ -f "$SHARE/deployed" ] && git -C "$work" merge-base --is-ancestor "$MF_SHA" "$(cat "$SHARE/deployed")" 2>/dev/null; then
     echo "deploy: $(cat "$SHARE/deployed") is deployed already, at or past $MF_SHA; nothing to do" >&2
