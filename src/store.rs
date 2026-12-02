@@ -71,7 +71,28 @@ pub fn open(root: &Path) -> Result<Connection> {
             PRIMARY KEY (repo, package, version)
          );
          CREATE TABLE IF NOT EXISTS package_gone (rel TEXT PRIMARY KEY);
-         CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, beat INTEGER NOT NULL, serve TEXT);",
+         CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, beat INTEGER NOT NULL, serve TEXT);
+         CREATE TABLE IF NOT EXISTS remote_jobs (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile    TEXT NOT NULL,
+            repo       TEXT NOT NULL,
+            sha        TEXT NOT NULL,
+            git_ref    TEXT NOT NULL,
+            job        TEXT NOT NULL,
+            run        INTEGER NOT NULL,
+            script     TEXT NOT NULL,
+            env        TEXT NOT NULL,
+            timeout_s  INTEGER NOT NULL,
+            log        TEXT NOT NULL,
+            state      TEXT NOT NULL,
+            claimed_by TEXT,
+            claimed_at INTEGER,
+            beat       INTEGER,
+            exit_code  INTEGER,
+            timed_out  INTEGER,
+            why        TEXT,
+            created    INTEGER NOT NULL
+         );",
         )
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
@@ -331,6 +352,34 @@ mod tests {
         let mut n = numbers.into_inner().unwrap();
         n.sort();
         assert_eq!(n, (1..=60).collect::<Vec<u64>>(), "run numbers 1..60, none twice");
+    }
+
+    #[test]
+    fn a_runner_job_is_claimed_once_and_only_its_runner_reports_it() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let job = |profile: &str| RemoteJob {
+            id: 0, profile: profile.into(), repo: "r".into(), sha: "s".into(), git_ref: "refs/heads/main".into(), job: "e2e/suite".into(), run: 1,
+            script: "true".into(), env: "{}".into(), timeout_s: 60, log: "/dev/null".into(), state: "queued".into(), claimed_by: None, claimed_at: None,
+            beat: None, exit_code: None, timed_out: None, why: None, created: 1,
+        };
+        let a = remote_add(&c, &job("host")).unwrap();
+        let b = remote_add(&c, &job("host")).unwrap();
+        remote_add(&c, &job("other")).unwrap();
+        assert_eq!(remote_claim(&c, "host", "r1", 10).unwrap().unwrap().id, a, "oldest first");
+        assert_eq!(remote_claim(&c, "host", "r2", 10).unwrap().unwrap().id, b);
+        assert!(remote_claim(&c, "host", "r3", 10).unwrap().is_none(), "the other profile's job isn't host's");
+        assert!(remote_beat(&c, a, "r1", 20).unwrap());
+        assert!(!remote_beat(&c, a, "r2", 20).unwrap(), "not r2's job");
+        assert!(!remote_finish(&c, a, "r2", 0, false).unwrap());
+        assert!(remote_finish(&c, a, "r1", 3, false).unwrap());
+        assert!(!remote_finish(&c, a, "r1", 0, false).unwrap(), "once done, done");
+        let got = remote_get(&c, a).unwrap().unwrap();
+        assert_eq!((got.state.as_str(), got.exit_code, got.timed_out), ("done", Some(3), Some(false)));
+        // mf ending a job itself: the runner's late result is refused.
+        remote_end(&c, b, "its runner stopped answering").unwrap();
+        assert!(!remote_finish(&c, b, "r2", 0, false).unwrap());
+        assert_eq!(remote_get(&c, b).unwrap().unwrap().why.as_deref(), Some("its runner stopped answering"));
     }
 
     #[test]
@@ -657,6 +706,116 @@ pub fn add_column(c: &Connection, table: &str, column: &str, ty: &str) -> rusqli
 /// then the rest oldest first. How many entries moved (0: none waits for it).
 pub fn spool_first(c: &Connection, repo: &str, sha: &str, now: i64) -> Result<usize> {
     Ok(c.execute("UPDATE spool SET first_at = ?1 WHERE claimed_by IS NULL AND repo = ?2 AND sha = ?3", rusqlite::params![now, repo, sha])?)
+}
+
+/// A job for an outside runner (mf-chb.9): queued, claimed by a runner, then done.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RemoteJob {
+    pub id: i64,
+    pub profile: String,
+    pub repo: String,
+    pub sha: String,
+    pub git_ref: String,
+    pub job: String,
+    pub run: i64,
+    pub script: String,
+    /// JSON object: the job's environment.
+    pub env: String,
+    pub timeout_s: i64,
+    #[serde(skip)]
+    pub log: String,
+    pub state: String,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<i64>,
+    pub beat: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub timed_out: Option<bool>,
+    pub why: Option<String>,
+    pub created: i64,
+}
+
+const REMOTE_COLS: &str = "id, profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, claimed_by, claimed_at, beat, exit_code, timed_out, why, created";
+
+fn remote_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteJob> {
+    Ok(RemoteJob {
+        id: r.get(0)?,
+        profile: r.get(1)?,
+        repo: r.get(2)?,
+        sha: r.get(3)?,
+        git_ref: r.get(4)?,
+        job: r.get(5)?,
+        run: r.get(6)?,
+        script: r.get(7)?,
+        env: r.get(8)?,
+        timeout_s: r.get(9)?,
+        log: r.get(10)?,
+        state: r.get(11)?,
+        claimed_by: r.get(12)?,
+        claimed_at: r.get(13)?,
+        beat: r.get(14)?,
+        exit_code: r.get(15)?,
+        timed_out: r.get::<_, Option<i64>>(16)?.map(|v| v != 0),
+        why: r.get(17)?,
+        created: r.get(18)?,
+    })
+}
+
+/// Queue a job for a runner; its id.
+pub fn remote_add(c: &Connection, j: &RemoteJob) -> Result<i64> {
+    c.execute(
+        "INSERT INTO remote_jobs (profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, created)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11)",
+        rusqlite::params![j.profile, j.repo, j.sha, j.git_ref, j.job, j.run, j.script, j.env, j.timeout_s, j.log, j.created],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+pub fn remote_get(c: &Connection, id: i64) -> Result<Option<RemoteJob>> {
+    let mut st = c.prepare(&format!("SELECT {REMOTE_COLS} FROM remote_jobs WHERE id = ?1"))?;
+    let mut rows = st.query_map([id], remote_row)?;
+    Ok(rows.next().transpose()?)
+}
+
+/// The oldest queued job of a profile, claimed by `who` (one transaction: no two runners take it).
+pub fn remote_claim(c: &Connection, profile: &str, who: &str, now: i64) -> Result<Option<RemoteJob>> {
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let r = (|| -> Result<Option<RemoteJob>> {
+        let id: Option<i64> = c
+            .query_row("SELECT id FROM remote_jobs WHERE profile = ?1 AND state = 'queued' ORDER BY id LIMIT 1", [profile], |r| r.get(0))
+            .ok();
+        let Some(id) = id else { return Ok(None) };
+        c.execute("UPDATE remote_jobs SET state = 'claimed', claimed_by = ?1, claimed_at = ?2, beat = ?2 WHERE id = ?3", rusqlite::params![who, now, id])?;
+        remote_get(c, id)
+    })();
+    match r {
+        Ok(v) => {
+            c.execute_batch("COMMIT")?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// A runner's heartbeat on its claimed job; false if the job isn't its, or isn't running.
+pub fn remote_beat(c: &Connection, id: i64, who: &str, now: i64) -> Result<bool> {
+    Ok(c.execute("UPDATE remote_jobs SET beat = ?1 WHERE id = ?2 AND claimed_by = ?3 AND state = 'claimed'", rusqlite::params![now, id, who])? == 1)
+}
+
+/// A runner's result; false if the job isn't its, or is already done (ended by mf, say).
+pub fn remote_finish(c: &Connection, id: i64, who: &str, exit_code: i64, timed_out: bool) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE remote_jobs SET state = 'done', exit_code = ?1, timed_out = ?2 WHERE id = ?3 AND claimed_by = ?4 AND state = 'claimed'",
+        rusqlite::params![exit_code, timed_out as i64, id, who],
+    )? == 1)
+}
+
+/// mf ends a job itself (no runner took it, its runner went quiet, or it ran out of time).
+pub fn remote_end(c: &Connection, id: i64, why: &str) -> Result<()> {
+    c.execute("UPDATE remote_jobs SET state = 'done', why = ?1 WHERE id = ?2 AND state != 'done'", rusqlite::params![why, id])?;
+    Ok(())
 }
 
 /// A package version kept from retention (mf-gah.7): who pinned it and when.

@@ -103,6 +103,12 @@ struct ProfileConfig {
     env: BTreeMap<String, String>,
     /// Before each job, a fetch box downloads the crates its lockfiles name ([ci.spawn.fetch]).
     fetch: Option<bool>,
+    /// Jobs run by an outside runner (`mf runner`, mf-chb.9), not in this server's sandbox.
+    runner: Option<bool>,
+    /// For a runner profile: the repos, workflow files (stems) and refs it serves.
+    repos: Option<Vec<String>>,
+    workflows: Option<Vec<String>>,
+    refs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +157,16 @@ pub struct Profile {
     pub boxed: BoxSpec,
     /// A fetch box first ([ci.spawn.fetch], mf-wgx.10).
     pub fetch: bool,
+    /// Run by an outside runner, and what it serves (mf-chb.9).
+    pub runner: Option<RunnerScope>,
+}
+
+/// What a runner profile serves: jobs of these repos, from these workflow files, on these refs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunnerScope {
+    pub repos: Vec<String>,
+    pub workflows: Vec<String>,
+    pub refs: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -281,6 +297,7 @@ impl Settings {
             env,
             boxed: boxspec,
             fetch: false,
+            runner: None,
         };
         let mut profiles = BTreeMap::new();
         for (name, pc) in cfg.profile {
@@ -294,6 +311,8 @@ impl Settings {
             if let Some(t) = pc.timeout_s {
                 p.timeout = Duration::from_secs(t);
             }
+            let pc_env = pc.env.clone();
+            let has_box_keys = !pc.ro_binds.is_empty() || !pc.overlays.is_empty() || pc.image.is_some() || pc.memory.is_some() || pc.cpus.is_some() || pc.fetch.is_some();
             p.ro_binds.extend(binds(&pc.ro_binds).with_context(|| format!("profile {name}"))?);
             p.overlays.extend(binds(&pc.overlays).with_context(|| format!("profile {name}"))?);
             p.env.extend(pc.env);
@@ -305,6 +324,39 @@ impl Settings {
                     bail!("mf.toml: [ci.profile.{name}] fetch = true needs sandbox = \"spawn\" and a [ci.spawn.fetch]");
                 }
                 p.fetch = true;
+            }
+            match pc.runner {
+                Some(true) => {
+                    let need_list = |v: Option<Vec<String>>, key: &str| -> Result<Vec<String>> {
+                        match v {
+                            Some(l) if !l.is_empty() => Ok(l),
+                            _ => bail!("mf.toml: [ci.profile.{name}] runner = true needs {key} = [...]: what it serves"),
+                        }
+                    };
+                    let refs = need_list(pc.refs, "refs")?;
+                    if refs.iter().any(|r| !r.starts_with("refs/")) {
+                        bail!("mf.toml: [ci.profile.{name}] refs are full ref names, like refs/heads/main");
+                    }
+                    p.runner = Some(RunnerScope { repos: need_list(pc.repos, "repos")?, workflows: need_list(pc.workflows, "workflows")?, refs });
+                    // Its jobs run on another machine: none of [ci]'s environment or paths (they
+                    // describe this server's sandbox), only CI=1 and what the profile says.
+                    if has_box_keys {
+                        bail!("mf.toml: [ci.profile.{name}] a runner profile takes no ro_binds, overlays, image, memory, cpus or fetch: its runner's machine has its own");
+                    }
+                    p.ro_binds.clear();
+                    p.overlays.clear();
+                    p.env = BTreeMap::from([("CI".to_string(), "1".to_string())]);
+                    p.env.extend(pc_env.clone());
+                    for k in ["PATH", "HOME"] {
+                        if !p.env.contains_key(k) {
+                            bail!("mf.toml: [ci.profile.{name}] a runner profile's env needs {k}: its runner's machine's own");
+                        }
+                    }
+                }
+                _ if pc.repos.is_some() || pc.workflows.is_some() || pc.refs.is_some() => {
+                    bail!("mf.toml: [ci.profile.{name}] repos, workflows and refs are only for runner = true");
+                }
+                _ => {}
             }
             profiles.insert(name, p);
         }
@@ -730,6 +782,30 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     if let Some(j) = plan.iter().find(|j| !settings.profiles.contains_key(&j.runs_on)) {
         return fail_early(&mut note, format!("job {}: runs-on {:?} is not a runner profile on this server", j.id, j.runs_on));
     }
+    // Runner profiles (mf-chb.9) serve only their repos, workflow files and refs. A job on a ref
+    // its profile doesn't serve doesn't run here (main-only suites on a branch); one in a repo or
+    // workflow file it doesn't serve is an error.
+    let mut dropped = vec![];
+    for j in &plan {
+        if let Some(scope) = &settings.profiles[&j.runs_on].runner {
+            let stem = j.id.split('/').next().unwrap_or("");
+            if !scope.repos.iter().any(|r| r == &job.repo) || !scope.workflows.iter().any(|w| w == stem) {
+                return fail_early(&mut note, format!("job {}: runs-on {:?} serves only repos {:?} and workflows {:?}", j.id, j.runs_on, scope.repos, scope.workflows));
+            }
+            if !scope.refs.iter().any(|r| r == &job.git_ref) {
+                dropped.push(j.id.clone());
+            }
+        }
+    }
+    if !dropped.is_empty() {
+        plan.retain(|j| !dropped.contains(&j.id));
+        if let Some(j) = plan.iter().find(|j| j.needs.iter().any(|n| dropped.contains(n))) {
+            return fail_early(&mut note, format!("job {} needs a job that runs only on its runner's refs, not {}", j.id, job.git_ref));
+        }
+        if plan.is_empty() {
+            return fail_early(&mut note, format!("every job here runs only on refs its runner serves, not {}", job.git_ref));
+        }
+    }
 
     // The planned jobs in order, those that passed before kept as they were;
     // then any other job that passed before (one a branch ran, main doesn't).
@@ -799,8 +875,9 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                     let (note_m, settings, logs, repo, main, work_dir) = (&note_m, &settings, &logs, &repo, &main, &work_dir);
                     let write_m = &write_m;
                     sc.spawn(move || {
-                        let _permit = permits().take();
                         let profile = &settings.profiles[&pj.runs_on];
+                        // A runner's job (mf-chb.9) runs elsewhere: it takes none of this server's slots.
+                        let _permit = profile.runner.is_none().then(|| permits().take());
                         let timeout = match pj.timeout_minutes {
                             Some(m) => profile.timeout.min(Duration::from_secs(m * 60)),
                             None => profile.timeout,
@@ -816,7 +893,11 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         let attempt = note_m.lock().unwrap().jobs[i].attempt.unwrap_or(1);
                         let may_publish = job.git_ref == MAIN && main.as_deref().is_some_and(|m| m == job.sha || git::is_ancestor(repo, &job.sha, m).unwrap_or(false));
                         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir };
-                        let (status, summary) = match execute(&ctx, pj, &log, &settings.sandbox, profile, timeout) {
+                        let outcome = match &profile.runner {
+                            Some(_) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
+                            None => execute(&ctx, pj, &log, &settings.sandbox, profile, timeout),
+                        };
+                        let (status, summary) = match outcome {
                             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
                             Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
                             Ok(Outcome::BoxFailed(-1)) => {
@@ -827,7 +908,10 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                             }
                             Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
                             Err(e) => {
-                                std::fs::write(&log, format!("microforge: {e:#}\n")).ok();
+                                // After whatever the job (or its runner) already logged.
+                                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+                                    let _ = std::io::Write::write_all(&mut f, format!("microforge: {e:#}\n").as_bytes());
+                                }
                                 ("error", format!("{e:#}"))
                             }
                         };
@@ -1243,6 +1327,92 @@ pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::forge::Step
         .collect()
 }
 
+/// The longest a runner's job may wait for a runner to take it, and how long a runner may go
+/// without a heartbeat before mf takes it for gone (mf-chb.9).
+const REMOTE_QUEUE_MAX: Duration = Duration::from_secs(6 * 3600);
+const REMOTE_QUIET_MAX: i64 = 120;
+
+/// A job for an outside runner (`mf runner`, mf-chb.9): queued in mf.db for a runner of its
+/// profile, which streams its log here, sends its $MF_OUT and reports its exit. mf ends it itself
+/// if no runner takes it in REMOTE_QUEUE_MAX, its runner goes quiet, or it runs past its time.
+fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name: &str, profile: &Profile, timeout: Duration) -> Result<Outcome> {
+    if job.publish.is_some() && ctx.may_publish {
+        bail!("publish: a runner's job can't publish (yet): its files would come from outside mf's sandbox");
+    }
+    let mut env = profile.env.clone();
+    env.insert("MF_SHA".into(), ctx.sha.into());
+    env.insert("MF_REF".into(), ctx.git_ref.into());
+    env.insert("MF_JOB".into(), job.id.clone());
+    if let Some(m) = ctx.main {
+        env.insert("MF_BASE".into(), m.into());
+    }
+    let mut log = std::fs::File::create(log_path)?;
+    if let Some(n) = &job.notice {
+        std::io::Write::write_all(&mut log, format!("{n}\n").as_bytes())?;
+    }
+    std::io::Write::write_all(&mut log, format!("microforge: waiting for a runner of profile {profile_name}\n").as_bytes())?;
+    drop(log);
+    let c = crate::store::open(&ctx.forge.root.dir)?;
+    let id = crate::store::remote_add(
+        &c,
+        &crate::store::RemoteJob {
+            id: 0,
+            profile: profile_name.into(),
+            repo: ctx.repo_name.into(),
+            sha: ctx.sha.into(),
+            git_ref: ctx.git_ref.into(),
+            job: job.id.clone(),
+            run: ctx.run as i64,
+            script: workflow::script(job),
+            env: serde_json::to_string(&env)?,
+            timeout_s: timeout.as_secs() as i64,
+            log: log_path.display().to_string(),
+            state: "queued".into(),
+            claimed_by: None,
+            claimed_at: None,
+            beat: None,
+            exit_code: None,
+            timed_out: None,
+            why: None,
+            created: chrono::Utc::now().timestamp(),
+        },
+    )?;
+    let t0 = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 2 }).max(Duration::from_millis(200)));
+        let j = crate::store::remote_get(&c, id)?.context("its runner job vanished from mf.db")?;
+        let now = chrono::Utc::now().timestamp();
+        match j.state.as_str() {
+            "done" => {
+                if let Some(why) = j.why {
+                    bail!("{why}");
+                }
+                return Ok(match j.timed_out {
+                    Some(true) => Outcome::TimedOut,
+                    _ => Outcome::Exited(j.exit_code.unwrap_or(-1) as i32),
+                });
+            }
+            "queued" if t0.elapsed() > REMOTE_QUEUE_MAX => {
+                let why = format!("no runner of profile {profile_name} took it in {}h", REMOTE_QUEUE_MAX.as_secs() / 3600);
+                crate::store::remote_end(&c, id, &why)?;
+                bail!("{why}");
+            }
+            "claimed" => {
+                if now - j.beat.unwrap_or(now) > REMOTE_QUIET_MAX {
+                    let why = format!("its runner ({}) stopped answering", j.claimed_by.unwrap_or_default());
+                    crate::store::remote_end(&c, id, &why)?;
+                    bail!("{why}");
+                }
+                if now - j.claimed_at.unwrap_or(now) > timeout.as_secs() as i64 + REMOTE_QUIET_MAX {
+                    crate::store::remote_end(&c, id, "ran past its time")?;
+                    return Ok(Outcome::TimedOut);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Where mf records main as it was before a commit was merged onto it (mf-spl.6).
 pub fn base_ref(sha: &str) -> String {
     format!("refs/mf/base/{sha}")
@@ -1381,7 +1551,7 @@ pub fn out_dir(log_path: &Path) -> PathBuf {
 }
 
 /// Say in the job's log what came of its $MF_OUT.
-fn log_out(log_path: &Path, kept: Result<OutKept>) {
+pub(crate) fn log_out(log_path: &Path, kept: Result<OutKept>) {
     let line = match kept {
         Ok(k) => k.say(),
         Err(e) => Some(format!("microforge: $MF_OUT: kept nothing: {e:#}")),
@@ -2255,6 +2425,27 @@ mod tests {
         assert!(o.status.success() && out.contains("new-2.0.crate") && out.contains("old-1.0.crate") && out.contains('i'), "{out}{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(std::fs::read_to_string(seed.join("cache/reg/old-1.0.crate")).unwrap(), "old", "the image's cache is untouched");
         assert!(!seed.join("cache/reg/new-2.0.crate").exists(), "nothing written into the image's cache");
+    }
+
+    #[test]
+    fn a_runner_profile_names_what_it_serves() {
+        let host = "[profile.host]\nrunner = true\nrepos = [\"wicket\"]\nworkflows = [\"e2e\"]\nrefs = [\"refs/heads/main\"]\n";
+        let e = parse(host).unwrap_err().to_string();
+        assert!(e.contains("env needs PATH"), "{e}");
+        let ok = parse(&format!("[env]\nCARGO_HOME = \"/workspace/.cargo\"\n{host}[profile.host.env]\nPATH = \"/home/ci/bin:/usr/bin\"\nHOME = \"/home/ci\"\n")).unwrap();
+        assert_eq!(ok.profiles["host"].env.get("CARGO_HOME"), None, "none of [ci.env]");
+        assert_eq!(ok.profiles["host"].env.get("CI").map(String::as_str), Some("1"));
+        assert_eq!(ok.profiles["host"].env.get("HOME").map(String::as_str), Some("/home/ci"));
+        assert_eq!(ok.profiles["host"].runner, Some(RunnerScope { repos: vec!["wicket".into()], workflows: vec!["e2e".into()], refs: vec!["refs/heads/main".into()] }));
+        assert_eq!(ok.profiles["default"].runner, None);
+        let e = parse(&format!("{host}ro_binds = [\"/x\"]\n")).unwrap_err().to_string();
+        assert!(e.contains("takes no ro_binds"), "{e}");
+        let e = parse("[profile.host]\nrunner = true\nrepos = [\"wicket\"]\nworkflows = [\"e2e\"]\n").unwrap_err().to_string();
+        assert!(e.contains("refs"), "{e}");
+        let e = parse("[profile.host]\nrunner = true\nrepos = [\"wicket\"]\nworkflows = [\"e2e\"]\nrefs = [\"main\"]\n").unwrap_err().to_string();
+        assert!(e.contains("full ref names"), "{e}");
+        let e = parse("[profile.box]\nrepos = [\"wicket\"]\n").unwrap_err().to_string();
+        assert!(e.contains("only for runner = true"), "{e}");
     }
 
     #[test]

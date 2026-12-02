@@ -13,6 +13,8 @@ mod notify;
 mod packages;
 mod release;
 mod retention;
+mod runner;
+mod runner_api;
 mod repoconf;
 mod s3;
 mod serve_lock;
@@ -210,6 +212,32 @@ enum Cmd {
     },
     /// Which person and role your token acts as.
     Whoami,
+    /// Run a runner profile's jobs outside mf's sandbox (mf-chb.9): over ssh on another machine
+    /// (--ssh user@host), or in a directory here (--local). Needs a runner token: an agent token
+    /// named runner.<profile>, limited to the profile's repos.
+    Runner {
+        /// The runner profile ([ci.profile.<name>] runner = true).
+        #[arg(long)]
+        profile: String,
+        /// Run jobs on this machine over ssh (user@host).
+        #[arg(long, conflicts_with = "local")]
+        ssh: Option<String>,
+        #[arg(long, default_value_t = 22)]
+        ssh_port: u16,
+        #[arg(long)]
+        ssh_key: Option<PathBuf>,
+        #[arg(long)]
+        known_hosts: Option<PathBuf>,
+        /// Run jobs in a directory here instead.
+        #[arg(long)]
+        local: bool,
+        /// Where jobs are staged here (each in its own directory, removed after).
+        #[arg(long)]
+        workdir: PathBuf,
+        /// Take one job (or none), then stop.
+        #[arg(long)]
+        once: bool,
+    },
     /// Ready this clone for an agent session (mf-tj0.3): git's credential helper, Beads' config,
     /// Claude Code hooks that run mf prime (and BEADS_ACTOR for an agent token), the microforge
     /// skill. Idempotent.
@@ -788,6 +816,14 @@ fn run(cli: Cli) -> Result<i32> {
             // This clone's repo (or -R's) unless --all: in a clone, its own queue.
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };
             client()?.queue(one.as_deref(), *by_state)?
+        }
+        Cmd::Runner { profile, ssh, ssh_port, ssh_key, known_hosts, local, workdir, once } => {
+            let exec = match (ssh, local) {
+                (Some(t), false) => runner::Exec::Ssh { target: t.clone(), port: *ssh_port, key: ssh_key.clone(), known_hosts: known_hosts.clone() },
+                (None, true) => runner::Exec::Local,
+                _ => bail!("say where jobs run: --ssh user@host, or --local"),
+            };
+            runner::Runner { client: client()?, profile: profile.clone(), exec, workdir: workdir.clone(), once: *once }.run()?;
         }
         Cmd::Setup { check, remove } => {
             let mode = if *remove { setup::Mode::Remove } else if *check { setup::Mode::Check } else { setup::Mode::Apply };

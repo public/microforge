@@ -67,6 +67,12 @@ impl Principal {
         self.repos.as_ref().is_none_or(|r| r.iter().any(|x| x == repo))
     }
 
+    /// The runner profile a runner token serves (mf-chb.9): an agent named `runner.<profile>`.
+    /// Such a token may only use the runner API for that profile and fetch its repos.
+    pub fn runner_profile(&self) -> Option<&str> {
+        self.agent.as_deref().and_then(|a| a.strip_prefix("runner.")).filter(|p| !p.is_empty())
+    }
+
     /// Who acted: the agent's name for a named agent token, else the person.
     pub fn actor(&self) -> String {
         self.agent.clone().unwrap_or_else(|| self.user.clone())

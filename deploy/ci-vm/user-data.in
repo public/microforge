@@ -1,0 +1,21 @@
+#cloud-config
+# ci-vm's provisioning (wk-867): a user `ci` with passwordless sudo, Docker with gVisor's runsc,
+# and Rust. setup.sh replaces @SSH_PUBKEY@ with the runner's ssh public key.
+hostname: ci-vm
+users:
+  - name: ci
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    groups: [docker]
+    ssh_authorized_keys: ["@SSH_PUBKEY@"]
+ssh_pwauth: false
+package_update: true
+packages: [docker.io, docker-buildx, git, curl, jq, ca-certificates, gnupg, build-essential, pkg-config, libssl-dev, unzip]
+runcmd:
+  - curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+  - echo "deb [arch=amd64 signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" > /etc/apt/sources.list.d/gvisor.list
+  - apt-get update && apt-get install -y runsc
+  - runsc install && systemctl restart docker
+  - usermod -aG docker ci
+  - su - ci -c 'curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal'
+  - touch /var/lib/ci-vm-ready

@@ -1,0 +1,18 @@
+[Unit]
+Description=ci-vm: the VM wicket's Docker/gVisor CI suites run in (wk-867); 8 GB, 4 vCPU; network by passt (internet out, home1's loopback hidden, ssh in on 127.0.0.1:2223)
+
+[Service]
+User=ci-vm
+Group=ci-vm
+WorkingDirectory=/var/lib/ci-vm
+ExecStart=/usr/bin/qemu-system-x86_64 -name ci-vm -enable-kvm -cpu host -m 8G -smp 4 \
+  -drive file=/var/lib/ci-vm/disk.qcow2,if=virtio,format=qcow2 \
+  -drive file=/var/lib/ci-vm/seed.iso,if=virtio,format=raw,readonly=on \
+  -netdev passt,id=n0,param=--no-map-gw,param=--dns,param=192.168.68.1,param=-t,param=127.0.0.1/2223:22,param=-u,param=none \
+  -device virtio-net-pci,netdev=n0 \
+  -display none -serial file:/var/lib/ci-vm/console.log -monitor none
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

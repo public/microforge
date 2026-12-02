@@ -1,0 +1,14 @@
+[Unit]
+Description=mf runner: wicket-host jobs (wicket's Docker/gVisor suites), run in ci-vm over ssh (wk-867)
+After=network-online.target
+
+[Service]
+Environment=MF_URL=https://home1.local:20000
+Environment=MF_CA_FILE=%h/.config/microforge/mf-cert.pem
+Environment=MF_TOKEN_FILE=%h/.config/microforge/runner-wicket-host-token
+ExecStart=%h/.local/bin/mf runner --profile wicket-host --ssh ci@127.0.0.1 --ssh-port 2223 --ssh-key %h/.ssh/ci-vm_ed25519 --known-hosts %h/.ssh/known_hosts_ci_vm --workdir %h/work/mf-runner
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -311,6 +311,69 @@ fn a_failed_job_names_its_failed_step_and_the_steps_after_it_are_skipped() {
 }
 
 #[test]
+fn a_runner_profile_runs_on_main_through_mf_runner_and_never_on_a_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.host]\nrunner = true\nrepos = [\"rr\"]\nworkflows = [\"e2e\"]\nrefs = [\"refs/heads/main\"]\n[profile.host.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    ok(&mf(&s, &owner, &["repo", "create", "rr"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/rr.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    std::fs::write(work.join(".mf/workflows/e2e.yml"), "jobs:\n  suite:\n    runs-on: host\n    steps:\n      - run: |\n          echo suite-ran-on-the-runner\n          echo '# runner suite: all good' > \"$MF_OUT/summary.md\"\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-12-runner"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "runner"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-12-runner"]));
+    // On a branch the runner's job isn't planned at all: the branch passes on its other jobs.
+    let br = json(&mf(&s, &owner, &["-R", "rr", "ci", "wait", "agent/mf-12-runner", "--timeout", "60", "--json"]));
+    assert_eq!(br["ci"]["status"], "pass", "{br}");
+    let jobs: Vec<&str> = br["ci"]["jobs"].as_array().unwrap().iter().map(|j| j["job"].as_str().unwrap()).collect();
+    assert_eq!(jobs, ["ci/ci"], "{br}");
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&mf(&s, &owner, &["-R", "rr", "merge", "agent/mf-12-runner"]));
+    // A runner token: its profile's jobs, its repo, nothing else.
+    let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.host", "--repos", "rr", "--expires", "1d"])).trim().to_string();
+    refused_says(&mf(&s, &rtok, &["-R", "rr", "queue"]), "only runs its profile's jobs");
+    // On main it waits for a runner; mf runner --local takes it, runs it, reports it.
+    let note = |sha: &str| json(&mf(&s, &owner, &["-R", "rr", "commit", sha, "--json"]));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while note(&sha)["ci"]["jobs"].as_array().map_or(true, |j| !j.iter().any(|x| x["job"] == "e2e/suite" && x["status"] == "running")) {
+        assert!(Instant::now() < deadline, "main's runner job never queued: {}", note(&sha));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let staged = tmp.path().join("runner");
+    let r = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(&staged).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("exit 0"), "{}", String::from_utf8_lossy(&r.stderr));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let main_ci = loop {
+        let n = note(&sha);
+        if n["ci"]["ref"] == "refs/heads/main" && !matches!(n["ci"]["status"].as_str(), Some("running" | "queued")) {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "main's run never finished: {n}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(main_ci["ci"]["status"], "pass", "{main_ci}");
+    let suite = main_ci["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == "e2e/suite").unwrap().clone();
+    assert_eq!(suite["summary"], "runner suite: all good", "{suite}");
+    let run = main_ci["ci"]["run"].as_u64().unwrap();
+    let log = ok(&mf(&s, &owner, &["-R", "rr", "ci", "log", &run.to_string(), "--job", "e2e/suite"]));
+    assert!(log.contains("waiting for a runner of profile host") && log.contains("suite-ran-on-the-runner") && log.contains("$MF_OUT: kept 1 file(s)"), "{log}");
+    // Its staging directory is gone, and nothing is left for a runner to take.
+    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 0);
+    let none = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(&staged).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
+    assert!(none.status.success() && !String::from_utf8_lossy(&none.stderr).contains("job "), "{}", String::from_utf8_lossy(&none.stderr));
+    // A token of another profile, or none, can't claim.
+    let other = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.other", "--repos", "rr", "--expires", "1d"])).trim().to_string();
+    let c = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(&staged).env("MF_URL", &s.url).env("MF_TOKEN", &other).output().unwrap();
+    assert!(!c.status.success() && String::from_utf8_lossy(&c.stderr).contains("not host"), "{}", String::from_utf8_lossy(&c.stderr));
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

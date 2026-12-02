@@ -1,0 +1,8 @@
+#!/bin/sh
+# ci-vm's nightly reset (wk-867): back to its golden image (Ubuntu + Docker + runsc + Rust, as
+# provisioned on 2026-12-02), so nothing a CI run left behind lasts past a night.
+set -eu
+systemctl stop ci-vm
+runuser -u ci-vm -- rm -f /var/lib/ci-vm/disk.qcow2
+runuser -u ci-vm -- qemu-img create -q -f qcow2 -F qcow2 -b /var/lib/ci-vm/golden.qcow2 /var/lib/ci-vm/disk.qcow2 60G
+systemctl start ci-vm

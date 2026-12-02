@@ -97,6 +97,20 @@ timeout_s = 1800
 memory = "2g"
 cpus = 2
 
+# wicket's Docker/gVisor suites (wk-867, mf-chb.9): jobs that need a whole machine, run by
+# `mf runner` on home1 into ci-vm (deploy/ci-vm), never in a box. Main only (Alex, 2026-12-02):
+# on a branch these jobs aren't planned at all. None of [ci.env] applies there: ci-vm's own paths.
+[ci.profile.wicket-host]
+runner = true
+repos = ["wicket"]
+workflows = ["e2e"]
+refs = ["refs/heads/main"]
+timeout_s = 7200
+
+[ci.profile.wicket-host.env]
+PATH = "/home/ci/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/ci"
+
 # CI-signed releases (mf-22u): a job on main with `publish: sign:` has its files signed with this
 # key (the vault secret mf.yaml mounts) in wicket's release format; wicket trusts its public half,
 # key id f61351c279efc4b6, as a CI key for environment mf-ci and repo wicket.

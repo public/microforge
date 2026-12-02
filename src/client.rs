@@ -64,8 +64,18 @@ impl Client {
         Ok(self.call("GET", path, None)?.into_json()?)
     }
 
-    fn post(&self, path: &str, body: Value) -> Result<Value> {
+    pub(crate) fn post(&self, path: &str, body: Value) -> Result<Value> {
         Ok(self.call("POST", path, Some(body))?.into_json()?)
+    }
+
+    /// A raw body (a log chunk, a tarball) to `path`, with this client's token: its JSON answer.
+    pub(crate) fn send_raw(&self, method: &str, path: &str, body: impl std::io::Read) -> Result<Value> {
+        let req = agent(&self.url).request(method, &format!("{}{path}", self.url.trim_end_matches('/'))).set_auth(self.token.as_deref()).timeout(Duration::from_secs(600));
+        match req.send(body) {
+            Ok(r) => Ok(r.into_json()?),
+            Err(ureq::Error::Status(status, r)) => Err(ApiError { status, body: r.into_json().unwrap_or(Value::Null) }.into()),
+            Err(e) => Err(e).with_context(|| format!("talking to {}", self.url)),
+        }
     }
 
     fn print(&self, v: &Value, human: impl FnOnce(&Value) -> String) {

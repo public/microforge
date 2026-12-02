@@ -215,6 +215,16 @@ git config --global credential.http://127.0.0.1:8470.helper \
   what a job builds or signs takes effect from the next merge, never its own. A publishing job
   main didn't have before publishes nothing that time, and nor does a commit merged before mf
   kept that record (except a repo's first).
+- **Runner profiles (mf-chb.9): jobs that need a whole machine.** A profile with `runner = true`
+  (and the `repos`, `workflows` and `refs` it serves) isn't run in mf's sandbox: its jobs wait in
+  mf.db for an outside runner, `mf runner --profile <name> --ssh user@host` (or `--local`), which
+  needs a runner token: an agent token named `runner.<profile>`, which may only take that profile's
+  jobs and fetch its repos. The runner clones the commit where it runs (the job's machine holds no
+  token), runs the job there, streams its log to mf, sends `$MF_OUT` and reports its exit; mf
+  writes the verdict as for any job. On a ref the profile doesn't serve the job isn't planned; a
+  job no runner takes in 6 hours, or whose runner goes quiet for 2 minutes, ends as an error. Its
+  environment is only `CI=1` and the profile's own `env` (`PATH` and `HOME` required). wicket's
+  Docker/gVisor suites run this way, in a VM on home1: see deploy/ci-vm.
 - **A job's own output (mf-pvx.1).** Each job gets an empty directory, `$MF_OUT`, beside its
   checkout. After the job, whatever its status, mf copies out what it holds to
   `MF_ROOT/logs/<repo>/<run>-<job>.out/`: plain files and directories only (symlinks and hard

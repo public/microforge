@@ -178,6 +178,19 @@ fn handle(forge: &Forge, mut req: Request) {
         }
     }
 
+    // A runner token (mf-chb.9) runs its profile's jobs and nothing else: the runner API, git
+    // fetches of the repos it may use, and whoami.
+    if principal.runner_profile().is_some() {
+        let fetch = path.starts_with("/git/")
+            && ((*req.method() == Method::Get && path.ends_with("/info/refs") && query.contains("service=git-upload-pack"))
+                || (*req.method() == Method::Post && path.ends_with("/git-upload-pack")));
+        if !(fetch || path.starts_with("/api/ci/runner/") || path == "/api/whoami") {
+            let why = format!("a runner token only runs its profile's jobs: not {} {path}", req.method());
+            let _ = req.respond(error_resp(Error::Forbidden(why)));
+            return;
+        }
+    }
+
     if let Some(rest) = path.strip_prefix("/git/") {
         // A reader fetches; it never pushes.
         match git_cgi(forge, &principal, &mut req, rest, &query) {
@@ -192,6 +205,16 @@ fn handle(forge: &Forge, mut req: Request) {
     }
 
     let method = req.method().clone();
+    // A runner's log and $MF_OUT stream in (mf-chb.9).
+    if let ["api", "ci", "runner", "jobs", id, what @ ("log" | "out")] = path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice() {
+        let resp = match (id.parse::<i64>(), *what, &method) {
+            (Ok(id), "log", Method::Post) => crate::runner_api::log(forge, &principal, id, req.as_reader()),
+            (Ok(id), "out", Method::Put) => crate::runner_api::out(forge, &principal, id, req.as_reader()),
+            _ => Err(Error::NotFound(format!("no route {method} {path}"))),
+        };
+        let _ = req.respond(resp.map(|v| json_resp(200, &v)).unwrap_or_else(error_resp));
+        return;
+    }
     // Package files stream: uploads to disk, downloads from it.
     let segs: Vec<String> = path.trim_matches('/').split('/').map(str::to_string).collect();
     if let ["api", "repos", r, "packages", pkg, ver, file] = segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -243,6 +266,9 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
     use Method::*;
     Ok(match (method, segs.as_slice()) {
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
+        (Post, ["api", "ci", "runner", "claim"]) => json_resp(200, &crate::runner_api::claim(forge, p, body)?),
+        (Post, ["api", "ci", "runner", "jobs", id, "beat"]) => json_resp(200, &crate::runner_api::beat(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?)?),
+        (Post, ["api", "ci", "runner", "jobs", id, "done"]) => json_resp(200, &crate::runner_api::done(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?, body)?),
         (Post, ["api", "repos", r, "merge-queue"]) => {
             let refs: Vec<String> = body.get("refs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             if refs.is_empty() {

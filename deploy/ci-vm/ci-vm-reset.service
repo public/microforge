@@ -1,0 +1,6 @@
+[Unit]
+Description=Reset ci-vm to its golden image (wk-867)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ci-vm-reset
