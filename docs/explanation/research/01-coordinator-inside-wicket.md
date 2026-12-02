@@ -114,12 +114,17 @@ Nothing pushes a descendant's request to its parent (inferred from the code, not
 2. wk-f8dym, standing link grants per zone pair, so each new sub-agent's link to mf doesn't need Alex.
 3. Optional: notify a parent agent when a descendant asks for something it could decide.
 
-## Decisions for Alex
+## Decisions (Alex, 2026-12-02)
 
-1. **Should the coordinator merge to main on green CI without Alex,** for branches that don't touch
-   human-only paths? (This note assumes yes; it is how the loop runs today.)
-2. **Which wider wicket rights should the coordinator hold** to grant on: prefix reach, git push
-   windows, a capacity grant (how much)?
-3. **Is a sub-agent per issue the unit,** or per epic (fewer runs and links, wider tokens)?
+1. **The coordinator merges a helper's branch only after its own review:** it records an approve
+   verdict on the head commit, then merges on green CI. Branches touching human-only paths still
+   wait for Alex's passkey approval.
+2. **The coordinator holds no rights to grant.** Each helper starts with what an issue needs: git
+   to its own `agent/<issue>-*` branch through a scoped token (`--push`, `--no-merge`, mf-ufy.3),
+   and builds and tests run in mf's CI. Anything unexpected (a new registry, a site to read, more
+   memory) reaches Alex. Revisit if helpers ask often.
+3. **One helper per issue**, for the narrowest token, accepting more boxes and links to approve
+   until wicket's standing link grant (wk-f8dym) lands.
 
-Nothing is built until these are answered.
+So the mf side is: scoped tokens (mf-ufy.3, built), a branch-prefix scope per issue, and the
+coordinator's review-then-merge. The wicket side needs nothing new beyond wk-f8dym.
