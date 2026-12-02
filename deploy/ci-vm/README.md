@@ -52,7 +52,10 @@ hello-world` there, then save the golden image and turn the nightly reset on:
 
 To change what the image has, change it in the running VM (or in user-data.in and provision again),
 stop the VM, and convert `disk.qcow2` into `golden.qcow2` again. Stop Docker inside first
-(`sudo systemctl stop docker docker.socket`) so no container is captured half-way.
+(`sudo systemctl stop docker docker.socket`) so no container is captured half-way, then
+`sudo fstrim -av`: the disk passes discards through (`discard=unmap`), so what a run wrote and
+deleted isn't baked in. (The first bake, on 2026-12-02, was 33 GB for 9.6 GB of files before the
+free space was zeroed; it is 6.8 GB.)
 
 As the agent user, the runner:
 
