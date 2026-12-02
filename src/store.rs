@@ -141,6 +141,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "first_at", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
+    // Scoped tokens (mf-ufy.3): the branches it may push (JSON list of patterns), and no merging.
+    retry_busy(|| add_column(&c, "tokens", "push", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "tokens", "no_merge", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
     import_spool_files(&c, root)?;
     Ok(c)
@@ -206,7 +209,7 @@ fn import_users_toml(c: &Connection, root: &Path) -> Result<()> {
 
 fn insert(c: &Connection, t: &TokenEntry) -> Result<()> {
     c.execute(
-        "INSERT INTO tokens (sha256, user, role, agent, repos, expires, created, read_only) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO tokens (sha256, user, role, agent, repos, expires, created, read_only, push, no_merge) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             t.sha256,
             t.user,
@@ -215,7 +218,9 @@ fn insert(c: &Connection, t: &TokenEntry) -> Result<()> {
             t.repos.as_ref().map(|r| serde_json::to_string(r).unwrap()),
             t.expires,
             t.created,
-            t.read_only
+            t.read_only,
+            t.push.as_ref().map(|r| serde_json::to_string(r).unwrap()),
+            t.no_merge
         ],
     )?;
     Ok(())
@@ -233,10 +238,12 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<TokenEntry> {
         expires: r.get(5)?,
         created: r.get(6)?,
         read_only: r.get(7)?,
+        push: r.get::<_, Option<String>>(8)?.and_then(|s| serde_json::from_str(&s).ok()),
+        no_merge: r.get(9)?,
     })
 }
 
-const COLS: &str = "sha256, user, role, agent, repos, expires, created, read_only";
+const COLS: &str = "sha256, user, role, agent, repos, expires, created, read_only, push, no_merge";
 
 /// Every token, oldest first.
 pub fn tokens(c: &Connection) -> Result<Vec<TokenEntry>> {

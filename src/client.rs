@@ -324,8 +324,14 @@ impl Client {
     }
 
     /// `mf token add` over the API: prints the token alone (or the whole answer with --json).
-    pub fn token_add(&self, user: Option<&str>, agent: &str, repos: &[String], expires: &str, read_only: bool) -> Result<()> {
+    pub fn token_add(&self, user: Option<&str>, agent: &str, repos: &[String], expires: &str, read_only: bool, push: &[String], no_merge: bool) -> Result<()> {
         let mut body = json!({ "agent": agent, "expires": expires });
+        if !push.is_empty() {
+            body["push"] = json!(push);
+        }
+        if no_merge {
+            body["no_merge"] = true.into();
+        }
         if read_only {
             body["read_only"] = true.into();
         }
@@ -355,7 +361,9 @@ impl Client {
                 let repos = t["repos"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "all repos".into());
                 let exp = match t["expires"].as_str() { None => "never expires".to_string(), Some(e) if t["expired"] == true => format!("EXPIRED {e}"), Some(e) => format!("expires {e}") };
                 let ro = if t["read_only"] == true { ", read-only" } else { "" };
-                format!("{} {who} ({}) {repos}{ro}, {exp}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
+                let push = t["push"].as_array().map(|p| format!(", pushes {}", p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))).unwrap_or_default();
+                let nm = if t["no_merge"] == true { ", no merge" } else { "" };
+                format!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
             }).collect::<Vec<_>>().join("\n")
         });
         Ok(())

@@ -506,6 +506,58 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
 }
 
 #[test]
+fn a_developer_token_pushes_its_branches_and_never_merges_and_a_reviewer_merges() {
+    // mf-ufy.3: wicket's agents push agent/* and ask a reviewer agent, who merges.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "sc"]));
+    ok(&mf(&s, &owner, &["repo", "create", "other"]));
+    let dev = ok(&mf(&s, &owner, &["token", "add", "--agent", "dev1", "--repos", "sc", "--push", "agent/*", "--no-merge", "--expires", "1d"])).trim().to_string();
+    let rev = ok(&mf(&s, &owner, &["token", "add", "--agent", "rev1", "--repos", "sc", "--push", "agent/*", "--expires", "1d"])).trim().to_string();
+    let listed = ok(&mf(&s, &owner, &["token", "list"]));
+    assert!(listed.contains("dev1 for alex") && listed.contains("pushes agent/*, no merge"), "{listed}");
+    let work = tmp.path().join("work");
+    let remote = |t: &str, r: &str| format!("{}/git/{r}.git", s.url.replace("http://", &format!("http://x:{t}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote(&dev, "sc")]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-18-dev"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "dev"]));
+    // Its branches go; any other is refused by the update hook.
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-18-dev"]));
+    let other = git(&work, &["push", "origin", "agent/mf-18-dev:feature/x"]);
+    assert!(!other.status.success() && String::from_utf8_lossy(&other.stderr).contains("pushes only agent/*"), "{}", String::from_utf8_lossy(&other.stderr));
+    // Its repos only.
+    let elsewhere = git(&work, &["push", &remote(&dev, "other"), "agent/mf-18-dev"]);
+    assert!(!elsewhere.status.success());
+    // It reads CI, asks for review, runs CI; it never merges, queues, approves or mints.
+    let ci = json(&mf(&s, &dev, &["-R", "sc", "ci", "wait", "agent/mf-18-dev", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    ok(&mf(&s, &dev, &["-R", "sc", "review", "request", "agent/mf-18-dev"]));
+    ok(&mf(&s, &dev, &["-R", "sc", "ci", "run", "agent/mf-18-dev"]));
+    refused_says(&mf(&s, &dev, &["-R", "sc", "merge", "agent/mf-18-dev"]), "--no-merge");
+    refused_says(&mf(&s, &dev, &["-R", "sc", "merge", "--queue", "agent/mf-18-dev"]), "--no-merge");
+    refused_says(&mf(&s, &dev, &["-R", "sc", "approve", "agent/mf-18-dev"]), "--no-merge");
+    refused_says(&mf(&s, &dev, &["token", "add", "--agent", "sub", "--expires", "1h"]), "--no-merge");
+    // The reviewer merges, and can't mint a token that pushes more than it does.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = json(&mf(&s, &rev, &["-R", "sc", "ci", "status", "agent/mf-18-dev", "--json"]));
+        if st["ci"]["status"] == "pass" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the rerun never passed: {st}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    ok(&mf(&s, &rev, &["-R", "sc", "merge", "agent/mf-18-dev"]));
+    refused_says(&mf(&s, &rev, &["token", "add", "--agent", "sub", "--push", "feature/*", "--expires", "1h"]), "pushes only agent/*");
+    let audit = ok(&mf(&s, &owner, &["-R", "sc", "audit", "show"]));
+    assert!(audit.contains("rev1 for alex"), "the merge names its agent: {audit}");
+}
+
+#[test]
 fn a_continue_on_error_job_fails_on_its_own_and_the_run_still_passes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

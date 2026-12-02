@@ -349,6 +349,14 @@ enum TokenCmd {
         /// installation that pulls builds.
         #[arg(long)]
         read_only: bool,
+        /// Push only branches like these (comma-separated; a trailing * for the rest, e.g.
+        /// agent/*), never others (mf-ufy.3). Without it, any branch but main.
+        #[arg(long = "push", value_delimiter = ',')]
+        push: Vec<String>,
+        /// A developer's token: it pushes, runs CI and asks for review, and never merges,
+        /// approves, tags, publishes, mints or administers (mf-ufy.3).
+        #[arg(long)]
+        no_merge: bool,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
@@ -719,13 +727,16 @@ fn run(cli: Cli) -> Result<i32> {
             passkeys::WebConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
-        Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, read_only, root: None, .. } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, read_only, push, no_merge, root: None, .. } } => {
             let agent = agent.as_deref().context("over the API a token is an agent's: give --agent <name>")?;
-            client()?.token_add(user.as_deref(), agent, repos, expires.as_deref().unwrap_or("30d"), *read_only)?;
+            client()?.token_add(user.as_deref(), agent, repos, expires.as_deref().unwrap_or("30d"), *read_only, push, *no_merge)?;
         }
         Cmd::Token { cmd: TokenCmd::List { root: None } } => client()?.token_list()?,
         Cmd::Token { cmd: TokenCmd::Revoke { id, root: None } } => client()?.token_revoke(id)?,
-        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, read_only, root: Some(root) } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, read_only, push, no_merge, root: Some(root) } } => {
+            if let Some(p) = push.iter().find(|p| !token_api::valid_push(p)) {
+                bail!("--push {p:?}: a branch name, maybe ending in * (agent/*); never main");
+            }
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
             let user = user.as_deref().context("--user is required with --root")?;
             let root = default_root(Some(root.clone()))?;
@@ -736,12 +747,15 @@ fn run(cli: Cli) -> Result<i32> {
                 repos: (!repos.is_empty()).then(|| repos.clone()),
                 expires: config::parse_expiry(expires.as_deref().unwrap_or(default), chrono::Utc::now())?,
                 read_only: *read_only,
+                push: (!push.is_empty()).then(|| push.clone()),
+                no_merge: *no_merge,
             };
             let token = root.add_token(user, role, &opts)?;
             let id = &config::hash_token(&token)[..12];
             let details = serde_json::json!({
                 "token": id, "user": user, "role": role.to_string(), "agent": agent, "repos": opts.repos,
                 "expires": opts.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)), "read_only": opts.read_only,
+                "push": opts.push, "no_merge": opts.no_merge,
             });
             audit::append_file(&root.audit_path(), &config::shell_actor(), "token_add", details)?;
             println!("{token}");
@@ -753,7 +767,7 @@ fn run(cli: Cli) -> Result<i32> {
                 let v: Vec<_> = users
                     .tokens
                     .iter()
-                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only }))
+                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge }))
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
@@ -769,7 +783,9 @@ fn run(cli: Cli) -> Result<i32> {
                         Some(e) => format!("expires {e}"),
                     };
                     let ro = if t.read_only { ", read-only" } else { "" };
-                    println!("{} {who} ({}) {repos}{ro}, {exp}", t.id(), t.role);
+                    let push = t.push.as_ref().map(|p| format!(", pushes {}", p.join(","))).unwrap_or_default();
+                    let nm = if t.no_merge { ", no merge" } else { "" };
+                    println!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}", t.id(), t.role);
                 }
             }
         }

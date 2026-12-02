@@ -35,7 +35,7 @@ pub fn install(repo: &Path) -> Result<()> {
 }
 
 /// The push rule. `Ok` lets the ref update through; `Err` says why not.
-pub fn check_push(role: Option<Role>, refname: &str) -> std::result::Result<(), String> {
+pub fn check_push(role: Option<Role>, refname: &str, push: Option<&[String]>) -> std::result::Result<(), String> {
     // Every token may push; the role is only a label (mf-8n4). None: the push
     // didn't come through mf serve.
     if role.is_none() {
@@ -53,6 +53,14 @@ pub fn check_push(role: Option<Role>, refname: &str) -> std::result::Result<(), 
             return Err(format!("no token may push {what}"));
         }
     }
+    // A token scoped to some branches (mf-ufy.3) pushes those and nothing else.
+    if let Some(pats) = push {
+        let name = refname.strip_prefix("refs/heads/").unwrap_or(refname);
+        if !refname.starts_with("refs/heads/") || !pats.iter().any(|p| crate::config::push_matches(p, name)) {
+            return Err(format!("this token pushes only {}", pats.join(", ")));
+        }
+        return Ok(());
+    }
     // Beads keeps its issue database in refs/dolt/* (bd dolt push).
     // Issues are not gate state, so any token may sync them.
     if refname.starts_with("refs/dolt/") {
@@ -67,7 +75,12 @@ pub fn check_push(role: Option<Role>, refname: &str) -> std::result::Result<(), 
 /// `mf hook update <ref> <old> <new>`: exit status decides the push.
 pub fn run_update(refname: &str) -> i32 {
     let role = std::env::var("MF_ROLE").ok().and_then(|r| Role::parse(&r));
-    match check_push(role, refname) {
+    // Scoped (mf-ufy.3); a scope that doesn't parse refuses everything.
+    let push: Option<Vec<String>> = match std::env::var("MF_PUSH").ok().filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => Some(serde_json::from_str(&s).unwrap_or_else(|_| vec![String::new()])),
+    };
+    match check_push(role, refname, push.as_deref()) {
         Ok(()) => 0,
         Err(why) => {
             eprintln!("microforge: refusing {refname}: {why}");
@@ -142,37 +155,53 @@ mod tests {
     #[test]
     fn any_token_pushes_any_branch_but_main() {
         let a = Some(Role::Agent);
-        assert!(check_push(a, "refs/heads/agent/mf-1-x").is_ok());
-        assert!(check_push(a, "refs/heads/main").is_err());
-        assert!(check_push(a, "refs/heads/feature/x").is_ok());
-        assert!(check_push(a, "refs/tags/v1").is_err());
-        assert!(check_push(a, "refs/notes/ci").is_err());
-        assert!(check_push(a, "refs/notes/review").is_err());
-        assert!(check_push(a, "refs/mf/audit").is_err());
+        assert!(check_push(a, "refs/heads/agent/mf-1-x", None).is_ok());
+        assert!(check_push(a, "refs/heads/main", None).is_err());
+        assert!(check_push(a, "refs/heads/feature/x", None).is_ok());
+        assert!(check_push(a, "refs/tags/v1", None).is_err());
+        assert!(check_push(a, "refs/notes/ci", None).is_err());
+        assert!(check_push(a, "refs/notes/review", None).is_err());
+        assert!(check_push(a, "refs/mf/audit", None).is_err());
+    }
+
+    #[test]
+    fn a_scoped_token_pushes_only_its_branches() {
+        let a = Some(Role::Agent);
+        let pats = vec!["agent/*".to_string()];
+        let p = Some(pats.as_slice());
+        assert!(check_push(a, "refs/heads/agent/wk-1-x", p).is_ok());
+        assert!(check_push(a, "refs/heads/agent/", p).is_err(), "the prefix alone isn't a branch");
+        assert!(check_push(a, "refs/heads/feature/x", p).unwrap_err().contains("pushes only agent/*"));
+        assert!(check_push(a, "refs/heads/main", p).is_err());
+        assert!(check_push(a, "refs/dolt/data", p).is_err(), "not even Beads' refs");
+        assert!(check_push(a, "refs/tags/v1", p).is_err());
+        let exact = vec!["release".to_string()];
+        assert!(check_push(a, "refs/heads/release", Some(exact.as_slice())).is_ok());
+        assert!(check_push(a, "refs/heads/release2", Some(exact.as_slice())).is_err());
     }
 
     #[test]
     fn owners_cannot_push_main_or_notes_either() {
         let o = Some(Role::Owner);
-        assert!(check_push(o, "refs/heads/feature/x").is_ok());
-        assert!(check_push(o, "refs/heads/agent/x").is_ok());
-        assert!(check_push(o, "refs/heads/main").is_err());
-        assert!(check_push(o, "refs/notes/ci").is_err());
-        assert!(check_push(o, "refs/tags/v1").is_err());
+        assert!(check_push(o, "refs/heads/feature/x", None).is_ok());
+        assert!(check_push(o, "refs/heads/agent/x", None).is_ok());
+        assert!(check_push(o, "refs/heads/main", None).is_err());
+        assert!(check_push(o, "refs/notes/ci", None).is_err());
+        assert!(check_push(o, "refs/tags/v1", None).is_err());
     }
 
     #[test]
     fn beads_syncs_through_refs_dolt() {
-        assert!(check_push(Some(Role::Agent), "refs/dolt/data").is_ok());
-        assert!(check_push(Some(Role::Owner), "refs/dolt/data").is_ok());
+        assert!(check_push(Some(Role::Agent), "refs/dolt/data", None).is_ok());
+        assert!(check_push(Some(Role::Owner), "refs/dolt/data", None).is_ok());
         // A token once minted as a reader is a full token now (mf-8n4).
-        assert!(check_push(Some(Role::Reader), "refs/dolt/data").is_ok());
-        assert!(check_push(Some(Role::Reader), "refs/heads/agent/x").is_ok());
-        assert!(check_push(None, "refs/dolt/data").is_err());
+        assert!(check_push(Some(Role::Reader), "refs/dolt/data", None).is_ok());
+        assert!(check_push(Some(Role::Reader), "refs/heads/agent/x", None).is_ok());
+        assert!(check_push(None, "refs/dolt/data", None).is_err());
     }
 
     #[test]
     fn no_role_means_no() {
-        assert!(check_push(None, "refs/heads/agent/x").is_err());
+        assert!(check_push(None, "refs/heads/agent/x", None).is_err());
     }
 }

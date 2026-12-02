@@ -227,6 +227,21 @@ fn handle(forge: &Forge, mut req: Request) {
         }
     }
 
+    // A developer's token (mf-ufy.3, --no-merge) reads, pushes the branches it may (the update
+    // hook decides which), runs CI and asks for review. Nothing else: no merge, merge queue,
+    // approval, review verdict, tag, publish, token or administration.
+    if principal.no_merge {
+        let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+        let read = matches!(req.method(), Method::Get | Method::Head) && !path.ends_with("/git-receive-pack");
+        let git = path.starts_with("/git/");
+        let allowed = *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"] | ["api", "repos", _, "request"]);
+        if !(read || git || allowed) {
+            let why = format!("a developer's token (--no-merge) pushes, runs CI and asks for review, nothing more: not {} {path}", req.method());
+            let _ = req.respond(error_resp(Error::Forbidden(why)));
+            return;
+        }
+    }
+
     // A runner token (mf-chb.9) runs its profile's jobs and nothing else: the runner API, git
     // fetches of the repos it may use, and whoami.
     if principal.runner_profile().is_some() {
@@ -526,6 +541,8 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         .env("MF_ROLE", p.role.to_string())
         .env("MF_ACTOR", p.actor())
         .env("MF_ON_BEHALF_OF", p.on_behalf_of().unwrap_or_default())
+        // The branches this token may push (mf-ufy.3), for the update hook; empty: any but main.
+        .env("MF_PUSH", p.push.as_ref().map(|v| serde_json::to_string(v).unwrap()).unwrap_or_default())
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "core.hooksPath")
         .env("GIT_CONFIG_VALUE_0", &hooks);

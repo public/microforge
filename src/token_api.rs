@@ -68,14 +68,53 @@ pub fn limits(p: &Principal, body: &Value, now: chrono::DateTime<chrono::Utc>) -
         }
         Some(_) => return Err(bad("read_only is true or false")),
     };
-    Ok(NewToken { agent: Some(agent.to_string()), repos, expires, read_only })
+    // Scopes (mf-ufy.3): a minted token pushes no more than its minter, and merges only if it may.
+    let push: Option<Vec<String>> = match body.get("push") {
+        None | Some(Value::Null) => p.push.clone(),
+        Some(Value::Array(a)) if !a.is_empty() => {
+            let want: Vec<String> = a.iter().map(|v| v.as_str().filter(|s| valid_push(s)).map(str::to_string).ok_or_else(|| bad("push patterns are branch names, a trailing * for the rest (agent/*)"))).collect::<Result<_, _>>()?;
+            if let Some(mine) = &p.push {
+                if let Some(w) = want.iter().find(|w| !mine.iter().any(|m| push_within(w, m))) {
+                    return Err(Error::Forbidden(format!("this token pushes only {}, so it can't mint one that pushes {w}", mine.join(", "))));
+                }
+            }
+            Some(want)
+        }
+        Some(_) => return Err(bad("push is a non-empty list of branch patterns, or absent for the minting token's own")),
+    };
+    let no_merge = match body.get("no_merge") {
+        None | Some(Value::Null) => p.no_merge,
+        Some(Value::Bool(b)) => {
+            if p.no_merge && !b {
+                return Err(Error::Forbidden("this token can't merge, so it can't mint one that does".into()));
+            }
+            *b
+        }
+        Some(_) => return Err(bad("no_merge is true or false")),
+    };
+    Ok(NewToken { agent: Some(agent.to_string()), repos, expires, read_only, push, no_merge })
+}
+
+/// A push pattern: a branch name, maybe ending in `*`; never main, never empty.
+pub fn valid_push(s: &str) -> bool {
+    let name = s.strip_suffix('*').unwrap_or(s);
+    !s.is_empty() && s != "*" && s != "main" && !name.contains('*') && !name.starts_with('/') && !name.contains("..") && !s.starts_with("refs/")
+}
+
+/// Whether pattern `w` allows no branch that `m` doesn't.
+fn push_within(w: &str, m: &str) -> bool {
+    match (w.strip_suffix('*'), m.strip_suffix('*')) {
+        (_, None) => w == m,
+        (Some(wp), Some(mp)) => wp.starts_with(mp),
+        (None, Some(_)) => config::push_matches(m, w),
+    }
 }
 
 fn details(id: &str, user: &str, o: &NewToken, by: &Principal) -> Value {
     json!({
         "token": id, "user": user, "role": Role::Agent.to_string(), "agent": o.agent, "repos": o.repos,
         "expires": o.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        "read_only": o.read_only, "via": "api", "by": by.actor(),
+        "read_only": o.read_only, "push": o.push, "no_merge": o.no_merge, "via": "api", "by": by.actor(),
     })
 }
 
@@ -117,7 +156,7 @@ pub fn list(root: &Root, p: &Principal) -> Result<Value, Error> {
         .tokens
         .iter()
         .filter(|t| t.user == p.user)
-        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only }))
+        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge }))
         .collect();
     Ok(json!(v))
 }
@@ -148,6 +187,25 @@ mod tests {
             repos: repos.map(|r| r.into_iter().map(String::from).collect()),
             expires: expires.map(String::from),
             read_only: false,
+            push: None,
+            no_merge: false,
+        }
+    }
+
+    #[test]
+    fn scopes_are_asked_for_or_inherited_and_never_widened() {
+        let dev = || Principal { push: Some(vec!["agent/*".into()]), no_merge: true, ..who(None, None) };
+        let t = limits(&dev(), &json!({ "agent": "sub", "expires": "1d" }), now()).unwrap();
+        assert_eq!((t.push.as_deref(), t.no_merge), (Some(&["agent/*".to_string()][..]), true), "inherited");
+        assert!(limits(&dev(), &json!({ "agent": "s", "expires": "1d", "push": ["agent/wk-*"] }), now()).is_ok(), "narrower");
+        assert!(limits(&dev(), &json!({ "agent": "s", "expires": "1d", "push": ["agent/wk-1"] }), now()).is_ok(), "one branch under it");
+        assert!(matches!(limits(&dev(), &json!({ "agent": "s", "expires": "1d", "push": ["other/*"] }), now()), Err(Error::Forbidden(_))));
+        assert!(matches!(limits(&dev(), &json!({ "agent": "s", "expires": "1d", "push": ["agen*"] }), now()), Err(Error::Forbidden(_))), "wider by a shorter prefix");
+        assert!(matches!(limits(&dev(), &json!({ "agent": "s", "expires": "1d", "no_merge": false }), now()), Err(Error::Forbidden(_))));
+        let any = limits(&who(None, None), &json!({ "agent": "r", "expires": "1d", "push": ["agent/*"] }), now()).unwrap();
+        assert_eq!((any.push.is_some(), any.no_merge), (true, false), "a reviewer: scoped push, may merge");
+        for bad in ["", "*", "main", "refs/heads/x", "a*b*", "../x"] {
+            assert!(limits(&who(None, None), &json!({ "agent": "r", "expires": "1d", "push": [bad] }), now()).is_err(), "{bad:?}");
         }
     }
 

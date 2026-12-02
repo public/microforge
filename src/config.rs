@@ -59,6 +59,12 @@ pub struct Principal {
     /// Reads only (GET and HEAD, git fetch): never pushes, merges, publishes or mints.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// The branches it may push (mf-ufy.3); None: any but main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<Vec<String>>,
+    /// A developer's token: never merges, approves or administers (mf-ufy.3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_merge: bool,
 }
 
 impl Principal {
@@ -103,6 +109,22 @@ pub struct TokenEntry {
     /// Reads only: GET and HEAD, git fetch. For an installation pulling builds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// The branches it may push (mf-ufy.3), as patterns like `agent/*`; absent: any but main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<Vec<String>>,
+    /// A developer's token (mf-ufy.3): it pushes, runs CI and asks for review, and never merges,
+    /// approves, tags, publishes, mints or administers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_merge: bool,
+}
+
+/// Whether branch `name` (no refs/heads/) matches a push pattern: a trailing `*` stands for the
+/// rest of the name, as in a git refspec; anything else is the whole name.
+pub fn push_matches(pat: &str, name: &str) -> bool {
+    match pat.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix) && name.len() > prefix.len(),
+        None => pat == name,
+    }
 }
 
 impl TokenEntry {
@@ -132,6 +154,8 @@ pub struct NewToken {
     pub repos: Option<Vec<String>>,
     pub expires: Option<chrono::DateTime<chrono::Utc>>,
     pub read_only: bool,
+    pub push: Option<Vec<String>>,
+    pub no_merge: bool,
 }
 
 /// `30d`, `12h`, `never`, or an RFC 3339 time: when a new token expires,
@@ -191,7 +215,7 @@ impl Users {
         if t.expired_at(now) {
             return Lookup::Expired(t.expires.clone().unwrap_or_default());
         }
-        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), expires: t.expires.clone(), read_only: t.read_only || t.role == Role::Reader })
+        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), expires: t.expires.clone(), read_only: t.read_only || t.role == Role::Reader, push: t.push.clone(), no_merge: t.no_merge })
     }
 }
 
@@ -453,6 +477,8 @@ impl Root {
             sha256: hash_token(&token),
             created: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             read_only: opts.read_only,
+            push: opts.push.clone(),
+            no_merge: opts.no_merge,
         })?;
         Ok(token)
     }
@@ -511,7 +537,7 @@ mod tests {
         assert_eq!(root.users().unwrap().find(&t, now), Lookup::Unknown);
         // An expiry that doesn't parse fails closed.
         let mut e = root.users().unwrap();
-        e.tokens.push(TokenEntry { user: "x".into(), role: Role::Agent, agent: None, repos: None, expires: Some("garbage".into()), sha256: hash_token("mf_x"), created: String::new(), read_only: false });
+        e.tokens.push(TokenEntry { user: "x".into(), role: Role::Agent, agent: None, repos: None, expires: Some("garbage".into()), sha256: hash_token("mf_x"), created: String::new(), read_only: false, push: None, no_merge: false });
         assert!(matches!(e.find("mf_x", now), Lookup::Expired(_)));
     }
 

@@ -120,6 +120,16 @@ git fetch, and nothing that writes (push, merge, CI runs, reviews, publishing, m
 for a credential held outside the forge's own user, such as an installation pulling builds. A
 read-only token mints only read-only tokens, so none ever widens.
 
+Two more scopes (mf-ufy.3), for agents that submit work to a reviewer agent who decides if it
+merges: `--push 'agent/*'` lets a token push only branches matching its patterns (a trailing `*`
+for the rest of the name; comma-separate several; the update hook refuses any other ref, Beads'
+refs/dolt included), and `--no-merge` makes it a developer's token, which reads, pushes, runs CI
+(`mf ci run`) and asks for review (`mf review request`), and nothing else: no merge, merge queue,
+approval, review verdict, tag, publish, token or administration. A developer is `--agent dev1
+--repos wicket --push 'agent/*' --no-merge`; its reviewer the same without `--no-merge`. A
+scoped token mints only tokens as narrow (patterns within its own; `--no-merge` kept), and every
+push and merge is recorded as `<agent> for <person>`.
+
 Never put a token in a remote URL: `bd` copies the URL into
 `.beads/config.yaml`, which is tracked. Use `mf` as git's credential helper
 instead. Configure it globally, since `bd sync` (and `bd dolt push`) runs git

@@ -420,7 +420,7 @@ pub fn session_principal(forge: &Forge, secret: &str) -> Option<Principal> {
     }
     // Checked each time: revoking a person's tokens ends their sessions too.
     let role = person_role(forge, &user).ok()??;
-    Some(Principal { user, role, agent: None, repos: None, expires: chrono::DateTime::from_timestamp(expires, 0).map(|x| x.to_rfc3339()), read_only: true })
+    Some(Principal { user, role, agent: None, repos: None, expires: chrono::DateTime::from_timestamp(expires, 0).map(|x| x.to_rfc3339()), read_only: true, push: None, no_merge: false })
 }
 
 /// `POST /api/signout` (public): ends the cookie's session, if any.
