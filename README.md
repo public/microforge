@@ -157,6 +157,10 @@ git config --global credential.http://127.0.0.1:8470.helper \
   and `revoke` manage them. ES256 passkeys only, with user verification. The pages and their two
   ceremony endpoints need no token (an enrolment has its code, an approval needs the person's
   passkey); everything else does. Human-only paths (mf-spl.1) will ask for these approvals.
+  `<origin>/ui/signin` signs a browser in with a passkey: a session cookie (12 hours, HttpOnly,
+  Secure, SameSite=Strict) that acts as the person, read-only, for mf's pages and API but never
+  git. The person's role is that of their own live tokens, checked on every request, so revoking
+  their tokens ends their sessions. Changes still take a passkey approval each time.
 - `mf serve --tls-listen 0.0.0.0:443 --tls-cert C --tls-key K` also serves HTTPS, beside
   plain HTTP on `--listen` (then keep that on loopback). A client trusts a self-signed certificate with
   `MF_CA_FILE=<cert.pem>`; git with `http.sslCAInfo`.

@@ -478,9 +478,40 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert!(matches!(post(&format!("/api/approvals/{id}/finish"), sign(&origin, 2)), Err(ureq::Error::Status(409, _))));
     let st = json(&mf(&s, &owner, &["--json", "passkey", "approve", "anything", "--wait", "0"]));
     assert_eq!(st["state"], "waiting", "a fresh approval waits: {st}");
+    // Sign-in: the passkey signs a fresh challenge; the browser gets a session cookie.
+    let page = ureq::get(&format!("{}/ui/signin", s.url)).call().unwrap().into_string().unwrap();
+    assert!(page.contains("navigator.credentials.get"));
+    let so: serde_json::Value = post("/api/signin/options", serde_json::json!({})).unwrap().into_json().unwrap();
+    let signin = |count: u32| {
+        let c = cdj("webauthn.get", so["challenge"].as_str().unwrap(), &origin);
+        let mut a = rp_hash.clone();
+        a.push(0x05);
+        a.extend_from_slice(&count.to_be_bytes());
+        let mut msg = a.clone();
+        msg.extend_from_slice(&sha2::Sha256::digest(&c));
+        let sig: p256::ecdsa::Signature = key.sign(&msg);
+        serde_json::json!({ "challenge_id": so["id"], "id": b64u(&cred_id), "clientDataJSON": b64u(&c), "authenticatorData": b64u(&a), "signature": b64u(sig.to_der().as_bytes()) })
+    };
+    let r = post("/api/signin/finish", signin(3)).unwrap();
+    let set = r.header("Set-Cookie").unwrap().to_string();
+    assert!(set.starts_with("mf_session=") && set.contains("HttpOnly") && set.contains("Secure") && set.contains("SameSite=Strict"), "{set}");
+    let cookie = set.split(';').next().unwrap().to_string();
+    // Each challenge signs in once.
+    assert!(matches!(post("/api/signin/finish", signin(4)), Err(ureq::Error::Status(403, _))));
+    // Signed in: the person, reading only.
+    let who: serde_json::Value = ureq::get(&format!("{}/api/whoami", s.url)).set("Cookie", &cookie).call().unwrap().into_json().unwrap();
+    assert_eq!((who["user"].as_str(), who["role"].as_str(), who["read_only"].as_bool()), (Some("alex"), Some("owner"), Some(true)), "{who}");
+    let ask = ureq::post(&format!("{}/api/approvals", s.url)).set("Cookie", &cookie).send_json(serde_json::json!({ "action": "x" }));
+    assert!(matches!(ask, Err(ureq::Error::Status(403, _))), "a session changes nothing");
+    // Never for git.
+    assert!(matches!(ureq::get(&format!("{}/git/rr.git/info/refs?service=git-upload-pack", s.url)).set("Cookie", &cookie).call(), Err(ureq::Error::Status(401, _))));
+    // Signed out, the cookie is nothing.
+    let out = ureq::post(&format!("{}/api/signout", s.url)).set("Cookie", &cookie).call().unwrap();
+    assert!(out.header("Set-Cookie").unwrap().contains("Max-Age=0"));
+    assert!(matches!(ureq::get(&format!("{}/api/whoami", s.url)).set("Cookie", &cookie).call(), Err(ureq::Error::Status(401, _))));
     let _ = unb64u;
     let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
-    assert!(log.contains("passkey_add") && log.contains("\"approval\""), "{log}");
+    assert!(log.contains("passkey_add") && log.contains("\"approval\"") && log.contains("\"signin\""), "{log}");
 }
 
 #[test]

@@ -51,6 +51,18 @@ fn error_resp(e: Error) -> Resp {
     }
 }
 
+/// A cookie's value from the request's Cookie header.
+fn cookie_from(req: &Request, name: &str) -> Option<String> {
+    req.header("Cookie")?.split(';').find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == name && !v.is_empty()).then(|| v.to_string())
+    })
+}
+
+fn session_cookie(value: &str, max_age: i64) -> String {
+    format!("{}={value}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Strict", crate::passkeys::SESSION_COOKIE)
+}
+
 fn token_from(req: &Request) -> Option<String> {
     let v = req.header("Authorization")?;
     if let Some(t) = v.strip_prefix("Bearer ") {
@@ -147,8 +159,15 @@ fn handle(forge: &Forge, mut req: Request) {
         return;
     }
 
-    let found = match (token_from(&req), forge.root.users()) {
-        (Some(t), Ok(users)) => users.find(&t, chrono::Utc::now()),
+    // A browser signed in with a passkey (mf-ys9.1) carries a session cookie instead of a token,
+    // for mf's pages and API (never git). A token, when given, is what counts.
+    let session = (token_from(&req).is_none() && (path.starts_with("/api/") || path.starts_with("/ui/")))
+        .then(|| cookie_from(&req, crate::passkeys::SESSION_COOKIE))
+        .flatten()
+        .and_then(|s| crate::passkeys::session_principal(forge, &s));
+    let found = match (session, token_from(&req), forge.root.users()) {
+        (Some(p), _, _) => crate::config::Lookup::Valid(p),
+        (None, Some(t), Ok(users)) => users.find(&t, chrono::Utc::now()),
         _ => crate::config::Lookup::Unknown,
     };
     let principal = match found {
@@ -273,6 +292,12 @@ fn public_passkey_route(forge: &Forge, req: &mut Request, path: &str) -> Option<
     let r = match (&method, segs.as_slice()) {
         (Method::Get, ["ui", "enrol"]) => Ok(html_resp(crate::passkeys::enrol_page())),
         (Method::Get, ["ui", "approve", _]) => Ok(html_resp(crate::passkeys::approve_page())),
+        (Method::Get, ["ui", "signin"]) => Ok(html_resp(crate::passkeys::signin_page())),
+        (Method::Post, ["api", "signin", "options"]) => crate::passkeys::signin_options(forge).map(|v| json_resp(200, &v)),
+        (Method::Post, ["api", "signin", "finish"]) => crate::passkeys::signin_finish(forge, &read_body(req))
+            .map(|(v, secret)| json_resp(200, &v).with_header("Set-Cookie", &session_cookie(&secret, crate::passkeys::SESSION_TTL))),
+        (Method::Post, ["api", "signout"]) => crate::passkeys::signout(forge, cookie_from(req, crate::passkeys::SESSION_COOKIE).as_deref())
+            .map(|v| json_resp(200, &v).with_header("Set-Cookie", &session_cookie("", 0))),
         (Method::Post, ["api", "passkeys", "enrol", "options"]) => crate::passkeys::enrol_options(forge, &read_body(req)).map(|v| json_resp(200, &v)),
         (Method::Post, ["api", "passkeys", "enrol", "finish"]) => crate::passkeys::enrol_finish(forge, &read_body(req)).map(|v| json_resp(201, &v)),
         (Method::Get, ["api", "approvals", id, "options"]) => crate::passkeys::approve_options(forge, id).map(|v| json_resp(200, &v)),

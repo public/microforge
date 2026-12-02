@@ -55,6 +55,11 @@ impl WebConfig {
 
 const CODE_TTL: i64 = 600;
 const APPROVAL_TTL: i64 = 3600;
+const SIGNIN_TTL: i64 = 300;
+/// How long a browser stays signed in.
+pub const SESSION_TTL: i64 = 12 * 3600;
+/// The cookie a signed-in browser carries.
+pub const SESSION_COOKIE: &str = "mf_session";
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -318,6 +323,95 @@ pub fn approve_finish(forge: &Forge, id: &str, body: &Value) -> Result<Value, Er
     Ok(json!({ "id": id, "state": "approved", "action": a.action }))
 }
 
+/// The role a person signs in with: the highest of their own (not an agent's) live tokens. None if
+/// they have none, which keeps a person whose tokens were all revoked from signing in.
+fn person_role(forge: &Forge, user: &str) -> Result<Option<crate::config::Role>, Error> {
+    use crate::config::Role;
+    let users = forge.root.users().map_err(Error::Internal)?;
+    let t = chrono::Utc::now();
+    let roles: Vec<Role> = users.tokens.iter().filter(|e| e.user == user && e.agent.is_none() && !e.expired_at(t)).map(|e| if e.read_only { Role::Reader } else { e.role }).collect();
+    Ok([Role::Owner, Role::Agent, Role::Reader].into_iter().find(|r| roles.contains(r)))
+}
+
+/// `POST /api/signin/options` (public): a challenge to sign in with any enrolled passkey.
+pub fn signin_options(forge: &Forge) -> Result<Value, Error> {
+    let w = web(forge)?;
+    let id = random_hex(16);
+    let challenge: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    let c = db(forge)?;
+    c.execute("DELETE FROM signin_challenges WHERE expires < ?1", [now()]).map_err(|e| Error::Internal(e.into()))?;
+    c.execute("INSERT INTO signin_challenges (id, challenge, expires) VALUES (?1, ?2, ?3)", rusqlite::params![id, challenge, now() + SIGNIN_TTL])
+        .map_err(|e| Error::Internal(e.into()))?;
+    Ok(json!({ "id": id, "challenge": b64u(&challenge), "rpId": w.rp_id, "userVerification": "required", "timeout": 120000 }))
+}
+
+/// `POST /api/signin/finish` (public): the browser's get() answer. If it checks out, a new
+/// session: what it says, and the cookie's secret (kept only hashed).
+pub fn signin_finish(forge: &Forge, body: &Value) -> Result<(Value, String), Error> {
+    let w = web(forge)?;
+    let s = |k: &str| body.get(k).and_then(Value::as_str).ok_or_else(|| Error::BadRequest(format!("{k} is required")));
+    let c = db(forge)?;
+    let (ch_id, cred_id) = (s("challenge_id")?, s("id")?);
+    let row: Option<(Vec<u8>, i64, i64)> = c
+        .query_row("SELECT challenge, expires, used FROM signin_challenges WHERE id = ?1", [ch_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .ok();
+    let challenge = match row {
+        Some((ch, exp, 0)) if exp > now() => ch,
+        _ => return Err(Error::Forbidden("this sign-in has expired or was used: reload the page".into())),
+    };
+    let user: String = c
+        .query_row("SELECT user FROM passkeys WHERE id = ?1", [cred_id], |r| r.get(0))
+        .map_err(|_| Error::Forbidden("that passkey isn't enrolled here".into()))?;
+    let (cred, _) = credentials(&c, &user)?.into_iter().find(|(k, _)| b64u(&k.id) == cred_id).ok_or_else(|| Error::Forbidden("that passkey isn't enrolled here".into()))?;
+    let b = |k: &str| -> Result<Vec<u8>, Error> { unb64u(s(k)?).map_err(|e| Error::BadRequest(e.to_string())) };
+    let (cdj, ad, sig) = (b("clientDataJSON")?, b("authenticatorData")?, b("signature")?);
+    let count = w.rp().verify_assertion(&challenge, &cred, &cdj, &ad, &sig).map_err(|e| Error::Forbidden(format!("the sign-in didn't check out: {e}")))?;
+    if person_role(forge, &user)?.is_none() {
+        return Err(Error::Forbidden(format!("{user} has no live token of their own, so can't sign in")));
+    }
+    let secret = random_hex(32);
+    let t = now();
+    let tx = c.unchecked_transaction().map_err(|e| Error::Internal(e.into()))?;
+    if tx.execute("UPDATE signin_challenges SET used = 1 WHERE id = ?1 AND used = 0", [ch_id]).map_err(|e| Error::Internal(e.into()))? != 1 {
+        return Err(Error::Forbidden("this sign-in was used: reload the page".into()));
+    }
+    tx.execute("UPDATE passkeys SET sign_count = ?1 WHERE id = ?2", rusqlite::params![count as i64, cred_id]).map_err(|e| Error::Internal(e.into()))?;
+    tx.execute("DELETE FROM sessions WHERE expires < ?1", [t]).map_err(|e| Error::Internal(e.into()))?;
+    tx.execute(
+        "INSERT INTO sessions (sha256, user, passkey, created, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![crate::config::hash_token(&secret), user, cred_id, t, t + SESSION_TTL],
+    )
+    .map_err(|e| Error::Internal(e.into()))?;
+    tx.commit().map_err(|e| Error::Internal(e.into()))?;
+    crate::audit::append_file(&forge.root.audit_path(), &user, "signin", json!({ "user": user, "passkey": cred_id }))?;
+    let expires = chrono::DateTime::from_timestamp(t + SESSION_TTL, 0).map(|x| x.to_rfc3339());
+    Ok((json!({ "user": user, "expires": expires }), secret))
+}
+
+/// The principal a session cookie's secret signs in as: the person, read-only, for every repo.
+/// Reads only, so nothing a page does with it changes anything; changes (approve, merge, tokens)
+/// take a fresh passkey approval of their own.
+pub fn session_principal(forge: &Forge, secret: &str) -> Option<Principal> {
+    let c = db(forge).ok()?;
+    let (user, expires): (String, i64) = c
+        .query_row("SELECT user, expires FROM sessions WHERE sha256 = ?1", [crate::config::hash_token(secret)], |r| Ok((r.get(0)?, r.get(1)?)))
+        .ok()?;
+    if expires <= now() {
+        return None;
+    }
+    // Checked each time: revoking a person's tokens ends their sessions too.
+    let role = person_role(forge, &user).ok()??;
+    Some(Principal { user, role, agent: None, repos: None, expires: chrono::DateTime::from_timestamp(expires, 0).map(|x| x.to_rfc3339()), read_only: true })
+}
+
+/// `POST /api/signout` (public): ends the cookie's session, if any.
+pub fn signout(forge: &Forge, secret: Option<&str>) -> Result<Value, Error> {
+    if let Some(s) = secret {
+        db(forge)?.execute("DELETE FROM sessions WHERE sha256 = ?1", [crate::config::hash_token(s)]).map_err(|e| Error::Internal(e.into()))?;
+    }
+    Ok(json!({ "signed_out": true }))
+}
+
 const PAGE_HEAD: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>microforge</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:40em;margin:3em auto;padding:0 1em}
 pre{white-space:pre-wrap;background:#f4f4f4;padding:1em;border-radius:6px}button{font-size:1em;padding:.5em 1.2em}#out{margin-top:1em}</style>
@@ -362,6 +456,24 @@ document.getElementById('go').onclick = async () => {{ try {{
   await post('/api/approvals/' + id + '/finish', {{id: c.id, clientDataJSON: b64u(c.response.clientDataJSON), authenticatorData: b64u(c.response.authenticatorData), signature: b64u(c.response.signature)}});
   say('Approved.'); document.getElementById('go').disabled = true;
 }} catch (e) {{ say('Not approved: ' + e.message); }} }};
+</script>"#
+    )
+}
+
+/// `GET /ui/signin[?next=/ui/...]`: signs in with a passkey, then goes to `next`.
+pub fn signin_page() -> String {
+    format!(
+        r#"{PAGE_HEAD}
+<h1>Sign in to microforge</h1><p>With a passkey you have enrolled here (mf passkey enrol). Signed in, you can look at everything you may read; changes still ask your passkey each time.</p>
+<button id="go">Sign in with my passkey</button><div id="out"></div>
+<script>
+document.getElementById('go').onclick = async () => {{ try {{
+  const o = await post('/api/signin/options', {{}});
+  const c = await navigator.credentials.get({{publicKey: {{challenge: unb64u(o.challenge), rpId: o.rpId, userVerification: 'required', timeout: o.timeout}}}});
+  const r = await post('/api/signin/finish', {{challenge_id: o.id, id: c.id, clientDataJSON: b64u(c.response.clientDataJSON), authenticatorData: b64u(c.response.authenticatorData), signature: b64u(c.response.signature)}});
+  const next = new URLSearchParams(location.search).get('next') || '';
+  if (/^\/ui\/[A-Za-z0-9_\/.\-]*$/.test(next) && !next.startsWith('/ui/signin')) location.href = next; else say('Signed in as ' + r.user + ' until ' + r.expires + '.');
+}} catch (e) {{ say('Not signed in: ' + e.message); }} }};
 </script>"#
     )
 }
