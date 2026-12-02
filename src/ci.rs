@@ -2080,6 +2080,11 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         Ok(())
     };
     run_git(&["clone", "--quiet", "--no-local", "--no-checkout", &ctx.repo.to_string_lossy(), &work.to_string_lossy()], None)?;
+    // A merge queue candidate (mf-grr.6) is on no branch, only under refs/mf/queue: fetch it by id.
+    let have = Command::new("git").arg("-C").arg(&work).args(["cat-file", "-e", &format!("{}^{{commit}}", ctx.sha)]).status().is_ok_and(|s| s.success());
+    if !have {
+        run_git(&["fetch", "--quiet", "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true upload-pack", "origin", ctx.sha], Some(&work))?;
+    }
     run_git(&["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", ctx.sha], Some(&work))?;
     run_git(&["remote", "remove", "origin"], Some(&work))?;
     // A local main, so jobs can compare against it (e.g. "what changed").

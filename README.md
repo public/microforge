@@ -51,7 +51,7 @@ mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
 mf merge mf-7b2                            # every open branch of an issue or epic, a stack ancestors first
-mf merge --queue agent/a agent/b           # the merge queue: in turn, each rebased onto main on the server if it moved, CI rerun, then fast-forwarded
+mf merge --queue agent/a agent/b           # the merge queue: each tested on main and the branches ahead of it, up to 4 at once, then fast-forwarded in order
 mf merge --queue --first agent/urgent     # to the front, behind only a branch already in its CI (audited); mf ci run --first does the same for a CI slot
 mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
 
@@ -109,6 +109,18 @@ password = <the beads-dolt-password vault secret>
 
 An agent in a wicket box can't hold that password, so the agent kit gives its checkout an
 embedded `metadata.json` (skip-worktree) and it syncs through `refs/dolt/data` as before.
+
+## The merge queue
+
+`mf merge --queue` works as GitHub's merge queue does (mf-grr.6). Each queued branch is tested as
+a stacked candidate: main, every branch ahead of it in the queue, and it, rebased on the server
+(authors kept, microforge the committer) and kept under `refs/mf/queue/<id>`. Up to four
+candidates per repo run CI at once, so a branch doesn't wait for the one ahead to merge and then
+run again. When the front candidate passes, its branch moves to it and main fast-forwards; the
+next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
+branch, saying why; a failure counts against a branch only when everything ahead of it passed
+(otherwise the failure may be the one ahead's, which is dropped first), and the candidates
+behind a dropped branch are rebuilt without it. A push to a queued branch rebuilds its candidate.
 
 ## Credentials
 

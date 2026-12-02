@@ -1758,7 +1758,12 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
     let main = String::from_utf8(git(&work, &["fetch", "-q", "origin"]).stdout).unwrap();
     let _ = main;
     let files = String::from_utf8(git(&work, &["ls-tree", "--name-only", "origin/main"]).stdout).unwrap();
-    assert!(files.lines().any(|f| f == "a") && files.lines().any(|f| f == "b"), "{files}");
+    let rows = || -> String {
+        let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        let mut st = db.prepare("SELECT git_ref, state, why FROM merge_queue ORDER BY id").unwrap();
+        st.query_map([], |r| Ok(format!("{} {} {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join("\n")
+    };
+    assert!(files.lines().any(|f| f == "a") && files.lines().any(|f| f == "b"), "{files}\n{}", rows());
     let shared = String::from_utf8(git(&work, &["show", "origin/main:shared"]).stdout).unwrap();
     assert_eq!(shared, "c's change\n", "c landed; d, which conflicts with it, didn't");
     // Rebased commits keep their author; microforge commits them.
@@ -1772,6 +1777,72 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
     let (state, why): (String, String) = db.query_row("SELECT state, why FROM merge_queue WHERE git_ref = 'refs/heads/agent/mf-81-d'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(state, "dropped", "{why}");
     assert!(why.contains("conflicts with main: shared"), "{why}");
+}
+
+#[test]
+fn the_merge_queue_tests_stacked_candidates_at_once_and_drops_only_the_failing_one() {
+    // mf-grr.6: as GitHub's queue, each branch is tested on main and everything ahead of it, all at
+    // once; a failure is the branch's own only when everything ahead passed.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "sq"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/sq.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "sq"], args].concat());
+    let commit = |branch: &str, base: Option<&str>, file: &str| {
+        match base {
+            None => ok(&git(&work, &["checkout", "-q", "-b", branch])),
+            Some(b) => ok(&git(&work, &["checkout", "-q", "-B", branch, b])),
+        };
+        std::fs::write(work.join(file), "x\n").unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+    };
+    // A check that fails only when a's file and b's "bad" meet: each branch passes alone.
+    write_ci(&work, "sleep 1\nif [ -e a ] && [ -e bad ]; then exit 1; fi");
+    commit("agent/mf-90-base", None, "base");
+    ok(&a(&["merge", "agent/mf-90-base"]));
+    commit("agent/mf-91-a", Some("agent/mf-90-base"), "a");
+    commit("agent/mf-91-b", Some("agent/mf-90-base"), "bad");
+    commit("agent/mf-91-c", Some("agent/mf-90-base"), "c");
+    ok(&a(&["merge", "--queue", "agent/mf-91-a", "agent/mf-91-b", "agent/mf-91-c"]));
+    let rows = || -> Vec<(String, String, String)> {
+        let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        let mut st = db.prepare("SELECT git_ref, state, why FROM merge_queue WHERE git_ref LIKE '%mf-91-%' ORDER BY id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect()
+    };
+    // All three candidates are built and tested at once, stacked.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = rows();
+        if r.iter().filter(|(_, st, _)| st == "rebased").count() == 3 {
+            assert!(r[2].2.contains("the 2 branch(es) ahead of it"), "{r:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the three candidates were never built together: {r:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let r = loop {
+        let r = rows();
+        if r.iter().all(|(_, st, _)| st == "merged" || st == "dropped") {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "the queue never finished: {r:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let states: Vec<(&str, &str)> = r.iter().map(|(g, st, _)| (g.rsplit('-').next().unwrap(), st.as_str())).collect();
+    assert_eq!(states, [("a", "merged"), ("b", "dropped"), ("c", "merged")], "{r:?}");
+    assert!(r[1].2.contains("CI didn't pass"), "{r:?}");
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    let files = String::from_utf8(git(&work, &["ls-tree", "--name-only", "origin/main"]).stdout).unwrap();
+    assert!(files.lines().any(|f| f == "a") && files.lines().any(|f| f == "c") && !files.lines().any(|f| f == "bad"), "{files}");
 }
 
 #[test]

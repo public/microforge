@@ -1,9 +1,11 @@
-//! The merge queue (mf-grr.4). main only moves by fast-forward, so sibling
-//! branches stop fitting once one of them lands. A branch put in a repo's queue
-//! is worked in turn: if it is on main's head and green, it fast-forwards; if
-//! main has moved, mf rebases it onto main on the server (the author stays as it
-//! was; microforge is the committer, Alex's call), updates the branch, and its CI
-//! runs again; a conflict or a failed run drops it from the queue with the reason.
+//! The merge queue (mf-grr.4, mf-grr.6). main only moves by fast-forward, so sibling
+//! branches stop fitting once one of them lands. As GitHub's queue does, each queued branch is
+//! tested as a stacked candidate: main, every branch ahead of it in the queue, and it, rebased
+//! on the server (the author stays as it was; microforge is the committer, Alex's call) and kept
+//! under refs/mf/queue/<id>. Up to IN_FLIGHT candidates per repo run CI at once. When the front
+//! candidate passes (its base is main by then), its branch moves to it and main fast-forwards; the
+//! next candidate's base is now main, so it needs no rebuild. A conflict or a failed run drops
+//! that branch with the reason, and the candidates behind it are rebuilt without it.
 //!
 //! State: the `merge_queue` table in mf.db (mf-chb.1), one row per entry, worked by one thread;
 //! an older `<root>/merge-queue.json` is imported once.
@@ -33,9 +35,15 @@ pub struct Entry {
     /// What happened last, for people.
     #[serde(default)]
     pub why: String,
-    /// The commit mf is waiting on (its rebase, or the branch's head when queued).
+    /// The commit mf is waiting on: its candidate (mf-grr.6), or the branch's head when queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
+    /// What its candidate is built on: main, or the candidate ahead of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The branch's head its candidate was built from: a push since means a rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
     /// Its row in mf.db (0 before it has one).
     #[serde(skip)]
     pub id: i64,
@@ -57,6 +65,8 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
             on_behalf_of TEXT, added TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL, sha TEXT, first_at INTEGER)",
     )?;
     crate::store::add_column(&c, "merge_queue", "first_at", "INTEGER")?;
+    crate::store::add_column(&c, "merge_queue", "base", "TEXT")?;
+    crate::store::add_column(&c, "merge_queue", "head", "TEXT")?;
     // The file an older mf kept, once.
     let old = forge.root.dir.join("merge-queue.json");
     if old.exists() {
@@ -82,11 +92,11 @@ fn insert(c: &rusqlite::Connection, e: &Entry) -> Result<i64> {
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
     let c = db(forge)?;
-    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha FROM merge_queue
+    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head FROM merge_queue
          ORDER BY CASE WHEN state = 'rebased' THEN 0 WHEN first_at IS NOT NULL THEN 1 ELSE 2 END, first_at DESC, id")?;
     let v = st
         .query_map([], |r| {
-            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)? })
+            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)? })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
@@ -101,7 +111,7 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
     let c = db(forge)?;
     let tx = c.unchecked_transaction()?;
     for e in changed {
-        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3 WHERE id = ?4", rusqlite::params![e.state, e.why, e.sha, e.id])?;
+        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3, base = ?4, head = ?5 WHERE id = ?6", rusqlite::params![e.state, e.why, e.sha, e.base, e.head, e.id])?;
     }
     tx.execute(
         "DELETE FROM merge_queue WHERE state NOT IN ('queued', 'rebased') AND id NOT IN
@@ -141,6 +151,8 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<
             state: "queued".into(),
             why: "waiting its turn".into(),
             sha: Some(sha),
+            base: None,
+            head: None,
             id: 0,
         };
         e.id = insert(&tx, &e)?;
@@ -219,96 +231,166 @@ fn rebase(repo: &Path, work: &Path, sha: &str, main: &str) -> Result<std::result
     result
 }
 
-/// One step of each repo's queue: its first open entry, moved as far as it can go now.
+/// Candidates per repo whose CI runs at once (mf-grr.6).
+const IN_FLIGHT: usize = 4;
+
+/// Where an entry's candidate is kept, so its commit lives while it's tested.
+fn cand_ref(e: &Entry) -> String {
+    format!("refs/mf/queue/{}", e.id)
+}
+
+fn set_ref(repo: &Path, name: &str, sha: Option<&str>) {
+    let mut c = std::process::Command::new("git");
+    c.arg("--git-dir").arg(repo);
+    match sha {
+        Some(s) => c.args(["update-ref", "-m", "mf merge queue: candidate", name, s]),
+        None => c.args(["update-ref", "-d", name]),
+    };
+    let _ = c.output();
+}
+
+/// One step of each repo's queue.
 pub fn step(forge: &Forge) -> Result<()> {
     let _g = FILE.lock().unwrap();
     let mut q = load(forge)?;
+    let before = q.clone();
     let repos: Vec<String> = {
         let mut r: Vec<String> = q.iter().filter(|e| e.open()).map(|e| e.repo.clone()).collect();
+        r.sort();
         r.dedup();
         r
     };
-    let mut changed = vec![];
     for name in repos {
-        let Some(i) = q.iter().position(|e| e.open() && e.repo == name) else { continue };
-        let before = q[i].clone();
-        if let Err(e) = step_one(forge, &mut q[i]) {
-            q[i].why = format!("{e:#}");
-        }
-        if q[i] != before {
-            changed.push(i);
+        let idx: Vec<usize> = q.iter().enumerate().filter(|(_, e)| e.open() && e.repo == name).map(|(i, _)| i).collect();
+        if let Err(e) = step_repo(forge, &name, &mut q, &idx) {
+            if let Some(&i) = idx.first() {
+                q[i].why = format!("{e:#}");
+            }
         }
     }
+    let changed: Vec<&Entry> = q.iter().zip(before.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
     if !changed.is_empty() {
-        save_changed(forge, &changed.iter().map(|&i| &q[i]).collect::<Vec<_>>())?;
+        save_changed(forge, &changed)?;
     }
     Ok(())
 }
 
-fn step_one(forge: &Forge, e: &mut Entry) -> Result<()> {
-    let repo = forge.repo(&e.repo).map_err(|x| anyhow::anyhow!("{x:?}"))?;
-    let drop = |e: &mut Entry, why: String| {
-        e.state = "dropped".into();
-        e.why = why;
+fn drop_entry(repo: &Path, e: &mut Entry, why: String) {
+    set_ref(repo, &cand_ref(e), None);
+    e.state = "dropped".into();
+    e.why = why;
+}
+
+fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Result<()> {
+    let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    let ci_of = |sha: &str| -> Result<Option<String>> {
+        let n = forge.ci_note(&repo, sha).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+        Ok(n.filter(|n| n.sha == sha).map(|n| n.status))
     };
-    let Some(head) = git::resolve(&repo, &e.git_ref)? else {
-        drop(e, "the branch is gone".into());
-        return Ok(());
-    };
-    let main = git::resolve(&repo, MAIN)?;
-    if let Some(m) = &main {
-        if git::is_ancestor(&repo, &head, m)? {
-            e.state = "merged".into();
-            e.why = "already on main".into();
-            return Ok(());
-        }
-    }
-    // Someone pushed to the branch since mf last looked: start again from there.
-    if e.sha.as_deref() != Some(head.as_str()) {
-        e.sha = Some(head.clone());
-        e.state = "queued".into();
-    }
-    let fits = match &main {
-        None => true,
-        Some(m) => git::is_ancestor(&repo, m, &head)?,
-    };
-    if !fits {
-        let m = main.clone().unwrap();
-        match rebase(&repo, &forge.root.work_dir(), &head, &m)? {
-            Err(files) => drop(e, format!("conflicts with main: {}", files.join(", "))),
-            Ok(new) => {
-                git::update_ref(&repo, &e.git_ref, &new, &head, "mf merge queue: rebased onto main")?;
-                let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: new.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None };
-                crate::hooks::spool_job(&forge.root.dir, &job)?;
-                e.sha = Some(new.clone());
-                e.state = "rebased".into();
-                e.why = format!("rebased onto main {}; waiting on CI for {}", &m[..12], &new[..12]);
+    let mut main = git::resolve(&repo, MAIN)?;
+    // 1. From the front: merge every candidate that passed on main, drop the ones that failed.
+    for &i in idx {
+        let e = &mut q[i];
+        let Some(head) = git::resolve(&repo, &e.git_ref)? else {
+            drop_entry(&repo, e, "the branch is gone".into());
+            continue;
+        };
+        if let Some(m) = &main {
+            if git::is_ancestor(&repo, &head, m)? {
+                set_ref(&repo, &cand_ref(e), None);
+                e.state = "merged".into();
+                e.why = "already on main".into();
+                continue;
             }
         }
-        return Ok(());
-    }
-    let ci = forge.ci_note(&repo, &head).map_err(|x| anyhow::anyhow!("{x:?}"))?;
-    match ci.as_ref().filter(|n| n.sha == head).map(|n| n.status.as_str()) {
-        Some("pass") => {
-            let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, expires: None, read_only: false, push: None, no_merge: false };
-            match forge.merge(&p, &e.repo, &e.git_ref) {
-                Ok(_) => {
-                    e.state = "merged".into();
-                    e.why = format!("merged {}", &head[..12]);
+        let built_on_main = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == main;
+        let Some(cand) = e.sha.clone().filter(|_| built_on_main) else { break };
+        match ci_of(&cand)?.as_deref() {
+            Some("pass") => {
+                // The branch becomes its candidate, then main fast-forwards to it.
+                if cand != head {
+                    git::update_ref(&repo, &e.git_ref, &cand, &head, "mf merge queue: the tested candidate")?;
                 }
-                Err(x) => drop(e, format!("the merge was refused: {x:?}")),
+                let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, expires: None, read_only: false, push: None, no_merge: false };
+                match forge.merge(&p, &e.repo, &e.git_ref) {
+                    Ok(_) => {
+                        set_ref(&repo, &cand_ref(e), None);
+                        e.state = "merged".into();
+                        e.why = format!("merged {}", &cand[..12]);
+                        main = Some(cand);
+                    }
+                    Err(x) => {
+                        drop_entry(&repo, e, format!("the merge was refused: {x:?}"));
+                        break;
+                    }
+                }
             }
+            Some("fail") | Some("error") => drop_entry(&repo, e, format!("CI didn't pass for its candidate {}", &cand[..12])),
+            _ => break,
         }
-        Some("fail") | Some("error") => drop(e, format!("CI didn't pass for {}", &head[..12])),
-        Some(_) => e.why = format!("waiting on CI for {}", &head[..12]),
-        None => {
-            // Never run (or run for an older head): ask for it once.
-            if !e.why.starts_with("waiting on CI") {
-                let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: head.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None };
-                crate::hooks::spool_job(&forge.root.dir, &job)?;
+    }
+    // 2. The open entries' candidates, each on main and everything ahead of it: kept while they
+    //    still stand on that, built (and their CI queued) where they don't, up to IN_FLIGHT.
+    let mut base = main.clone();
+    let mut ahead = 0usize;
+    // Whether every candidate ahead passed: only then is a failure this branch's own. Otherwise it
+    // may be the one ahead's, which is dropped first, and this candidate is rebuilt without it.
+    let mut ahead_passed = true;
+    let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(IN_FLIGHT).collect();
+    for i in open {
+        let e = &mut q[i];
+        let Some(head) = git::resolve(&repo, &e.git_ref)? else {
+            drop_entry(&repo, e, "the branch is gone".into());
+            continue;
+        };
+        let kept = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base == base && e.sha.is_some();
+        if kept {
+            let cand = e.sha.clone().unwrap();
+            match ci_of(&cand)?.as_deref() {
+                Some("fail") | Some("error") if ahead_passed => {
+                    drop_entry(&repo, e, format!("CI didn't pass for its candidate {}", &cand[..12]));
+                    continue;
+                }
+                Some("fail") | Some("error") => {
+                    e.why = format!("{} didn't pass, maybe for a branch ahead of it: waiting on those", &cand[..12]);
+                    ahead_passed = false;
+                }
+                Some("pass") => e.why = format!("{} passed; waiting for the {} ahead of it to merge", &cand[..12], ahead),
+                _ => ahead_passed = false,
             }
-            e.why = format!("waiting on CI for {}", &head[..12]);
+            base = Some(cand);
+            ahead += 1;
+            continue;
         }
+        let cand = match &base {
+            None => head.clone(),
+            Some(b) if git::is_ancestor(&repo, b, &head)? => head.clone(),
+            Some(b) => match rebase(&repo, &forge.root.work_dir(), &head, b)? {
+                Ok(new) => new,
+                Err(files) => {
+                    let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
+                    drop_entry(&repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
+                    continue;
+                }
+            },
+        };
+        set_ref(&repo, &cand_ref(e), Some(&cand));
+        if ci_of(&cand)?.is_none() {
+            let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None };
+            crate::hooks::spool_job(&forge.root.dir, &job)?;
+        }
+        e.state = "rebased".into();
+        e.head = Some(head.clone());
+        e.base = base.clone();
+        e.sha = Some(cand.clone());
+        ahead_passed = false;
+        e.why = match &base {
+            Some(b) if ahead > 0 => format!("testing {} on main and the {ahead} branch(es) ahead of it ({})", &cand[..12], &b[..12]),
+            Some(b) => format!("testing {} on main {}", &cand[..12], &b[..12]),
+            None => format!("testing {}", &cand[..12]),
+        };
+        base = Some(cand);
+        ahead += 1;
     }
     Ok(())
 }
@@ -339,7 +421,7 @@ mod tests {
         forge.repo_create(&owner, "r").unwrap();
         let c = db(&forge).unwrap();
         for (b, state) in [("a", "rebased"), ("b", "queued"), ("c", "queued"), ("d", "merged")] {
-            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, id: 0 };
+            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, base: None, head: None, id: 0 };
             insert(&c, &e).unwrap();
         }
         let moved = first(&forge, &owner, "r", &["agent/c".into(), "agent/a".into(), "agent/d".into()]).unwrap();
