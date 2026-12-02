@@ -722,6 +722,16 @@ const ADOPT_WINDOW: i64 = 600;
 
 /// Whether every unfinished job of `note`'s run is a runner job: waiting for a runner, done, or
 /// claimed by one that beat lately.
+/// Whether a restart now would cut nothing of this run off (mf-7b2.27): everything it has left
+/// is runner jobs, which the restarted server takes over. A drain needn't wait for it.
+pub fn restart_safe(forge: &Forge, repo: &str, sha: &str) -> bool {
+    let Ok(r) = forge.repo(repo) else { return false };
+    match forge.ci_note(&r, sha) {
+        Ok(Some(note)) if note.sha == sha => adoptable(forge, repo, &note),
+        _ => false,
+    }
+}
+
 fn adoptable(forge: &Forge, repo: &str, note: &CiNote) -> bool {
     let Ok(c) = crate::store::open(&forge.root.dir) else { return false };
     let now = chrono::Utc::now().timestamp();

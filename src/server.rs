@@ -415,9 +415,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 crate::ci::drain_in_turn(forge)?;
             }
             let (draining, running) = crate::ci::drain(if in_turn { None } else { on });
-            let running: Vec<Value> = running.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect();
+            // Runs with only runner jobs left go on through a restart (mf-7b2.27): not waited for.
+            let (on_runners, running): (Vec<_>, Vec<_>) = running.into_iter().partition(|(r, s)| crate::ci::restart_safe(forge, r, s));
+            let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
             let turn = crate::ci::turn(forge)?;
-            json_resp(200, &json!({ "draining": draining, "running": running, "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n) }))
+            json_resp(200, &json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n) }))
         }
         (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),
         (Get, ["api", "repos", r, "ci", "artifact", run]) => {

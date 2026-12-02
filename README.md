@@ -305,7 +305,9 @@ names the ones still going; `mf ci drain --wait <secs>` blocks until they end, a
 commits queued now still run, in their order, and only later ones wait, so a restart waits like a
 job rather than for an idle moment that a busy forge never has. A turn is a lease: its holder
 asks for it again while it waits (`--in-turn --wait` does), and one nobody asks for in two minutes
-lapses, so a deploy that dies or loses mf mid-wait can't hold CI back. A restarted server starts
+lapses, so a deploy that dies or loses mf mid-wait can't hold CI back. A run whose unfinished jobs
+are all runners' jobs isn't waited for (`on_runners` in `mf ci drain --status --json`): a restart
+doesn't cut those off. A restarted server starts
 undrained, and picks the queue up. deploy/wicket/deploy.sh drains in turn before each restart.
 
 A runner's job outlives a restart of mf (mf-7b2.24): the restarted server takes over a run whose

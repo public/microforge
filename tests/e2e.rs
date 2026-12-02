@@ -471,6 +471,11 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
         assert!(Instant::now() < deadline, "the deploy job never started: {}", note(&s));
         std::thread::sleep(Duration::from_millis(200));
     }
+    // A drain needn't wait for it (mf-7b2.27): all it has left is a runner's job, which a restart
+    // doesn't cut off.
+    let d: serde_json::Value = ureq::get(&format!("{}/api/ci/drain", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap().into_json().unwrap();
+    assert!(d["running"].as_array().unwrap().iter().all(|r| r["sha"] != sha.as_str()), "{d}");
+    assert!(d["on_runners"].as_array().unwrap().iter().any(|r| r["sha"] == sha.as_str()), "{d}");
     // The restart, as a deploy's: the same address, a new process.
     let url = s.url.clone();
     drop(s);
