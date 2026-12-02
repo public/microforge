@@ -654,7 +654,24 @@ impl Forge {
                 let reviews: Vec<Review> = review_notes.get(&sha).map(|n| serde_json::from_str(n).context("bad review note")).transpose()?.unwrap_or_default();
                 let verdict = owner_verdict(&reviews, &sha);
                 let requested = reviews.iter().any(|r| r.verdict == "request" && r.sha == sha);
-                let reasons = gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?;
+                // What the gate would say, from what's known (mf-ys9.4): a merge 0 behind main is a
+                // fast-forward, so no git process per branch.
+                let reasons = match &known {
+                    Some(a) => {
+                        let ff = a.merge["behind"].as_u64() == Some(0);
+                        let mut r = vec![];
+                        match &ci {
+                            Some(n) if n.status == "pass" && n.sha == sha => {}
+                            Some(n) => r.push(format!("CI is {} (run {})", n.status, n.run)),
+                            None => r.push("no CI result for this commit yet".to_string()),
+                        }
+                        if !ff {
+                            r.push("not a fast-forward: rebase onto main".to_string());
+                        }
+                        r
+                    }
+                    None => gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?,
+                };
                 let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
                 let (waiting_on, why) = match ci_status.as_deref() {
                     _ if spooled.contains(&(name.clone(), sha.clone())) && !matches!(ci_status.as_deref(), Some("queued") | Some("running")) => ("ci", "CI queued"),
