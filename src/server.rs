@@ -140,6 +140,13 @@ fn handle(forge: &Forge, mut req: Request) {
         return;
     }
 
+    // Passkey pages and their ceremony endpoints (mf-ys9.1): no token. An enrolment needs its
+    // one-time code; an approval needs a passkey of the person it names.
+    if let Some(resp) = public_passkey_route(forge, &mut req, &path) {
+        let _ = req.respond(resp);
+        return;
+    }
+
     let found = match (token_from(&req), forge.root.users()) {
         (Some(t), Ok(users)) => users.find(&t, chrono::Utc::now()),
         _ => crate::config::Lookup::Unknown,
@@ -241,6 +248,40 @@ fn handle(forge: &Forge, mut req: Request) {
     let _ = req.respond(resp);
 }
 
+fn html_resp(s: String) -> Resp {
+    let len = s.len() as u64;
+    Response::new(
+        200,
+        vec![
+            header("Content-Type", "text/html; charset=utf-8"),
+            header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
+            header("Referrer-Policy", "no-referrer"),
+        ],
+        Box::new(std::io::Cursor::new(s.into_bytes())),
+        Some(len),
+    )
+}
+
+fn public_passkey_route(forge: &Forge, req: &mut Request, path: &str) -> Option<Resp> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let method = req.method().clone();
+    let read_body = |req: &mut Request| -> Value {
+        let mut b = String::new();
+        let _ = req.as_reader().take(1 << 16).read_to_string(&mut b);
+        serde_json::from_str(&b).unwrap_or(Value::Null)
+    };
+    let r = match (&method, segs.as_slice()) {
+        (Method::Get, ["ui", "enrol"]) => Ok(html_resp(crate::passkeys::enrol_page())),
+        (Method::Get, ["ui", "approve", _]) => Ok(html_resp(crate::passkeys::approve_page())),
+        (Method::Post, ["api", "passkeys", "enrol", "options"]) => crate::passkeys::enrol_options(forge, &read_body(req)).map(|v| json_resp(200, &v)),
+        (Method::Post, ["api", "passkeys", "enrol", "finish"]) => crate::passkeys::enrol_finish(forge, &read_body(req)).map(|v| json_resp(201, &v)),
+        (Method::Get, ["api", "approvals", id, "options"]) => crate::passkeys::approve_options(forge, id).map(|v| json_resp(200, &v)),
+        (Method::Post, ["api", "approvals", id, "finish"]) => crate::passkeys::approve_finish(forge, id, &read_body(req)).map(|v| json_resp(200, &v)),
+        _ => return None,
+    };
+    Some(r.unwrap_or_else(error_resp))
+}
+
 /// The repo a request is about, from its path: `/git/<repo>.git/...` or
 /// `/api/repos/<repo>/...` (not `/api/repos` itself, or `/api/repos/import`).
 fn repo_in_path(path: &str) -> Option<String> {
@@ -266,6 +307,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
     use Method::*;
     Ok(match (method, segs.as_slice()) {
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
+        (Post, ["api", "passkeys", "enrol"]) => json_resp(201, &crate::passkeys::enrol_code(forge, p)?),
+        (Get, ["api", "passkeys"]) => json_resp(200, &crate::passkeys::list(forge, p)?),
+        (Delete, ["api", "passkeys", id]) => json_resp(200, &crate::passkeys::revoke(forge, p, id)?),
+        (Post, ["api", "approvals"]) => json_resp(201, &crate::passkeys::ask_api(forge, p, body)?),
+        (Get, ["api", "approvals", id]) => json_resp(200, &crate::passkeys::status(forge, p, id)?),
         (Post, ["api", "ci", "runner", "claim"]) => json_resp(200, &crate::runner_api::claim(forge, p, body)?),
         (Post, ["api", "ci", "runner", "jobs", id, "beat"]) => json_resp(200, &crate::runner_api::beat(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?)?),
         (Post, ["api", "ci", "runner", "jobs", id, "done"]) => json_resp(200, &crate::runner_api::done(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?, body)?),

@@ -1,0 +1,367 @@
+//! Passkeys (mf-ys9.1): a person's own credential, which no agent token can stand in for. Two
+//! uses: enrolling one, and approving one exact action (a merge of a commit that touches a
+//! human-only path, say: mf-spl.1). The WebAuthn checks are src/webauthn.rs's.
+//!
+//! - Enrol: `mf passkey enrol` (a token, which may be an agent's acting for the person) asks for a
+//!   one-time code, good for 10 minutes; the person opens `<origin>/ui/enrol?code=...` and their
+//!   browser makes the passkey there. The code is the enrolment's only key, so it is single-use.
+//! - Approve: something (mf itself, or `mf passkey approve`) asks for an approval of an action
+//!   for a person; the person opens `<origin>/ui/approve/<id>`, sees the action, and signs a
+//!   challenge bound to that exact text. mf keeps what was signed, so the approval can be checked
+//!   again later by anyone with the person's public key.
+//!
+//! The pages and their two public endpoints each need no token: an enrolment needs its code, an
+//! approval a passkey of the person it names. `[web]` in mf.toml says the origin and RP ID; without
+//! it there are no passkeys.
+
+use crate::config::Principal;
+use crate::forge::{Error, Forge};
+use crate::webauthn::{Credential, RelyingParty, b64u, decision_challenge, unb64u};
+use serde_json::{Value, json};
+
+/// `[web]` in mf.toml: where mf's pages are, which is what passkeys are bound to.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// The origin the pages are served at, e.g. https://forge.prol.etari.at.
+    pub origin: String,
+    /// The WebAuthn RP ID: the origin's host, e.g. forge.prol.etari.at.
+    pub rp_id: String,
+}
+
+impl WebConfig {
+    pub fn load(root: &crate::config::Root) -> anyhow::Result<Option<WebConfig>> {
+        use anyhow::Context;
+        match crate::config::optional_section(&root.config, "web")? {
+            None => Ok(None),
+            Some(v) => {
+                let c: WebConfig = v.try_into().with_context(|| format!("{}: [web]", root.config.display()))?;
+                let host = c.origin.split_once("://").map(|(_, h)| h.split([':', '/']).next().unwrap_or("")).unwrap_or("");
+                if !(c.origin.starts_with("https://") || c.origin.starts_with("http://localhost")) {
+                    anyhow::bail!("{}: [web] origin must be https:// (or http://localhost, for trying it out): browsers allow passkeys only there", root.config.display());
+                }
+                if host != c.rp_id {
+                    anyhow::bail!("{}: [web] rp_id must be the origin's host ({host})", root.config.display());
+                }
+                Ok(Some(c))
+            }
+        }
+    }
+
+    fn rp(&self) -> RelyingParty {
+        RelyingParty { rp_id: self.rp_id.clone(), origin: self.origin.clone() }
+    }
+}
+
+const CODE_TTL: i64 = 600;
+const APPROVAL_TTL: i64 = 3600;
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn db(forge: &Forge) -> Result<rusqlite::Connection, Error> {
+    crate::store::open(&forge.root.dir).map_err(Error::Internal)
+}
+
+fn web(forge: &Forge) -> Result<WebConfig, Error> {
+    WebConfig::load(&forge.root).map_err(Error::Internal)?.ok_or_else(|| Error::NotFound("no passkeys here: mf.toml has no [web]".into()))
+}
+
+fn random_hex(n: usize) -> String {
+    use rand::RngCore;
+    let mut b = vec![0u8; n];
+    rand::thread_rng().fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+fn user_handle(user: &str) -> String {
+    use sha2::Digest;
+    b64u(&sha2::Sha256::digest(format!("microforge-user\0{user}").as_bytes())[..16])
+}
+
+/// The person's passkeys.
+fn credentials(c: &rusqlite::Connection, user: &str) -> Result<Vec<(Credential, String)>, Error> {
+    let mut st = c.prepare("SELECT id, x, y, sign_count, name FROM passkeys WHERE user = ?1 ORDER BY created").map_err(|e| Error::Internal(e.into()))?;
+    let rows = st
+        .query_map([user], |r| {
+            let id: String = r.get(0)?;
+            let x: Vec<u8> = r.get(1)?;
+            let y: Vec<u8> = r.get(2)?;
+            Ok((id, x, y, r.get::<_, i64>(3)?, r.get::<_, String>(4)?))
+        })
+        .map_err(|e| Error::Internal(e.into()))?;
+    let mut out = vec![];
+    for row in rows {
+        let (id, x, y, count, name) = row.map_err(|e| Error::Internal(e.into()))?;
+        let (Ok(x), Ok(y), Ok(idb)) = (<[u8; 32]>::try_from(x), <[u8; 32]>::try_from(y), unb64u(&id)) else { continue };
+        out.push((Credential { id: idb, x, y, sign_count: count as u32 }, name));
+    }
+    Ok(out)
+}
+
+fn principal_may(p: &Principal) -> Result<(), Error> {
+    if p.read_only || p.runner_profile().is_some() {
+        return Err(Error::Forbidden("this token can't manage passkeys or ask for approvals".into()));
+    }
+    Ok(())
+}
+
+/// `POST /api/passkeys/enrol`: a one-time code (10 minutes) for the token's person to enrol a passkey.
+pub fn enrol_code(forge: &Forge, p: &Principal) -> Result<Value, Error> {
+    principal_may(p)?;
+    let w = web(forge)?;
+    let code = random_hex(24);
+    let challenge: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    let expires = now() + CODE_TTL;
+    db(forge)?
+        .execute("INSERT INTO passkey_codes (code, user, challenge, expires) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![code, p.user, challenge, expires])
+        .map_err(|e| Error::Internal(e.into()))?;
+    Ok(json!({ "user": p.user, "url": format!("{}/ui/enrol?code={code}", w.origin), "expires": chrono::DateTime::from_timestamp(expires, 0).map(|t| t.to_rfc3339()) }))
+}
+
+fn live_code(c: &rusqlite::Connection, code: &str) -> Result<(String, Vec<u8>), Error> {
+    let row: Option<(String, Vec<u8>, i64, i64)> = c
+        .query_row("SELECT user, challenge, expires, used FROM passkey_codes WHERE code = ?1", [code], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .ok();
+    match row {
+        Some((user, ch, exp, 0)) if exp > now() => Ok((user, ch)),
+        Some((_, _, _, 0)) => Err(Error::Forbidden("this enrolment link has expired: ask for a new one (mf passkey enrol)".into())),
+        Some(_) => Err(Error::Forbidden("this enrolment link has been used".into())),
+        None => Err(Error::NotFound("no such enrolment link".into())),
+    }
+}
+
+/// `POST /api/passkeys/enrol/options` (public, with the code): what the browser's create() needs.
+pub fn enrol_options(forge: &Forge, body: &Value) -> Result<Value, Error> {
+    let w = web(forge)?;
+    let code = body.get("code").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("code".into()))?;
+    let c = db(forge)?;
+    let (user, challenge) = live_code(&c, code)?;
+    let exclude: Vec<Value> = credentials(&c, &user)?.iter().map(|(k, _)| json!({ "type": "public-key", "id": b64u(&k.id) })).collect();
+    Ok(json!({
+        "challenge": b64u(&challenge),
+        "rp": { "id": w.rp_id, "name": "microforge" },
+        "user": { "id": user_handle(&user), "name": user, "displayName": user },
+        "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }],
+        "authenticatorSelection": { "userVerification": "required", "residentKey": "preferred" },
+        "excludeCredentials": exclude,
+        "timeout": 120000,
+    }))
+}
+
+/// `POST /api/passkeys/enrol/finish` (public, with the code): the browser's create() answer.
+pub fn enrol_finish(forge: &Forge, body: &Value) -> Result<Value, Error> {
+    let w = web(forge)?;
+    let s = |k: &str| body.get(k).and_then(Value::as_str).ok_or_else(|| Error::BadRequest(format!("{k} is required")));
+    let code = s("code")?;
+    let c = db(forge)?;
+    let (user, challenge) = live_code(&c, code)?;
+    let cdj = unb64u(s("clientDataJSON")?).map_err(|e| Error::BadRequest(e.to_string()))?;
+    let att = unb64u(s("attestationObject")?).map_err(|e| Error::BadRequest(e.to_string()))?;
+    let cred = w.rp().verify_registration(&challenge, &cdj, &att).map_err(|e| Error::BadRequest(format!("the passkey didn't check out: {e}")))?;
+    let name = body.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()).unwrap_or("passkey").chars().take(60).collect::<String>();
+    let id = b64u(&cred.id);
+    // Single use: the code is spent with the insert, in one transaction.
+    let tx = c.unchecked_transaction().map_err(|e| Error::Internal(e.into()))?;
+    if tx.execute("UPDATE passkey_codes SET used = 1 WHERE code = ?1 AND used = 0", [code]).map_err(|e| Error::Internal(e.into()))? != 1 {
+        return Err(Error::Forbidden("this enrolment link has been used".into()));
+    }
+    tx.execute(
+        "INSERT INTO passkeys (id, user, x, y, sign_count, name, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![id, user, cred.x.to_vec(), cred.y.to_vec(), cred.sign_count as i64, name, crate::forge::now()],
+    )
+    .map_err(|e| Error::BadRequest(format!("storing the passkey: {e}")))?;
+    tx.commit().map_err(|e| Error::Internal(e.into()))?;
+    crate::audit::append_file(&forge.root.audit_path(), &user, "passkey_add", json!({ "user": user, "id": id, "name": name }))?;
+    Ok(json!({ "user": user, "id": id, "name": name }))
+}
+
+/// `GET /api/passkeys`: the token's person's passkeys.
+pub fn list(forge: &Forge, p: &Principal) -> Result<Value, Error> {
+    let c = db(forge)?;
+    let mut st = c.prepare("SELECT id, name, created FROM passkeys WHERE user = ?1 ORDER BY created").map_err(|e| Error::Internal(e.into()))?;
+    let rows: Vec<Value> = st
+        .query_map([&p.user], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "created": r.get::<_, String>(2)? })))
+        .map_err(|e| Error::Internal(e.into()))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(json!(rows))
+}
+
+/// `DELETE /api/passkeys/<id>`: one of the token's person's passkeys.
+pub fn revoke(forge: &Forge, p: &Principal, id: &str) -> Result<Value, Error> {
+    principal_may(p)?;
+    let n = db(forge)?.execute("DELETE FROM passkeys WHERE id = ?1 AND user = ?2", rusqlite::params![id, p.user]).map_err(|e| Error::Internal(e.into()))?;
+    if n == 0 {
+        return Err(Error::NotFound(format!("{} has no passkey {id}", p.user)));
+    }
+    crate::audit::append_file(&forge.root.audit_path(), &p.actor(), "passkey_revoke", json!({ "user": p.user, "id": id }))?;
+    Ok(json!({ "revoked": id }))
+}
+
+/// Ask `user` (the token's person) to approve `action` with a passkey: the approval's id and page.
+pub fn ask(forge: &Forge, user: &str, asked_by: &str, action: &str) -> Result<Value, Error> {
+    let w = web(forge)?;
+    if action.trim().is_empty() || action.len() > 2000 {
+        return Err(Error::BadRequest("action: what is to be approved, at most 2000 characters".into()));
+    }
+    let c = db(forge)?;
+    if credentials(&c, user)?.is_empty() {
+        return Err(Error::Refused(json!({ "error": format!("{user} has no passkey to approve with: enrol one first (mf passkey enrol)") })));
+    }
+    let id = random_hex(16);
+    let nonce: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    let t = now();
+    c.execute(
+        "INSERT INTO approvals (id, user, action, asked_by, nonce, state, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', ?6, ?7)",
+        rusqlite::params![id, user, action, asked_by, nonce, t, t + APPROVAL_TTL],
+    )
+    .map_err(|e| Error::Internal(e.into()))?;
+    Ok(json!({ "id": id, "user": user, "action": action, "url": format!("{}/ui/approve/{id}", w.origin), "state": "waiting" }))
+}
+
+/// `POST /api/approvals {action}`: an approval the token's person is asked for.
+pub fn ask_api(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error> {
+    principal_may(p)?;
+    let action = body.get("action").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("action: what is to be approved".into()))?;
+    ask(forge, &p.user, &p.actor(), action)
+}
+
+struct Approval {
+    user: String,
+    action: String,
+    nonce: Vec<u8>,
+    state: String,
+    expires: i64,
+}
+
+fn approval(c: &rusqlite::Connection, id: &str) -> Result<Approval, Error> {
+    c.query_row("SELECT user, action, nonce, state, expires FROM approvals WHERE id = ?1", [id], |r| {
+        Ok(Approval { user: r.get(0)?, action: r.get(1)?, nonce: r.get(2)?, state: r.get(3)?, expires: r.get(4)? })
+    })
+    .map_err(|_| Error::NotFound(format!("no approval {id}")))
+}
+
+/// `GET /api/approvals/<id>`: its state (the token's person's own approvals only).
+pub fn status(forge: &Forge, p: &Principal, id: &str) -> Result<Value, Error> {
+    let c = db(forge)?;
+    let a = approval(&c, id)?;
+    if a.user != p.user {
+        return Err(Error::NotFound(format!("no approval {id}")));
+    }
+    let state = if a.state == "waiting" && a.expires <= now() { "expired".to_string() } else { a.state };
+    Ok(json!({ "id": id, "user": a.user, "action": a.action, "state": state }))
+}
+
+/// Whether approval `id` was given by `user` for exactly `action` (for mf's own checks).
+#[allow(dead_code)]
+pub fn approved(forge: &Forge, id: &str, user: &str, action: &str) -> Result<bool, Error> {
+    let a = approval(&db(forge)?, id)?;
+    Ok(a.state == "approved" && a.user == user && a.action == action)
+}
+
+/// `GET /api/approvals/<id>/options` (public): what the browser's get() needs, and the action.
+pub fn approve_options(forge: &Forge, id: &str) -> Result<Value, Error> {
+    let w = web(forge)?;
+    let c = db(forge)?;
+    let a = approval(&c, id)?;
+    if a.state != "waiting" || a.expires <= now() {
+        return Err(Error::Refused(json!({ "error": format!("this approval is {}", if a.state == "waiting" { "expired" } else { a.state.as_str() }) })));
+    }
+    let allow: Vec<Value> = credentials(&c, &a.user)?.iter().map(|(k, _)| json!({ "type": "public-key", "id": b64u(&k.id) })).collect();
+    Ok(json!({
+        "user": a.user,
+        "action": a.action,
+        "challenge": b64u(&decision_challenge(&a.nonce, &a.action)),
+        "rpId": w.rp_id,
+        "allowCredentials": allow,
+        "userVerification": "required",
+        "timeout": 120000,
+    }))
+}
+
+/// `POST /api/approvals/<id>/finish` (public): the browser's get() answer; approves if it checks out.
+pub fn approve_finish(forge: &Forge, id: &str, body: &Value) -> Result<Value, Error> {
+    let w = web(forge)?;
+    let s = |k: &str| body.get(k).and_then(Value::as_str).ok_or_else(|| Error::BadRequest(format!("{k} is required")));
+    let c = db(forge)?;
+    let a = approval(&c, id)?;
+    if a.state != "waiting" || a.expires <= now() {
+        return Err(Error::Refused(json!({ "error": "this approval isn't waiting" })));
+    }
+    let cred_id = s("id")?;
+    let (cred, _) = credentials(&c, &a.user)?
+        .into_iter()
+        .find(|(k, _)| b64u(&k.id) == cred_id)
+        .ok_or_else(|| Error::Forbidden(format!("that passkey isn't one of {}'s", a.user)))?;
+    let b = |k: &str| -> Result<Vec<u8>, Error> { unb64u(s(k)?).map_err(|e| Error::BadRequest(e.to_string())) };
+    let (cdj, ad, sig) = (b("clientDataJSON")?, b("authenticatorData")?, b("signature")?);
+    let count = w
+        .rp()
+        .verify_assertion(&decision_challenge(&a.nonce, &a.action), &cred, &cdj, &ad, &sig)
+        .map_err(|e| Error::Forbidden(format!("the approval didn't check out: {e}")))?;
+    let tx = c.unchecked_transaction().map_err(|e| Error::Internal(e.into()))?;
+    if tx
+        .execute(
+            "UPDATE approvals SET state = 'approved', cred = ?1, cdj = ?2, ad = ?3, sig = ?4, decided = ?5 WHERE id = ?6 AND state = 'waiting'",
+            rusqlite::params![cred_id, cdj, ad, sig, now(), id],
+        )
+        .map_err(|e| Error::Internal(e.into()))?
+        != 1
+    {
+        return Err(Error::Refused(json!({ "error": "this approval isn't waiting" })));
+    }
+    tx.execute("UPDATE passkeys SET sign_count = ?1 WHERE id = ?2", rusqlite::params![count as i64, cred_id]).map_err(|e| Error::Internal(e.into()))?;
+    tx.commit().map_err(|e| Error::Internal(e.into()))?;
+    crate::audit::append_file(&forge.root.audit_path(), &a.user, "approval", json!({ "id": id, "user": a.user, "action": a.action, "passkey": cred_id }))?;
+    Ok(json!({ "id": id, "state": "approved", "action": a.action }))
+}
+
+const PAGE_HEAD: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>microforge</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:40em;margin:3em auto;padding:0 1em}
+pre{white-space:pre-wrap;background:#f4f4f4;padding:1em;border-radius:6px}button{font-size:1em;padding:.5em 1.2em}#out{margin-top:1em}</style>
+<script>
+const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const unb64u = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/') + '==='.slice((s.length+3)%4)), c => c.charCodeAt(0));
+async function post(path, body) { const r = await fetch(path, {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body)}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; }
+function say(t) { document.getElementById('out').textContent = t; }
+</script>"#;
+
+/// `GET /ui/enrol?code=...`: makes a passkey for the code's person.
+pub fn enrol_page() -> String {
+    format!(
+        r#"{PAGE_HEAD}
+<h1>Enrol a passkey</h1><p>This makes a passkey for microforge on this device. It is how you approve what only a person may.</p>
+<p><label>Name it <input id="name" value="" placeholder="e.g. laptop"></label></p><button id="go">Make the passkey</button><div id="out"></div>
+<script>
+const code = new URLSearchParams(location.search).get('code');
+document.getElementById('go').onclick = async () => {{ try {{
+  const o = await post('/api/passkeys/enrol/options', {{code}});
+  o.challenge = unb64u(o.challenge); o.user.id = unb64u(o.user.id); o.excludeCredentials = o.excludeCredentials.map(c => ({{...c, id: unb64u(c.id)}}));
+  const c = await navigator.credentials.create({{publicKey: o}});
+  const r = await post('/api/passkeys/enrol/finish', {{code, name: document.getElementById('name').value, clientDataJSON: b64u(c.response.clientDataJSON), attestationObject: b64u(c.response.attestationObject)}});
+  say('Enrolled ' + r.name + ' for ' + r.user + '.');
+}} catch (e) {{ say('Not enrolled: ' + e.message); }} }};
+</script>"#
+    )
+}
+
+/// `GET /ui/approve/<id>`: shows the action and signs it.
+pub fn approve_page() -> String {
+    format!(
+        r#"{PAGE_HEAD}
+<h1>Approve</h1><p id="who"></p><pre id="action">…</pre><button id="go" disabled>Approve with my passkey</button><div id="out"></div>
+<script>
+const id = location.pathname.split('/').pop(); let o;
+(async () => {{ try {{ const r = await fetch('/api/approvals/' + id + '/options'); o = await r.json(); if (!r.ok) throw new Error(o.error || r.status);
+  document.getElementById('who').textContent = 'Asked of ' + o.user + ':'; document.getElementById('action').textContent = o.action; document.getElementById('go').disabled = false;
+}} catch (e) {{ say(e.message); }} }})();
+document.getElementById('go').onclick = async () => {{ try {{
+  const c = await navigator.credentials.get({{publicKey: {{challenge: unb64u(o.challenge), rpId: o.rpId, allowCredentials: o.allowCredentials.map(x => ({{...x, id: unb64u(x.id)}})), userVerification: 'required', timeout: o.timeout}}}});
+  await post('/api/approvals/' + id + '/finish', {{id: c.id, clientDataJSON: b64u(c.response.clientDataJSON), authenticatorData: b64u(c.response.authenticatorData), signature: b64u(c.response.signature)}});
+  say('Approved.'); document.getElementById('go').disabled = true;
+}} catch (e) {{ say('Not approved: ' + e.message); }} }};
+</script>"#
+    )
+}

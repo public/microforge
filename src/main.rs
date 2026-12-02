@@ -23,6 +23,8 @@ mod store;
 mod server;
 mod setup;
 mod tls;
+mod webauthn;
+mod passkeys;
 mod token_api;
 mod workflow;
 
@@ -212,6 +214,11 @@ enum Cmd {
     },
     /// Which person and role your token acts as.
     Whoami,
+    /// Your passkeys (mf-ys9.1): what you approve human-only actions with.
+    Passkey {
+        #[command(subcommand)]
+        cmd: PasskeyCmd,
+    },
     /// Run a runner profile's jobs outside mf's sandbox (mf-chb.9): over ssh on another machine
     /// (--ssh user@host), or in a directory here (--local). Needs a runner token: an agent token
     /// named runner.<profile>, limited to the profile's repos.
@@ -525,6 +532,23 @@ enum PackageCmd {
 }
 
 #[derive(Subcommand)]
+enum PasskeyCmd {
+    /// A one-time link (10 minutes) to make a passkey in your browser.
+    Enrol,
+    /// Your passkeys.
+    List,
+    /// Remove one of your passkeys.
+    Revoke { id: String },
+    /// Ask yourself to approve an action with a passkey; prints the link, and waits for it with --wait.
+    Approve {
+        action: String,
+        /// Seconds to wait for the approval (exit 0 only if approved).
+        #[arg(long)]
+        wait: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
 enum HookCmd {
     Update { refname: String, old: String, new: String },
     PostReceive,
@@ -606,6 +630,9 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable for {} day(s)", m.every_hours, m.prune_days);
                 maintenance::spawn(root.clone(), m);
             }
+            if let Some(w) = passkeys::WebConfig::load(&root)? {
+                eprintln!("mf serve: passkeys for {} (pages at {})", w.rp_id, w.origin);
+            }
             let mut forge = forge::Forge::new(root);
             forge.limits = file.limits();
             let forge = Arc::new(forge);
@@ -678,6 +705,7 @@ fn run(cli: Cli) -> Result<i32> {
             backup::BackupConfig::load(&root)?;
             maintenance::MaintenanceConfig::load(&root)?;
             retention::RetentionConfig::load(&root)?;
+            passkeys::WebConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
         Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, read_only, root: None, .. } } => {
@@ -824,6 +852,14 @@ fn run(cli: Cli) -> Result<i32> {
                 _ => bail!("say where jobs run: --ssh user@host, or --local"),
             };
             runner::Runner { client: client()?, profile: profile.clone(), exec, workdir: workdir.clone(), once: *once }.run()?;
+        }
+        Cmd::Passkey { cmd: PasskeyCmd::Enrol } => client()?.passkey_enrol()?,
+        Cmd::Passkey { cmd: PasskeyCmd::List } => client()?.passkey_list()?,
+        Cmd::Passkey { cmd: PasskeyCmd::Revoke { id } } => client()?.passkey_revoke(id)?,
+        Cmd::Passkey { cmd: PasskeyCmd::Approve { action, wait } } => {
+            if !client()?.passkey_approve(action, *wait)? {
+                return Ok(1);
+            }
         }
         Cmd::Setup { check, remove } => {
             let mode = if *remove { setup::Mode::Remove } else if *check { setup::Mode::Check } else { setup::Mode::Apply };

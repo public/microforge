@@ -399,6 +399,91 @@ fn a_continue_on_error_job_fails_on_its_own_and_the_run_still_passes() {
 }
 
 #[test]
+fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
+    use base64::Engine;
+    use p256::ecdsa::signature::Signer;
+    use p256::elliptic_curve::Generate;
+    use sha2::Digest;
+    let b64u = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let unb64u = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    // Without [web] there are no passkeys.
+    refused_says(&mf(&s, &owner, &["passkey", "enrol"]), "no [web]");
+    let port = s.url.rsplit(':').next().unwrap().to_string();
+    let origin = format!("http://localhost:{port}");
+    let conf = root.join("mf.toml");
+    std::fs::write(&conf, format!("{}\n[web]\norigin = \"{origin}\"\nrp_id = \"localhost\"\n", std::fs::read_to_string(&conf).unwrap())).unwrap();
+    // The enrolment page needs no token; its code is its key.
+    let out = ok(&mf(&s, &owner, &["passkey", "enrol"]));
+    let url = out.lines().find(|l| l.contains("/ui/enrol?code=")).unwrap().trim().to_string();
+    assert!(url.starts_with(&format!("{origin}/ui/enrol?code=")), "{url}");
+    let code = url.rsplit('=').next().unwrap().to_string();
+    let page = ureq::get(&format!("{}/ui/enrol?code={code}", s.url)).call().unwrap().into_string().unwrap();
+    assert!(page.contains("navigator.credentials.create"));
+    let post = |path: &str, body: serde_json::Value| ureq::post(&format!("{}{path}", s.url)).send_json(body);
+    let opts: serde_json::Value = post("/api/passkeys/enrol/options", serde_json::json!({ "code": code })).unwrap().into_json().unwrap();
+    assert_eq!((opts["rp"]["id"].as_str(), opts["user"]["name"].as_str()), (Some("localhost"), Some("alex")));
+    // The authenticator: a P-256 key, as a browser's would answer.
+    let key = p256::ecdsa::SigningKey::generate();
+    let rp_hash = sha2::Sha256::digest(b"localhost").to_vec();
+    let cred_id = b"test-passkey-1".to_vec();
+    let mut ad = rp_hash.clone();
+    ad.push(0x45); // user present, verified, attested credential data
+    ad.extend_from_slice(&0u32.to_be_bytes());
+    ad.extend_from_slice(&[0u8; 16]);
+    ad.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+    ad.extend_from_slice(&cred_id);
+    let pt = key.verifying_key().to_sec1_point(false);
+    let cose = ciborium::Value::Map(vec![
+        (1.into(), 2.into()),
+        (3.into(), (-7).into()),
+        ((-1).into(), 1.into()),
+        ((-2).into(), ciborium::Value::Bytes(pt.x().unwrap().to_vec())),
+        ((-3).into(), ciborium::Value::Bytes(pt.y().unwrap().to_vec())),
+    ]);
+    ciborium::ser::into_writer(&cose, &mut ad).unwrap();
+    let att = ciborium::Value::Map(vec![("fmt".into(), "none".into()), ("attStmt".into(), ciborium::Value::Map(vec![])), ("authData".into(), ciborium::Value::Bytes(ad))]);
+    let mut att_bytes = vec![];
+    ciborium::ser::into_writer(&att, &mut att_bytes).unwrap();
+    let cdj = |ty: &str, ch: &str, origin: &str| serde_json::json!({ "type": ty, "challenge": ch, "origin": origin, "crossOrigin": false }).to_string().into_bytes();
+    let enrol = serde_json::json!({ "code": code, "name": "laptop", "clientDataJSON": b64u(&cdj("webauthn.create", opts["challenge"].as_str().unwrap(), &origin)), "attestationObject": b64u(&att_bytes) });
+    let done: serde_json::Value = post("/api/passkeys/enrol/finish", enrol.clone()).unwrap().into_json().unwrap();
+    assert_eq!((done["user"].as_str(), done["name"].as_str()), (Some("alex"), Some("laptop")));
+    // The code is spent.
+    assert!(matches!(post("/api/passkeys/enrol/finish", enrol), Err(ureq::Error::Status(403, _))));
+    assert!(ok(&mf(&s, &owner, &["passkey", "list"])).contains("laptop"));
+    // An approval of one exact action, signed by that passkey.
+    let asked = ok(&mf(&s, &owner, &["passkey", "approve", "merge agent/x at 0123abcd into main"]));
+    let aurl = asked.lines().find(|l| l.contains("/ui/approve/")).unwrap().trim().to_string();
+    let id = aurl.rsplit('/').next().unwrap().to_string();
+    let ao: serde_json::Value = ureq::get(&format!("{}/api/approvals/{id}/options", s.url)).call().unwrap().into_json().unwrap();
+    assert_eq!(ao["action"], "merge agent/x at 0123abcd into main");
+    let sign = |origin: &str, count: u32| {
+        let c = cdj("webauthn.get", ao["challenge"].as_str().unwrap(), origin);
+        let mut a = rp_hash.clone();
+        a.push(0x05);
+        a.extend_from_slice(&count.to_be_bytes());
+        let mut msg = a.clone();
+        msg.extend_from_slice(&sha2::Sha256::digest(&c));
+        let sig: p256::ecdsa::Signature = key.sign(&msg);
+        serde_json::json!({ "id": b64u(&cred_id), "clientDataJSON": b64u(&c), "authenticatorData": b64u(&a), "signature": b64u(sig.to_der().as_bytes()) })
+    };
+    // Signed on another site, it's refused; signed here, it approves; once approved, that's that.
+    assert!(matches!(post(&format!("/api/approvals/{id}/finish"), sign("https://evil.example", 1)), Err(ureq::Error::Status(403, _))));
+    let approved: serde_json::Value = post(&format!("/api/approvals/{id}/finish"), sign(&origin, 1)).unwrap().into_json().unwrap();
+    assert_eq!(approved["state"], "approved");
+    assert!(matches!(post(&format!("/api/approvals/{id}/finish"), sign(&origin, 2)), Err(ureq::Error::Status(409, _))));
+    let st = json(&mf(&s, &owner, &["--json", "passkey", "approve", "anything", "--wait", "0"]));
+    assert_eq!(st["state"], "waiting", "a fresh approval waits: {st}");
+    let _ = unb64u;
+    let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
+    assert!(log.contains("passkey_add") && log.contains("\"approval\""), "{log}");
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

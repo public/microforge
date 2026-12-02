@@ -31,6 +31,10 @@ ureq = { version = "2", features = ["json"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+# Passkeys (src/webauthn.rs, mf-ys9.1): ES256 verification and CBOR, as wicket's console has them,
+# at its versions (the CI image's crate cache).
+p256 = { version = "0.14", features = ["ecdsa", "getrandom"] }
+ciborium = "0.2"
 
 [dev-dependencies]
 # Stand-ins for S3 and other servers in tests; mf itself serves with hyper (src/http.rs).

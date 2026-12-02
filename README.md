@@ -149,6 +149,14 @@ git config --global credential.http://127.0.0.1:8470.helper \
 - Every record names who acted and for whom: CI notes (`pushed_by`, `on_behalf_of`), reviews
   (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
   `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.
+- **Passkeys (mf-ys9.1).** With `[web]` in mf.toml (`origin`, the https:// origin mf's pages are
+  served at, and `rp_id`, its host), a person can enrol a passkey: `mf passkey enrol` prints a
+  one-time link (10 minutes) to open in their browser. Approvals ask that person to approve one
+  exact action with it: `mf passkey approve "<action>" [--wait S]` prints a link; the page shows the
+  action and signs a challenge bound to that text, and mf keeps what was signed. `mf passkey list`
+  and `revoke` manage them. ES256 passkeys only, with user verification. The pages and their two
+  ceremony endpoints need no token (an enrolment has its code, an approval needs the person's
+  passkey); everything else does. Human-only paths (mf-spl.1) will ask for these approvals.
 - `mf serve --tls-listen 0.0.0.0:443 --tls-cert C --tls-key K` also serves HTTPS, beside
   plain HTTP on `--listen` (then keep that on loopback). A client trusts a self-signed certificate with
   `MF_CA_FILE=<cert.pem>`; git with `http.sslCAInfo`.

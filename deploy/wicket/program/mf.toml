@@ -146,3 +146,9 @@ prune_days = 3
 [retention]
 log_days = 14
 versions = 20
+
+# Passkeys (mf-ys9.1): mf's pages are at its public name, which passkeys are bound to for good
+# (Alex, 2026-12-02). The edge box serves it (TLS) and relays to mf over home1's tunnel.
+[web]
+origin = "https://forge.prol.etari.at"
+rp_id = "forge.prol.etari.at"

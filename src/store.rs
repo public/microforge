@@ -72,6 +72,37 @@ pub fn open(root: &Path) -> Result<Connection> {
          );
          CREATE TABLE IF NOT EXISTS package_gone (rel TEXT PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, beat INTEGER NOT NULL, serve TEXT);
+         CREATE TABLE IF NOT EXISTS passkeys (
+            id         TEXT PRIMARY KEY,
+            user       TEXT NOT NULL,
+            x          BLOB NOT NULL,
+            y          BLOB NOT NULL,
+            sign_count INTEGER NOT NULL,
+            name       TEXT NOT NULL,
+            created    TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS passkey_codes (
+            code      TEXT PRIMARY KEY,
+            user      TEXT NOT NULL,
+            challenge BLOB NOT NULL,
+            expires   INTEGER NOT NULL,
+            used      INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS approvals (
+            id       TEXT PRIMARY KEY,
+            user     TEXT NOT NULL,
+            action   TEXT NOT NULL,
+            asked_by TEXT NOT NULL,
+            nonce    BLOB NOT NULL,
+            state    TEXT NOT NULL,
+            created  INTEGER NOT NULL,
+            expires  INTEGER NOT NULL,
+            cred     TEXT,
+            cdj      BLOB,
+            ad       BLOB,
+            sig      BLOB,
+            decided  INTEGER
+         );
          CREATE TABLE IF NOT EXISTS remote_jobs (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
             profile    TEXT NOT NULL,

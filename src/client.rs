@@ -657,6 +657,56 @@ impl Client {
         Ok(())
     }
 
+    pub fn passkey_enrol(&self) -> Result<()> {
+        let v = self.post("/api/passkeys/enrol", json!({}))?;
+        self.print(&v, |v| format!("Open this in your browser within 10 minutes to make a passkey for {}:\n{}", v["user"].as_str().unwrap_or("?"), v["url"].as_str().unwrap_or("?")));
+        Ok(())
+    }
+
+    pub fn passkey_list(&self) -> Result<()> {
+        let v = self.get("/api/passkeys")?;
+        self.print(&v, |v| {
+            let rows: Vec<String> = v.as_array().into_iter().flatten().map(|k| format!("{}  {}  {}", k["id"].as_str().unwrap_or("?"), k["name"].as_str().unwrap_or("?"), k["created"].as_str().unwrap_or("?"))).collect();
+            if rows.is_empty() { "no passkeys (mf passkey enrol)".into() } else { rows.join("\n") }
+        });
+        Ok(())
+    }
+
+    pub fn passkey_revoke(&self, id: &str) -> Result<()> {
+        let v: Value = self.call("DELETE", &format!("/api/passkeys/{}", enc(id)), None)?.into_json()?;
+        self.print(&v, |_| format!("revoked {id}"));
+        Ok(())
+    }
+
+    /// Ask for an approval of `action`; with `wait`, whether it was approved in time.
+    pub fn passkey_approve(&self, action: &str, wait: Option<u64>) -> Result<bool> {
+        let v = self.post("/api/approvals", json!({ "action": action }))?;
+        let id = v["id"].as_str().unwrap_or("").to_string();
+        if !self.json {
+            println!("Approve with your passkey:\n{}", v["url"].as_str().unwrap_or("?"));
+        }
+        let Some(secs) = wait else {
+            if self.json {
+                println!("{v}");
+            }
+            return Ok(true);
+        };
+        let until = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let s = self.get(&format!("/api/approvals/{}", enc(&id)))?;
+            let state = s["state"].as_str().unwrap_or("").to_string();
+            if state != "waiting" || Instant::now() >= until {
+                if self.json {
+                    println!("{s}");
+                } else {
+                    println!("{state}");
+                }
+                return Ok(state == "approved");
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
     pub fn whoami_json(&self) -> Result<Value> {
         self.get("/api/whoami")
     }
