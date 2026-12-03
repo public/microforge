@@ -847,12 +847,20 @@ impl Forge {
     /// never deleted, and no push may make one.
     pub fn tag_create(&self, p: &Principal, repo_name: &str, name: &str, rev: Option<&str>, message: Option<&str>) -> Result<Value> {
         let repo = self.repo(repo_name)?;
+        let protected = crate::policy::tag_protected(&repo, name);
         let (sha, chosen) = match rev {
             Some(rev) => (self.rev(&repo, rev)?.ok_or_else(|| Error::NotFound(format!("no commit {rev} (unknown or ambiguous)")))?, None),
-            None => self.newest_releasable(repo_name)?,
+            None if protected => self.newest_releasable(repo_name, name)?,
+            None => (git::resolve(&repo, MAIN)?.ok_or_else(|| Error::NotFound("no main to tag".into()))?, Some("main's head".into())),
         };
-        let plan = self.tag_plan(repo_name, name, &sha)?;
-        let released = self.tag_release(repo_name, name, &plan)?;
+        // A protected tag (mf-wgx.13) releases the commit's signed build; any other is plain.
+        let released = if protected {
+            let plan = self.tag_plan(repo_name, name, &sha)?;
+            self.tag_release(repo_name, name, &plan)?
+        } else {
+            self.tag_plan_plain(repo_name, name, &sha)?;
+            vec![]
+        };
         let _g = self.write.lock().unwrap();
         let full = git::tag_ref(name).map_err(|e| Error::BadRequest(e.to_string()))?;
         if let Some(at) = git::resolve(&repo, &full)? {
@@ -872,7 +880,7 @@ impl Forge {
     /// The commit `mf tag create <name>` tags when given none (Alex, 2026-12-03): the newest on
     /// main whose every signed build is published, so its whole run passed (mf-3mx); main itself
     /// when main's workflows sign nothing. Says which and why.
-    fn newest_releasable(&self, repo_name: &str) -> Result<(String, Option<String>)> {
+    fn newest_releasable(&self, repo_name: &str, name: &str) -> Result<(String, Option<String>)> {
         const LOOK: usize = 200;
         let repo = self.repo(repo_name)?;
         let main = git::resolve(&repo, MAIN)?.ok_or_else(|| Error::NotFound("no main to tag".into()))?;
@@ -882,7 +890,12 @@ impl Forge {
         }
         let names: Vec<&str> = signed.iter().map(|p| p.package.as_str()).collect();
         for (i, sha) in git::rev_list(&repo, &main, None, LOOK)?.into_iter().enumerate() {
-            let built = signed.iter().all(|p| self.package_version(repo_name, &p.package, &p.version_for(&sha)).is_ok_and(|v| v.files.iter().any(|f| f.name.ends_with(".sig"))));
+            // Signed, and (for a tag naming a version) that version's build (mf-wgx.13, Wicket).
+            let built = signed.iter().all(|p| {
+                self.package_version(repo_name, &p.package, &p.version_for(&sha)).is_ok_and(|v| {
+                    v.files.iter().any(|f| f.name.ends_with(".sig")) && crate::policy::tag_version(name).is_none_or(|x| v.files.iter().filter(|f| f.name.ends_with(".sig")).all(|f| crate::policy::file_is_version(&f.name, x)))
+                })
+            });
             if built {
                 let why = match i {
                     0 => format!("main's head, its {} signed", names.join(", ")),
@@ -891,7 +904,8 @@ impl Forge {
                 return Ok((sha, Some(why)));
             }
         }
-        Err(Error::Refused(json!({ "error": format!("none of main's last {LOOK} commits has a signed {} build yet: tag once a run on main passes", names.join(", ")) })))
+        let which = crate::policy::tag_version(name).map(|x| format!(" of version {x}")).unwrap_or_default();
+        Err(Error::Refused(json!({ "error": format!("none of main's last {LOOK} commits has a signed {} build{which} yet: tag once a run on main that builds it passes", names.join(", ")) })))
     }
 
     /// What tagging `sha` as `name` takes (mf-wgx.13), checked, before anything is made: the tag
@@ -927,6 +941,15 @@ impl Forge {
                     })));
                 }
             };
+            // A tag naming a version releases only that version's build (mf-wgx.13, Wicket): tagging
+            // v0.0.2 before the version bump would release a 0.0.1 binary as v0.0.2, for good.
+            let off = crate::policy::tag_version(name).and_then(|x| v.files.iter().find(|f| f.name.ends_with(".sig") && !crate::policy::file_is_version(&f.name, x)).map(|f| (x, f)));
+            if let Some((x, f)) = off {
+                return Err(Error::Refused(json!({
+                    "error": format!("{}'s signed {} build isn't version {x} ({}): bump the version, then tag the commit that builds it", &sha[..12.min(sha.len())], publish.package, f.name.trim_end_matches(".sig")),
+                    "sha": sha,
+                })));
+            }
             let release = crate::ci::release_package(&publish.package);
             if self.package_version(repo_name, &release, name).is_ok() {
                 return Err(Error::Refused(json!({ "error": format!("{release} {name} exists already: releases never change"), "sha": sha })));
@@ -934,6 +957,31 @@ impl Forge {
             releases.push(TagRelease { package: publish.package.clone(), built, release, version: v });
         }
         Ok(TagPlan { releases })
+    }
+
+    /// An unprotected tag through `mf tag create`: on main, and new.
+    fn tag_plan_plain(&self, repo_name: &str, name: &str, sha: &str) -> Result<()> {
+        let repo = self.repo(repo_name)?;
+        let full = git::tag_ref(name).map_err(|e| Error::BadRequest(e.to_string()))?;
+        let on_main = match git::resolve(&repo, MAIN)? {
+            Some(m) => git::is_ancestor(&repo, sha, &m)?,
+            None => false,
+        };
+        if !on_main {
+            return Err(Error::Refused(json!({ "error": format!("{} is not on main: tags name commits on main", &sha[..12.min(sha.len())]), "sha": sha })));
+        }
+        if let Some(at) = git::resolve(&repo, &full)? {
+            return Err(Error::Refused(json!({ "error": format!("tag {name} exists, on {}", &at[..12]), "sha": at })));
+        }
+        Ok(())
+    }
+
+    /// Whether a release holds tag `name` (mf-wgx.13): its release package has a version so named.
+    /// Such a tag is locked, as GitHub's immutable releases lock theirs: never moved or deleted,
+    /// its name never reused.
+    pub fn tag_locked(&self, repo_name: &str, name: &str) -> bool {
+        let Ok(repo) = self.repo(repo_name) else { return true };
+        crate::ci::signed_publishes(&repo).iter().any(|p| self.package_version(repo_name, &crate::ci::release_package(&p.package), name).is_ok())
     }
 
     /// Copies a planned tag's builds to their release packages (as CI, who alone makes their

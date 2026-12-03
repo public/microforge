@@ -44,13 +44,12 @@ pub fn check_push(role: Option<Role>, refname: &str, push: Option<&[String]>) ->
     if refname == crate::forge::MAIN {
         return Err("main moves only through `mf merge`".into());
     }
-    // A tag (mf-wgx.13): an owner's token, not scoped to some branches, may push one; the update
-    // hook then checks it as `mf tag create` does (`check_tag`), and post-receive releases it.
+    // A tag (mf-wgx.13): a token not scoped to some branches may push one, as git allows; the
+    // update hook then applies main's protected tags (`check_tag`).
     if refname.starts_with("refs/tags/") {
-        return match (push, role) {
-            (Some(pats), _) => Err(format!("this token pushes only {}, not tags", pats.join(", "))),
-            (None, Some(Role::Owner)) => Ok(()),
-            _ => Err("only an owner's token pushes tags".into()),
+        return match push {
+            Some(pats) => Err(format!("this token pushes only {}, not tags", pats.join(", "))),
+            None => Ok(()),
         };
     }
     for (prefix, what) in [
@@ -80,24 +79,40 @@ pub fn check_push(role: Option<Role>, refname: &str, push: Option<&[String]>) ->
     Ok(())
 }
 
-/// A pushed tag, checked as `mf tag create` checks one (mf-wgx.13): new (tags never move or go),
-/// naming a commit on main with a signed build, whose release doesn't exist yet.
-fn check_tag(refname: &str, old: &str, new: &str) -> std::result::Result<(), String> {
+/// A pushed tag (mf-wgx.13, Alex 2026-12-03: as GitHub's tag rulesets). A plain tag is plain git:
+/// made, moved or deleted. A protected one (main's policy, `v*` by default) is made only by an
+/// owner's token, checked as `mf tag create` checks one (on main, a signed build of its version,
+/// no release yet), and never moved or deleted. A tag a release holds is locked either way.
+fn check_tag(role: Option<Role>, refname: &str, old: &str, new: &str) -> std::result::Result<(), String> {
     let name = refname.trim_start_matches("refs/tags/");
+    let root = std::env::var("MF_ROOT").map_err(|_| "MF_ROOT not set".to_string())?;
+    let repo = repo_name().map_err(|e| format!("{e:#}"))?;
+    let here = std::env::current_dir().map_err(|e| e.to_string())?;
+    let forge = crate::forge::Forge::new(crate::config::Root::new(PathBuf::from(&root)));
+    let protected = crate::policy::tag_protected(&here, name);
+    if forge.tag_locked(&repo, name) {
+        return Err(format!("{name} is a release's tag: never moved, deleted or reused"));
+    }
     if old != ZERO {
-        return Err(if new == ZERO { "tags are never deleted".into() } else { "tags never move".into() });
+        if protected {
+            return Err(format!("{name} is a protected tag ({}): never {}", crate::policy::PATH, if new == ZERO { "deleted" } else { "moved" }));
+        }
+        return Ok(());
+    }
+    if !protected {
+        return Ok(());
+    }
+    if role != Some(Role::Owner) {
+        return Err(format!("{name} is a protected tag ({}): only an owner's token makes one", crate::policy::PATH));
     }
     if std::env::var("MF_NO_MERGE").is_ok_and(|v| v == "1") {
         return Err("this token never merges, so it tags nothing".into());
     }
-    let root = std::env::var("MF_ROOT").map_err(|_| "MF_ROOT not set".to_string())?;
-    let repo = repo_name().map_err(|e| format!("{e:#}"))?;
     let out = std::process::Command::new("git").args(["rev-parse", "--verify", "--quiet", &format!("{new}^{{commit}}")]).output().map_err(|e| e.to_string())?;
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || sha.is_empty() {
         return Err("a tag names a commit".into());
     }
-    let forge = crate::forge::Forge::new(crate::config::Root::new(PathBuf::from(root)));
     forge.tag_plan(&repo, name, &sha).map(|_| ()).map_err(|e| match e {
         crate::forge::Error::Refused(v) => v["error"].as_str().unwrap_or("refused").to_string(),
         e => format!("{e:?}"),
@@ -118,7 +133,7 @@ pub fn run_update(refname: &str, old: &str, new: &str) -> i32 {
         None => None,
         Some(s) => Some(serde_json::from_str(&s).unwrap_or_else(|_| vec![String::new()])),
     };
-    let checked = check_push(role, refname, push.as_deref()).and_then(|()| if refname.starts_with("refs/tags/") { check_tag(refname, old, new) } else { Ok(()) });
+    let checked = check_push(role, refname, push.as_deref()).and_then(|()| if refname.starts_with("refs/tags/") { check_tag(role, refname, old, new) } else { Ok(()) });
     match checked {
         Ok(()) => 0,
         Err(why) => {
@@ -172,10 +187,13 @@ pub fn run_post_receive() -> Result<()> {
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         let parts: Vec<&str> = line.split_whitespace().collect();
-        let [_old, new, refname] = parts[..] else { continue };
-        // A pushed tag, checked by the update hook (mf-wgx.13): its builds released now.
-        if let (Some(name), false) = (refname.strip_prefix("refs/tags/"), new == ZERO) {
-            release_pushed_tag(&root, &repo, name, new, &user, on_behalf_of.as_deref());
+        let [old, new, refname] = parts[..] else { continue };
+        // A protected tag, made by push and checked by the update hook (mf-wgx.13): its builds
+        // released now. Any other tag is plain git.
+        if let Some(name) = refname.strip_prefix("refs/tags/") {
+            if old == ZERO && new != ZERO && crate::policy::tag_protected(&cwd, name) {
+                release_pushed_tag(&root, &repo, name, new, &user, on_behalf_of.as_deref());
+            }
             continue;
         }
         if new == ZERO || !refname.starts_with("refs/heads/") {
@@ -223,7 +241,7 @@ mod tests {
         assert!(check_push(a, "refs/heads/agent/mf-1-x", None).is_ok());
         assert!(check_push(a, "refs/heads/main", None).is_err());
         assert!(check_push(a, "refs/heads/feature/x", None).is_ok());
-        assert!(check_push(a, "refs/tags/v1", None).is_err());
+        assert!(check_push(a, "refs/tags/v1", None).is_ok(), "the update hook decides tags");
         assert!(check_push(a, "refs/notes/ci", None).is_err());
         assert!(check_push(a, "refs/notes/review", None).is_err());
         assert!(check_push(a, "refs/mf/audit", None).is_err());
@@ -255,13 +273,13 @@ mod tests {
     }
 
     #[test]
-    fn only_an_owners_unscoped_token_pushes_a_tag() {
-        // mf-wgx.13: and the update hook checks it as mf tag create does.
+    fn an_unscoped_token_pushes_tags_and_the_update_hook_applies_protection() {
+        // mf-wgx.13: plain git for any unscoped token; check_tag then applies protected tags.
         assert!(check_push(Some(Role::Owner), "refs/tags/v1", None).is_ok());
+        assert!(check_push(Some(Role::Agent), "refs/tags/scratch", None).is_ok());
         let pats = vec!["agent/*".to_string()];
         assert!(check_push(Some(Role::Owner), "refs/tags/v1", Some(pats.as_slice())).unwrap_err().contains("not tags"));
-        assert!(check_push(Some(Role::Agent), "refs/tags/v1", None).unwrap_err().contains("owner"));
-        assert!(check_push(Some(Role::Reader), "refs/tags/v1", None).is_err());
+        assert!(check_push(None, "refs/tags/v1", None).is_err());
     }
 
     #[test]

@@ -1924,7 +1924,7 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
     std::fs::write(
         work.join(".mf/workflows/build.yml"),
-        "jobs:\n  build:\n    steps:\n      - run: mkdir -p dist && echo built > dist/w-1-x.tar.gz && (cd dist && sha256sum w-1-x.tar.gz > w-1-x.tar.gz.sha256)\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n      sign: [dist/*.tar.gz]\n",
+        "jobs:\n  build:\n    steps:\n      - run: v=$(cat VERSION 2>/dev/null || echo 1) && mkdir -p dist && echo built > dist/w-$v-x.tar.gz && (cd dist && sha256sum w-$v-x.tar.gz > w-$v-x.tar.gz.sha256)\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n      sign: [dist/*.tar.gz]\n",
     )
     .unwrap();
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-70-build"]));
@@ -2032,56 +2032,99 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     }
     assert!(!a(&["package", "show", "w-main", &sha2]).status.success(), "nothing published without a key");
 
-    // mf-wgx.13: an owner's tag releases the commit's signed build, files unchanged, in w-release
-    // under the tag's name. A commit with no signed build can't be tagged.
+    // mf-wgx.13 (Alex, 2026-12-03: as GitHub's tag rulesets). With no policy, v* tags are
+    // protected: an owner's tag releases the commit's signed build, files unchanged, in w-release
+    // under the tag's name, refused without a signed build of the version the tag names.
     let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "rel"], args].concat());
-    let t = o(&["tag", "create", "v0.1.0", &sha2]);
-    assert!(!t.status.success() && String::from_utf8_lossy(&t.stderr).contains("has no signed w-main build"), "{}", String::from_utf8_lossy(&t.stderr));
-    assert!(!o(&["tag", "list"]).stdout.windows(6).any(|w| w == b"v0.1.0"), "no tag made");
-    let tagged = ok(&o(&["tag", "create", "v0.1.0", &sha, "-m", "first release"]));
-    assert!(tagged.contains("tagged v0.1.0") && tagged.contains("released w-release v0.1.0"), "{tagged}");
-    let build = json(&a(&["package", "show", "w-main", &sha, "--json"]));
-    let release = json(&a(&["package", "show", "w-release", "v0.1.0", "--json"]));
+    let said = |out: &Output| String::from_utf8_lossy(&out.stderr).to_string();
+    let t = o(&["tag", "create", "v1", &sha2]);
+    assert!(!t.status.success() && said(&t).contains("has no signed w-main build"), "{}", said(&t));
+    assert!(!ok(&o(&["tag", "list"])).contains("v1"), "no tag made");
+    let t = o(&["tag", "create", "v2", &sha]);
+    assert!(!t.status.success() && said(&t).contains("isn't version 2"), "a version 1 build: {}", said(&t));
+    let tagged = ok(&o(&["tag", "create", "v1", &sha, "-m", "first release"]));
+    assert!(tagged.contains("tagged v1") && tagged.contains("released w-release v1"), "{tagged}");
     let files = |v: &serde_json::Value| v["files"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap().to_string(), f["sha256"].as_str().unwrap().to_string())).collect::<Vec<_>>();
-    assert_eq!(files(&release), files(&build), "the build's files, byte for byte, the .sig included");
-    // Only a tag makes a release version; and neither moves.
+    let show = |pkg: &str, ver: &str| json(&a(&["package", "show", pkg, ver, "--json"]));
+    assert_eq!(files(&show("w-release", "v1")), files(&show("w-main", &sha)), "the build's files, byte for byte, the .sig included");
+    // Only a tag makes a release version.
     let mine = tmp.path().join("w-1-x.tar.gz");
     std::fs::write(&mine, "mine").unwrap();
-    let up = o(&["package", "upload", "w-release", "v0.2.0", mine.to_str().unwrap()]);
-    assert!(!up.status.success() && String::from_utf8_lossy(&up.stderr).contains("only CI creates its versions"), "{}", String::from_utf8_lossy(&up.stderr));
-    assert!(String::from_utf8_lossy(&o(&["tag", "create", "v0.1.0", &steer]).stderr).contains("tags never move"));
-    let audit = ok(&o(&["audit", "show", "--json"]));
-    assert!(audit.contains("w-release") && audit.contains("v0.1.0"), "the tag and its release audited together: {audit}");
+    let up = o(&["package", "upload", "w-release", "v9", mine.to_str().unwrap()]);
+    assert!(!up.status.success() && said(&up).contains("only CI creates its versions"), "{}", said(&up));
+    assert!(said(&o(&["tag", "create", "v1", &steer])).contains("exists"));
+    assert!(ok(&o(&["audit", "show", "--json"])).contains("w-release"), "the tag and its release audited together");
 
-    // With no commit (Alex): the newest on main with a signed build, here `steer`, since main's
-    // head (`sha2`, run without a key) has none; and it says so.
-    let picked = ok(&o(&["tag", "create", "v0.0.9"]));
-    assert!(picked.contains(&format!("tagged v0.0.9 at {}", &steer[..12])) && picked.contains("1 commit(s) on"), "{picked}");
-    assert!(a(&["package", "show", "w-release", "v0.0.9"]).status.success());
+    // Two version bumps, built and signed again (the key back).
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display()));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    let bump = |branch: &str, version: &str| -> String {
+        ok(&git(&work, &["fetch", "-q", "origin"]));
+        ok(&git(&work, &["checkout", "-q", "-B", branch, "origin/main"]));
+        std::fs::write(work.join("VERSION"), version).unwrap();
+        // The version-aware workflow back (the steer above left one that builds w-1): a merge
+        // builds with main's workflow from before it, so the bump after this one uses it.
+        std::fs::write(
+            work.join(".mf/workflows/build.yml"),
+            "jobs:\n  build:\n    steps:\n      - run: v=$(cat VERSION 2>/dev/null || echo 1) && mkdir -p dist && echo built > dist/w-$v-x.tar.gz && (cd dist && sha256sum w-$v-x.tar.gz > w-$v-x.tar.gz.sha256)\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n      sign: [dist/*.tar.gz]\n",
+        )
+        .unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let c = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
+        assert!(a(&["ci", "wait", branch, "--timeout", "180"]).status.success(), "{branch}'s CI");
+        ok(&a(&["merge", branch]));
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while !a(&["package", "show", "w-main", &c]).status.success() {
+            assert!(Instant::now() < deadline, "{c} never published");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        c
+    };
+    bump("agent/mf-75-restore", "1");
+    let x = bump("agent/mf-73-v020", "0.2.0");
+    // With no commit (Alex): the newest on main with a signed build of the tag's version.
+    let picked = ok(&o(&["tag", "create", "v0.2.0"]));
+    assert!(picked.contains(&format!("tagged v0.2.0 at {}", &x[..12])), "{picked}");
+    let t = o(&["tag", "create", "v0.9.0"]);
+    assert!(!t.status.success() && said(&t).contains("of version 0.9.0"), "{}", said(&t));
+    let y = bump("agent/mf-74-v030", "0.3.0");
 
-    // Pushed from git (mf-wgx.13), a tag is checked and released as mf tag create's are.
+    // From git (mf-wgx.13): a protected tag is checked and released as mf tag create's are.
     let as_owner = format!("{}/git/rel.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
     let push = |args: &[&str]| {
         let o = Command::new("git").arg("-C").arg(&work).arg("push").args(args).env("GIT_TERMINAL_PROMPT", "0").output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string())
     };
-    ok(&git(&work, &["tag", "-a", "v0.2.0", &steer, "-m", "pushed release"]));
-    let (fine, said) = push(&["origin", "v0.2.0"]);
-    assert!(!fine && said.contains("only an owner's token pushes tags"), "an agent's token: {said}");
-    let (fine, said) = push(&[&as_owner, "v0.2.0"]);
-    assert!(fine && said.contains("released w-release v0.2.0"), "{said}");
-    let pushed = json(&a(&["package", "show", "w-release", "v0.2.0", "--json"]));
-    let built = json(&a(&["package", "show", "w-main", &steer, "--json"]));
-    assert_eq!(files(&pushed), files(&built), "the build's files, unchanged");
+    ok(&git(&work, &["tag", "-a", "v0.3.0", &y, "-m", "pushed release"]));
+    let (fine, msg) = push(&["origin", "v0.3.0"]);
+    assert!(!fine && msg.contains("only an owner's token makes one"), "an agent's token: {msg}");
+    let (fine, msg) = push(&[&as_owner, "v0.3.0"]);
+    assert!(fine && msg.contains("released w-release v0.3.0"), "{msg}");
+    assert_eq!(files(&show("w-release", "v0.3.0")), files(&show("w-main", &y)), "the build's files, unchanged");
     assert!(ok(&o(&["audit", "show", "--json"])).contains("\"pushed\""), "audited as pushed");
-    ok(&git(&work, &["tag", "v0.3.0", &sha2]));
-    let (fine, said) = push(&[&as_owner, "v0.3.0"]);
-    assert!(!fine && said.contains("has no signed w-main build"), "{said}");
-    let (fine, said) = push(&[&as_owner, ":refs/tags/v0.2.0"]);
-    assert!(!fine && said.contains("never deleted"), "{said}");
-    ok(&git(&work, &["tag", "-f", "v0.2.0", &sha]));
-    let (fine, said) = push(&["-f", &as_owner, "v0.2.0"]);
-    assert!(!fine && said.contains("never move"), "{said}");
+    ok(&git(&work, &["tag", "v0.4.0", &sha2]));
+    let (fine, msg) = push(&[&as_owner, "v0.4.0"]);
+    assert!(!fine && msg.contains("has no signed w-main build"), "{msg}");
+    // A release's tag is locked: never deleted or moved.
+    let (fine, msg) = push(&[&as_owner, ":refs/tags/v0.3.0"]);
+    assert!(!fine && msg.contains("release's tag"), "{msg}");
+    ok(&git(&work, &["tag", "-f", "v0.3.0", &x]));
+    let (fine, msg) = push(&["-f", &as_owner, "v0.3.0"]);
+    assert!(!fine && msg.contains("release's tag"), "{msg}");
+    // Any other tag is plain git, for any token that pushes branches: made, moved, deleted, and
+    // git push --tags carries on past what the server refuses.
+    ok(&git(&work, &["tag", "scratch", &sha2]));
+    assert!(push(&["origin", "scratch"]).0, "made");
+    ok(&git(&work, &["tag", "-f", "scratch", &x]));
+    assert!(push(&["-f", "origin", "scratch"]).0, "moved");
+    assert!(push(&["origin", ":refs/tags/scratch"]).0, "deleted");
+    ok(&git(&work, &["tag", "nightly", &x]));
+    let (_, msg) = push(&["--tags", "origin"]);
+    assert!(msg.contains("nightly"), "{msg}");
+    assert!(ok(&o(&["tag", "list"])).contains("nightly"), "the plain tag in, though v0.4.0 was refused");
 }
 
 #[test]

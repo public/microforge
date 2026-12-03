@@ -8,6 +8,12 @@
 //! ```
 //!
 //! The policy file is always human-only itself, so a branch can't loosen the rule it merges under.
+//!
+//! It also names protected tags (mf-wgx.13, Alex 2026-12-03, as GitHub's tag rulesets do):
+//! `protected_tags = ["v*"]` (the default when unset; `[]` protects none). A protected tag is made
+//! only by an owner's token, never moves and is never deleted, and making one releases the
+//! commit's signed build. Every other tag is plain git: any token that pushes branches may push,
+//! move or delete it.
 
 use crate::forge::{Error, MAIN};
 use std::path::Path;
@@ -19,6 +25,36 @@ pub const PATH: &str = ".mf/policy.toml";
 struct Policy {
     #[serde(default)]
     human_only: Vec<String>,
+    protected_tags: Option<Vec<String>>,
+}
+
+/// The protected tag patterns on main (mf-wgx.13): the policy's, `v*` when it names none. A
+/// policy that doesn't parse protects every tag.
+pub fn protected_tags(repo: &Path) -> Vec<String> {
+    match crate::git::read_blob(repo, &format!("{MAIN}:{PATH}")) {
+        Ok(Some(text)) => match toml::from_str::<Policy>(&text) {
+            Ok(p) => p.protected_tags.unwrap_or_else(|| vec!["v*".into()]),
+            Err(_) => vec!["**".into()],
+        },
+        Ok(None) => vec!["v*".into()],
+        Err(_) => vec!["**".into()],
+    }
+}
+
+/// Whether tag `name` is protected on main.
+pub fn tag_protected(repo: &Path, name: &str) -> bool {
+    protected_tags(repo).iter().any(|p| matches(p, name))
+}
+
+/// The version a tag names, `v0.0.2` -> `0.0.2`, when it names one (a `v` and a digit).
+pub fn tag_version(name: &str) -> Option<&str> {
+    name.strip_prefix('v').filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether a build's file is that version (mf-wgx.13, Wicket): its name carries it as one
+/// dash-separated part, as `wicket-0.0.2-<commit>-x86_64-linux.tar.gz` does.
+pub fn file_is_version(file: &str, version: &str) -> bool {
+    file.split('-').any(|part| part == version)
 }
 
 /// Whether `path` matches `pat`: `**` any number of path segments, `*` within one segment,
