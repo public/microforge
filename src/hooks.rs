@@ -44,8 +44,16 @@ pub fn check_push(role: Option<Role>, refname: &str, push: Option<&[String]>) ->
     if refname == crate::forge::MAIN {
         return Err("main moves only through `mf merge`".into());
     }
+    // A tag (mf-wgx.13): an owner's token, not scoped to some branches, may push one; the update
+    // hook then checks it as `mf tag create` does (`check_tag`), and post-receive releases it.
+    if refname.starts_with("refs/tags/") {
+        return match (push, role) {
+            (Some(pats), _) => Err(format!("this token pushes only {}, not tags", pats.join(", "))),
+            (None, Some(Role::Owner)) => Ok(()),
+            _ => Err("only an owner's token pushes tags".into()),
+        };
+    }
     for (prefix, what) in [
-        ("refs/tags/", "tags"),
         ("refs/notes/", "notes (CI and review results are server-written)"),
         ("refs/mf/", "microforge's own refs"),
     ] {
@@ -72,15 +80,46 @@ pub fn check_push(role: Option<Role>, refname: &str, push: Option<&[String]>) ->
     Ok(())
 }
 
+/// A pushed tag, checked as `mf tag create` checks one (mf-wgx.13): new (tags never move or go),
+/// naming a commit on main with a signed build, whose release doesn't exist yet.
+fn check_tag(refname: &str, old: &str, new: &str) -> std::result::Result<(), String> {
+    let name = refname.trim_start_matches("refs/tags/");
+    if old != ZERO {
+        return Err(if new == ZERO { "tags are never deleted".into() } else { "tags never move".into() });
+    }
+    if std::env::var("MF_NO_MERGE").is_ok_and(|v| v == "1") {
+        return Err("this token never merges, so it tags nothing".into());
+    }
+    let root = std::env::var("MF_ROOT").map_err(|_| "MF_ROOT not set".to_string())?;
+    let repo = repo_name().map_err(|e| format!("{e:#}"))?;
+    let out = std::process::Command::new("git").args(["rev-parse", "--verify", "--quiet", &format!("{new}^{{commit}}")]).output().map_err(|e| e.to_string())?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || sha.is_empty() {
+        return Err("a tag names a commit".into());
+    }
+    let forge = crate::forge::Forge::new(crate::config::Root::new(PathBuf::from(root)));
+    forge.tag_plan(&repo, name, &sha).map(|_| ()).map_err(|e| match e {
+        crate::forge::Error::Refused(v) => v["error"].as_str().unwrap_or("refused").to_string(),
+        e => format!("{e:?}"),
+    })
+}
+
+/// The repo this hook runs in: hooks run inside the bare `<name>.git`.
+fn repo_name() -> Result<String> {
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    Ok(cwd.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")).context("hook not running inside <name>.git")?.to_string())
+}
+
 /// `mf hook update <ref> <old> <new>`: exit status decides the push.
-pub fn run_update(refname: &str) -> i32 {
+pub fn run_update(refname: &str, old: &str, new: &str) -> i32 {
     let role = std::env::var("MF_ROLE").ok().and_then(|r| Role::parse(&r));
     // Scoped (mf-ufy.3); a scope that doesn't parse refuses everything.
     let push: Option<Vec<String>> = match std::env::var("MF_PUSH").ok().filter(|s| !s.is_empty()) {
         None => None,
         Some(s) => Some(serde_json::from_str(&s).unwrap_or_else(|_| vec![String::new()])),
     };
-    match check_push(role, refname, push.as_deref()) {
+    let checked = check_push(role, refname, push.as_deref()).and_then(|()| if refname.starts_with("refs/tags/") { check_tag(refname, old, new) } else { Ok(()) });
+    match checked {
         Ok(()) => 0,
         Err(why) => {
             eprintln!("microforge: refusing {refname}: {why}");
@@ -134,6 +173,11 @@ pub fn run_post_receive() -> Result<()> {
         let line = line?;
         let parts: Vec<&str> = line.split_whitespace().collect();
         let [_old, new, refname] = parts[..] else { continue };
+        // A pushed tag, checked by the update hook (mf-wgx.13): its builds released now.
+        if let (Some(name), false) = (refname.strip_prefix("refs/tags/"), new == ZERO) {
+            release_pushed_tag(&root, &repo, name, new, &user, on_behalf_of.as_deref());
+            continue;
+        }
         if new == ZERO || !refname.starts_with("refs/heads/") {
             continue;
         }
@@ -146,6 +190,27 @@ pub fn run_post_receive() -> Result<()> {
         println!("microforge: CI queued for {refname} at {}", &new[..12]);
     }
     Ok(())
+}
+
+/// Releases a pushed tag's builds (mf-wgx.13) and says so; a failure is said, for a retry, since
+/// a push can't be refused once it is in.
+fn release_pushed_tag(root: &Path, repo: &str, name: &str, new: &str, user: &str, on_behalf_of: Option<&str>) {
+    let sha = std::process::Command::new("git").args(["rev-parse", &format!("{new}^{{commit}}")]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let forge = crate::forge::Forge::new(crate::config::Root::new(root.to_path_buf()));
+    let (who, agent) = match on_behalf_of {
+        Some(person) => (person.to_string(), Some(user.to_string())),
+        None => (user.to_string(), None),
+    };
+    let p = crate::config::Principal { user: who, role: Role::Agent, agent, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    match forge.tag_pushed(&p, repo, name, &sha) {
+        Ok(v) => {
+            println!("microforge: tagged {name} at {}", &sha[..12.min(sha.len())]);
+            for r in v["released"].as_array().into_iter().flatten() {
+                println!("microforge: released {} {}", r["package"].as_str().unwrap_or("?"), r["version"].as_str().unwrap_or("?"));
+            }
+        }
+        Err(e) => println!("microforge: tag {name} is in, but releasing its build failed: {e:?}"),
+    }
 }
 
 #[cfg(test)]
@@ -187,7 +252,16 @@ mod tests {
         assert!(check_push(o, "refs/heads/agent/x", None).is_ok());
         assert!(check_push(o, "refs/heads/main", None).is_err());
         assert!(check_push(o, "refs/notes/ci", None).is_err());
-        assert!(check_push(o, "refs/tags/v1", None).is_err());
+    }
+
+    #[test]
+    fn only_an_owners_unscoped_token_pushes_a_tag() {
+        // mf-wgx.13: and the update hook checks it as mf tag create does.
+        assert!(check_push(Some(Role::Owner), "refs/tags/v1", None).is_ok());
+        let pats = vec!["agent/*".to_string()];
+        assert!(check_push(Some(Role::Owner), "refs/tags/v1", Some(pats.as_slice())).unwrap_err().contains("not tags"));
+        assert!(check_push(Some(Role::Agent), "refs/tags/v1", None).unwrap_err().contains("owner"));
+        assert!(check_push(Some(Role::Reader), "refs/tags/v1", None).is_err());
     }
 
     #[test]

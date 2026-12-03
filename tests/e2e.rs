@@ -2052,6 +2052,36 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     assert!(String::from_utf8_lossy(&o(&["tag", "create", "v0.1.0", &steer]).stderr).contains("tags never move"));
     let audit = ok(&o(&["audit", "show", "--json"]));
     assert!(audit.contains("w-release") && audit.contains("v0.1.0"), "the tag and its release audited together: {audit}");
+
+    // With no commit (Alex): the newest on main with a signed build, here `steer`, since main's
+    // head (`sha2`, run without a key) has none; and it says so.
+    let picked = ok(&o(&["tag", "create", "v0.0.9"]));
+    assert!(picked.contains(&format!("tagged v0.0.9 at {}", &steer[..12])) && picked.contains("1 commit(s) on"), "{picked}");
+    assert!(a(&["package", "show", "w-release", "v0.0.9"]).status.success());
+
+    // Pushed from git (mf-wgx.13), a tag is checked and released as mf tag create's are.
+    let as_owner = format!("{}/git/rel.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    let push = |args: &[&str]| {
+        let o = Command::new("git").arg("-C").arg(&work).arg("push").args(args).env("GIT_TERMINAL_PROMPT", "0").output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    ok(&git(&work, &["tag", "-a", "v0.2.0", &steer, "-m", "pushed release"]));
+    let (fine, said) = push(&["origin", "v0.2.0"]);
+    assert!(!fine && said.contains("only an owner's token pushes tags"), "an agent's token: {said}");
+    let (fine, said) = push(&[&as_owner, "v0.2.0"]);
+    assert!(fine && said.contains("released w-release v0.2.0"), "{said}");
+    let pushed = json(&a(&["package", "show", "w-release", "v0.2.0", "--json"]));
+    let built = json(&a(&["package", "show", "w-main", &steer, "--json"]));
+    assert_eq!(files(&pushed), files(&built), "the build's files, unchanged");
+    assert!(ok(&o(&["audit", "show", "--json"])).contains("\"pushed\""), "audited as pushed");
+    ok(&git(&work, &["tag", "v0.3.0", &sha2]));
+    let (fine, said) = push(&[&as_owner, "v0.3.0"]);
+    assert!(!fine && said.contains("has no signed w-main build"), "{said}");
+    let (fine, said) = push(&[&as_owner, ":refs/tags/v0.2.0"]);
+    assert!(!fine && said.contains("never deleted"), "{said}");
+    ok(&git(&work, &["tag", "-f", "v0.2.0", &sha]));
+    let (fine, said) = push(&["-f", &as_owner, "v0.2.0"]);
+    assert!(!fine && said.contains("never move"), "{said}");
 }
 
 #[test]

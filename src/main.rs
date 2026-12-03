@@ -509,10 +509,12 @@ enum AuditCmd {
 enum TagCmd {
     /// Every tag, in version order, with the commit it names.
     List,
-    /// Tag a commit on main (owner): `mf tag create v0.1.0 <commit|main> -m "..."`.
+    /// Tag a commit on main (owner): `mf tag create v0.1.0 [<commit|main>] -m "..."`. With no
+    /// commit, the newest on main whose signed builds were published (its whole run passed).
+    /// A tag releases the commit's signed builds under its name (wicket-main -> wicket-release).
     Create {
         name: String,
-        rev: String,
+        rev: Option<String>,
         /// The tag's message (default: its name). Who tagged it is added.
         #[arg(short, long)]
         message: Option<String>,
@@ -810,7 +812,7 @@ fn run(cli: Cli) -> Result<i32> {
             println!("audit log verifies: {} line(s), head {}\nkeep the head; --expect {} checks no line before it changed", c.lines, c.head, &c.head[..16]);
         }
         Cmd::Tag { cmd: TagCmd::List } => client()?.tag_list(&repo()?)?,
-        Cmd::Tag { cmd: TagCmd::Create { name, rev, message } } => client()?.tag_create(&repo()?, name, rev, message.as_deref())?,
+        Cmd::Tag { cmd: TagCmd::Create { name, rev, message } } => client()?.tag_create(&repo()?, name, rev.as_deref(), message.as_deref())?,
         Cmd::Commit { rev, since } => client()?.commit(&repo()?, rev, since.as_deref())?,
         Cmd::Package { cmd: PackageCmd::List { package } } => client()?.package_list(&repo()?, package.as_deref())?,
         Cmd::Package { cmd: PackageCmd::Show { package, version } } => client()?.package_show(&repo()?, package, version)?,
@@ -941,7 +943,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Review { cmd: ReviewCmd::Show { branch } } => client()?.review_show(&repo()?, branch)?,
         Cmd::Review { cmd: ReviewCmd::Request { branch } } => client()?.request_review(&repo()?, branch)?,
-        Cmd::Hook { cmd: HookCmd::Update { refname, .. } } => return Ok(hooks::run_update(refname)),
+        Cmd::Hook { cmd: HookCmd::Update { refname, old, new } } => return Ok(hooks::run_update(refname, old, new)),
         Cmd::Hook { cmd: HookCmd::PostReceive } => hooks::run_post_receive()?,
         Cmd::Hook { cmd: HookCmd::Install { path } } => hooks::install(path)?,
         Cmd::GitCredential { action, token_file } => {

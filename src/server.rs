@@ -468,7 +468,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Get, ["api", "repos", r, "tags"]) => json_resp(200, &forge.tag_list(r)?),
         (Post, ["api", "repos", r, "tags"]) => {
             let message = body.get("message").and_then(Value::as_str);
-            json_resp(201, &forge.tag_create(p, r, &need(body, query, "name")?, &need(body, query, "rev")?, message)?)
+            let rev = body.get("rev").and_then(Value::as_str).filter(|r| !r.is_empty());
+            json_resp(201, &forge.tag_create(p, r, &need(body, query, "name")?, rev, message)?)
         }
         (Get, ["api", "repos", r, "commits", rev]) => json_resp(200, &forge.commit(r, rev, query_param(query, "since").as_deref())?),
         (Get, ["api", "repos", r, "packages"]) => json_resp(200, &forge.package_list(r)?),
@@ -543,6 +544,7 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         .env("MF_ON_BEHALF_OF", p.on_behalf_of().unwrap_or_default())
         // The branches this token may push (mf-ufy.3), for the update hook; empty: any but main.
         .env("MF_PUSH", p.push.as_ref().map(|v| serde_json::to_string(v).unwrap()).unwrap_or_default())
+        .env("MF_NO_MERGE", if p.no_merge { "1" } else { "" })
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "core.hooksPath")
         .env("GIT_CONFIG_VALUE_0", &hooks);
