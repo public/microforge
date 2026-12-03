@@ -88,8 +88,9 @@ elif [ "$require_tls" = yes ]; then
   echo "beads-start: --require-tls, but no beads-dolt-tls-key secret or tls-cert.pem: refusing to serve plaintext only" >&2
   exit 2
 fi
-# bd here: no usage metrics; and verifying the server like any client.
-export BD_DISABLE_METRICS=1
+# bd here: no usage metrics; and verifying the server like any client. bd 1.4 sends the password
+# only to a server confirmed privately (the environment), not one metadata.json alone names.
+export BD_DISABLE_METRICS=1 BEADS_DOLT_SERVER_HOST=127.0.0.1
 [ "$tls" = yes ] && [ -f /workspace/tls-ca.pem ] && export SSL_CERT_FILE=/workspace/tls-ca.pem
 "$dolt" sql-server --config server.yaml &
 srv=$!

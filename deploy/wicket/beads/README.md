@@ -29,6 +29,11 @@ bd's HTTP API (`bd serve`, wk-6ynry.11) runs beside the server for each `--serve
 `connect(name: "bd-wicket.beads")`, then `http://bd-wicket.beads.wicket.internal:8090/v0/...`.
 It has no login of its own (loopback): who may connect is accept_from alone.
 
+bd is 1.4.0-rc.4 (schema v74) everywhere that opens these databases: home1's /usr/local/bin/bd,
+the box's program/bd, and agents' boxes (prepare.sh copies home1's). bd 1.3.x is locked out of
+them. A bd 1.4 workspace confirms the server once with `BEADS_DOLT_SERVER_HOST=home1.local` in its
+environment (pinned in ~/.config/beads/trusted-endpoints.json).
+
 To add a repo: add `--db <repo>` and its `/git/<repo>.git/**` path to the zone's reach, re-store
 mf-beads-sync with a token whose `--repos` includes it, and restart. Widening the zone changes its
 digest, so the standing public name is approved again (`wicket names` shows the ask). Then, before
