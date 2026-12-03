@@ -464,6 +464,9 @@ fn no_room(s: &str) -> bool {
         // Its image didn't reach the node it was placed on (mf-7b2.25: wicket's delivery to ovh
         // was cut off): asking again may place it elsewhere, or find the image there by then.
         || (s.contains("didn't start") && s.contains("getting image"))
+        // The scheduler's own refusal for a box placed with {"any": true}: no node of the tenant
+        // has room (or the label) for it now.
+        || s.contains("no node of this tenant may take this box now")
 }
 
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
@@ -884,6 +887,13 @@ mod tests {
         let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node for the job's box yet"), "{log}");
         assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again");
+    }
+
+    #[test]
+    fn the_schedulers_refusal_is_no_room_too() {
+        // As wicket answers a spawn with {"any": true} when no node may take the box (run 1307).
+        assert!(no_room("starting the job's box: gateway spawn: not started: no node of this tenant may take this box now: local (5.0 vCPU, 6477 MiB free), ovh (no label ci (wanted ci=true))"));
+        assert!(!no_room("starting the job's box: gateway spawn: not started: image not allowed"));
     }
 
     #[test]
