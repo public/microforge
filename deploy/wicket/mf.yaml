@@ -38,6 +38,11 @@ placement:
   anti_affinity:
     - zone: mf
       required: true
+  # CI children (mf-7b2.25): any node labelled ci=true (home1 and ovh, Alex 2026-12-02), in place
+  # of mf's own selector; mf spawns them with placement {"any": true}, so the scheduler puts each
+  # where there's room. Operator-written: a box can't widen it (wicket wk-6ynry.7).
+  children:
+    node_selector: { ci: "true" }
 zone:
   name: mf
   # The CI image its children run on (mf.toml [ci] image).

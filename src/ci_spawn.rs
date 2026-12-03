@@ -490,6 +490,9 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         "kind": "program",
         "command": ["bash", "-c", BOOT, "mf-ci", r.gateway, feed.port.to_string(), secret, "/workspace"],
         "zone": { "limits": { "memory": child.memory, "cpus": child.cpus, "timeout": format!("{}s", box_timeout.as_secs()) } },
+        // Wherever the scheduler finds room among the nodes the manifest lets mf's children use
+        // (mf-7b2.25): without a children placement there, that's mf's own node set, as before.
+        "placement": { "any": true },
     });
     if !child.reach.is_empty() {
         args["zone"]["reach"] = child.reach.iter().map(|h| json!({ "host": h, "methods": ["GET", "HEAD"] })).collect();
@@ -582,6 +585,7 @@ mod tests {
                         let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
                         assert_eq!(&cmd[..3], ["bash", "-c", BOOT]);
                         assert!(v["params"]["arguments"]["zone"].get("reach").is_none(), "a job's zone has no reach");
+                        assert_eq!(v["params"]["arguments"]["placement"], json!({ "any": true }), "a job's box goes wherever there's room (mf-7b2.25)");
                         let mut args = cmd[3..].to_vec();
                         args[4] = dir.display().to_string();
                         let mut boot = BOOT.to_string();
