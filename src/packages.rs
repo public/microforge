@@ -185,7 +185,11 @@ impl Forge {
             Some(v) => v,
             // A package main's workflows publish is CI's: a token can't create a version in it, so
             // none can take a version (a commit id) before CI's run publishes it.
-            None if p.user != crate::ci::CI_PUBLISHER && crate::ci::ci_packages(&self.repo(repo)?).iter().any(|c| c == package) => {
+            // So is a release package (mf-wgx.13): only a tag makes its versions, from a signed build.
+            None if p.user != crate::ci::CI_PUBLISHER && {
+                let r = self.repo(repo)?;
+                crate::ci::ci_packages(&r).iter().any(|c| c == package) || crate::ci::signed_publishes(&r).iter().any(|s| crate::ci::release_package(&s.package) == package)
+            } => {
                 return Err(Error::Refused(serde_json::json!({
                     "error": format!("{package} is published by CI from main's workflows: only CI creates its versions")
                 })));

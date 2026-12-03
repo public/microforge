@@ -1905,6 +1905,7 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let tok = token(&root, "alex", "agent");
+    let owner = token(&root, "alex", "owner");
     let s = start(&root);
     // Before the server has a key, a main run publishes nothing and passes (tested at the end).
     // The CI release key, and [release] naming it.
@@ -2030,6 +2031,27 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
         std::thread::sleep(Duration::from_millis(300));
     }
     assert!(!a(&["package", "show", "w-main", &sha2]).status.success(), "nothing published without a key");
+
+    // mf-wgx.13: an owner's tag releases the commit's signed build, files unchanged, in w-release
+    // under the tag's name. A commit with no signed build can't be tagged.
+    let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "rel"], args].concat());
+    let t = o(&["tag", "create", "v0.1.0", &sha2]);
+    assert!(!t.status.success() && String::from_utf8_lossy(&t.stderr).contains("has no signed w-main build"), "{}", String::from_utf8_lossy(&t.stderr));
+    assert!(!o(&["tag", "list"]).stdout.windows(6).any(|w| w == b"v0.1.0"), "no tag made");
+    let tagged = ok(&o(&["tag", "create", "v0.1.0", &sha, "-m", "first release"]));
+    assert!(tagged.contains("tagged v0.1.0") && tagged.contains("released w-release v0.1.0"), "{tagged}");
+    let build = json(&a(&["package", "show", "w-main", &sha, "--json"]));
+    let release = json(&a(&["package", "show", "w-release", "v0.1.0", "--json"]));
+    let files = |v: &serde_json::Value| v["files"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap().to_string(), f["sha256"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+    assert_eq!(files(&release), files(&build), "the build's files, byte for byte, the .sig included");
+    // Only a tag makes a release version; and neither moves.
+    let mine = tmp.path().join("w-1-x.tar.gz");
+    std::fs::write(&mine, "mine").unwrap();
+    let up = o(&["package", "upload", "w-release", "v0.2.0", mine.to_str().unwrap()]);
+    assert!(!up.status.success() && String::from_utf8_lossy(&up.stderr).contains("only CI creates its versions"), "{}", String::from_utf8_lossy(&up.stderr));
+    assert!(String::from_utf8_lossy(&o(&["tag", "create", "v0.1.0", &steer]).stderr).contains("tags never move"));
+    let audit = ok(&o(&["audit", "show", "--json"]));
+    assert!(audit.contains("w-release") && audit.contains("v0.1.0"), "the tag and its release audited together: {audit}");
 }
 
 #[test]

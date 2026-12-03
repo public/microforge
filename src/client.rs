@@ -148,7 +148,11 @@ impl Client {
         let v = self.post(&format!("/api/repos/{}/tags", enc(repo)), json!({ "name": name, "rev": rev, "message": message }))?;
         self.print(&v, |v| {
             let sha = v["sha"].as_str().unwrap_or("");
-            format!("tagged {} at {}", v["tag"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
+            let mut out = format!("tagged {} at {}", v["tag"].as_str().unwrap_or(""), &sha[..12.min(sha.len())]);
+            for r in v["released"].as_array().into_iter().flatten() {
+                out.push_str(&format!("\nreleased {} {}: {} {}'s files, unchanged ({})", r["package"].as_str().unwrap_or("?"), r["version"].as_str().unwrap_or("?"), r["from"]["package"].as_str().unwrap_or("?"), &r["from"]["version"].as_str().unwrap_or("?")[..12.min(r["from"]["version"].as_str().unwrap_or("").len())], r["files"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            out
         });
         Ok(())
     }

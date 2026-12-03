@@ -1206,6 +1206,24 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
 /// The user CI publishes as: a version in a package main's workflows publish is made only by it.
 pub const CI_PUBLISHER: &str = "mf-ci";
 
+/// The publish blocks of main's workflows that sign (mf-wgx.13): a tag releases their builds.
+pub fn signed_publishes(repo: &Path) -> Vec<workflow::Publish> {
+    let Ok(Some(main)) = git::resolve(repo, MAIN) else { return vec![] };
+    let mut v: Vec<workflow::Publish> = workflow_files(repo, &main)
+        .and_then(|f| workflow::plan(&f, "main"))
+        .map(|p| p.into_iter().filter_map(|j| j.publish).filter(|p| !p.sign.is_empty()).collect())
+        .unwrap_or_default();
+    v.sort_by(|a, b| a.package.cmp(&b.package));
+    v.dedup_by(|a, b| a.package == b.package);
+    v
+}
+
+/// The package a signed build is released in under a tag (mf-wgx.13): `wicket-main` ->
+/// `wicket-release`, anything else `<package>-release`. Its versions are tags, never commits.
+pub fn release_package(package: &str) -> String {
+    format!("{}-release", package.strip_suffix("-main").unwrap_or(package))
+}
+
 /// The packages main's workflows publish (`publish: package:`), read from main itself, never a
 /// branch (mf-gah.2): their versions are CI's.
 pub fn ci_packages(repo: &Path) -> Vec<String> {

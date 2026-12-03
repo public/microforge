@@ -844,6 +844,43 @@ impl Forge {
         if !on_main {
             return Err(Error::Refused(json!({ "error": format!("{} is not on main: tags name commits on main", &sha[..12]), "sha": sha })));
         }
+        if let Some(at) = git::resolve(&repo, &full)? {
+            return Err(Error::Refused(json!({ "error": format!("tag {name} exists, on {}: tags never move", &at[..12]), "sha": at })));
+        }
+        // A release (mf-wgx.13): each signed build main's workflows publish, for this commit, is
+        // copied unchanged to its release package under the tag's name. Its .sig files stay valid:
+        // they sign each file's name and sha256, and the run that built it. A signed build exists
+        // only if its whole run passed (mf-3mx), so only a green commit can be tagged.
+        let mut releases = vec![];
+        for publish in crate::ci::signed_publishes(&repo) {
+            let built = publish.version_for(&sha);
+            let v = match self.package_version(repo_name, &publish.package, &built) {
+                Ok(v) if v.files.iter().any(|f| f.name.ends_with(".sig")) => v,
+                _ => {
+                    return Err(Error::Refused(json!({
+                        "error": format!("{} has no signed {} build: tag a commit whose run passed (its build is signed and published only then)", &sha[..12], publish.package),
+                        "sha": sha,
+                    })));
+                }
+            };
+            let release = crate::ci::release_package(&publish.package);
+            if self.package_version(repo_name, &release, name).is_ok() {
+                return Err(Error::Refused(json!({ "error": format!("{release} {name} exists already: releases never change"), "sha": sha })));
+            }
+            releases.push((publish.package.clone(), built, release, v));
+        }
+        let ci = Principal { user: crate::ci::CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let mut released = vec![];
+        for (package, built, release, v) in &releases {
+            for f in &v.files {
+                let (path, _) = self.package_file(repo_name, package, built, &f.name)?;
+                let info = self.package_upload(&ci, repo_name, release, name, &f.name, &mut std::fs::File::open(&path)?)?;
+                if info.sha256 != f.sha256 {
+                    return Err(Error::Internal(anyhow::anyhow!("releasing {}: {} changed on the way ({} != {})", name, f.name, info.sha256, f.sha256)));
+                }
+            }
+            released.push(json!({ "package": release, "version": name, "from": { "package": package, "version": built }, "files": v.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>() }));
+        }
         let _g = self.write.lock().unwrap();
         if let Some(at) = git::resolve(&repo, &full)? {
             return Err(Error::Refused(json!({ "error": format!("tag {name} exists, on {}: tags never move", &at[..12]), "sha": at })));
@@ -855,8 +892,8 @@ impl Forge {
         };
         let body = format!("{subject}\n\nTagged by {who} through microforge.\n");
         git::tag_create(&repo, name, &sha, &body)?;
-        let audit = self.audit(&repo, p, "tag", json!({ "tag": name, "sha": sha, "message": subject }));
-        Ok(json!({ "tag": name, "sha": sha, "by": p.user, "message": subject, "audit": audit }))
+        let audit = self.audit(&repo, p, "tag", json!({ "tag": name, "sha": sha, "message": subject, "released": released }));
+        Ok(json!({ "tag": name, "sha": sha, "by": p.user, "message": subject, "released": released, "audit": audit }))
     }
 
     /// The repo's tags, in version order.
