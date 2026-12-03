@@ -81,7 +81,7 @@ pub struct Job {
 /// these files (paths in the checkout, a `*` matching within one name) as `version` of
 /// `package`, and signs those `sign` names with its CI release key ([release] in mf.toml).
 /// On any other ref the job runs as usual and publishes nothing.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publish {
     pub package: String,

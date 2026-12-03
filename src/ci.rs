@@ -734,6 +734,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             note.summary = Some(INTERRUPTED.into());
             forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
             eprintln!("mf ci: {name}@{}: run {} was interrupted; marked error", &sha[..12.min(sha.len())], note.run);
+            concluded(forge, &name, &repo, &note);
             n += 1;
         }
     }
@@ -796,7 +797,7 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
             Ok(Outcome::Exited(code)) => ("fail", format!("exit {code}")),
             Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", r.timeout_s)),
             Ok(Outcome::BoxFailed(code)) => ("fail", format!("its runner reported {code}")),
-            Err(e) if format!("{e:#}").starts_with(SUPERSEDED) => ("skipped", format!("{e:#}")),
+            Err(e) if format!("{e:#}").starts_with(SUPERSEDED) => ("pending", format!("{e:#}")),
             Err(e) => ("error", format!("{e:#}")),
         };
         let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
@@ -808,23 +809,14 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
         forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     }
     let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
-    let superseded = |j: &JobResult| j.status == "skipped" && j.summary.as_deref().is_some_and(|s| s.starts_with(SUPERSEDED));
-    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !superseded(j)).collect();
-    let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
-    let total = counted.len();
-    let (status, summary) = if count("error") > 0 {
-        ("error", format!("{} of {total} jobs errored", count("error")))
-    } else if count("pass") == total {
-        ("pass", format!("{total} job(s) passed"))
-    } else {
-        let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass").map(|j| j.job.as_str()).collect();
-        ("fail", format!("not passed: {}", failed.join(", ")))
-    };
+    settle_pending(forge, repo_name, &repo, &mut note)?;
+    let (status, summary) = verdict(&note, &continue_on_error_jobs(&repo, sha, &note.git_ref));
     note.status = status.into();
     note.summary = Some(format!("{summary} (finished after a restart)"));
     note.duration_s = chrono::DateTime::parse_from_rfc3339(&note.started).ok().map(|t| (chrono::Utc::now().timestamp() - t.timestamp()).max(0) as u64);
     forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     eprintln!("mf ci: {repo_name}@{}: run {} taken over after a restart: {status}", &sha[..12.min(sha.len())], note.run);
+    concluded(forge, repo_name, &repo, &note);
     Ok(())
 }
 
@@ -1121,7 +1113,8 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                                     let _ = std::io::Write::write_all(&mut f, format!("microforge: {e:#}\n").as_bytes());
                                 }
                                 // A runner job a newer main commit took over (mf-chb.9) is skipped, not failed.
-                                if format!("{e:#}").starts_with(SUPERSEDED) { ("skipped", format!("{e:#}")) } else { ("error", format!("{e:#}")) }
+                                // mf-3mx: it waits on the newer run, and takes its outcome.
+                                if format!("{e:#}").starts_with(SUPERSEDED) { ("pending", format!("{e:#}")) } else { ("error", format!("{e:#}")) }
                             }
                         };
                         // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
@@ -1185,23 +1178,13 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let mut note = note_m.into_inner().unwrap();
 
     // A job marked continue-on-error (mf-pvx.9) keeps its own verdict but doesn't decide the run's.
-    let allowed: Vec<&str> = plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.as_str()).collect();
-    // A job a newer main commit's run took over (mf-chb.9) decides nothing here either.
-    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !allowed.contains(&j.job.as_str()) && !(j.status == "skipped" && j.summary.as_deref().is_some_and(|s| s.starts_with(SUPERSEDED)))).collect();
-    let let_through: Vec<&str> = note.jobs.iter().filter(|j| allowed.contains(&j.job.as_str()) && j.status != "pass").map(|j| j.job.as_str()).collect();
-    let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
-    let (status, mut summary) = if count("error") > 0 {
-        ("error", format!("{} of {} jobs errored", count("error"), counted.len()))
-    } else if count("pass") == counted.len() {
-        ("pass", format!("{} job(s) passed", counted.len()))
-    } else {
-        let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass").map(|j| j.job.as_str()).collect();
-        ("fail", format!("not passed: {}", failed.join(", ")))
-    };
-    if !let_through.is_empty() {
-        summary.push_str(&format!("; not passed but continue-on-error: {}", let_through.join(", ")));
-    }
+    let allowed: Vec<String> = plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.clone()).collect();
+    // A job a newer main commit's run took over (mf-chb.9) is pending on it (mf-3mx), unless that
+    // run has its verdict already.
+    settle_pending(forge, &job.repo, &repo, &mut note)?;
+    let (status, summary) = verdict(&note, &allowed);
     finish(&mut note, status, summary.clone())?;
+    concluded(forge, &job.repo, &repo, &note);
 
     // A failure on a branch already put up for review needs the owner to know
     // the request is stale; failures on unrequested work are the agent's.
@@ -1609,6 +1592,101 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
     await_remote(&c, id, profile_name, timeout, 0)
 }
 
+/// A run's verdict from its jobs (mf-3mx). A continue-on-error job (mf-pvx.9) keeps its own result
+/// but decides nothing; a job pending on the newer main run that took it over keeps the run
+/// pending, unless another job failed or errored.
+fn verdict(note: &CiNote, allowed: &[String]) -> (&'static str, String) {
+    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !allowed.contains(&j.job)).collect();
+    let let_through: Vec<&str> = note.jobs.iter().filter(|j| allowed.contains(&j.job) && j.status != "pass").map(|j| j.job.as_str()).collect();
+    let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
+    let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass" && j.status != "pending").map(|j| j.job.as_str()).collect();
+    let pending: Vec<&str> = counted.iter().filter(|j| j.status == "pending").map(|j| j.job.as_str()).collect();
+    let (status, mut summary) = if count("error") > 0 {
+        ("error", format!("{} of {} jobs errored", count("error"), counted.len()))
+    } else if !failed.is_empty() {
+        ("fail", format!("not passed: {}", failed.join(", ")))
+    } else if !pending.is_empty() {
+        ("pending", format!("waiting for the newer main run that runs {} for it", pending.join(", ")))
+    } else {
+        ("pass", format!("{} job(s) passed", counted.len()))
+    };
+    if !let_through.is_empty() {
+        summary.push_str(&format!("; not passed but continue-on-error: {}", let_through.join(", ")));
+    }
+    (status, summary)
+}
+
+/// The commit's continue-on-error jobs on `git_ref`, as its workflows plan them.
+fn continue_on_error_jobs(repo: &Path, sha: &str, git_ref: &str) -> Vec<String> {
+    workflow_files(repo, sha)
+        .and_then(|f| workflow::plan(&f, git_ref.trim_start_matches("refs/heads/")))
+        .map(|p| p.into_iter().filter(|j| j.continue_on_error).map(|j| j.id).collect())
+        .unwrap_or_default()
+}
+
+/// The short sha of the commit whose run took a runner job over: its `why` ends ": <sha12> runs it".
+fn superseder(why: &str) -> Option<&str> {
+    let rest = why.strip_prefix(SUPERSEDED)?.strip_prefix(": ")?;
+    let (by, tail) = rest.split_once(' ')?;
+    (tail == "runs it" && by.len() >= 7 && by.bytes().all(|b| b.is_ascii_hexdigit())).then_some(by)
+}
+
+/// Each job of `note` pending on the newer main run that took it over (mf-3mx, Alex 2026-12-03)
+/// takes that run's outcome, once it has one: passed, failed, or errored.
+fn settle_pending(forge: &Forge, repo_name: &str, repo: &Path, note: &mut CiNote) -> Result<()> {
+    if !note.jobs.iter().any(|j| j.status == "pending") {
+        return Ok(());
+    }
+    let c = crate::store::open(&forge.root.dir)?;
+    for j in note.jobs.iter_mut().filter(|j| j.status == "pending") {
+        let Some(r) = crate::store::remote_for(&c, repo_name, &note.sha, note.run as i64, &j.job)? else { continue };
+        let Some(by) = r.why.as_deref().and_then(superseder) else { continue };
+        let Some(by_sha) = git::resolve(repo, by)? else { continue };
+        let Some(by_note) = forge.ci_note(repo, &by_sha).map_err(|e| anyhow::anyhow!("{e:?}"))? else { continue };
+        if matches!(by_note.status.as_str(), "queued" | "running" | "pending") {
+            continue;
+        }
+        j.status = match by_note.status.as_str() {
+            "pass" => "pass",
+            "fail" => "fail",
+            _ => "error",
+        }
+        .into();
+        j.summary = Some(format!("{SUPERSEDED}: {by} ran it, and its run {} ended {}", by_note.run, by_note.status));
+    }
+    Ok(())
+}
+
+/// A run's verdict is in (mf-3mx): its held signed files are published (passed) or dropped, and an
+/// older main run pending on this one takes its outcome, and so on down.
+fn concluded(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
+    if matches!(note.status.as_str(), "queued" | "running" | "pending") {
+        return;
+    }
+    release_held(forge, repo_name, repo, note);
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let Ok(rows) = crate::store::remote_superseded_by(&c, repo_name, &note.sha[..12.min(note.sha.len())]) else { return };
+    for r in rows {
+        let Ok(Some(mut dep)) = forge.ci_note(repo, &r.sha) else { continue };
+        if dep.status != "pending" || dep.run as i64 != r.run {
+            continue;
+        }
+        if let Err(e) = settle_pending(forge, repo_name, repo, &mut dep) {
+            eprintln!("mf ci: {repo_name}@{}: settling its pending jobs: {e:#}", &r.sha[..12]);
+            continue;
+        }
+        let (status, summary) = verdict(&dep, &continue_on_error_jobs(repo, &r.sha, &dep.git_ref));
+        dep.status = status.into();
+        dep.summary = Some(summary);
+        if let Err(e) = forge.write_ci_note(repo, &dep) {
+            eprintln!("mf ci: {repo_name}@{}: {e:?}", &r.sha[..12]);
+            continue;
+        }
+        eprintln!("mf ci: {repo_name}@{}: run {} took {}'s outcome: {status}", &r.sha[..12], dep.run, &note.sha[..12]);
+        concluded(forge, repo_name, repo, &dep);
+    }
+}
+
 /// Why a runner job of an older main commit didn't run: a newer one's runs it.
 pub const SUPERSEDED: &str = "skipped: superseded by a newer main commit";
 
@@ -1875,7 +1953,89 @@ fn publish_matches(dir: &Path, patterns: &[String]) -> Result<Vec<(String, PathB
 
 /// Publishes a passed job's files on main (mf-22u): each as a file of `version` of the package,
 /// and a `<file>.sig` for each `sign` names, signed with [release]'s key, the signatures last.
-fn publish_files(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Path, log_path: &Path) -> Result<()> {
+/// A publish block that signs (mf-3mx, Alex 2026-12-03): its files are signed and published only
+/// once the whole run passes, so a signed build passed everything, e2e included. Until then they
+/// are held in MF_ROOT/publish-held/<repo>/<sha>/<job>/; the run's end publishes them or drops
+/// them. One that signs nothing publishes at once, as before (mf's own deploy installs mf-main
+/// from the run that builds it).
+fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Path, log_path: &Path) -> Result<()> {
+    if p.sign.is_empty() {
+        return publish_files(ctx, &job.id, p, dir, log_path);
+    }
+    let held = held_dir(ctx.forge, ctx.repo_name, ctx.sha).join(job.id.replace('/', "__"));
+    let _ = std::fs::remove_dir_all(&held);
+    let files = held.join("files");
+    for (rel, path) in publish_matches(dir, &p.files)? {
+        let to = files.join(&rel);
+        std::fs::create_dir_all(to.parent().context("a held file's directory")?)?;
+        std::fs::copy(&path, &to).with_context(|| format!("holding {rel}"))?;
+    }
+    let meta = serde_json::json!({ "job": job.id, "run": ctx.run, "attempt": ctx.attempt, "log": log_path, "publish": p });
+    std::fs::write(held.join("publish.json"), serde_json::to_vec_pretty(&meta)?)?;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log_path) {
+        let _ = writeln!(f, "microforge: publish: {} is signed, so it waits for the whole run to pass (mf-3mx)", p.package);
+    }
+    Ok(())
+}
+
+/// Where a commit's signed files wait for its run's verdict (mf-3mx).
+fn held_dir(forge: &Forge, repo_name: &str, sha: &str) -> PathBuf {
+    forge.root.dir.join("publish-held").join(repo_name).join(sha)
+}
+
+/// A run's verdict is final (mf-3mx): passed, its held files are signed and published; anything
+/// else, they are dropped.
+fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
+    let dir = held_dir(forge, repo_name, &note.sha);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    if note.status == "pass" {
+        let main = git::resolve(repo, MAIN).ok().flatten();
+        let work = forge.root.work_dir();
+        for e in entries.flatten() {
+            let held = e.path();
+            let meta: serde_json::Value = match std::fs::read(held.join("publish.json")).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("mf ci: {repo_name}@{}: a held publish unreadable: {e:#}", &note.sha[..12]);
+                    continue;
+                }
+            };
+            let (Some(job_id), Ok(p), Some(log)) = (meta["job"].as_str(), serde_json::from_value::<workflow::Publish>(meta["publish"].clone()), meta["log"].as_str()) else { continue };
+            let ctx = JobCtx {
+                forge,
+                repo_name,
+                run: meta["run"].as_u64().unwrap_or(note.run),
+                attempt: meta["attempt"].as_u64().unwrap_or(1) as u32,
+                may_publish: true,
+                repo,
+                sha: &note.sha,
+                git_ref: &note.git_ref,
+                main: main.as_deref(),
+                work: &work,
+            };
+            let log = Path::new(log);
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
+                let _ = writeln!(f, "microforge: publish: run {} passed, e2e and all: signing and publishing {}", note.run, p.package);
+            }
+            if let Err(e) = publish_files(&ctx, job_id, &p, &held.join("files"), log) {
+                eprintln!("mf ci: {repo_name}@{}: publishing {}: {e:#}", &note.sha[..12], p.package);
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
+                    let _ = writeln!(f, "microforge: {e:#}");
+                }
+            }
+        }
+    } else {
+        for e in entries.flatten() {
+            let log = std::fs::read(e.path().join("publish.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|m| m["log"].as_str().map(str::to_string));
+            if let Some(mut f) = log.and_then(|l| std::fs::OpenOptions::new().append(true).open(l).ok()) {
+                let _ = writeln!(f, "microforge: publish: run {} ended {}: nothing signed or published", note.run, note.status);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn publish_files(ctx: &JobCtx, job_id: &str, p: &workflow::Publish, dir: &Path, log_path: &Path) -> Result<()> {
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
     let mut say = |s: String| {
         std::io::Write::write_all(&mut log, format!("microforge: {s}\n").as_bytes()).ok();
@@ -1910,7 +2070,7 @@ fn publish_files(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Pa
         sums.push((rel.clone(), name.to_string(), info.sha256));
     }
     if let Some((key, environment)) = key {
-        let stem = job.id.split('/').next().unwrap_or("");
+        let stem = job_id.split('/').next().unwrap_or("");
         let workflow = [".yml", ".yaml"]
             .iter()
             .map(|ext| format!("{}/{stem}{ext}", workflow::DIR))
@@ -2191,7 +2351,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 if !out.status.success() {
                     bail!("unpacking the files to publish: {}", String::from_utf8_lossy(&out.stderr).trim());
                 }
-                publish_files(ctx, job, publish.unwrap(), &files, log_path)?;
+                publish_or_hold(ctx, job, publish.unwrap(), &files, log_path)?;
                 Outcome::Exited(0)
             }
             ci_spawn::Ended::Exited(c) => Outcome::Exited(c),
@@ -2284,7 +2444,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 if boxed {
                     bail!("publish: needs sandbox = \"spawn\", \"bwrap\" or \"none\" (a wicket run's files stay in its box)");
                 }
-                publish_files(ctx, job, p, &work, log_path)?;
+                publish_or_hold(ctx, job, p, &work, log_path)?;
             }
             return Ok(outcome);
         }

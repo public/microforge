@@ -685,7 +685,7 @@ fn a_runner_job_skipped_after_a_restart_says_so_in_its_log() {
         assert!(Instant::now() < deadline, "the older run never finished: {n}");
         std::thread::sleep(Duration::from_millis(200));
     };
-    assert_eq!(n["ci"]["status"], "pass", "{n}");
+    assert_eq!(n["ci"]["status"], "pending", "pending on the newer run (mf-3mx): {n}");
     let log = ok(&mf(&s, &owner, &["-R", "ra", "ci", "log", &n["ci"]["run"].to_string(), "--job", "e2e/suite"]));
     assert!(log.trim_end().ends_with(&format!("superseded by a newer main commit: {} runs it", &newer[..12])), "{log}");
 }
@@ -725,7 +725,7 @@ fn only_the_newest_main_commits_runner_job_runs() {
     };
     let older = land("agent/mf-20-one", "one");
     let newer = land("agent/mf-20-two", "two");
-    // The older commit's runner job is skipped, and its run passes on what ran.
+    // The older commit's runner job doesn't run: its run is pending on the newer one's (mf-3mx).
     let deadline = Instant::now() + Duration::from_secs(30);
     let n = loop {
         let n = note(&older);
@@ -735,9 +735,9 @@ fn only_the_newest_main_commits_runner_job_runs() {
         assert!(Instant::now() < deadline, "the older run never finished: {n}");
         std::thread::sleep(Duration::from_millis(200));
     };
-    assert_eq!(n["ci"]["status"], "pass", "{n}");
+    assert_eq!(n["ci"]["status"], "pending", "{n}");
     let suite = n["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == "e2e/suite").unwrap().clone();
-    assert_eq!(suite["status"], "skipped", "{suite}");
+    assert_eq!(suite["status"], "pending", "{suite}");
     assert!(suite["summary"].as_str().unwrap().contains("superseded by a newer main commit"), "{suite}");
     // Its log, which said it was waiting for a runner, says it was skipped (not still waiting).
     let run = n["ci"]["run"].as_u64().unwrap().to_string();
@@ -750,6 +750,12 @@ fn only_the_newest_main_commits_runner_job_runs() {
     let deadline = Instant::now() + Duration::from_secs(30);
     while note(&newer)["ci"]["status"] != "pass" {
         assert!(Instant::now() < deadline, "the newer run never passed: {}", note(&newer));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // The older run took the newer one's outcome.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while note(&older)["ci"]["status"] != "pass" {
+        assert!(Instant::now() < deadline, "the older run never took the newer one's outcome: {}", note(&older));
         std::thread::sleep(Duration::from_millis(200));
     }
     let none = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
@@ -1803,6 +1809,92 @@ fn merge_by_issue_or_epic_merges_a_stack_in_order_and_stops_where_one_cant() {
     assert!(err.contains("merge stopped at agent/mf-62-b; not done: agent/mf-62-c"), "{err}");
     // A name that is no issue with branches is taken as a branch.
     refused(&a(&["merge", "mf-999"]), "an id with no branches, taken as a branch that doesn't exist");
+}
+
+#[test]
+fn a_signed_build_waits_for_the_whole_run_and_a_superseded_run_takes_the_newer_ones_outcome() {
+    // mf-3mx (Alex, 2026-12-03): mf signs and publishes a run's files only once the whole run
+    // passes, e2e included; a runner job skipped as superseded is pending on the newer run, and
+    // its outcome is that run's.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.host]\nrunner = true\nrepos = [\"sg\"]\nworkflows = [\"e2e\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.host.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    let key = root.join("release.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display()));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "sg"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/sg.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    std::fs::write(
+        work.join(".mf/workflows/build.yml"),
+        "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    steps:\n      - run: mkdir -p dist && echo built > dist/w-x.tar.gz\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/w-x.tar.gz]\n      sign: [dist/w-x.tar.gz]\n",
+    )
+    .unwrap();
+    // The e2e passes where the commit's VERDICT file says pass.
+    std::fs::write(work.join(".mf/workflows/e2e.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  suite:\n    runs-on: host\n    steps:\n      - run: test \"$(cat VERDICT)\" = pass\n").unwrap();
+    let note = |sha: &str| json(&mf(&s, &owner, &["-R", "sg", "commit", sha, "--json"]));
+    let suite = |sha: &str| note(sha)["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == "e2e/suite").cloned().unwrap_or_default();
+    let published = |sha: &str| mf(&s, &owner, &["-R", "sg", "package", "show", "w-main", sha, "--json"]).status.success();
+    let wait_for = |what: &str, f: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !f() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let land = |branch: &str, verdict: &str| -> String {
+        std::fs::write(work.join("VERDICT"), verdict).unwrap();
+        std::fs::write(work.join(branch.replace('/', "-")), "x\n").unwrap();
+        ok(&git(&work, &["checkout", "-q", "-B", branch]));
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        assert_eq!(json(&mf(&s, &owner, &["-R", "sg", "ci", "wait", branch, "--timeout", "60", "--json"]))["ci"]["status"], "pass");
+        ok(&mf(&s, &owner, &["-R", "sg", "merge", branch]));
+        let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+        wait_for("its e2e queued", &|| suite(&sha)["status"] == "running");
+        sha
+    };
+    let runner = || {
+        let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.host", "--repos", "sg", "--expires", "1d"])).trim().to_string();
+        let r = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
+        String::from_utf8_lossy(&r.stderr).to_string()
+    };
+
+    // A's build passed and its e2e waits for a runner: nothing is signed or published yet.
+    let a = land("agent/a", "pass");
+    wait_for("A's build done", &|| note(&a)["ci"]["jobs"].as_array().unwrap().iter().any(|j| j["job"] == "build/build" && j["status"] == "pass"));
+    assert!(!published(&a), "published before its e2e ran");
+    // B lands: A's e2e is superseded, and A's run is pending on B's, still unpublished.
+    let b = land("agent/b", "fail");
+    wait_for("A pending", &|| note(&a)["ci"]["status"] == "pending");
+    assert_eq!(suite(&a)["status"], "pending", "{}", note(&a));
+    assert!(!published(&a));
+    // B's e2e fails: B fails, A takes its outcome, and neither is ever signed or published.
+    assert!(runner().contains(&b[..12]));
+    wait_for("B failed", &|| note(&b)["ci"]["status"] == "fail");
+    wait_for("A took B's outcome", &|| note(&a)["ci"]["status"] == "fail");
+    assert_eq!(suite(&a)["status"], "fail", "{}", note(&a));
+    assert!(!published(&a) && !published(&b));
+    // C and D pass: C's e2e superseded by D's, which passes; both are signed and published.
+    let c = land("agent/c", "pass");
+    let d = land("agent/d", "pass");
+    wait_for("C pending", &|| note(&c)["ci"]["status"] == "pending");
+    assert!(!published(&c) && !published(&d));
+    assert!(runner().contains(&d[..12]));
+    wait_for("D passed", &|| note(&d)["ci"]["status"] == "pass");
+    wait_for("C passed with D", &|| note(&c)["ci"]["status"] == "pass");
+    wait_for("D published", &|| published(&d));
+    wait_for("C published", &|| published(&c));
+    let files = json(&mf(&s, &owner, &["-R", "sg", "package", "show", "w-main", &d, "--json"]));
+    let names: Vec<&str> = files["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["w-x.tar.gz", "w-x.tar.gz.sig"], "signed");
 }
 
 #[test]

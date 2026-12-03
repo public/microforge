@@ -862,6 +862,14 @@ pub fn remote_for(c: &Connection, repo: &str, sha: &str, run: i64, job: &str) ->
     Ok(rows.next().transpose()?)
 }
 
+/// The runner jobs a newer main commit's took over (mf-chb.9), by that commit's short sha: their
+/// `why` ends ": <sha12> runs it" (mf-3mx: their runs wait on its).
+pub fn remote_superseded_by(c: &Connection, repo: &str, by12: &str) -> Result<Vec<RemoteJob>> {
+    let mut st = c.prepare(&format!("SELECT {REMOTE_COLS} FROM remote_jobs WHERE repo = ?1 AND state = 'done' AND why LIKE ?2 ORDER BY id"))?;
+    let rows = st.query_map(rusqlite::params![repo, format!("%: {by12} runs it")], remote_row)?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
 /// The oldest queued job of a profile, claimed by `who` (one transaction: no two runners take it).
 pub fn remote_claim(c: &Connection, profile: &str, who: &str, now: i64) -> Result<Option<RemoteJob>> {
     c.execute_batch("BEGIN IMMEDIATE")?;
