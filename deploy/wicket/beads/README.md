@@ -23,6 +23,12 @@ named after its repo. A database's first run clones it from mf (refs/dolt in <re
 start and every 10 minutes it pulls what clones pushed there and pushes back, so mf's backups hold
 it. The sync token must reach every repo listed, and so must the zone.
 
+bd's HTTP API (`bd serve`, wk-6ynry.11) runs beside the server for each `--serve <db>=<port>`
+(wicket on 8090, microforge on 8091), under the internal name `bd-<db>`: a box in a zone that
+`accept_from` lists (mf-dev, wicket-dev, wicket-review) reaches it with
+`connect(name: "bd-wicket.beads")`, then `http://bd-wicket.beads.wicket.internal:8090/v0/...`.
+It has no login of its own (loopback): who may connect is accept_from alone.
+
 To add a repo: add `--db <repo>` and its `/git/<repo>.git/**` path to the zone's reach, re-store
 mf-beads-sync with a token whose `--repos` includes it, and restart. Widening the zone changes its
 digest, so the standing public name is approved again (`wicket names` shows the ask). Then, before

@@ -25,6 +25,10 @@
 #    serves TLS for home1.local (certificate from a CA limited to home1.local, localhost and
 #    home1's addresses: program/tls-ca.pem, which clients trust). --require-tls refuses plaintext
 #    clients. bd here verifies it like any client (SSL_CERT_FILE).
+# 8. With --serve <db>=<port> (wk-6ynry.11), bd's HTTP API (bd serve) for that database on
+#    127.0.0.1:<port>, under the internal name bd-<db> (bd-<db>.beads.wicket.internal), which the
+#    zone's accept_from boxes reach with connect(name: "bd-<db>.beads"). On loopback bd serve has
+#    no login: who may connect is the zone's accept_from, nothing else.
 set -euo pipefail
 D=/volumes/beads
 mkdir -p "$D"
@@ -38,13 +42,16 @@ public=no
 require_tls=no
 scotty_host=
 dbs=
+serves=
 while [ $# -gt 0 ]; do
   case "$1" in
     --public) public=yes ;;
     --require-tls) require_tls=yes ;;
     --db) shift; case "${1:-}" in ''|*[!a-z0-9._-]*) echo "beads-start: --db needs a repo name" >&2; exit 2 ;; esac; dbs="$dbs $1" ;;
     --scotty) shift; case "${1:-}" in ''|*[!a-z0-9.-]*) echo "beads-start: --scotty needs the host name it is served at" >&2; exit 2 ;; esac; scotty_host=$1 ;;
-    *) echo "beads-start: unknown argument $1 (--public, --db <repo>, --scotty <host>)" >&2; exit 2 ;;
+    --serve) shift; case "${1:-}" in [a-z0-9]*=[1-9]*) ;; *) echo "beads-start: --serve needs <db>=<port>" >&2; exit 2 ;; esac
+      case "${1#*=}" in *[!0-9]*) echo "beads-start: --serve needs <db>=<port>" >&2; exit 2 ;; esac; serves="$serves $1" ;;
+    *) echo "beads-start: unknown argument $1 (--public, --db <repo>, --scotty <host>, --serve <db>=<port>)" >&2; exit 2 ;;
   esac
   shift
 done
@@ -118,6 +125,22 @@ if [ -x "$bd" ]; then
 else
   echo "beads-start: no bd in the program: stale claims aren't reclaimed (build.sh copies it)" >&2
 fi
+# bd's HTTP API (wk-6ynry.11), once bd's project directories exist: one bd serve per --serve,
+# answering its internal name as connectors' boxes send it.
+for sv in $serves; do
+  db=${sv%%=*} port=${sv#*=}
+  case " $dbs " in *" $db "*) ;; *) echo "beads-start: --serve $sv: no --db $db" >&2; continue ;; esac
+  [ -x "$bd" ] || { echo "beads-start: --serve $sv: no bd in the program" >&2; continue; }
+  n=bd-$db
+  (cd "$D/.bd/$db" && BEADS_ACTOR="beads server" DO_NOT_TRACK=1 exec "$bd" serve --addr "127.0.0.1:$port" \
+    --allowed-host "$n.beads.wicket.internal" --allowed-host "$n.wicket.internal" 2>&1 \
+    | grep --line-buffered -v 'event=request .*status=2' | sed -u "s/^/beads-start: serve $db: /" >&2) &
+  for i in $(seq 30); do
+    curl -fsS -o /dev/null "http://127.0.0.1:$port/healthz" 2>/dev/null && break
+    sleep 1
+  done
+  echo "beads-start: internal name $n: $(call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"request_name\",\"arguments\":{\"kind\":\"internal\",\"name\":\"$n\",\"port\":$port}}}")" >&2
+done
 # The web UI (mf-ufy.2), once bd's project directories exist.
 if [ -n "$scotty_host" ]; then
   if [ -f /workspace/scotty/server.js ] && [ -x "$bd" ]; then
