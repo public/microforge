@@ -245,6 +245,17 @@ pub fn approval_for(forge: &Forge, user: &str, asked_by: &str, action: &str) -> 
     ask(forge, user, asked_by, action).map(Err)
 }
 
+/// The person's approved actions that start with `prefix`, newest first (mf-1ta: an approved merge
+/// of an earlier commit of the same branch).
+pub fn approved_starting(forge: &Forge, user: &str, prefix: &str) -> Result<Vec<(String, String)>, Error> {
+    let c = db(forge)?;
+    let mut st = c
+        .prepare("SELECT id, action FROM approvals WHERE user = ?1 AND state = 'approved' AND substr(action, 1, length(?2)) = ?2 ORDER BY created DESC")
+        .map_err(|e| Error::Internal(e.into()))?;
+    let rows = st.query_map(rusqlite::params![user, prefix], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| Error::Internal(e.into()))?.filter_map(|r| r.ok()).collect();
+    Ok(rows)
+}
+
 /// `POST /api/approvals {action}`: an approval the token's person is asked for.
 pub fn ask_api(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error> {
     principal_may(p)?;

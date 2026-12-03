@@ -341,6 +341,18 @@ pub fn patches_all_in(repo: &Path, upstream: &str, branch: &str) -> Result<bool>
 }
 
 /// A blob's text by `<rev>:<path>`, or None if it isn't there.
+/// The blob id of `path` in `commit`, or None when the commit or the path isn't there.
+pub fn blob_id(repo: &Path, commit: &str, path: &str) -> Result<Option<String>> {
+    let out = git(repo).args(["rev-parse", "--verify", "--quiet", &format!("{commit}:{path}")]).stderr(Stdio::null()).output()?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+/// The best common ancestor of two commits, or None (unrelated, or one isn't there).
+pub fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
+    let out = git(repo).args(["merge-base", a, b]).stderr(Stdio::null()).output()?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty()))
+}
+
 pub fn read_blob(repo: &Path, spec: &str) -> Result<Option<String>> {
     let out = git(repo).args(["cat-file", "blob", spec]).stderr(Stdio::null()).output()?;
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()))

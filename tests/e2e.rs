@@ -937,6 +937,36 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert_ne!(other, id);
     approve(&other, 11);
     ok(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-wf"]));
+    // mf-1ta: rebased onto a newer main (as the merge queue does) over a commit that doesn't touch
+    // them, the same human-only change keeps its approval: no second one.
+    let to_main = || {
+        ok(&git(&hp, &["fetch", "-q", "origin", "main"]));
+        ok(&git(&hp, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]));
+    };
+    let wf = |say: &str| format!("jobs:\n  ci:\n    steps:\n      - run: echo {say}\n");
+    to_main();
+    let (_, third) = held(&land("agent/mf-1ta-wf", &[(".mf/workflows/ci.yml", &wf("third"))]));
+    approve(&third, 12);
+    to_main();
+    ok(&land("agent/mf-1ta-notes", &[("NOTES", "elsewhere\n")]));
+    ok(&git(&hp, &["checkout", "-q", "agent/mf-1ta-wf"]));
+    ok(&git(&hp, &["fetch", "-q", "origin", "main"]));
+    ok(&git(&hp, &["rebase", "-q", "FETCH_HEAD"]));
+    ok(&git(&hp, &["push", "-q", "-f", "origin", "agent/mf-1ta-wf"]));
+    let ci = json(&mf(&s, &owner, &["-R", "hp", "ci", "wait", "agent/mf-1ta-wf", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    ok(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-1ta-wf"]));
+    // Another human-only change on the same branch is another approval.
+    to_main();
+    let (_, fourth) = held(&land("agent/mf-1ta-wf2", &[(".mf/workflows/ci.yml", &wf("fourth"))]));
+    approve(&fourth, 13);
+    std::fs::write(hp.join(".mf/workflows/ci.yml"), wf("fifth")).unwrap();
+    ok(&git(&hp, &["commit", "-q", "-am", "fifth"]));
+    ok(&git(&hp, &["push", "-q", "origin", "agent/mf-1ta-wf2"]));
+    let ci = json(&mf(&s, &owner, &["-R", "hp", "ci", "wait", "agent/mf-1ta-wf2", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let (_, fifth) = held(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-1ta-wf2"]));
+    assert_ne!(fifth, fourth, "a changed human-only file asks again");
     let _ = unb64u;
     let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
     assert!(log.contains("passkey_add") && log.contains("\"approval\"") && log.contains("\"signin\""), "{log}");

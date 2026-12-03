@@ -7,7 +7,7 @@ use crate::git;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const CI_NOTES: &str = "refs/notes/ci";
@@ -463,6 +463,26 @@ impl Forge {
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
     }
 
+    /// An approval of an earlier commit of the same branch whose human-only change is this one's
+    /// (mf-1ta): the merge queue rebases a branch onto a newer main, and a rebase over commits
+    /// that don't touch the human-only paths lands the same files the person approved. Each
+    /// path's blob before and after must match; a change on main to those files asks again.
+    #[allow(clippy::too_many_arguments)]
+    fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str) -> Result<Option<String>> {
+        let now = crate::policy::human_only_change(repo, main, sha, human_only)?;
+        for (id, approved) in crate::passkeys::approved_starting(self, &p.user, &format!("merge {full} at "))? {
+            let Some(old) = crate::policy::approved_sha(&approved, action, full, sha) else { continue };
+            if git::resolve(repo, old)?.is_none() {
+                continue;
+            }
+            let base = match main { Some(m) => git::merge_base(repo, m, old)?, None => None };
+            if crate::policy::human_only_change(repo, base.as_deref(), old, human_only)? == now {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Fast-forward main to the branch head, only if the gate passes.
     pub fn merge(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
@@ -485,7 +505,12 @@ impl Forge {
         let mut approval = None;
         if !human_only.is_empty() {
             let action = crate::policy::merge_action(repo_name, &full, &sha, &human_only);
-            match crate::passkeys::approval_for(self, &p.user, &p.actor(), &action)? {
+            let carried = self.approval_carried_over(&repo, p, &full, &sha, main.as_deref(), &human_only, &action)?;
+            let found = match carried {
+                Some(id) => Ok(id),
+                None => crate::passkeys::approval_for(self, &p.user, &p.actor(), &action)?,
+            };
+            match found {
                 Ok(id) => approval = Some(id),
                 Err(ask) => {
                     return Err(Error::Refused(json!({
