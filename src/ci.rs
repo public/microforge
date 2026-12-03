@@ -790,6 +790,7 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
             Ok(Outcome::Exited(code)) => ("fail", format!("exit {code}")),
             Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", r.timeout_s)),
             Ok(Outcome::BoxFailed(code)) => ("fail", format!("its runner reported {code}")),
+            Err(e) if format!("{e:#}").starts_with(SUPERSEDED) => ("skipped", format!("{e:#}")),
             Err(e) => ("error", format!("{e:#}")),
         };
         let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
@@ -801,14 +802,16 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
         forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     }
     let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
-    let count = |s: &str| note.jobs.iter().filter(|j| j.status == s).count();
-    let total = note.jobs.len();
+    let superseded = |j: &JobResult| j.status == "skipped" && j.summary.as_deref().is_some_and(|s| s.starts_with(SUPERSEDED));
+    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !superseded(j)).collect();
+    let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
+    let total = counted.len();
     let (status, summary) = if count("error") > 0 {
         ("error", format!("{} of {total} jobs errored", count("error")))
     } else if count("pass") == total {
         ("pass", format!("{total} job(s) passed"))
     } else {
-        let failed: Vec<&str> = note.jobs.iter().filter(|j| j.status != "pass").map(|j| j.job.as_str()).collect();
+        let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass").map(|j| j.job.as_str()).collect();
         ("fail", format!("not passed: {}", failed.join(", ")))
     };
     note.status = status.into();
@@ -1111,7 +1114,8 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
                                     let _ = std::io::Write::write_all(&mut f, format!("microforge: {e:#}\n").as_bytes());
                                 }
-                                ("error", format!("{e:#}"))
+                                // A runner job a newer main commit took over (mf-chb.9) is skipped, not failed.
+                                if format!("{e:#}").starts_with(SUPERSEDED) { ("skipped", format!("{e:#}")) } else { ("error", format!("{e:#}")) }
                             }
                         };
                         // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
@@ -1176,7 +1180,8 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
 
     // A job marked continue-on-error (mf-pvx.9) keeps its own verdict but doesn't decide the run's.
     let allowed: Vec<&str> = plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.as_str()).collect();
-    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !allowed.contains(&j.job.as_str())).collect();
+    // A job a newer main commit's run took over (mf-chb.9) decides nothing here either.
+    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !allowed.contains(&j.job.as_str()) && !(j.status == "skipped" && j.summary.as_deref().is_some_and(|s| s.starts_with(SUPERSEDED)))).collect();
     let let_through: Vec<&str> = note.jobs.iter().filter(|j| allowed.contains(&j.job.as_str()) && j.status != "pass").map(|j| j.job.as_str()).collect();
     let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
     let (status, mut summary) = if count("error") > 0 {
@@ -1583,8 +1588,23 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
             created: chrono::Utc::now().timestamp(),
         },
     )?;
+    // On main, only the newest commit's runner job need run (Alex/Wicket, 2026-12-03): it holds
+    // every commit before it. Older ones still waiting for a runner are skipped.
+    if ctx.git_ref == MAIN {
+        if let Some(me) = crate::store::remote_get(&c, id)? {
+            let why = format!("{SUPERSEDED}: {} runs it", &ctx.sha[..12]);
+            if let Ok(n) = crate::store::remote_supersede(&c, &me, id, &why) {
+                if n > 0 {
+                    eprintln!("mf ci: {}@{}: {} runner job(s) {} of older main commits skipped", ctx.repo_name, &ctx.sha[..12], n, job.id);
+                }
+            }
+        }
+    }
     await_remote(&c, id, profile_name, timeout, 0)
 }
+
+/// Why a runner job of an older main commit didn't run: a newer one's runs it.
+pub const SUPERSEDED: &str = "skipped: superseded by a newer main commit";
 
 /// Waits for runner job `id` to end (mf-chb.9): its outcome; or mf ends it when no runner takes
 /// it, its runner goes quiet, or it runs past its time. A runner's last beat counts as no

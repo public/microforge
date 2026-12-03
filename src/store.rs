@@ -898,6 +898,15 @@ pub fn remote_finish(c: &Connection, id: i64, who: &str, exit_code: i64, timed_o
     )? == 1)
 }
 
+/// Ends the same job still waiting for a runner for an older commit of the same repo and ref
+/// (mf-chb.9): a newer main commit's run covers it. How many it ended.
+pub fn remote_supersede(c: &Connection, newer: &RemoteJob, newer_id: i64, why: &str) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE remote_jobs SET state = 'done', why = ?1 WHERE state = 'queued' AND id < ?2 AND repo = ?3 AND git_ref = ?4 AND job = ?5 AND profile = ?6 AND sha != ?7",
+        rusqlite::params![why, newer_id, newer.repo, newer.git_ref, newer.job, newer.profile, newer.sha],
+    )?)
+}
+
 /// mf ends a job itself (no runner took it, its runner went quiet, or it ran out of time).
 pub fn remote_end(c: &Connection, id: i64, why: &str) -> Result<()> {
     c.execute("UPDATE remote_jobs SET state = 'done', why = ?1 WHERE id = ?2 AND state != 'done'", rusqlite::params![why, id])?;

@@ -632,6 +632,68 @@ fn two_deploys_on_a_one_slot_runner_never_wait_on_each_other() {
 }
 
 #[test]
+fn only_the_newest_main_commits_runner_job_runs() {
+    // mf-chb.9 (Wicket, 2026-12-03): main merges faster than a 90-minute e2e queued them all on the
+    // one runner. Now a newer main commit's runner job skips an older one still waiting.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.host]\nrunner = true\nrepos = [\"nm\"]\nworkflows = [\"e2e\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.host.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    ok(&mf(&s, &owner, &["repo", "create", "nm"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/nm.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    std::fs::write(work.join(".mf/workflows/e2e.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  suite:\n    runs-on: host\n    steps:\n      - run: echo suite-ran-for-$MF_SHA\n").unwrap();
+    let note = |sha: &str| json(&mf(&s, &owner, &["-R", "nm", "commit", sha, "--json"]));
+    let queued = |sha: &str| note(sha)["ci"]["ref"] == "refs/heads/main" && note(sha)["ci"]["jobs"].as_array().is_some_and(|j| j.iter().any(|x| x["job"] == "e2e/suite" && x["status"] == "running"));
+    let land = |branch: &str, file: &str| -> String {
+        std::fs::write(work.join(file), "x\n").unwrap();
+        ok(&git(&work, &["checkout", "-q", "-B", branch]));
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        assert_eq!(json(&mf(&s, &owner, &["-R", "nm", "ci", "wait", branch, "--timeout", "60", "--json"]))["ci"]["status"], "pass");
+        ok(&mf(&s, &owner, &["-R", "nm", "merge", branch]));
+        let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !queued(&sha) {
+            assert!(Instant::now() < deadline, "its runner job never queued: {}", note(&sha));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        sha
+    };
+    let older = land("agent/mf-20-one", "one");
+    let newer = land("agent/mf-20-two", "two");
+    // The older commit's runner job is skipped, and its run passes on what ran.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let n = loop {
+        let n = note(&older);
+        if n["ci"]["status"] != "running" {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "the older run never finished: {n}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(n["ci"]["status"], "pass", "{n}");
+    let suite = n["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == "e2e/suite").unwrap().clone();
+    assert_eq!(suite["status"], "skipped", "{suite}");
+    assert!(suite["summary"].as_str().unwrap().contains("superseded by a newer main commit"), "{suite}");
+    // The runner gets only the newer commit's job.
+    let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.host", "--repos", "nm", "--expires", "1d"])).trim().to_string();
+    let r = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
+    assert!(String::from_utf8_lossy(&r.stderr).contains(&newer[..12]), "{}", String::from_utf8_lossy(&r.stderr));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while note(&newer)["ci"]["status"] != "pass" {
+        assert!(Instant::now() < deadline, "the newer run never passed: {}", note(&newer));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let none = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
+    assert!(!String::from_utf8_lossy(&none.stderr).contains("job "), "nothing left for the runner: {}", String::from_utf8_lossy(&none.stderr));
+}
+
+#[test]
 fn a_continue_on_error_job_fails_on_its_own_and_the_run_still_passes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

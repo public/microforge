@@ -277,6 +277,10 @@ git config --global credential.http://127.0.0.1:8470.helper \
   branch's code reads or writes the cache. A job the warm runner's repos or workflows don't name
   stays cold on main too. Main keeps the jobs its commit passed on the branch, so the warm runner
   speeds up main-only jobs, such as a release build.
+- **On main, only the newest commit's runner jobs run (mf-chb.9).** When a main commit queues a
+  runner job, the same job still waiting for a runner for an older main commit of that repo is
+  skipped ("superseded by a newer main commit"): the newer commit holds everything before it. The
+  older run records it as skipped, and it doesn't decide that run's verdict.
 - **`continue-on-error: true` on a job (mf-pvx.9):** its own verdict still shows (`fail`, its
   log, its summary), but it doesn't decide the run's: the run passes when every other job does,
   saying which jobs it let through. For checks still being brought to green, such as new suites.
