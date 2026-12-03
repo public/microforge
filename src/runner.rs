@@ -146,8 +146,15 @@ impl Runner {
                 c
             }
             Exec::Ssh { .. } => {
-                let tar = Command::new("tar").arg("-C").arg(dir).args(["-cf", "-", "."]).stdout(Stdio::piped()).spawn().context("packing the job")?;
-                let o = self.exec.ssh(&format!("rm -rf ~/{REMOTE_DIR} && mkdir ~/{REMOTE_DIR} && tar -x -C ~/{REMOTE_DIR}")).stdin(tar.stdout.unwrap()).output().context("shipping the job over ssh")?;
+                let mut tar = Command::new("tar").arg("-C").arg(dir).args(["-cf", "-", "."]).stdout(Stdio::piped()).spawn().context("packing the job")?;
+                let packed = tar.stdout.take().context("packing the job: no pipe")?;
+                let o = self.exec.ssh(&format!("rm -rf ~/{REMOTE_DIR} && mkdir ~/{REMOTE_DIR} && tar -x -C ~/{REMOTE_DIR}")).stdin(packed).output().context("shipping the job over ssh");
+                // Reaped either way: an unwaited tar stays a zombie of the runner for good.
+                let packed_ok = tar.wait().map(|s| s.success()).unwrap_or(false);
+                let o = o?;
+                if !packed_ok {
+                    bail!("packing the job: tar failed");
+                }
                 if !o.status.success() {
                     bail!("shipping the job: {}", String::from_utf8_lossy(&o.stderr).trim());
                 }

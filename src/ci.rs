@@ -18,6 +18,7 @@ use crate::workflow::{self, PlannedJob};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -785,6 +786,13 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
     for job in open {
         let r = crate::store::remote_for(&c, repo_name, sha, note.run as i64, &job)?.context("its runner job is gone")?;
         let outcome = await_remote(&c, r.id, &r.profile, Duration::from_secs(r.timeout_s.max(0) as u64), adopted_at);
+        // As execute() does: after what the job (or its runner) logged, how it ended, so a
+        // skipped job's log doesn't end on "waiting for a runner".
+        if let Err(e) = &outcome {
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&r.log) {
+                let _ = writeln!(f, "microforge: {e:#}");
+            }
+        }
         let (status, summary) = match outcome {
             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
             Ok(Outcome::Exited(code)) => ("fail", format!("exit {code}")),

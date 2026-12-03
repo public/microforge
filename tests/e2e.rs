@@ -632,6 +632,65 @@ fn two_deploys_on_a_one_slot_runner_never_wait_on_each_other() {
 }
 
 #[test]
+fn a_runner_job_skipped_after_a_restart_says_so_in_its_log() {
+    // Run 1289 (wicket, 2026-12-03): its e2e queued, mf restarted and took the run over, then a
+    // newer main commit's e2e skipped it. Its log ended on "waiting for a runner", which read as
+    // stuck. The restarted server's run says how the job ended, as a first server's does.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.host]\nrunner = true\nrepos = [\"ra\"]\nworkflows = [\"e2e\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.host.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    ok(&mf(&s, &owner, &["repo", "create", "ra"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/ra.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    std::fs::write(work.join(".mf/workflows/e2e.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  suite:\n    runs-on: host\n    steps:\n      - run: echo suite\n").unwrap();
+    let note = |s: &Server, sha: &str| json(&mf(s, &owner, &["-R", "ra", "commit", sha, "--json"]));
+    let land = |s: &Server, branch: &str, file: &str| -> String {
+        std::fs::write(work.join(file), "x\n").unwrap();
+        ok(&git(&work, &["checkout", "-q", "-B", branch]));
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        assert_eq!(json(&mf(s, &owner, &["-R", "ra", "ci", "wait", branch, "--timeout", "60", "--json"]))["ci"]["status"], "pass");
+        ok(&mf(s, &owner, &["-R", "ra", "merge", branch]));
+        let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !note(s, &sha)["ci"]["jobs"].as_array().is_some_and(|j| j.iter().any(|x| x["job"] == "e2e/suite" && x["status"] == "running")) {
+            assert!(Instant::now() < deadline, "its runner job never queued: {}", note(s, &sha));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        sha
+    };
+    let older = land(&s, "agent/one", "one");
+    // The restart: the same address, a new process, which takes the waiting run over.
+    let url = s.url.clone();
+    drop(s);
+    let child = Command::new(MF).args(["serve", "--root"]).arg(&root).spawn().unwrap();
+    let s = Server { child, url, sandboxed: false };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
+        assert!(Instant::now() < deadline, "the server did not come back");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let newer = land(&s, "agent/two", "two");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let n = loop {
+        let n = note(&s, &older);
+        if n["ci"]["status"] != "running" {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "the older run never finished: {n}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(n["ci"]["status"], "pass", "{n}");
+    let log = ok(&mf(&s, &owner, &["-R", "ra", "ci", "log", &n["ci"]["run"].to_string(), "--job", "e2e/suite"]));
+    assert!(log.trim_end().ends_with(&format!("superseded by a newer main commit: {} runs it", &newer[..12])), "{log}");
+}
+
+#[test]
 fn only_the_newest_main_commits_runner_job_runs() {
     // mf-chb.9 (Wicket, 2026-12-03): main merges faster than a 90-minute e2e queued them all on the
     // one runner. Now a newer main commit's runner job skips an older one still waiting.
@@ -680,6 +739,10 @@ fn only_the_newest_main_commits_runner_job_runs() {
     let suite = n["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == "e2e/suite").unwrap().clone();
     assert_eq!(suite["status"], "skipped", "{suite}");
     assert!(suite["summary"].as_str().unwrap().contains("superseded by a newer main commit"), "{suite}");
+    // Its log, which said it was waiting for a runner, says it was skipped (not still waiting).
+    let run = n["ci"]["run"].as_u64().unwrap().to_string();
+    let log = ok(&mf(&s, &owner, &["-R", "nm", "ci", "log", &run, "--job", "e2e/suite"]));
+    assert!(log.trim_end().ends_with(&format!("superseded by a newer main commit: {} runs it", &newer[..12])), "{log}");
     // The runner gets only the newer commit's job.
     let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.host", "--repos", "nm", "--expires", "1d"])).trim().to_string();
     let r = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
