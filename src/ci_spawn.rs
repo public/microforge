@@ -456,10 +456,14 @@ enum Try {
 /// How long mf waits before asking again for a box its node had no room for.
 pub const NO_ROOM_RETRY: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
 
-/// Whether a box was refused for something that frees up: room on its node, or one of this box's
-/// child slots (`max_children`; a child that ends gives its slot back).
+/// Whether a box was refused for something that frees up: room on its node, one of this box's
+/// child slots (`max_children`; a child that ends gives its slot back), or its image reaching
+/// its node.
 fn no_room(s: &str) -> bool {
     s.contains("no room on this node") || s.contains("no room for the box") || (s.contains("may start at most") && s.contains("boxes"))
+        // Its image didn't reach the node it was placed on (mf-7b2.25: wicket's delivery to ovh
+        // was cut off): asking again may place it elsewhere, or find the image there by then.
+        || (s.contains("didn't start") && s.contains("getting image"))
 }
 
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
@@ -650,6 +654,13 @@ mod tests {
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20), None, None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap())
+    }
+
+    #[test]
+    fn a_box_whose_image_never_arrived_is_asked_for_again() {
+        assert!(no_room("its box didn't start: getting image sha256:2b77 to node ovh: reading the image archive: the image delivery was cut off"));
+        assert!(no_room("no room on this node for the box: memory"));
+        assert!(!no_room("its box didn't start: the zone was refused"));
     }
 
     #[test]
