@@ -1,9 +1,12 @@
 # microforge's CI image (mf-7b2.13): what a job's box needs to run microforge's and wicket's CI
-# offline, for sandbox = "spawn" (and "wicket"). Built FROM the installation's agent image (Debian
-# bookworm with Node 26.13.1, git, curl, jq, python3), plus:
+# offline, for sandbox = "spawn" (and "wicket"). Alex, 2026-12-03 ("Why is mf 3gb?!"): built FROM
+# the pinned Rust slim image itself (Debian bookworm, the same glibc as the agent image mf's box runs
+# on, so mf's release build still runs there; its toolchain is the base layer, not a copy), plus:
 #
-# - Rust 1.99.1 with clippy and rustfmt (wicket's rust-toolchain.toml), copied from the same pinned
-#   Rust image wicket's agent image builds its forwarder on, and gcc to link;
+# - clippy and rustfmt (wicket's rust-toolchain.toml); gcc comes with the image;
+# - Node 26.13.1 and npm, from the pinned Node image wicket's agent image starts from (wicket's web
+#   tests); git, curl, jq, python3, iproute2 and procps; wicket's box helpers (wicket-entry,
+#   wicket-fwd) from the agent image, and nothing else of it (not Claude Code, which no job runs);
 # - cargo-deny 0.22.2 and cargo-nextest 0.9.152, built --locked;
 # - a crate cache filled from each staged repo's Cargo.lock files (cargo fetch --locked), the RustSec
 #   advisory database (cargo deny fetch), and an npm cache from web/session's lockfile.
@@ -30,22 +33,40 @@ COPY src/ /src/
 RUN set -eu; find /src -name Cargo.lock -not -path '*/experiments/*' -not -path '*/target/*' | \
       while read -r l; do cargo fetch --locked --manifest-path "$(dirname "$l")/Cargo.toml"; done; \
     cd /src/wicket && cargo deny fetch db; \
-    rm -rf /usr/local/cargo/registry/src
+    rm -rf /usr/local/cargo/registry/src; \
+    chmod -R a+rwX /usr/local/cargo/registry /usr/local/cargo/advisory-dbs
 
-FROM ${BASE} AS npm
+FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS node
+
+FROM node AS npm
 COPY src/wicket/web/session/package.json src/wicket/web/session/package-lock.json /n/
-RUN cd /n && npm ci --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache && rm -rf /n
+RUN cd /n && npm ci --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache && rm -rf /n \
+ && chmod -R a+rwX /opt/npm-cache
 
-FROM ${BASE}
+# Only wicket's box helpers come from the agent image.
+FROM ${BASE} AS agent
+
+FROM rust
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev make pkg-config \
- && rm -rf /var/lib/apt/lists/*
-COPY --from=caches /usr/local/rustup /usr/local/rustup
-COPY --from=caches /usr/local/cargo /usr/local/cargo
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates git curl jq python3 iproute2 procps make pkg-config \
+ && rm -rf /var/lib/apt/lists/* \
+ && git config --system core.hooksPath /dev/null && git config --system advice.detachedHead false
+# Node and npm (wicket's web tests), as the Node image has them.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY --from=agent /usr/local/bin/wicket-entry /usr/local/bin/wicket-fwd /usr/local/bin/
+# The crate cache, advisory database and tools, already writable (a job's box is thrown away after
+# the job, so nothing leaks between jobs); modes made in their stages, so no second copy here.
+COPY --from=caches /usr/local/cargo/registry /usr/local/cargo/registry
+COPY --from=caches /usr/local/cargo/advisory-dbs /usr/local/cargo/advisory-dbs
+COPY --from=tools /opt/tools/bin/ /usr/local/cargo/bin/
 COPY --from=npm /opt/npm-cache /opt/npm-cache
-# A job's box is thrown away after the job, so these are writable without leaking between jobs.
-RUN chmod -R a+rwX /usr/local/cargo /opt/npm-cache
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     CARGO_NET_OFFLINE=true npm_config_cache=/opt/npm-cache npm_config_offline=true npm_config_update_notifier=false
-RUN rustc --version && cargo deny --version && cargo nextest --version && node --version
+WORKDIR /workspace
+ENTRYPOINT []
+RUN rustc --version && cargo clippy --version && cargo deny --version && cargo nextest --version && node --version && npm --version \
+ && git --version && jq --version && python3 --version && test -x /usr/local/bin/wicket-entry && test -x /usr/local/bin/wicket-fwd
