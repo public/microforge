@@ -46,7 +46,8 @@ placement:
 zone:
   name: mf
   # The CI image its children run on (mf.toml [ci] image).
-  images: ["microforge/ci@sha256:2b77d837720bff3a4aee639fa23b70338b2636a25da18385cd205e8dcd70b2dd"]
+  # The slim CI image (mf-7b2.13), and the old one for runs started before the switch.
+  images: ["microforge/ci@sha256:e1d1443b557725ddefec92ddf2d11223cbe0ba1c66d9ab1e68e62b02757d8df3", "microforge/ci@sha256:2b77d837720bff3a4aee639fa23b70338b2636a25da18385cd205e8dcd70b2dd"]
   # What mf's box and its CI children may reach. B2's S3 endpoint, for backups (mf-7b2.8): spliced
   # (every method, allow_dangerous), as the proxy would drop the Authorization header mf signs on an
   # inspected host. The crate registry, for CI's fetch boxes ([ci.spawn.fetch]). mf needs no reach to
