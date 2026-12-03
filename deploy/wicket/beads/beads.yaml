@@ -6,8 +6,11 @@ program:
   # One --db per repo whose Beads database it serves (mf-tj0.1). --scotty: the Beads web UI
   # beside it (mf-ufy.2), served by the edge at that name behind its Pocket ID login. --serve: bd's
   # HTTP API for a database (wk-6ynry.11), internal name bd-<db>.beads, for accept_from's boxes.
-  command: [./beads-start, --public, --db, microforge, --db, wicket, --scotty, beads.prol.etari.at,
-            --serve, wicket=8090, --serve, microforge=8091]
+  # --project-id: each repo's .beads/metadata.json project_id, for clients that pin it.
+  # --require-tls (mf-7b2.26): every Dolt client speaks TLS; boxes go through bd serve.
+  command: [./beads-start, --public, --require-tls, --db, microforge, --db, wicket, --scotty, beads.prol.etari.at,
+            --serve, wicket=8090, --serve, microforge=8091,
+            --project-id, wicket=b689692d-9757-43c3-abdb-f9d6e62cd2db, --project-id, microforge=2fbfcc19-ee1b-4f88-90de-87ed907c0e8d]
   source: program
   # digest: sha256:…
   secrets:

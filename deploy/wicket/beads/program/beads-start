@@ -28,7 +28,9 @@
 # 8. With --serve <db>=<port> (wk-6ynry.11), bd's HTTP API (bd serve) for that database on
 #    127.0.0.1:<port>, under the internal name bd-<db> (bd-<db>.beads.wicket.internal), which the
 #    zone's accept_from boxes reach with connect(name: "bd-<db>.beads"). On loopback bd serve has
-#    no login: who may connect is the zone's accept_from, nothing else.
+#    no login: who may connect is the zone's accept_from, nothing else. --project-id <db>=<id>
+#    gives that database's bd workspace the repo's project_id (its .beads/metadata.json's), so
+#    clients can pin it (bd connect --expect-project-id).
 set -euo pipefail
 D=/volumes/beads
 mkdir -p "$D"
@@ -43,6 +45,7 @@ require_tls=no
 scotty_host=
 dbs=
 serves=
+project_ids=
 while [ $# -gt 0 ]; do
   case "$1" in
     --public) public=yes ;;
@@ -51,7 +54,9 @@ while [ $# -gt 0 ]; do
     --scotty) shift; case "${1:-}" in ''|*[!a-z0-9.-]*) echo "beads-start: --scotty needs the host name it is served at" >&2; exit 2 ;; esac; scotty_host=$1 ;;
     --serve) shift; case "${1:-}" in [a-z0-9]*=[1-9]*) ;; *) echo "beads-start: --serve needs <db>=<port>" >&2; exit 2 ;; esac
       case "${1#*=}" in *[!0-9]*) echo "beads-start: --serve needs <db>=<port>" >&2; exit 2 ;; esac; serves="$serves $1" ;;
-    *) echo "beads-start: unknown argument $1 (--public, --db <repo>, --scotty <host>, --serve <db>=<port>)" >&2; exit 2 ;;
+    --project-id) shift; case "${1:-}" in [a-z0-9]*=[0-9a-f]*-*) ;; *) echo "beads-start: --project-id needs <db>=<uuid>" >&2; exit 2 ;; esac
+      case "${1#*=}" in *[!0-9a-f-]*) echo "beads-start: --project-id needs <db>=<uuid>" >&2; exit 2 ;; esac; project_ids="$project_ids $1" ;;
+    *) echo "beads-start: unknown argument $1 (--public, --db <repo>, --scotty <host>, --serve <db>=<port>, --project-id <db>=<uuid>)" >&2; exit 2 ;;
   esac
   shift
 done
@@ -121,7 +126,9 @@ if [ -x "$bd" ]; then
   umask 022
   for db in $dbs; do
     mkdir -p "$D/.bd/$db/.beads" && chmod 700 "$D/.bd/$db/.beads"
-    printf '{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_server_host":"127.0.0.1","dolt_server_port":3306,"dolt_server_user":"beads","dolt_database":"%s","dolt_server_tls":%s}\n' "$db" "$([ "$tls" = yes ] && echo true || echo false)" > "$D/.bd/$db/.beads/metadata.json"
+    pid=
+    for pi in $project_ids; do [ "${pi%%=*}" = "$db" ] && pid=${pi#*=}; done
+    printf '{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_server_host":"127.0.0.1","dolt_server_port":3306,"dolt_server_user":"beads","dolt_database":"%s","dolt_server_tls":%s%s}\n' "$db" "$([ "$tls" = yes ] && echo true || echo false)" "${pid:+,\"project_id\":\"$pid\"}" > "$D/.bd/$db/.beads/metadata.json"
   done
 else
   echo "beads-start: no bd in the program: stale claims aren't reclaimed (build.sh copies it)" >&2
