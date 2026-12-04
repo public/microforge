@@ -74,7 +74,7 @@ fetch = true
 # fetch box npm-installs each package-lock.json into a cache the job reads offline (npm ci --offline).
 [ci.profile.web]
 fetch = true
-image = "microforge/ci-web@sha256:2caa0f9ed6717fb45187e67e80b9901554c8072aa7fb0a3038959f23f5767da4"
+image = "microforge/ci-web@sha256:58b5b34bb8a9081ebf629cc47a60cd808050b94d0bcba0c2fac2a175e9838813"
 timeout_s = 900
 memory = "2g"
 cpus = 2
