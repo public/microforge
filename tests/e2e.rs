@@ -1932,14 +1932,14 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     ok(&git(&work, &["commit", "-q", "-m", "build"]));
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-70-build"]));
     let sha = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
-    let _ = a(&["ci", "wait", "agent/mf-70-build", "--timeout", "60"]);
+    assert!(a(&["ci", "wait", "agent/mf-70-build", "--timeout", "180"]).status.success(), "agent/mf-70-build\'s CI didn\'t pass in time (mf-8db: under load it can take minutes)");
     // On a branch: the job passes and publishes nothing.
     assert!(ok(&a(&["ci", "status", "agent/mf-70-build"])).contains("pass"));
     let listed = ok(&a(&["package", "list"]));
     assert!(!listed.contains("w-main"), "{listed}");
     // Merged: main's run builds again and publishes the version, the archive signed.
     ok(&a(&["merge", "agent/mf-70-build"]));
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let info = loop {
         let o = a(&["package", "show", "w-main", &sha, "--json"]);
         if o.status.success() {
@@ -1985,9 +1985,9 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     ok(&git(&work, &["commit", "-q", "-am", "steer"]));
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-72-steer"]));
     let steer = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
-    let _ = a(&["ci", "wait", "agent/mf-72-steer", "--timeout", "60"]);
+    assert!(a(&["ci", "wait", "agent/mf-72-steer", "--timeout", "180"]).status.success(), "agent/mf-72-steer\'s CI didn\'t pass in time (mf-8db: under load it can take minutes)");
     ok(&a(&["merge", "agent/mf-72-steer"]));
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let info = loop {
         let o = a(&["package", "show", "w-main", &steer, "--json"]);
         if o.status.success() {
@@ -2018,9 +2018,9 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     ok(&git(&work, &["commit", "-q", "-m", "again"]));
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-71-again"]));
     let sha2 = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
-    let _ = a(&["ci", "wait", "agent/mf-71-again", "--timeout", "60"]);
+    assert!(a(&["ci", "wait", "agent/mf-71-again", "--timeout", "180"]).status.success(), "agent/mf-71-again\'s CI didn\'t pass in time (mf-8db: under load it can take minutes)");
     ok(&a(&["merge", "agent/mf-71-again"]));
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let st = json(&a(&["commit", &sha2, "--json"]));
         if st["ci"]["ref"] == "refs/heads/main" && st["ci"]["status"] != "running" && st["ci"]["status"] != "queued" {
