@@ -74,6 +74,8 @@ fetch = true
 # fetch box npm-installs each package-lock.json into a cache the job reads offline (npm ci --offline).
 [ci.profile.web]
 fetch = true
+# Its image has no cargo registry: none of [ci]'s ro_binds and overlays.
+inherit_binds = false
 image = "microforge/ci-web@sha256:58b5b34bb8a9081ebf629cc47a60cd808050b94d0bcba0c2fac2a175e9838813"
 timeout_s = 900
 memory = "2g"

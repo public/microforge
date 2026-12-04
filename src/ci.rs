@@ -100,6 +100,9 @@ struct ProfileConfig {
     ro_binds: Vec<String>,
     #[serde(default)]
     overlays: Vec<String>,
+    /// `false`: this profile's boxes get none of [ci]'s own ro_binds and overlays, only its own
+    /// (mf-xxc: the web image has no cargo registry for [ci]'s binds to come from).
+    inherit_binds: Option<bool>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     /// Before each job, a fetch box downloads the crates its lockfiles name ([ci.spawn.fetch]).
@@ -320,7 +323,11 @@ impl Settings {
             }
             let pc_env = pc.env.clone();
             p.warm = pc.warm.clone();
-            let has_box_keys = !pc.ro_binds.is_empty() || !pc.overlays.is_empty() || pc.image.is_some() || pc.memory.is_some() || pc.cpus.is_some() || pc.fetch.is_some();
+            let has_box_keys = !pc.ro_binds.is_empty() || !pc.overlays.is_empty() || pc.image.is_some() || pc.memory.is_some() || pc.cpus.is_some() || pc.fetch.is_some() || pc.inherit_binds.is_some();
+            if pc.inherit_binds == Some(false) {
+                p.ro_binds.clear();
+                p.overlays.clear();
+            }
             p.ro_binds.extend(binds(&pc.ro_binds).with_context(|| format!("profile {name}"))?);
             p.overlays.extend(binds(&pc.overlays).with_context(|| format!("profile {name}"))?);
             p.env.extend(pc.env);
@@ -3001,6 +3008,16 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_can_leave_cis_own_binds_out() {
+        // mf-xxc: the web image has no cargo registry, so the web profile takes none of [ci]'s binds.
+        let base = "ro_binds = [\"/usr/local/cargo/registry/cache:/workspace/.cargo/registry/cache\"]\noverlays = [\"/usr/local/cargo/registry/index:/workspace/.cargo/registry/index\"]\n";
+        let s = parse(&format!("{base}[profile.rust]\n[profile.web]\ninherit_binds = false\noverlays = [\"/opt/x:/workspace/x\"]\n")).unwrap();
+        assert_eq!((s.profiles["rust"].ro_binds.len(), s.profiles["rust"].overlays.len()), (1, 1), "a profile inherits [ci]'s binds by default");
+        assert!(s.profiles["web"].ro_binds.is_empty(), "{:?}", s.profiles["web"].ro_binds);
+        assert_eq!(s.profiles["web"].overlays.len(), 1, "only its own");
+    }
+
+    #[test]
     fn a_runner_profile_names_what_it_serves() {
         let host = "[profile.host]\nrunner = true\nrepos = [\"wicket\"]\nworkflows = [\"e2e\"]\nrefs = [\"refs/heads/main\"]\n";
         let e = parse(host).unwrap_err().to_string();
@@ -3302,6 +3319,9 @@ mod tests {
         assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
         assert_eq!(s.profiles["wicket"].boxed.memory, "7g");
         assert_eq!(s.profiles["wicket-medium"].boxed.memory, "4g");
+        // The web image has no cargo registry: its profile takes none of [ci]'s binds (mf-xxc),
+        // or every job box ends at once (exit 97, "not in this image").
+        assert!(s.profiles["web"].ro_binds.is_empty() && s.profiles["web"].overlays.is_empty(), "{:?} {:?}", s.profiles["web"].ro_binds, s.profiles["web"].overlays);
         // What mf spawns must be what mf.yaml lets it: the CI image among zone.images, and every
         // profile's box within the zone's limits (each child's ceiling; mf's own box is zone.own's,
         // wicket wk-avss5), or wicket refuses the spawn at run time.
