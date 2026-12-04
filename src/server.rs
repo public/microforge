@@ -279,6 +279,26 @@ fn handle(forge: &Forge, mut req: Request) {
         let _ = req.respond(resp.map(|v| json_resp(200, &v)).unwrap_or_else(error_resp));
         return;
     }
+    // A running job's log, as Server-Sent Events (mf-huo).
+    if let ["api", "repos", r, "ci", "log", run, "stream"] = path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice() {
+        let resp = (|| -> std::result::Result<Response, Error> {
+            if method != Method::Get {
+                return Err(Error::NotFound(format!("no route {method} {path}")));
+            }
+            if !principal.may_use(r) {
+                return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
+            }
+            let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
+            let job = query_param(&query, "job").ok_or_else(|| Error::BadRequest("job: which job's log".into()))?;
+            let sha = query_param(&query, "sha").ok_or_else(|| Error::BadRequest("sha: the run's commit".into()))?;
+            // A reconnecting EventSource says where it got to; a first connection may say `from`.
+            let from = req.header("Last-Event-ID").and_then(|v| v.trim().parse::<u64>().ok()).or_else(|| query_param(&query, "from").and_then(|v| v.parse().ok())).unwrap_or(0);
+            let tail = crate::logstream::open(forge, r, run, &job, &sha, from)?;
+            Ok(Response::new(200, vec![header("Content-Type", "text/event-stream"), header("Cache-Control", "no-cache"), header("X-Accel-Buffering", "no")], Box::new(tail), None))
+        })();
+        let _ = req.respond(resp.unwrap_or_else(error_resp));
+        return;
+    }
     // Package files stream: uploads to disk, downloads from it.
     let segs: Vec<String> = path.trim_matches('/').split('/').map(str::to_string).collect();
     if let ["api", "repos", r, "packages", pkg, ver, file] = segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {

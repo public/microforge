@@ -9,6 +9,7 @@ mod git;
 mod hooks;
 mod http;
 mod issues;
+mod logstream;
 mod wake;
 mod merge_queue;
 mod notify;

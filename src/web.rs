@@ -39,8 +39,33 @@ async function branches() {{
   body.replaceChildren(t);
   if (bs.some(b => live(b.status))) setTimeout(() => branches().catch(e => say(e.message)), 5000);
 }}
-let job = null, logTimer = null, runTimer = null, ci = null;
+let job = null, logTimer = null, runTimer = null, ci = null, sha = '', es = null;
+const stopStream = () => {{ if (es) {{ es.close(); es = null; }} }};
+// A running job's log streams in (mf-huo): one EventSource while it runs, each chunk appended;
+// the whole log by polling otherwise (every job at once, a finished job, or no stream to be had).
 async function showLog() {{
+  clearTimeout(logTimer); stopStream(); if (!ci || ci.run == null) return;
+  const sj = job ? (ci.jobs || []).find(x => x.job === job) : null;
+  if (sj && live(sj.status) && window.EventSource) {{
+    let text = '';
+    logEl.hidden = false; logEl.textContent = '';
+    es = new EventSource('/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + ci.run + '/stream?job=' + encodeURIComponent(job) + '&sha=' + encodeURIComponent(sha));
+    es.onmessage = ev => {{
+      const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
+      text += JSON.parse(ev.data);
+      if (text.length > 400000) text = '… (the start is cut: mf ci log has it all)\n' + text.slice(-400000);
+      logEl.textContent = text;
+      if (atEnd) logEl.scrollTop = logEl.scrollHeight;
+    }};
+    es.addEventListener('end', () => {{ stopStream(); run().catch(e => say(e.message)); }});
+    es.addEventListener('timeout', () => {{ stopStream(); pollLog(); }});
+    // EventSource reconnects by itself, resuming from the last chunk; one that never got going polls.
+    es.onerror = () => {{ if (!text) {{ stopStream(); pollLog(); }} }};
+    return;
+  }}
+  await pollLog();
+}}
+async function pollLog() {{
   clearTimeout(logTimer); if (!ci || ci.run == null) return;
   const q = job ? '?job=' + encodeURIComponent(job) : '';
   let text; try {{ text = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + ci.run + q, true); }} catch (e) {{ text = e.message; }}
@@ -48,20 +73,21 @@ async function showLog() {{
   logEl.hidden = false; logEl.textContent = text.length > 400000 ? '… (the start is cut: mf ci log has it all)\n' + text.slice(-400000) : text;
   if (atEnd) logEl.scrollTop = logEl.scrollHeight;
   const j = job ? (ci.jobs || []).find(x => x.job === job) : null;
-  if (live(j ? j.status : ci.status)) logTimer = setTimeout(showLog, 2000);
+  if (live(j ? j.status : ci.status)) logTimer = setTimeout(pollLog, 2000);
 }}
 async function run() {{
   clearTimeout(runTimer);
   document.getElementById('h').textContent = branch;
   const st = await get('/api/repos/' + encodeURIComponent(repo) + '/ci?ref=' + encodeURIComponent(branch));
-  ci = st.ci; sub.replaceChildren(el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit');
+  ci = st.ci; sha = st.sha || ''; sub.replaceChildren(el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit');
   const t = el('table'); t.append(row(['', 'job', 'summary', 'took']));
-  const all = row(['', 'every job', '', '']); all.className = 'job' + (job ? '' : ' on'); all.onclick = () => {{ job = null; run(); }}; t.append(all);
-  for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, j.duration_s != null ? j.duration_s + ' s' : '']); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; run(); }}; t.append(r); }}
+  const all = row(['', 'every job', '', '']); all.className = 'job' + (job ? '' : ' on'); all.onclick = () => {{ job = null; stopStream(); run(); }}; t.append(all);
+  for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, j.duration_s != null ? j.duration_s + ' s' : '']); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
   const again = el('button', 'Run CI again'); again.disabled = !!(ci && live(ci.status));
   again.onclick = async () => {{ try {{ const r = await fetch('/api/repos/' + encodeURIComponent(repo) + '/ci/run', {{method: 'POST', headers: {{'content-type': 'application/json', 'X-MF-Page': '1'}}, body: JSON.stringify({{ref: branch}})}}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); say(j.queued ? 'Queued.' : 'It is already queued or running.'); runTimer = setTimeout(run, 1500); }} catch (e) {{ say('Not queued: ' + e.message); }} }};
   body.replaceChildren(t, el('p'), again);
-  await showLog();
+  // An open stream carries on across the run's refreshes; anything else draws the log again.
+  if (!es) await showLog();
   if (ci && live(ci.status)) runTimer = setTimeout(() => run().catch(e => say(e.message)), 5000);
 }}
 (branch ? run() : repo ? branches() : repos()).catch(e => say(e.message));

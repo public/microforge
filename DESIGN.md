@@ -67,6 +67,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci.rs` `DRAINING` | whether this server starts new runs | one server to drain | a drain row in the database |
 | `forge.rs` `AGAINST` | the queue's answers for a branch head against a main commit (already on main, merge state, ahead), worked out once | none: each process works them out again | none needed |
 | `issues.rs` `LINKS` | each repo's bd serve URL once linked, or when to try linking again (mf-tj0.7) | none: each process links on its own (one link per box) | none needed |
+| `logstream.rs` `OPEN` | how many log streams this process has open (mf-huo), to cap them | per process by design: each caps its own | none needed |
 | `ci.rs` `TURN` | where a drain in turn (a deploy) waits in the spool: workers take commits only up to it | one server to drain | a turn row in the database |
 | `ci.rs` `TURN_SEEN` | when the turn's holder last asked for it; a turn nobody asks for lapses (TURN_LEASE) | one server to drain | the turn row's lease |
 | `ci.rs` `TURN_SINCE`, `TURN_COOLDOWN_UNTIL` | when the turn was taken, and until when none may be (mf-7b2.28): a turn holds CI at most TURN_MAX, then none for TURN_COOLDOWN | one server to drain | the turn row's times |

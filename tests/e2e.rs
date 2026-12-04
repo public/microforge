@@ -2336,6 +2336,77 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
 }
 
 #[test]
+fn a_running_jobs_log_streams_as_server_sent_events() {
+    // mf-huo: new lines arrive as they're written, a reconnect resumes from its offset, and the
+    // stream ends with the job's status.
+    use std::io::BufRead;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "ls"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/ls.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "for i in 1 2 3; do echo line-$i; sleep 1; done");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/ls-1"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "slow"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/ls-1"]));
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    // Its run, once the job runs.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let run = loop {
+        let n = json(&mf(&s, &owner, &["-R", "ls", "commit", &sha, "--json"]));
+        if n["ci"]["jobs"].as_array().is_some_and(|j| j.iter().any(|x| x["job"] == "ci/ci" && x["status"] == "running")) {
+            break n["ci"]["run"].as_u64().unwrap();
+        }
+        assert!(Instant::now() < deadline, "the job never ran: {n}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stream = |extra: &str| {
+        let r = ureq::get(&format!("{}/api/repos/ls/ci/log/{run}/stream?job=ci/ci&sha={sha}{extra}", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap();
+        assert_eq!(r.header("Content-Type"), Some("text/event-stream"));
+        // Each event: (its id, its data decoded, its name).
+        let mut events: Vec<(Option<u64>, String, String)> = vec![];
+        let (mut id, mut data, mut name) = (None, String::new(), "message".to_string());
+        for line in std::io::BufReader::new(r.into_reader()).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                if !data.is_empty() {
+                    events.push((id, data.clone(), name.clone()));
+                }
+                (id, data, name) = (None, String::new(), "message".to_string());
+                continue;
+            }
+            if let Some(v) = line.strip_prefix("id: ") {
+                id = v.parse().ok();
+            } else if let Some(v) = line.strip_prefix("data: ") {
+                data = v.to_string();
+            } else if let Some(v) = line.strip_prefix("event: ") {
+                name = v.to_string();
+            }
+        }
+        events
+    };
+    let all = stream("");
+    let text: String = all.iter().filter(|e| e.2 == "message").map(|e| serde_json::from_str::<String>(&e.1).unwrap()).collect();
+    assert!(text.contains("line-1\nline-2\nline-3"), "every line, in order: {text:?}");
+    assert!(all.iter().filter(|e| e.2 == "message").count() >= 2, "in more than one event, as written: {all:?}");
+    let end = all.last().unwrap();
+    assert_eq!(end.2, "end", "{all:?}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&end.1).unwrap()["status"], "pass");
+    // A reconnect from an offset gets only what follows it.
+    let first = all.iter().find(|e| e.2 == "message").unwrap();
+    let rest = stream(&format!("&from={}", first.0.unwrap()));
+    let rest_text: String = rest.iter().filter(|e| e.2 == "message").map(|e| serde_json::from_str::<String>(&e.1).unwrap()).collect();
+    let first_text = serde_json::from_str::<String>(&first.1).unwrap();
+    assert_eq!(format!("{first_text}{rest_text}"), text, "resumed exactly where it left off");
+    // A job is needed.
+    assert!(matches!(ureq::get(&format!("{}/api/repos/ls/ci/log/{run}/stream?sha={sha}", s.url)).set("Authorization", &format!("Bearer {owner}")).call(), Err(ureq::Error::Status(400, _))));
+}
+
+#[test]
 fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     use base64::Engine;
     use ring::signature::{ED25519, UnparsedPublicKey};
