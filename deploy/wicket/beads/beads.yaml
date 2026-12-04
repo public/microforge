@@ -31,8 +31,8 @@ zone:
     - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**"], allow_dangerous: true }
   inject:
     - { host: home1.local, header: Authorization, format: "Basic {basic:mf}", secret: mf-beads-sync }
-  # Agents' boxes that may connect to its ports: mf's, and wicket's development zones.
-  accept_from: [mf-dev, wicket-dev, wicket-review]
+  # Boxes that may connect to its ports: mf itself (it comments on issues, mf-tj0.7), and mf's and wicket's development zones.
+  accept_from: [mf, mf-dev, wicket-dev, wicket-review]
   volumes:
     - { name: beads-data, path: /volumes/beads, persist: node, keep: true }
   # 2g: dolt and the web UI (node) side by side.
