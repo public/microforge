@@ -152,6 +152,27 @@ fn exclude_path(top: &Path) -> Result<PathBuf> {
     Ok(common.join("info").join("exclude"))
 }
 
+/// Beads over HTTP (mf-z75.3): when the repo's .beads/metadata.json says backend "http", each
+/// clone names its server once with `bd connect <url>` (.beads/http_target.json, never tracked),
+/// and bd in a worktree uses its main checkout's. None when the repo's Beads isn't over HTTP.
+fn beads_http(top: &Path) -> Result<Option<(bool, String)>> {
+    let meta: Value = match std::fs::read_to_string(top.join(".beads/metadata.json")) {
+        Ok(t) => serde_json::from_str(&t).unwrap_or(Value::Null),
+        Err(_) => return Ok(None),
+    };
+    if meta["backend"] != "http" {
+        return Ok(None);
+    }
+    // The main checkout: the directory holding the common .git (this one, outside a worktree).
+    let common = exclude_path(top)?.parent().and_then(Path::parent).map(Path::to_path_buf);
+    let main = match common {
+        Some(c) if c.file_name().is_some_and(|n| n == ".git") => c.parent().map(Path::to_path_buf).unwrap_or_else(|| top.to_path_buf()),
+        _ => top.to_path_buf(),
+    };
+    let good = main.join(".beads/http_target.json").is_file();
+    Ok(Some((good, format!("Beads server named for this clone (.beads/http_target.json in {}; else run bd connect <url> there once, deploy/wicket/beads/README.md)", main.display()))))
+}
+
 pub fn run(w: &Want, mode: Mode) -> Result<Report> {
     let mut r = Report { lines: vec![], ok: true };
     let top = &w.top;
@@ -196,6 +217,9 @@ pub fn run(w: &Want, mode: Mode) -> Result<Report> {
         r.note(top.join(".beads/metadata.json").is_file(), "Beads config .beads/metadata.json (from main; bd init if this repo has none)".into());
         let ignored = git(top, &["check-ignore", "-q", ".beads/dolt/x"])?.is_some() && git(top, &["check-ignore", "-q", ".beads/embeddeddolt/x"])?.is_some();
         r.note(ignored, "Beads' databases are ignored by git (.beads/.gitignore)".into());
+        if let Some(note) = beads_http(top)? {
+            r.note(note.0, note.1);
+        }
     }
 
     // .claude/ files, kept out of git.
@@ -307,6 +331,28 @@ mod tests {
 
     fn want(top: &Path, agent: Option<&str>) -> Want {
         Want { top: top.into(), server: "https://forge.example:8443".into(), mf: "/opt/mf/mf".into(), token_file: Some("/home/a/.config/microforge/token".into()), ca_file: Some("/home/a/ca.pem".into()), agent: agent.map(str::to_string) }
+    }
+
+    #[test]
+    fn beads_over_http_needs_the_main_checkout_connected_and_worktrees_share_it() {
+        let d = clone_with_beads();
+        let t = d.path();
+        // Not over HTTP: nothing to say.
+        assert!(beads_http(t).unwrap().is_none());
+        std::fs::write(t.join(".beads/metadata.json"), r#"{"backend":"http","project_id":"p"}"#).unwrap();
+        assert_eq!(beads_http(t).unwrap().map(|n| n.0), Some(false));
+        assert!(!run(&want(t, None), Mode::Check).unwrap().ok);
+        // A worktree of it, before and after the main checkout is connected.
+        let g = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(t).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).status().unwrap().success());
+        g(&["add", "-A"]);
+        g(&["commit", "-qm", "x"]);
+        let wt = tempfile::tempdir().unwrap();
+        let wp = wt.path().join("wt");
+        g(&["worktree", "add", "-q", wp.to_str().unwrap()]);
+        assert_eq!(beads_http(&wp).unwrap().map(|n| n.0), Some(false));
+        std::fs::write(t.join(".beads/http_target.json"), "{}").unwrap();
+        assert_eq!(beads_http(t).unwrap().map(|n| n.0), Some(true));
+        assert_eq!(beads_http(&wp).unwrap().map(|n| n.0), Some(true));
     }
 
     #[test]

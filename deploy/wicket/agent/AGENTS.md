@@ -12,8 +12,8 @@ helper: plain `git clone`, `git push` and mf commands are authenticated for you.
 2. Beads, the shared issue database: call wicket's `connect` tool with `name: "bd-microforge.beads"`,
    then `/workspace/tools/bd connect http://bd-microforge.beads.wicket.internal:8091 --allow-plaintext`
    (the link stays inside wicket and no credential crosses it), then
-   `/workspace/tools/bd show @ISSUE@` and `/workspace/tools/bd update @ISSUE@ --claim`. Never commit
-   the .beads/metadata.json that writes.
+   `/workspace/tools/bd show @ISSUE@` and `/workspace/tools/bd update @ISSUE@ --claim`. The repo's
+   .beads/metadata.json already says HTTP; `bd connect` adds .beads/http_target.json, which git ignores.
 3. If `git ls-remote origin 'refs/heads/agent/@ISSUE@-*'` shows a branch, an earlier run started it:
    `git switch` to it and carry on from where it is (its CI may already be green). Otherwise
    `git switch -c agent/@ISSUE@-<slug>`. Make the change the issue asks for, and nothing else.

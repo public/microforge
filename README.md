@@ -95,20 +95,21 @@ and mirror clones carry it. Every clone has its own embedded copy (`.beads/`), l
 when another clone pushed first). That is the model Beads documents for several machines and a
 few agents.
 
-microforge's own issues are on a shared Beads server instead (mf-7b2.6): a wicket box serving
-dolt on `home1.local:20001` (deploy/wicket/beads/), which `.beads/metadata.json` points every
-clone at, so a claim is one transaction and two agents can't both take an issue. The server
-pulls from and pushes to `refs/dolt/data` every 10 minutes, which stays its backup. Once per
-machine, put the server's password in bd's credentials file (0600):
+microforge's own issues are on a shared Beads server instead (mf-7b2.6): a wicket box
+(deploy/wicket/beads/), so a claim is one transaction and two agents can't both take an issue. The
+server pulls from and pushes to `refs/dolt/data` every 10 minutes, which stays its backup. Clients
+reach it over HTTP through `bd serve` (mf-z75): `.beads/metadata.json` says `"backend": "http"`,
+and each clone names its server once with `bd connect` (it writes `.beads/http_target.json`, which
+git ignores; bd in a worktree uses its main checkout's). On home1, through the HTTPS front, with a
+token as `password` under `[home1.local:20003]` in bd's credentials file (0600):
 
 ```
-# ~/.config/beads/credentials
-[home1.local:20001]
-password = <the beads-dolt-password vault secret>
+bd connect https://home1.local:20003/microforge --ca-file ~/.config/beads/tls/ca.pem
 ```
 
-An agent in a wicket box can't hold that password, so the agent kit gives its checkout an
-embedded `metadata.json` (skip-worktree) and it syncs through `refs/dolt/data` as before.
+An agent in a wicket box holds no token: it connects through its zone's link to
+`bd-microforge.beads` (deploy/wicket/agent/AGENTS.md). `mf setup --check` says whether a clone is
+connected.
 
 ## The merge queue
 
