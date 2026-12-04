@@ -472,6 +472,7 @@ impl Forge {
             return Err(Error::Internal(anyhow::anyhow!("bad review note: {e}")));
         }
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
+        crate::wake::event(self, "review", repo_name, &full, &sha, &format!("{verdict}:{}", now()), json!({ "verdict": verdict, "by": p.actor() }));
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
     }
 
@@ -554,6 +555,7 @@ impl Forge {
         // On its issue (mf-tj0.7): what merged and what now needs main. Closing stays the
         // coordinator's, against the done-when.
         crate::issues::merged(self, repo_name, &full, &sha, &p.actor());
+        crate::wake::event(self, "merged", repo_name, &full, &sha, "merge", json!({ "by": p.actor() }));
         Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "merged": sha, "previous_main": main, "audit": audit }))
     }
 
