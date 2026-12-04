@@ -1980,7 +1980,8 @@ fn a_signed_build_waits_only_for_gating_jobs_and_a_schedule_runs_on_mains_head()
     let deadline = Instant::now() + Duration::from_secs(150);
     let n = loop {
         let n = note();
-        if n["ci"]["jobs"].as_array().is_some_and(|j| j.iter().any(|x| x["job"] == "nightly/check" && x["status"] == "pass")) {
+        // The run settles a moment after its last job passes: wait for both in one snapshot.
+        if n["ci"]["status"] == "pass" && n["ci"]["jobs"].as_array().is_some_and(|j| j.iter().any(|x| x["job"] == "nightly/check" && x["status"] == "pass")) {
             break n;
         }
         assert!(Instant::now() < deadline, "never: the scheduled run: {n}");
