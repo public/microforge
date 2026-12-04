@@ -1975,9 +1975,19 @@ fn a_signed_build_waits_only_for_gating_jobs_and_a_schedule_runs_on_mains_head()
     let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.host", "--repos", "nt", "--expires", "1d"])).trim().to_string();
     ok(&Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap());
     wait_for("main's run passed", 60, &|| note()["ci"]["status"] == "pass");
-    wait_for("the scheduled run", 150, &|| job("nightly/check").is_some_and(|j| j["status"] == "pass"));
-    let n = note();
+    // Every minute here, so the next scheduled run may already be going when this one is read:
+    // judge the note in which the scheduled job passed, as one snapshot.
+    let deadline = Instant::now() + Duration::from_secs(150);
+    let n = loop {
+        let n = note();
+        if n["ci"]["jobs"].as_array().is_some_and(|j| j.iter().any(|x| x["job"] == "nightly/check" && x["status"] == "pass")) {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "never: the scheduled run: {n}");
+        std::thread::sleep(Duration::from_millis(300));
+    };
     assert_eq!(n["ci"]["status"], "pass", "{n}");
+    let job = |id: &str| n["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned();
     assert!(job("build/build").is_some_and(|j| j["status"] == "pass") && job("e2e/full").is_some_and(|j| j["status"] == "pass"), "the commit's own results kept: {n}");
     let log = ok(&mf(&s, &owner, &["-R", "nt", "ci", "log", &n["ci"]["run"].to_string(), "--job", "nightly/check"]));
     assert!(log.contains("nightly-ran"), "{log}");
