@@ -9,13 +9,14 @@ program:
   # --project-id: each repo's .beads/metadata.json project_id, for clients that pin it.
   # --require-tls (mf-7b2.26): every Dolt client speaks TLS; boxes go through bd serve.
   command: [./beads-start, --public, --require-tls, --db, microforge, --db, wicket, --db, ma, --scotty, beads.prol.etari.at,
-            --serve, wicket=8090, --serve, microforge=8091,
+            --serve, wicket=8090, --serve, microforge=8091, --serve, ma=8092, --front, 8443,
             --project-id, wicket=b689692d-9757-43c3-abdb-f9d6e62cd2db, --project-id, microforge=2fbfcc19-ee1b-4f88-90de-87ed907c0e8d, --project-id, ma=2884376e-9809-4c1c-bbab-fe21590237d0]
   source: program
   # digest: sha256:…
   secrets:
     - { name: beads-dolt-password }    # /run/secrets/beads-dolt-password
     - { name: beads-dolt-tls-key }     # /run/secrets/beads-dolt-tls-key (mf-7b2.26)
+    - { name: beads-http-tokens }      # /run/secrets/beads-http-tokens: the HTTPS front's clients (mf-z75)
 placement:
   # On home1, where its kept volume is, and never twice. No volume affinity: the volume doesn't
   # exist before the first run, and a required affinity to it would rule out every node.

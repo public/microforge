@@ -45,6 +45,7 @@ require_tls=no
 scotty_host=
 dbs=
 serves=
+front=
 project_ids=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -56,7 +57,8 @@ while [ $# -gt 0 ]; do
       case "${1#*=}" in *[!0-9]*) echo "beads-start: --serve needs <db>=<port>" >&2; exit 2 ;; esac; serves="$serves $1" ;;
     --project-id) shift; case "${1:-}" in [a-z0-9]*=[0-9a-f]*-*) ;; *) echo "beads-start: --project-id needs <db>=<uuid>" >&2; exit 2 ;; esac
       case "${1#*=}" in *[!0-9a-f-]*) echo "beads-start: --project-id needs <db>=<uuid>" >&2; exit 2 ;; esac; project_ids="$project_ids $1" ;;
-    *) echo "beads-start: unknown argument $1 (--public, --db <repo>, --scotty <host>, --serve <db>=<port>, --project-id <db>=<uuid>)" >&2; exit 2 ;;
+    --front) shift; case "${1:-}" in ''|*[!0-9]*) echo "beads-start: --front needs a port" >&2; exit 2 ;; esac; front=$1 ;;
+    *) echo "beads-start: unknown argument $1 (--public, --db <repo>, --scotty <host>, --serve <db>=<port>, --project-id <db>=<uuid>, --front <port>)" >&2; exit 2 ;;
   esac
   shift
 done
@@ -149,6 +151,22 @@ for sv in $serves; do
   done
   echo "beads-start: internal name $n: $(call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"request_name\",\"arguments\":{\"kind\":\"internal\",\"name\":\"$n\",\"port\":$port}}}")" >&2
 done
+# The HTTPS front (mf-z75.1, .2): every --serve database at https://<host>:<port>/<db>, for
+# clients outside wicket (bd connect https://home1.local:<its port>/<db>), each with a token from
+# the vault secret beads-http-tokens ("<client> <token>" per line). It needs the TLS key and
+# certificate and the tokens; without them it doesn't start.
+if [ -n "$front" ]; then
+  routes=
+  for sv in $serves; do routes="$routes $sv"; done
+  if [ "$tls" = yes ] && [ -f /run/secrets/beads-http-tokens ] && [ -f /workspace/beads-front.js ] && [ -n "$routes" ]; then
+    node /workspace/beads-front.js "$front" /workspace/tls-cert.pem /run/secrets/beads-dolt-tls-key /run/secrets/beads-http-tokens $routes 2>&1 | sed -u "s/^/beads-start: /" >&2 &
+    for i in $(seq 30); do curl -s -o /dev/null --cacert /workspace/tls-ca.pem "https://localhost:$front/" 2>/dev/null && break; sleep 1; done
+    echo "beads-start: expose $front: $(call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"expose\",\"arguments\":{\"port\":$front}}}")" >&2
+    echo "beads-start: public name beads-https: $(call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"request_name\",\"arguments\":{\"kind\":\"public\",\"name\":\"beads-https\",\"port\":$front,\"scope\":\"standing\",\"service\":\"https\",\"reason\":\"Beads over HTTPS: bd serve for every database, a token each client (mf-z75)\"}}}")" >&2
+  else
+    echo "beads-start: --front, but no TLS, no beads-http-tokens secret, no beads-front.js or no --serve: not started" >&2
+  fi
+fi
 # The web UI (mf-ufy.2), once bd's project directories exist.
 if [ -n "$scotty_host" ]; then
   if [ -f /workspace/scotty/server.js ] && [ -x "$bd" ]; then
