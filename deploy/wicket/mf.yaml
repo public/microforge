@@ -41,8 +41,15 @@ placement:
   # CI children (mf-7b2.25): any node labelled ci=true (home1 and ovh, Alex 2026-12-02), in place
   # of mf's own selector; mf spawns them with placement {"any": true}, so the scheduler puts each
   # where there's room. Operator-written: a box can't widen it (wicket wk-6ynry.7).
+  # Preferred, not required: a node running none of the development agents' boxes goes first, so
+  # CI fills ovh before home1 and leaves home1 room for those agents to wake (Wicket, 2026-12-04:
+  # four 2g test boxes kept the 5g reviewer from waking). With ovh full, home1 still takes jobs.
   children:
     node_selector: { ci: "true" }
+    anti_affinity:
+      - zone: wicket-dev
+      - zone: wicket-review
+      - zone: mf-dev
 zone:
   name: mf
   # The CI image its children run on (mf.toml [ci] image).
