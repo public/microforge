@@ -30,10 +30,10 @@ mf token revoke 3f2a9c01
 ## Use it
 
 ```sh
-export MF_URL=http://127.0.0.1:8470 MF_TOKEN=<a token>   # MF_URL outside a clone; inside one, mf reads it from origin
+export MF_URL=https://home1.local:20000 MF_TOKEN=<a token>   # MF_URL outside a clone; inside one, mf reads it from origin
 mf repo create demo
 mf repo import wicket --from https://host/wicket.git --branch some/branch   # once, for an existing project (https only, unless mf.toml's [import] transports = ["file", "ssh", ...] allows more)
-git clone http://alex:$MF_TOKEN@127.0.0.1:8470/git/demo.git
+git clone https://alex:$MF_TOKEN@home1.local:20000/git/demo.git
 
 # as an agent (MF_TOKEN=<agent token>), inside the clone:
 mf whoami                                  # e.g. "alex (agent)": who your token acts as
@@ -148,7 +148,7 @@ instead. Configure it globally, since `bd sync` (and `bd dolt push`) runs git
 outside the checkout:
 
 ```sh
-git config --global credential.http://127.0.0.1:8470.helper \
+git config --global credential.https://home1.local:20000.helper \
   "$HOME/.local/bin/mf git-credential --token-file $HOME/.config/microforge/token"
 ```
 
@@ -157,8 +157,15 @@ git config --global credential.http://127.0.0.1:8470.helper \
 ## The rules
 
 - Every token may do everything but a read-only one: there are no roles (a token's `role` is an old
-  label, except `reader`, which is read-only, mf-gah.1). No token can push `main`, tags or `refs/notes/*`: `main` moves only through
+  label, except `reader`, which is read-only, mf-gah.1). No token can push `main` or `refs/notes/*`: `main` moves only through
   `mf merge`.
+- Tags are plain git, as on GitHub (mf-wgx.13): any token that pushes branches may push, move or delete
+  one. Main's `.mf/policy.toml` names protected tags (`protected_tags`, `v*` by default; `[]` protects
+  none): only an owner's token makes one, by `mf tag create <name> [<commit>]` or a push; it never moves
+  and is never deleted; and making one releases the commit's signed build, unchanged, as
+  `<package>-release <tag>` (refused when the commit has no signed build, or for `vX`, no build of
+  version X). With no commit, `mf tag create vX` tags the newest commit on main with a signed build of
+  version X. A tag a release holds is locked.
 - A token made with `--repos` reaches only those repos, by git and the API. Agent tokens expire after
   30 days unless `--expires` says otherwise (`12h`, `90d`, an RFC 3339 time, `never`); a token with
   no `--agent` never, unless given one. Tokens made before expiry existed never expire.
