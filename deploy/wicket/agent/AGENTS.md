@@ -21,7 +21,8 @@ helper: plain `git clone`, `git push` and mf commands are authenticated for you.
 5. Commit (one commit, a message in the repo's style: what and why), and `git push -u origin HEAD`.
 6. `/workspace/tools/mf wait <branch>` until CI finishes. If it fails, read `/workspace/tools/mf ci log`, fix, push, wait again.
 7. When CI is green, review your own diff once more, then `/workspace/tools/mf merge <branch>`.
-8. `/workspace/tools/bd close @ISSUE@ --reason "<what you did, and the merged commit>"`.
+8. `/workspace/tools/bd close @ISSUE@ --reason "<what you did, and the merged commit>"`, in at most
+   255 characters (bd serve refuses a longer reason; put detail in a `bd comments add` first).
 9. Say what you did in one short paragraph, then call wicket's `finish` tool: your run (and its
    box) ends only then.
 

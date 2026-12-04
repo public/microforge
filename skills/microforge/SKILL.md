@@ -92,7 +92,8 @@ A review is a note, not a lock: it never holds a merge. CI is the gate.
 6. **Merge.** `mf merge <branch>` once CI is green, or `mf merge --queue <branch>` to have mf
    rebase it onto main when main moved, rerun its CI and fast-forward when green. Never
    force-push a queued branch: the queue may have rebased it on the server (`git fetch` first).
-   Then `bd close <id> --reason "<what landed>"`. If you want another pair of eyes first,
+   Then `bd close <id> --reason "<what landed>"` (at most 255 characters: bd serve refuses
+   more). If you want another pair of eyes first,
    `mf review request <branch>` and `mf wait <branch>` for the verdict.
 
 ## A job's own report
