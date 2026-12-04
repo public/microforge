@@ -1315,7 +1315,7 @@ fn a_review_round_with_requested_changes() {
     ok(&mf(&s, &agent, &["-R", "rev", "ci", "wait", b, "--timeout", "60"]));
     ok(&mf(&s, &owner, &["-R", "rev", "review", "approve", b, "-m", "thanks"]));
     let merged = json(&mf(&s, &owner, &["-R", "rev", "merge", b, "--json"]));
-    assert_eq!(merged["next"], "bd close mf-3");
+    assert_eq!((merged["issue"].as_str(), merged.get("next")), (Some("mf-3"), None), "no close hint (mf-tj0.7): the merge goes on the issue, closing is the coordinator's");
     // After the merge, the branch still shows its final review.
     let shown = json(&mf(&s, &agent, &["-R", "rev", "review", "show", b, "--json"]));
     assert_eq!(shown["review"]["verdict"], "approve");
@@ -1981,6 +1981,111 @@ fn a_signed_build_waits_only_for_gating_jobs_and_a_schedule_runs_on_mains_head()
     assert!(job("build/build").is_some_and(|j| j["status"] == "pass") && job("e2e/full").is_some_and(|j| j["status"] == "pass"), "the commit's own results kept: {n}");
     let log = ok(&mf(&s, &owner, &["-R", "nt", "ci", "log", &n["ci"]["run"].to_string(), "--job", "nightly/check"]));
     assert!(log.contains("nightly-ran"), "{log}");
+}
+
+/// What the fake bd serve received: each POST's path and JSON body.
+type Received = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+/// A stand-in for bd serve's comment endpoint: every POST's path and JSON body, as received.
+fn fake_bd_serve() -> (String, Received) {
+    use std::io::{BufRead, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let g = got.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut first = String::new();
+            if r.read_line(&mut first).is_err() {
+                continue;
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut len = 0;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            g.lock().unwrap().push((path, serde_json::from_slice(&body).unwrap_or_default()));
+            let _ = (&s).write_all(b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+        }
+    });
+    (url, got)
+}
+
+#[test]
+fn mf_writes_merges_and_ci_changes_on_the_branchs_issue() {
+    // mf-tj0.7: every merge appears on its issue; mf-pvx.6: a branch's CI, only when its state
+    // changes (Alex, 2026-12-04: bd serve can't edit a comment). A branch with no issue writes
+    // nothing, and Beads being down never stops a merge.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    let (url, got) = fake_bd_serve();
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[beads]\nurl = \"{url}\"\n"));
+    std::fs::write(root.join("mf.toml"), &conf).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "is"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/is.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let push = |branch: &str, ci: &str, file: &str| {
+        write_ci(&work, ci);
+        std::fs::write(work.join(file), file).unwrap();
+        ok(&git(&work, &["checkout", "-q", "-B", branch]));
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", file]));
+        ok(&git(&work, &["push", "-q", "-f", "origin", branch]));
+        let _ = mf(&s, &owner, &["-R", "is", "ci", "wait", branch, "--timeout", "180"]);
+    };
+    let comments = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while got.lock().unwrap().len() < n {
+            assert!(Instant::now() < deadline, "only {:?}", got.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        got.lock().unwrap().clone()
+    };
+    let b = "agent/mf-9-thing";
+    push(b, "echo failing; exit 1", "one");
+    let c = comments(1);
+    assert_eq!(c[0].0, "/v0/beads/issues/mf-9/comments", "{c:?}");
+    assert_eq!(c[0].1["author"], "microforge");
+    let red = c[0].1["text"].as_str().unwrap();
+    assert!(red.contains("CI failed on `agent/mf-9-thing`") && red.contains("| `ci/ci` | fail |"), "{red}");
+    // Red again, the same way: nothing new.
+    push(b, "echo failing; exit 1", "two");
+    assert_eq!(comments(1).len(), 1, "a rerun failing the same way adds nothing");
+    // Green again: said once.
+    push(b, "true", "three");
+    let c = comments(2);
+    assert!(c[1].1["text"].as_str().unwrap().contains("CI passes again on `agent/mf-9-thing`"), "{c:?}");
+    // Merged: on its issue, with what merged.
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    let merged = ok(&mf(&s, &owner, &["-R", "is", "merge", b]));
+    assert!(!merged.contains("bd close"), "the close hint went: {merged}");
+    let c = comments(3);
+    assert_eq!(c[2].0, "/v0/beads/issues/mf-9/comments");
+    assert!(c[2].1["text"].as_str().unwrap().contains(&format!("Merged `agent/mf-9-thing` into main at `{}` (by alex).", &sha[..12])), "{c:?}");
+    // A branch that names no issue writes nothing.
+    push("feature/x", "exit 1", "four");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(got.lock().unwrap().len(), 3, "no issue, no comment");
+    // Beads down: a merge still goes through.
+    std::fs::write(root.join("mf.toml"), conf.replace(&url, "http://127.0.0.1:9")).unwrap();
+    ok(&git(&work, &["fetch", "-q", "origin", "main"]));
+    ok(&git(&work, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]));
+    push("agent/mf-10-other", "true", "five");
+    ok(&mf(&s, &owner, &["-R", "is", "merge", "agent/mf-10-other"]));
 }
 
 #[test]

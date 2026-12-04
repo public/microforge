@@ -914,7 +914,7 @@ impl Client {
                             v["review"]["actor"].as_str().unwrap_or("?")
                         ),
                         "merged" => match v["status"]["issue"].as_str() {
-                            Some(i) => format!("merged — next: bd close {i}"),
+                            Some(i) => format!("merged (mf says so on {i}; closing it is its coordinator's)"),
                             None => "merged".to_string(),
                         },
                         _ => format!("head moved to {}", v["status"]["sha"].as_str().unwrap_or("?")),

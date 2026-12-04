@@ -1214,6 +1214,10 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let (status, summary) = verdict(&note, &allowed);
     finish(&mut note, status, summary.clone())?;
     concluded(forge, &job.repo, &repo, &note);
+    // A branch's CI on its issue, when its state changed (mf-pvx.6).
+    if job.git_ref != MAIN {
+        crate::issues::ci_finished(forge, &job.repo, &job.git_ref, &note);
+    }
 
     // A failure on a branch already put up for review needs the owner to know
     // the request is stale; failures on unrequested work are the agent's.
@@ -1774,6 +1778,14 @@ pub fn fire_schedules(forge: &Forge, t: chrono::DateTime<chrono::Utc>) -> Result
         queued += 1;
     }
     Ok(queued)
+}
+
+/// mf's wicket gateway (`[ci.spawn] gateway`), when it runs as a wicket program.
+pub fn gateway(forge: &Forge) -> Option<String> {
+    match Settings::load(&forge.root).ok()?.sandbox {
+        Sandbox::Spawn(r) => Some(r.gateway),
+        _ => None,
+    }
 }
 
 /// Why a runner job of an older main commit didn't run: a newer one's runs it.

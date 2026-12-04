@@ -240,8 +240,8 @@ pub fn optional_section(path: &Path, name: &str) -> Result<Option<toml::Value>> 
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {} (mf config example prints one to start from)", path.display()))?;
     let mut doc: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     for key in doc.keys() {
-        if !["serve", "ci", "backup", "release", "import", "maintenance", "retention", "web"].contains(&key.as_str()) {
-            bail!("{}: unknown table [{key}] (only [serve], [ci], [backup], [release], [import] and [maintenance])", path.display());
+        if !["serve", "ci", "backup", "release", "import", "maintenance", "retention", "web", "beads"].contains(&key.as_str()) {
+            bail!("{}: unknown table [{key}] (only [serve], [ci], [backup], [release], [import], [maintenance], [retention], [web] and [beads])", path.display());
         }
     }
     Ok(doc.remove(name))

@@ -8,6 +8,7 @@ mod forge;
 mod git;
 mod hooks;
 mod http;
+mod issues;
 mod merge_queue;
 mod notify;
 mod packages;

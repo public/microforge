@@ -1,0 +1,184 @@
+//! mf writes to Beads issues (mf-tj0.7, mf-pvx.6): each merge to main on its branch's issue, and
+//! a branch's CI when its state changes (Alex, 2026-12-04: bd serve can't edit a comment, so a
+//! comment on its first red run, on a different set of failing jobs, and when it is green again).
+//!
+//! Through bd serve (wk-6ynry.11), repo `<repo>`'s issues at the internal name
+//! `bd-<repo>.beads`, which mf's box links to through its gateway (`connect`; a standing link
+//! grant lets it past containment). `[beads] url = "http://…"` in mf.toml names a bd serve
+//! directly instead (tests). Best effort: a comment that can't be made is logged and nothing
+//! else changes, a merge or a verdict least of all; while a link waits for an operator, mf asks
+//! again only after an hour.
+
+use crate::forge::{CiNote, Forge};
+use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Who signs mf's comments.
+const AUTHOR: &str = "microforge";
+
+/// How long after a failed link mf leaves a repo's Beads alone.
+const BACKOFF: Duration = Duration::from_secs(3600);
+
+/// Each repo's bd serve: its base URL once linked, or when mf may try again.
+static LINKS: Mutex<Option<HashMap<String, Result<String, Instant>>>> = Mutex::new(None);
+
+/// `[beads]` in mf.toml: only `url`, a bd serve to use for every repo (tests).
+fn configured_url(forge: &Forge) -> Option<String> {
+    let v = crate::config::optional_section(&forge.root.config, "beads").ok().flatten()?;
+    v.get("url").and_then(|u| u.as_str()).map(|u| u.trim_end_matches('/').to_string())
+}
+
+/// The base URL of `repo`'s bd serve: configured, or linked through mf's gateway.
+fn base_url(forge: &Forge, repo: &str) -> Result<String> {
+    if let Some(u) = configured_url(forge) {
+        return Ok(u);
+    }
+    {
+        let g = LINKS.lock().unwrap();
+        match g.as_ref().and_then(|m| m.get(repo)) {
+            Some(Ok(url)) => return Ok(url.clone()),
+            Some(Err(until)) if Instant::now() < *until => bail!("Beads for {repo} is left alone until its link can be made (it failed within the hour)"),
+            _ => {}
+        }
+    }
+    let linked = link(forge, repo);
+    let mut g = LINKS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    match linked {
+        Ok(url) => {
+            m.insert(repo.to_string(), Ok(url.clone()));
+            Ok(url)
+        }
+        Err(e) => {
+            m.insert(repo.to_string(), Err(Instant::now() + BACKOFF));
+            Err(e)
+        }
+    }
+}
+
+/// Links mf's box to `bd-<repo>.beads` through its gateway: the URL to reach it at.
+fn link(forge: &Forge, repo: &str) -> Result<String> {
+    let gateway = crate::ci::gateway(forge).context("mf has no wicket gateway ([ci.spawn] gateway), so no link to Beads")?;
+    let name = format!("bd-{repo}.beads");
+    let said = crate::ci_spawn::call(&gateway, "connect", serde_json::json!({ "name": name }), Duration::from_secs(30))?;
+    if said.contains("await_grant") || said.contains("request id") {
+        bail!("the link to {name} waits for an operator: {said}");
+    }
+    let port = said.split("port ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|p| p.parse::<u16>().ok()).with_context(|| format!("connect {name} said no port: {said}"))?;
+    Ok(format!("http://bd-{repo}.beads.wicket.internal:{port}"))
+}
+
+/// Runs `f` off the caller's path (a request, a CI worker) on a forge of the same data root:
+/// linking to Beads and working out what to say may take seconds.
+fn later(forge: &Forge, f: impl FnOnce(&Forge) + Send + 'static) {
+    let root = forge.root.clone();
+    std::thread::spawn(move || f(&Forge::new(root)));
+}
+
+/// Adds a comment to `issue` in `repo`'s Beads; a failure is logged. Call it off the request path.
+fn post(forge: &Forge, repo: &str, issue: &str, text: String) {
+    let (repo, issue) = (repo.to_string(), issue.to_string());
+    let url = base_url(forge, &repo);
+    {
+        let r = url.and_then(|base| {
+            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).try_proxy_from_env(false).build();
+            match agent.post(&format!("{base}/v0/beads/issues/{issue}/comments")).send_json(serde_json::json!({ "author": AUTHOR, "text": text })) {
+                Ok(_) => Ok(()),
+                Err(ureq::Error::Status(code, r)) => bail!("HTTP {code}: {}", r.into_string().unwrap_or_default()),
+                Err(e) => {
+                    // The link may have gone with the Beads box's restart: link again next time.
+                    if let Some(m) = LINKS.lock().unwrap().as_mut() {
+                        m.remove(&repo);
+                    }
+                    Err(e.into())
+                }
+            }
+        });
+        if let Err(e) = r {
+            eprintln!("mf: a comment on {repo}'s {issue}: {e:#}");
+        }
+    }
+}
+
+/// A merge to main (mf-tj0.7): on its branch's issue, what merged, at which commit and by whom,
+/// and which other branches now lag main (those that conflict named).
+pub fn merged(forge: &Forge, repo_name: &str, full_ref: &str, sha: &str, by: &str) {
+    let Some(issue) = crate::forge::issue_of(full_ref) else { return };
+    let (repo_name, full_ref, sha, by) = (repo_name.to_string(), full_ref.to_string(), sha.to_string(), by.to_string());
+    later(forge, move |forge| merged_now(forge, &repo_name, &full_ref, &sha, &by, &issue));
+}
+
+fn merged_now(forge: &Forge, repo_name: &str, full_ref: &str, sha: &str, by: &str, issue: &str) {
+    let Ok(repo) = forge.repo(repo_name) else { return };
+    let branch = full_ref.trim_start_matches("refs/heads/");
+    let mut text = format!("Merged `{branch}` into main at `{}` (by {by}).", &sha[..12.min(sha.len())]);
+    if let Ok(others) = crate::git::branches_not_merged(&repo, sha) {
+        let others: Vec<(String, String)> = others.into_iter().filter(|(f, _)| f != full_ref && f != crate::forge::MAIN).collect();
+        if !others.is_empty() {
+            let conflicting: Vec<String> = others
+                .iter()
+                .filter(|(_, s)| crate::git::merge_state(&repo, sha, s).is_ok_and(|m| !m.conflicts.is_empty()))
+                .map(|(f, _)| format!("`{}`", f.trim_start_matches("refs/heads/")))
+                .collect();
+            text.push_str(&format!("\n\n{} other branch(es) need main now", others.len()));
+            if conflicting.is_empty() {
+                text.push_str(", none conflicting.");
+            } else {
+                text.push_str(&format!("; these conflict with it: {}.", conflicting.join(", ")));
+            }
+        }
+    }
+    post(forge, repo_name, issue, text);
+}
+
+/// A branch's CI state as mf-pvx.6 compares it: `pass`, or the failing jobs.
+fn state_of(note: &CiNote) -> Option<String> {
+    match note.status.as_str() {
+        "pass" => Some("pass".into()),
+        "fail" | "error" => {
+            let mut failed: Vec<&str> = note.jobs.iter().filter(|j| matches!(j.status.as_str(), "fail" | "error")).map(|j| j.job.as_str()).collect();
+            failed.sort();
+            Some(format!("fail:{}", failed.join(",")))
+        }
+        _ => None,
+    }
+}
+
+/// A branch's run is in (mf-pvx.6): a comment on its issue only when its state changed since
+/// the last one mf wrote: its first red run, a different set of failing jobs, green again.
+pub fn ci_finished(forge: &Forge, repo_name: &str, full_ref: &str, note: &CiNote) {
+    let Some(issue) = crate::forge::issue_of(full_ref) else { return };
+    let Some(now) = state_of(note) else { return };
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let before = crate::store::issue_ci_state(&c, repo_name, full_ref).ok().flatten();
+    if before.as_deref() == Some(now.as_str()) {
+        return;
+    }
+    if let Err(e) = crate::store::set_issue_ci_state(&c, repo_name, full_ref, &now) {
+        eprintln!("mf: recording {repo_name} {full_ref}'s CI state: {e:#}");
+        return;
+    }
+    let branch = full_ref.trim_start_matches("refs/heads/");
+    let at = &note.sha[..12.min(note.sha.len())];
+    let text = if now == "pass" {
+        if before.is_none() {
+            return; // green from the start: nothing to say
+        }
+        format!("CI passes again on `{branch}` at `{at}` (run {}).", note.run)
+    } else {
+        let mut t = format!("## CI failed on `{branch}` at `{at}` (run {})\n\n| job | result | summary |\n|---|---|---|\n", note.run);
+        for j in note.jobs.iter().filter(|j| matches!(j.status.as_str(), "fail" | "error")) {
+            let summary = j.summary.as_deref().unwrap_or("").replace('|', "\\|").replace('\n', " ");
+            t.push_str(&format!("| `{}` | {} | {} |\n", j.job, j.status, summary));
+        }
+        if before.as_deref().is_some_and(|b| b.starts_with("fail:")) {
+            t.push_str("\nA different set of jobs fails than in mf's last comment.\n");
+        }
+        t.push_str(&format!("\n`mf ci log {}` has the logs.", note.run));
+        t
+    };
+    let repo_name = repo_name.to_string();
+    later(forge, move |forge| post(forge, &repo_name, &issue, text));
+}

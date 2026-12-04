@@ -551,8 +551,10 @@ impl Forge {
             eprintln!("mf merge: queueing main's run: {e:#}");
         }
         let issue = issue_of(&full);
-        let next = issue.as_ref().map(|i| format!("bd close {i}"));
-        Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "next": next, "merged": sha, "previous_main": main, "audit": audit }))
+        // On its issue (mf-tj0.7): what merged and what now needs main. Closing stays the
+        // coordinator's, against the done-when.
+        crate::issues::merged(self, repo_name, &full, &sha, &p.actor());
+        Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "merged": sha, "previous_main": main, "audit": audit }))
     }
 
     /// A commit as an installation asks about it: its full id, whether it is

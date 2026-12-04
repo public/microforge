@@ -141,6 +141,7 @@ pub fn open(root: &Path) -> Result<Connection> {
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "first_at", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS issue_ci (repo TEXT NOT NULL, git_ref TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS schedule_fired (repo TEXT NOT NULL, workflow TEXT NOT NULL, minute TEXT NOT NULL, PRIMARY KEY (repo, workflow, minute))")).with_context(|| format!("setting up {}", path.display()))?;
@@ -907,6 +908,20 @@ pub fn remote_set_low(c: &Connection, id: i64) -> Result<()> {
 /// however many processes look.
 pub fn schedule_fire(c: &Connection, repo: &str, workflow: &str, minute: &str) -> Result<bool> {
     Ok(c.execute("INSERT OR IGNORE INTO schedule_fired (repo, workflow, minute) VALUES (?1, ?2, ?3)", params![repo, workflow, minute])? == 1)
+}
+
+/// The CI state mf last wrote on a branch's issue (mf-pvx.6): `pass` or `fail:<jobs>`.
+pub fn issue_ci_state(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {
+    match c.query_row("SELECT state FROM issue_ci WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref], |r| r.get(0)) {
+        Ok(s) => Ok(Some(s)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn set_issue_ci_state(c: &Connection, repo: &str, git_ref: &str, state: &str) -> Result<()> {
+    c.execute("INSERT INTO issue_ci (repo, git_ref, state) VALUES (?1, ?2, ?3) ON CONFLICT(repo, git_ref) DO UPDATE SET state = excluded.state", params![repo, git_ref, state])?;
+    Ok(())
 }
 
 /// The runner jobs a newer main commit's took over (mf-chb.9), by that commit's short sha: their
