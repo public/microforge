@@ -639,7 +639,10 @@ impl Forge {
     /// `GET /api/needs` (mf-ys9.2): what the dashboard needs beyond the queue: the approvals
     /// waiting for this person's passkey, and each repo's main and its CI.
     pub fn needs(&self, p: &Principal) -> Result<Value> {
-        let approvals = crate::passkeys::waiting_for(self, &p.user).unwrap_or_default();
+        // A merge ask that no longer stands is left out: its commit is on main already (an
+        // approval of an earlier commit carried over, mf-1ta), or its branch is gone or has moved
+        // on (a merge of the new head asks, or carries over, anew).
+        let approvals: Vec<Value> = crate::passkeys::waiting_for(self, &p.user).unwrap_or_default().into_iter().filter(|a| self.merge_ask_stands(a["action"].as_str().unwrap_or(""))).collect();
         let mut mains = vec![];
         for name in self.repo_list()?.into_iter().filter(|r| p.may_use(r)) {
             let repo = self.repo(&name)?;
@@ -654,6 +657,20 @@ impl Forge {
             }));
         }
         Ok(json!({ "user": p.user, "approvals": approvals, "mains": mains }))
+    }
+
+    /// Whether a waiting approval still asks for something (mf-ys9.2): anything but a merge ask
+    /// does; a merge ask (`merge <ref> at <sha> into main of <repo>, ...`) while its commit is its
+    /// branch's head and not yet on main.
+    fn merge_ask_stands(&self, action: &str) -> bool {
+        let Some(rest) = action.strip_prefix("merge ") else { return true };
+        let Some((git_ref, rest)) = rest.split_once(" at ") else { return true };
+        let Some((sha, rest)) = rest.split_once(" into main of ") else { return true };
+        let repo_name = rest.split(',').next().unwrap_or("");
+        let Ok(repo) = self.repo(repo_name) else { return false };
+        let head = git::resolve(&repo, git_ref).ok().flatten();
+        let on_main = git::resolve(&repo, MAIN).ok().flatten().is_some_and(|m| git::is_ancestor(&repo, sha, &m).unwrap_or(false));
+        head.as_deref() == Some(sha) && !on_main
     }
 
     pub fn queue(&self, only: Option<&str>) -> Result<Value> {

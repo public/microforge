@@ -1057,6 +1057,13 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert_eq!(ci["ci"]["status"], "pass", "{ci}");
     let (_, fifth) = held(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-1ta-wf2"]));
     assert_ne!(fifth, fourth, "a changed human-only file asks again");
+    // The dashboard (mf-ys9.2) shows that ask while it stands, and not once its branch moves on.
+    assert!(needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == fifth.as_str()));
+    std::fs::write(hp.join("NOTES2"), "moved on\n").unwrap();
+    ok(&git(&hp, &["add", "-A"]));
+    ok(&git(&hp, &["commit", "-q", "-m", "moved on"]));
+    ok(&git(&hp, &["push", "-q", "origin", "agent/mf-1ta-wf2"]));
+    assert!(!needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == fifth.as_str()), "an ask for a commit its branch has moved past is no longer shown");
     let _ = unb64u;
     let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
     assert!(log.contains("passkey_add") && log.contains("\"approval\"") && log.contains("\"signin\""), "{log}");

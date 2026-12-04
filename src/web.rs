@@ -96,7 +96,7 @@ function section(title, rows, head) {{
 async function draw() {{
   const [needs, queue] = await Promise.all([get('/api/needs'), get('/api/queue')]);
   const approve = needs.approvals.map(a => [link(a.url, 'Approve'), a.action, 'asked by ' + a.asked_by]);
-  const red = needs.mains.filter(m => m.status && m.status !== 'pass' && m.status !== 'running' && m.status !== 'queued')
+  const red = needs.mains.filter(m => m.status === 'fail' || m.status === 'error')
     .map(m => [status(m.status), link('/ui/ci/' + encodeURIComponent(m.repo) + '/main', m.repo + ' main'), m.summary || '', m.run != null ? 'run ' + m.run : '']);
   const review = queue.filter(b => b.requested).map(b => [branchLink(b), b.issue || '', b.why]);
   const ready = queue.filter(b => b.waiting_on === 'merge').map(b => [branchLink(b), b.issue || '', b.merge_queue ? 'merge queue #' + b.merge_queue.place + ': ' + (b.merge_queue.why || b.merge_queue.state) : 'green']);
@@ -110,7 +110,10 @@ async function draw() {{
     section('Ready to merge', ready, ['branch', 'issue', 'state']),
     section('CI failing', failing, ['', 'branch', 'issue']));
 }}
-const tick = () => draw().then(() => say('')).catch(e => say(e.message)).finally(() => setTimeout(tick, 10000));
+// Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
+let timer = null;
+const tick = () => {{ clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => {{ clearTimeout(timer); timer = setTimeout(tick, 10000); }}); }};
+document.addEventListener('visibilitychange', () => {{ if (document.visibilityState === 'visible') tick(); }});
 tick();
 </script>"#
     )
