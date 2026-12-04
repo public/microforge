@@ -20,6 +20,10 @@ pub const PATH: &str = ".mf/config.toml";
 pub struct RepoConfig {
     #[serde(default)]
     pub ignore_branches: Vec<String>,
+    /// A job failing on main files a bug on the repo's Beads, or comments on the open one
+    /// (mf-pvx.7). Main's file only, as every setting here.
+    #[serde(default)]
+    pub file_main_failures: bool,
 }
 
 impl RepoConfig {

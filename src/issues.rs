@@ -77,6 +77,86 @@ fn later(forge: &Forge, f: impl FnOnce(&Forge) + Send + 'static) {
     std::thread::spawn(move || f(&Forge::new(root)));
 }
 
+/// One request to `repo`'s bd serve: its JSON answer.
+fn bd(forge: &Forge, repo: &str, method: &str, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
+    let base = base_url(forge, repo)?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).try_proxy_from_env(false).build();
+    let req = agent.request(method, &format!("{base}{path}"));
+    let r = match body {
+        Some(b) => req.send_json(b),
+        None => req.call(),
+    };
+    match r {
+        Ok(r) => Ok(r.into_json().unwrap_or(serde_json::Value::Null)),
+        Err(ureq::Error::Status(code, r)) => bail!("{method} {path}: HTTP {code}: {}", r.into_string().unwrap_or_default()),
+        Err(e) => {
+            if let Some(m) = LINKS.lock().unwrap().as_mut() {
+                m.remove(repo);
+            }
+            Err(e.into())
+        }
+    }
+}
+
+/// A run on main is in (mf-pvx.7, opt-in from main's .mf/config.toml): each failing job is filed
+/// as a bug keyed `ci:<workflow>/<job>` (its external ref), or commented on while that bug is
+/// open (a closed one means a new bug); a job filed before that passes again gets one comment,
+/// and its bug stays open: closing is its owner's.
+pub fn main_finished(forge: &Forge, repo_name: &str, note: &CiNote) {
+    if !matches!(note.status.as_str(), "pass" | "fail" | "error") {
+        return;
+    }
+    let Ok(repo) = forge.repo(repo_name) else { return };
+    if !crate::repoconf::RepoConfig::load(&repo).is_ok_and(|c| c.file_main_failures) {
+        return;
+    }
+    let (repo_name, note) = (repo_name.to_string(), note.clone());
+    later(forge, move |forge| {
+        if let Err(e) = main_finished_now(forge, &repo_name, &note) {
+            eprintln!("mf: filing {repo_name}'s failures on main (run {}): {e:#}", note.run);
+        }
+    });
+}
+
+fn main_finished_now(forge: &Forge, repo: &str, note: &CiNote) -> Result<()> {
+    let c = crate::store::open(&forge.root.dir)?;
+    let at = &note.sha[..12.min(note.sha.len())];
+    for j in &note.jobs {
+        let key = format!("ci:{}", j.job);
+        let filed = crate::store::main_failure(&c, repo, &key)?;
+        let open = |id: &str| bd(forge, repo, "GET", &format!("/v0/beads/issues/{id}"), None).map(|v| v["status"].as_str() != Some("closed")).unwrap_or(false);
+        match j.status.as_str() {
+            "fail" | "error" => {
+                let summary = j.summary.as_deref().unwrap_or("");
+                let issue = match filed.filter(|(id, _)| open(id)) {
+                    Some((id, _)) => id,
+                    None => {
+                        let made = bd(forge, repo, "POST", "/v0/beads/issues", Some(serde_json::json!({
+                            "title": format!("CI fails on main: {}", j.job),
+                            "issue_type": "bug",
+                            "priority": 1,
+                            "external_ref": key,
+                            "actor": AUTHOR,
+                            "description": format!("`{}` fails on main (first at `{at}`, run {}): {summary}\n\nFiled by microforge (mf-pvx.7); each later run of main comments here. A pass comments too, and closing is the owner's.", j.job, note.run),
+                        })))?;
+                        made["id"].as_str().context("bd serve made an issue with no id")?.to_string()
+                    }
+                };
+                post(forge, repo, &issue, format!("`{}` fails on main at `{at}` (run {}): {} {summary}\n\n`mf ci log {} --job {}` has its log.", j.job, note.run, j.status, note.run, j.job));
+                crate::store::set_main_failure(&c, repo, &key, &issue, "fail")?;
+            }
+            "pass" => {
+                if let Some((id, _)) = filed.filter(|(_, s)| s == "fail") {
+                    post(forge, repo, &id, format!("`{}` passes on main at `{at}` (run {}). This bug stays open: close it once you're sure.", j.job, note.run));
+                    crate::store::set_main_failure(&c, repo, &key, &id, "pass")?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Adds a comment to `issue` in `repo`'s Beads; a failure is logged. Call it off the request path.
 fn post(forge: &Forge, repo: &str, issue: &str, text: String) {
     let (repo, issue) = (repo.to_string(), issue.to_string());

@@ -2189,6 +2189,142 @@ fn mf_wakes_the_agent_that_owns_a_branchs_issue_through_a_signed_webhook() {
     assert_eq!(got.lock().unwrap().len(), 4);
 }
 
+/// A stand-in for bd serve's issue routes (mf-pvx.7): creates answer `{"id": "is-<n>"}`, a GET
+/// answers each issue's status (closed once listed in the second value), comments are recorded.
+type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
+
+fn fake_bd_issues() -> (String, Calls, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let calls: Calls = Default::default();
+    let closed: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (g, cl) = (calls.clone(), closed.clone());
+    std::thread::spawn(move || {
+        let mut made = 0;
+        for s in l.incoming().flatten() {
+            let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+            let mut first = String::new();
+            if r.read_line(&mut first).is_err() {
+                continue;
+            }
+            let mut it = first.split_whitespace();
+            let (method, path) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+            let mut len = 0;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            let answer = match (method.as_str(), path.as_str()) {
+                ("POST", "/v0/beads/issues") => {
+                    made += 1;
+                    serde_json::json!({ "id": format!("is-{made}") })
+                }
+                ("GET", p) => {
+                    let id = p.rsplit('/').next().unwrap_or("").to_string();
+                    serde_json::json!({ "id": id, "status": if cl.lock().unwrap().contains(&id) { "closed" } else { "open" } })
+                }
+                _ => serde_json::json!({}),
+            };
+            g.lock().unwrap().push((method, path, serde_json::from_slice(&body).unwrap_or_default()));
+            let a = answer.to_string();
+            let _ = (&s).write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{a}", a.len()).as_bytes());
+        }
+    });
+    (url, calls, closed)
+}
+
+#[test]
+fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
+    // mf-pvx.7: opt-in from main's .mf/config.toml; the same failure on two runs of main is one bug
+    // with a comment for each; a later pass comments without closing; a closed bug means a new one.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    let (url, calls, closed) = fake_bd_issues();
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[beads]\nurl = \"{url}\"\n"));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "mn"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/mn.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    // A main-only job that passes once MAIN_OK exists.
+    std::fs::write(work.join(".mf/workflows/main.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  suite:\n    steps:\n      - run: test -f MAIN_OK\n").unwrap();
+    let land = |n: usize, files: &[(&str, &str)]| -> String {
+        ok(&git(&work, &["fetch", "-q", "origin"]));
+        if n == 0 {
+            ok(&git(&work, &["checkout", "-q", "-b", &format!("agent/mf-{n}-x")]));
+        } else {
+            ok(&git(&work, &["checkout", "-q", "-B", &format!("agent/mf-{n}-x"), "origin/main"]));
+        }
+        for (f, body) in files {
+            std::fs::create_dir_all(work.join(f).parent().unwrap()).unwrap();
+            std::fs::write(work.join(f), body).unwrap();
+        }
+        std::fs::write(work.join(format!("n{n}")), "x").unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", &format!("step {n}")]));
+        ok(&git(&work, &["push", "-q", "origin", &format!("agent/mf-{n}-x")]));
+        assert!(mf(&s, &owner, &["-R", "mn", "ci", "wait", &format!("agent/mf-{n}-x"), "--timeout", "180"]).status.success());
+        ok(&mf(&s, &owner, &["-R", "mn", "merge", &format!("agent/mf-{n}-x")]));
+        let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let n = json(&mf(&s, &owner, &["-R", "mn", "commit", &sha, "--json"]));
+            if n["ci"]["ref"] == "refs/heads/main" && matches!(n["ci"]["status"].as_str(), Some("pass" | "fail" | "error")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "main's run never ended: {n}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        sha
+    };
+    let comments = |id: &str| calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == &format!("/v0/beads/issues/{id}/comments")).count();
+    let creates = || calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == "/v0/beads/issues").count();
+    // Not opted in: a failing main files nothing.
+    land(0, &[]);
+    assert_eq!(creates(), 0, "off unless main's .mf/config.toml says so");
+    // Opted in (on main): the next failure files a bug, and the one after only comments on it.
+    land(1, &[(".mf/config.toml", "file_main_failures = true\n")]);
+    assert_eq!(creates(), 1, "{:?}", calls.lock().unwrap());
+    let made = calls.lock().unwrap().iter().find(|(m, p, _)| m == "POST" && p == "/v0/beads/issues").unwrap().2.clone();
+    assert_eq!((made["external_ref"].as_str(), made["issue_type"].as_str()), (Some("ci:main/suite"), Some("bug")), "{made}");
+    assert_eq!(comments("is-1"), 1);
+    land(2, &[]);
+    assert_eq!((creates(), comments("is-1")), (1, 2), "one bug, a comment for each failing run");
+    // A pass comments, and closes nothing.
+    land(3, &[("MAIN_OK", "")]);
+    assert_eq!(comments("is-1"), 3);
+    let last = calls.lock().unwrap().iter().rev().find(|(_, p, _)| p == "/v0/beads/issues/is-1/comments").unwrap().2.clone();
+    assert!(last["text"].as_str().unwrap().contains("passes on main"), "{last}");
+    assert!(!calls.lock().unwrap().iter().any(|(m, p, _)| m != "POST" && m != "GET" || p.contains("close")), "nothing closes it");
+    // Once its owner closed it, a new failure is a new bug.
+    closed.lock().unwrap().push("is-1".into());
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    ok(&git(&work, &["checkout", "-q", "-B", "agent/mf-4-x", "origin/main"]));
+    ok(&git(&work, &["rm", "-q", "MAIN_OK"]));
+    ok(&git(&work, &["commit", "-q", "-m", "break it again"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-4-x"]));
+    assert!(mf(&s, &owner, &["-R", "mn", "ci", "wait", "agent/mf-4-x", "--timeout", "180"]).status.success());
+    ok(&mf(&s, &owner, &["-R", "mn", "merge", "agent/mf-4-x"]));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while creates() < 2 {
+        assert!(Instant::now() < deadline, "no new bug after the first was closed: {:?}", calls.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     use base64::Engine;

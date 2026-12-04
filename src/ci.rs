@@ -1215,6 +1215,10 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     finish(&mut note, status, summary.clone())?;
     concluded(forge, &job.repo, &repo, &note);
     // A branch's CI on its issue, when its state changed (mf-pvx.6).
+    // Failures on main filed on the repo's Beads, when main's .mf/config.toml asks (mf-pvx.7).
+    if job.git_ref == MAIN {
+        crate::issues::main_finished(forge, &job.repo, &note);
+    }
     if job.git_ref != MAIN {
         crate::issues::ci_finished(forge, &job.repo, &job.git_ref, &note);
         // And the agent working on it is woken (mf-7b2.4), instead of polling mf wait.

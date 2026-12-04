@@ -141,6 +141,7 @@ pub fn open(root: &Path) -> Result<Connection> {
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "first_at", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS main_failure (repo TEXT NOT NULL, key TEXT NOT NULL, issue TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, key))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS issue_ci (repo TEXT NOT NULL, git_ref TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
@@ -908,6 +909,20 @@ pub fn remote_set_low(c: &Connection, id: i64) -> Result<()> {
 /// however many processes look.
 pub fn schedule_fire(c: &Connection, repo: &str, workflow: &str, minute: &str) -> Result<bool> {
     Ok(c.execute("INSERT OR IGNORE INTO schedule_fired (repo, workflow, minute) VALUES (?1, ?2, ?3)", params![repo, workflow, minute])? == 1)
+}
+
+/// The bead a failure on main is filed as (mf-pvx.7), and whether it last failed or passed.
+pub fn main_failure(c: &Connection, repo: &str, key: &str) -> Result<Option<(String, String)>> {
+    match c.query_row("SELECT issue, state FROM main_failure WHERE repo = ?1 AND key = ?2", params![repo, key], |r| Ok((r.get(0)?, r.get(1)?))) {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn set_main_failure(c: &Connection, repo: &str, key: &str, issue: &str, state: &str) -> Result<()> {
+    c.execute("INSERT INTO main_failure (repo, key, issue, state) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(repo, key) DO UPDATE SET issue = excluded.issue, state = excluded.state", params![repo, key, issue, state])?;
+    Ok(())
 }
 
 /// The CI state mf last wrote on a branch's issue (mf-pvx.6): `pass` or `fail:<jobs>`.
