@@ -2162,9 +2162,10 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
         let c = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
         assert!(a(&["ci", "wait", branch, "--timeout", "180"]).status.success(), "{branch}'s CI");
         ok(&a(&["merge", branch]));
+        // Signed, not only begun: the version appears with its first file, its .sig comes last.
         let deadline = Instant::now() + Duration::from_secs(180);
-        while !a(&["package", "show", "w-main", &c]).status.success() {
-            assert!(Instant::now() < deadline, "{c} never published");
+        while !String::from_utf8_lossy(&a(&["package", "show", "w-main", &c]).stdout).contains(".sig") {
+            assert!(Instant::now() < deadline, "{c} never published and signed");
             std::thread::sleep(Duration::from_millis(300));
         }
         c
