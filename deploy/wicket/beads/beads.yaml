@@ -8,9 +8,9 @@ program:
   # HTTP API for a database (wk-6ynry.11), internal name bd-<db>.beads, for accept_from's boxes.
   # --project-id: each repo's .beads/metadata.json project_id, for clients that pin it.
   # --require-tls (mf-7b2.26): every Dolt client speaks TLS; boxes go through bd serve.
-  command: [./beads-start, --public, --require-tls, --db, microforge, --db, wicket, --scotty, beads.prol.etari.at,
+  command: [./beads-start, --public, --require-tls, --db, microforge, --db, wicket, --db, ma, --scotty, beads.prol.etari.at,
             --serve, wicket=8090, --serve, microforge=8091,
-            --project-id, wicket=b689692d-9757-43c3-abdb-f9d6e62cd2db, --project-id, microforge=2fbfcc19-ee1b-4f88-90de-87ed907c0e8d]
+            --project-id, wicket=b689692d-9757-43c3-abdb-f9d6e62cd2db, --project-id, microforge=2fbfcc19-ee1b-4f88-90de-87ed907c0e8d, --project-id, ma=2884376e-9809-4c1c-bbab-fe21590237d0]
   source: program
   # digest: sha256:…
   secrets:
@@ -28,7 +28,7 @@ zone:
   # mf, to clone each database the first time, pull what reached mf and push back as a backup
   # (git over HTTPS, with the beads-sync token injected; it is limited to these repos).
   reach:
-    - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**"], allow_dangerous: true }
+    - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**", "/git/ma.git/**"], allow_dangerous: true }
   inject:
     - { host: home1.local, header: Authorization, format: "Basic {basic:mf}", secret: mf-beads-sync }
   # Boxes that may connect to its ports: mf itself (it comments on issues, mf-tj0.7), and mf's and wicket's development zones.
