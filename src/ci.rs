@@ -2203,7 +2203,8 @@ pub const FETCHED: &str = ".mf-fetched.tar";
 
 /// The fetch box's own payload: every lockfile (but those under `skip`), every Cargo.toml,
 /// toolchain and cargo config file beside them, and an empty stand-in for every .rs file (cargo
-/// reads a package's targets by their paths, never their contents, to fetch). No other source.
+/// reads a package's targets by their paths, never their contents, to fetch); and for npm
+/// (mf-xxc), every package.json, package-lock.json and .npmrc. No other source.
 fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<usize> {
     let out = Command::new("git").arg("-C").arg(work).args(["ls-files", "-z"]).output().context("listing the checkout")?;
     if !out.status.success() {
@@ -2217,7 +2218,10 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<usize> 
             continue;
         }
         let name = rel.rsplit('/').next().unwrap_or(&rel);
-        let keep = matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml")
+        if rel.split('/').any(|p| p == "node_modules") {
+            continue;
+        }
+        let keep = matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml" | "package.json" | "package-lock.json" | ".npmrc")
             || ((rel.contains(".cargo/") || rel.starts_with(".cargo/")) && matches!(name, "config" | "config.toml"));
         let stub = rel.ends_with(".rs");
         if !keep && !stub {
@@ -2227,7 +2231,7 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<usize> 
         std::fs::create_dir_all(to.parent().unwrap())?;
         if keep {
             std::fs::copy(work.join(&rel), &to).with_context(|| format!("copying {rel}"))?;
-            if name == "Cargo.lock" && !f.skip.iter().any(|s| rel.starts_with(s.as_str())) {
+            if matches!(name, "Cargo.lock" | "package-lock.json") && !f.skip.iter().any(|s| rel.starts_with(s.as_str())) {
                 locks += 1;
             }
         } else {
@@ -2261,11 +2265,21 @@ find . -name Cargo.lock -not -path '*/target/*'{skips} | sort | while read -r l;
   echo "microforge: fetching for $l"
   cargo fetch --locked --manifest-path "$(dirname "$l")/Cargo.toml"
 done
-# Only what is new: downloaded crates, and the index entries cargo touched.
+# npm (mf-xxc): each package-lock.json's packages into a cache of their own, scripts never run.
+cd "$MF_BOX/src"
+find . -name package-lock.json -not -path '*/node_modules/*'{skips} | sort | while read -r l; do
+  echo "microforge: fetching npm packages for $l"
+  (cd "$(dirname "$l")" && npm ci --ignore-scripts --no-audit --no-fund --offline=false --cache "$MF_BOX/.npm-cache" >/dev/null)
+done
+# Only what is new: downloaded crates, and the index entries cargo touched; and the npm cache.
 cd "$CARGO_HOME"
-find registry/cache registry/index -type f -newer "$MF_BOX/.since" > "$MF_BOX/.new"
+find registry/cache registry/index -type f -newer "$MF_BOX/.since" > "$MF_BOX/.new" 2>/dev/null || : > "$MF_BOX/.new"
 echo "microforge: $(grep -c '^registry/cache/' "$MF_BOX/.new" || true) crate(s) fetched"
 tar -cf "$MF_BOX/fetched.tar" -T "$MF_BOX/.new"
+if [ -d "$MF_BOX/.npm-cache" ]; then
+  tar -rf "$MF_BOX/fetched.tar" -C "$MF_BOX" .npm-cache
+  echo "microforge: npm cache $(du -sh "$MF_BOX/.npm-cache" | cut -f1)"
+fi
 curl -sSf --noproxy '*' -H 'Expect:' -T "$MF_BOX/fetched.tar" "$MF_FEED/result"
 "#
         ),
@@ -2282,7 +2296,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
     let locks = fetch_payload(work, &dir, f)?;
     let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
     if locks == 0 {
-        std::io::Write::write_all(&mut log, b"microforge: no Cargo.lock to fetch for\n")?;
+        std::io::Write::write_all(&mut log, b"microforge: no Cargo.lock or package-lock.json to fetch for\n")?;
         std::fs::remove_dir_all(&dir).ok();
         return Ok(None);
     }
@@ -2299,7 +2313,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
         ci_spawn::Ended::Box(why) => explain_box_end(&why),
         ci_spawn::Ended::TimedOut => format!("it took longer than {}s", f.timeout.as_secs()),
     };
-    std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates failed: {why}\n").as_bytes())?;
+    std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed: {why}\n").as_bytes())?;
     Ok(Some(Outcome::BoxFailed(-1)))
 }
 
@@ -2328,12 +2342,20 @@ fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, Pat
     // the image becomes a directory of links to its crates first, so the new ones fit beside them.
     s.push_str(&format!(
         r#"if [ -f {dir}/{FETCHED} ]; then
-  c="${{CARGO_HOME:?a fetch profile sets CARGO_HOME}}/registry/cache"
-  if [ -L "$c" ]; then
-    from=$(readlink -f "$c"); rm "$c"; mkdir -p "$c"
-    for r in "$from"/*/; do [ -d "$r" ] || continue; n=$(basename "$r"); mkdir -p "$c/$n"; find "$r" -maxdepth 1 -type f -exec ln -s {{}} "$c/$n/" \;; done
+  if tar -tf {dir}/{FETCHED} | grep -q '^registry/'; then
+    c="${{CARGO_HOME:?a fetch profile sets CARGO_HOME}}/registry/cache"
+    if [ -L "$c" ]; then
+      from=$(readlink -f "$c"); rm "$c"; mkdir -p "$c"
+      for r in "$from"/*/; do [ -d "$r" ] || continue; n=$(basename "$r"); mkdir -p "$c/$n"; find "$r" -maxdepth 1 -type f -exec ln -s {{}} "$c/$n/" \;; done
+    fi
+    tar -xf {dir}/{FETCHED} -C "$CARGO_HOME" --wildcards 'registry/*'
   fi
-  tar -xf {dir}/{FETCHED} -C "$CARGO_HOME" && rm -f {dir}/{FETCHED}
+  # npm (mf-xxc): the packages the job's npm ci --offline reads.
+  if tar -tf {dir}/{FETCHED} | grep -q '^\.npm-cache/'; then
+    n="${{npm_config_cache:-$HOME/.npm}}"; mkdir -p "$n"
+    tar -xf {dir}/{FETCHED} -C "$n" --strip-components=1 --wildcards '.npm-cache/*'
+  fi
+  rm -f {dir}/{FETCHED}
 fi
 "#
     ));
@@ -2940,6 +2962,42 @@ mod tests {
         assert!(o.status.success() && out.contains("new-2.0.crate") && out.contains("old-1.0.crate") && out.contains('i'), "{out}{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(std::fs::read_to_string(seed.join("cache/reg/old-1.0.crate")).unwrap(), "old", "the image's cache is untouched");
         assert!(!seed.join("cache/reg/new-2.0.crate").exists(), "nothing written into the image's cache");
+    }
+
+    #[test]
+    fn a_fetch_box_fetches_npm_packages_and_a_job_box_gets_them_as_its_npm_cache() {
+        // mf-xxc: a web project's package-lock.json, fetched into an npm cache the job reads offline.
+        let t = tempfile::tempdir().unwrap();
+        let seed = t.path().join("seed"); // an image with no cargo registry
+        let w = repo_with(&[("package.json", "{}\n"), ("package-lock.json", "{}\n"), ("node_modules/x/package.json", "{}\n"), ("src/a.js", "x\n")]);
+        let boxdir = t.path().join("fetch");
+        assert_eq!(fetch_payload(w.path(), &boxdir, &fetch_cfg(&seed)).unwrap(), 1, "one lockfile");
+        assert!(boxdir.join("src/package-lock.json").is_file() && boxdir.join("src/package.json").is_file());
+        assert!(!boxdir.join("src/node_modules").exists() && !boxdir.join("src/src/a.js").exists(), "manifests only");
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // npm ci --cache <dir>: "downloads" one package into the cache.
+        std::fs::write(bin.join("npm"), "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --cache ] && c=$2; shift; done\nmkdir -p \"$c/_cacache\" && echo pkg > \"$c/_cacache/lit\"\n").unwrap();
+        let sent = t.path().join("sent.tar");
+        std::fs::write(bin.join("curl"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -T ] && cp \"$2\" {}; shift; done\n", sent.display())).unwrap();
+        for f in ["npm", "curl"] {
+            Command::new("chmod").arg("+x").arg(bin.join(f)).status().unwrap();
+        }
+        let o = Command::new("bash").arg(boxdir.join("run.sh")).env("MF_BOX", &boxdir).env("MF_FEED", "http://feed")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        assert!(listed.lines().any(|l| l == ".npm-cache/_cacache/lit"), "{listed}");
+        // The job's box: the packages in its npm cache, with no CARGO_HOME needed for them.
+        let job = t.path().join("job");
+        std::fs::create_dir_all(job.join("work")).unwrap();
+        std::fs::copy(&sent, job.join(FETCHED)).unwrap();
+        std::fs::write(job.join("job.sh"), "cat \"$npm_config_cache/_cacache/lit\"\n").unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("npm_config_cache".to_string(), t.path().join("npmc").display().to_string());
+        let prelude = box_prelude_in(&env, &job.display().to_string(), &[], &[]);
+        let o = Command::new("bash").arg("-c").arg(&prelude).output().unwrap();
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("pkg"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     }
 
     #[test]

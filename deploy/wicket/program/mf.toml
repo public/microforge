@@ -49,7 +49,8 @@ start_timeout_s = 300
 # these hosts (GET and HEAD), holds no secret, and sees the checkout's manifests and lockfiles,
 # not its source. mf.yaml's zone must reach them too (a child's reach fits within mf's).
 [ci.spawn.fetch]
-reach = ["index.crates.io", "static.crates.io"]
+# The crate registry, and npm's for web projects' package-lock.json (mf-xxc).
+reach = ["index.crates.io", "static.crates.io", "registry.npmjs.org"]
 memory = "2g"
 cpus = 2
 timeout_s = 900
@@ -68,6 +69,16 @@ CARGO_NET_OFFLINE = "true"
 # runs-on: rust (microforge)
 [ci.profile.rust]
 fetch = true
+
+# runs-on: web (mf-xxc; repo ma, a Lit design system). Node and Chromium (CHROME_PATH), no Rust; the
+# fetch box npm-installs each package-lock.json into a cache the job reads offline (npm ci --offline).
+[ci.profile.web]
+fetch = true
+image = "microforge/ci-web@sha256:2caa0f9ed6717fb45187e67e80b9901554c8072aa7fb0a3038959f23f5767da4"
+timeout_s = 900
+memory = "2g"
+cpus = 2
+env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
 
 # runs-on: wicket. Its tests run 8 threads (.config/nextest.toml) and its release build is long;
 # its tests peaked at 6.4 GiB (wicket wk-e84pw.1, 8 build jobs).
