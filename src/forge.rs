@@ -636,6 +636,26 @@ impl Forge {
 
     /// Every unmerged branch and who it is waiting on: the owner (review,
     /// merge), CI, or the agent (fix CI, address changes, rebase, request).
+    /// `GET /api/needs` (mf-ys9.2): what the dashboard needs beyond the queue: the approvals
+    /// waiting for this person's passkey, and each repo's main and its CI.
+    pub fn needs(&self, p: &Principal) -> Result<Value> {
+        let approvals = crate::passkeys::waiting_for(self, &p.user).unwrap_or_default();
+        let mut mains = vec![];
+        for name in self.repo_list()?.into_iter().filter(|r| p.may_use(r)) {
+            let repo = self.repo(&name)?;
+            let Some(sha) = git::resolve(&repo, MAIN)? else { continue };
+            let ci = self.ci_note(&repo, &sha)?.filter(|n| n.sha == sha);
+            mains.push(json!({
+                "repo": name,
+                "sha": sha,
+                "status": ci.as_ref().map(|n| n.status.clone()),
+                "summary": ci.as_ref().and_then(|n| n.summary.clone()),
+                "run": ci.as_ref().map(|n| n.run),
+            }));
+        }
+        Ok(json!({ "user": p.user, "approvals": approvals, "mains": mains }))
+    }
+
     pub fn queue(&self, only: Option<&str>) -> Result<Value> {
         let repos = match only {
             Some(r) => {

@@ -158,7 +158,7 @@ fn handle(forge: &Forge, mut req: Request) {
 
     // mf's front door is its CI page, for now (mf-ys9.4).
     if matches!(path.as_str(), "/" | "/ui" | "/ui/") && *req.method() == Method::Get {
-        let _ = req.respond(Response::new(303, vec![header("Location", "/ui/ci")], Box::new(std::io::empty()), Some(0)));
+        let _ = req.respond(Response::new(303, vec![header("Location", "/ui/needs")], Box::new(std::io::empty()), Some(0)));
         return;
     }
 
@@ -402,6 +402,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             json_resp(200, &q)
         }
         (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?.into_iter().filter(|r| p.may_use(r)).collect::<Vec<_>>())),
+        (Get, ["api", "needs"]) => json_resp(200, &forge.needs(p)?),
         (Post, ["api", "repos", "import"]) => {
             let branches: Vec<String> = body
                 .get("branches")
@@ -447,6 +448,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         }
         (Get, ["api", "repos", r, "ci", "branches"]) => json_resp(200, &forge.ci_branches(r)?),
         (Get, ["ui", "ci", ..]) => html_resp(crate::web::ci_page()),
+        (Get, ["ui", "needs"]) => html_resp(crate::web::needs_page()),
         (Get, ["api", "repos", r, "ci", "annotations"]) => json_resp(200, &forge.ci_annotations(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci", "summary", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;

@@ -256,6 +256,18 @@ pub fn approved_starting(forge: &Forge, user: &str, prefix: &str) -> Result<Vec<
     Ok(rows)
 }
 
+/// The approvals waiting for `user`'s passkey, newest first (mf-ys9.2's dashboard).
+pub fn waiting_for(forge: &Forge, user: &str) -> Result<Vec<Value>, Error> {
+    let c = db(forge)?;
+    let mut st = c.prepare("SELECT id, action, asked_by, created FROM approvals WHERE user = ?1 AND state = 'waiting' AND expires > ?2 ORDER BY created DESC").map_err(|e| Error::Internal(e.into()))?;
+    let rows: Vec<(String, String, String, i64)> = st
+        .query_map(rusqlite::params![user, now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(|e| Error::Internal(e.into()))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows.into_iter().map(|(id, action, asked_by, created)| json!({ "id": id, "action": action, "asked_by": asked_by, "created": created, "url": format!("/ui/approve/{id}") })).collect())
+}
+
 /// `POST /api/approvals {action}`: an approval the token's person is asked for.
 pub fn ask_api(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error> {
     principal_may(p)?;

@@ -908,7 +908,7 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let r = agent.get(&format!("{}/ui/ci/pg/agent/mf-14-page", s.url)).call().unwrap();
     assert_eq!((r.status(), r.header("Location")), (303, Some("/ui/signin?next=/ui/ci/pg/agent/mf-14-page")), "not signed in: to sign in, and back");
     let r = agent.get(&format!("{}/", s.url)).call().unwrap();
-    assert_eq!((r.status(), r.header("Location")), (303, Some("/ui/ci")), "the front door is the CI page");
+    assert_eq!((r.status(), r.header("Location")), (303, Some("/ui/needs")), "the front door is what needs you (mf-ys9.2)");
     // No token: git is asked for one (Basic), a browser elsewhere isn't (no password box).
     match agent.get(&format!("{}/api/repos", s.url)).call() {
         Err(ureq::Error::Status(401, r)) => assert!(r.header("WWW-Authenticate").is_none()),
@@ -991,7 +991,28 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     // Asked again, the same approval (no second one); approved, the merge goes through.
     let (_, id2) = held(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-policy"]));
     assert_eq!(id2, id);
+    // The dashboard (mf-ys9.2) lists it for alex while it waits, with each repo's main. Signed
+    // in again (the cookie above was signed out), with a fresh challenge.
+    let so2: serde_json::Value = post("/api/signin/options", serde_json::json!({})).unwrap().into_json().unwrap();
+    let c2 = cdj("webauthn.get", so2["challenge"].as_str().unwrap(), &origin);
+    let mut a2 = rp_hash.clone();
+    a2.push(0x05);
+    a2.extend_from_slice(&5u32.to_be_bytes());
+    let mut msg2 = a2.clone();
+    msg2.extend_from_slice(&sha2::Sha256::digest(&c2));
+    let sig2: p256::ecdsa::Signature = key.sign(&msg2);
+    let r2 = post("/api/signin/finish", serde_json::json!({ "challenge_id": so2["id"], "id": b64u(&cred_id), "clientDataJSON": b64u(&c2), "authenticatorData": b64u(&a2), "signature": b64u(sig2.to_der().as_bytes()) })).unwrap();
+    let cookie = r2.header("Set-Cookie").unwrap().split(';').next().unwrap().to_string();
+    let needs = |c: &str| -> serde_json::Value { ureq::get(&format!("{}/api/needs", s.url)).set("Cookie", c).call().unwrap().into_json().unwrap() };
+    let n = needs(&cookie);
+    assert_eq!(n["user"], "alex", "{n}");
+    let waiting = n["approvals"].as_array().unwrap();
+    assert!(waiting.iter().any(|a| a["id"] == id.as_str() && a["action"].as_str().unwrap().contains(".mf/policy.toml") && a["url"] == format!("/ui/approve/{id}").as_str()), "{n}");
+    assert!(n["mains"].as_array().unwrap().iter().any(|m| m["repo"] == "hp"), "{n}");
+    let page = agent.get(&format!("{}/ui/needs", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(page.contains("/api/needs") && page.contains("/api/queue") && page.contains("textContent"), "drawn from the API, as text");
     let action = approve(&id, 10);
+    assert!(!needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == id.as_str()), "approved, it no longer waits");
     assert!(action.contains("into main of hp") && action.contains(".mf/policy.toml"), "{action}");
     ok(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-policy"]));
     // Now a workflow change waits, and a change elsewhere doesn't.
