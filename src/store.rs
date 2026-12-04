@@ -141,6 +141,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     };
     retry_busy(setup).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "first_at", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS schedule_fired (repo TEXT NOT NULL, workflow TEXT NOT NULL, minute TEXT NOT NULL, PRIMARY KEY (repo, workflow, minute))")).with_context(|| format!("setting up {}", path.display()))?;
     // Scoped tokens (mf-ufy.3): the branches it may push (JSON list of patterns), and no merging.
     retry_busy(|| add_column(&c, "tokens", "push", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "tokens", "no_merge", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
@@ -292,7 +295,7 @@ mod tests {
     fn a_commit_moved_first_is_claimed_next_then_the_rest_oldest_first() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path()).unwrap();
-        let job = |repo: &str, sha: &str| Job { repo: repo.into(), git_ref: format!("refs/heads/agent/{sha}"), sha: sha.into(), pushed_by: "x".into(), on_behalf_of: None };
+        let job = |repo: &str, sha: &str| Job { repo: repo.into(), git_ref: format!("refs/heads/agent/{sha}"), sha: sha.into(), pushed_by: "x".into(), on_behalf_of: None, scheduled: vec![] };
         for (r, s) in [("wicket", "a1"), ("wicket", "a2"), ("microforge", "b1"), ("wicket", "a3")] {
             spool_add(&c, &job(r, s)).unwrap();
         }
@@ -367,7 +370,7 @@ mod tests {
     }
 
     fn job(sha: &str) -> crate::hooks::Job {
-        crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None }
+        crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] }
     }
 
     /// Workers racing on the spool from separate connections (as separate processes would): every
@@ -403,6 +406,35 @@ mod tests {
         let mut n = numbers.into_inner().unwrap();
         n.sort();
         assert_eq!(n, (1..=60).collect::<Vec<u64>>(), "run numbers 1..60, none twice");
+    }
+
+    #[test]
+    fn a_runner_takes_gating_jobs_before_ones_that_dont_gate() {
+        // Wicket, 2026-12-04: a commit's smoke gate isn't stuck behind a nightly or advisory job.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let job = |name: &str| RemoteJob {
+            id: 0, profile: "host".into(), repo: "r".into(), sha: "s".into(), git_ref: "refs/heads/main".into(), job: name.into(), run: 1,
+            script: "true".into(), env: "{}".into(), timeout_s: 60, log: "/dev/null".into(), state: "queued".into(), claimed_by: None, claimed_at: None,
+            beat: None, exit_code: None, timed_out: None, why: None, created: 1,
+        };
+        let nightly = remote_add(&c, &job("e2e-nightly/suite")).unwrap();
+        remote_set_low(&c, nightly).unwrap();
+        let smoke = remote_add(&c, &job("e2e/smoke")).unwrap();
+        let later = remote_add(&c, &job("e2e/smoke2")).unwrap();
+        assert_eq!(remote_claim(&c, "host", "r", 10).unwrap().unwrap().id, smoke, "the gating one, though queued later");
+        assert_eq!(remote_claim(&c, "host", "r", 10).unwrap().unwrap().id, later, "oldest first among gating ones");
+        assert_eq!(remote_claim(&c, "host", "r", 10).unwrap().unwrap().id, nightly);
+    }
+
+    #[test]
+    fn a_schedule_fires_once_a_minute() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        assert!(schedule_fire(&c, "w", "e2e-nightly", "2026-12-05T03:45Z").unwrap());
+        assert!(!schedule_fire(&c, "w", "e2e-nightly", "2026-12-05T03:45Z").unwrap(), "once");
+        assert!(schedule_fire(&c, "w", "e2e-nightly", "2026-12-06T03:45Z").unwrap(), "the next night");
+        assert!(schedule_fire(&c, "w", "other", "2026-12-05T03:45Z").unwrap(), "each workflow its own");
     }
 
     #[test]
@@ -623,14 +655,16 @@ fn import_spool_files(c: &Connection, root: &Path) -> Result<()> {
 /// Queue a commit's CI.
 pub fn spool_add(c: &Connection, job: &Job) -> Result<()> {
     c.execute(
-        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![job.repo, job.git_ref, job.sha, job.pushed_by, job.on_behalf_of, chrono::Utc::now().to_rfc3339()],
+        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, scheduled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![job.repo, job.git_ref, job.sha, job.pushed_by, job.on_behalf_of, chrono::Utc::now().to_rfc3339(), (!job.scheduled.is_empty()).then(|| job.scheduled.join(","))],
     )?;
     Ok(())
 }
 
 fn job_row(r: &rusqlite::Row) -> rusqlite::Result<(i64, Job)> {
-    Ok((r.get(0)?, Job { repo: r.get(1)?, git_ref: r.get(2)?, sha: r.get(3)?, pushed_by: r.get(4)?, on_behalf_of: r.get(5)? }))
+    let scheduled: Option<String> = r.get(6)?;
+    let scheduled = scheduled.map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    Ok((r.get(0)?, Job { repo: r.get(1)?, git_ref: r.get(2)?, sha: r.get(3)?, pushed_by: r.get(4)?, on_behalf_of: r.get(5)?, scheduled }))
 }
 
 /// The oldest waiting job whose commit no one is running, claimed for `me` in one transaction.
@@ -639,7 +673,7 @@ pub fn spool_claim(c: &Connection, me: &str, upto: i64) -> Result<Option<(i64, J
     let r = (|| -> Result<Option<(i64, Job)>> {
         let next = c
             .query_row(
-                "SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool s
+                "SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool s
                  WHERE claimed_by IS NULL AND s.id <= ?1
                    AND NOT EXISTS (SELECT 1 FROM spool t WHERE t.claimed_by IS NOT NULL AND t.repo = s.repo AND t.sha = s.sha)
                  ORDER BY first_at IS NULL, first_at DESC, id LIMIT 1",
@@ -682,7 +716,7 @@ pub fn spool_unclaimed_upto(c: &Connection, upto: i64) -> Result<usize> {
 }
 
 pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
-    let mut st = c.prepare("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of FROM spool WHERE claimed_by IS NULL ORDER BY first_at IS NULL, first_at DESC, id")?;
+    let mut st = c.prepare("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool WHERE claimed_by IS NULL ORDER BY first_at IS NULL, first_at DESC, id")?;
     let v = st.query_map([], job_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v.into_iter().map(|(_, j)| j).collect())
 }
@@ -862,6 +896,19 @@ pub fn remote_for(c: &Connection, repo: &str, sha: &str, run: i64, job: &str) ->
     Ok(rows.next().transpose()?)
 }
 
+/// A runner job that doesn't gate (continue-on-error, or a schedule's): runners take it after every
+/// queued gating job.
+pub fn remote_set_low(c: &Connection, id: i64) -> Result<()> {
+    c.execute("UPDATE remote_jobs SET low = 1 WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Records a schedule's firing for `minute`: true the first time, so it fires once per minute
+/// however many processes look.
+pub fn schedule_fire(c: &Connection, repo: &str, workflow: &str, minute: &str) -> Result<bool> {
+    Ok(c.execute("INSERT OR IGNORE INTO schedule_fired (repo, workflow, minute) VALUES (?1, ?2, ?3)", params![repo, workflow, minute])? == 1)
+}
+
 /// The runner jobs a newer main commit's took over (mf-chb.9), by that commit's short sha: their
 /// `why` ends ": <sha12> runs it" (mf-3mx: their runs wait on its).
 pub fn remote_superseded_by(c: &Connection, repo: &str, by12: &str) -> Result<Vec<RemoteJob>> {
@@ -875,7 +922,9 @@ pub fn remote_claim(c: &Connection, profile: &str, who: &str, now: i64) -> Resul
     c.execute_batch("BEGIN IMMEDIATE")?;
     let r = (|| -> Result<Option<RemoteJob>> {
         let id: Option<i64> = c
-            .query_row("SELECT id FROM remote_jobs WHERE profile = ?1 AND state = 'queued' ORDER BY id LIMIT 1", [profile], |r| r.get(0))
+            // Gating jobs first (Wicket, 2026-12-04): a continue-on-error or scheduled job waits
+            // behind every queued gating one; oldest first within each.
+            .query_row("SELECT id FROM remote_jobs WHERE profile = ?1 AND state = 'queued' ORDER BY low, id LIMIT 1", [profile], |r| r.get(0))
             .ok();
         let Some(id) = id else { return Ok(None) };
         c.execute("UPDATE remote_jobs SET state = 'claimed', claimed_by = ?1, claimed_at = ?2, beat = ?2 WHERE id = ?3", rusqlite::params![who, now, id])?;

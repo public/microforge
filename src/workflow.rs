@@ -6,11 +6,16 @@
 //! workflow written for another system (`uses:`, `services:`, ...) fails loudly
 //! instead of half-running.
 //!
+//! A workflow with `on: schedule` (cron in UTC, five fields: minute hour day month weekday; `*`,
+//! lists, ranges and `/` steps) runs on main's head when a cron matches, and only then unless it
+//! also says `push` (Wicket's nightly full suite).
+//!
 //! ```yaml
 //! name: ci
 //! on:
 //!   push:
 //!     branches: ["agent/**", "main"]   # globs; leave out to run on every branch
+//!   schedule: [{cron: "45 3 * * *"}]   # also nightly at 03:45 UTC, on main's head
 //! jobs:
 //!   lint:
 //!     runs-on: rust                    # a runner profile; default "default"
@@ -46,6 +51,74 @@ pub struct Workflow {
 #[serde(deny_unknown_fields)]
 pub struct On {
     pub push: Option<Push>,
+    pub schedule: Option<Vec<Schedule>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub cron: String,
+}
+
+/// What a run is for: a push (or merge) of `branch`, or a schedule firing these workflows.
+#[derive(Debug, Clone, Copy)]
+pub enum Trigger<'a> {
+    Push,
+    Schedule(&'a [String]),
+}
+
+/// Whether a five-field cron (`minute hour day month weekday`, UTC; `*`, `a,b`, `a-b`, `*/n`,
+/// `a-b/n`; weekday 0-6 from Sunday, 7 too) matches `t`'s minute.
+pub fn cron_matches(expr: &str, t: chrono::DateTime<chrono::Utc>) -> Result<bool> {
+    use chrono::{Datelike, Timelike};
+    let f: Vec<&str> = expr.split_whitespace().collect();
+    if f.len() != 5 {
+        bail!("cron {expr:?}: five fields (minute hour day month weekday)");
+    }
+    let field = |s: &str, lo: u32, hi: u32, v: u32| -> Result<bool> {
+        for part in s.split(',') {
+            let (range, step) = match part.split_once('/') {
+                Some((r, n)) => (r, n.parse::<u32>().ok().filter(|n| *n > 0).with_context(|| format!("cron {expr:?}: step {n:?}"))?),
+                None => (part, 1),
+            };
+            let (a, b) = match range {
+                "*" => (lo, hi),
+                r => match r.split_once('-') {
+                    Some((a, b)) => (a.parse::<u32>()?, b.parse::<u32>()?),
+                    None => {
+                        let a = r.parse::<u32>().with_context(|| format!("cron {expr:?}: {r:?}"))?;
+                        (a, if part.contains('/') { hi } else { a })
+                    }
+                },
+            };
+            if a < lo || b > hi || a > b {
+                bail!("cron {expr:?}: {part:?} is outside {lo}-{hi}");
+            }
+            if (a..=b).step_by(step as usize).any(|x| x == v) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let wd = t.weekday().num_days_from_sunday();
+    Ok(field(f[0], 0, 59, t.minute())?
+        && field(f[1], 0, 23, t.hour())?
+        && field(f[2], 1, 31, t.day())?
+        && field(f[3], 1, 12, t.month())?
+        && (field(f[4], 0, 7, wd)? || (wd == 0 && field(f[4], 0, 7, 7)?)))
+}
+
+/// The scheduled workflows in `files`: `(stem, cron)` for each cron each names.
+pub fn schedules(files: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for (stem, text) in files {
+        if let Ok(w) = parse(text) {
+            for s in w.on.schedule.iter().flatten() {
+                out.push((stem.clone(), s.cron.clone()));
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -230,13 +303,23 @@ fn check_publish(p: &Publish) -> Result<Publish> {
 }
 
 pub fn plan(files: &[(String, String)], branch: &str) -> Result<Vec<PlannedJob>> {
+    plan_for(files, branch, Trigger::Push)
+}
+
+/// The jobs a run plans: a push's (every workflow but a schedule-only one), or a schedule's (the
+/// workflows it fired).
+pub fn plan_for(files: &[(String, String)], branch: &str, trigger: Trigger) -> Result<Vec<PlannedJob>> {
     let mut jobs = vec![];
     for (stem, text) in files {
         let w = parse(text).with_context(|| format!("{DIR}/{stem}.yml"))?;
-        let triggered = match &w.on.push {
-            None => true,
-            Some(Push { branches: None }) => true,
-            Some(Push { branches: Some(globs) }) => globs.iter().any(|g| glob_match(g, branch)),
+        for s in w.on.schedule.iter().flatten() {
+            cron_matches(&s.cron, chrono::Utc::now()).with_context(|| format!("{DIR}/{stem}.yml"))?;
+        }
+        let triggered = match (trigger, &w.on.push) {
+            (Trigger::Schedule(stems), _) => w.on.schedule.is_some() && stems.contains(stem),
+            (Trigger::Push, None) => w.on.schedule.is_none(),
+            (Trigger::Push, Some(Push { branches: None })) => true,
+            (Trigger::Push, Some(Push { branches: Some(globs) })) => globs.iter().any(|g| glob_match(g, branch)),
         };
         if !triggered {
             continue;
@@ -337,6 +420,43 @@ pub fn check_env_keys(jobs: &[PlannedJob]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+
+    #[test]
+    fn crons_match_their_minutes() {
+        let at = |y, mo, d, h, mi| chrono::Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap();
+        let m = |e: &str, t| super::cron_matches(e, t).unwrap();
+        // 2026-12-05 is a Saturday.
+        assert!(m("45 3 * * *", at(2026, 12, 5, 3, 45)));
+        assert!(!m("45 3 * * *", at(2026, 12, 5, 3, 46)) && !m("45 3 * * *", at(2026, 12, 5, 4, 45)));
+        assert!(m("* * * * *", at(2026, 1, 1, 0, 0)));
+        assert!(m("*/15 * * * *", at(2026, 12, 5, 9, 30)) && !m("*/15 * * * *", at(2026, 12, 5, 9, 31)));
+        assert!(m("0 9-17/4 * * *", at(2026, 12, 5, 13, 0)) && !m("0 9-17/4 * * *", at(2026, 12, 5, 12, 0)));
+        assert!(m("0 0 * * 6", at(2026, 12, 5, 0, 0)) && !m("0 0 * * 1-5", at(2026, 12, 5, 0, 0)));
+        assert!(m("0 0 * * 7", at(2026, 12, 6, 0, 0)) && m("0 0 * * 0", at(2026, 12, 6, 0, 0)), "Sunday is 0 and 7");
+        assert!(m("0 0 1,15 * *", at(2026, 12, 15, 0, 0)) && !m("0 0 1,15 * *", at(2026, 12, 14, 0, 0)));
+        for bad in ["45 3 * *", "60 * * * *", "* 24 * * *", "*/0 * * * *", "x * * * *", "5-1 * * * *"] {
+            assert!(super::cron_matches(bad, at(2026, 1, 1, 0, 0)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_scheduled_workflow_runs_only_when_scheduled() {
+        let files = vec![
+            ("ci".to_string(), "jobs:\n  t:\n    steps:\n      - run: 'true'\n".to_string()),
+            ("nightly".to_string(), "on:\n  schedule: [{cron: \"45 3 * * *\"}]\njobs:\n  full:\n    steps:\n      - run: 'true'\n".to_string()),
+            ("both".to_string(), "on:\n  push:\n    branches: [main]\n  schedule: [{cron: \"0 1 * * *\"}]\njobs:\n  b:\n    steps:\n      - run: 'true'\n".to_string()),
+        ];
+        let ids = |p: Vec<super::PlannedJob>| p.into_iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(ids(super::plan(&files, "main").unwrap()), ["ci/t", "both/b"], "a push runs all but the schedule-only one");
+        assert_eq!(ids(super::plan(&files, "agent/x").unwrap()), ["ci/t"]);
+        let fired = vec!["nightly".to_string()];
+        assert_eq!(ids(super::plan_for(&files, "main", super::Trigger::Schedule(&fired)).unwrap()), ["nightly/full"], "a schedule runs what it fired");
+        assert_eq!(super::schedules(&files), [("nightly".to_string(), "45 3 * * *".to_string()), ("both".to_string(), "0 1 * * *".to_string())]);
+        let broken = vec![("n".to_string(), "on:\n  schedule: [{cron: \"45 3 * *\"}]\njobs:\n  f:\n    steps:\n      - run: 'true'\n".to_string())];
+        assert!(super::plan(&broken, "main").is_err(), "a bad cron is the workflow's error");
+    }
+
     /// mf's own workflows (.mf/workflows): its build, which deploy/wicket/build.sh downloads,
     /// runs and publishes on main only, and every push runs the tests.
     #[test]

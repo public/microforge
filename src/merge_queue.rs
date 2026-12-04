@@ -376,7 +376,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         };
         set_ref(&repo, &cand_ref(e), Some(&cand));
         if ci_of(&cand)?.is_none() {
-            let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None };
+            let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![] };
             crate::hooks::spool_job(&forge.root.dir, &job)?;
         }
         e.state = "rebased".into();

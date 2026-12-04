@@ -856,6 +856,14 @@ pub fn log_file(logs: &Path, run: u64, job: Option<&str>) -> PathBuf {
 /// main publishes, so keeping its branch pass would publish nothing).
 fn kept_jobs(repo: &Path, job: &Job, prior: Option<&CiNote>) -> Vec<JobResult> {
     let branch = job.git_ref.trim_start_matches("refs/heads/");
+    // A scheduled run keeps every result of the commit's own run, whatever it was, and runs its
+    // workflows again: the commit's verdict is then both.
+    if !job.scheduled.is_empty() {
+        return prior
+            .iter()
+            .flat_map(|n| n.jobs.iter().filter(|j| !job.scheduled.iter().any(|s| j.job.starts_with(&format!("{s}/")))).map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() }))
+            .collect();
+    }
     let mut kept: Vec<JobResult> = prior
         .iter()
         .flat_map(|n| n.jobs.iter().filter(|j| j.status == "pass").map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() }))
@@ -873,7 +881,7 @@ fn kept_jobs(repo: &Path, job: &Job, prior: Option<&CiNote>) -> Vec<JobResult> {
 /// Whether a run of `job` would run any job: a commit that passed runs only the jobs this ref
 /// adds (main's own, after a merge); with none, its verdict stays as it is.
 fn runs_anything(repo: &Path, job: &Job, prior: Option<&CiNote>, kept: &[JobResult]) -> bool {
-    if !prior.is_some_and(|n| n.status == "pass") {
+    if !job.scheduled.is_empty() || !prior.is_some_and(|n| n.status == "pass") {
         return true;
     }
     let branch = job.git_ref.trim_start_matches("refs/heads/");
@@ -910,6 +918,12 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     // passed runs only the jobs this ref adds (main's own jobs, after a merge);
     // with none, its verdict stays as it is.
     let prior = forge.ci_note(&repo, &job.sha).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    // A scheduled run joins the commit's own run's verdict, so it waits for that one to conclude:
+    // a run still pending on a newer commit's (mf-3mx) would never settle under another run.
+    if !job.scheduled.is_empty() && prior.as_ref().is_some_and(|n| matches!(n.status.as_str(), "queued" | "running" | "pending")) {
+        eprintln!("mf ci: {}@{}: scheduled {} skipped: the commit's own run hasn't concluded", job.repo, &job.sha[..12.min(job.sha.len())], job.scheduled.join(", "));
+        return Ok(());
+    }
     let kept = kept_jobs(&repo, job, prior.as_ref());
     if !runs_anything(&repo, job, prior.as_ref(), &kept) {
         return Ok(());
@@ -961,7 +975,9 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         Ok(f) => f,
         Err(e) => return fail_early(&mut note, format!("{e:#}")),
     };
-    let mut plan = match workflow::plan(&files, branch).and_then(|p| workflow::check_env_keys(&p).map(|_| p)) {
+    // A scheduled run (`on: schedule`) plans the workflows that fired; a push's, the rest.
+    let trigger = if job.scheduled.is_empty() { workflow::Trigger::Push } else { workflow::Trigger::Schedule(&job.scheduled) };
+    let mut plan = match workflow::plan_for(&files, branch, trigger).and_then(|p| workflow::check_env_keys(&p).map(|_| p)) {
         Ok(p) if p.is_empty() => return fail_early(&mut note, format!("no workflow job runs on a push to {branch}")),
         Ok(p) => p,
         Err(e) => return fail_early(&mut note, format!("{e:#}")),
@@ -1042,6 +1058,10 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let work_dir = forge.root.work_dir();
     let note_m = Mutex::new(note);
     let write_m = |n: &CiNote| write(n);
+    // Signed files held (mf-3mx) go out once every gating job passed (Wicket, 2026-12-04): a
+    // continue-on-error job still running doesn't hold them.
+    let not_gating: Vec<String> = plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.clone()).collect();
+    let mut released = false;
     std::thread::scope(|sc| -> Result<()> {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
         let mut started = vec![false; plan.len()];
@@ -1092,7 +1112,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         let log = log_file(logs, run, Some(&pj.id));
                         let attempt = note_m.lock().unwrap().jobs[i].attempt.unwrap_or(1);
                         let may_publish = job.git_ref == MAIN && main.as_deref().is_some_and(|m| m == job.sha || git::is_ancestor(repo, &job.sha, m).unwrap_or(false));
-                        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir };
+                        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
                         let outcome = match &profile.runner {
                             Some(_) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
                             None => execute(&ctx, pj, &log, &settings.sandbox, profile, timeout),
@@ -1173,6 +1193,15 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
             }
             done_rx.recv().ok();
             running -= 1;
+            if !released && held_dir(forge, &job.repo, &job.sha).exists() {
+                let n = note_m.lock().unwrap().clone();
+                if n.jobs.iter().filter(|j| !not_gating.contains(&j.job)).all(|j| j.status == "pass") {
+                    let mut gates = n;
+                    gates.status = "pass".into();
+                    release_held(forge, &job.repo, &repo, &gates);
+                    released = true;
+                }
+            }
         }
     })?;
     let mut note = note_m.into_inner().unwrap();
@@ -1595,6 +1624,10 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
             created: chrono::Utc::now().timestamp(),
         },
     )?;
+    // A job that doesn't gate waits behind the gating ones on its runner (Wicket, 2026-12-04).
+    if job.continue_on_error || ctx.scheduled {
+        crate::store::remote_set_low(&c, id)?;
+    }
     // On main, only the newest commit's runner job need run (Alex/Wicket, 2026-12-03): it holds
     // every commit before it. Older ones still waiting for a runner are skipped.
     if ctx.git_ref == MAIN {
@@ -1703,6 +1736,44 @@ fn concluded(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
         eprintln!("mf ci: {repo_name}@{}: run {} took {}'s outcome: {status}", &r.sha[..12], dep.run, &note.sha[..12]);
         concluded(forge, repo_name, repo, &dep);
     }
+}
+
+/// Scheduled workflows (`on: schedule`, Wicket 2026-12-04: the full suite nightly): every ten
+/// seconds each repo's main's crons are read, and one that matches this minute (UTC) queues one
+/// run of its workflows on main's head, once per minute however often it is looked at.
+pub fn spawn_scheduler(forge: Arc<Forge>) {
+    std::thread::spawn(move || loop {
+        if let Err(e) = fire_schedules(&forge, chrono::Utc::now()) {
+            eprintln!("mf ci: schedules: {e:#}");
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    });
+}
+
+/// Queues the runs the schedules on each repo's main name for `t`'s minute (see `spawn_scheduler`):
+/// how many it queued.
+pub fn fire_schedules(forge: &Forge, t: chrono::DateTime<chrono::Utc>) -> Result<usize> {
+    let minute = t.format("%Y-%m-%dT%H:%MZ").to_string();
+    let c = crate::store::open(&forge.root.dir)?;
+    let mut queued = 0;
+    for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
+        let Ok(repo) = forge.repo(&name) else { continue };
+        let Some(main) = git::resolve(&repo, MAIN)? else { continue };
+        let Ok(files) = workflow_files(&repo, &main) else { continue };
+        let mut fired: Vec<String> = vec![];
+        for (stem, cron) in workflow::schedules(&files) {
+            if !fired.contains(&stem) && workflow::cron_matches(&cron, t).unwrap_or(false) && crate::store::schedule_fire(&c, &name, &stem, &minute)? {
+                fired.push(stem);
+            }
+        }
+        if fired.is_empty() {
+            continue;
+        }
+        eprintln!("mf ci: {name}@{}: scheduled {} for {minute}", &main[..12], fired.join(", "));
+        crate::hooks::spool_job(&forge.root.dir, &Job { repo: name, git_ref: MAIN.into(), sha: main, pushed_by: "schedule".into(), on_behalf_of: None, scheduled: fired })?;
+        queued += 1;
+    }
+    Ok(queued)
 }
 
 /// Why a runner job of an older main commit didn't run: a newer one's runs it.
@@ -2030,10 +2101,11 @@ fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
                 git_ref: &note.git_ref,
                 main: main.as_deref(),
                 work: &work,
+                scheduled: false,
             };
             let log = Path::new(log);
             if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
-                let _ = writeln!(f, "microforge: publish: run {} passed, e2e and all: signing and publishing {}", note.run, p.package);
+                let _ = writeln!(f, "microforge: publish: run {}'s gating jobs all passed: signing and publishing {}", note.run, p.package);
             }
             if let Err(e) = publish_files(&ctx, job_id, &p, &held.join("files"), log) {
                 eprintln!("mf ci: {repo_name}@{}: publishing {}: {e:#}", &note.sha[..12], p.package);
@@ -2280,6 +2352,8 @@ struct JobCtx<'a> {
     main: Option<&'a str>,
     /// Where the job's working directory goes (MF_ROOT/work).
     work: &'a Path,
+    /// A scheduled run's job: runners take it after the gating ones.
+    scheduled: bool,
 }
 
 /// One job: a fresh checkout, the job's steps as a script outside it, run in

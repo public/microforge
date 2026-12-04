@@ -155,6 +155,9 @@ pub struct Job {
     /// The person an agent pushed for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<String>,
+    /// A scheduled run's workflows (`on: schedule`): it runs only those, on main's head.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled: Vec<String>,
 }
 
 /// Queue a CI job: a row in the server's database (mf-chb.1), so every process on the host
@@ -203,7 +206,7 @@ pub fn run_post_receive() -> Result<()> {
             println!("microforge: {refname} is ignored ({}): no CI", crate::repoconf::PATH);
             continue;
         }
-        let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone() };
+        let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone(), scheduled: vec![] };
         spool_job(&root, &job)?;
         println!("microforge: CI queued for {refname} at {}", &new[..12]);
     }

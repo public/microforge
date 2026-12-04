@@ -665,6 +665,7 @@ fn run(cli: Cli) -> Result<i32> {
                 None => eprintln!("mf serve: no [retention]: nothing is expired, so logs and packages grow"),
             }
             ci::spawn_worker(forge.clone(), ci.jobs);
+            ci::spawn_scheduler(forge.clone());
             merge_queue::spawn(forge.clone());
             let tls = match tls {
                 Some((tl, c, k)) => Some((tl, tls::config(&c, &k)?)),

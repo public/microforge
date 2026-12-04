@@ -1898,6 +1898,64 @@ fn a_signed_build_waits_for_the_whole_run_and_a_superseded_run_takes_the_newer_o
 }
 
 #[test]
+fn a_signed_build_waits_only_for_gating_jobs_and_a_schedule_runs_on_mains_head() {
+    // Wicket, 2026-12-04: a quick gate per commit, the full suite nightly. (a) a continue-on-error
+    // job doesn't hold the signed build; (b) a workflow on a schedule runs on main's head, not on
+    // pushes, joining the commit's verdict.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.host]\nrunner = true\nrepos = [\"nt\"]\nworkflows = [\"e2e\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.host.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    let key = root.join("release.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display()));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "nt"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/nt.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    std::fs::write(work.join(".mf/workflows/build.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    steps:\n      - run: mkdir -p dist && echo built > dist/w-x.tar.gz\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/w-x.tar.gz]\n      sign: [dist/w-x.tar.gz]\n").unwrap();
+    std::fs::write(work.join(".mf/workflows/e2e.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  full:\n    runs-on: host\n    continue-on-error: true\n    steps:\n      - run: echo full-suite\n").unwrap();
+    std::fs::write(work.join(".mf/workflows/nightly.yml"), "on:\n  schedule: [{cron: \"* * * * *\"}]\njobs:\n  check:\n    steps:\n      - run: echo nightly-ran\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/nt-1"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "workflows"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/nt-1"]));
+    assert!(mf(&s, &owner, &["-R", "nt", "ci", "wait", "agent/nt-1", "--timeout", "180"]).status.success());
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    let note = || json(&mf(&s, &owner, &["-R", "nt", "commit", &sha, "--json"]));
+    let job = |id: &str| note()["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned();
+    assert!(job("nightly/check").is_none(), "a branch's push doesn't run the schedule-only workflow");
+    ok(&mf(&s, &owner, &["-R", "nt", "merge", "agent/nt-1"]));
+    let wait_for = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !f() {
+            assert!(Instant::now() < deadline, "never: {what}: {}", note());
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    // (a) The build passed and the continue-on-error suite waits for a runner: the signed build is
+    // out already.
+    wait_for("the signed build published", 180, &|| mf(&s, &owner, &["-R", "nt", "package", "show", "w-main", &sha]).status.success());
+    assert_eq!(job("e2e/full").unwrap()["status"], "running", "the suite still waits for its runner");
+    assert!(job("nightly/check").is_none(), "main's push run doesn't run it either");
+    // The suite ends; the run concludes. (b) The schedule then runs on main's head (every minute
+    // here), keeping the run's results beside its own.
+    let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.host", "--repos", "nt", "--expires", "1d"])).trim().to_string();
+    ok(&Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap());
+    wait_for("main's run passed", 60, &|| note()["ci"]["status"] == "pass");
+    wait_for("the scheduled run", 150, &|| job("nightly/check").is_some_and(|j| j["status"] == "pass"));
+    let n = note();
+    assert_eq!(n["ci"]["status"], "pass", "{n}");
+    assert!(job("build/build").is_some_and(|j| j["status"] == "pass") && job("e2e/full").is_some_and(|j| j["status"] == "pass"), "the commit's own results kept: {n}");
+    let log = ok(&mf(&s, &owner, &["-R", "nt", "ci", "log", &n["ci"]["run"].to_string(), "--job", "nightly/check"]));
+    assert!(log.contains("nightly-ran"), "{log}");
+}
+
+#[test]
 fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     use base64::Engine;
     use ring::signature::{ED25519, UnparsedPublicKey};
