@@ -2,10 +2,15 @@
 //! branches stop fitting once one of them lands. As GitHub's queue does, each queued branch is
 //! tested as a stacked candidate: main, every branch ahead of it in the queue, and it, rebased
 //! on the server (the author stays as it was; microforge is the committer, Alex's call) and kept
-//! under refs/mf/queue/<id>. Up to IN_FLIGHT candidates per repo run CI at once. When the front
-//! candidate passes (its base is main by then), its branch moves to it and main fast-forwards; the
-//! next candidate's base is now main, so it needs no rebuild. A conflict or a failed run drops
-//! that branch with the reason, and the candidates behind it are rebuilt without it.
+//! under refs/mf/queue/<id>, up to BATCH entries per repo.
+//!
+//! Batched (mf-myo.1, Alex 2026-12-05: one CI run for N branches): only the top candidate of the
+//! stack runs CI, since it holds main and every branch below it. When it passes, so do they all:
+//! each branch in turn moves to its candidate and main fast-forwards through them. When it fails,
+//! the queue bisects: it runs the candidate halfway between the highest one known to pass (or
+//! main) and the lowest known to fail, until a failure sits directly on a pass; that branch's own
+//! change is to blame, so it alone is dropped with the reason, and the ones above it are rebuilt
+//! without it. A conflict drops a branch the same way.
 //!
 //! State: the `merge_queue` table in mf.db (mf-chb.1), one row per entry, worked by one thread;
 //! an older `<root>/merge-queue.json` is imported once.
@@ -232,7 +237,8 @@ fn rebase(repo: &Path, work: &Path, sha: &str, main: &str) -> Result<std::result
 }
 
 /// Candidates per repo whose CI runs at once (mf-grr.6).
-const IN_FLIGHT: usize = 4;
+/// Entries per repo stacked into one batch (mf-myo.1).
+const BATCH: usize = 8;
 
 /// Where an entry's candidate is kept, so its commit lives while it's tested.
 fn cand_ref(e: &Entry) -> String {
@@ -288,9 +294,15 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         Ok(n.filter(|n| n.sha == sha).map(|n| n.status))
     };
     let mut main = git::resolve(&repo, MAIN)?;
-    // 1. From the front: merge every candidate that passed on main, drop the ones that failed.
+    // 1. The batch as it stands: from the front, the entries whose candidates stack on main and
+    //    on each other, with what CI said of each.
+    let mut chain: Vec<(usize, String, Option<String>)> = vec![];
+    let mut below = main.clone();
     for &i in idx {
         let e = &mut q[i];
+        if !e.open() {
+            continue;
+        }
         let Some(head) = git::resolve(&repo, &e.git_ref)? else {
             drop_entry(&repo, e, "the branch is gone".into());
             continue;
@@ -303,40 +315,64 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                 continue;
             }
         }
-        let built_on_main = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == main;
-        let Some(cand) = e.sha.clone().filter(|_| built_on_main) else { break };
-        match ci_of(&cand)?.as_deref() {
-            Some("pass") => {
-                // The branch becomes its candidate, then main fast-forwards to it.
-                if cand != head {
-                    git::update_ref(&repo, &e.git_ref, &cand, &head, "mf merge queue: the tested candidate")?;
-                }
-                let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, expires: None, read_only: false, push: None, no_merge: false };
-                match forge.merge(&p, &e.repo, &e.git_ref) {
-                    Ok(_) => {
-                        set_ref(&repo, &cand_ref(e), None);
-                        e.state = "merged".into();
-                        e.why = format!("merged {}", &cand[..12]);
-                        main = Some(cand);
-                    }
-                    Err(x) => {
-                        drop_entry(&repo, e, format!("the merge was refused: {x:?}"));
-                        break;
-                    }
+        let stacked = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == below;
+        let Some(cand) = e.sha.clone().filter(|_| stacked) else { break };
+        chain.push((i, cand.clone(), ci_of(&cand)?));
+        below = Some(cand);
+    }
+    // 2. A pass covers everything below it (it holds them): merge the front up to the highest pass.
+    let passed = chain.iter().rposition(|(_, _, st)| st.as_deref() == Some("pass"));
+    let mut merged = 0;
+    if let Some(top) = passed {
+        let covering = forge.ci_note(&repo, &chain[top].1).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+        for (i, cand, st) in &chain[..=top] {
+            let e = &mut q[*i];
+            // Covered by the batch's passing run: the gate reads each commit's own note, so it
+            // gets one saying which run passed with it in.
+            if st.as_deref() != Some("pass") {
+                if let Some(n) = &covering {
+                    let mut own = n.clone();
+                    own.sha = cand.clone();
+                    own.git_ref = e.git_ref.clone();
+                    own.summary = Some(format!("passed with its batch: run {} tested {}, which holds it", n.run, &chain[top].1[..12]));
+                    forge.write_ci_note(&repo, &own).map_err(|x| anyhow::anyhow!("{x:?}"))?;
                 }
             }
-            Some("fail") | Some("error") => drop_entry(&repo, e, format!("CI didn't pass for its candidate {}", &cand[..12])),
-            _ => break,
+            let head = git::resolve(&repo, &e.git_ref)?.unwrap_or_default();
+            if *cand != head {
+                git::update_ref(&repo, &e.git_ref, cand, &head, "mf merge queue: the tested candidate")?;
+            }
+            let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, expires: None, read_only: false, push: None, no_merge: false };
+            match forge.merge(&p, &e.repo, &e.git_ref) {
+                Ok(_) => {
+                    set_ref(&repo, &cand_ref(e), None);
+                    e.state = "merged".into();
+                    e.why = format!("merged {}", &cand[..12]);
+                    main = Some(cand.clone());
+                    merged += 1;
+                }
+                Err(x) => {
+                    drop_entry(&repo, e, format!("the merge was refused: {x:?}"));
+                    break;
+                }
+            }
         }
     }
-    // 2. The open entries' candidates, each on main and everything ahead of it: kept while they
-    //    still stand on that, built (and their CI queued) where they don't, up to IN_FLIGHT.
+    // 3. A failure directly on a pass (or on main) is that branch's own: drop it alone. The ones
+    //    above it are rebuilt without it below.
+    let rest = &chain[merged.min(chain.len())..];
+    if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error"))) {
+        if f == 0 {
+            let (i, cand, _) = &rest[0];
+            drop_entry(&repo, &mut q[*i], format!("CI didn't pass for its candidate {}", &cand[..12]));
+        }
+    }
+    // 4. The open entries' candidates, stacked on main and each other: kept while they still
+    //    stand on that, rebuilt where they don't (no CI yet: step 5 decides which run).
     let mut base = main.clone();
     let mut ahead = 0usize;
-    // Whether every candidate ahead passed: only then is a failure this branch's own. Otherwise it
-    // may be the one ahead's, which is dropped first, and this candidate is rebuilt without it.
-    let mut ahead_passed = true;
-    let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(IN_FLIGHT).collect();
+    let mut stack: Vec<usize> = vec![];
+    let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(BATCH).collect();
     for i in open {
         let e = &mut q[i];
         let Some(head) = git::resolve(&repo, &e.git_ref)? else {
@@ -344,53 +380,61 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             continue;
         };
         let kept = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base == base && e.sha.is_some();
-        if kept {
-            let cand = e.sha.clone().unwrap();
-            match ci_of(&cand)?.as_deref() {
-                Some("fail") | Some("error") if ahead_passed => {
-                    drop_entry(&repo, e, format!("CI didn't pass for its candidate {}", &cand[..12]));
-                    continue;
-                }
-                Some("fail") | Some("error") => {
-                    e.why = format!("{} didn't pass, maybe for a branch ahead of it: waiting on those", &cand[..12]);
-                    ahead_passed = false;
-                }
-                Some("pass") => e.why = format!("{} passed; waiting for the {} ahead of it to merge", &cand[..12], ahead),
-                _ => ahead_passed = false,
-            }
-            base = Some(cand);
-            ahead += 1;
-            continue;
+        if !kept {
+            let cand = match &base {
+                None => head.clone(),
+                Some(b) if git::is_ancestor(&repo, b, &head)? => head.clone(),
+                Some(b) => match rebase(&repo, &forge.root.work_dir(), &head, b)? {
+                    Ok(new) => new,
+                    Err(files) => {
+                        let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
+                        drop_entry(&repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
+                        continue;
+                    }
+                },
+            };
+            set_ref(&repo, &cand_ref(e), Some(&cand));
+            e.state = "rebased".into();
+            e.head = Some(head.clone());
+            e.base = base.clone();
+            e.sha = Some(cand);
         }
-        let cand = match &base {
-            None => head.clone(),
-            Some(b) if git::is_ancestor(&repo, b, &head)? => head.clone(),
-            Some(b) => match rebase(&repo, &forge.root.work_dir(), &head, b)? {
-                Ok(new) => new,
-                Err(files) => {
-                    let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
-                    drop_entry(&repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
-                    continue;
-                }
-            },
-        };
-        set_ref(&repo, &cand_ref(e), Some(&cand));
-        if ci_of(&cand)?.is_none() {
-            let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![] };
-            crate::hooks::spool_job(&forge.root.dir, &job)?;
-        }
-        e.state = "rebased".into();
-        e.head = Some(head.clone());
-        e.base = base.clone();
-        e.sha = Some(cand.clone());
-        ahead_passed = false;
-        e.why = match &base {
-            Some(b) if ahead > 0 => format!("testing {} on main and the {ahead} branch(es) ahead of it ({})", &cand[..12], &b[..12]),
-            Some(b) => format!("testing {} on main {}", &cand[..12], &b[..12]),
-            None => format!("testing {}", &cand[..12]),
-        };
-        base = Some(cand);
+        base = e.sha.clone();
         ahead += 1;
+        stack.push(i);
+    }
+    // 5. Which candidate runs CI: the top of the stack; after a failure, halfway between the
+    //    highest known pass (or main) and the lowest known failure, until they meet (step 3).
+    let st: Vec<Option<String>> = stack.iter().map(|&i| ci_of(q[i].sha.as_deref().unwrap_or_default())).collect::<Result<_>>()?;
+    let lo = st.iter().rposition(|s| s.as_deref() == Some("pass")).map_or(0, |p| p + 1);
+    let fail = st.iter().enumerate().skip(lo).find(|(_, s)| matches!(s.as_deref(), Some("fail") | Some("error"))).map(|(k, _)| k);
+    let run = match fail {
+        // The unproven ones are lo..f: test their middle.
+        Some(f) if f > lo => Some(lo + (f - lo - 1) / 2),
+        Some(_) => None, // the failure sits on a pass: step 3 drops it next time round
+        None => stack.len().checked_sub(1),
+    };
+    for (k, &i) in stack.iter().enumerate() {
+        let n = stack.len();
+        let e = &mut q[i];
+        let cand = e.sha.clone().unwrap_or_default();
+        let on = match (&e.base, k) {
+            (Some(b), k) if k > 0 => format!(" on main and the {k} branch(es) ahead of it ({})", &b[..12]),
+            (Some(b), _) => format!(" on main {}", &b[..12]),
+            _ => String::new(),
+        };
+        e.why = match st[k].as_deref() {
+            Some("pass") => format!("{} passed; merging with the batch", &cand[..12]),
+            Some("fail") | Some("error") => format!("{} didn't pass, with the {k} branch(es) ahead of it: finding which one", &cand[..12]),
+            Some(_) => format!("testing {}{on}", &cand[..12]),
+            None if Some(k) == run => {
+                let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![] };
+                crate::hooks::spool_job(&forge.root.dir, &job)?;
+                if k + 1 == n { format!("testing {}{on}, for the batch of {n}", &cand[..12]) } else { format!("testing {}{on}, to find which branch failed the batch", &cand[..12]) }
+            }
+            None if run.is_some_and(|r| k < r) => format!("{} waits for the test of the batch above it", &cand[..12]),
+            None => format!("{} is in the batch; its test runs for all of them", &cand[..12]),
+        };
     }
     Ok(())
 }

@@ -2749,6 +2749,10 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
     assert!(files.lines().any(|f| f == "a") && files.lines().any(|f| f == "b"), "{files}\n{}", rows());
     let shared = String::from_utf8(git(&work, &["show", "origin/main:shared"]).stdout).unwrap();
     assert_eq!(shared, "c's change\n", "c landed; d, which conflicts with it, didn't");
+    // mf-myo.1: one CI run for the batch; the ones below its top merged on that run's pass.
+    let below = ok(&git(&work, &["rev-parse", "origin/main~1"])).trim().to_string();
+    let n = json(&a(&["commit", &below, "--json"]));
+    assert!(n["ci"]["summary"].as_str().is_some_and(|s| s.contains("passed with its batch")), "{n}");
     // Rebased commits keep their author; microforge commits them.
     let who = String::from_utf8(git(&work, &["log", "-3", "--format=%an|%cn|%s", "origin/main"]).stdout).unwrap();
     assert!(who.lines().all(|l| l.starts_with("Ada Author|")), "{who}");
