@@ -14,6 +14,18 @@ dolt=${1:-$HOME/.local/bin/dolt}
 bd=${2:-$(command -v bd)}
 install -m 0755 "$dolt" "$here/program/dolt"
 install -m 0755 "$bd" "$here/program/bd"
+# With B9S_SRC=<a git checkout of github.com/vanderheijden86/b9s>, the web UI b9s (Alex,
+# 2026-12-05, in place of Scotty): tag v1.3.6 with b9s.patch (TLS to Dolt with a given CA, which
+# stock b9s can't do), built static from its vendored modules into program/b9s. Needs Go 1.25 on
+# PATH (GOTOOLCHAIN=local).
+if [ -n "${B9S_SRC:-}" ]; then
+  w=$(mktemp -d "${TMPDIR:-$HOME/.cache/tmp}/b9s.XXXXXX")
+  git -C "$B9S_SRC" archive v1.3.6 | tar -x -C "$w"
+  (cd "$w" && git apply "$here/b9s.patch" \
+    && CGO_ENABLED=0 GOFLAGS=-mod=vendor GOTOOLCHAIN=local go build -trimpath -ldflags "-s -w" -o "$here/program/b9s" ./cmd/b9s)
+  rm -rf "$w"
+  echo "b9s: $("$here/program/b9s" --version | head -1) in program/b9s"
+fi
 if [ -n "${SCOTTY_SRC:-}" ]; then
   w=$(mktemp -d "${TMPDIR:-$HOME/.cache/tmp}/scotty.XXXXXX")
   trap 'rm -rf "$w"' EXIT

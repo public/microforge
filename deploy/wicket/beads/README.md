@@ -77,6 +77,14 @@ The sync token (mf-beads-sync) expires: renew it before then (`mf token add --ag
 
 ## The web UI (mf-ufy.2)
 
+b9s web (github.com/vanderheijden86/b9s) replaces Scotty (Alex, 2026-12-05: "I hate Scotty"):
+`--b9s <owner email>` in beads.yaml's command runs it on port 3000, under the same public name and
+the same edge login. It reads every database over TLS from dolt (b9s.patch adds that; stock b9s
+has no TLS) and writes through bd, one project per `--db` (`--projects-root` .bd). Behind the
+edge it trusts X-Auth-Request-Email, which oauth2-proxy sets and the edge strips from clients, and
+serves only the owner. Build: `B9S_SRC=<checkout> deploy/wicket/beads/build.sh` (Go 1.25). Scotty's
+files stay; dropping `--b9s` brings it back.
+
 Bead Me Up, Scotty runs in the same box (`--scotty <host name>` in beads.yaml's command): bd
 reaches dolt on 127.0.0.1 with the password the box already has, each `--db` is a project, and its
 settings stay on the kept volume (`/volumes/beads/.scotty`) with usage statistics off. Alex,

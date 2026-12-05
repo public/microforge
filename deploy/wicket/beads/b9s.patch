@@ -1,0 +1,72 @@
+From c9049247acf5d9c812690c95ab9302af870ed5d1 Mon Sep 17 00:00:00 2001
+From: Alex Stapleton <alexs@prol.etari.at>
+Date: Sat, 5 Dec 2026 13:29:57 +0000
+Subject: [PATCH] datasource: TLS to a Dolt server with the CAs in
+ B9S_DOLT_TLS_CA
+
+---
+ internal/datasource/catalog.go | 37 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/internal/datasource/catalog.go b/internal/datasource/catalog.go
+index 11f85d4..d7684eb 100644
+--- a/internal/datasource/catalog.go
++++ b/internal/datasource/catalog.go
+@@ -2,6 +2,8 @@ package datasource
+ 
+ import (
+ 	"context"
++	"crypto/tls"
++	"crypto/x509"
+ 	"database/sql"
+ 	"database/sql/driver"
+ 	"errors"
+@@ -198,6 +200,9 @@ func doltConnectionConfig(source DataSource, database string) (*mysql.Config, er
+ 	if cfg.Passwd != "" && !isTrustedDoltEndpoint(cfg.Addr) {
+ 		return nil, fmt.Errorf("refusing to send BEADS_DOLT_PASSWORD to untrusted Dolt endpoint %q; add the exact host:port to %s", cfg.Addr, trustedDoltEndpointsEnv)
+ 	}
++	if err := doltTLS(cfg); err != nil {
++		return nil, err
++	}
+ 	cfg.DBName = database
+ 	cfg.ParseTime = true
+ 	cfg.Timeout = 5 * time.Second
+@@ -277,3 +282,35 @@ func ListProjectDatabases(source DataSource) ([]string, error) {
+ 	}
+ 	return databases, nil
+ }
++
++// doltTLSCAEnv names a PEM file of CA certificates. When it is set, every Dolt
++// connection uses TLS, verifies the server's certificate against those CAs and
++// its host name against the address dialled; for a server that requires TLS
++// (dolt's require_secure_transport), as bd does with dolt_server_tls.
++const doltTLSCAEnv = "B9S_DOLT_TLS_CA"
++
++func doltTLS(cfg *mysql.Config) error {
++	caFile := os.Getenv(doltTLSCAEnv)
++	if caFile == "" {
++		return nil
++	}
++	pem, err := os.ReadFile(caFile)
++	if err != nil {
++		return fmt.Errorf("%s: %w", doltTLSCAEnv, err)
++	}
++	pool := x509.NewCertPool()
++	if !pool.AppendCertsFromPEM(pem) {
++		return fmt.Errorf("%s: no certificates in %s", doltTLSCAEnv, caFile)
++	}
++	host, _, err := net.SplitHostPort(cfg.Addr)
++	if err != nil {
++		return fmt.Errorf("dolt address %q: %w", cfg.Addr, err)
++	}
++	// Registered by name: callers pass cfg.FormatDSN() on, which carries a name, not a config.
++	name := "b9s-dolt-" + host
++	if err := mysql.RegisterTLSConfig(name, &tls.Config{RootCAs: pool, ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
++		return fmt.Errorf("%s: %w", doltTLSCAEnv, err)
++	}
++	cfg.TLSConfig = name
++	return nil
++}
+-- 
+2.53.0
+

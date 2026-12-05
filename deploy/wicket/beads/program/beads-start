@@ -43,6 +43,7 @@ pw=$(cat /run/secrets/beads-dolt-password)
 public=no
 require_tls=no
 scotty_host=
+b9s_owner=
 dbs=
 serves=
 front=
@@ -52,6 +53,7 @@ while [ $# -gt 0 ]; do
     --public) public=yes ;;
     --require-tls) require_tls=yes ;;
     --db) shift; case "${1:-}" in ''|*[!a-z0-9._-]*) echo "beads-start: --db needs a repo name" >&2; exit 2 ;; esac; dbs="$dbs $1" ;;
+    --b9s) shift; case "${1:-}" in *@*.*) b9s_owner=$1 ;; *) echo "beads-start: --b9s needs the owner's email (the login's X-Auth-Request-Email)" >&2; exit 2 ;; esac ;;
     --scotty) shift; case "${1:-}" in ''|*[!a-z0-9.-]*) echo "beads-start: --scotty needs the host name it is served at" >&2; exit 2 ;; esac; scotty_host=$1 ;;
     --serve) shift; case "${1:-}" in [a-z0-9]*=[1-9]*) ;; *) echo "beads-start: --serve needs <db>=<port>" >&2; exit 2 ;; esac
       case "${1#*=}" in *[!0-9]*) echo "beads-start: --serve needs <db>=<port>" >&2; exit 2 ;; esac; serves="$serves $1" ;;
@@ -174,8 +176,25 @@ if [ -n "$front" ]; then
     echo "beads-start: --front, but no TLS, no beads-http-tokens secret, no beads-front.js or no --serve: not started" >&2
   fi
 fi
-# The web UI (mf-ufy.2), once bd's project directories exist.
-if [ -n "$scotty_host" ]; then
+# The web UI (mf-ufy.2), once bd's project directories exist. With --b9s <owner email>, b9s web
+# (Alex, 2026-12-05, in place of Scotty) on port 3000: every --db's bd directory a project, read
+# over TLS from dolt and written through bd. The edge's login (Pocket ID) sets
+# X-Auth-Request-Email, and b9s serves only requests whose header names the owner; Scotty's
+# files stay, so dropping --b9s brings Scotty back. Either way it is the public name scotty.
+web_cmd=
+if [ -n "$b9s_owner" ] && [ -x /workspace/b9s ] && [ -x "$bd" ]; then
+  first=; for db in $dbs; do first=${first:-$db}; done
+  mkdir -p "$D/.b9s"
+  (cd "$D/.bd/$first" && PATH="$(dirname "$bd"):$PATH" XDG_CONFIG_HOME="$D/.b9s" BEADS_DOLT_PASSWORD="$pw" \
+    B9S_DOLT_TLS_CA="$([ "$tls" = yes ] && echo /workspace/tls-ca.pem)" DO_NOT_TRACK=1 \
+    exec /workspace/b9s web --listen 0.0.0.0:3000 --trust-header X-Auth-Request-Email --owner "$b9s_owner" \
+      --projects-root "$D/.bd" 2>&1 | sed -u "s/^/beads-start: b9s: /" >&2) &
+  for i in $(seq 60); do (exec 3<>/dev/tcp/127.0.0.1/3000) 2>/dev/null && break; sleep 1; done
+  web_cmd=b9s
+elif [ -n "$b9s_owner" ]; then
+  echo "beads-start: --b9s, but no /workspace/b9s or bd: build.sh builds them (B9S_SRC); Scotty instead" >&2
+fi
+if [ -n "$scotty_host" ] && [ -z "$web_cmd" ]; then
   if [ -f /workspace/scotty/server.js ] && [ -x "$bd" ]; then
     export XDG_CONFIG_HOME=$D/.scotty
     mkdir -p "$XDG_CONFIG_HOME/bead-me-up-scotty"
@@ -190,11 +209,15 @@ if [ -n "$scotty_host" ]; then
     for db in $dbs; do
       echo "beads-start: scotty project $db: $(curl -sS -H 'content-type: application/json' --data "{\"path\":\"$D/.bd/$db\"}" http://127.0.0.1:3000/api/projects 2>&1 | head -c 200)" >&2
     done
-    echo "beads-start: expose 3000: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"expose","arguments":{"port":3000}}}')" >&2
-    echo "beads-start: public name scotty: $(call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"request_name\",\"arguments\":{\"kind\":\"public\",\"name\":\"scotty\",\"port\":3000,\"scope\":\"standing\",\"service\":\"http\",\"reason\":\"Beads web UI, served by the edge at $scotty_host behind its login\"}}}")" >&2
+    web_cmd=scotty
   else
     echo "beads-start: --scotty, but no /workspace/scotty/server.js or bd: build.sh builds them" >&2
   fi
+fi
+if [ -n "$web_cmd" ]; then
+  echo "beads-start: web UI: $web_cmd on 3000" >&2
+  echo "beads-start: expose 3000: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"expose","arguments":{"port":3000}}}')" >&2
+  echo "beads-start: public name scotty: $(call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"request_name\",\"arguments\":{\"kind\":\"public\",\"name\":\"scotty\",\"port\":3000,\"scope\":\"standing\",\"service\":\"http\",\"reason\":\"Beads web UI, served by the edge at $scotty_host behind its login\"}}}")" >&2
 fi
 # Merge what reached mf, then back to mf, every 10 minutes while the server runs; inside the
 # server (its procedures), as it holds the database. Then reclaim stale claims.
