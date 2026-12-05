@@ -490,6 +490,9 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     }
 }
 
+/// How long wicket keeps a CI child's run files once it ends.
+const CHILD_FILES_RETENTION: &str = "1h";
+
 fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant) -> Result<Try> {
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
@@ -500,6 +503,10 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         // Wherever the scheduler finds room among the nodes the manifest lets mf's children use
         // (mf-7b2.25): without a children placement there, that's mf's own node set, as before.
         "placement": { "any": true },
+        // A job box leaves ~5 GB of run files on its node; its log and results are in mf once it
+        // ends, so wicket deletes them after an hour, not the installation's default (it filled
+        // ovh's disk: Wicket, 2026-12-05). wicket raises it to its floor if that is longer.
+        "files_retention": CHILD_FILES_RETENTION,
     });
     if !child.reach.is_empty() {
         args["zone"]["reach"] = child.reach.iter().map(|h| json!({ "host": h, "methods": ["GET", "HEAD"] })).collect();
@@ -593,6 +600,7 @@ mod tests {
                         assert_eq!(&cmd[..3], ["bash", "-c", BOOT]);
                         assert!(v["params"]["arguments"]["zone"].get("reach").is_none(), "a job's zone has no reach");
                         assert_eq!(v["params"]["arguments"]["placement"], json!({ "any": true }), "a job's box goes wherever there's room (mf-7b2.25)");
+                        assert_eq!(v["params"]["arguments"]["files_retention"], "1h", "a job's run files go an hour after it ends");
                         let mut args = cmd[3..].to_vec();
                         args[4] = dir.display().to_string();
                         let mut boot = BOOT.to_string();
