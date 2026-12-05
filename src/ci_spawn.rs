@@ -534,7 +534,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
         // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
         let deadline = Instant::now() + timeout + GRACE;
-        match try_child(r, feed, child, secret, log, timeout, deadline)? {
+        match try_child(r, feed, child, secret, log, timeout, deadline, &mut waiting)? {
             Try::Ended(e) => return Ok(e),
             Try::NoRoom(why) => {
                 if since.elapsed() + NO_ROOM_RETRY >= ROOM_WAIT_MAX {
@@ -556,7 +556,10 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
 /// How long wicket keeps a CI child's run files once it ends.
 const CHILD_FILES_RETENTION: &str = "1h";
 
-fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant) -> Result<Try> {
+/// `waiting`: the job's place in the room queue, given up once its box has fetched its job: the
+/// room is its then, and the next job of its size may ask (held to the job's end, it let one job
+/// of a size run at a time, 2026-12-05).
+fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>) -> Result<Try> {
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
         "name": child.name,
@@ -590,6 +593,9 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     let start_by = Instant::now() + r.start_timeout;
     let mut ended_at: Option<(Instant, String)> = None;
     loop {
+        if waiting.is_some() && feed.fetched(secret) {
+            *waiting = None;
+        }
         if let Some(c) = feed.exit(secret) {
             return Ok(Try::Ended(Ended::Exited(c)));
         }
@@ -937,6 +943,37 @@ mod tests {
         drop(second);
         drop(other);
         assert!(!RoomTicket::anyone_waiting(&big) && !RoomTicket::anyone_waiting(&small));
+    }
+
+    #[test]
+    fn a_job_gives_up_its_place_in_the_room_queue_once_its_box_has_its_job() {
+        // 2026-12-05: held to the job's end, the place let one job of a size run at a time while
+        // the rest of its size waited behind it, nodes idle.
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("sleep 4; exit 0");
+        let childdir = tempfile::tempdir().unwrap();
+        let (gw, _) = mock_gateway(feed.port, childdir.path().to_path_buf(), true);
+        let logdir = tempfile::tempdir().unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        // A size of its own: the room queue is shared by tests running at once.
+        let c = Child { name: "mf-ci-test", image: None, memory: "555m", cpus: 5, reach: &[] };
+        feed.offer_to_children(&r.gateway).unwrap();
+        // An older job of its size waits for room, so this one queues behind it.
+        let older = RoomTicket::new(&c);
+        let ended = std::thread::scope(|sc| {
+            let job = sc.spawn(|| run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(30), None, None).unwrap());
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(childdir.path().read_dir().unwrap().next().is_none(), "it waited behind the older job");
+            drop(older);
+            let t0 = Instant::now();
+            while RoomTicket::anyone_waiting(&c) {
+                assert!(t0.elapsed() < Duration::from_secs(3), "its place was kept while its job ran");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!job.is_finished(), "the place went while the job still ran, not at its end");
+            job.join().unwrap()
+        });
+        assert_eq!(ended, Ended::Exited(0));
     }
 
     #[test]
