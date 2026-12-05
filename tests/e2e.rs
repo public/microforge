@@ -979,10 +979,8 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
         post(&format!("/api/approvals/{id}/finish"), body).unwrap();
         o["action"].as_str().unwrap().to_string()
     };
-    ok(&mf(&s, &owner, &["repo", "create", "hp"]));
-    let hp = tmp.path().join("hp");
-    let remote = format!("{}/git/hp.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
-    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&hp).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    // In pg, whose agent/mf-14-page (a workflow, its CI passed) is main's first merge.
+    let hp = work.clone();
     let land = |branch: &str, files: &[(&str, &str)]| {
         ok(&git(&hp, &["checkout", "-q", "-B", branch]));
         for (p, body) in files {
@@ -993,12 +991,14 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
         ok(&git(&hp, &["add", "-A"]));
         ok(&git(&hp, &["commit", "-q", "-m", branch]));
         ok(&git(&hp, &["push", "-q", "origin", branch]));
-        let ci = json(&mf(&s, &owner, &["-R", "hp", "ci", "wait", branch, "--timeout", "60", "--json"]));
+        let ci = json(&mf(&s, &owner, &["-R", "pg", "ci", "wait", branch, "--timeout", "60", "--json"]));
         assert_eq!(ci["ci"]["status"], "pass", "{ci}");
-        mf(&s, &owner, &["-R", "hp", "merge", branch])
+        mf(&s, &owner, &["-R", "pg", "merge", branch])
     };
-    // No policy yet: an ordinary merge goes through.
-    ok(&land("agent/mf-16-ci", &[(".mf/workflows/ci.yml", "jobs:\n  ci:\n    steps:\n      - run: 'true'\n")]));
+    // No policy yet: an ordinary merge goes through (once the page's rerun above is done).
+    let ci = json(&mf(&s, &owner, &["-R", "pg", "ci", "wait", "agent/mf-14-page", "--timeout", "180", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    ok(&mf(&s, &owner, &["-R", "pg", "merge", "agent/mf-14-page"]));
     // The policy itself is human-only from the start.
     // A held merge says which paths and links its approval; the id is the link's last part.
     let held = |r: &Output| -> (String, String) {
@@ -1011,7 +1011,7 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let (t, id) = held(&land("agent/mf-16-policy", &[(".mf/policy.toml", "human_only = [\".mf/workflows/**\"]\n")]));
     assert!(t.contains("human-only paths (.mf/policy.toml)"), "{t}");
     // Asked again, the same approval (no second one); approved, the merge goes through.
-    let (_, id2) = held(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-policy"]));
+    let (_, id2) = held(&mf(&s, &owner, &["-R", "pg", "merge", "agent/mf-16-policy"]));
     assert_eq!(id2, id);
     // The dashboard (mf-ys9.2) lists it for alex while it waits, with each repo's main. Signed
     // in again (the cookie above was signed out), with a fresh challenge.
@@ -1030,19 +1030,16 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert_eq!(n["user"], "alex", "{n}");
     let waiting = n["approvals"].as_array().unwrap();
     assert!(waiting.iter().any(|a| a["id"] == id.as_str() && a["action"].as_str().unwrap().contains(".mf/policy.toml") && a["url"] == format!("/ui/approve/{id}").as_str()), "{n}");
-    assert!(n["mains"].as_array().unwrap().iter().any(|m| m["repo"] == "hp"), "{n}");
+    assert!(n["mains"].as_array().unwrap().iter().any(|m| m["repo"] == "pg"), "{n}");
     let page = agent.get(&format!("{}/ui/needs", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(page.contains("/api/needs") && !page.contains("/api/queue") && page.contains("textContent"), "drawn from /api/needs alone, as text");
     let queue = agent.get(&format!("{}/ui/queue", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(queue.contains("/api/queue") && queue.contains("/api/ci/drain") && queue.contains("textContent"), "the queue page, from the API, as text");
     let action = approve(&id, 10);
     assert!(!needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == id.as_str()), "approved, it no longer waits");
-    assert!(action.contains("into main of hp") && action.contains(".mf/policy.toml"), "{action}");
-    ok(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-policy"]));
-    // Now a workflow change waits, and a change elsewhere doesn't.
-    ok(&git(&hp, &["fetch", "-q", "origin", "main"]));
-    ok(&git(&hp, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]));
-    ok(&land("agent/mf-16-readme", &[("README", "hi\n")]));
+    assert!(action.contains("into main of pg") && action.contains(".mf/policy.toml"), "{action}");
+    ok(&mf(&s, &owner, &["-R", "pg", "merge", "agent/mf-16-policy"]));
+    // Now a workflow change waits (and a change elsewhere doesn't: agent/mf-1ta-notes below).
     ok(&git(&hp, &["fetch", "-q", "origin", "main"]));
     ok(&git(&hp, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]));
     let (t, other) = held(&land("agent/mf-16-wf", &[(".mf/workflows/ci.yml", "jobs:\n  ci:\n    steps:\n      - run: echo changed\n")]));
@@ -1050,7 +1047,7 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     // Its own approval, not the policy merge's.
     assert_ne!(other, id);
     approve(&other, 11);
-    ok(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-16-wf"]));
+    ok(&mf(&s, &owner, &["-R", "pg", "merge", "agent/mf-16-wf"]));
     // mf-1ta: rebased onto a newer main (as the merge queue does) over a commit that doesn't touch
     // them, the same human-only change keeps its approval: no second one.
     let to_main = || {
@@ -1067,9 +1064,9 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     ok(&git(&hp, &["fetch", "-q", "origin", "main"]));
     ok(&git(&hp, &["rebase", "-q", "FETCH_HEAD"]));
     ok(&git(&hp, &["push", "-q", "-f", "origin", "agent/mf-1ta-wf"]));
-    let ci = json(&mf(&s, &owner, &["-R", "hp", "ci", "wait", "agent/mf-1ta-wf", "--timeout", "60", "--json"]));
+    let ci = json(&mf(&s, &owner, &["-R", "pg", "ci", "wait", "agent/mf-1ta-wf", "--timeout", "60", "--json"]));
     assert_eq!(ci["ci"]["status"], "pass", "{ci}");
-    ok(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-1ta-wf"]));
+    ok(&mf(&s, &owner, &["-R", "pg", "merge", "agent/mf-1ta-wf"]));
     // Another human-only change on the same branch is another approval.
     to_main();
     let (_, fourth) = held(&land("agent/mf-1ta-wf2", &[(".mf/workflows/ci.yml", &wf("fourth"))]));
@@ -1077,9 +1074,9 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     std::fs::write(hp.join(".mf/workflows/ci.yml"), wf("fifth")).unwrap();
     ok(&git(&hp, &["commit", "-q", "-am", "fifth"]));
     ok(&git(&hp, &["push", "-q", "origin", "agent/mf-1ta-wf2"]));
-    let ci = json(&mf(&s, &owner, &["-R", "hp", "ci", "wait", "agent/mf-1ta-wf2", "--timeout", "60", "--json"]));
+    let ci = json(&mf(&s, &owner, &["-R", "pg", "ci", "wait", "agent/mf-1ta-wf2", "--timeout", "60", "--json"]));
     assert_eq!(ci["ci"]["status"], "pass", "{ci}");
-    let (_, fifth) = held(&mf(&s, &owner, &["-R", "hp", "merge", "agent/mf-1ta-wf2"]));
+    let (_, fifth) = held(&mf(&s, &owner, &["-R", "pg", "merge", "agent/mf-1ta-wf2"]));
     assert_ne!(fifth, fourth, "a changed human-only file asks again");
     // The dashboard (mf-ys9.2) shows that ask while it stands, and not once its branch moves on.
     assert!(needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == fifth.as_str()));
@@ -1838,14 +1835,21 @@ fn merge_by_issue_or_epic_merges_a_stack_in_order_and_stops_where_one_cant() {
         std::fs::write(work.join(file), branch).unwrap();
         ok(&git(&work, &["add", "-A"]));
         ok(&git(&work, &["commit", "-q", "-m", branch]));
-        ok(&git(&work, &["push", "-q", "origin", branch]));
-        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+    };
+    // The branches pushed at once, then each one's CI waited for.
+    let push = |branches: &[&str]| {
+        ok(&git(&work, &[&["push", "-q", "origin"], branches].concat()));
+        for b in branches {
+            let _ = a(&["ci", "wait", b, "--timeout", "180"]);
+        }
     };
     commit("agent/mf-60-base", None, "base");
+    push(&["agent/mf-60-base"]);
     ok(&a(&["merge", "agent/mf-60-base"]));
     // A stack under epic mf-61: .2 on top of .1, each with its own CI.
     commit("agent/mf-61.1-first", Some("agent/mf-60-base"), "one");
     commit("agent/mf-61.2-second", Some("agent/mf-61.1-first"), "two");
+    push(&["agent/mf-61.1-first", "agent/mf-61.2-second"]);
     // By epic: both, the ancestor first, each a fast-forward.
     let o = a(&["merge", "mf-61"]);
     let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
@@ -1855,6 +1859,7 @@ fn merge_by_issue_or_epic_merges_a_stack_in_order_and_stops_where_one_cant() {
     commit("agent/mf-62-a", Some("agent/mf-61.2-second"), "a");
     commit("agent/mf-62-b", Some("agent/mf-61.2-second"), "b");
     commit("agent/mf-62-c", Some("agent/mf-61.2-second"), "c");
+    push(&["agent/mf-62-a", "agent/mf-62-b", "agent/mf-62-c"]);
     let o = a(&["merge", "mf-62"]);
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     assert!(!o.status.success(), "{err}");
@@ -2310,34 +2315,47 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
         ok(&git(&work, &["push", "-q", "origin", &format!("agent/mf-{n}-x")]));
         assert!(mf(&s, &owner, &["-R", "mn", "ci", "wait", &format!("agent/mf-{n}-x"), "--timeout", "180"]).status.success());
         ok(&mf(&s, &owner, &["-R", "mn", "merge", &format!("agent/mf-{n}-x")]));
-        let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            let n = json(&mf(&s, &owner, &["-R", "mn", "commit", &sha, "--json"]));
-            if n["ci"]["ref"] == "refs/heads/main" && matches!(n["ci"]["status"].as_str(), Some("pass" | "fail" | "error")) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "main's run never ended: {n}");
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        std::thread::sleep(Duration::from_secs(2));
-        sha
+        ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string()
     };
     let comments = |id: &str| calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == &format!("/v0/beads/issues/{id}/comments")).count();
     let creates = || calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == "/v0/beads/issues").count();
+    // Filing comes after main's run, off its path; each filing ends with its comment.
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !f() {
+            assert!(Instant::now() < deadline, "never: {what}: {:?}", calls.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
     // Not opted in: a failing main files nothing.
-    land(0, &[]);
+    let sha = land(0, &[]);
+    // Main's run ends before the next merge opts in (filing reads main's config when it ends).
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let n = json(&mf(&s, &owner, &["-R", "mn", "commit", &sha, "--json"]));
+        if n["ci"]["ref"] == "refs/heads/main" && matches!(n["ci"]["status"].as_str(), Some("pass" | "fail" | "error")) {
+            assert_eq!(n["ci"]["status"], "fail", "{n}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "main's run never ended: {n}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // (A filing that came late would also show as one create too many, or a comment too many on
+    // is-1, after the next step.)
     assert_eq!(creates(), 0, "off unless main's .mf/config.toml says so");
     // Opted in (on main): the next failure files a bug, and the one after only comments on it.
     land(1, &[(".mf/config.toml", "file_main_failures = true\n")]);
+    until("the bug filed and commented on", &|| comments("is-1") >= 1);
     assert_eq!(creates(), 1, "{:?}", calls.lock().unwrap());
     let made = calls.lock().unwrap().iter().find(|(m, p, _)| m == "POST" && p == "/v0/beads/issues").unwrap().2.clone();
     assert_eq!((made["external_ref"].as_str(), made["issue_type"].as_str()), (Some("ci:main/suite"), Some("bug")), "{made}");
     assert_eq!(comments("is-1"), 1);
     land(2, &[]);
+    until("a second comment", &|| comments("is-1") >= 2);
     assert_eq!((creates(), comments("is-1")), (1, 2), "one bug, a comment for each failing run");
     // A pass comments, and closes nothing.
     land(3, &[("MAIN_OK", "")]);
+    until("a third comment", &|| comments("is-1") >= 3);
     assert_eq!(comments("is-1"), 3);
     let last = calls.lock().unwrap().iter().rev().find(|(_, p, _)| p == "/v0/beads/issues/is-1/comments").unwrap().2.clone();
     assert!(last["text"].as_str().unwrap().contains("passes on main"), "{last}");
@@ -2356,6 +2374,10 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
         assert!(Instant::now() < deadline, "no new bug after the first was closed: {:?}", calls.lock().unwrap());
         std::thread::sleep(Duration::from_millis(200));
     }
+    until("the new bug commented on", &|| comments("is-2") >= 1);
+    // A whole landing later, nothing more came of the steps before: no stray bug, comment or close.
+    assert_eq!((creates(), comments("is-1"), comments("is-2")), (2, 3, 1), "{:?}", calls.lock().unwrap());
+    assert!(!calls.lock().unwrap().iter().any(|(m, p, _)| m != "POST" && m != "GET" || p.contains("close")), "nothing closes it");
 }
 
 #[test]
@@ -2454,11 +2476,8 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
     let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "rel"], args].concat());
     std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
-    std::fs::write(
-        work.join(".mf/workflows/build.yml"),
-        "jobs:\n  build:\n    steps:\n      - run: v=$(cat VERSION 2>/dev/null || echo 1) && mkdir -p dist && echo built > dist/w-$v-x.tar.gz && (cd dist && sha256sum w-$v-x.tar.gz > w-$v-x.tar.gz.sha256)\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n      sign: [dist/*.tar.gz]\n",
-    )
-    .unwrap();
+    const VERSIONED: &str = "jobs:\n  build:\n    steps:\n      - run: v=$(cat VERSION 2>/dev/null || echo 1) && mkdir -p dist && echo built > dist/w-$v-x.tar.gz && (cd dist && sha256sum w-$v-x.tar.gz > w-$v-x.tar.gz.sha256)\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n      sign: [dist/*.tar.gz]\n";
+    std::fs::write(work.join(".mf/workflows/build.yml"), VERSIONED).unwrap();
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-70-build"]));
     ok(&git(&work, &["add", "-A"]));
     ok(&git(&work, &["commit", "-q", "-m", "build"]));
@@ -2546,6 +2565,9 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     ok(&git(&work, &["fetch", "-q", "origin"]));
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-71-again", "origin/main"]));
     std::fs::write(work.join("again"), "x").unwrap();
+    // And the version-aware workflow back (the steer left one that builds w-1): this merge still
+    // builds with the steer's (main's before it), and the bumps below build with this one.
+    std::fs::write(work.join(".mf/workflows/build.yml"), VERSIONED).unwrap();
     ok(&git(&work, &["add", "-A"]));
     ok(&git(&work, &["commit", "-q", "-m", "again"]));
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-71-again"]));
@@ -2563,6 +2585,9 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
         std::thread::sleep(Duration::from_millis(300));
     }
     assert!(!a(&["package", "show", "w-main", &sha2]).status.success(), "nothing published without a key");
+    let run = json(&a(&["commit", &sha2, "--json"]))["ci"]["run"].as_u64().unwrap();
+    let log = ok(&a(&["ci", "log", &run.to_string(), "--job", "build/build"]));
+    assert!(log.contains("has no [release]"), "says so: {log}");
 
     // mf-wgx.13 (Alex, 2026-12-03: as GitHub's tag rulesets). With no policy, v* tags are
     // protected: an owner's tag releases the commit's signed build, files unchanged, in w-release
@@ -2595,13 +2620,6 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
         ok(&git(&work, &["fetch", "-q", "origin"]));
         ok(&git(&work, &["checkout", "-q", "-B", branch, "origin/main"]));
         std::fs::write(work.join("VERSION"), version).unwrap();
-        // The version-aware workflow back (the steer above left one that builds w-1): a merge
-        // builds with main's workflow from before it, so the bump after this one uses it.
-        std::fs::write(
-            work.join(".mf/workflows/build.yml"),
-            "jobs:\n  build:\n    steps:\n      - run: v=$(cat VERSION 2>/dev/null || echo 1) && mkdir -p dist && echo built > dist/w-$v-x.tar.gz && (cd dist && sha256sum w-$v-x.tar.gz > w-$v-x.tar.gz.sha256)\n    publish:\n      package: w-main\n      version: ${MF_SHA}\n      files: [dist/*.tar.gz, dist/*.tar.gz.sha256]\n      sign: [dist/*.tar.gz]\n",
-        )
-        .unwrap();
         ok(&git(&work, &["add", "-A"]));
         ok(&git(&work, &["commit", "-q", "-m", branch]));
         ok(&git(&work, &["push", "-q", "origin", branch]));
@@ -2616,7 +2634,6 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
         }
         c
     };
-    bump("agent/mf-75-restore", "1");
     let x = bump("agent/mf-73-v020", "0.2.0");
     // With no commit (Alex): the newest on main with a signed build of the tag's version.
     let picked = ok(&o(&["tag", "create", "v0.2.0"]));
@@ -2680,16 +2697,23 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
         std::fs::write(work.join(file), body).unwrap();
         ok(&git(&work, &["add", "-A"]));
         ok(&Command::new("git").current_dir(&work).args(["-c", "user.name=Ada Author", "-c", "user.email=ada@example.invalid", "commit", "-q", "-m", branch]).output().unwrap());
-        ok(&git(&work, &["push", "-q", "origin", branch]));
-        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+    };
+    // The branches pushed at once, then each one's CI waited for.
+    let push = |branches: &[&str]| {
+        ok(&git(&work, &[&["push", "-q", "origin"], branches].concat()));
+        for b in branches {
+            let _ = a(&["ci", "wait", b, "--timeout", "180"]);
+        }
     };
     commit("agent/mf-80-base", None, "shared", "base\n");
+    push(&["agent/mf-80-base"]);
     ok(&a(&["merge", "agent/mf-80-base"]));
     // Three siblings that touch different files, and one that changes the same line as another.
     commit("agent/mf-81-a", Some("agent/mf-80-base"), "a", "a\n");
     commit("agent/mf-81-b", Some("agent/mf-80-base"), "b", "b\n");
     commit("agent/mf-81-c", Some("agent/mf-80-base"), "shared", "c's change\n");
     commit("agent/mf-81-d", Some("agent/mf-80-base"), "shared", "d's change\n");
+    push(&["agent/mf-81-a", "agent/mf-81-b", "agent/mf-81-c", "agent/mf-81-d"]);
     let o = a(&["merge", "--queue", "mf-81"]);
     let said = ok(&o);
     assert!(said.contains("#1 agent/mf-81-a") && said.contains("#4 agent/mf-81-d"), "{said}");
@@ -2749,16 +2773,23 @@ fn the_merge_queue_tests_stacked_candidates_at_once_and_drops_only_the_failing_o
         std::fs::write(work.join(file), "x\n").unwrap();
         ok(&git(&work, &["add", "-A"]));
         ok(&git(&work, &["commit", "-q", "-m", branch]));
-        ok(&git(&work, &["push", "-q", "origin", branch]));
-        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+    };
+    // The branches pushed at once, then each one's CI waited for.
+    let push = |branches: &[&str]| {
+        ok(&git(&work, &[&["push", "-q", "origin"], branches].concat()));
+        for b in branches {
+            let _ = a(&["ci", "wait", b, "--timeout", "180"]);
+        }
     };
     // A check that fails only when a's file and b's "bad" meet: each branch passes alone.
     write_ci(&work, "sleep 1\nif [ -e a ] && [ -e bad ]; then exit 1; fi");
     commit("agent/mf-90-base", None, "base");
+    push(&["agent/mf-90-base"]);
     ok(&a(&["merge", "agent/mf-90-base"]));
     commit("agent/mf-91-a", Some("agent/mf-90-base"), "a");
     commit("agent/mf-91-b", Some("agent/mf-90-base"), "bad");
     commit("agent/mf-91-c", Some("agent/mf-90-base"), "c");
+    push(&["agent/mf-91-a", "agent/mf-91-b", "agent/mf-91-c"]);
     ok(&a(&["merge", "--queue", "agent/mf-91-a", "agent/mf-91-b", "agent/mf-91-c"]));
     let rows = || -> Vec<(String, String, String)> {
         let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
@@ -2964,7 +2995,7 @@ fn queue_says_who_each_branch_waits_on() {
     let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "q"], args].concat());
 
     // One branch per state, each with its own commit on top of main.
-    let push = |branch: &str, green: bool, base: &str| {
+    let commit = |branch: &str, green: bool, base: &str| {
         if base.is_empty() {
             ok(&git(&work, &["checkout", "-q", "-b", branch])); // first commit in an empty clone
         } else {
@@ -2974,20 +3005,27 @@ fn queue_says_who_each_branch_waits_on() {
         std::fs::write(work.join("which"), branch).unwrap();
         ok(&git(&work, &["add", "-A"]));
         ok(&git(&work, &["commit", "-q", "-m", branch]));
-        ok(&git(&work, &["push", "-q", "origin", branch]));
-        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
     };
-    push("agent/mf-5-merged", true, "");
+    // The branches pushed at once, then each one's CI waited for.
+    let push = |branches: &[&str]| {
+        ok(&git(&work, &[&["push", "-q", "origin"], branches].concat()));
+        for b in branches {
+            let _ = a(&["ci", "wait", b, "--timeout", "180"]);
+        }
+    };
+    commit("agent/mf-5-merged", true, "");
+    push(&["agent/mf-5-merged"]);
     ok(&o(&["approve", "agent/mf-5-merged"]));
     ok(&o(&["merge", "agent/mf-5-merged"]));
     let main = "agent/mf-5-merged";
-    push("agent/mf-6-red", false, main);
-    push("agent/mf-7-idle", true, main);
-    push("agent/mf-8-asked", true, main);
+    commit("agent/mf-6-red", false, main);
+    commit("agent/mf-7-idle", true, main);
+    commit("agent/mf-8-asked", true, main);
+    commit("agent/mf-9-ok", true, main);
+    commit("agent/mf-10-changes", true, main);
+    push(&["agent/mf-6-red", "agent/mf-7-idle", "agent/mf-8-asked", "agent/mf-9-ok", "agent/mf-10-changes"]);
     ok(&a(&["review", "request", "agent/mf-8-asked"]));
-    push("agent/mf-9-ok", true, main);
     ok(&o(&["approve", "agent/mf-9-ok"]));
-    push("agent/mf-10-changes", true, main);
     ok(&o(&["review", "changes", "agent/mf-10-changes", "-m", "1. no"]));
 
     let q = json(&a(&["queue", "--json"]));
@@ -3260,7 +3298,7 @@ fn workflows_from_the_repo_with_jobs_profiles_and_needs() {
     ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
     let wfdir = work.join(".mf/workflows");
     std::fs::create_dir_all(&wfdir).unwrap();
-    let push = |branch: &str, files: &[(&str, &str)]| {
+    let commit = |branch: &str, files: &[(&str, &str)]| {
         for f in std::fs::read_dir(&wfdir).unwrap() {
             std::fs::remove_file(f.unwrap().path()).unwrap();
         }
@@ -3270,15 +3308,24 @@ fn workflows_from_the_repo_with_jobs_profiles_and_needs() {
         ok(&git(&work, &["checkout", "-q", "-B", branch]));
         ok(&git(&work, &["add", "-A"]));
         ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", branch]));
-        ok(&git(&work, &["push", "-q", "-f", "origin", branch]));
-        let w = mf(&s, &agent, &["-R", "wf", "ci", "wait", branch, "--timeout", "60", "--json"]);
-        json(&w)
     };
+    let wait = |branch: &str| json(&mf(&s, &agent, &["-R", "wf", "ci", "wait", branch, "--timeout", "180", "--json"]));
 
     // Two workflows: lint, then test (needs lint, runs on the special profile).
     let lint = "jobs:\n  fmt:\n    steps:\n      - name: check\n        run: echo lint-ok\n";
     let test = "env: { WHO: workflow }\njobs:\n  unit:\n    runs-on: special\n    needs: [build]\n    steps:\n      - run: echo \"gift=$GIFT who=$WHO\"\n  build:\n    steps:\n      - run: mkdir -p sub && echo built > sub/x\n      - working-directory: sub\n        run: test -f x\n";
-    let v = push("agent/mf-20-ok", &[("lint.yml", lint), ("test.yaml", test)]);
+    let failing = "jobs:\n  build:\n    steps:\n      - run: exit 3\n  unit:\n    needs: build\n    steps:\n      - run: echo never\n";
+    let only_main = "on:\n  push:\n    branches: [main]\njobs:\n  a:\n    steps: [{run: 'true'}]\n";
+    // Each case its own branch, all pushed at once.
+    commit("agent/mf-20-ok", &[("lint.yml", lint), ("test.yaml", test)]);
+    commit("agent/mf-21-fail", &[("ci.yml", failing)]);
+    commit("agent/mf-22-uses", &[("ci.yml", "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n")]);
+    commit("agent/mf-23-profile", &[("ci.yml", "jobs:\n  a:\n    runs-on: gpu\n    steps: [{run: 'true'}]\n")]);
+    commit("agent/mf-24-none", &[]);
+    commit("agent/mf-25-filtered", &[("ci.yml", only_main)]);
+    let branches = ["agent/mf-20-ok", "agent/mf-21-fail", "agent/mf-22-uses", "agent/mf-23-profile", "agent/mf-24-none", "agent/mf-25-filtered"];
+    ok(&git(&work, &[&["push", "-q", "-f", "origin"], &branches[..]].concat()));
+    let v = wait("agent/mf-20-ok");
     assert_eq!(v["ci"]["status"], "pass", "{v}");
     let jobs: Vec<String> = v["ci"]["jobs"].as_array().unwrap().iter().map(|j| format!("{}={}", j["job"].as_str().unwrap(), j["status"].as_str().unwrap())).collect();
     assert_eq!(jobs, ["lint/fmt=pass", "test/build=pass", "test/unit=pass"]);
@@ -3290,21 +3337,19 @@ fn workflows_from_the_repo_with_jobs_profiles_and_needs() {
     assert!(ok(&mf(&s, &agent, &["-R", "wf", "ci", "status", "agent/mf-20-ok"])).contains("pass      test/unit (special)"));
 
     // A failing job skips the jobs that need it, and the commit fails.
-    let failing = "jobs:\n  build:\n    steps:\n      - run: exit 3\n  unit:\n    needs: build\n    steps:\n      - run: echo never\n";
-    let v = push("agent/mf-21-fail", &[("ci.yml", failing)]);
+    let v = wait("agent/mf-21-fail");
     assert_eq!(v["ci"]["status"], "fail");
     assert_eq!(v["ci"]["jobs"][1]["status"], "skipped", "{v}");
 
     // What mf won't run is an error that says why.
-    let v = push("agent/mf-22-uses", &[("ci.yml", "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n")]);
+    let v = wait("agent/mf-22-uses");
     assert_eq!(v["ci"]["status"], "error");
     assert!(v["ci"]["summary"].as_str().unwrap().contains(".mf/workflows/ci.yml"), "{v}");
-    let v = push("agent/mf-23-profile", &[("ci.yml", "jobs:\n  a:\n    runs-on: gpu\n    steps: [{run: 'true'}]\n")]);
+    let v = wait("agent/mf-23-profile");
     assert!(v["ci"]["summary"].as_str().unwrap().contains("\"gpu\" is not a runner profile"), "{v}");
-    let v = push("agent/mf-24-none", &[]);
+    let v = wait("agent/mf-24-none");
     assert!(v["ci"]["summary"].as_str().unwrap().contains("no workflows in .mf/workflows"), "{v}");
-    let only_main = "on:\n  push:\n    branches: [main]\njobs:\n  a:\n    steps: [{run: 'true'}]\n";
-    let v = push("agent/mf-25-filtered", &[("ci.yml", only_main)]);
+    let v = wait("agent/mf-25-filtered");
     assert!(v["ci"]["summary"].as_str().unwrap().contains("no workflow job runs on a push to agent/mf-25-filtered"), "{v}");
 }
 
