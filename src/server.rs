@@ -395,6 +395,10 @@ fn need<'a>(body: &'a Value, query: &str, key: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::BadRequest(format!("missing {key:?}")))
 }
 
+/// The longest a CI status request waits for a final result (`wait=`), and how often it looks.
+const CI_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+const CI_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, body: &Value) -> Result<Resp, Error> {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     use Method::*;
@@ -453,7 +457,19 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         }
         (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci"]) => {
-            let st = forge.status(r, &need(body, query, "ref")?)?;
+            let git_ref = need(body, query, "ref")?;
+            // A long poll (mf-8sr.5): with wait=<s>, answer once the head's CI result is final, or
+            // after up to CI_WAIT_MAX, so a waiting client hears within ~100 ms, not its next poll.
+            let wait = query_param(query, "wait").and_then(|w| w.parse::<u64>().ok()).map(|w| std::time::Duration::from_secs(w).min(CI_WAIT_MAX));
+            let until = std::time::Instant::now() + wait.unwrap_or_default();
+            let st = loop {
+                let st = forge.status(r, &git_ref)?;
+                let done = st["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error")) && st["ci"]["sha"] == st["sha"];
+                if done || std::time::Instant::now() >= until {
+                    break st;
+                }
+                std::thread::sleep(CI_WAIT_POLL);
+            };
             json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"] }))
         }
         (Get, ["api", "ci", "drain"]) | (Post, ["api", "ci", "drain"]) => {

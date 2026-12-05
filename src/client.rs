@@ -454,6 +454,11 @@ impl Client {
         self.get(&format!("/api/repos/{}/ci?ref={}", enc(repo), enc(branch)))
     }
 
+    /// The branch's CI, the server holding the answer up to `wait` seconds for a final result.
+    fn ci_waiting(&self, repo: &str, branch: &str, wait: u64) -> Result<Value> {
+        self.get(&format!("/api/repos/{}/ci?ref={}&wait={wait}", enc(repo), enc(branch)))
+    }
+
     fn ci_line(v: &Value) -> String {
         let sha = v["sha"].as_str().unwrap_or("");
         match &v["ci"] {
@@ -506,7 +511,11 @@ impl Client {
         heartbeat_branch(branch);
         let deadline = Instant::now() + timeout;
         loop {
-            let v = self.ci(repo, branch)?;
+            // The server holds the request until the result is final (up to 20 s, mf-8sr.5); an
+            // older server answers at once, and the pause below keeps that from spinning.
+            let left = deadline.saturating_duration_since(Instant::now()).as_secs().min(20);
+            let asked = Instant::now();
+            let v = self.ci_waiting(repo, branch, left)?;
             let done = v["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error"))
                 && v["ci"]["sha"] == v["sha"];
             if done {
@@ -517,7 +526,9 @@ impl Client {
                 self.print(&v, Self::ci_line);
                 bail!("timed out waiting for CI");
             }
-            std::thread::sleep(Duration::from_secs(1));
+            if asked.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_secs(1));
+            }
         }
     }
 
