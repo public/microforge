@@ -7,6 +7,7 @@ mod config;
 mod forge;
 mod git;
 mod hooks;
+mod identity_api;
 mod http;
 mod issues;
 mod logstream;
@@ -167,6 +168,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
+    /// A principal's identities at other providers (mf-7b2.4): `mf identity add dev1 wicket
+    /// spiffe://…/a/dev1`. mf tells a branch's owner of its CI, review and merge there.
+    Identity {
+        #[command(subcommand)]
+        cmd: IdentityCmd,
+    },
     /// List or create repos.
     Repo {
         #[command(subcommand)]
@@ -322,6 +329,17 @@ enum DbCmd {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum IdentityCmd {
+    /// Link a principal (an agent's name, or a person) to its identity at a provider; one per
+    /// provider, so a new one replaces it. Owners only.
+    Add { actor: String, provider: String, subject: String },
+    /// Every link, or one principal's.
+    List { actor: Option<String> },
+    /// Unlink a principal at a provider. Owners only.
+    Remove { actor: String, provider: String },
 }
 
 #[derive(Subcommand)]
@@ -802,6 +820,9 @@ fn run(cli: Cli) -> Result<i32> {
             audit::append_file(&root.audit_path(), &config::shell_actor(), "token_revoke", details)?;
             println!("revoked {} ({} {})", gone.id(), gone.user, gone.role);
         }
+        Cmd::Identity { cmd: IdentityCmd::Add { actor, provider, subject } } => client()?.identity_add(actor, provider, subject)?,
+        Cmd::Identity { cmd: IdentityCmd::List { actor } } => client()?.identity_list(actor.as_deref())?,
+        Cmd::Identity { cmd: IdentityCmd::Remove { actor, provider } } => client()?.identity_remove(actor, provider)?,
         Cmd::Repo { cmd: RepoCmd::List } => client()?.repo_list()?,
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
         Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,

@@ -111,6 +111,23 @@ An agent in a wicket box holds no token: it connects through its zone's link to
 `bd-microforge.beads` (deploy/wicket/agent/AGENTS.md). `mf setup --check` says whether a clone is
 connected.
 
+## Telling a branch's owner (identities)
+
+mf tells whoever pushed a branch (an `agent/<issue>-…` one) of its CI results, review verdicts
+and merge, instead of their polling `mf wait` (mf-7b2.4). A principal, an actor as mf's records
+name it (an agent's name or a person), can be linked to its identity at another provider; an
+owner links it:
+
+```
+mf identity add dev1 wicket spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev1
+mf identity list
+mf identity remove dev1 wicket
+```
+
+One provider delivers today: `wicket`. When mf runs in a wicket box it sends that principal a
+wicket message through its gateway, which wakes a sleeping agent. The message's body is JSON:
+`kind` (`ci`, `review` or `merged`), `repo`, `branch`, `issue`, `sha`, and the result.
+
 ## The merge queue
 
 `mf merge --queue` works as GitHub's merge queue does (mf-grr.6). Each queued branch is tested as

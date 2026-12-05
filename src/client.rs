@@ -376,6 +376,27 @@ impl Client {
         Ok(())
     }
 
+    pub fn identity_add(&self, actor: &str, provider: &str, subject: &str) -> Result<()> {
+        let v = self.post("/api/identities", json!({ "actor": actor, "provider": provider, "subject": subject }))?;
+        self.print(&v, |v| format!("linked {} at {}: {}", v["actor"].as_str().unwrap_or(""), v["provider"].as_str().unwrap_or(""), v["subject"].as_str().unwrap_or("")));
+        Ok(())
+    }
+
+    pub fn identity_list(&self, actor: Option<&str>) -> Result<()> {
+        let v = self.get(&match actor {
+            Some(a) => format!("/api/identities?actor={}", enc(a)),
+            None => "/api/identities".into(),
+        })?;
+        self.print(&v, |v| v.as_array().into_iter().flatten().map(|i| format!("{} {} {}", i["actor"].as_str().unwrap_or(""), i["provider"].as_str().unwrap_or(""), i["subject"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n"));
+        Ok(())
+    }
+
+    pub fn identity_remove(&self, actor: &str, provider: &str) -> Result<()> {
+        let v = self.call("DELETE", &format!("/api/identities/{}/{}", enc(actor), enc(provider)), None)?.into_json::<Value>()?;
+        self.print(&v, |_| format!("unlinked {actor} at {provider}"));
+        Ok(())
+    }
+
     pub fn token_revoke(&self, id: &str) -> Result<()> {
         let v = self.call("DELETE", &format!("/api/tokens/{}", enc(id)), None)?.into_json::<Value>()?;
         self.print(&v, |v| format!("revoked {}", v["revoked"].as_str().unwrap_or("")));

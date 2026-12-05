@@ -2099,59 +2099,60 @@ fn mf_writes_merges_and_ci_changes_on_the_branchs_issue() {
     ok(&mf(&s, &owner, &["-R", "is", "merge", "agent/mf-10-other"]));
 }
 
-/// A stand-in for wicket's webhook intake: each delivery's headers (lowercased) and raw body.
-type Deliveries = std::sync::Arc<std::sync::Mutex<Vec<(std::collections::HashMap<String, String>, Vec<u8>)>>>;
+/// A stand-in for wicket's gateway: each MCP tools/call it gets (tool name, arguments).
+type GatewayCalls = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
 
-fn fake_intake() -> (String, Deliveries) {
+fn fake_gateway() -> (String, GatewayCalls) {
     use std::io::{BufRead, Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/hook/mf-wakes/tok", l.local_addr().unwrap());
-    let got: Deliveries = Default::default();
+    let url = format!("http://{}/mcp", l.local_addr().unwrap());
+    let got: GatewayCalls = Default::default();
     let g = got.clone();
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
             let mut r = std::io::BufReader::new(s.try_clone().unwrap());
-            let mut first = String::new();
-            if r.read_line(&mut first).is_err() {
-                continue;
-            }
-            let mut headers = std::collections::HashMap::new();
+            let mut len = 0;
             loop {
                 let mut h = String::new();
                 if r.read_line(&mut h).is_err() || h.trim().is_empty() {
                     break;
                 }
-                if let Some((k, v)) = h.split_once(':') {
-                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
                 }
             }
-            let len = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
             let mut body = vec![0; len];
             let _ = r.read_exact(&mut body);
-            g.lock().unwrap().push((headers, body));
-            let _ = (&s).write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            g.lock().unwrap().push((v["params"]["name"].as_str().unwrap_or("").to_string(), v["params"]["arguments"].clone()));
+            let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "sent to its live run\nreceipt: {\"state\":\"routed\"}" }] } }).to_string();
+            let _ = (&s).write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
         }
     });
     (url, got)
 }
 
 #[test]
-fn mf_wakes_the_agent_that_owns_a_branchs_issue_through_a_signed_webhook() {
-    // mf-7b2.4: CI results, review verdicts and merges go to a wicket webhook trigger, signed as its
-    // generic source checks, with work = "<repo>#<issue>" for routing to the owner (wk-856).
+fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
+    // mf-7b2.4: CI results, review verdicts and merges go to whoever pushed the branch, as a
+    // wicket message (the gateway's send_message) to the identity an owner linked for them.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let owner = token(&root, "alex", "owner");
     let s = start_with(&root, "sandbox = \"none\"\n", false);
-    let (url, got) = fake_intake();
-    std::fs::write(root.join("wake-url"), format!("{url}\n")).unwrap();
-    std::fs::write(root.join("wake-secret"), "s3cret\n").unwrap();
+    let agent = ok(&mf(&s, &owner, &["token", "add", "--agent", "dev1", "--expires", "1d"])).trim().to_string();
+    let (url, got) = fake_gateway();
     let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
-    conf.push_str(&format!("\n[wake]\nurl_file = \"{}\"\nsecret_file = \"{}\"\n", root.join("wake-url").display(), root.join("wake-secret").display()));
+    conf.push_str(&format!("\n[wake]\ngateway = \"{url}\"\n"));
     std::fs::write(root.join("mf.toml"), conf).unwrap();
     ok(&mf(&s, &owner, &["repo", "create", "wk"]));
+    // Only an owner links; an agent's token is refused.
+    let refused = mf(&s, &agent, &["identity", "add", "dev1", "wicket", "spiffe://x/a/dev1"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("only an owner"), "{refused:?}");
+    ok(&mf(&s, &owner, &["identity", "add", "dev1", "wicket", "spiffe://t/z/wicket-dev/a/dev1"]));
+    assert!(ok(&mf(&s, &agent, &["identity", "list"])).contains("dev1 wicket spiffe://t/z/wicket-dev/a/dev1"));
     let work = tmp.path().join("work");
-    let remote = format!("{}/git/wk.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    let remote = format!("{}/git/wk.git", s.url.replace("http://", &format!("http://dev1:{agent}@")));
     ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
     let push = |branch: &str, ci: &str, file: &str| {
         write_ci(&work, ci);
@@ -2162,40 +2163,37 @@ fn mf_wakes_the_agent_that_owns_a_branchs_issue_through_a_signed_webhook() {
         ok(&git(&work, &["push", "-q", "-f", "origin", branch]));
         let _ = mf(&s, &owner, &["-R", "wk", "ci", "wait", branch, "--timeout", "180"]);
     };
-    let events = |n: usize| -> Vec<serde_json::Value> {
+    let messages = |n: usize| -> Vec<serde_json::Value> {
         let deadline = Instant::now() + Duration::from_secs(30);
         while got.lock().unwrap().len() < n {
-            assert!(Instant::now() < deadline, "only {} deliveries", got.lock().unwrap().len());
+            assert!(Instant::now() < deadline, "only {} messages", got.lock().unwrap().len());
             std::thread::sleep(Duration::from_millis(100));
         }
         std::thread::sleep(Duration::from_millis(300));
-        let d = got.lock().unwrap().clone();
-        // Each signed as wicket checks: HMAC-SHA256 of v1:<ts>:<len(id)>:<id>: and the body.
-        for (h, body) in &d {
-            let (ts, id) = (&h["x-wicket-timestamp"], &h["x-wicket-delivery"]);
-            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"s3cret");
-            let mut msg = format!("v1:{ts}:{}:{id}:", id.len()).into_bytes();
-            msg.extend_from_slice(body);
-            assert_eq!(h["x-wicket-signature-256"], format!("sha256={}", hex::encode(ring::hmac::sign(&key, &msg).as_ref())), "signed");
-            assert!(id.starts_with("mf:wk:"), "{id}");
+        let calls = got.lock().unwrap().clone();
+        for (tool, args) in &calls {
+            assert_eq!((tool.as_str(), args["to"].as_str()), ("send_message", Some("spiffe://t/z/wicket-dev/a/dev1")), "{args}");
         }
-        d.iter().map(|(_, b)| serde_json::from_slice(b).unwrap()).collect()
+        calls.into_iter().map(|(_, a)| a["body"].clone()).collect()
     };
     let b = "agent/mf-9-thing";
     push(b, "exit 1", "one");
-    let e = events(1);
+    let e = messages(1);
     assert_eq!((e[0]["kind"].as_str(), e[0]["work"].as_str(), e[0]["status"].as_str(), e[0]["branch"].as_str()), (Some("ci"), Some("wk#mf-9"), Some("fail"), Some(b)), "{e:?}");
     push(b, "true", "two");
-    let e = events(2);
+    let e = messages(2);
     assert_eq!((e[1]["kind"].as_str(), e[1]["status"].as_str()), (Some("ci"), Some("pass")));
+    // The owner's review and merge go to the branch's owner, dev1, not to the one who acted.
     ok(&mf(&s, &owner, &["-R", "wk", "review", "changes", b, "-m", "say more"]));
-    let e = events(3);
-    assert_eq!((e[2]["kind"].as_str(), e[2]["verdict"].as_str(), e[2]["work"].as_str()), (Some("review"), Some("changes"), Some("wk#mf-9")), "{e:?}");
+    let e = messages(3);
+    assert_eq!((e[2]["kind"].as_str(), e[2]["verdict"].as_str(), e[2]["by"].as_str()), (Some("review"), Some("changes"), Some("alex")), "{e:?}");
     ok(&mf(&s, &owner, &["-R", "wk", "merge", b]));
-    let e = events(4);
+    let e = messages(4);
     assert_eq!((e[3]["kind"].as_str(), e[3]["work"].as_str()), (Some("merged"), Some("wk#mf-9")), "{e:?}");
-    // A branch naming no issue wakes no one.
+    // A branch naming no issue tells no one; nor does one whose owner has no identity.
     push("feature/x", "exit 1", "three");
+    ok(&mf(&s, &owner, &["identity", "remove", "dev1", "wicket"]));
+    push("agent/mf-10-other", "exit 1", "four");
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(got.lock().unwrap().len(), 4);
 }

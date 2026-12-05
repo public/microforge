@@ -206,6 +206,10 @@ pub fn run_post_receive() -> Result<()> {
             println!("microforge: {refname} is ignored ({}): no CI", crate::repoconf::PATH);
             continue;
         }
+        // Who owns the branch now (mf-7b2.4): its last pusher, whom mf tells of its CI and review.
+        if !user.is_empty() {
+            crate::store::set_branch_owner(&crate::store::open(&root)?, &repo, refname, &user)?;
+        }
         let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone(), scheduled: vec![] };
         spool_job(&root, &job)?;
         println!("microforge: CI queued for {refname} at {}", &new[..12]);

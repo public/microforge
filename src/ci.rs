@@ -1229,7 +1229,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     if job.git_ref != MAIN {
         crate::issues::ci_finished(forge, &job.repo, &job.git_ref, &note);
         // And the agent working on it is woken (mf-7b2.4), instead of polling mf wait.
-        crate::wake::event(forge, "ci", &job.repo, &job.git_ref, &note.sha, &note.run.to_string(), serde_json::json!({ "status": note.status, "summary": note.summary, "run": note.run }));
+        crate::wake::event(forge, "ci", &job.repo, &job.git_ref, &note.sha, serde_json::json!({ "status": note.status, "summary": note.summary, "run": note.run }));
     }
 
     // A failure on a branch already put up for review needs the owner to know

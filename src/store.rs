@@ -145,6 +145,10 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS issue_ci (repo TEXT NOT NULL, git_ref TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
+    // Identities (mf-7b2.4): a principal (an actor: an agent's name or a person) as known to another
+    // provider, e.g. ("dev1", "wicket", "spiffe://…/a/dev1"); and who last pushed each branch.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS identities (actor TEXT NOT NULL, provider TEXT NOT NULL, subject TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (actor, provider))")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS branch_owner (repo TEXT NOT NULL, git_ref TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS schedule_fired (repo TEXT NOT NULL, workflow TEXT NOT NULL, minute TEXT NOT NULL, PRIMARY KEY (repo, workflow, minute))")).with_context(|| format!("setting up {}", path.display()))?;
     // Scoped tokens (mf-ufy.3): the branches it may push (JSON list of patterns), and no merging.
     retry_busy(|| add_column(&c, "tokens", "push", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
@@ -926,6 +930,51 @@ pub fn set_main_failure(c: &Connection, repo: &str, key: &str, issue: &str, stat
 }
 
 /// The CI state mf last wrote on a branch's issue (mf-pvx.6): `pass` or `fail:<jobs>`.
+/// Links `actor` to its subject at `provider` (one per provider; a new one replaces it).
+pub fn identity_set(c: &Connection, actor: &str, provider: &str, subject: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO identities (actor, provider, subject, added) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(actor, provider) DO UPDATE SET subject = excluded.subject, added = excluded.added",
+        params![actor, provider, subject, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// Unlinks `actor` at `provider`: whether there was a link.
+pub fn identity_remove(c: &Connection, actor: &str, provider: &str) -> Result<bool> {
+    Ok(c.execute("DELETE FROM identities WHERE actor = ?1 AND provider = ?2", params![actor, provider])? > 0)
+}
+
+/// Every link, or `actor`'s: (actor, provider, subject, added), by actor then provider.
+pub fn identities(c: &Connection, actor: Option<&str>) -> Result<Vec<(String, String, String, String)>> {
+    let mut st = c.prepare("SELECT actor, provider, subject, added FROM identities WHERE ?1 IS NULL OR actor = ?1 ORDER BY actor, provider")?;
+    let rows = st.query_map(params![actor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// `actor`'s subject at `provider`, if linked.
+pub fn identity(c: &Connection, actor: &str, provider: &str) -> Result<Option<String>> {
+    match c.query_row("SELECT subject FROM identities WHERE actor = ?1 AND provider = ?2", params![actor, provider], |r| r.get(0)) {
+        Ok(s) => Ok(Some(s)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Records who pushed `git_ref` last (a push by a person or an agent, not the queue or a rerun).
+pub fn set_branch_owner(c: &Connection, repo: &str, git_ref: &str, actor: &str) -> Result<()> {
+    c.execute("INSERT INTO branch_owner (repo, git_ref, actor) VALUES (?1, ?2, ?3) ON CONFLICT(repo, git_ref) DO UPDATE SET actor = excluded.actor", params![repo, git_ref, actor])?;
+    Ok(())
+}
+
+/// Who pushed `git_ref` last.
+pub fn branch_owner(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {
+    match c.query_row("SELECT actor FROM branch_owner WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref], |r| r.get(0)) {
+        Ok(s) => Ok(Some(s)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn issue_ci_state(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {
     match c.query_row("SELECT state FROM issue_ci WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref], |r| r.get(0)) {
         Ok(s) => Ok(Some(s)),
