@@ -824,29 +824,41 @@ impl Forge {
         Ok(crate::store::spool_waiting(&c)?.into_iter().filter(|j| crate::ci::would_run(self, j)).map(|j| (j.repo, j.sha)).collect())
     }
 
-    /// Every branch's head and its CI (mf-ys9.4): main first, then the latest started.
+    /// Every branch's head and its CI (mf-ys9.4): main first, then those running or queued, then
+    /// the latest started. A head waiting for its first run (no note yet, but spooled or just
+    /// taken) is queued, not blank: Alex couldn't see a branch waiting for a free CI slot.
     pub fn ci_branches(&self, repo_name: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let spooled = self.spooled()?;
+        let taken = crate::ci::drain(None).1;
         let branches = git::branches(&repo)?;
         let shas: Vec<String> = branches.iter().map(|(_, s)| s.clone()).collect();
         let notes = git::notes_for(&repo, CI_NOTES, &shas)?;
-        let mut rows: Vec<(String, String, Option<CiNote>)> = branches
+        let mut rows: Vec<(String, String, Option<CiNote>, bool)> = branches
             .into_iter()
             .map(|(r, sha)| {
                 let note = notes.get(&sha).and_then(|n| serde_json::from_str::<CiNote>(n).ok());
-                (r, sha.clone(), self.ci_seen(repo_name, note, &sha, &spooled))
+                let ci = self.ci_seen(repo_name, note, &sha, &spooled);
+                let key = (repo_name.to_string(), sha.clone());
+                let waiting_first = ci.is_none() && (spooled.contains(&key) || taken.contains(&key));
+                (r, sha, ci, waiting_first)
             })
             .collect();
         let main = format!("refs/heads/{MAIN}");
-        rows.sort_by(|a, b| (b.0 == main).cmp(&(a.0 == main)).then_with(|| b.2.as_ref().map(|n| n.started.as_str()).cmp(&a.2.as_ref().map(|n| n.started.as_str()))));
+        let live = |ci: &Option<CiNote>, first: bool| first || ci.as_ref().is_some_and(|n| n.status == "queued" || n.status == "running");
+        rows.sort_by(|a, b| {
+            (b.0 == main)
+                .cmp(&(a.0 == main))
+                .then_with(|| live(&b.2, b.3).cmp(&live(&a.2, a.3)))
+                .then_with(|| b.2.as_ref().map(|n| n.started.as_str()).cmp(&a.2.as_ref().map(|n| n.started.as_str())))
+        });
         Ok(json!(
             rows.into_iter()
-                .map(|(r, sha, ci)| json!({
+                .map(|(r, sha, ci, first)| json!({
                     "ref": r,
                     "sha": sha,
-                    "status": ci.as_ref().map(|n| n.status.clone()),
-                    "summary": ci.as_ref().and_then(|n| n.summary.clone()),
+                    "status": if first { Some("queued".to_string()) } else { ci.as_ref().map(|n| n.status.clone()) },
+                    "summary": if first { Some("waiting for a free CI worker".to_string()) } else { ci.as_ref().and_then(|n| n.summary.clone()) },
                     "run": ci.as_ref().map(|n| n.run),
                     "started": ci.as_ref().map(|n| n.started.clone()),
                     "duration_s": ci.as_ref().and_then(|n| n.duration_s),

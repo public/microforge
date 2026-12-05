@@ -925,6 +925,17 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let run = bs[0]["run"].as_u64().unwrap();
     let log = ureq::get(&format!("{}/api/repos/pg/ci/log/{run}?job=ci/ci", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(log.contains("page-log-line"), "{log}");
+    // A head waiting for its first run shows as queued, and first, not blank among the rest.
+    ok(&mf(&s, &owner, &["ci", "drain"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-15-waits"]));
+    std::fs::write(work.join("w"), "w").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "waits"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-15-waits"]));
+    let bs: serde_json::Value = ureq::get(&format!("{}/api/repos/pg/ci/branches", s.url)).set("Cookie", &cookie).call().unwrap().into_json().unwrap();
+    assert_eq!((bs[0]["ref"].as_str(), bs[0]["status"].as_str()), (Some("refs/heads/agent/mf-15-waits"), Some("queued")), "{bs}");
+    ok(&mf(&s, &owner, &["ci", "drain", "--off"]));
+    ok(&git(&work, &["checkout", "-q", "agent/mf-14-page"]));
     // A rerun from the page: only with the page's header.
     let rerun = |hdr: bool| {
         let mut q = ureq::post(&format!("{}/api/repos/pg/ci/run", s.url)).set("Cookie", &cookie);
@@ -1010,7 +1021,9 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert!(waiting.iter().any(|a| a["id"] == id.as_str() && a["action"].as_str().unwrap().contains(".mf/policy.toml") && a["url"] == format!("/ui/approve/{id}").as_str()), "{n}");
     assert!(n["mains"].as_array().unwrap().iter().any(|m| m["repo"] == "hp"), "{n}");
     let page = agent.get(&format!("{}/ui/needs", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(page.contains("/api/needs") && page.contains("/api/queue") && page.contains("textContent"), "drawn from the API, as text");
+    assert!(page.contains("/api/needs") && !page.contains("/api/queue") && page.contains("textContent"), "drawn from /api/needs alone, as text");
+    let queue = agent.get(&format!("{}/ui/queue", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(queue.contains("/api/queue") && queue.contains("/api/ci/drain") && queue.contains("textContent"), "the queue page, from the API, as text");
     let action = approve(&id, 10);
     assert!(!needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == id.as_str()), "approved, it no longer waits");
     assert!(action.contains("into main of hp") && action.contains(".mf/policy.toml"), "{action}");
