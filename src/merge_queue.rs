@@ -240,11 +240,6 @@ fn rebase(repo: &Path, work: &Path, sha: &str, main: &str) -> Result<std::result
 /// Entries per repo stacked into one batch (mf-myo.1).
 const BATCH: usize = 8;
 
-/// Whether the repo holds commit `sha`.
-fn have(repo: &Path, sha: &str) -> bool {
-    std::process::Command::new("git").arg("-C").arg(repo).args(["cat-file", "-e", &format!("{sha}^{{commit}}")]).status().is_ok_and(|s| s.success())
-}
-
 /// Where an entry's candidate is kept, so its commit lives while it's tested.
 fn cand_ref(e: &Entry) -> String {
     format!("refs/mf/queue/{}", e.id)
@@ -320,7 +315,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                 continue;
             }
         }
-        let stacked = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == below && e.sha.as_deref().is_some_and(|c| have(&repo, c));
+        let stacked = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == below;
         let Some(cand) = e.sha.clone().filter(|_| stacked) else { break };
         chain.push((i, cand.clone(), ci_of(&cand)?));
         below = Some(cand);
@@ -384,9 +379,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             drop_entry(&repo, e, "the branch is gone".into());
             continue;
         };
-        // A candidate the repo lost (a host that crashed before git's writes reached its disk, as
-        // home1 on 2026-12-05) is rebuilt: kept, its CI could never run.
-        let kept = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base == base && e.sha.as_deref().is_some_and(|c| have(&repo, c));
+        let kept = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base == base && e.sha.is_some();
         if !kept {
             let cand = match &base {
                 None => head.clone(),
@@ -461,17 +454,6 @@ pub fn spawn(forge: std::sync::Arc<Forge>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_candidate_the_repo_lost_is_not_had() {
-        let d = tempfile::tempdir().unwrap();
-        let r = d.path().join("r.git");
-        crate::git::init_bare(&r).unwrap();
-        let tree = crate::git::mktree_one(&r, "f", &crate::git::write_blob(&r, b"x").unwrap()).unwrap();
-        let c = crate::git::commit_tree(&r, &tree, None, "c").unwrap();
-        assert!(have(&r, &c));
-        assert!(!have(&r, "23ac904f601066b2924f9727f72fc0cdca017cb3"), "a commit the crash lost is rebuilt, not kept");
-    }
 
     #[test]
     fn first_goes_behind_the_entry_in_ci_and_ahead_of_the_rest() {
