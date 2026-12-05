@@ -36,7 +36,30 @@ pub struct Runner {
     pub workdir: PathBuf,
     /// Take one job (or none), then stop.
     pub once: bool,
+    /// The machine jobs run on, started for a job and stopped when idle (mf-myo.3).
+    pub machine: Machine,
 }
+
+/// Starting and stopping the machine jobs run on (mf-myo.3): ci-vm held ~7 GB of home1 idle, and
+/// boots in ~10 s. Without commands it's always up.
+#[derive(Default)]
+pub struct Machine {
+    pub start: Option<String>,
+    pub stop: Option<String>,
+    /// How long no job may come before it's stopped.
+    pub idle_stop: Duration,
+}
+
+fn sh(what: &str, cmd: &str) -> Result<()> {
+    let o = Command::new("sh").arg("-c").arg(cmd).stdin(Stdio::null()).output().with_context(|| format!("{what}: running {cmd}"))?;
+    if !o.status.success() {
+        bail!("{what}: {cmd} exited {}: {}", o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(())
+}
+
+/// How long a started machine has to answer ssh: under mf's 120 s for a claimed job's first beat.
+const SSH_UP_MAX: Duration = Duration::from_secs(90);
 
 fn q(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -59,9 +82,45 @@ impl Exec {
 }
 
 impl Runner {
+    /// Starts the machine (when it has a start command), and waits for its ssh to answer.
+    fn start_machine(&self) -> Result<()> {
+        let Some(cmd) = &self.machine.start else { return Ok(()) };
+        let t0 = Instant::now();
+        sh("starting the machine", cmd)?;
+        if let Exec::Ssh { .. } = &self.exec {
+            loop {
+                let up = self.exec.ssh("true").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+                if up {
+                    break;
+                }
+                if t0.elapsed() > SSH_UP_MAX {
+                    bail!("the machine didn't answer ssh within {}s of starting", SSH_UP_MAX.as_secs());
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        eprintln!("mf runner: the machine is up after {}s", t0.elapsed().as_secs());
+        Ok(())
+    }
+
     pub fn run(&self) -> Result<()> {
         eprintln!("mf runner: taking jobs of profile {} from {}", self.profile, self.client.url);
+        // Its state at the start is unknown: taken as up, so an idle one is stopped, and starting
+        // one already up is harmless (the command is idempotent, as `systemctl start` is).
+        let mut up = true;
+        let mut idle_since = Instant::now();
         loop {
+            if let (true, Some(cmd)) = (up, &self.machine.stop) {
+                if idle_since.elapsed() >= self.machine.idle_stop {
+                    match sh("stopping the machine", cmd) {
+                        Ok(()) => {
+                            eprintln!("mf runner: no job for {}s: the machine is stopped", idle_since.elapsed().as_secs());
+                            up = false;
+                        }
+                        Err(e) => eprintln!("mf runner: {e:#}"),
+                    }
+                }
+            }
             let wait_s = if self.once { 2 } else { 20 };
             let job = match self.client.post("/api/ci/runner/claim", json!({ "profile": self.profile, "wait_s": wait_s })) {
                 Ok(v) => v["job"].clone(),
@@ -77,7 +136,15 @@ impl Runner {
             if !job.is_null() {
                 let id = job["id"].as_i64().unwrap_or(0);
                 eprintln!("mf runner: job {id}: {} {} at {}", job["repo"].as_str().unwrap_or("?"), job["job"].as_str().unwrap_or("?"), &job["sha"].as_str().unwrap_or("?")[..12.min(job["sha"].as_str().unwrap_or("").len())]);
-                match self.run_job(&job) {
+                let started = match up {
+                    true => Ok(()),
+                    false => {
+                        let _ = self.client.send_raw("POST", &format!("/api/ci/runner/jobs/{id}/log"), b"mf runner: starting the machine for this job\n".as_slice());
+                        self.start_machine()
+                    }
+                };
+                up = up || started.is_ok();
+                match started.and_then(|_| self.run_job(&job)) {
                     Ok((code, timed_out)) => eprintln!("mf runner: job {id}: exit {code}{}", if timed_out { " (timed out)" } else { "" }),
                     Err(e) => {
                         // Say why in the job's own log, then report it failed.
@@ -86,6 +153,7 @@ impl Runner {
                         let _ = self.client.post(&format!("/api/ci/runner/jobs/{id}/done"), json!({ "exit": 255, "timed_out": false }));
                     }
                 }
+                idle_since = Instant::now();
             }
             if self.once {
                 return Ok(());

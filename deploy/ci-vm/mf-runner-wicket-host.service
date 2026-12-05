@@ -6,7 +6,8 @@ After=network-online.target
 Environment=MF_URL=https://home1.local:20000
 Environment=MF_CA_FILE=%h/.config/microforge/mf-cert.pem
 Environment=MF_TOKEN_FILE=%h/.config/microforge/runner-wicket-host-token
-ExecStart=%h/.local/bin/mf runner --profile wicket-host --ssh ci@127.0.0.1 --ssh-port 2223 --ssh-key %h/.ssh/ci-vm_ed25519 --known-hosts %h/.ssh/known_hosts_ci_vm --workdir %h/work/mf-runner
+ExecStart=%h/.local/bin/mf runner --profile wicket-host --ssh ci@127.0.0.1 --ssh-port 2223 --ssh-key %h/.ssh/ci-vm_ed25519 --known-hosts %h/.ssh/known_hosts_ci_vm --workdir %h/work/mf-runner \
+  --start-cmd 'sudo -n systemctl start ci-vm' --stop-cmd 'sudo -n systemctl stop ci-vm' --idle-stop 900
 Restart=always
 RestartSec=30
 

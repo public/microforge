@@ -345,8 +345,18 @@ fn a_runner_profile_runs_on_main_through_mf_runner_and_never_on_a_branch() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let staged = tmp.path().join("runner");
-    let r = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(&staged).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
+    // Its machine (mf-myo.3): stopped once idle (here at once: --idle-stop 0), started for the job.
+    let machine = tmp.path().join("machine");
+    let (start_cmd, stop_cmd) = (format!("echo start >> '{}'", machine.display()), format!("echo stop >> '{}'", machine.display()));
+    let r = Command::new(MF)
+        .args(["runner", "--profile", "host", "--local", "--once", "--idle-stop", "0", "--start-cmd", &start_cmd, "--stop-cmd", &stop_cmd, "--workdir"])
+        .arg(&staged)
+        .env("MF_URL", &s.url)
+        .env("MF_TOKEN", &rtok)
+        .output()
+        .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(std::fs::read_to_string(&machine).unwrap(), "stop\nstart\n", "{}", String::from_utf8_lossy(&r.stderr));
     assert!(String::from_utf8_lossy(&r.stderr).contains("exit 0"), "{}", String::from_utf8_lossy(&r.stderr));
     let deadline = Instant::now() + Duration::from_secs(30);
     let main_ci = loop {
@@ -362,7 +372,7 @@ fn a_runner_profile_runs_on_main_through_mf_runner_and_never_on_a_branch() {
     assert_eq!(suite["summary"], "runner suite: all good", "{suite}");
     let run = main_ci["ci"]["run"].as_u64().unwrap();
     let log = ok(&mf(&s, &owner, &["-R", "rr", "ci", "log", &run.to_string(), "--job", "e2e/suite"]));
-    assert!(log.contains("waiting for a runner of profile host") && log.contains("suite-ran-on-the-runner") && log.contains("$MF_OUT: kept 1 file(s)"), "{log}");
+    assert!(log.contains("waiting for a runner of profile host") && log.contains("starting the machine for this job") && log.contains("suite-ran-on-the-runner") && log.contains("$MF_OUT: kept 1 file(s)"), "{log}");
     // Its staging directory is gone, and nothing is left for a runner to take.
     assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 0);
     let none = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(&staged).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();

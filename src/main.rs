@@ -256,6 +256,15 @@ enum Cmd {
         /// Take one job (or none), then stop.
         #[arg(long)]
         once: bool,
+        /// A shell command that starts the machine jobs run on (mf-myo.3: ci-vm), run before a job
+        /// when it isn't up; with --ssh, the runner then waits for ssh to answer.
+        #[arg(long)]
+        start_cmd: Option<String>,
+        /// A shell command that stops that machine once no job came for --idle-stop seconds.
+        #[arg(long)]
+        stop_cmd: Option<String>,
+        #[arg(long, default_value_t = 900)]
+        idle_stop: u64,
     },
     /// Ready this clone for an agent session (mf-tj0.3): git's credential helper, Beads' config,
     /// Claude Code hooks that run mf prime (and BEADS_ACTOR for an agent token), the microforge
@@ -914,13 +923,14 @@ fn run(cli: Cli) -> Result<i32> {
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };
             client()?.queue(one.as_deref(), *by_state)?
         }
-        Cmd::Runner { profile, ssh, ssh_port, ssh_key, known_hosts, local, workdir, once } => {
+        Cmd::Runner { profile, ssh, ssh_port, ssh_key, known_hosts, local, workdir, once, start_cmd, stop_cmd, idle_stop } => {
             let exec = match (ssh, local) {
                 (Some(t), false) => runner::Exec::Ssh { target: t.clone(), port: *ssh_port, key: ssh_key.clone(), known_hosts: known_hosts.clone() },
                 (None, true) => runner::Exec::Local,
                 _ => bail!("say where jobs run: --ssh user@host, or --local"),
             };
-            runner::Runner { client: client()?, profile: profile.clone(), exec, workdir: workdir.clone(), once: *once }.run()?;
+            let machine = runner::Machine { start: start_cmd.clone(), stop: stop_cmd.clone(), idle_stop: std::time::Duration::from_secs(*idle_stop) };
+            runner::Runner { client: client()?, profile: profile.clone(), exec, workdir: workdir.clone(), once: *once, machine }.run()?;
         }
         Cmd::Passkey { cmd: PasskeyCmd::Enrol } => client()?.passkey_enrol()?,
         Cmd::Passkey { cmd: PasskeyCmd::List } => client()?.passkey_list()?,
