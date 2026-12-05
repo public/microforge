@@ -511,35 +511,41 @@ impl Drop for RoomTicket {
 /// How often a job waiting behind an older one of its size checks whether it's first.
 const ROOM_TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(1) };
 
+/// How long a job may wait for room for its box (mf-1t0): past it, the job ends as not run (an
+/// error, rerun with `mf ci run`), never as a test failure. Long, so in practice it waits.
+pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(12 * 3600) };
+
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
-    let deadline = Instant::now() + timeout + GRACE;
+    let since = Instant::now();
+    let not_run = |why: &str| anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60);
     // Others of its size already waiting: it queues behind them before asking at all.
     let mut waiting: Option<RoomTicket> = RoomTicket::anyone_waiting(child).then(|| RoomTicket::new(child));
     loop {
         // Behind an older job of the same size: wait for it to get its room (or give up) first.
         if let Some(t) = &waiting {
             if !t.first() {
-                if Instant::now() + r.start_timeout >= deadline {
-                    return Ok(Ended::Box("its node never had room for its box (it waited behind older jobs of its size)".into()));
+                if since.elapsed() >= ROOM_WAIT_MAX {
+                    return Err(not_run("it waited behind older jobs of its size"));
                 }
                 crate::ci::wait_for_room(ROOM_TURN_POLL);
                 continue;
             }
         }
-        // The box gets what is left of the job's time, so it never outlives mf's wait.
-        let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(GRACE).max(Duration::from_secs(60));
-        match try_child(r, feed, child, secret, log, left, deadline)? {
+        // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
+        // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
+        let deadline = Instant::now() + timeout + GRACE;
+        match try_child(r, feed, child, secret, log, timeout, deadline)? {
             Try::Ended(e) => return Ok(e),
             Try::NoRoom(why) => {
-                if Instant::now() + NO_ROOM_RETRY + r.start_timeout >= deadline {
-                    return Ok(Ended::Box(format!("its node never had room for its box: {why}")));
+                if since.elapsed() + NO_ROOM_RETRY >= ROOM_WAIT_MAX {
+                    return Err(not_run(&why.chars().take(300).collect::<String>()));
                 }
                 if waiting.is_none() {
                     waiting = Some(RoomTicket::new(child));
                 }
                 {
                     let mut f = log.lock().unwrap();
-                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet (or no free child slot); asking again in {}s, first among jobs of its size, without holding a CI slot meanwhile ({})", NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
+                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet (or no free child slot); asking again in {}s, first among jobs of its size, without holding a CI slot meanwhile; its timeout starts with its box ({})", NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
                 }
                 crate::ci::wait_for_room(NO_ROOM_RETRY);
             }
@@ -981,16 +987,21 @@ mod tests {
     }
 
     #[test]
-    fn no_room_until_the_deadline_is_the_boxs_end() {
-        let (gw, _) = idle_gateway(None, |run| {
+    fn no_room_takes_none_of_the_jobs_time_and_too_long_a_wait_is_not_run_not_a_failure() {
+        // mf-1t0: a 1 s job whose node never has room keeps asking (its time starts with its box),
+        // and past the room wait (2 s in tests) it ends as an error, never as the job failing.
+        let (gw, spawns) = idle_gateway(None, |run| {
             Some(format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"no room on this node for the box"}}"#))
         });
-        // A 1 s job: no time to ask again.
-        let (ended, _, _) = go_idle(gw, Duration::from_secs(200), Duration::from_secs(1));
-        match ended {
-            Ended::Box(why) => assert!(why.contains("never had room"), "{why}"),
-            other => panic!("{other:?}"),
-        }
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("true");
+        let logdir = tempfile::tempdir().unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(200), fetch: None };
+        // A size of its own: jobs of one size queue for room together, and other tests use 1g/1.
+        let c = Child { name: "mf-ci-test", image: None, memory: "999m", cpus: 9, reach: &[] };
+        let e = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(1), None, None).unwrap_err();
+        assert!(format!("{e:#}").contains("not run: no node had room"), "{e:#}");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "it asked again past its own 1 s timeout");
     }
 
 }
