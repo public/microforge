@@ -131,8 +131,10 @@ wicket message through its gateway, which wakes a sleeping agent. The message's 
 ## The merge queue
 
 `mf merge --queue` works as GitHub's merge queue does (mf-grr.6). Each queued branch is tested as
-a stacked candidate: main, every branch ahead of it in the queue, and it, rebased on the server
-(authors kept, microforge the committer) and kept under `refs/mf/queue/<id>`. Up to four
+a stacked candidate: main, every branch ahead of it in the queue, and it, squashed on the server
+into one commit (its net change, so merges of main into the branch are fine; every commit's title
+and body in order, merges left out; its first author, others as Co-authored-by; microforge the
+committer) and kept under `refs/mf/queue/<id>`. `mf queue` says why a branch was dropped. Up to four
 candidates per repo run CI at once, so a branch doesn't wait for the one ahead to merge and then
 run again. When the front candidate passes, its branch moves to it and main fast-forwards; the
 next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
@@ -225,7 +227,7 @@ git config --global credential.https://home1.local:20000.helper \
 - A repo's own settings are `.mf/config.toml` on `main` (never a branch's copy):
   `ignore_branches = ["__dolt_*"]` gives the branches it matches no CI and leaves them out of the
   queue. The queue also leaves out a branch whose every change is already on `main`, such as one
-  whose rebased copy was merged.
+  whose squashed copy was merged.
 - `mf merge` moves `main` only to a commit with a `pass` CI note, as a fast-forward. Reviews
   (approve, changes, request) are notes for whoever reads them; they don't hold `main`.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an

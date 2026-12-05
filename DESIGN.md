@@ -43,7 +43,7 @@ One `mf` binary, one data root (`MF_ROOT`), no web UI:
   network) and writes `refs/notes/ci`.
 - `mf approve` / `mf review` writes `refs/notes/review` for one SHA: a note, not a gate.
 - `mf merge` fast-forwards `main` only when that SHA has a `pass` CI note;
-  `mf merge --queue` lines branches up and rebases each onto `main` in turn.
+  `mf merge --queue` lines branches up and squashes each onto `main` in turn.
 - Client commands (`mf repo`, `mf status`, `mf ci status|wait|log`,
   `mf approve`, `mf merge`) over HTTP with `MF_URL` + `MF_TOKEN`, all with `--json`.
 

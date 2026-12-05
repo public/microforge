@@ -1228,6 +1228,9 @@ pub fn queue_by_issue(v: &Value) -> String {
                         if let Some(q) = i["merge_queue"].as_object() {
                             said = format!("{said}; merge queue #{}: {}", q["place"], q["why"].as_str().unwrap_or(""));
                         }
+                        if let Some(d) = i["dropped"].as_str() {
+                            said = format!("{said}; dropped from the merge queue: {d}");
+                        }
                         out.push(format!("{indent}{branch} {} — {said}", &sha[..8.min(sha.len())]));
                     }
                 }

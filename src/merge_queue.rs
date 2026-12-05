@@ -1,8 +1,11 @@
 //! The merge queue (mf-grr.4, mf-grr.6). main only moves by fast-forward, so sibling
 //! branches stop fitting once one of them lands. As GitHub's queue does, each queued branch is
-//! tested as a stacked candidate: main, every branch ahead of it in the queue, and it, rebased
-//! on the server (the author stays as it was; microforge is the committer, Alex's call) and kept
-//! under refs/mf/queue/<id>, up to BATCH entries per repo.
+//! tested as a stacked candidate: main, every branch ahead of it in the queue, and it, squashed
+//! on the server into one commit (mf-ab8, Alex 2026-12-05: developers merge main into their
+//! branches, which a rebase undid): its net change, its first author (others as Co-authored-by),
+//! every commit's title and body in order but merges, microforge the committer. A branch that is
+//! already one commit on its base is its own candidate. Kept under refs/mf/queue/<id>, up to
+//! BATCH entries per repo.
 //!
 //! Batched (mf-myo.1, Alex 2026-12-05: one CI run for N branches): only the top candidate of the
 //! stack runs CI, since it holds main and every branch below it. When it passes, so do they all:
@@ -200,40 +203,91 @@ pub fn places(forge: &Forge) -> Vec<(String, String, usize, Entry)> {
     out
 }
 
-/// Rebase `sha` onto `main` in a worktree of the bare repo: the new head, or the conflicting files.
-fn rebase(repo: &Path, work: &Path, sha: &str, main: &str) -> Result<std::result::Result<String, Vec<String>>> {
-    std::fs::create_dir_all(work)?;
-    let dir = tempfile::Builder::new().prefix("mf-rebase-").tempdir_in(work)?;
-    let wt = dir.path().join("wt");
-    let g = |args: &[&str], cwd: Option<&Path>| -> std::process::Output {
-        let mut c = std::process::Command::new("git");
-        if let Some(d) = cwd {
-            c.arg("-C").arg(d);
-        } else {
-            c.arg("--git-dir").arg(repo);
-        }
-        // microforge commits the rebase; each commit keeps its own author.
-        c.env("GIT_COMMITTER_NAME", "microforge").env("GIT_COMMITTER_EMAIL", "mf@localhost").env_remove("GIT_AUTHOR_NAME").env_remove("GIT_AUTHOR_EMAIL");
-        c.args(args).output().expect("running git")
-    };
-    let o = g(&["worktree", "add", "--detach", "--quiet", &wt.to_string_lossy(), sha], None);
-    if !o.status.success() {
-        bail!("git worktree add: {}", String::from_utf8_lossy(&o.stderr).trim());
+/// `head`'s branch as one commit on `base` (Alex, 2026-12-05: the queue squashes, as wicket's
+/// developers merge main into their branches, and a rebase replayed their commits without those
+/// merges, into the conflicts they had resolved): the tree of `head` merged onto `base`, and a
+/// message keeping every commit's title and body, in order, but merges. The new commit, or the
+/// conflicting files. `main`: what the branch's own commits are counted from.
+fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
+    let git = |args: &[&str]| std::process::Command::new("git").arg("--git-dir").arg(repo).args(args).output().context("running git");
+    let o = git(&["merge-tree", "--write-tree", "--name-only", "--no-messages", base, head])?;
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    let mut lines = out.lines();
+    let tree = lines.next().unwrap_or("").trim().to_string();
+    match o.status.code() {
+        Some(0) => {}
+        Some(1) => return Ok(Err(lines.filter(|l| !l.is_empty()).map(str::to_string).collect())),
+        _ => bail!("git merge-tree: {}", String::from_utf8_lossy(&o.stderr).trim()),
     }
-    let result = (|| {
-        let o = g(&["-c", "core.hooksPath=/dev/null", "rebase", "--quiet", main], Some(&wt));
-        if !o.status.success() {
-            let c = g(&["diff", "--name-only", "--diff-filter=U"], Some(&wt));
-            let files: Vec<String> = String::from_utf8_lossy(&c.stdout).lines().map(str::to_string).collect();
-            g(&["rebase", "--abort"], Some(&wt));
-            return Ok(Err(if files.is_empty() { vec![String::from_utf8_lossy(&o.stderr).trim().to_string()] } else { files }));
+    let range = match main {
+        Some(m) => format!("{m}..{head}"),
+        None => head.to_string(),
+    };
+    let o = git(&["log", "--reverse", "--no-merges", "--format=%H", &range])?;
+    let commits: Vec<String> = String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect();
+    let field = |c: &str, f: &str| -> Result<String> { Ok(String::from_utf8_lossy(&git(&["log", "-1", &format!("--format={f}"), c])?.stdout).trim_end().to_string()) };
+    let mut msg = String::new();
+    let mut authors: Vec<(String, String)> = vec![];
+    for (k, c) in commits.iter().enumerate() {
+        let (subject, body) = (field(c, "%s")?, field(c, "%b")?);
+        if k == 0 {
+            msg.push_str(&subject);
+            msg.push_str("\n");
+            if commits.len() > 1 {
+                msg.push_str(&format!("\n{} commits, squashed by the merge queue; each one's message follows, in order.\n", commits.len()));
+            }
         }
-        let h = g(&["rev-parse", "HEAD"], Some(&wt));
-        Ok(Ok(String::from_utf8_lossy(&h.stdout).trim().to_string()))
-    })();
-    g(&["worktree", "remove", "--force", &wt.to_string_lossy()], None);
-    g(&["worktree", "prune"], None);
-    result
+        if commits.len() > 1 {
+            msg.push_str(&format!("\n{subject}\n"));
+        }
+        if !body.is_empty() {
+            msg.push_str(&format!("\n{body}\n"));
+        }
+        let a = (field(c, "%an")?, field(c, "%ae")?);
+        if !authors.contains(&a) {
+            authors.push(a);
+        }
+    }
+    if commits.is_empty() {
+        msg = format!("merge {}\n", &head[..12.min(head.len())]);
+    }
+    for (n, e) in authors.iter().skip(1) {
+        if !msg.contains(&format!("Co-authored-by: {n} <{e}>")) {
+            msg.push_str(&format!("\nCo-authored-by: {n} <{e}>"));
+        }
+    }
+    let (an, ae) = authors.first().cloned().unwrap_or_else(|| ("microforge".into(), "mf@localhost".into()));
+    let mut c = std::process::Command::new("git");
+    c.arg("--git-dir").arg(repo).args(["commit-tree", &tree, "-p", base, "-F", "-"]);
+    c.env("GIT_AUTHOR_NAME", an).env("GIT_AUTHOR_EMAIL", ae).env("GIT_COMMITTER_NAME", "microforge").env("GIT_COMMITTER_EMAIL", "mf@localhost");
+    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().context("running git commit-tree")?;
+    std::io::Write::write_all(child.stdin.as_mut().context("git commit-tree's stdin")?, msg.as_bytes())?;
+    let o = child.wait_with_output()?;
+    if !o.status.success() {
+        bail!("git commit-tree: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+}
+
+/// Whether `head` is already one commit on `base`: then it's its own squash, and its CI counts.
+fn one_commit_on(repo: &Path, head: &str, base: &str) -> bool {
+    std::process::Command::new("git").arg("--git-dir").arg(repo).args(["rev-parse", &format!("{head}^")]).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == base)
+}
+
+/// The reason each branch's latest queue entry was dropped, while the branch is where it was then
+/// and isn't queued again: (repo, ref, why). mf queue shows it (mf-ab8): a branch dropped for a
+/// conflict otherwise just left the queue.
+pub fn drops(forge: &Forge) -> Vec<(String, String, String, String)> {
+    let q = load(forge).unwrap_or_default();
+    let mut latest: std::collections::HashMap<(String, String), &Entry> = Default::default();
+    for e in &q {
+        let k = (e.repo.clone(), e.git_ref.clone());
+        if latest.get(&k).is_none_or(|o| o.id < e.id) {
+            latest.insert(k, e);
+        }
+    }
+    latest.into_values().filter(|e| e.state == "dropped").map(|e| (e.repo.clone(), e.git_ref.clone(), e.why.clone(), e.head.clone().or(e.sha.clone()).unwrap_or_default())).collect()
 }
 
 /// Candidates per repo whose CI runs at once (mf-grr.6).
@@ -383,8 +437,8 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         if !kept {
             let cand = match &base {
                 None => head.clone(),
-                Some(b) if git::is_ancestor(&repo, b, &head)? => head.clone(),
-                Some(b) => match rebase(&repo, &forge.root.work_dir(), &head, b)? {
+                Some(b) if one_commit_on(&repo, &head, b) => head.clone(),
+                Some(b) => match squash(&repo, &head, b, main.as_deref())? {
                     Ok(new) => new,
                     Err(files) => {
                         let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };

@@ -301,8 +301,8 @@ enum Cmd {
     Merge {
         #[arg(required = true)]
         targets: Vec<String>,
-        /// Put them in the merge queue instead: mf rebases each onto main in turn when it must,
-        /// reruns its CI, and fast-forwards when green (mf-grr.4).
+        /// Put them in the merge queue instead: mf squashes each onto main in turn (one commit,
+        /// keeping every commit's message), reruns its CI, and fast-forwards when green (mf-ab8).
         #[arg(long)]
         queue: bool,
         /// With --queue: to the front of the queue, behind only a branch already in its CI (mf-62g).

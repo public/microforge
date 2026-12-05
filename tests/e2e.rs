@@ -2767,6 +2767,96 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
 }
 
 #[test]
+fn the_merge_queue_squashes_a_branch_that_merged_main_and_says_why_it_dropped_one() {
+    // mf-ab8 (Alex, 2026-12-05): wicket's developers merge main into their branches. A rebase
+    // replayed their first commit without the merge that resolved its conflict, and the queue
+    // dropped the branch with no reason shown. Now each branch lands as one commit: the branch's
+    // net change on main, every commit's title and body in order, merges of main left out.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "sqm"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/sqm.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "sqm"], args].concat());
+    let commit_as = |who: &str, msg: &str| {
+        ok(&git(&work, &["add", "-A"]));
+        ok(&Command::new("git").current_dir(&work).args(["-c", &format!("user.name={who}"), "-c", &format!("user.email={}@example.invalid", who.to_lowercase()), "commit", "-q", "-m", msg]).output().unwrap());
+    };
+    let wait = |branch: &str| {
+        let ci = json(&a(&["ci", "wait", branch, "--timeout", "120", "--json"]));
+        assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    };
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-60-base"]));
+    write_ci(&work, "echo ok");
+    std::fs::write(work.join("shared"), "one\n").unwrap();
+    commit_as("Ada", "base");
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-60-base"]));
+    wait("agent/mf-60-base");
+    ok(&a(&["merge", "agent/mf-60-base"]));
+    // The branch: two commits by two people, the first changing the line main will change too.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-61-feature", "agent/mf-60-base"]));
+    std::fs::write(work.join("shared"), "feature\n").unwrap();
+    commit_as("Ada", "feat: the feature (mf-61)\n\nWhy the feature is as it is.");
+    std::fs::write(work.join("more"), "more\n").unwrap();
+    commit_as("Bob", "fix: the feature's edge (mf-61)\n\nThe edge case, explained.");
+    // Main moves under it, on the same line.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-62-other", "agent/mf-60-base"]));
+    std::fs::write(work.join("shared"), "other\n").unwrap();
+    commit_as("Cy", "other");
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-62-other"]));
+    wait("agent/mf-62-other");
+    ok(&a(&["merge", "agent/mf-62-other"]));
+    // The developer merges main in and resolves the conflict there, as wicket's do.
+    ok(&git(&work, &["checkout", "-q", "agent/mf-61-feature"]));
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    let _ = Command::new("git").current_dir(&work).args(["-c", "user.name=Ada", "-c", "user.email=ada@example.invalid", "merge", "-q", "origin/main"]).output().unwrap();
+    std::fs::write(work.join("shared"), "feature and other\n").unwrap();
+    commit_as("Ada", "Merge main into agent/mf-61-feature");
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-61-feature"]));
+    wait("agent/mf-61-feature");
+    ok(&a(&["merge", "--queue", "agent/mf-61-feature"]));
+    let bare = root.join("repos/sqm.git");
+    let g = |args: &[&str]| ok(&Command::new("git").arg("--git-dir").arg(&bare).args(args).output().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while g(&["log", "-1", "--format=%s", "main"]).trim() != "feat: the feature (mf-61)" {
+        assert!(Instant::now() < deadline, "it never merged: {}", ok(&a(&["queue"])));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // One commit on main's previous head, with the resolved tree, Ada's, every message but the merge's.
+    assert_eq!(g(&["rev-list", "--count", "main~1..main"]).trim(), "1");
+    assert_eq!(g(&["log", "-1", "--format=%P", "main"]).split_whitespace().count(), 1, "not a merge");
+    assert_eq!(g(&["show", "main:shared"]), "feature and other\n");
+    assert_eq!(g(&["show", "main:more"]), "more\n");
+    assert_eq!(g(&["log", "-1", "--format=%an", "main"]).trim(), "Ada");
+    let msg = g(&["log", "-1", "--format=%B", "main"]);
+    for want in ["feat: the feature (mf-61)", "Why the feature is as it is.", "fix: the feature's edge (mf-61)", "The edge case, explained.", "Co-authored-by: Bob <bob@example.invalid>"] {
+        assert!(msg.contains(want), "{want:?} missing from {msg}");
+    }
+    assert!(msg.find("Why the feature").unwrap() < msg.find("The edge case").unwrap(), "in order: {msg}");
+    assert!(!msg.contains("Merge main"), "merges of main are left out: {msg}");
+
+    // A real conflict is dropped, and mf queue says why while the branch is where it was.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-63-clash", "agent/mf-60-base"]));
+    std::fs::write(work.join("shared"), "clash\n").unwrap();
+    commit_as("Ada", "clash (mf-63)");
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-63-clash"]));
+    wait("agent/mf-63-clash");
+    ok(&a(&["merge", "--queue", "agent/mf-63-clash"]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let q = ok(&a(&["queue"]));
+        if q.contains("dropped from the merge queue: conflicts with main: shared") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no drop reason shown: {q}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
 fn the_merge_queue_tests_stacked_candidates_at_once_and_drops_only_the_failing_one() {
     // mf-grr.6: as GitHub's queue, each branch is tested on main and everything ahead of it, all at
     // once; a failure is the branch's own only when everything ahead passed.

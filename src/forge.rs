@@ -688,6 +688,7 @@ impl Forge {
         let mut items = vec![];
         let spooled = self.spooled()?;
         let places = crate::merge_queue::places(self);
+        let drops = crate::merge_queue::drops(self);
         for name in repos {
             let repo = self.repo(&name)?;
             let main = git::resolve(&repo, MAIN)?;
@@ -776,6 +777,8 @@ impl Forge {
                     "repo": name,
                     "ref": full,
                     "merge_queue": queued,
+                    // Why the queue dropped it, while it's where it was then (mf-ab8).
+                    "dropped": drops.iter().find(|(r, f, _, at)| r == &name && f == &full && at == &sha && queued.is_none()).map(|(_, _, why, _)| why.clone()),
                     "ahead": ahead,
                     "epic": issue.as_deref().and_then(epic_of),
                     "merge": merge["merge"],
