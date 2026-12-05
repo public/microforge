@@ -137,6 +137,8 @@ async function draw() {{
   if (!live.some(b => b.merge_queue)) out.push(section('Merge queue', []));
   const ci = live.filter(b => !b.merge_queue && b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
   out.push(section('Waiting for CI', ci.map(b => [b.repo, branchLink(b), b.issue || '', status(b.ci)]), ['repo', 'branch', 'issue', 'CI']));
+  const review = live.filter(b => b.requested);
+  out.push(section('Review requested', review.map(b => [b.repo, branchLink(b), b.issue || '', b.why || '']), ['repo', 'branch', 'issue', 'state']));
   const green = live.filter(b => !b.merge_queue && b.waiting_on === 'merge');
   out.push(section('Green, not queued', green.map(b => [b.repo, branchLink(b), b.issue || '', b.why || '']), ['repo', 'branch', 'issue', 'state']));
   const agent = live.filter(b => b.waiting_on === 'agent').length;
@@ -153,9 +155,10 @@ tick();
     )
 }
 
-/// `GET /ui/needs` (mf-ys9.2), the front door: what needs the signed-in person, live. Approvals
-/// waiting for their passkey, a red main, review requests, branches ready to merge and failing CI,
-/// from `/api/needs` and `/api/queue`, every value set as text.
+/// `GET /ui/needs` (mf-ys9.2), the front door: what only the signed-in person can do, live.
+/// Approvals waiting for their passkey and a red main, from `/api/needs` alone (small and quick);
+/// every value set as text. Branches, reviews and failing CI belong to the agents that own them and
+/// are on `/ui/queue` (Alex: a long list of failed builds that didn't need him, and slow).
 pub fn needs_page() -> String {
     format!(
         r#"{PAGE_HEAD}
@@ -166,33 +169,24 @@ h2{{margin-top:1.4em;font-size:1.1em}}.none{{color:#666}}nav a{{margin-right:.5e
 <script>
 const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
 const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
-const enc = s => s.split('/').map(encodeURIComponent).join('/');
-const short = r => r.replace(/^refs\/heads\//, '');
 async function get(path) {{ const r = await fetch(path); if (r.status === 401) {{ location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }} if (!r.ok) {{ let m = r.status; try {{ m = (await r.json()).error || m; }} catch (_) {{}} throw new Error(m); }} return r.json(); }}
 function row(cells) {{ const tr = el('tr'); for (const c of cells) {{ const td = el('td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 const status = s => el('span', s || 'none', 's ' + (s || ''));
-const branchLink = b => link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), b.repo + ' ' + short(b.ref));
 function section(title, rows, head) {{
   const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
   if (!rows.length) {{ box.append(el('p', 'Nothing.', 'none')); return box; }}
   const t = el('table'); if (head) t.append(row(head)); for (const r of rows) t.append(row(r)); box.append(t); return box;
 }}
 async function draw() {{
-  const [needs, queue] = await Promise.all([get('/api/needs'), get('/api/queue')]);
+  const needs = await get('/api/needs');
   const approve = needs.approvals.map(a => [link(a.url, 'Approve'), a.action, 'asked by ' + a.asked_by]);
   const red = needs.mains.filter(m => m.status === 'fail' || m.status === 'error')
     .map(m => [status(m.status), link('/ui/ci/' + encodeURIComponent(m.repo) + '/main', m.repo + ' main'), m.summary || '', m.run != null ? 'run ' + m.run : '']);
-  const review = queue.filter(b => b.requested).map(b => [branchLink(b), b.issue || '', b.why]);
-  const ready = queue.filter(b => b.waiting_on === 'merge').map(b => [branchLink(b), b.issue || '', b.merge_queue ? 'merge queue #' + b.merge_queue.place + ': ' + (b.merge_queue.why || b.merge_queue.state) : 'green']);
-  const failing = queue.filter(b => b.ci === 'fail' || b.ci === 'error').map(b => [status(b.ci), branchLink(b), b.issue || '']);
-  const running = queue.filter(b => b.waiting_on === 'ci').length + needs.mains.filter(m => m.status === 'running' || m.status === 'queued' || m.status === 'pending').length;
-  document.getElementById('sub').textContent = 'Signed in as ' + needs.user + '. ' + running + ' CI run(s) going. Updated ' + new Date().toLocaleTimeString() + '.';
+  const n = approve.length + red.length;
+  document.getElementById('sub').textContent = 'Signed in as ' + needs.user + '. ' + (n ? n + ' thing(s) need you.' : 'Nothing needs you.') + ' Updated ' + new Date().toLocaleTimeString() + '.';
   document.getElementById('body').replaceChildren(
     section('Approve with your passkey', approve),
-    section('Main is red', red),
-    section('Review requested', review, ['branch', 'issue', 'state']),
-    section('Ready to merge', ready, ['branch', 'issue', 'state']),
-    section('CI failing', failing, ['', 'branch', 'issue']));
+    section('Main is red', red));
 }}
 // Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
 let timer = null;
