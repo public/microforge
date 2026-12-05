@@ -331,7 +331,7 @@ fn html_resp(s: String) -> Resp {
         200,
         vec![
             header("Content-Type", "text/html; charset=utf-8"),
-            header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"),
+            header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'"),
             header("Referrer-Policy", "no-referrer"),
         ],
         Box::new(std::io::Cursor::new(s.into_bytes())),
@@ -351,6 +351,16 @@ fn public_passkey_route(forge: &Forge, req: &mut Request, path: &str) -> Option<
         (Method::Get, ["ui", "enrol"]) => Ok(html_resp(crate::passkeys::enrol_page())),
         (Method::Get, ["ui", "approve", _]) => Ok(html_resp(crate::passkeys::approve_page())),
         (Method::Get, ["ui", "signin"]) => Ok(html_resp(crate::passkeys::signin_page())),
+        // The pages' stylesheets and fonts (mf-v5v): public, as the sign-in page needs them.
+        (Method::Get, ["ui", "static", rest @ ..]) => match crate::web::asset(&rest.join("/")) {
+            Some((bytes, kind)) => Ok(Response::new(
+                200,
+                vec![header("Content-Type", kind), header("Cache-Control", "public, max-age=3600"), header("X-Content-Type-Options", "nosniff")],
+                Box::new(std::io::Cursor::new(bytes)),
+                Some(bytes.len() as u64),
+            )),
+            None => Ok(text_resp(404, "not found\n".into())),
+        },
         (Method::Post, ["api", "signin", "options"]) => crate::passkeys::signin_options(forge).map(|v| json_resp(200, &v)),
         (Method::Post, ["api", "signin", "finish"]) => crate::passkeys::signin_finish(forge, &read_body(req))
             .map(|(v, secret)| json_resp(200, &v).with_header("Set-Cookie", &session_cookie(&secret, crate::passkeys::SESSION_TTL))),

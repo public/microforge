@@ -1,0 +1,89 @@
+/* ma controls: the browser's own form controls, on the baseline. No new elements: native controls
+   keep their form behaviour, their accessibility and their ids. Everything is in a layer and at zero
+   specificity (:where), so an app's own CSS always wins.
+   Heights come from --ma-control (three half-baselines, four for a finger). */
+@layer ma.controls {
+  :where(button, input, select, textarea) { font: inherit; color: inherit; margin: 0; }
+  :where(button, input, select, textarea):focus-visible { outline: 2px solid var(--ma-focus); outline-offset: 3px; }
+  :where(button, input, select, textarea):disabled { opacity: .45; cursor: not-allowed; }
+
+  /* buttons: squircle = you can act on this. Filled by default; .ma-quiet outlined; .ma-danger in
+     colour A, the colour of a problem (deny, stop) */
+  :where(button, .ma-btn) {
+    display: inline-flex; align-items: center; justify-content: center; gap: var(--ma-r2);
+    height: calc(var(--ma-h) * var(--ma-control)); padding: 0 var(--ma-r4); border: 0; cursor: pointer;
+    font: 600 .875rem / 1 var(--ma-sans); white-space: nowrap; text-decoration: none;
+    background: var(--ma-act-bg); color: var(--ma-act-fg);
+    border-radius: var(--ma-r3); corner-shape: squircle;
+    transition: background var(--ma-t2) var(--ma-glide), color var(--ma-t2), transform var(--ma-t1) var(--ma-glide);
+  }
+  @supports not (corner-shape: squircle) { :where(button, .ma-btn) { border-radius: var(--ma-r1); } }
+  :where(button, .ma-btn):hover:not(:disabled) { background: var(--ma-act-hover); }
+  :where(button, .ma-btn):active:not(:disabled) { transform: scale(.97); }
+  :where(.ma-quiet) { background: transparent; color: var(--ma-fg); box-shadow: inset 0 0 0 1.5px var(--ma-fg); }
+  :where(.ma-quiet):hover:not(:disabled) { background: color-mix(in srgb, var(--ma-b) 14%, transparent); }
+  :where(.ma-danger) { background: var(--ma-a-text); color: var(--ma-bg); }
+  :where(.ma-danger):hover:not(:disabled) { background: var(--ma-fg); }
+  :where(.ma-link) { background: none; color: var(--ma-b-text); padding: 0; height: auto; text-decoration: underline; text-underline-offset: .2em; font-weight: 500; }
+
+  /* a label around a control: its words on one baseline line, the control under it */
+  :where(label.ma-label) { display: grid; font: 500 .764rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); letter-spacing: .02em; }
+
+  /* text inputs and selects */
+  :where(input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=file], [type=hidden], [type=submit], [type=button]), select) {
+    height: calc(var(--ma-h) * var(--ma-control)); padding: 0 var(--ma-r3); border: 0; outline-offset: 3px;
+    background: var(--ma-raised); color: var(--ma-fg); box-shadow: inset 0 0 0 1px var(--ma-rule);
+    font: 400 .9375rem / 1 var(--ma-mono); letter-spacing: 0;
+    border-radius: var(--ma-r3); corner-shape: squircle;
+    transition: box-shadow var(--ma-t2) var(--ma-glide);
+  }
+  :where(select) { padding-right: var(--ma-r5); appearance: none;
+    background-image: linear-gradient(45deg, transparent 50%, var(--ma-fg-2) 50%), linear-gradient(-45deg, transparent 50%, var(--ma-fg-2) 50%);
+    background-size: 5px 5px; background-position: calc(100% - var(--ma-r3) - 5px) 50%, calc(100% - var(--ma-r3)) 50%; background-repeat: no-repeat; }
+  /* textareas: lines on the baseline, half a half-baseline of air above and below */
+  :where(textarea) {
+    display: block; min-height: calc(var(--ma-h) * var(--ma-control) * 2); padding: calc(var(--ma-h) / 2) var(--ma-r3); border: 0; resize: vertical;
+    background: var(--ma-raised); color: var(--ma-fg); box-shadow: inset 0 0 0 1px var(--ma-rule);
+    font: 400 .8125rem / var(--ma-lh) var(--ma-mono); border-radius: var(--ma-r2); corner-shape: squircle;
+  }
+  @supports not (corner-shape: squircle) { :where(input, select, textarea) { border-radius: var(--ma-r1); } }
+  :where(input, select, textarea):focus { box-shadow: inset 0 0 0 1.5px var(--ma-fg-2); }
+  /* refused: aria-invalid paints it; add .ma-jolt to shake it once (remove on animationend) */
+  :where(input, select, textarea)[aria-invalid="true"] { box-shadow: inset 0 0 0 1.5px var(--ma-a-text); }
+  :where(.ma-jolt) { animation: ma-jolt var(--ma-t4) var(--ma-settle); }
+  @keyframes ma-jolt { 18% { translate: -4px 0; } 36% { translate: 3px 0; } 54% { translate: -2px 0; } 72% { translate: 1px 0; } }
+
+  /* checkboxes and radios: a squircle box (act) and a circle (choice), each a control tall with its
+     words, so the whole line is the target */
+  :where(label:has(> input[type=checkbox], > input[type=radio])) {
+    display: inline-flex; align-items: center; gap: var(--ma-r2); min-height: calc(var(--ma-h) * var(--ma-control));
+    font: 400 .9375rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg); cursor: pointer;
+  }
+  :where(input[type=checkbox], input[type=radio]) {
+    appearance: none; flex: none; display: inline-grid; place-items: center; width: 1.125rem; height: 1.125rem; margin: 0;
+    background: var(--ma-raised); box-shadow: inset 0 0 0 1.5px var(--ma-fg-2); cursor: pointer;
+    transition: background var(--ma-t2) var(--ma-glide), box-shadow var(--ma-t2);
+  }
+  :where(input[type=checkbox]) { border-radius: .3rem; corner-shape: squircle; }
+  :where(input[type=radio]) { border-radius: 50%; }
+  :where(input[type=checkbox]):checked { background: var(--ma-fg); box-shadow: none; }
+  :where(input[type=checkbox]):checked::before {
+    content: ""; width: .32rem; height: .6rem; margin-top: -.12rem; rotate: 45deg;
+    box-shadow: inset -2px -2px 0 var(--ma-bg);
+  }
+  :where(input[type=radio]):checked { box-shadow: inset 0 0 0 1.5px var(--ma-fg); }
+  :where(input[type=radio]):checked::before { content: ""; width: .5rem; height: .5rem; border-radius: 50%; background: var(--ma-fg); }
+
+  /* radio cards: a choice with its consequence under it (e.g. how far to trust a request) */
+  :where(label.ma-choice) {
+    display: grid; grid-template-columns: auto 1fr; gap: 0 var(--ma-r2); align-items: baseline;
+    padding: calc(var(--ma-h) / 2) var(--ma-r3); min-height: calc(var(--ma-h) * var(--ma-control));
+    box-shadow: inset 0 0 0 1px var(--ma-rule); border-radius: var(--ma-r3); corner-shape: squircle; cursor: pointer;
+    font: 500 .9375rem / var(--ma-lh) var(--ma-sans);
+    transition: box-shadow var(--ma-t2) var(--ma-glide), background var(--ma-t2);
+  }
+  :where(label.ma-choice) > input { align-self: center; }
+  :where(label.ma-choice) > :not(input) { grid-column: 2; }
+  :where(label.ma-choice) small { font: 400 .8125rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
+  :where(label.ma-choice):has(input:checked) { box-shadow: inset 0 0 0 1.5px var(--ma-fg); background: var(--ma-raised); }
+}

@@ -868,8 +868,19 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let st = json(&mf(&s, &owner, &["--json", "passkey", "approve", "anything", "--wait", "0"]));
     assert_eq!(st["state"], "waiting", "a fresh approval waits: {st}");
     // Sign-in: the passkey signs a fresh challenge; the browser gets a session cookie.
-    let page = ureq::get(&format!("{}/ui/signin", s.url)).call().unwrap().into_string().unwrap();
+    let signin = ureq::get(&format!("{}/ui/signin", s.url)).call().unwrap();
+    // The pages' look (mf-v5v): ma's stylesheets and fonts and mf.css, served without a token, and
+    // only from here (no inline styles, no fonts from elsewhere).
+    let csp = signin.header("Content-Security-Policy").unwrap_or_default().to_string();
+    assert!(csp.contains("style-src 'self'") && csp.contains("font-src 'self'") && !csp.contains("style-src 'unsafe-inline'"), "{csp}");
+    let page = signin.into_string().unwrap();
     assert!(page.contains("navigator.credentials.get"));
+    assert!(page.contains("/ui/static/ma/ma.css") && page.contains("/ui/static/mf.css") && !page.contains("<style"), "{page}");
+    for (path, kind) in [("mf.css", "text/css"), ("ma/ma.css", "text/css"), ("ma/styles/tokens.css", "text/css"), ("ma/fonts/InstrumentSans.woff2", "font/woff2")] {
+        let r = ureq::get(&format!("{}/ui/static/{path}", s.url)).call().unwrap();
+        assert!(r.content_type().starts_with(kind), "{path}: {}", r.content_type());
+    }
+    assert!(matches!(ureq::get(&format!("{}/ui/static/ma/secrets.css", s.url)).call(), Err(ureq::Error::Status(404, _))), "only the assets, by name");
     let so: serde_json::Value = post("/api/signin/options", serde_json::json!({})).unwrap().into_json().unwrap();
     let signin = |count: u32| {
         let c = cdj("webauthn.get", so["challenge"].as_str().unwrap(), &origin);

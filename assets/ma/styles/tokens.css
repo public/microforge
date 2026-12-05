@@ -1,0 +1,133 @@
+/* ma tokens. Every value on a page should come from here, and every one can be overridden on
+   :root or on any element (it then applies to that subtree).
+
+   Proportion: a Modulor-style series. Red steps are phi^n rem; blue steps are double the red.
+   Rhythm: the baseline is 1.618rem; the vertical unit is half of it (--ma-h). Every line height,
+   gap, padding and control height is a whole number of --ma-h.
+   Surfaces: roles keep their names and change their values: light or dark as the system is set,
+   .ma-light or .ma-dark to force one.
+   Motion: durations live here only. Reduced motion collapses them in this one place. */
+
+@layer ma.tokens {
+  :root {
+    /* two knobs make the whole scale: change either and every size and the rhythm follow */
+    --ma-unit: 1rem;
+    --ma-ratio: 1.618;
+
+    /* controls: how many half-baselines a control is tall. Three where the pointer is fine; four
+       where it is a finger (52px on a phone, above the 44px touch-target minimum) */
+    --ma-control: 3;
+    --ma-chip: var(--ma-lh);                   /* a chip's height: one baseline, a control's on a touch screen */
+
+    /* the grid */
+    --ma-columns: 12;
+    --ma-margin: var(--ma-r3);
+    --ma-gutter: var(--ma-r2);
+
+    /* placement and size: components read these instead of having breakpoints of their own */
+    --ma-display-1-size: var(--ma-r5); --ma-display-1-lines: 2;
+    --ma-display-2-size: var(--ma-r5); --ma-display-2-lines: 2;
+    --ma-break-column: auto;                   /* where a headline with [break] starts */
+    --ma-row-id: 2 / 4; --ma-row-main: 4 / 10; --ma-row-end: 10 / 13; --ma-row-wide: 4 / -1;
+    /* the sheet: a bottom sheet on phones, a full-height panel at the right on wide screens */
+    --ma-sheet-inset: auto 0 0 0; --ma-sheet-width: 100%; --ma-sheet-height: auto; --ma-sheet-max-height: 85dvh;
+    --ma-sheet-radius: var(--ma-r4) var(--ma-r4) 0 0; --ma-sheet-from: 0 100%; --ma-sheet-handle: block;
+    /* the place nav: a bar at the bottom, in reach of the thumb, on phones; in the top bar on wide screens */
+    --ma-nav-position: fixed; --ma-nav-inset: auto 0 0 0; --ma-nav-justify: space-around;
+
+    /* three voices: a person wrote this / you operate this / the machine reports this */
+    --ma-serif: Fraunces, Georgia, serif;
+    --ma-sans: "Instrument Sans", system-ui, sans-serif;
+    --ma-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+    /* colour roles: A needs you, B informs, live means running */
+    --ma-a: #ff48b0; --ma-a-ink: #c2006f; --ma-a-light: #ff7cc8;
+    --ma-b: #0078bf; --ma-b-ink: #005f99; --ma-b-light: #5cb8ff;
+    --ma-live: #ffd23f;
+
+
+    /* motion: curvature-continuous curves and four durations */
+    --ma-settle: cubic-bezier(.34, 1.32, .5, 1);
+    --ma-glide: cubic-bezier(.22, .68, .16, 1);
+    --ma-t1: .236s; --ma-t2: .382s; --ma-t3: .618s; --ma-t4: 1s;
+    --ma-through: .7s;                         /* moving between rooms */
+    --ma-dim: brightness(.72) saturate(.85);   /* what is not where to look */
+    --ma-spin: 1.2s;                           /* one turn of a running indicator */
+    --ma-drift: 24s;                           /* slow movement that lasts as long as a state does (moiré) */
+    --ma-dwell: .5s; --ma-leave: .3s;          /* settle before going inside; grace before leaving */
+
+  }
+
+  /* the scale, derived from the two knobs. Custom properties are computed where they are declared,
+     so a different --ma-unit or --ma-ratio on part of a page needs the .ma-scale class there too:
+     <section class="ma-scale" style="--ma-ratio: 1.5"> */
+  :root, .ma-scale {
+    --ma-r1: calc(var(--ma-unit) * pow(var(--ma-ratio), -2));
+    --ma-r2: calc(var(--ma-unit) / var(--ma-ratio));
+    --ma-r3: var(--ma-unit);
+    --ma-r4: calc(var(--ma-unit) * var(--ma-ratio));
+    --ma-r5: calc(var(--ma-unit) * pow(var(--ma-ratio), 2));
+    --ma-r6: calc(var(--ma-unit) * pow(var(--ma-ratio), 3));
+    --ma-r7: calc(var(--ma-unit) * pow(var(--ma-ratio), 4));
+    --ma-b2: calc(var(--ma-r1) * 2); --ma-b3: calc(var(--ma-r2) * 2); --ma-b4: calc(var(--ma-r3) * 2);
+    --ma-b5: calc(var(--ma-r4) * 2); --ma-b6: calc(var(--ma-r5) * 2);
+
+    --ma-lh: var(--ma-r4);
+    --ma-h: calc(var(--ma-lh) / 2);
+  }
+
+  @media (pointer: coarse) { :root { --ma-control: 4; --ma-chip: calc(var(--ma-h) * 4); } }
+
+  /* the one breakpoint: everything that changes on wide screens changes here */
+  @media (min-width: 56rem) {
+    :root {
+      --ma-margin: var(--ma-r5); --ma-gutter: var(--ma-r4);
+      --ma-display-1-size: var(--ma-r7); --ma-display-1-lines: 4;
+      --ma-display-2-size: var(--ma-r6); --ma-display-2-lines: 3;
+      --ma-break-column: 2 / 12;
+      --ma-row-id: 2 / 3; --ma-row-main: 3 / 10; --ma-row-wide: 3 / -1;
+      --ma-sheet-inset: 0 calc(100% - 100vw) 0 auto;   /* out over the scrollbar's gutter, to the window's edge */ --ma-sheet-width: 480px; --ma-sheet-height: 100dvh; --ma-sheet-max-height: 100dvh;
+      --ma-sheet-radius: 0; --ma-sheet-from: 100% 0; --ma-sheet-handle: none;
+      --ma-nav-position: static; --ma-nav-inset: auto; --ma-nav-justify: flex-start;
+    }
+  }
+
+  /* surfaces. The page follows the system's light or dark setting; .ma-light and .ma-dark force
+     either, on the page or on any part of it. (The dark values appear twice, for the class and for
+     the system setting: keep the two in step; a test compares them.) */
+  :root, .ma-light {
+    --ma-bg: #fafaf7; --ma-fg: #1d1b36; --ma-fg-2: #5a566b; --ma-rule: #dedde3; --ma-raised: #f0efea;
+    --ma-act-bg: var(--ma-fg); --ma-act-fg: var(--ma-bg); --ma-act-hover: var(--ma-a-text);
+    --ma-a-text: var(--ma-a-ink); --ma-b-text: var(--ma-b-ink); --ma-focus: var(--ma-a);
+    --ma-mix-layers: block; --ma-mix-src: transparent;   /* colour layers show on light */
+    color-scheme: light;
+  }
+  .ma-dark {
+    --ma-bg: #121217; --ma-fg: #e9e6dd; --ma-fg-2: #9a98a6; --ma-rule: #2c2c36; --ma-raised: #1b1b22;
+    --ma-act-bg: var(--ma-fg); --ma-act-fg: var(--ma-bg); --ma-act-hover: var(--ma-live);
+    --ma-a-text: var(--ma-a-light); --ma-b-text: var(--ma-b-light); --ma-focus: var(--ma-a-light);
+    --ma-mix-layers: none; --ma-mix-src: currentColor;   /* plain text on dark */
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not(.ma-light) {
+      --ma-bg: #121217; --ma-fg: #e9e6dd; --ma-fg-2: #9a98a6; --ma-rule: #2c2c36; --ma-raised: #1b1b22;
+      --ma-act-bg: var(--ma-fg); --ma-act-fg: var(--ma-bg); --ma-act-hover: var(--ma-live);
+      --ma-a-text: var(--ma-a-light); --ma-b-text: var(--ma-b-light); --ma-focus: var(--ma-a-light);
+      --ma-mix-layers: none; --ma-mix-src: currentColor;   /* plain text on dark */
+      color-scheme: dark;
+    }
+  }
+
+  /* two colour pairs, to show the roles are swappable */
+  [data-ma-pair="b"] {
+    --ma-a: #ff6c2f; --ma-a-ink: #a8380a; --ma-a-light: #ff9a66;
+    --ma-b: #00838a; --ma-b-ink: #006a70; --ma-b-light: #4fd1c5;
+  }
+
+  /* the one place reduced motion is handled: every transition becomes (almost) instant, and
+     anything that loops (spin, drift) stops, because a 0s loop does not move */
+  @media (prefers-reduced-motion: reduce) {
+    :root { --ma-t1: 1ms; --ma-t2: 1ms; --ma-t3: 1ms; --ma-t4: 1ms; --ma-through: 1ms; --ma-drift: 0s; --ma-spin: 0s; }
+  }
+}

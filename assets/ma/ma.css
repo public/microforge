@@ -1,0 +1,8 @@
+/* Everything global in one import (rooms.css is separate: import it on pages that use rooms). Order of layers: tokens, base, layout, then your own CSS. */
+@layer ma.tokens, ma.base, ma.layout, ma.controls, ma.parts, ma.rooms;
+@import "./styles/fonts.css";
+@import "./styles/tokens.css";
+@import "./styles/base.css";
+@import "./styles/layout.css";
+@import "./styles/controls.css";
+@import "./styles/parts.css";

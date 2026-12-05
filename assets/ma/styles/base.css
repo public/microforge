@@ -1,0 +1,10 @@
+/* ma base: the page surface and text on the baseline. */
+@layer ma.base {
+  *, *::before, *::after { box-sizing: border-box; }
+  /* the scrollbar's space is always kept, so a page doesn't shift sideways between long and short views */
+  html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
+  @media (min-width: 64rem) { html { font-size: 112.5%; } }
+  body { margin: 0; background: var(--ma-bg); color: var(--ma-fg); font: 400 1rem / var(--ma-lh) var(--ma-serif); font-optical-sizing: auto; }
+  .ma-dark, .ma-light { background: var(--ma-bg); color: var(--ma-fg); }
+  :where(h1, h2, h3, p, blockquote, figure) { margin: 0; }
+}

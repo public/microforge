@@ -455,13 +455,16 @@ pub fn signout(forge: &Forge, secret: Option<&str>) -> Result<Value, Error> {
 }
 
 pub(crate) const PAGE_HEAD: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>microforge</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:40em;margin:3em auto;padding:0 1em}
-pre{white-space:pre-wrap;background:#f4f4f4;padding:1em;border-radius:6px}button{font-size:1em;padding:.5em 1.2em}#out{margin-top:1em}</style>
+<title>microforge</title><link rel="stylesheet" href="/ui/static/ma/ma.css"><link rel="stylesheet" href="/ui/static/mf.css">
 <script>
 const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/') + '==='.slice((s.length+3)%4)), c => c.charCodeAt(0));
 async function post(path, body) { const r = await fetch(path, {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body)}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; }
 function say(t) { document.getElementById('out').textContent = t; }
+// How long ago an RFC 3339 time was, and a duration in seconds, as people say them (mf-v5v).
+function ago(iso) { const t = Date.parse(iso); if (!t) return ''; const s = Math.max(0, (Date.now() - t) / 1000);
+  return s < 60 ? 'now' : s < 3600 ? Math.round(s / 60) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' d ago'; }
+function took(s) { return s == null ? '' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h'; }
 </script>"#;
 
 /// `GET /ui/enrol?code=...`: makes a passkey for the code's person.
