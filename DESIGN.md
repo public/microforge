@@ -63,6 +63,7 @@ is still process-local, and why it's safe while there is one process:
 | `serve_lock.rs` `HOLDER` | this process's serve.lock identity, which its CI workers record | one holder at a time | the same lease row |
 | `merge_queue.rs` `FILE` | serialises queue steps and adds | only the leader steps; adds are one transaction each | the queue's rows, claimed by transaction |
 | `ci.rs` `PERMITS` | this process's job slots (`[ci] jobs`) | a per-process cap | per-worker caps, with a worker id (mf-chb.3) |
+| `ci_spawn.rs` `ROOM_QUEUE` `ROOM_TICKET` | jobs waiting for room, per box size, oldest first (mf-c4s) | one process asks for every box | a shared queue in mf.db, if two processes ever spawn boxes |
 | `ci.rs` `IN_FLIGHT` | runs this process is running, for "running" vs "queued" | one process runs every job | claims naming their worker (mf-chb.3) |
 | `ci.rs` `DRAINING` | whether this server starts new runs | one server to drain | a drain row in the database |
 | `forge.rs` `AGAINST` | the queue's answers for a branch head against a main commit (already on main, merge state, ahead), worked out once | none: each process works them out again | none needed |

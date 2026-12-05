@@ -415,6 +415,7 @@ impl Permits {
             f = self.freed.wait(f).unwrap();
         }
         *f -= 1;
+        HOLDS_PERMIT.set(true);
         PermitGuard(self)
     }
 }
@@ -423,9 +424,36 @@ struct PermitGuard<'a>(&'a Permits);
 
 impl Drop for PermitGuard<'_> {
     fn drop(&mut self) {
+        HOLDS_PERMIT.set(false);
         *self.0.free.lock().unwrap() += 1;
         self.0.freed.notify_one();
     }
+}
+
+thread_local! {
+    /// Whether this thread (a job's) holds one of the job permits.
+    static HOLDS_PERMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Waits `d` for room for a job's box (mf-c4s) without holding a job permit meanwhile: another job
+/// can run in its slot, and this one takes a permit back before it asks again. All 8 permits
+/// held by jobs waiting for room for wicket's big test boxes once kept every small job out.
+pub fn wait_for_room(d: Duration) {
+    if !HOLDS_PERMIT.get() {
+        std::thread::sleep(d);
+        return;
+    }
+    let p = permits();
+    {
+        *p.free.lock().unwrap() += 1;
+        p.freed.notify_one();
+    }
+    std::thread::sleep(d);
+    let mut f = p.free.lock().unwrap();
+    while *f == 0 {
+        f = p.freed.wait(f).unwrap();
+    }
+    *f -= 1;
 }
 
 static PERMITS: OnceLock<Permits> = OnceLock::new();
@@ -669,8 +697,13 @@ pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[Str
     Ok(n)
 }
 
+/// Commits in progress at once, per job permit: a commit whose jobs wait for room (mf-c4s) leaves
+/// its worker busy, so twice as many workers as permits let other commits start meanwhile. Boxes
+/// stay bounded by the permits (and wicket's max_children and the nodes' room).
+const WORKERS_PER_PERMIT: usize = 2;
+
 fn start_workers(forge: Arc<Forge>, jobs: usize) {
-    for _ in 0..jobs {
+    for _ in 0..jobs * WORKERS_PER_PERMIT {
         let forge = forge.clone();
         std::thread::spawn(move || {
             loop {

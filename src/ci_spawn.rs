@@ -469,9 +469,63 @@ fn no_room(s: &str) -> bool {
         || s.contains("no node of this tenant may take this box now")
 }
 
+/// Jobs waiting for room, per box size, in the order they started waiting (mf-c4s): only the
+/// oldest of a size asks for room, so a later job of the same size can't take the room an earlier
+/// one waits for (each asking every 30 s on its own let wicket's merge-queue head be overtaken
+/// for hours). Sizes don't hold each other up: a small job still starts while a big one waits.
+static ROOM_QUEUE: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+static ROOM_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A place in [`ROOM_QUEUE`], given up when dropped.
+struct RoomTicket {
+    size: String,
+    n: u64,
+}
+
+impl RoomTicket {
+    fn new(child: &Child) -> RoomTicket {
+        let size = format!("{}/{}", child.memory, child.cpus);
+        let n = ROOM_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ROOM_QUEUE.lock().unwrap().push((size.clone(), n));
+        RoomTicket { size, n }
+    }
+
+    /// Whether a job of this child's size waits for room now.
+    fn anyone_waiting(child: &Child) -> bool {
+        let size = format!("{}/{}", child.memory, child.cpus);
+        ROOM_QUEUE.lock().unwrap().iter().any(|(s, _)| *s == size)
+    }
+
+    /// Whether no older job of the same size is waiting.
+    fn first(&self) -> bool {
+        !ROOM_QUEUE.lock().unwrap().iter().any(|(s, n)| *s == self.size && *n < self.n)
+    }
+}
+
+impl Drop for RoomTicket {
+    fn drop(&mut self) {
+        ROOM_QUEUE.lock().unwrap().retain(|(_, n)| *n != self.n);
+    }
+}
+
+/// How often a job waiting behind an older one of its size checks whether it's first.
+const ROOM_TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(1) };
+
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
     let deadline = Instant::now() + timeout + GRACE;
+    // Others of its size already waiting: it queues behind them before asking at all.
+    let mut waiting: Option<RoomTicket> = RoomTicket::anyone_waiting(child).then(|| RoomTicket::new(child));
     loop {
+        // Behind an older job of the same size: wait for it to get its room (or give up) first.
+        if let Some(t) = &waiting {
+            if !t.first() {
+                if Instant::now() + r.start_timeout >= deadline {
+                    return Ok(Ended::Box("its node never had room for its box (it waited behind older jobs of its size)".into()));
+                }
+                crate::ci::wait_for_room(ROOM_TURN_POLL);
+                continue;
+            }
+        }
         // The box gets what is left of the job's time, so it never outlives mf's wait.
         let left = deadline.saturating_duration_since(Instant::now()).saturating_sub(GRACE).max(Duration::from_secs(60));
         match try_child(r, feed, child, secret, log, left, deadline)? {
@@ -480,11 +534,14 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
                 if Instant::now() + NO_ROOM_RETRY + r.start_timeout >= deadline {
                     return Ok(Ended::Box(format!("its node never had room for its box: {why}")));
                 }
+                if waiting.is_none() {
+                    waiting = Some(RoomTicket::new(child));
+                }
                 {
                     let mut f = log.lock().unwrap();
-                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet (or no free child slot); asking again in {}s ({})", NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
+                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet (or no free child slot); asking again in {}s, first among jobs of its size, without holding a CI slot meanwhile ({})", NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
                 }
-                std::thread::sleep(NO_ROOM_RETRY);
+                crate::ci::wait_for_room(NO_ROOM_RETRY);
             }
         }
     }
@@ -855,6 +912,25 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(took < Duration::from_secs(10), "waited {took:?}, not the start deadline");
+    }
+
+    #[test]
+    fn jobs_of_one_size_get_room_oldest_first_and_other_sizes_dont_wait() {
+        // mf-c4s: a size no other test uses, as the queue is shared by tests running at once.
+        let big = Child { name: "a", image: None, memory: "777m", cpus: 7, reach: &[] };
+        let small = Child { name: "b", image: None, memory: "333m", cpus: 3, reach: &[] };
+        assert!(!RoomTicket::anyone_waiting(&big));
+        let first = RoomTicket::new(&big);
+        let second = RoomTicket::new(&big);
+        let other = RoomTicket::new(&small);
+        assert!(RoomTicket::anyone_waiting(&big));
+        assert!(first.first() && !second.first(), "the later one of a size waits behind the earlier");
+        assert!(other.first(), "another size isn't held up");
+        drop(first);
+        assert!(second.first(), "the next in line goes once the first has room (or gives up)");
+        drop(second);
+        drop(other);
+        assert!(!RoomTicket::anyone_waiting(&big) && !RoomTicket::anyone_waiting(&small));
     }
 
     #[test]
