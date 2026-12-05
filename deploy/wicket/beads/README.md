@@ -33,7 +33,8 @@ It has no login of its own (loopback): who may connect is accept_from alone.
 From outside wicket (mf-z75), `--front 8443` runs program/beads-front.js: one HTTPS port, under the
 standing public name `beads-https`, with the server's TLS certificate, that sends `/<db>/...` to
 that database's `bd serve`. Every request needs `Authorization: Bearer <token>`; the tokens are the
-vault secret `beads-http-tokens`, one `client token` per line (re-read when it changes), kept on
+vault secret `beads-http-tokens`, one `client token` per line, or `client token db,db` for a token
+only those databases take (the wicket cloud developers' is `wicket` only), re-read when it changes, kept on
 home1 in ~/.config/beads/http-tokens (0600). A client connects with
 `bd connect https://home1.local:<port>/<db> --ca-file ~/.config/beads/tls/ca.pem`, its token as
 `password` under `[home1.local:<port>]` in ~/.config/beads/credentials.
