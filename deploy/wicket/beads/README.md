@@ -18,7 +18,8 @@ Once:
    program/ in ~/.local/share/microforge/beads/, `systemctl --user enable --now beads-wicket`.
 4. Approve its public name once: `wicket names list`, then `wicket names approve <n-…>`.
 
-It serves one database per `--db <repo>` in beads.yaml's command (microforge and wicket), each
+It serves one database per `--db <repo>` in beads.yaml's command (microforge, wicket, ma and
+footprint), each
 named after its repo. A database's first run clones it from mf (refs/dolt in <repo>.git); at each
 start and every 10 minutes it pulls what clones pushed there and pushes back, so mf's backups hold
 it. The sync token must reach every repo listed, and so must the zone.
@@ -41,6 +42,15 @@ bd is 1.4.0-rc.4 (schema v74) everywhere that opens these databases: home1's /us
 the box's program/bd, and agents' boxes (prepare.sh copies home1's). bd 1.3.x is locked out of
 them. A bd 1.4 workspace confirms the server once with `BEADS_DOLT_SERVER_HOST=home1.local` in its
 environment (pinned in ~/.config/beads/trusted-endpoints.json).
+
+To add a repo whose Beads starts here (footprint, mf-pko): once the repo has a branch (dolt won't
+push to a repo with none), `bd init --prefix <p>` in a clone of it and `bd dolt push` its database
+to `refs/dolt`; the first run clones that. home1's global git helper for mf holds a token for
+microforge and wicket only, and dolt runs git outside the clone's config, so give that push the
+repo's own token through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` (an empty
+`credential.<url>.helper` first, then `!mf git-credential --token-file <its token>`). Each `--serve`
+also asks for an internal name `bd-<db>`, but a workload holds at most 3, so the fourth and later
+have none (footprint is served through the HTTPS front only).
 
 To add a repo: add `--db <repo>` and its `/git/<repo>.git/**` path to the zone's reach, re-store
 mf-beads-sync with a token whose `--repos` includes it, and restart. Widening the zone changes its

@@ -101,6 +101,13 @@ export BD_DISABLE_METRICS=1 BEADS_DOLT_SERVER_HOST=127.0.0.1
 [ "$tls" = yes ] && [ -f /workspace/tls-ca.pem ] && export SSL_CERT_FILE=/workspace/tls-ca.pem
 "$dolt" sql-server --config server.yaml &
 srv=$!
+# Until it listens: bd serve and every client dial 3306, and `dolt sql` alone runs against the
+# data directory, not the server, so it doesn't show that (mf-pko: bd serve once started first).
+for i in $(seq 120); do
+  (exec 3<>/dev/tcp/127.0.0.1/3306) 2>/dev/null && break
+  sleep 1
+done
+(exec 3<>/dev/tcp/127.0.0.1/3306) 2>/dev/null || echo "beads-start: dolt isn't listening on 3306 after 120 s" >&2
 for i in $(seq 60); do
   "$dolt" sql -q "select 1" >/dev/null 2>&1 && break
   sleep 1
