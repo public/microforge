@@ -22,7 +22,7 @@ async function get(path, asText) {{ const r = await fetch(path); if (r.status ==
 const live = s => s === 'running' || s === 'queued';
 const short = r => r.replace(/^refs\/heads\//, '');
 const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub'), logEl = document.getElementById('log');
-nav.append(link('/ui/needs', 'What needs you'), ' · ', link('/ui/ci', 'CI'));
+nav.append(link('/ui/needs', 'What needs you'), ' · ', link('/ui/queue', 'Queue'), ' · ', link('/ui/ci', 'CI'));
 if (repo) nav.append('/ ', link('/ui/ci/' + encodeURIComponent(repo), repo));
 function row(cells) {{ const tr = el('tr'); for (const c of cells) {{ const td = el('td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 function status(s) {{ return el('span', s || 'none', 's ' + (s || '')); }}
@@ -95,6 +95,64 @@ async function run() {{
     )
 }
 
+/// `GET /ui/queue`: what each repo's queues hold, in order, live. The merge queue (place, branch,
+/// issue, what it's testing on which main), branches whose CI is running or waiting, green branches
+/// not queued, and whether CI is paused for a deploy, from `/api/queue` and `/api/ci/drain`.
+/// Branches waiting on their agent are only counted.
+pub fn queue_page() -> String {
+    format!(
+        r#"{PAGE_HEAD}
+<style>body{{max-width:72em}}table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:.3em .6em;border-bottom:1px solid #ddd;vertical-align:top}}
+th{{font-weight:600;color:#555}}.s{{font-weight:600;white-space:nowrap}}.pass{{color:#1a7f37}}.fail,.error{{color:#cf222e}}.running,.queued,.pending{{color:#9a6700}}
+h2{{margin-top:1.4em;font-size:1.1em}}.none,.dim{{color:#666}}.n{{width:2.5em}}.paused{{background:#fff8c5;padding:.5em .8em;border:1px solid #d4a72c}}</style>
+<nav><a href="/ui/needs">What needs you</a> · <a href="/ui/queue">Queue</a> · <a href="/ui/ci">CI</a></nav><h1>Queue</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
+<script>
+const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
+const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
+const enc = s => s.split('/').map(encodeURIComponent).join('/');
+const short = r => r.replace(/^refs\/heads\//, '');
+async function get(path) {{ const r = await fetch(path); if (r.status === 401) {{ location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }} if (!r.ok) {{ let m = r.status; try {{ m = (await r.json()).error || m; }} catch (_) {{}} throw new Error(m); }} return r.json(); }}
+function row(cells, tag) {{ const tr = el('tr'); for (const c of cells) {{ const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
+const status = s => el('span', s || 'waiting', 's ' + (s || 'queued'));
+const branchLink = b => link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), short(b.ref));
+function section(title, rows, head) {{
+  const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
+  if (!rows.length) {{ box.append(el('p', 'Empty.', 'none')); return box; }}
+  const t = el('table'); if (head) t.append(row(head, 'th')); for (const r of rows) t.append(row(r)); box.append(t); return box;
+}}
+async function draw() {{
+  const [queue, drain] = await Promise.all([get('/api/queue'), get('/api/ci/drain').catch(() => null)]);
+  const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref));
+  const repos = [...new Set(live.map(b => b.repo))].sort();
+  const out = [];
+  if (drain && (drain.draining || drain.turn != null)) {{
+    const n = (drain.running || []).length;
+    out.push(el('p', drain.draining ? 'CI is drained: no new runs start until mf restarts (' + n + ' still going).'
+      : 'CI is paused for a deploy: runs queued before it go on (' + (drain.before_turn || 0) + ' not started), later ones wait until it is done. Waiting for ' + n + ' run(s) still going.', 'paused'));
+  }}
+  for (const repo of repos) {{
+    const mq = live.filter(b => b.repo === repo && b.merge_queue).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
+    if (mq.length) out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', status(b.ci), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'doing']));
+  }}
+  if (!live.some(b => b.merge_queue)) out.push(section('Merge queue', []));
+  const ci = live.filter(b => !b.merge_queue && b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
+  out.push(section('Waiting for CI', ci.map(b => [b.repo, branchLink(b), b.issue || '', status(b.ci)]), ['repo', 'branch', 'issue', 'CI']));
+  const green = live.filter(b => !b.merge_queue && b.waiting_on === 'merge');
+  out.push(section('Green, not queued', green.map(b => [b.repo, branchLink(b), b.issue || '', b.why || '']), ['repo', 'branch', 'issue', 'state']));
+  const agent = live.filter(b => b.waiting_on === 'agent').length;
+  const queued = live.filter(b => b.merge_queue).length;
+  document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent. Updated ' + new Date().toLocaleTimeString() + '.';
+  document.getElementById('body').replaceChildren(...out);
+}}
+// Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
+let timer = null;
+const tick = () => {{ clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => {{ clearTimeout(timer); timer = setTimeout(tick, 10000); }}); }};
+document.addEventListener('visibilitychange', () => {{ if (document.visibilityState === 'visible') tick(); }});
+tick();
+</script>"#
+    )
+}
+
 /// `GET /ui/needs` (mf-ys9.2), the front door: what needs the signed-in person, live. Approvals
 /// waiting for their passkey, a red main, review requests, branches ready to merge and failing CI,
 /// from `/api/needs` and `/api/queue`, every value set as text.
@@ -104,7 +162,7 @@ pub fn needs_page() -> String {
 <style>body{{max-width:64em}}table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:.3em .6em;border-bottom:1px solid #ddd;vertical-align:top}}
 .s{{font-weight:600;white-space:nowrap}}.pass{{color:#1a7f37}}.fail,.error{{color:#cf222e}}.running,.queued,.pending{{color:#9a6700}}
 h2{{margin-top:1.4em;font-size:1.1em}}.none{{color:#666}}nav a{{margin-right:.5em}}</style>
-<nav><a href="/ui/needs">What needs you</a> · <a href="/ui/ci">CI</a></nav><h1>What needs you</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
+<nav><a href="/ui/needs">What needs you</a> · <a href="/ui/queue">Queue</a> · <a href="/ui/ci">CI</a></nav><h1>What needs you</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
 <script>
 const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
 const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
