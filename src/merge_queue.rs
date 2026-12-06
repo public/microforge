@@ -219,19 +219,26 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>) -> Result<std
         Some(1) => return Ok(Err(lines.filter(|l| !l.is_empty()).map(str::to_string).collect())),
         _ => bail!("git merge-tree: {}", String::from_utf8_lossy(&o.stderr).trim()),
     }
-    let range = match main {
-        Some(m) => format!("{m}..{head}"),
-        None => head.to_string(),
+    // The branch's own commits, leaving out any main already has by content (a branch that carried
+    // copies of commits since squashed onto main listed them again, mf-cu4).
+    let o = match main {
+        Some(m) => git(&["log", "--reverse", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", &format!("{m}...{head}")])?,
+        None => git(&["log", "--reverse", "--no-merges", "--format=%H", head])?,
     };
-    let o = git(&["log", "--reverse", "--no-merges", "--format=%H", &range])?;
     let commits: Vec<String> = String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect();
     let field = |c: &str, f: &str| -> Result<String> { Ok(String::from_utf8_lossy(&git(&["log", "-1", &format!("--format={f}"), c])?.stdout).trim_end().to_string()) };
     let mut msg = String::new();
     let mut authors: Vec<(String, String)> = vec![];
+    // The subject is the last commit's title, which says what the branch ended as (Alex, mf-cu4: a
+    // first commit's "protocol 37" landed though a later one renumbered it to 36).
+    let last = match commits.last() {
+        Some(c) => field(c, "%s")?,
+        None => String::new(),
+    };
     for (k, c) in commits.iter().enumerate() {
         let (subject, body) = (field(c, "%s")?, field(c, "%b")?);
         if k == 0 {
-            msg.push_str(&subject);
+            msg.push_str(&last);
             msg.push_str("\n");
             if commits.len() > 1 {
                 msg.push_str(&format!("\n{} commits, squashed by the merge queue; each one's message follows, in order.\n", commits.len()));
@@ -521,6 +528,44 @@ pub fn spawn(forge: std::sync::Arc<Forge>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_squash_is_titled_by_its_last_commit_and_leaves_out_what_main_has() {
+        // mf-cu4: a branch carrying a copy of a commit main already has (by content) lists it no more.
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path();
+        let g = |args: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(w).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        g(&["init", "-q", "-b", "main"]);
+        std::fs::write(w.join("a"), "a").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "base"]);
+        g(&["checkout", "-q", "-b", "topic"]);
+        std::fs::write(w.join("x"), "x").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "already landed elsewhere"]);
+        let x = g(&["rev-parse", "HEAD"]);
+        std::fs::write(w.join("y"), "y").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "first of its own", "-m", "Its body."]);
+        std::fs::write(w.join("z"), "z").unwrap();
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "what it ended as"]);
+        let head = g(&["rev-parse", "HEAD"]);
+        g(&["checkout", "-q", "main"]);
+        g(&["cherry-pick", &x]);
+        let main = g(&["rev-parse", "HEAD"]);
+        let repo = w.join(".git");
+        let cand = squash(&repo, &head, &main, Some(&main)).unwrap().unwrap();
+        let msg = g(&["log", "-1", "--format=%B", &cand]);
+        assert!(msg.starts_with("what it ended as\n"), "titled by its last commit: {msg}");
+        assert!(msg.contains("first of its own") && msg.contains("Its body."), "{msg}");
+        assert!(!msg.contains("already landed elsewhere"), "main has that one: {msg}");
+        assert!(msg.contains("2 commits"), "{msg}");
+    }
 
     #[test]
     fn first_goes_behind_the_entry_in_ci_and_ahead_of_the_rest() {

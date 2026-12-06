@@ -2969,7 +2969,8 @@ fn the_merge_queue_squashes_a_branch_that_merged_main_and_says_why_it_dropped_on
     let bare = root.join("repos/sqm.git");
     let g = |args: &[&str]| ok(&Command::new("git").arg("--git-dir").arg(&bare).args(args).output().unwrap());
     let deadline = Instant::now() + Duration::from_secs(120);
-    while g(&["log", "-1", "--format=%s", "main"]).trim() != "feat: the feature (mf-61)" {
+    // The subject is the last commit's title (Alex, mf-cu4); the body keeps every commit's message.
+    while g(&["log", "-1", "--format=%s", "main"]).trim() != "fix: the feature's edge (mf-61)" {
         assert!(Instant::now() < deadline, "it never merged: {}", ok(&a(&["queue"])));
         std::thread::sleep(Duration::from_millis(200));
     }
