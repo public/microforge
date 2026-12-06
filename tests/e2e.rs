@@ -2324,14 +2324,22 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
     assert_eq!(to, ["spiffe://t/z/wicket-dev/a/dev1", "spiffe://t/z/wicket-review/a/reviewer"], "the queuer and the watcher: {m:?}");
     assert_eq!(m[0].1["kind"], "main_failed");
     assert_eq!(m[0].1["jobs"][0]["job"], "gate/e2e", "{m:?}");
-    // Still red on the next merge: its queuer hears again; the watcher already knows.
+    assert_eq!(m[0].1["range"].as_array().unwrap().len(), 1, "{m:?}");
+    assert_eq!(m[0].1["range"][0]["branch"], "agent/mf-2-breaks", "{m:?}");
+    assert_eq!(m[0].1["range"][0]["owner"], "dev1", "{m:?}");
+    // Still red on the next merge: its own queuer hears again, with the whole range since green;
+    // the watcher already knows.
     land("agent/mf-3-more", &|| std::fs::write(work.join("more"), "x").unwrap());
     let m = main_msgs(3);
     assert_eq!(m[2].0, "spiffe://t/z/wicket-dev/a/dev1", "{m:?}");
-    // Green again: the watcher hears it.
+    let branches: Vec<&str> = m[2].1["range"].as_array().unwrap().iter().map(|c| c["branch"].as_str().unwrap_or("")).collect();
+    assert_eq!(branches, ["agent/mf-2-breaks", "agent/mf-3-more"], "everything merged since main was green: {m:?}");
+    // Green again: everyone told, and the watcher, hear it.
     land("agent/mf-4-fix", &|| std::fs::remove_file(work.join("broken")).unwrap());
-    let m = main_msgs(4);
-    assert_eq!((m[3].0.as_str(), m[3].1["kind"].as_str()), ("spiffe://t/z/wicket-review/a/reviewer", Some("main_green")), "{m:?}");
+    let m = main_msgs(5);
+    let mut green: Vec<&str> = m[3..].iter().filter(|(_, b)| b["kind"] == "main_green").map(|(t, _)| t.as_str()).collect();
+    green.sort();
+    assert_eq!(green, ["spiffe://t/z/wicket-dev/a/dev1", "spiffe://t/z/wicket-review/a/reviewer"], "{m:?}");
 }
 
 #[test]

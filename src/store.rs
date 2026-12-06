@@ -1039,12 +1039,12 @@ pub fn meta_set(c: &Connection, key: &str, value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Who queued the merge queue entry that landed `sha12` on main, and on whose behalf, if any.
-pub fn queued_by(c: &Connection, repo: &str, sha12: &str) -> Result<Option<(String, Option<String>)>> {
+/// The merge queue entry that landed `sha12` on main: its branch, who queued it, and for whom.
+pub fn queued_by(c: &Connection, repo: &str, sha12: &str) -> Result<Option<(String, String, Option<String>)>> {
     Ok(c.query_row(
-        "SELECT by, on_behalf_of FROM merge_queue WHERE repo = ?1 AND state = 'merged' AND why = ?2 ORDER BY id DESC LIMIT 1",
+        "SELECT git_ref, by, on_behalf_of FROM merge_queue WHERE repo = ?1 AND state = 'merged' AND why = ?2 ORDER BY id DESC LIMIT 1",
         params![repo, format!("merged {sha12}")],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()?)
 }

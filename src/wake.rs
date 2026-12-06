@@ -14,10 +14,13 @@
 //! (ci), `verdict` and `by` (review), `by` (merged). Only branches naming an issue
 //! (`agent/<issue>-…`) are told.
 //!
-//! main has no owner: when a run on main fails, mf tells whoever queued the merge that made that
-//! commit (each time), and the repo's `main_watchers` (`.mf/config.toml`) when main goes red and
-//! when it's green again: kind `main_failed` or `main_green`, with `repo`, `sha`, `run`, `status`,
-//! `summary` and the failed `jobs` (each `job` and `summary`).
+//! main has no owner: when a run on main fails, mf tells everyone whose change could have done it,
+//! the owner and queuer of each branch merged since main was last green, and the repo's
+//! `main_watchers` (`.mf/config.toml`): kind `main_failed`, with `repo`, `sha`, `run`, `status`,
+//! `summary`, the failed `jobs` (each `job` and `summary`), `last_green`, the `range` (each main
+//! commit's `sha`, `branch`, `owner` and `queued_by`) and, when the repo files main's failures,
+//! their Beads `issues`. Once per red streak each (a new failing commit's own people each time);
+//! `main_green` to all of them when it recovers.
 //!
 //! Best effort, off the request path: a message that fails is logged.
 
@@ -62,6 +65,11 @@ pub fn event(forge: &Forge, kind: &str, repo: &str, full_ref: &str, sha: &str, f
 }
 
 /// A run on main concluded: tell who should know (module doc). Called for every concluded main run.
+/// Red: everyone whose change could have done it (Alex, 2026-12-06: so they find an owner and fix it
+/// together): the owner and queuer of every branch merged since main was last green, and the repo's
+/// main_watchers, each once per red streak (a new failing commit's own queuer and owner each time),
+/// with the failing jobs, the run, the range, and the Beads issues filed for it. Green again: all
+/// of them, and the watchers.
 pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
     let red = match note.status.as_str() {
         "pass" => false,
@@ -70,38 +78,101 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
     };
     let Some(gateway) = gateway(forge) else { return };
     let Ok(c) = crate::store::open(&forge.root.dir) else { return };
-    let key = format!("main-red:{repo}");
-    let was_red = crate::store::meta_get(&c, &key).ok().flatten().is_some();
-    let _ = crate::store::meta_set(&c, &key, red.then_some(note.sha.as_str()));
-    let mut actors: Vec<String> = vec![];
-    if red != was_red {
-        if let Ok(repo_dir) = forge.repo(repo) {
-            actors.extend(crate::repoconf::RepoConfig::load(&repo_dir).map(|c| c.main_watchers).unwrap_or_default());
+    let (red_key, green_key, told_key) = (format!("main-red:{repo}"), format!("main-green:{repo}"), format!("main-told:{repo}"));
+    let was_red = crate::store::meta_get(&c, &red_key).ok().flatten().is_some();
+    let told: Vec<String> = crate::store::meta_get(&c, &told_key).ok().flatten().map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let Ok(repo_dir) = forge.repo(repo) else { return };
+    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    let ident = |a: &str| crate::store::identity(&c, a, WICKET).ok().flatten();
+    let sha12 = |s: &str| s[..12.min(s.len())].to_string();
+    if !red {
+        let _ = crate::store::meta_set(&c, &green_key, Some(&note.sha));
+        let _ = crate::store::meta_set(&c, &red_key, None);
+        let _ = crate::store::meta_set(&c, &told_key, None);
+        if !was_red {
+            return;
         }
+        let mut to = told;
+        to.extend(config.main_watchers.iter().filter_map(|a| ident(a)));
+        to.sort();
+        to.dedup();
+        let body = serde_json::json!({ "kind": "main_green", "repo": repo, "branch": "main", "sha": note.sha, "run": note.run, "status": note.status, "summary": note.summary });
+        send_all(&gateway, repo, to, body, None);
+        return;
     }
-    if red {
-        if let Ok(Some((by, behalf))) = crate::store::queued_by(&c, repo, &note.sha[..12.min(note.sha.len())]) {
-            actors.push(by);
-            actors.extend(behalf);
+    let _ = crate::store::meta_set(&c, &red_key, Some(&note.sha));
+    // The main commits since the last green one (or this one alone), each with its branch and owner.
+    let last_green = crate::store::meta_get(&c, &green_key).ok().flatten();
+    let range_arg = match &last_green {
+        Some(g) => format!("{g}..{}", note.sha),
+        None => format!("{}^!", note.sha),
+    };
+    let commits: Vec<String> = std::process::Command::new("git").arg("--git-dir").arg(&repo_dir).args(["rev-list", "--first-parent", "--reverse", "--max-count=50", &range_arg]).output().map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect()).unwrap_or_default();
+    let mut range = vec![];
+    let mut everyone: Vec<String> = config.main_watchers.clone();
+    let mut this_ones: Vec<String> = vec![];
+    for s in &commits {
+        let (branch, by, behalf) = match crate::store::queued_by(&c, repo, &sha12(s)) {
+            Ok(Some((r, by, behalf))) => (Some(r), Some(by), behalf),
+            _ => (None, None, None),
+        };
+        let owner = branch.as_deref().and_then(|r| crate::store::branch_owner(&c, repo, r).ok().flatten());
+        let people: Vec<String> = [owner.clone(), by.clone(), behalf.clone()].into_iter().flatten().collect();
+        if s == &note.sha {
+            this_ones.extend(people.iter().cloned());
         }
+        everyone.extend(people);
+        range.push(serde_json::json!({ "sha": s, "branch": branch.map(|r| r.trim_start_matches("refs/heads/").to_string()), "owner": owner, "queued_by": by }));
     }
-    let mut to: Vec<String> = actors.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
+    // Once per red streak each; the failing commit's own owner and queuer every time.
+    let mut to: Vec<String> = everyone.iter().filter_map(|a| ident(a)).filter(|t| !told.contains(t)).collect();
+    to.extend(this_ones.iter().filter_map(|a| ident(a)));
     to.sort();
     to.dedup();
+    let mut now_told = told.clone();
+    now_told.extend(to.iter().cloned());
+    now_told.sort();
+    now_told.dedup();
+    let _ = crate::store::meta_set(&c, &told_key, Some(&now_told.join(",")));
     if to.is_empty() {
         return;
     }
     let failed: Vec<serde_json::Value> = note.jobs.iter().filter(|j| matches!(j.status.as_str(), "fail" | "error")).map(|j| serde_json::json!({ "job": j.job, "summary": j.summary })).collect();
     let body = serde_json::json!({
-        "kind": if red { "main_failed" } else { "main_green" }, "repo": repo, "branch": "main", "sha": note.sha,
-        "run": note.run, "status": note.status, "summary": note.summary, "jobs": failed,
+        "kind": "main_failed", "repo": repo, "branch": "main", "sha": note.sha, "run": note.run, "status": note.status,
+        "summary": note.summary, "jobs": failed, "last_green": last_green, "range": range,
     });
-    for t in to {
-        let (gateway, body) = (gateway.clone(), body.clone());
-        let what = format!("{} on {repo}'s main for {t}", body["kind"].as_str().unwrap_or("?"));
-        std::thread::spawn(move || match crate::ci_spawn::call(&gateway, "send_message", serde_json::json!({ "to": t, "body": body }), Duration::from_secs(30)) {
-            Ok(said) => eprintln!("mf: told {what}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
-            Err(e) => eprintln!("mf: telling {what}: {e:#}"),
-        });
+    // The Beads issues filed for it, when the repo files main's failures (filed just after this).
+    let issues_for: Option<Vec<String>> = config.file_main_failures.then(|| failed.iter().filter_map(|j| j["job"].as_str().map(|s| format!("ci:{s}"))).collect());
+    send_all(&gateway, repo, to, body, issues_for.map(|keys| (forge.root.dir.clone(), keys)));
+}
+
+/// Sends `body` to each of `to` off this thread; with `issues`, it first waits (up to a minute) for
+/// those main failure keys' Beads issues and adds them as `issues`.
+fn send_all(gateway: &str, repo: &str, to: Vec<String>, mut body: serde_json::Value, issues: Option<(std::path::PathBuf, Vec<String>)>) {
+    if to.is_empty() {
+        return;
     }
+    let (gateway, repo) = (gateway.to_string(), repo.to_string());
+    std::thread::spawn(move || {
+        if let Some((root, keys)) = issues {
+            let t0 = std::time::Instant::now();
+            let mut found = vec![];
+            while t0.elapsed() < Duration::from_secs(if cfg!(test) { 2 } else { 60 }) {
+                found = crate::store::open(&root).ok().map(|c| keys.iter().filter_map(|k| crate::store::main_failure(&c, &repo, k).ok().flatten().filter(|(_, st)| st == "fail").map(|(id, _)| serde_json::json!({ "job": k.trim_start_matches("ci:"), "issue": id }))).collect::<Vec<_>>()).unwrap_or_default();
+                if found.len() == keys.len() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            body["issues"] = serde_json::Value::Array(found);
+        }
+        for t in to {
+            let what = format!("{} on {repo}'s main for {t}", body["kind"].as_str().unwrap_or("?"));
+            match crate::ci_spawn::call(&gateway, "send_message", serde_json::json!({ "to": t, "body": body.clone() }), Duration::from_secs(30)) {
+                Ok(said) => eprintln!("mf: told {what}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
+                Err(e) => eprintln!("mf: telling {what}: {e:#}"),
+            }
+        }
+    });
 }
