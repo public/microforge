@@ -13,7 +13,9 @@ call `sudo`: they can't run in a box, and on home1 itself a branch would be root
   images) and the LAN like any other device, but not home1's loopback services (the Beads web UI,
   wicket's console). ssh in on 127.0.0.1:2223 only.
 - **Nightly reset:** at 03:30 (`ci-vm-reset.timer`) its disk goes back to `golden.qcow2`, the
-  provisioned image, so nothing a job leaves lasts past a night; a stopped VM stays stopped. A job running at 03:30 is cut off
+  provisioned image, so nothing a job leaves lasts past a night. It waits for the VM to be idle
+  (up to 6 h) rather than cut a job off, and leaves it stopped; `/run/ci-vm.lock` keeps the runner
+  from starting it mid-reset. A job running at 03:30 is cut off
   and fails; its next run on main runs it again.
 - **On demand (mf-myo.3):** the VM holds 8 GB of home1 while it runs, and boots in about 10 s, so
   it runs only for jobs. The runner starts it (`--start-cmd`, then waits for ssh) when it takes a
@@ -46,7 +48,7 @@ Then, with the runner's key (`ssh-keygen -t ed25519 -N '' -f ~agent/.ssh/ci-vm_e
     install -m 0755 ci-vm-reset /usr/local/sbin/
     systemctl daemon-reload && systemctl start ci-vm.service
     # The runner starts and stops it (mf-myo.3): the agent user may run exactly these two.
-    printf 'agent ALL=(root) NOPASSWD: /usr/bin/systemctl start ci-vm, /usr/bin/systemctl stop ci-vm\n' > /etc/sudoers.d/ci-vm
+    printf 'agent ALL=(root) NOPASSWD: /usr/bin/flock /run/ci-vm.lock systemctl start ci-vm, /usr/bin/systemctl stop ci-vm\n' > /etc/sudoers.d/ci-vm
 
 Wait for `/var/lib/ci-vm-ready` in the guest, check `sudo docker run --rm --runtime=runsc
 hello-world` there, then save the golden image and turn the nightly reset on:

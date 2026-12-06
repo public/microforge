@@ -3,4 +3,6 @@ Description=Reset ci-vm to its golden image (wk-867)
 
 [Service]
 Type=oneshot
+# It waits for ci-vm to be idle, up to 6 h.
+TimeoutStartSec=infinity
 ExecStart=/usr/local/sbin/ci-vm-reset

@@ -1,10 +1,20 @@
 #!/bin/sh
 # ci-vm's nightly reset (wk-867): back to its golden image (Ubuntu + Docker + runsc + Rust, as
-# provisioned on 2026-12-02), so nothing a CI run left behind lasts past a night. A stopped VM
-# stays stopped (mf-myo.3: the runner starts it for a job).
+# provisioned on 2026-12-02), so nothing a CI run left behind lasts past a night. It waits for the
+# VM to be idle (mf runner stops it after 15 min without a job, mf-myo.3), up to 6 h, instead of
+# cutting off a job (job 135 was, at 03:30 on 2026-12-06), and leaves it stopped: the runner
+# starts it for the next job. /run/ci-vm.lock keeps the runner from starting it mid-reset.
 set -eu
-was=$(systemctl is-active ci-vm || true)
-systemctl stop ci-vm
-runuser -u ci-vm -- rm -f /var/lib/ci-vm/disk.qcow2
-runuser -u ci-vm -- qemu-img create -q -f qcow2 -F qcow2 -b /var/lib/ci-vm/golden.qcow2 /var/lib/ci-vm/disk.qcow2 60G
-if [ "$was" = active ]; then systemctl start ci-vm; fi
+for i in $(seq 2160); do
+  exec 9>/run/ci-vm.lock
+  flock 9
+  if [ "$(systemctl is-active ci-vm || true)" != active ]; then
+    runuser -u ci-vm -- rm -f /var/lib/ci-vm/disk.qcow2
+    runuser -u ci-vm -- qemu-img create -q -f qcow2 -F qcow2 -b /var/lib/ci-vm/golden.qcow2 /var/lib/ci-vm/disk.qcow2 60G
+    exit 0
+  fi
+  flock -u 9
+  exec 9>&-
+  sleep 10
+done
+echo "ci-vm-reset: ci-vm ran jobs for 6 h without a break: no reset tonight" >&2
