@@ -2253,12 +2253,26 @@ fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
     ok(&mf(&s, &owner, &["-R", "wk", "merge", b]));
     let e = messages(4);
     assert_eq!((e[3]["kind"].as_str(), e[3]["work"].as_str()), (Some("merged"), Some("wk#mf-9")), "{e:?}");
+    // A branch the merge queue drops: its owner hears why (Alex, 2026-12-06).
+    ok(&git(&work, &["checkout", "-q", "-B", "agent/mf-11-clash", &format!("{b}~1")]));
+    write_ci(&work, "true");
+    std::fs::write(work.join("two"), "clash").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "clash"]));
+    ok(&git(&work, &["push", "-q", "-f", "origin", "agent/mf-11-clash"]));
+    let _ = mf(&s, &owner, &["-R", "wk", "ci", "wait", "agent/mf-11-clash", "--timeout", "180"]);
+    let e = messages(5);
+    assert_eq!(e[4]["kind"].as_str(), Some("ci"), "{e:?}");
+    ok(&mf(&s, &owner, &["-R", "wk", "merge", "--queue", "agent/mf-11-clash"]));
+    let e = messages(6);
+    assert_eq!((e[5]["kind"].as_str(), e[5]["work"].as_str()), (Some("queue_dropped"), Some("wk#mf-11")), "{e:?}");
+    assert!(e[5]["why"].as_str().unwrap_or("").contains("conflicts with main: two"), "{e:?}");
     // A branch naming no issue tells no one; nor does one whose owner has no identity.
     push("feature/x", "exit 1", "three");
     ok(&mf(&s, &owner, &["identity", "remove", "dev1", "wicket"]));
     push("agent/mf-10-other", "exit 1", "four");
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(got.lock().unwrap().len(), 4);
+    assert_eq!(got.lock().unwrap().len(), 6);
 }
 
 /// A stand-in for bd serve's issue routes (mf-pvx.7): creates answer `{"id": "is-<n>"}`, a GET

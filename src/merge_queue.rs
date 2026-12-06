@@ -335,10 +335,15 @@ pub fn step(forge: &Forge) -> Result<()> {
     Ok(())
 }
 
-fn drop_entry(repo: &Path, e: &mut Entry, why: String) {
+/// Drops an entry and tells its branch's owner why (Alex, 2026-12-06: agents hear about their
+/// CI): a drop said nothing, and a fix dropped at 03:14 sat unnoticed for five hours. The same
+/// message channel as a CI result or a merge (mf-7b2.4), kind "queue_dropped".
+fn drop_entry(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String) {
     set_ref(repo, &cand_ref(e), None);
     e.state = "dropped".into();
-    e.why = why;
+    e.why = why.clone();
+    let sha = git::resolve(repo, &e.git_ref).ok().flatten().or_else(|| e.head.clone()).unwrap_or_default();
+    crate::wake::event(forge, "queue_dropped", name, &e.git_ref, &sha, serde_json::json!({ "why": why }));
 }
 
 fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Result<()> {
@@ -358,7 +363,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             continue;
         }
         let Some(head) = git::resolve(&repo, &e.git_ref)? else {
-            drop_entry(&repo, e, "the branch is gone".into());
+            drop_entry(forge, name, &repo, e, "the branch is gone".into());
             continue;
         };
         if let Some(m) = &main {
@@ -406,7 +411,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                     merged += 1;
                 }
                 Err(x) => {
-                    drop_entry(&repo, e, format!("the merge was refused: {x:?}"));
+                    drop_entry(forge, name, &repo, e, format!("the merge was refused: {x:?}"));
                     break;
                 }
             }
@@ -418,7 +423,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error"))) {
         if f == 0 {
             let (i, cand, _) = &rest[0];
-            drop_entry(&repo, &mut q[*i], format!("CI didn't pass for its candidate {}", &cand[..12]));
+            drop_entry(forge, name, &repo, &mut q[*i], format!("CI didn't pass for its candidate {}", &cand[..12]));
         }
     }
     // 4. The open entries' candidates, stacked on main and each other: kept while they still
@@ -430,7 +435,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     for i in open {
         let e = &mut q[i];
         let Some(head) = git::resolve(&repo, &e.git_ref)? else {
-            drop_entry(&repo, e, "the branch is gone".into());
+            drop_entry(forge, name, &repo, e, "the branch is gone".into());
             continue;
         };
         let kept = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base == base && e.sha.is_some();
@@ -442,7 +447,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                     Ok(new) => new,
                     Err(files) => {
                         let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
-                        drop_entry(&repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
+                        drop_entry(forge, name, &repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
                         continue;
                     }
                 },
