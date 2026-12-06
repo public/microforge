@@ -72,6 +72,9 @@ zone:
     reach:
       - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
     limits: { memory: 2g, cpus: 2 }
+  # Boxes that may connect to its ports, by its internal name forge.mf (plain HTTP on 8470, mf-start):
+  # mf's and wicket's development and review zones (Alex, 2026-12-06), as Beads' accept_from.
+  accept_from: [mf-dev, wicket-dev, wicket-review]
   volumes:
     # Every byte of state: repos, notes, mf.db (tokens, CI's spool), the TLS certificate, logs and packages. Kept on
     # its node with no retention.

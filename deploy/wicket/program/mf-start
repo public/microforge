@@ -8,7 +8,7 @@
 #    restored with deploy/restore.sh (README.md).
 # 2. **Its config** is mf.toml beside this script, shipped and pinned with the program: CI off
 #    until spawning job boxes works (mf-spawn.toml beside deploy/wicket turns it on).
-# 3. **HTTPS only, off the box.** Plain HTTP stays on the box's loopback (127.0.0.1:8470); mf
+# 3. **HTTPS off the box.** Plain HTTP (8470) is for wicket links only (5. below); mf
 #    serves HTTPS on 443 (--tls-listen) with a certificate for home1.local (and mf.prol.etari.at),
 #    made once, self-signed, and kept on the volume so its pin in wicket's egress
 #    (egress-private.json) stays valid. Its SHA-256 is printed at every start.
@@ -48,6 +48,20 @@ if [ "$public" = yes ]; then
 else
   echo "mf-start: no public name asked for (add --public to publish port 443)" >&2
 fi
+
+# 5. **Its internal name, forge** (Alex, 2026-12-06): plain HTTP on 8470 for agents' boxes over wicket
+#    links (forge.mf), as Beads' bd-<db> names, so they reach mf on any node, not through
+#    home1.local. Asked for once mf answers; only mf.yaml's accept_from zones may connect.
+(
+  for i in $(seq 60); do curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8470/healthz 2>/dev/null && break; sleep 1; done
+  ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"internal","name":"forge","port":8470}}}'
+  if said=$(curl -sS --max-time 15 --noproxy wicket.internal -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+              --data "$ask" http://wicket.internal:8081/mcp 2>&1); then
+    echo "mf-start: internal name forge: $said" >&2
+  else
+    echo "mf-start: couldn't ask for the internal name forge: $said" >&2
+  fi
+) &
 
 # Everything else mf serve needs is in mf.toml beside this script (the certificate's paths too).
 exec /workspace/mf serve --root "$MF_ROOT" --config /workspace/mf.toml
