@@ -1,0 +1,7 @@
+# Tests run four at a time whatever the machine's CPU count. Most of the end-to-end suite waits on
+# servers, CI jobs and polls rather than computing: in a 2-CPU CI box it ran two at a time (libtest's
+# default, one per CPU), took 953 s, and hit ci/test's 30-minute limit on a slower node. On 2 CPUs,
+# four at a time ran it in about 125 s rather than 220 s; eight in 75 s, but timing tests then
+# missed (2026-12-06). `--test-threads` overrides it.
+[env]
+RUST_TEST_THREADS = "4"

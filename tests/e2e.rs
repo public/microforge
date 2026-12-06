@@ -1752,8 +1752,9 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
     // A push over max_push_mib is refused by its declared length, before any of it is read.
     let mut c = std::net::TcpStream::connect(&addr).unwrap();
     write!(c, "POST /git/proj.git/git-receive-pack HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 2 << 20).unwrap();
-    // The answer comes before any of the body, and the connection isn't kept for more.
-    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // The answer comes before any of the body, and the connection isn't kept for more. (Generous:
+    // with max_requests = 1 under load it can wait its turn behind another request.)
+    c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let mut got = String::new();
     let mut buf = [0u8; 4096];
     while !got.contains("max_push_mib") {
