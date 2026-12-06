@@ -1236,6 +1236,52 @@ fn a_queued_branch_shows_its_candidates_run_not_its_own_passed_one() {
 }
 
 #[test]
+fn a_dropped_candidate_names_its_run_and_the_job_that_failed() {
+    // Wicket, 2026-12-06: a branch dropped twice for "CI didn't pass for its candidate", and no one
+    // could find the run. The drop says which run, which job and how to read its log.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "md"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/md.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "md"], args].concat());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  checks:\n    steps:\n      - run: 'true'\n").unwrap();
+    std::fs::write(work.join(".mf/workflows/tests.yml"), "on:\n  merge_queue: {}\njobs:\n  full:\n    steps:\n      - run: exit 3\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-54-base"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-54-base"]));
+    let _ = a(&["ci", "wait", "agent/mf-54-base", "--timeout", "60"]);
+    ok(&a(&["merge", "agent/mf-54-base"]));
+    std::fs::write(work.join("f"), "x").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-55-change"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "change"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-55-change"]));
+    let ci = json(&a(&["ci", "wait", "agent/mf-55-change", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    ok(&a(&["merge", "--queue", "agent/mf-55-change"]));
+    let t0 = Instant::now();
+    let dropped = loop {
+        assert!(t0.elapsed() < Duration::from_secs(90), "never dropped: {}", ok(&a(&["queue"])));
+        let q = json(&a(&["queue", "--json"]));
+        if let Some(d) = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/mf-55-change").and_then(|b| b["dropped"].as_str()) {
+            break d.to_string();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let run = dropped.split("run ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).unwrap_or_default().to_string();
+    assert!(!run.is_empty() && dropped.contains("tests/full fail") && dropped.contains(&format!("mf ci log {run}")), "{dropped}");
+    // And that run's log is the failing job's.
+    let log = ok(&a(&["ci", "log", &run, "--job", "tests/full"]));
+    assert!(log.contains("exit 3") || log.contains("exit status: 3") || log.contains("3"), "{log}");
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

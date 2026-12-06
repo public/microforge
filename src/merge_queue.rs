@@ -346,11 +346,33 @@ pub fn step(forge: &Forge) -> Result<()> {
 /// CI): a drop said nothing, and a fix dropped at 03:14 sat unnoticed for five hours. The same
 /// message channel as a CI result or a merge (mf-7b2.4), kind "queue_dropped".
 fn drop_entry(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String) {
+    drop_with(forge, name, repo, e, why, serde_json::json!({}));
+}
+
+/// Drop `e`, telling its owner why, with `more` (a failed run's number and jobs) in the message.
+fn drop_with(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String, more: serde_json::Value) {
     set_ref(repo, &cand_ref(e), None);
     e.state = "dropped".into();
     e.why = why.clone();
     let sha = git::resolve(repo, &e.git_ref).ok().flatten().or_else(|| e.head.clone()).unwrap_or_default();
-    crate::wake::event(forge, "queue_dropped", name, &e.git_ref, &sha, serde_json::json!({ "why": why }));
+    let mut body = serde_json::json!({ "why": why });
+    if let (Some(b), Some(m)) = (body.as_object_mut(), more.as_object()) {
+        b.extend(m.clone());
+    }
+    crate::wake::event(forge, "queue_dropped", name, &e.git_ref, &sha, body);
+}
+
+/// Why a candidate's run didn't pass, so whoever gets the drop can read the log at once (Wicket,
+/// 2026-12-06: two drops whose runs no one could find): the run, each job that didn't pass with
+/// what it said, and the command for the log. Also the fields for the queue_dropped message.
+fn failed_run(cand: &str, n: Option<&crate::forge::CiNote>) -> (String, serde_json::Value) {
+    let Some(n) = n else { return (format!("CI didn't pass for its candidate {}", &cand[..12]), serde_json::json!({})) };
+    let cut = |s: &str| if s.chars().count() > 160 { format!("{}…", s.chars().take(160).collect::<String>()) } else { s.to_string() };
+    let bad: Vec<&crate::forge::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
+    let said = bad.iter().map(|j| format!("{} {}: {}", j.job, j.status, cut(j.summary.as_deref().unwrap_or("")))).collect::<Vec<_>>().join("; ");
+    let why = format!("CI didn't pass for its candidate {}, run {} ({said}); mf ci log {}", &cand[..12], n.run, n.run);
+    let jobs: Vec<serde_json::Value> = bad.iter().map(|j| serde_json::json!({ "job": j.job, "status": j.status, "summary": j.summary })).collect();
+    (why, serde_json::json!({ "run": n.run, "candidate": cand, "jobs": jobs, "log": format!("mf ci log {}", n.run) }))
 }
 
 fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Result<()> {
@@ -430,7 +452,9 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error"))) {
         if f == 0 {
             let (i, cand, _) = &rest[0];
-            drop_entry(forge, name, &repo, &mut q[*i], format!("CI didn't pass for its candidate {}", &cand[..12]));
+            let note = forge.ci_note(&repo, cand).map_err(|x| anyhow::anyhow!("{x:?}"))?.filter(|n| &n.sha == cand);
+            let (why, more) = failed_run(cand, note.as_ref());
+            drop_with(forge, name, &repo, &mut q[*i], why, more);
         }
     }
     // 4. The open entries' candidates, stacked on main and each other: kept while they still
