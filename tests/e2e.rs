@@ -1236,6 +1236,66 @@ fn a_queued_branch_shows_its_candidates_run_not_its_own_passed_one() {
 }
 
 #[test]
+fn a_branch_requeued_after_its_candidate_failed_runs_it_again() {
+    // mf-hss, 2026-12-06: a candidate's run died of an infrastructure fault; requeued on a main that
+    // hadn't moved, the branch got the same candidate, and the queue dropped it at once on that run.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start_with(&root, "", false);
+    ok(&mf(&s, &tok, &["repo", "create", "mr"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/mr.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "mr"], args].concat());
+    let healthy = tmp.path().join("healthy");
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    // A branch one commit on main is its own candidate: its run is the queue's.
+    std::fs::write(work.join(".mf/workflows/ci.yml"), format!("jobs:\n  checks:\n    steps:\n      - run: test -e {} || test -e base-only\n", healthy.display())).unwrap();
+    std::fs::write(work.join("base-only"), "").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-56-base"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-56-base"]));
+    let _ = a(&["ci", "wait", "agent/mf-56-base", "--timeout", "60"]);
+    ok(&a(&["merge", "agent/mf-56-base"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-57-change"]));
+    ok(&git(&work, &["rm", "-q", "base-only"]));
+    ok(&git(&work, &["commit", "-q", "-m", "change"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-57-change"]));
+    // Its run fails (the "infrastructure" is down).
+    let ci = json(&a(&["ci", "wait", "agent/mf-57-change", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "fail", "{ci}");
+    let state = || -> String {
+        let q = json(&a(&["queue", "--json"]));
+        let b = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/mf-57-change").cloned().unwrap_or_default();
+        if b["dropped"].is_string() { "dropped".into() } else if b["merge_queue"].is_object() { "queued".into() } else { "gone".into() }
+    };
+    // Queued on that run: dropped.
+    ok(&a(&["merge", "--queue", "agent/mf-57-change"]));
+    let t0 = Instant::now();
+    while state() != "dropped" {
+        assert!(t0.elapsed() < Duration::from_secs(90), "never dropped: {}", ok(&a(&["queue"])));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Fixed, and requeued with nothing new: its candidate runs again, and lands.
+    std::fs::write(&healthy, "").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    ok(&a(&["merge", "--queue", "agent/mf-57-change"]));
+    let bare = root.join("repos/mr.git");
+    let t0 = Instant::now();
+    loop {
+        let main = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["log", "-1", "--format=%s", "main"]).output().unwrap());
+        if main.trim() == "change" {
+            break;
+        }
+        assert_ne!(state(), "dropped", "dropped again on the run from before it was requeued: {}", ok(&a(&["queue"])));
+        assert!(t0.elapsed() < Duration::from_secs(90), "never merged: {}", ok(&a(&["queue"])));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
 fn a_dropped_candidate_names_its_run_and_the_job_that_failed() {
     // Wicket, 2026-12-06: a branch dropped twice for "CI didn't pass for its candidate", and no one
     // could find the run. The drop says which run, which job and how to read its log.

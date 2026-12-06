@@ -375,11 +375,23 @@ fn failed_run(cand: &str, n: Option<&crate::forge::CiNote>) -> (String, serde_js
     (why, serde_json::json!({ "run": n.run, "candidate": cand, "jobs": jobs, "log": format!("mf ci log {}", n.run) }))
 }
 
+/// Whether a run that started at `started` began before `added` (both RFC 3339); unknown is no.
+fn started_before(started: &str, added: &str) -> bool {
+    match (chrono::DateTime::parse_from_rfc3339(started), chrono::DateTime::parse_from_rfc3339(added)) {
+        (Ok(s), Ok(a)) => s < a,
+        _ => false,
+    }
+}
+
 fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Result<()> {
     let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
-    let ci_of = |sha: &str| -> Result<Option<String>> {
+    // A candidate's CI as the queue counts it. A failure from a run that started before the entry
+    // was queued is no verdict on it (mf-hss, 2026-12-06: a branch requeued after its run died of an
+    // infrastructure fault, on a main that hadn't moved, got the same candidate and was dropped
+    // again at once): it is run again, as if it had none.
+    let ci_of = |sha: &str, added: &str| -> Result<Option<String>> {
         let n = forge.ci_note(&repo, sha).map_err(|x| anyhow::anyhow!("{x:?}"))?;
-        Ok(n.filter(|n| n.sha == sha).map(|n| n.status))
+        Ok(n.filter(|n| n.sha == sha).filter(|n| !(matches!(n.status.as_str(), "fail" | "error") && started_before(&n.started, added))).map(|n| n.status))
     };
     let mut main = git::resolve(&repo, MAIN)?;
     // 1. The batch as it stands: from the front, the entries whose candidates stack on main and
@@ -405,7 +417,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         }
         let stacked = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == below;
         let Some(cand) = e.sha.clone().filter(|_| stacked) else { break };
-        chain.push((i, cand.clone(), ci_of(&cand)?));
+        chain.push((i, cand.clone(), ci_of(&cand, &e.added)?));
         below = Some(cand);
     }
     // 2. A pass covers everything below it (it holds them): merge the front up to the highest pass.
@@ -497,7 +509,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     }
     // 5. Which candidate runs CI: the top of the stack; after a failure, halfway between the
     //    highest known pass (or main) and the lowest known failure, until they meet (step 3).
-    let st: Vec<Option<String>> = stack.iter().map(|&i| ci_of(q[i].sha.as_deref().unwrap_or_default())).collect::<Result<_>>()?;
+    let st: Vec<Option<String>> = stack.iter().map(|&i| ci_of(q[i].sha.as_deref().unwrap_or_default(), &q[i].added)).collect::<Result<_>>()?;
     let lo = st.iter().rposition(|s| s.as_deref() == Some("pass")).map_or(0, |p| p + 1);
     let fail = st.iter().enumerate().skip(lo).find(|(_, s)| matches!(s.as_deref(), Some("fail") | Some("error"))).map(|(k, _)| k);
     let run = match fail {
