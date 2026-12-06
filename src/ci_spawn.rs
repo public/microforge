@@ -96,6 +96,16 @@ for i in $(seq 60); do
 done
 tar -xf "$dir/.payload.tar" -C "$dir" || { say "no payload from $u"; exit 97; }
 rm -f "$dir/.payload.tar"
+# A link cut under the job is made again: a wicket update re-executes wicket, and the box's link
+# to mf doesn't survive it (2026-12-05: every job in flight then ran to its end, then couldn't
+# send its log or status). .mf-feed prints the feed's URL from a fresh connect, for what's sent
+# after the job (its log, $MF_OUT, what it publishes, its status).
+cat > "$dir/.mf-feed" <<FEED
+out=\$(curl -sS --max-time 60 --noproxy '*' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' --data '$ask' '$gw' 2>/dev/null) || exit 1
+a=\$(printf '%s' "\$out" | grep -Eo '[A-Za-z0-9.-]+\.wicket\.internal:[0-9]+|127\.0\.0\.1:[0-9]+' | head -1)
+[ -n "\$a" ] && echo "http://\$a/job/$secret"
+FEED
+relink() { u=$(bash "$dir/.mf-feed" || echo "$u"); export MF_FEED=$u; }
 export MF_BOX=$dir MF_FEED=$u
 # The job, then the box's memory high-water mark (for sizing profiles), both into the log. The
 # log is kept in the box too, and streamed to mf best-effort: if the link breaks (a wicket update,
@@ -124,10 +134,10 @@ sampler=$!
 code=${PIPESTATUS[0]}
 # What mf hasn't got of the log, then the status: each tried for a while if the link is down.
 for i in $(seq 30); do
-  have=$(curl -sSf --noproxy '*' "$u/logsize" 2>/dev/null) || { sleep 2; continue; }
+  have=$(curl -sSf --noproxy '*' "$u/logsize" 2>/dev/null) || { sleep 2; relink; continue; }
   total=$(wc -c < "$joblog")
   [ "$have" -lt "$total" ] || break
-  tail -c +"$((have + 1))" "$joblog" | curl -sSf --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || sleep 2
+  tail -c +"$((have + 1))" "$joblog" | curl -sSf --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || { sleep 2; relink; }
 done
 rm -f "$joblog" "$peakf"
 # The job's build output stays on the node's disk with the run's files: ~5 GB
@@ -139,6 +149,7 @@ find "$dir" -name CACHEDIR.TAG -type f 2>/dev/null | while read -r t; do rm -rf 
 for i in $(seq 30); do
   curl -sSf --noproxy '*' --data "$code" "$u/exit" >/dev/null && break
   sleep 2
+  relink
 done
 exit "$code"
 "#;
@@ -708,6 +719,115 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}/mcp"), done)
+    }
+
+    /// A stand-in for a link through wicket (2026-12-05): forwards to `to` until cut, then drops
+    /// every connection and refuses new ones, as a link does when wicket re-executes.
+    fn cuttable_link(to: u16) -> (u16, Arc<AtomicBool>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        l.set_nonblocking(true).unwrap();
+        let cut = Arc::new(AtomicBool::new(false));
+        let c = cut.clone();
+        std::thread::spawn(move || {
+            let mut open: Vec<std::net::TcpStream> = vec![];
+            loop {
+                if c.load(Ordering::SeqCst) {
+                    for s in &open {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                    return; // the listener goes: connecting is refused
+                }
+                match l.accept() {
+                    Ok((a, _)) => {
+                        a.set_nonblocking(false).unwrap();
+                        let b = std::net::TcpStream::connect(("127.0.0.1", to)).unwrap();
+                        open.push(a.try_clone().unwrap());
+                        open.push(b.try_clone().unwrap());
+                        let (mut a2, mut b2) = (a.try_clone().unwrap(), b.try_clone().unwrap());
+                        let (mut a, mut b) = (a, b);
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut a, &mut b);
+                            let _ = b.shutdown(std::net::Shutdown::Write);
+                        });
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut b2, &mut a2);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        (port, cut)
+    }
+
+    #[test]
+    fn a_job_whose_link_is_cut_links_again_and_its_log_and_status_arrive() {
+        // 2026-12-05: a wicket update cut every CI box's link to mf; each ran to its end, then
+        // couldn't send the rest of its log or its status, and the run was thrown away.
+        let feed = Feed::start(0).unwrap();
+        let (link, cut) = cuttable_link(feed.port);
+        let boxdir = job_dir("echo before; touch \"$MF_BOX/cut-now\"; sleep 2; for i in $(seq 50); do echo after-$i; done; exit 3");
+        let childdir = tempfile::tempdir().unwrap();
+        let logdir = tempfile::tempdir().unwrap();
+        let logp = logdir.path().join("log");
+        // A gateway whose first connect gives the link that will be cut, later ones the feed itself.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+        let (feed_port, dir, connects) = (feed.port, childdir.path().to_path_buf(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let n = connects.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        let mut args = cmd[3..].to_vec();
+                        args[4] = dir.display().to_string();
+                        let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let d = d.clone();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                            d.store(true, Ordering::SeqCst);
+                        });
+                        "started run_01relink".to_string()
+                    }
+                    "connect" => match n.fetch_add(1, Ordering::SeqCst) {
+                        0 => format!("linked: parent at 127.0.0.1:{link}"),
+                        _ => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    },
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        "no message".to_string()
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
+        let ended = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let t0 = Instant::now();
+                while !childdir.path().join("cut-now").exists() && t0.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                cut.store(true, Ordering::SeqCst);
+            });
+            run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(60), None, None).unwrap()
+        });
+        let log = std::fs::read_to_string(&logp).unwrap();
+        assert_eq!(ended, Ended::Exited(3), "its status arrived over a new link: {log}");
+        assert!(log.contains("before") && log.contains("after-50\n"), "its whole log arrived: {log}");
+        assert!(connects.load(Ordering::SeqCst) >= 2, "it linked again");
     }
 
     fn job_dir(script: &str) -> tempfile::TempDir {

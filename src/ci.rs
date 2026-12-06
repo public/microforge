@@ -1405,8 +1405,14 @@ if [ "$code" = 0 ]; then
     m=$(compgen -G "$p") || {{ echo "microforge: publish: $p matched no file" >&2; exit 96; }}
     while IFS= read -r f; do files+=("$f"); done <<< "$m"
   done
-  tar -cf {dir}/.mf-publish.tar -- "${{files[@]}}" && curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-publish.tar "$MF_FEED/result" \
-    || {{ echo "microforge: publish: sending the files to mf failed" >&2; exit 96; }}
+  tar -cf {dir}/.mf-publish.tar -- "${{files[@]}}" || {{ echo "microforge: publish: packing the files failed" >&2; exit 96; }}
+  # Asked again on a fresh link if the first fails: a wicket update cuts the box's link (BOOT).
+  sent=
+  for i in 1 2 3 4 5; do
+    curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-publish.tar "$MF_FEED/result" && {{ sent=1; break; }}
+    sleep 2; MF_FEED=$(bash {dir}/.mf-feed 2>/dev/null || echo "$MF_FEED")
+  done
+  [ -n "$sent" ] || {{ echo "microforge: publish: sending the files to mf failed" >&2; exit 96; }}
   echo "microforge: sent ${{#files[@]}} file(s) to publish"
 fi
 exit "$code"
@@ -2034,8 +2040,12 @@ fn with_out_upload(prelude: &str, dir: &str) -> String {
     let setup = format!("mkdir -p {dir}/out && export MF_OUT={dir}/out\n");
     let send = format!(
         r#"if [ -n "$(ls -A {dir}/out 2>/dev/null)" ]; then
-  tar -C {dir}/out -cf {dir}/.mf-out.tar . && curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-out.tar "$MF_FEED/out" \
-    || echo "microforge: sending \$MF_OUT to mf failed" >&2
+  sent=
+  tar -C {dir}/out -cf {dir}/.mf-out.tar . && for i in 1 2 3 4 5; do
+    curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-out.tar "$MF_FEED/out" && {{ sent=1; break; }}
+    sleep 2; MF_FEED=$(bash {dir}/.mf-feed 2>/dev/null || echo "$MF_FEED")
+  done
+  [ -n "$sent" ] || echo "microforge: sending \$MF_OUT to mf failed" >&2
 fi
 "#
     );
