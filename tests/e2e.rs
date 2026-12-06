@@ -2264,7 +2264,7 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
     let dev1 = ok(&mf(&s, &owner, &["token", "add", "--agent", "dev1", "--expires", "1d"])).trim().to_string();
     let (url, got) = fake_gateway();
     let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
-    conf.push_str(&format!("\n[wake]\ngateway = \"{url}\"\n"));
+    conf.push_str(&format!("\n[wake]\ngateway = \"{url}\"\nfollow_up_s = 2\n"));
     std::fs::write(root.join("mf.toml"), conf).unwrap();
     ok(&mf(&s, &owner, &["repo", "create", "red"]));
     ok(&mf(&s, &owner, &["identity", "add", "dev1", "wicket", "spiffe://t/z/wicket-dev/a/dev1"]));
@@ -2325,6 +2325,22 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
     assert_eq!(m[0].1["kind"], "main_failed");
     assert_eq!(m[0].1["jobs"][0]["job"], "gate/e2e", "{m:?}");
     assert_eq!(m[0].1["range"].as_array().unwrap().len(), 1, "{m:?}");
+    // Each is told what to do (Alex, 2026-12-06): the author to fix or revert at the front of the
+    // queue, the watcher to revert if nobody claims it.
+    let said = |to: &str| m.iter().find(|(t, _)| t == to).map(|(_, b)| b["actions"].as_str().unwrap_or("").to_string()).unwrap();
+    assert!(said("spiffe://t/z/wicket-dev/a/dev1").contains("If one of these commits is yours") && said("spiffe://t/z/wicket-dev/a/dev1").contains("mf merge --queue --first"), "{m:?}");
+    assert!(said("spiffe://t/z/wicket-review/a/reviewer").contains("If no one has claimed") && said("spiffe://t/z/wicket-review/a/reviewer").contains("suspects:"), "{m:?}");
+    // Still red when the follow-up is due (2 s here) and no issue claimed: both are told again.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let n = got.lock().unwrap().iter().filter(|(_, a)| a["body"]["kind"] == "main_still_red").count();
+        if n >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no follow-up: {:?}", got.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    got.lock().unwrap().retain(|(_, a)| a["body"]["kind"] != "main_still_red");
     assert_eq!(m[0].1["range"][0]["branch"], "agent/mf-2-breaks", "{m:?}");
     assert_eq!(m[0].1["range"][0]["owner"], "dev1", "{m:?}");
     // Still red on the next merge: its own queuer hears again, with the whole range since green;

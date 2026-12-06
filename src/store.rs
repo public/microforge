@@ -1030,6 +1030,13 @@ pub fn meta_get(c: &Connection, key: &str) -> Result<Option<String>> {
     Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
 }
 
+/// Every meta value whose key starts with `prefix`.
+pub fn meta_like(c: &Connection, prefix: &str) -> Result<Vec<(String, String)>> {
+    let mut st = c.prepare("SELECT key, value FROM meta WHERE key LIKE ?1 || '%'")?;
+    let v = st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(v)
+}
+
 /// Sets (or, with None, clears) a value in mf.db's meta table.
 pub fn meta_set(c: &Connection, key: &str, value: Option<&str>) -> Result<()> {
     match value {

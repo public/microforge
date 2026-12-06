@@ -8,6 +8,10 @@
 //! ignore_branches = ["__dolt_*", "archive/*"]
 //! # Who hears when main goes red, and when it's green again (actors with a linked identity).
 //! main_watchers = ["reviewer"]
+//! # What a red main asks of the suspect commits' authors and of the watchers; mf's own wording
+//! # when left out ({issue}, {deadline} and {suspects} are filled in).
+//! # red_main_author_actions = "If it's yours: claim {issue} and fix or revert it by {deadline}."
+//! # red_main_watcher_actions = "If no one claims {issue} by {deadline}, revert {suspects}."
 //! ```
 
 use crate::git;
@@ -31,6 +35,13 @@ pub struct RepoConfig {
     /// commit is told too, every time.
     #[serde(default)]
     pub main_watchers: Vec<String>,
+    /// What a red main's message asks of each commit's author and of the watchers (Alex,
+    /// 2026-12-06: the owner fixes or reverts at the front of the queue, no review first). mf's
+    /// own wording when unset; {issue}, {deadline} and {suspects} are filled in.
+    #[serde(default)]
+    pub red_main_author_actions: Option<String>,
+    #[serde(default)]
+    pub red_main_watcher_actions: Option<String>,
 }
 
 impl RepoConfig {

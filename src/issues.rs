@@ -78,6 +78,14 @@ fn later(forge: &Forge, f: impl FnOnce(&Forge) + Send + 'static) {
 }
 
 /// One request to `repo`'s bd serve: its JSON answer.
+/// Whether issue `id` on `repo`'s Beads is claimed (someone assigned, in progress) or done; None
+/// when Beads can't say.
+pub fn claimed(forge: &Forge, repo: &str, id: &str) -> Option<bool> {
+    let v = bd(forge, repo, "GET", &format!("/v0/beads/issues/{id}"), None).ok()?;
+    let assignee = v["assignee"].as_str().is_some_and(|a| !a.is_empty());
+    Some(assignee || matches!(v["status"].as_str(), Some("in_progress") | Some("closed")))
+}
+
 fn bd(forge: &Forge, repo: &str, method: &str, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value> {
     let base = base_url(forge, repo)?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).try_proxy_from_env(false).build();

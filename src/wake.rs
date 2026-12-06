@@ -97,7 +97,7 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
         to.sort();
         to.dedup();
         let body = serde_json::json!({ "kind": "main_green", "repo": repo, "branch": "main", "sha": note.sha, "run": note.run, "status": note.status, "summary": note.summary });
-        send_all(&gateway, repo, to, body, None);
+        send_all(&gateway, repo, to, body, None, None);
         return;
     }
     let _ = crate::store::meta_set(&c, &red_key, Some(&note.sha));
@@ -129,6 +129,8 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
     to.extend(this_ones.iter().filter_map(|a| ident(a)));
     to.sort();
     to.dedup();
+    let watchers: Vec<String> = config.main_watchers.iter().filter_map(|a| ident(a)).collect();
+    let authors: Vec<String> = everyone.iter().filter(|a| !config.main_watchers.contains(a)).filter_map(|a| ident(a)).collect();
     let mut now_told = told.clone();
     now_told.extend(to.iter().cloned());
     now_told.sort();
@@ -144,12 +146,95 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
     });
     // The Beads issues filed for it, when the repo files main's failures (filed just after this).
     let issues_for: Option<Vec<String>> = config.file_main_failures.then(|| failed.iter().filter_map(|j| j["job"].as_str().map(|s| format!("ci:{s}"))).collect());
-    send_all(&gateway, repo, to, body, issues_for.map(|keys| (forge.root.dir.clone(), keys)));
+    let suspects = suspects_of(&range);
+    let deadline = (chrono::Utc::now() + chrono::Duration::seconds(follow_up_s(forge))).format("%H:%M UTC").to_string();
+    let actions = Actions { author: config.red_main_author_actions.clone(), watcher: config.red_main_watcher_actions.clone(), suspects, deadline, authors, watchers: watchers.clone() };
+    // The follow-up an hour on (main_followups), once per red streak: on its first red run.
+    if !was_red {
+        let all: Vec<String> = everyone.iter().filter_map(|a| ident(a)).chain(watchers).collect();
+        let f = serde_json::json!({ "due": chrono::Utc::now().timestamp() + follow_up_s(forge), "sha": note.sha, "run": note.run, "range": range, "to": all, "keys": issues_for.clone().unwrap_or_default() });
+        let _ = crate::store::meta_set(&c, &format!("main-followup:{repo}"), Some(&f.to_string()));
+    }
+    send_all(&gateway, repo, to, body, issues_for.map(|keys| (forge.root.dir.clone(), keys)), Some(actions));
+}
+
+/// How long after main goes red mf follows up if its Beads issue is still unclaimed: an hour, or
+/// mf.toml's `[wake] follow_up_s`.
+fn follow_up_s(forge: &Forge) -> i64 {
+    crate::config::optional_section(&forge.root.config, "wake").ok().flatten().and_then(|v| v.get("follow_up_s").and_then(|x| x.as_integer())).unwrap_or(3600)
+}
+
+/// The suspect commits, as a message names them: `<sha12> (<branch>, <owner>)`, newest last.
+fn suspects_of(range: &[serde_json::Value]) -> String {
+    range
+        .iter()
+        .map(|c| format!("{} ({}, {})", &c["sha"].as_str().unwrap_or("")[..12.min(c["sha"].as_str().unwrap_or("").len())], c["branch"].as_str().unwrap_or("not from the queue"), c["owner"].as_str().unwrap_or("owner unknown")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a red main asks of each recipient (Alex, 2026-12-06), mf's own wording unless the repo's
+/// .mf/config.toml says otherwise.
+struct Actions {
+    author: Option<String>,
+    watcher: Option<String>,
+    suspects: String,
+    deadline: String,
+    authors: Vec<String>,
+    watchers: Vec<String>,
+}
+
+const AUTHOR_ACTIONS: &str = "If one of these commits is yours: claim {issue}, then fix it or revert your commit on a branch and queue it at the front with `mf merge --queue --first <branch>` as soon as its preflight passes; no review first, tell the reviewer after. With no root cause by {deadline}, revert your commit that way (its queue run is the rerun). If it isn't yours: comment on {issue} saying why.";
+const WATCHER_ACTIONS: &str = "If no one has claimed {issue} by {deadline}, queue a revert of the suspect commit with `mf merge --queue --first <branch>`; suspects: {suspects}. Read any fix after it lands.";
+
+impl Actions {
+    fn for_whom(&self, to: &str, issue: &str) -> Option<String> {
+        let fill = |t: &str| t.replace("{issue}", issue).replace("{deadline}", &self.deadline).replace("{suspects}", &self.suspects);
+        // A watcher who also wrote a suspect commit gets both.
+        let mut said = vec![];
+        if self.authors.iter().any(|a| a == to) {
+            said.push(fill(self.author.as_deref().unwrap_or(AUTHOR_ACTIONS)));
+        }
+        if self.watchers.iter().any(|w| w == to) {
+            said.push(fill(self.watcher.as_deref().unwrap_or(WATCHER_ACTIONS)));
+        }
+        (!said.is_empty()).then(|| said.join(" "))
+    }
+}
+
+/// Follow-ups due (called by the scheduler every few seconds): main still red an hour after it went
+/// red, and its Beads issue unclaimed (or none filed): everyone told, named the suspects, again.
+pub fn main_followups(forge: &Forge) {
+    let Some(gateway) = gateway(forge) else { return };
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let now = chrono::Utc::now().timestamp();
+    for (key, value) in crate::store::meta_like(&c, "main-followup:").unwrap_or_default() {
+        let Ok(f) = serde_json::from_str::<serde_json::Value>(&value) else { continue };
+        if f["due"].as_i64().unwrap_or(0) > now {
+            continue;
+        }
+        let _ = crate::store::meta_set(&c, &key, None);
+        let repo = key.trim_start_matches("main-followup:").to_string();
+        if crate::store::meta_get(&c, &format!("main-red:{repo}")).ok().flatten().is_none() {
+            continue; // green again
+        }
+        let issues: Vec<String> = f["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).filter_map(|k| crate::store::main_failure(&c, &repo, k).ok().flatten()).map(|(id, _)| id).collect();
+        if !issues.is_empty() && issues.iter().all(|id| crate::issues::claimed(forge, &repo, id) == Some(true)) {
+            continue; // someone owns it
+        }
+        let range: Vec<serde_json::Value> = f["range"].as_array().cloned().unwrap_or_default();
+        let suspects = suspects_of(&range);
+        let issue = if issues.is_empty() { "the red main".to_string() } else { issues.join(", ") };
+        let actions = format!("{issue} is still unclaimed since main went red. Suspects: {suspects}. Authors: if it's yours, revert it now with `mf merge --queue --first <branch>`. Watchers: queue a revert of the suspect commit the same way.");
+        let to: Vec<String> = f["to"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let body = serde_json::json!({ "kind": "main_still_red", "repo": repo, "branch": "main", "sha": f["sha"], "run": f["run"], "range": range, "issues": issues, "actions": actions });
+        send_all(&gateway, &repo, to, body, None, None);
+    }
 }
 
 /// Sends `body` to each of `to` off this thread; with `issues`, it first waits (up to a minute) for
 /// those main failure keys' Beads issues and adds them as `issues`.
-fn send_all(gateway: &str, repo: &str, to: Vec<String>, mut body: serde_json::Value, issues: Option<(std::path::PathBuf, Vec<String>)>) {
+fn send_all(gateway: &str, repo: &str, to: Vec<String>, mut body: serde_json::Value, issues: Option<(std::path::PathBuf, Vec<String>)>, actions: Option<Actions>) {
     if to.is_empty() {
         return;
     }
@@ -167,9 +252,14 @@ fn send_all(gateway: &str, repo: &str, to: Vec<String>, mut body: serde_json::Va
             }
             body["issues"] = serde_json::Value::Array(found);
         }
+        let issue = body["issues"].as_array().filter(|a| !a.is_empty()).map(|a| a.iter().filter_map(|i| i["issue"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "the red main".to_string());
         for t in to {
             let what = format!("{} on {repo}'s main for {t}", body["kind"].as_str().unwrap_or("?"));
-            match crate::ci_spawn::call(&gateway, "send_message", serde_json::json!({ "to": t, "body": body.clone() }), Duration::from_secs(30)) {
+            let mut b = body.clone();
+            if let Some(said) = actions.as_ref().and_then(|a| a.for_whom(&t, &issue)) {
+                b["actions"] = said.into();
+            }
+            match crate::ci_spawn::call(&gateway, "send_message", serde_json::json!({ "to": t, "body": b }), Duration::from_secs(30)) {
                 Ok(said) => eprintln!("mf: told {what}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
                 Err(e) => eprintln!("mf: telling {what}: {e:#}"),
             }

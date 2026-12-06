@@ -1896,6 +1896,8 @@ pub fn spawn_scheduler(forge: Arc<Forge>) {
         if let Err(e) = fire_schedules(&forge, chrono::Utc::now()) {
             eprintln!("mf ci: schedules: {e:#}");
         }
+        // A red main's follow-up, an hour on, when no one has claimed it (Alex, 2026-12-06).
+        crate::wake::main_followups(&forge);
         std::thread::sleep(Duration::from_secs(10));
     });
 }
