@@ -1,0 +1,24 @@
+/* Rooms: the threshold between pages. Opt in by importing this file on every page.
+   The room you leave dims; the next comes up out of the same dim (no flash between light and dark).
+   Going deeper it rises half a baseline; going back it settles down. Titles travel only through
+   doors (see core/rooms.js), so their names are given by script, not here. */
+@layer ma.rooms {
+  @view-transition { navigation: auto; }
+  [data-ma-corridor] { view-transition-name: ma-corridor; }
+
+  /* one after the other, overlapping a little: the old room is mostly gone before the new one
+     comes up, so the two never sit on top of each other half-transparent */
+  ::view-transition-old(root) { animation: ma-leave calc(var(--ma-through) * .55) var(--ma-glide) both; }
+  ::view-transition-new(root) { animation: ma-enter calc(var(--ma-through) * .6) var(--ma-glide) calc(var(--ma-through) * .4) both; }
+  html:active-view-transition-type(deeper)::view-transition-new(root) { animation-name: ma-enter-deeper; }
+  html:active-view-transition-type(back)::view-transition-new(root) { animation-name: ma-enter-back; }
+  ::view-transition-group(ma-title) { animation-duration: var(--ma-through); animation-timing-function: var(--ma-glide); }
+  ::view-transition-old(ma-title), ::view-transition-new(ma-title) { height: 100%; object-fit: contain; }
+  ::view-transition-group(ma-corridor), ::view-transition-new(ma-corridor) { animation: none; }
+  ::view-transition-old(ma-corridor) { display: none; }
+
+  @keyframes ma-leave { to { filter: var(--ma-dim); opacity: 0; } }
+  @keyframes ma-enter { from { filter: var(--ma-dim); opacity: 0; } }
+  @keyframes ma-enter-deeper { from { filter: var(--ma-dim); opacity: 0; translate: 0 var(--ma-h); } }
+  @keyframes ma-enter-back { from { filter: var(--ma-dim); opacity: 0; translate: 0 calc(var(--ma-h) * -1); } }
+}

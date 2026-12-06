@@ -19,6 +19,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "ma/styles/layout.css" => (include_bytes!("../assets/ma/styles/layout.css"), CSS),
         "ma/styles/controls.css" => (include_bytes!("../assets/ma/styles/controls.css"), CSS),
         "ma/styles/parts.css" => (include_bytes!("../assets/ma/styles/parts.css"), CSS),
+        "ma/styles/rooms.css" => (include_bytes!("../assets/ma/styles/rooms.css"), CSS),
         "ma/fonts/Fraunces.woff2" => (include_bytes!("../assets/ma/fonts/Fraunces.woff2"), FONT),
         "ma/fonts/Fraunces-Italic.woff2" => (include_bytes!("../assets/ma/fonts/Fraunces-Italic.woff2"), FONT),
         "ma/fonts/InstrumentSans.woff2" => (include_bytes!("../assets/ma/fonts/InstrumentSans.woff2"), FONT),
@@ -57,8 +58,9 @@ async function branches() {{
   document.getElementById('h').textContent = repo;
   const bs = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/branches'); const t = el('table');
   t.append(head(['', 'branch', 'CI', 'started']));
-  for (const b of bs) {{ const w = el('span', ago(b.started), 'when'); if (b.started) w.title = b.started; t.append(row([status(b.status), link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(b.ref)), short(b.ref)), b.summary, w])); }}
+  for (const b of bs) {{ const w = el('span', ago(b.started), 'when'); if (b.started) w.title = b.started; const tr = row([status(b.status), link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(b.ref)), short(b.ref)), b.summary, w]); tr.dataset.key = b.ref; tr.dataset.state = (b.status || '') + ' ' + (b.sha || ''); t.append(tr); }}
   body.replaceChildren(t);
+  settle(body);
   if (bs.some(b => live(b.status))) setTimeout(() => branches().catch(e => say(e.message)), 5000);
 }}
 let job = null, logTimer = null, runTimer = null, ci = null, sha = '', es = null;
@@ -153,11 +155,14 @@ const timing = b => {{
   }} else return '';
   const w = el('span', said, 'when'); w.title = [b.queued_at && 'queued ' + b.queued_at, b.ci_started && 'run started ' + b.ci_started, b.ci_running_since && 'box running since ' + b.ci_running_since].filter(x => x).join('\n'); return w;
 }};
-function section(title, rows, head) {{
+function section(title, rows, head, keys) {{
   const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
   if (!rows.length) {{ box.append(el('p', 'Empty.', 'none')); return box; }}
-  const t = el('table'); if (head) t.append(row(head, 'th')); for (const r of rows) t.append(row(r)); box.append(t); return box;
+  const t = el('table'); if (head) t.append(row(head, 'th'));
+  rows.forEach((r, k) => {{ const tr = row(r); if (keys && keys[k]) {{ tr.dataset.key = keys[k][0]; tr.dataset.state = keys[k][1]; }} t.append(tr); }});
+  box.append(t); return box;
 }}
+const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '')];
 async function draw() {{
   const [queue, drain] = await Promise.all([get('/api/queue'), get('/api/ci/drain').catch(() => null)]);
   const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref));
@@ -170,11 +175,11 @@ async function draw() {{
   }}
   for (const repo of repos) {{
     const mq = live.filter(b => b.repo === repo && b.merge_queue).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
-    if (mq.length) out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', status(b.ci), timing(b), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'for', 'doing']));
+    if (mq.length) out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', status(b.ci), timing(b), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'for', 'doing'], mq.map(keyOf)));
   }}
   if (!live.some(b => b.merge_queue)) out.push(section('Merge queue', []));
   const ci = live.filter(b => !b.merge_queue && b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
-  out.push(section('Waiting for CI', ci.map(b => [b.repo, branchLink(b), b.issue || '', status(b.ci), timing(b)]), ['repo', 'branch', 'issue', 'CI', 'for']));
+  out.push(section('Waiting for CI', ci.map(b => [b.repo, branchLink(b), b.issue || '', status(b.ci), timing(b)]), ['repo', 'branch', 'issue', 'CI', 'for'], ci.map(keyOf)));
   const review = live.filter(b => b.requested);
   out.push(section('Review requested', review.map(b => [b.repo, branchLink(b), b.issue || '', b.why || '']), ['repo', 'branch', 'issue', 'state']));
   const green = live.filter(b => !b.merge_queue && b.waiting_on === 'merge');
@@ -183,6 +188,7 @@ async function draw() {{
   const queued = live.filter(b => b.merge_queue).length;
   document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent.';
   document.getElementById('body').replaceChildren(...out);
+  settle(document.getElementById('body'));
 }}
 // Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
 let timer = null;

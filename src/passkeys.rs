@@ -455,8 +455,29 @@ pub fn signout(forge: &Forge, secret: Option<&str>) -> Result<Value, Error> {
 }
 
 pub(crate) const PAGE_HEAD: &str = r#"<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>microforge</title><link rel="stylesheet" href="/ui/static/ma/ma.css"><link rel="stylesheet" href="/ui/static/mf.css">
+<title>microforge</title><link rel="stylesheet" href="/ui/static/ma/ma.css"><link rel="stylesheet" href="/ui/static/ma/styles/rooms.css"><link rel="stylesheet" href="/ui/static/mf.css">
 <script>
+// Moving between pages is moving between rooms (ma's rooms.css, Alex 2026-12-06): going deeper (a
+// repo's CI, a branch's run) rises, going back settles, across stays level. Depth is the path's.
+if ('onpagereveal' in window) {
+  const depth = () => location.pathname.split('/').filter(Boolean).length;
+  addEventListener('pageswap', () => sessionStorage.setItem('mf-depth', String(depth())));
+  addEventListener('pagereveal', e => {
+    if (!e.viewTransition) return;
+    const s = sessionStorage.getItem('mf-depth'), from = s === null ? depth() : Number(s), to = depth();
+    e.viewTransition.types.add(to > from ? 'deeper' : to < from ? 'back' : 'across');
+  });
+}
+// A row whose state changed since the last refresh settles in, once (Alex, 2026-12-06): `seen` maps
+// a row's key to its last state; the first draw only records.
+const seen = new Map();
+function settle(root) {
+  for (const tr of root.querySelectorAll('tr[data-key]')) {
+    const was = seen.get(tr.dataset.key), now = tr.dataset.state;
+    if (was !== undefined && was !== now) tr.classList.add('mf-settle');
+    seen.set(tr.dataset.key, now);
+  }
+}
 const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/') + '==='.slice((s.length+3)%4)), c => c.charCodeAt(0));
 async function post(path, body) { const r = await fetch(path, {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body)}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; }

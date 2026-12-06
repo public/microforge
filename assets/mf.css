@@ -55,7 +55,14 @@ tr.job:hover, tr.job.on { background: var(--ma-raised); }
 .s::before { content: ""; flex: none; align-self: center; width: .62em; height: .62em; box-sizing: border-box; border: 1.5px solid currentColor; border-radius: 50%; }
 .s.pass { color: var(--ma-b-text); } .s.pass::before { background: currentColor; }
 .s.fail, .s.error { color: var(--ma-a-text); } .s.fail::before, .s.error::before { border: 0; border-radius: 0; background: currentColor; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-.s.running { color: var(--mf-live); } .s.running::before { border-width: .14em; border-right-color: transparent; }
+.s.running { color: var(--mf-live); } .s.running::before { border-width: .14em; border-right-color: transparent; animation: mf-spin var(--ma-spin) linear infinite; }
+/* Motion only on events (Alex, 2026-12-06): a running arc turns while the run runs (--ma-spin is 0s,
+   so still, under reduced motion); a row whose state changed since the last refresh settles in
+   once; pages move as rooms (ma's rooms.css), the nav their corridor. */
+@keyframes mf-spin { to { rotate: 1turn; } }
+tr.mf-settle { animation: mf-settle var(--ma-t3) var(--ma-settle); }
+@keyframes mf-settle { from { opacity: 0; translate: 0 var(--ma-h); } }
+body > nav { view-transition-name: ma-corridor; }
 
 /* What the machine says, in its voice: an action to approve, and a run's log, which is its own dark
    place (the log element carries ma-dark). */
