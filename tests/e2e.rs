@@ -3316,6 +3316,62 @@ fn queue_says_who_each_branch_waits_on() {
 }
 
 #[test]
+fn the_queue_says_since_when_a_branch_runs_or_waits_for_ci() {
+    // Alex, 2026-12-06: jobs in the queue page's lists show their timing.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start_with(&root, "jobs = 1\n", false);
+    ok(&mf(&s, &tok, &["repo", "create", "qt"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/qt.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "sleep 6");
+    for b in ["agent/mf-90-one", "agent/mf-91-two", "agent/mf-92-three"] {
+        ok(&git(&work, &["checkout", "-q", "-B", b]));
+        std::fs::write(work.join(b.replace('/', "-")), "x").unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", b]));
+        ok(&git(&work, &["push", "-q", "origin", b]));
+    }
+    let t0 = Instant::now();
+    let (mut running, mut waiting) = (false, false);
+    while !(running && waiting) {
+        assert!(t0.elapsed() < Duration::from_secs(30), "never saw a branch running and one queued, with times");
+        let q = json(&mf(&s, &tok, &["-R", "qt", "queue", "--json"]));
+        for b in q.as_array().unwrap() {
+            if b["ci"] == "running" && b["ci_started"].as_str().is_some_and(|t| t.contains('T')) && b["ci_running_since"].as_str().is_some_and(|t| t.contains('T')) {
+                running = true;
+            }
+            if b["waiting_on"] == "ci" && b["ci"] != "running" && b["queued_at"].as_str().is_some_and(|t| t.contains('T')) {
+                waiting = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Once three runs passed, the repo has a typical run time: the page's estimate of what's left.
+    for b in ["agent/mf-90-one", "agent/mf-91-two", "agent/mf-92-three"] {
+        let ci = json(&mf(&s, &tok, &["-R", "qt", "ci", "wait", b, "--timeout", "90", "--json"]));
+        assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    }
+    write_ci(&work, "sleep 20");
+    ok(&git(&work, &["commit", "-q", "-am", "longer"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-92-three"]));
+    let t0 = Instant::now();
+    loop {
+        let q = json(&mf(&s, &tok, &["-R", "qt", "queue", "--json"]));
+        let b = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/mf-92-three").cloned().unwrap_or_default();
+        if let (Some(w), Some(r)) = (b["ci_typical_wait_s"].as_u64(), b["ci_typical_run_s"].as_u64()) {
+            assert!((5..20).contains(&r), "typical running {r} s for 6 s runs: {b}");
+            assert!(w < 60, "typical waiting {w} s: {b}");
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "no typical time after three passed runs: {b}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
 fn wait_wakes_on_review_and_merge() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

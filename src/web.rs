@@ -134,6 +134,25 @@ async function get(path) {{ const r = await fetch(path); if (r.status === 401) {
 function row(cells, tag) {{ const tr = el('tr'); for (const c of cells) {{ const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 const status = s => el('span', s || 'waiting', 's ' + (s || 'queued'));
 const branchLink = b => link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), short(b.ref));
+// How long it's been at it: running since its run started, or waiting since it was queued.
+// How long it has waited and run, never as one total (Alex, 2026-12-06), and the estimates for
+// each from the repo's recent passed runs: waiting is in the queue and for room for its boxes;
+// running is from its first box starting. Exact times on hover.
+const timing = b => {{
+  const secs = iso => (Date.now() - Date.parse(iso)) / 1000, apart = (a, z) => (Date.parse(z) - Date.parse(a)) / 1000;
+  const from = b.queued_at || b.ci_started, tw = b.ci_typical_wait_s, tr = b.ci_typical_run_s;
+  let said;
+  if (b.ci === 'running' && b.ci_running_since) {{
+    const ran = secs(b.ci_running_since);
+    said = 'running ' + took(ran) + (from ? ' · waited ' + took(Math.max(0, apart(from, b.ci_running_since))) : '');
+    if (tr) said += ' · ' + (tr - ran > 60 ? 'about ' + took(tr - ran) + ' left' : 'due now');
+  }} else if (from) {{
+    said = 'waiting ' + took(secs(from));
+    const est = [b.ci === 'running' || !tw ? '' : 'usually waits about ' + took(tw), tr ? 'runs about ' + took(tr) : ''].filter(x => x);
+    if (est.length) said += ' · ' + est.join(', then ');
+  }} else return '';
+  const w = el('span', said, 'when'); w.title = [b.queued_at && 'queued ' + b.queued_at, b.ci_started && 'run started ' + b.ci_started, b.ci_running_since && 'box running since ' + b.ci_running_since].filter(x => x).join('\n'); return w;
+}};
 function section(title, rows, head) {{
   const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
   if (!rows.length) {{ box.append(el('p', 'Empty.', 'none')); return box; }}
@@ -151,11 +170,11 @@ async function draw() {{
   }}
   for (const repo of repos) {{
     const mq = live.filter(b => b.repo === repo && b.merge_queue).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
-    if (mq.length) out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', status(b.ci), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'doing']));
+    if (mq.length) out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', status(b.ci), timing(b), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'for', 'doing']));
   }}
   if (!live.some(b => b.merge_queue)) out.push(section('Merge queue', []));
   const ci = live.filter(b => !b.merge_queue && b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
-  out.push(section('Waiting for CI', ci.map(b => [b.repo, branchLink(b), b.issue || '', status(b.ci)]), ['repo', 'branch', 'issue', 'CI']));
+  out.push(section('Waiting for CI', ci.map(b => [b.repo, branchLink(b), b.issue || '', status(b.ci), timing(b)]), ['repo', 'branch', 'issue', 'CI', 'for']));
   const review = live.filter(b => b.requested);
   out.push(section('Review requested', review.map(b => [b.repo, branchLink(b), b.issue || '', b.why || '']), ['repo', 'branch', 'issue', 'state']));
   const green = live.filter(b => !b.merge_queue && b.waiting_on === 'merge');

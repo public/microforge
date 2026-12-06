@@ -66,6 +66,10 @@ pub struct JobResult {
     /// Each step's outcome, in order (mf-pvx.4): from the markers the job's script logs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<StepResult>,
+    /// When its box (or process) started running, after any wait for room: `started` to this is
+    /// waiting, this to its end is running (Alex, 2026-12-06: never one total).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_started: Option<String>,
 }
 
 /// One step of a job: its name, pass | fail | skipped, and how long it took.
@@ -687,6 +691,10 @@ impl Forge {
         };
         let mut items = vec![];
         let spooled = self.spooled()?;
+        // When each waiting commit was queued, and when a running one started: the queue page's timing.
+        let since = crate::store::open(&self.root.dir).and_then(|c| crate::store::spool_since(&c)).unwrap_or_default();
+        let typical = crate::store::open(&self.root.dir).and_then(|c| crate::store::run_time_typical(&c)).unwrap_or_default();
+        let typical_of = |name: &str, main: bool| typical.get(&(name.to_string(), main)).copied();
         let places = crate::merge_queue::places(self);
         let drops = crate::merge_queue::drops(self);
         for name in repos {
@@ -777,6 +785,13 @@ impl Forge {
                     "repo": name,
                     "ref": full,
                     "merge_queue": queued,
+                    "ci_started": ci.as_ref().filter(|n| n.sha == sha && n.status == "running").map(|n| n.started.clone()),
+                    // When its first box started running (after waiting for room), while it runs.
+                    "ci_running_since": ci.as_ref().filter(|n| n.sha == sha && n.status == "running").and_then(|n| crate::ci::running_since(&name, n.run)),
+                    "queued_at": since.get(&(name.clone(), sha.clone())),
+                    // How long its runs usually wait, and then run: apart, never as one total.
+                    "ci_typical_wait_s": typical_of(&name, full == MAIN).map(|t| t.0),
+                    "ci_typical_run_s": typical_of(&name, full == MAIN).map(|t| t.1),
                     // Why the queue dropped it, while it's where it was then (mf-ab8).
                     "dropped": drops.iter().find(|(r, f, _, at)| r == &name && f == &full && at == &sha && queued.is_none()).map(|(_, _, why, _)| why.clone()),
                     "ahead": ahead,

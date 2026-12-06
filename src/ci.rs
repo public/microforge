@@ -468,6 +468,32 @@ pub(crate) fn test_permit() -> impl Drop {
     PERMITS.get_or_init(|| Permits { free: Mutex::new(1), freed: Condvar::new() }).take()
 }
 
+/// When each running job's box started running, after any wait for room (Alex, 2026-12-06: waiting
+/// and running shown apart): (repo, run, job, RFC 3339), while the job runs; the queue page reads it.
+static BOX_STARTED: Mutex<Vec<(String, u64, String, String)>> = Mutex::new(Vec::new());
+thread_local! {
+    /// The job this thread runs: (repo, run, job), for `box_started_now`.
+    static CURRENT_JOB: std::cell::RefCell<Option<(String, u64, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The job this thread runs has its box running now (a spawned box fetched its job, or a local
+/// process started). Once per job.
+pub fn box_started_now() {
+    CURRENT_JOB.with(|c| {
+        if let Some((repo, run, job)) = c.borrow().clone() {
+            let mut v = BOX_STARTED.lock().unwrap();
+            if !v.iter().any(|(r, n, j, _)| r == &repo && *n == run && j == &job) {
+                v.push((repo, run, job, now()));
+            }
+        }
+    });
+}
+
+/// When a running run's first box started running, if one has.
+pub fn running_since(repo: &str, run: u64) -> Option<String> {
+    BOX_STARTED.lock().unwrap().iter().filter(|(r, n, _, _)| r == repo && *n == run).map(|(_, _, _, at)| at.clone()).min()
+}
+
 /// The commits whose run is in progress: a second push of the same commit
 /// waits in the spool rather than run beside the first (they share a note).
 static IN_FLIGHT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -1128,6 +1154,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         .map_or(1, |r| r.attempt.unwrap_or(1) + 1),
                 ),
                 steps: vec![],
+                box_started: None,
             },
         })
         .collect();
@@ -1194,10 +1221,18 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         let log = log_file(logs, run, Some(&pj.id));
                         let attempt = note_m.lock().unwrap().jobs[i].attempt.unwrap_or(1);
                         let may_publish = job.git_ref == MAIN && main.as_deref().is_some_and(|m| m == job.sha || git::is_ancestor(repo, &job.sha, m).unwrap_or(false));
+                        CURRENT_JOB.with(|c| *c.borrow_mut() = Some((job.repo.clone(), run, pj.id.clone())));
                         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
                         let outcome = match &profile.runner {
                             Some(_) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
                             None => execute(&ctx, pj, &log, &settings.sandbox, profile, timeout),
+                        };
+                        // When its box started running: kept on the job, no longer live.
+                        CURRENT_JOB.with(|c| *c.borrow_mut() = None);
+                        let box_started = {
+                            let mut v = BOX_STARTED.lock().unwrap();
+                            let at = v.iter().position(|(r, n, j, _)| r == &job.repo && *n == run && j == &pj.id).map(|k| v.remove(k).3);
+                            at
                         };
                         let (status, summary) = match outcome {
                             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
@@ -1255,6 +1290,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         n.jobs[i].summary = Some(summary);
                         n.jobs[i].steps = steps;
                         n.jobs[i].duration_s = Some(jt.elapsed().as_secs());
+                        n.jobs[i].box_started = box_started;
                         write_m(&n).ok();
                         done_tx.send(i).ok();
                     });
@@ -1295,6 +1331,20 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     settle_pending(forge, &job.repo, &repo, &mut note)?;
     let (status, summary) = verdict(&note, &allowed);
     finish(&mut note, status, summary.clone())?;
+    // A passed run's waiting and running times, apart, for the queue page's estimates: waiting is in
+    // the queue (from when it was first spooled) and for room (until its first box ran); running is
+    // from its first box to its end.
+    if status == "pass" {
+        if let Ok(c) = crate::store::open(&forge.root.dir) {
+            let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp());
+            let (started, end) = (t(&note.started), chrono::Utc::now().timestamp());
+            let queued = crate::store::spool_added(&c, &job.repo, &job.sha).ok().flatten().and_then(|s| t(&s)).or(started);
+            let first_box = note.jobs.iter().filter_map(|j| j.box_started.as_deref().and_then(t)).min().or(started);
+            if let (Some(q), Some(b)) = (queued, first_box) {
+                let _ = crate::store::run_time_add(&c, &job.repo, job.git_ref == MAIN, (b - q).max(0) as u64, (end - b).max(0) as u64, end);
+            }
+        }
+    }
     concluded(forge, &job.repo, &repo, &note);
     // A branch's CI on its issue, when its state changed (mf-pvx.6).
     // Failures on main filed on the repo's Beads, when main's .mf/config.toml asks (mf-pvx.7).
@@ -1894,6 +1944,9 @@ fn await_remote(c: &rusqlite::Connection, id: i64, profile_name: &str, timeout: 
     loop {
         std::thread::sleep(Duration::from_secs(if cfg!(test) { 0 } else { 2 }).max(Duration::from_millis(200)));
         let j = crate::store::remote_get(c, id)?.context("its runner job vanished from mf.db")?;
+        if j.state == "claimed" {
+            box_started_now();
+        }
         let now = chrono::Utc::now().timestamp();
         match j.state.as_str() {
             "done" => {
@@ -2651,6 +2704,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         false => "starting the job (is bubblewrap installed?)",
     };
     let mut child = cmd.spawn().context(what)?;
+    box_started_now();
     // A box stops itself at its zone's timeout; mf waits a little longer for it.
     let deadline = Instant::now() + timeout + if boxed { BOX_GRACE } else { Duration::ZERO };
     loop {

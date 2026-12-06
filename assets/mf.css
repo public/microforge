@@ -35,8 +35,7 @@ body > p { margin-block: 0 var(--ma-h); }
 #sub code, code { font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
 h2 { margin: calc(var(--ma-lh) * 2) 0 0; font: 600 .764rem / calc(var(--ma-lh) * 2) var(--ma-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ma-fg-2); }
 .none, .dim { color: var(--ma-fg-2); }
-a { color: var(--ma-fg); text-underline-offset: .2em; text-decoration-color: var(--ma-rule); }
-a:hover { text-decoration-color: currentColor; }
+a { color: var(--ma-fg); text-underline-offset: .2em; }
 
 /* Lists of branches, jobs and approvals: ruled rows, not boxes. */
 table { width: 100%; border-collapse: collapse; margin-top: var(--ma-h); }

@@ -607,6 +607,10 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         if waiting.is_some() && feed.fetched(secret) {
             *waiting = None;
         }
+        // Its box has its job: it runs from here (waiting for room ends), as the queue page shows.
+        if feed.fetched(secret) {
+            crate::ci::box_started_now();
+        }
         if let Some(c) = feed.exit(secret) {
             return Ok(Try::Ended(Ended::Exited(c)));
         }

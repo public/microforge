@@ -49,6 +49,9 @@ pub fn open(root: &Path) -> Result<Connection> {
             read_only INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         -- How long each passed run waited and then ran, apart (Alex, 2026-12-06): the queue page's
+         -- estimates, from the repo's recent runs. main's runs (main = 1) are kept apart.
+         CREATE TABLE IF NOT EXISTS run_times (repo TEXT NOT NULL, main INTEGER NOT NULL, wait_s INTEGER NOT NULL, run_s INTEGER NOT NULL, at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS spool (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             repo         TEXT NOT NULL,
@@ -444,6 +447,27 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_typical_waiting_and_running_are_medians_kept_apart() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        run_time_add(&c, "r", false, 10, 100, 1).unwrap();
+        run_time_add(&c, "r", false, 900, 300, 2).unwrap();
+        assert!(run_time_typical(&c).unwrap().is_empty(), "two runs aren't enough to say");
+        run_time_add(&c, "r", false, 30, 200, 3).unwrap();
+        run_time_add(&c, "r", true, 5, 900, 4).unwrap();
+        let t = run_time_typical(&c).unwrap();
+        assert_eq!(t.get(&("r".to_string(), false)), Some(&(30, 200)), "each the median of its own, never summed");
+        assert_eq!(t.get(&("r".to_string(), true)), None, "main's runs are counted apart");
+        // Only the newest 20 count, and only 50 are kept.
+        for i in 0..60 {
+            run_time_add(&c, "r", false, 60, 1000, 10 + i).unwrap();
+        }
+        assert_eq!(run_time_typical(&c).unwrap().get(&("r".to_string(), false)), Some(&(60, 1000)));
+        let kept: i64 = c.query_row("SELECT COUNT(*) FROM run_times WHERE repo = 'r' AND main = 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 50);
+    }
+
+    #[test]
     fn a_runner_job_is_claimed_once_and_only_its_runner_reports_it() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path()).unwrap();
@@ -714,6 +738,50 @@ pub fn spool_done(c: &Connection, id: i64) -> Result<()> {
 /// The spool's newest entry's id (0 when it's empty): where a queued drain's turn is.
 pub fn spool_last_id(c: &Connection) -> Result<i64> {
     Ok(c.query_row("SELECT COALESCE(MAX(id), 0) FROM spool", [], |r| r.get(0))?)
+}
+
+/// When each spooled commit was first queued, (repo, sha) -> RFC 3339: for how long it's waited.
+pub fn spool_since(c: &Connection) -> Result<std::collections::HashMap<(String, String), String>> {
+    let mut st = c.prepare("SELECT repo, sha, MIN(added) FROM spool GROUP BY repo, sha")?;
+    let v = st.query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(v)
+}
+
+/// A passed run's waiting and running times, seconds, for estimates (never as one total, Alex
+/// 2026-12-06): waiting is in the queue and for room for its boxes; running is from its first box
+/// starting to its end. Only a repo's newest 50 of each kind (main's apart) are kept.
+pub fn run_time_add(c: &Connection, repo: &str, main: bool, wait_s: u64, run_s: u64, at: i64) -> Result<()> {
+    c.execute("INSERT INTO run_times (repo, main, wait_s, run_s, at) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![repo, main as i64, wait_s as i64, run_s as i64, at])?;
+    c.execute(
+        "DELETE FROM run_times WHERE repo = ?1 AND main = ?2 AND rowid NOT IN (SELECT rowid FROM run_times WHERE repo = ?1 AND main = ?2 ORDER BY at DESC LIMIT 50)",
+        rusqlite::params![repo, main as i64],
+    )?;
+    Ok(())
+}
+
+/// How long a run usually waits and then runs, seconds, per (repo, main): each the median of its
+/// newest 20 passed runs, once it has 3.
+pub fn run_time_typical(c: &Connection) -> Result<std::collections::HashMap<(String, bool), (u64, u64)>> {
+    let mut st = c.prepare("SELECT repo, main, wait_s, run_s FROM run_times ORDER BY at DESC")?;
+    let mut by: std::collections::HashMap<(String, bool), (Vec<u64>, Vec<u64>)> = Default::default();
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64)))? {
+        let (repo, main, w, run) = r?;
+        let v = by.entry((repo, main)).or_default();
+        if v.0.len() < 20 {
+            v.0.push(w);
+            v.1.push(run);
+        }
+    }
+    let median = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        v[v.len() / 2]
+    };
+    Ok(by.into_iter().filter(|(_, v)| v.0.len() >= 3).map(|(k, (w, r))| (k, (median(w), median(r)))).collect())
+}
+
+/// When a spooled commit was first queued (RFC 3339), while it's in the spool (waiting or claimed).
+pub fn spool_added(c: &Connection, repo: &str, sha: &str) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT MIN(added) FROM spool WHERE repo = ?1 AND sha = ?2", rusqlite::params![repo, sha], |r| r.get(0))?)
 }
 
 /// How many spooled commits up to `upto` no worker has taken yet.
