@@ -14,6 +14,11 @@
 //! (ci), `verdict` and `by` (review), `by` (merged). Only branches naming an issue
 //! (`agent/<issue>-…`) are told.
 //!
+//! main has no owner: when a run on main fails, mf tells whoever queued the merge that made that
+//! commit (each time), and the repo's `main_watchers` (`.mf/config.toml`) when main goes red and
+//! when it's green again: kind `main_failed` or `main_green`, with `repo`, `sha`, `run`, `status`,
+//! `summary` and the failed `jobs` (each `job` and `summary`).
+//!
 //! Best effort, off the request path: a message that fails is logged.
 
 use crate::forge::Forge;
@@ -54,4 +59,49 @@ pub fn event(forge: &Forge, kind: &str, repo: &str, full_ref: &str, sha: &str, f
             Err(e) => eprintln!("mf: telling {what}: {e:#}"),
         }
     });
+}
+
+/// A run on main concluded: tell who should know (module doc). Called for every concluded main run.
+pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
+    let red = match note.status.as_str() {
+        "pass" => false,
+        "fail" | "error" => true,
+        _ => return,
+    };
+    let Some(gateway) = gateway(forge) else { return };
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let key = format!("main-red:{repo}");
+    let was_red = crate::store::meta_get(&c, &key).ok().flatten().is_some();
+    let _ = crate::store::meta_set(&c, &key, red.then_some(note.sha.as_str()));
+    let mut actors: Vec<String> = vec![];
+    if red != was_red {
+        if let Ok(repo_dir) = forge.repo(repo) {
+            actors.extend(crate::repoconf::RepoConfig::load(&repo_dir).map(|c| c.main_watchers).unwrap_or_default());
+        }
+    }
+    if red {
+        if let Ok(Some((by, behalf))) = crate::store::queued_by(&c, repo, &note.sha[..12.min(note.sha.len())]) {
+            actors.push(by);
+            actors.extend(behalf);
+        }
+    }
+    let mut to: Vec<String> = actors.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
+    to.sort();
+    to.dedup();
+    if to.is_empty() {
+        return;
+    }
+    let failed: Vec<serde_json::Value> = note.jobs.iter().filter(|j| matches!(j.status.as_str(), "fail" | "error")).map(|j| serde_json::json!({ "job": j.job, "summary": j.summary })).collect();
+    let body = serde_json::json!({
+        "kind": if red { "main_failed" } else { "main_green" }, "repo": repo, "branch": "main", "sha": note.sha,
+        "run": note.run, "status": note.status, "summary": note.summary, "jobs": failed,
+    });
+    for t in to {
+        let (gateway, body) = (gateway.clone(), body.clone());
+        let what = format!("{} on {repo}'s main for {t}", body["kind"].as_str().unwrap_or("?"));
+        std::thread::spawn(move || match crate::ci_spawn::call(&gateway, "send_message", serde_json::json!({ "to": t, "body": body }), Duration::from_secs(30)) {
+            Ok(said) => eprintln!("mf: told {what}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
+            Err(e) => eprintln!("mf: telling {what}: {e:#}"),
+        });
+    }
 }

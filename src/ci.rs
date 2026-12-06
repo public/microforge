@@ -1350,6 +1350,8 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     // Failures on main filed on the repo's Beads, when main's .mf/config.toml asks (mf-pvx.7).
     if job.git_ref == MAIN {
         crate::issues::main_finished(forge, &job.repo, &note);
+        // And the merge's queuer, and the repo's main watchers, told (main has no branch owner).
+        crate::wake::main_finished(forge, &job.repo, &note);
     }
     if job.git_ref != MAIN {
         crate::issues::ci_finished(forge, &job.repo, &job.git_ref, &note);

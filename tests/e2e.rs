@@ -2255,6 +2255,86 @@ fn fake_gateway() -> (String, GatewayCalls) {
 }
 
 #[test]
+fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
+    // Alex, 2026-12-06: wicket's main failed on every merge for seven hours and nobody was told.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    let dev1 = ok(&mf(&s, &owner, &["token", "add", "--agent", "dev1", "--expires", "1d"])).trim().to_string();
+    let (url, got) = fake_gateway();
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[wake]\ngateway = \"{url}\"\n"));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "red"]));
+    ok(&mf(&s, &owner, &["identity", "add", "dev1", "wicket", "spiffe://t/z/wicket-dev/a/dev1"]));
+    ok(&mf(&s, &owner, &["identity", "add", "reviewer", "wicket", "spiffe://t/z/wicket-review/a/reviewer"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/red.git", s.url.replace("http://", &format!("http://dev1:{dev1}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &dev1, &[&["-R", "red"], args].concat());
+    // main's job fails while the file `broken` exists; a branch's run always passes.
+    let land = |branch: &str, edit: &dyn Fn()| {
+        ok(&git(&work, &["checkout", "-q", "-B", branch, "origin/main"]));
+        edit();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+        ok(&a(&["merge", "--queue", branch]));
+        let bare = root.join("repos/red.git");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let main = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["log", "-1", "--format=%s", "main"]).output().unwrap());
+            if main.trim() == branch {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{branch} never merged: {}", ok(&a(&["queue"])));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        ok(&git(&work, &["fetch", "-q", "origin"]));
+    };
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-base"]));
+    // A gate that runs on main only, as wicket's e2e: it fails while the file `broken` exists.
+    write_ci(&work, "true");
+    std::fs::write(work.join(".mf/workflows/gate.yml"), "on:\n  push:\n    branches: [main]\njobs:\n  e2e:\n    steps:\n      - run: if [ -f broken ]; then echo main broke; exit 1; fi\n").unwrap();
+    std::fs::create_dir_all(work.join(".mf")).unwrap();
+    std::fs::write(work.join(".mf/config.toml"), "main_watchers = [\"reviewer\"]\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "agent/mf-1-base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-base"]));
+    let _ = a(&["ci", "wait", "agent/mf-1-base", "--timeout", "60"]);
+    ok(&mf(&s, &owner, &["-R", "red", "merge", "agent/mf-1-base"]));
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    let main_msgs = |n: usize| -> Vec<(String, serde_json::Value)> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let v: Vec<(String, serde_json::Value)> = got.lock().unwrap().iter().filter(|(_, a)| a["body"]["kind"].as_str().is_some_and(|k| k.starts_with("main_"))).map(|(_, a)| (a["to"].as_str().unwrap_or("").to_string(), a["body"].clone())).collect();
+            if v.len() >= n {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "only {} main messages: {v:?}", v.len());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    land("agent/mf-2-breaks", &|| std::fs::write(work.join("broken"), "x").unwrap());
+    let m = main_msgs(2);
+    let mut to: Vec<&str> = m.iter().map(|(t, _)| t.as_str()).collect();
+    to.sort();
+    assert_eq!(to, ["spiffe://t/z/wicket-dev/a/dev1", "spiffe://t/z/wicket-review/a/reviewer"], "the queuer and the watcher: {m:?}");
+    assert_eq!(m[0].1["kind"], "main_failed");
+    assert_eq!(m[0].1["jobs"][0]["job"], "gate/e2e", "{m:?}");
+    // Still red on the next merge: its queuer hears again; the watcher already knows.
+    land("agent/mf-3-more", &|| std::fs::write(work.join("more"), "x").unwrap());
+    let m = main_msgs(3);
+    assert_eq!(m[2].0, "spiffe://t/z/wicket-dev/a/dev1", "{m:?}");
+    // Green again: the watcher hears it.
+    land("agent/mf-4-fix", &|| std::fs::remove_file(work.join("broken")).unwrap());
+    let m = main_msgs(4);
+    assert_eq!((m[3].0.as_str(), m[3].1["kind"].as_str()), ("spiffe://t/z/wicket-review/a/reviewer", Some("main_green")), "{m:?}");
+}
+
+#[test]
 fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
     // mf-7b2.4: CI results, review verdicts and merges go to whoever pushed the branch, as a
     // wicket message (the gateway's send_message) to the identity an owner linked for them.

@@ -6,6 +6,8 @@
 //! # Branches mf leaves alone: no CI on a push, not in the queue. `*` matches
 //! # any run of characters, nothing else is special.
 //! ignore_branches = ["__dolt_*", "archive/*"]
+//! # Who hears when main goes red, and when it's green again (actors with a linked identity).
+//! main_watchers = ["reviewer"]
 //! ```
 
 use crate::git;
@@ -24,6 +26,11 @@ pub struct RepoConfig {
     /// (mf-pvx.7). Main's file only, as every setting here.
     #[serde(default)]
     pub file_main_failures: bool,
+    /// Actors told when main's CI goes red, and green again (Alex, 2026-12-06: wicket's main
+    /// failed for seven hours and nobody was told). Whoever queued the merge that made a red main
+    /// commit is told too, every time.
+    #[serde(default)]
+    pub main_watchers: Vec<String>,
 }
 
 impl RepoConfig {

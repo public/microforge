@@ -1025,6 +1025,30 @@ pub fn identities(c: &Connection, actor: Option<&str>) -> Result<Vec<(String, St
 }
 
 /// `actor`'s subject at `provider`, if linked.
+/// A value kept in mf.db's meta table, if set.
+pub fn meta_get(c: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+}
+
+/// Sets (or, with None, clears) a value in mf.db's meta table.
+pub fn meta_set(c: &Connection, key: &str, value: Option<&str>) -> Result<()> {
+    match value {
+        Some(v) => c.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, v])?,
+        None => c.execute("DELETE FROM meta WHERE key = ?1", [key])?,
+    };
+    Ok(())
+}
+
+/// Who queued the merge queue entry that landed `sha12` on main, and on whose behalf, if any.
+pub fn queued_by(c: &Connection, repo: &str, sha12: &str) -> Result<Option<(String, Option<String>)>> {
+    Ok(c.query_row(
+        "SELECT by, on_behalf_of FROM merge_queue WHERE repo = ?1 AND state = 'merged' AND why = ?2 ORDER BY id DESC LIMIT 1",
+        params![repo, format!("merged {sha12}")],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?)
+}
+
 pub fn identity(c: &Connection, actor: &str, provider: &str) -> Result<Option<String>> {
     match c.query_row("SELECT subject FROM identities WHERE actor = ?1 AND provider = ?2", params![actor, provider], |r| r.get(0)) {
         Ok(s) => Ok(Some(s)),
