@@ -524,7 +524,7 @@ const ROOM_TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } els
 
 /// How long a job may wait for room for its box (mf-1t0): past it, the job ends as not run (an
 /// error, rerun with `mf ci run`), never as a test failure. Long, so in practice it waits.
-pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(12 * 3600) };
+pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(12 * 3600) };
 
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
     let since = Instant::now();
@@ -828,7 +828,7 @@ mod tests {
     fn a_job_waiting_for_room_keeps_no_other_job_out_of_its_slot() {
         // mf-26g, the morning of 2026-12-05: jobs waiting for room for big boxes held every CI
         // slot, and small jobs, with room enough, waited behind them. One slot here: the big job
-        // never gets room (and gives up after the test's 2 s room wait); the small job must run
+        // never gets room (and gives up after the test's 10 s room wait); the small job must run
         // in the slot meanwhile.
         let feed = Feed::start(0).unwrap();
         let base = tempfile::tempdir().unwrap();
@@ -1284,7 +1284,7 @@ mod tests {
     #[test]
     fn no_room_takes_none_of_the_jobs_time_and_too_long_a_wait_is_not_run_not_a_failure() {
         // mf-1t0: a 1 s job whose node never has room keeps asking (its time starts with its box),
-        // and past the room wait (2 s in tests) it ends as an error, never as the job failing.
+        // and past the room wait (10 s in tests; 2 s was too short for a busy CI box, run 2308) it ends as an error, never as the job failing.
         let (gw, spawns) = idle_gateway(None, |run| {
             Some(format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"no room on this node for the box"}}"#))
         });

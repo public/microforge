@@ -487,8 +487,14 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             Some("fail") | Some("error") => format!("{} didn't pass, with the {k} branch(es) ahead of it: finding which one", &cand[..12]),
             Some(_) => format!("testing {}{on}", &cand[..12]),
             None if Some(k) == run => {
-                let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![] };
-                crate::hooks::spool_job(&forge.root.dir, &job)?;
+                // Once: it has no CI note until a worker starts it, and the queue steps every few
+                // seconds (2026-12-06: 459 copies of two candidates piled up, and every page that
+                // lists the spool took a minute).
+                let c = crate::store::open(&forge.root.dir)?;
+                if !crate::store::spool_holds(&c, &e.repo, &cand)? {
+                    let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![] };
+                    crate::hooks::spool_job(&forge.root.dir, &job)?;
+                }
                 if k + 1 == n { format!("testing {}{on}, for the batch of {n}", &cand[..12]) } else { format!("testing {}{on}, to find which branch failed the batch", &cand[..12]) }
             }
             None if run.is_some_and(|r| k < r) => format!("{} waits for the test of the batch above it", &cand[..12]),

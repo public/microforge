@@ -2814,6 +2814,57 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
 }
 
 #[test]
+fn a_queue_candidate_waiting_for_a_worker_is_spooled_once() {
+    // 2026-12-06: the queue spooled its candidate's run again at every step until a worker
+    // started it; 459 copies of two piled up, and every page that lists the spool took a minute.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start_with(&root, "jobs = 1\n", false);
+    ok(&mf(&s, &tok, &["repo", "create", "so"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/so.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "so"], args].concat());
+    let commit = |branch: &str, base: Option<&str>, file: &str, wait: bool| {
+        match base {
+            None => ok(&git(&work, &["checkout", "-q", "-b", branch])),
+            Some(b) => ok(&git(&work, &["checkout", "-q", "-B", branch, b])),
+        };
+        write_ci(&work, "if [ -f slow ]; then sleep 8; fi");
+        std::fs::write(work.join(file), "x\n").unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        if wait {
+            let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
+        }
+    };
+    commit("agent/mf-70-base", None, "base", true);
+    ok(&a(&["merge", "agent/mf-70-base"]));
+    commit("agent/mf-71-b", Some("agent/mf-70-base"), "b", true);
+    commit("agent/mf-72-a", Some("agent/mf-70-base"), "a", true);
+    ok(&a(&["merge", "agent/mf-72-a"]));
+    // Every worker busy with slow runs, so b's candidate (b on the new main) waits in the spool.
+    for i in 0..4 {
+        commit(&format!("agent/mf-8{i}-slow"), Some("agent/mf-70-base"), "slow", false);
+        std::fs::remove_file(work.join("slow")).ok();
+        ok(&git(&work, &["rm", "-q", "--cached", "slow"]));
+    }
+    ok(&a(&["merge", "--queue", "agent/mf-71-b"]));
+    let db = rusqlite::Connection::open_with_flags(root.join("mf.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let t0 = Instant::now();
+    let mut most = 0i64;
+    while t0.elapsed() < Duration::from_secs(12) {
+        let n: i64 = db.query_row("SELECT COALESCE(MAX(c), 0) FROM (SELECT COUNT(*) AS c FROM spool WHERE pushed_by = 'mf-queue' GROUP BY repo, sha)", [], |r| r.get(0)).unwrap_or(0);
+        most = most.max(n);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(most >= 1, "the candidate was never spooled: the test needs it waiting");
+    assert_eq!(most, 1, "the queue's candidate was spooled {most} times");
+}
+
+#[test]
 fn the_merge_queue_squashes_a_branch_that_merged_main_and_says_why_it_dropped_one() {
     // mf-ab8 (Alex, 2026-12-05): wicket's developers merge main into their branches. A rebase
     // replayed their first commit without the merge that resolved its conflict, and the queue
