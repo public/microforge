@@ -1991,6 +1991,21 @@ pub fn base_ref(sha: &str) -> String {
 /// gets signed by merging. One main didn't have as a publishing job publishes nothing this time,
 /// and so does every publishing job of a commit mf has no record of main before (one merged by
 /// an older mf), except a repo's first commit.
+/// Whether `now` is `was` but publishing a subset of its files, each signed exactly as before:
+/// trusted, as it can only publish less.
+fn only_narrows(now: &PlannedJob, was: &PlannedJob) -> bool {
+    let (Some(np), Some(wp)) = (&now.publish, &was.publish) else { return false };
+    let same_job = format!("{:?}", (&now.runs_on, &now.needs, &now.env, &now.timeout_minutes, now.continue_on_error, &now.steps))
+        == format!("{:?}", (&was.runs_on, &was.needs, &was.env, &was.timeout_minutes, was.continue_on_error, &was.steps));
+    same_job
+        && np.package == wp.package
+        && np.version == wp.version
+        && !np.files.is_empty()
+        && np.files.iter().all(|f| wp.files.contains(f))
+        && np.files.iter().all(|f| np.sign.contains(f) == wp.sign.contains(f))
+        && np.sign.iter().all(|s| np.files.contains(s))
+}
+
 pub fn publish_from_main_before(repo: &Path, sha: &str, plan: &mut [PlannedJob]) {
     if !plan.iter().any(|j| j.publish.is_some()) {
         return;
@@ -2001,6 +2016,12 @@ pub fn publish_from_main_before(repo: &Path, sha: &str, plan: &mut [PlannedJob])
     for j in plan.iter_mut().filter(|j| j.publish.is_some()) {
         match (&base, &before) {
             (Some(b), Some(bp)) => match bp.iter().find(|x| x.id == j.id && x.publish.is_some()) {
+                // Only publishing less than main did, the job otherwise as main had it: the
+                // commit's own (2026-12-06: wicket's revert of dist/*.debug failed its own build,
+                // as main's job before it still asked for the file the revert stopped making).
+                Some(was) if only_narrows(j, was) => {
+                    j.notice = Some(format!("microforge: this job publishes, and it only publishes less than main's workflow had it before this merge ({}), so it runs as this commit has it", &b[..12]));
+                }
                 Some(was) => {
                     let mut was = was.clone();
                     was.notice = Some(format!("microforge: this job publishes, so it runs as main's workflow had it before this merge ({}), not as this commit has it", &b[..12]));
@@ -2813,6 +2834,30 @@ mod tests {
         git::update_ref(&repo, &base_ref(&third), &third_base, git::ZERO, "test").unwrap();
         let p = plan_of(&third);
         assert!(p[0].publish.is_none() && p[0].notice.as_deref().unwrap().contains("had no publishing job"));
+        // Publishing less, the job otherwise unchanged: the commit's own list (a revert dropping a
+        // file); publishing more, or anything else changed with it, still main before's.
+        let write = |files: &str, sign: &str, steps: &str| {
+            std::fs::write(w.join(".mf/workflows/b.yml"), format!("jobs:\n  b:\n    steps:\n      - run: {steps}\n    publish:\n      package: p\n      version: v\n      files: [{files}]\n      sign: [{sign}]\n")).unwrap();
+            assert!(Command::new("git").arg("-C").arg(&w).args(["add", "-A"]).status().unwrap().success());
+            assert!(Command::new("git").arg("-C").arg(&w).args(["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "-m", files]).status().unwrap().success());
+            assert!(Command::new("git").arg("-C").arg(&w).args(["push", "-q", "origin", "HEAD:refs/heads/main"]).status().unwrap().success());
+            git::resolve(&repo, "refs/heads/main").unwrap().unwrap()
+        };
+        let wide = write("a, a.sha256, a.debug", "a", "echo five");
+        let narrow = write("a, a.sha256", "a", "echo five");
+        git::update_ref(&repo, &base_ref(&narrow), &wide, git::ZERO, "test").unwrap();
+        let p = plan_of(&narrow);
+        assert_eq!(p[0].publish.as_ref().unwrap().files, ["a", "a.sha256"], "the commit's narrower list");
+        assert!(p[0].notice.as_deref().unwrap().contains("only publishes less"));
+        let wider = write("a, a.sha256, a.debug, b", "a", "echo five");
+        git::update_ref(&repo, &base_ref(&wider), &narrow, git::ZERO, "test").unwrap();
+        assert_eq!(plan_of(&wider)[0].publish.as_ref().unwrap().files, ["a", "a.sha256"], "more files: main before's");
+        let unsigned = write("a, a.sha256", "", "echo five");
+        git::update_ref(&repo, &base_ref(&unsigned), &narrow, git::ZERO, "test").unwrap();
+        assert_eq!(plan_of(&unsigned)[0].publish.as_ref().unwrap().sign, ["a"], "signing less: main before's");
+        let other_steps = write("a", "a", "echo six");
+        git::update_ref(&repo, &base_ref(&other_steps), &narrow, git::ZERO, "test").unwrap();
+        assert_eq!(plan_of(&other_steps)[0].steps[0].run, "echo five", "steps changed too: main before's");
     }
 
     #[test]
