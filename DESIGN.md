@@ -76,6 +76,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |
 | `ci_spawn.rs` `ENDED` | ends of child boxes this process started | per process by design | per worker |
 | `http.rs` `RT` | the HTTP runtime | per process by design | none needed |
+| `server.rs` `SUM` | the sha256 of this process's own binary, for `/api/cli/mf.sha256` | per process by design: each serves its own binary | none needed |
 | `client.rs` `PROXIED`, `DIRECT` | the CLI's HTTP agents | the client, not the server | none needed |
 | `forge.rs` `Forge::write` | read-check-write sequences on refs | one server writes; main moves by compare-and-swap | compare-and-swap everywhere (notes already are, mf-chb.2) |
 

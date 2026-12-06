@@ -1101,6 +1101,30 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
 }
 
 #[test]
+fn the_mf_cli_downloads_with_no_token_and_nothing_else_does() {
+    // Alex, 2026-12-06: cloud sessions' setup scripts install mf with no token.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "priv"]));
+    let get = |path: &str| ureq::get(&format!("{}{path}", s.url)).call();
+    let bin = {
+        let mut v = vec![];
+        std::io::Read::read_to_end(&mut get("/api/cli/mf").unwrap().into_reader(), &mut v).unwrap();
+        v
+    };
+    assert_eq!(bin, std::fs::read(MF).unwrap(), "the server's own binary");
+    let sum = get("/api/cli/mf.sha256").unwrap().into_string().unwrap();
+    let want = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bin));
+    assert_eq!(sum, format!("{want}  mf\n"));
+    // Everything else still needs a token.
+    for path in ["/api/repos", "/api/repos/priv/packages", "/api/queue"] {
+        assert!(matches!(get(path), Err(ureq::Error::Status(401, _))), "{path} without a token");
+    }
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

@@ -156,6 +156,15 @@ fn handle(forge: &Forge, mut req: Request) {
         return;
     }
 
+    // The mf CLI, with no token (Alex, 2026-12-06): this server's own binary, so a Claude Code
+    // cloud session's setup script, which can't send a token, installs the mf it talks to, and
+    // checks it against mf.sha256. Only the binary: repos and packages still need a token. Under
+    // /api/, which the edge passes without a browser sign-in.
+    if *req.method() == Method::Get && (path == "/api/cli/mf" || path == "/api/cli/mf.sha256") {
+        let _ = req.respond(cli_download(path.ends_with(".sha256")).unwrap_or_else(error_resp));
+        return;
+    }
+
     // mf's front door is its CI page, for now (mf-ys9.4).
     if matches!(path.as_str(), "/" | "/ui" | "/ui/") && *req.method() == Method::Get {
         let _ = req.respond(Response::new(303, vec![header("Location", "/ui/needs")], Box::new(std::io::empty()), Some(0)));
@@ -323,6 +332,28 @@ fn handle(forge: &Forge, mut req: Request) {
         Err(e) => error_resp(e),
     };
     let _ = req.respond(resp);
+}
+
+/// This server's binary, or its sha256 in sha256sum's format (`<hex>  mf`).
+fn cli_download(sum: bool) -> std::result::Result<Resp, Error> {
+    static SUM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let exe = std::env::current_exe().map_err(|e| Error::Internal(anyhow::anyhow!("finding mf's own binary: {e}")))?;
+    if sum {
+        let hex = match SUM.get() {
+            Some(h) => h.clone(),
+            None => {
+                let mut f = std::fs::File::open(&exe)?;
+                let mut h = <sha2::Sha256 as sha2::Digest>::new();
+                std::io::copy(&mut f, &mut h)?;
+                let hex = hex::encode(sha2::Digest::finalize(h));
+                SUM.get_or_init(|| hex).clone()
+            }
+        };
+        return Ok(text_resp(200, format!("{hex}  mf\n")));
+    }
+    let f = std::fs::File::open(&exe)?;
+    let size = f.metadata()?.len();
+    Ok(Response::new(200, vec![header("Content-Type", "application/octet-stream"), header("Content-Disposition", "attachment; filename=mf")], Box::new(f), Some(size)))
 }
 
 fn html_resp(s: String) -> Resp {
