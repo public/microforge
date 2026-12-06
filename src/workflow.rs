@@ -10,6 +10,11 @@
 //! lists, ranges and `/` steps) runs on main's head when a cron matches, and only then unless it
 //! also says `push` (Wicket's nightly full suite).
 //!
+//! A workflow with `on: merge_queue: {}` runs on merge queue candidates: the commit that will land
+//! (Alex, 2026-12-06: a full suite once per change, not at every push). With only that (and, say,
+//! `push: branches: [main]`), a branch push doesn't run it; the queue's candidate runs it along
+//! with every workflow its branch's pushes run.
+//!
 //! ```yaml
 //! name: ci
 //! on:
@@ -52,6 +57,18 @@ pub struct Workflow {
 pub struct On {
     pub push: Option<Push>,
     pub schedule: Option<Vec<Schedule>>,
+    pub merge_queue: Option<MergeQueue>,
+}
+
+/// `on: merge_queue: {}`: no settings yet.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeQueue {}
+
+/// Whether any of `files` runs only on merge queue candidates (or on them as well): then a
+/// branch's own run doesn't stand for its candidate's.
+pub fn has_merge_queue(files: &[(String, String)]) -> bool {
+    files.iter().any(|(_, t)| parse(t).is_ok_and(|w| w.on.merge_queue.is_some()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +82,8 @@ pub struct Schedule {
 pub enum Trigger<'a> {
     Push,
     Schedule(&'a [String]),
+    /// A merge queue candidate's run: what a push of its branch runs, and `on: merge_queue`.
+    Queue,
 }
 
 /// Whether a five-field cron (`minute hour day month weekday`, UTC; `*`, `a,b`, `a-b`, `*/n`,
@@ -315,11 +334,15 @@ pub fn plan_for(files: &[(String, String)], branch: &str, trigger: Trigger) -> R
         for s in w.on.schedule.iter().flatten() {
             cron_matches(&s.cron, chrono::Utc::now()).with_context(|| format!("{DIR}/{stem}.yml"))?;
         }
-        let triggered = match (trigger, &w.on.push) {
-            (Trigger::Schedule(stems), _) => w.on.schedule.is_some() && stems.contains(stem),
-            (Trigger::Push, None) => w.on.schedule.is_none(),
-            (Trigger::Push, Some(Push { branches: None })) => true,
-            (Trigger::Push, Some(Push { branches: Some(globs) })) => globs.iter().any(|g| glob_match(g, branch)),
+        let on_push = match &w.on.push {
+            None => w.on.schedule.is_none() && w.on.merge_queue.is_none(),
+            Some(Push { branches: None }) => true,
+            Some(Push { branches: Some(globs) }) => globs.iter().any(|g| glob_match(g, branch)),
+        };
+        let triggered = match trigger {
+            Trigger::Schedule(stems) => w.on.schedule.is_some() && stems.contains(stem),
+            Trigger::Push => on_push,
+            Trigger::Queue => on_push || w.on.merge_queue.is_some(),
         };
         if !triggered {
             continue;
@@ -438,6 +461,20 @@ mod tests {
         for bad in ["45 3 * *", "60 * * * *", "* 24 * * *", "*/0 * * * *", "x * * * *", "5-1 * * * *"] {
             assert!(super::cron_matches(bad, at(2026, 1, 1, 0, 0)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_merge_queue_workflow_runs_on_candidates_and_not_on_branch_pushes() {
+        let files = vec![
+            ("ci".to_string(), "jobs:\n  checks:\n    steps:\n      - run: 'true'\n".to_string()),
+            ("tests".to_string(), "on:\n  push:\n    branches: [main]\n  merge_queue: {}\njobs:\n  full:\n    steps:\n      - run: 'true'\n".to_string()),
+            ("queue-only".to_string(), "on:\n  merge_queue: {}\njobs:\n  q:\n    steps:\n      - run: 'true'\n".to_string()),
+        ];
+        let ids = |p: Vec<PlannedJob>| p.into_iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(ids(super::plan_for(&files, "agent/x", super::Trigger::Push).unwrap()), ["ci/checks"], "a branch push runs only its own");
+        assert_eq!(ids(super::plan_for(&files, "agent/x", super::Trigger::Queue).unwrap()), ["ci/checks", "tests/full", "queue-only/q"], "a candidate runs those and the queue's");
+        assert_eq!(ids(super::plan_for(&files, "main", super::Trigger::Push).unwrap()), ["ci/checks", "tests/full"], "main's push runs what names main");
+        assert!(super::has_merge_queue(&files) && !super::has_merge_queue(&files[..1]));
     }
 
     #[test]

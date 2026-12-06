@@ -1053,7 +1053,12 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         Err(e) => return fail_early(&mut note, format!("{e:#}")),
     };
     // A scheduled run (`on: schedule`) plans the workflows that fired; a push's, the rest.
-    let trigger = if job.scheduled.is_empty() { workflow::Trigger::Push } else { workflow::Trigger::Schedule(&job.scheduled) };
+    // A merge queue candidate's run (mf-queue spools those) also runs `on: merge_queue` workflows.
+    let trigger = match (job.scheduled.is_empty(), job.pushed_by == "mf-queue") {
+        (false, _) => workflow::Trigger::Schedule(&job.scheduled),
+        (true, true) => workflow::Trigger::Queue,
+        (true, false) => workflow::Trigger::Push,
+    };
     let mut plan = match workflow::plan_for(&files, branch, trigger).and_then(|p| workflow::check_env_keys(&p).map(|_| p)) {
         Ok(p) if p.is_empty() => return fail_early(&mut note, format!("no workflow job runs on a push to {branch}")),
         Ok(p) => p,
@@ -1353,7 +1358,7 @@ pub fn ci_packages(repo: &Path) -> Vec<String> {
     v
 }
 
-fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
+pub(crate) fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
     let listing = Command::new("git")
         .arg("--git-dir")
         .arg(repo)

@@ -1134,6 +1134,56 @@ fn the_mf_cli_downloads_with_no_token_and_nothing_else_does() {
 }
 
 #[test]
+fn a_merge_queue_workflow_runs_on_the_candidate_and_not_on_a_branch_push() {
+    // Alex, 2026-12-06: wicket's full tests ran about 7 times per change. With `on: merge_queue` they
+    // run once, on the candidate that lands; a branch push runs only its quick checks.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "mq"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/mq.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "mq"], args].concat());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  checks:\n    steps:\n      - run: 'true'\n").unwrap();
+    std::fs::write(work.join(".mf/workflows/tests.yml"), "on:\n  push:\n    branches: [main]\n  merge_queue: {}\njobs:\n  full:\n    steps:\n      - run: 'true'\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-50-base"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-50-base"]));
+    let _ = a(&["ci", "wait", "agent/mf-50-base", "--timeout", "60"]);
+    ok(&a(&["merge", "agent/mf-50-base"]));
+    // A branch one commit on main: its push runs only ci/checks.
+    std::fs::write(work.join("f"), "x").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-51-change"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "change"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-51-change"]));
+    let ci = json(&a(&["ci", "wait", "agent/mf-51-change", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let jobs: Vec<&str> = ci["ci"]["jobs"].as_array().unwrap().iter().map(|j| j["job"].as_str().unwrap()).collect();
+    assert_eq!(jobs, ["ci/checks"], "a branch push doesn't run the queue's tests: {ci}");
+    // Queued, its candidate runs the full tests too, though the branch is already one commit on main.
+    ok(&a(&["merge", "--queue", "agent/mf-51-change"]));
+    let bare = root.join("repos/mq.git");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let main = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["log", "-1", "--format=%s", "main"]).output().unwrap());
+        if main.trim() == "change" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never merged: {}", ok(&a(&["queue"])));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let landed = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "main"]).output().unwrap());
+    let n = json(&a(&["commit", landed.trim(), "--json"]));
+    let jobs: Vec<String> = n["ci"]["jobs"].as_array().unwrap().iter().map(|j| j["job"].as_str().unwrap().to_string()).collect();
+    assert!(jobs.contains(&"tests/full".to_string()), "the landed commit's run had the full tests: {n}");
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

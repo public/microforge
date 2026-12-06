@@ -442,7 +442,9 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         if !kept {
             let cand = match &base {
                 None => head.clone(),
-                Some(b) if one_commit_on(&repo, &head, b) => head.clone(),
+                // Already one commit on its base: its own commit, and its CI counts, unless the repo
+                // has `on: merge_queue` workflows its branch runs didn't run.
+                Some(b) if one_commit_on(&repo, &head, b) && !crate::ci::workflow_files(&repo, &head).is_ok_and(|f| crate::workflow::has_merge_queue(&f)) => head.clone(),
                 Some(b) => match squash(&repo, &head, b, main.as_deref())? {
                     Ok(new) => new,
                     Err(files) => {
