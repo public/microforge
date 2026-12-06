@@ -636,9 +636,18 @@ fn two_deploys_on_a_one_slot_runner_never_wait_on_each_other() {
         assert!(Instant::now() < deadline, "the two deploys never both finished: {} {}", status(&first), status(&second));
         std::thread::sleep(Duration::from_millis(300));
     }
-    // And the turn is gone: CI isn't held.
-    let d: serde_json::Value = ureq::get(&format!("{}/api/ci/drain", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap().into_json().unwrap();
-    assert!(d["turn"].is_null() || d["running"].as_array().unwrap().is_empty(), "{d}");
+    // And the turn is gone: CI isn't held. The run lets go of it just after its note says pass
+    // (2026-12-05: checked at once, it failed run 2138 under load), so it gets a few seconds.
+    let drain = || -> serde_json::Value { ureq::get(&format!("{}/api/ci/drain", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap().into_json().unwrap() };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let d = drain();
+        if d["turn"].is_null() || d["running"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the turn is still held: {d}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -3896,7 +3905,9 @@ fn tokens_limited_to_repos_expire_and_can_be_revoked() {
 }
 
 #[test]
-fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
+fn a_run_the_server_stopped_mid_job_runs_again_after_restart_by_itself() {
+    // mf-26g: a restart is no verdict. The restarted server queues the run again (its passed job
+    // kept), with no `mf ci run`, so nothing (the merge queue included) reads it as a failure.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let owner = token(&root, "alex", "owner");
@@ -3945,36 +3956,104 @@ fn a_run_the_server_stopped_mid_job_is_an_error_after_restart_and_reruns() {
     // Before restarting: the note still says running, and nothing would rerun it.
     assert_eq!(note()["status"], "running");
     let s = start(&root); // a fresh mf.toml without SLOW: jobs are quick now
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while note()["status"] == "running" {
-        assert!(Instant::now() < deadline, "the restarted server left it running: {}", note());
-        std::thread::sleep(Duration::from_millis(100));
+    // It's never an error: queued again, then run again, by itself.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = vec![];
+    loop {
+        let n = note();
+        let st = n["status"].as_str().unwrap_or("").to_string();
+        assert!(st != "error" && st != "fail", "a restart is no verdict: {n}");
+        if seen.last() != Some(&st) {
+            seen.push(st.clone());
+        }
+        if st == "pass" {
+            assert_ne!(n["run"], serde_json::json!(null));
+            break;
+        }
+        assert!(Instant::now() < deadline, "it never ran again: {n}");
+        std::thread::sleep(Duration::from_millis(50));
     }
-    let n = note();
-    assert_eq!(n["status"], "error", "{n}");
-    // ...and the restarted server swept it.
+    let v = json(&mf(&s, &agent, &["-R", "ir", "ci", "wait", branch, "--timeout", "60", "--json"]));
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+    let jobs = v["ci"]["jobs"].as_array().unwrap();
+    let quick = jobs.iter().find(|j| j["job"] == "ci/quick").unwrap();
+    let slow = jobs.iter().find(|j| j["job"] == "ci/slow").unwrap();
+    assert_eq!(slow["status"], "pass", "{v}");
+    assert_eq!(slow["attempt"], 2, "the cut-off job ran again: {v}");
+    assert_eq!(quick["attempt"], 1, "the job that passed was kept: {v}");
+    // ...and the restarted server swept the stopped one's working directory.
     let deadline = Instant::now() + Duration::from_secs(10);
     while left() > 0 {
         assert!(Instant::now() < deadline, "the stopped server's working directory is still there");
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(n["summary"].as_str().unwrap().contains("interrupted"), "{n}");
-    assert_eq!(n["jobs"][0]["status"], "pass", "{n}");
-    assert_eq!(n["jobs"][1]["status"], "error", "{n}");
-    let st = ok(&mf(&s, &agent, &["-R", "ir", "ci", "status", branch]));
-    assert!(st.contains("interrupted"), "{st}");
+}
 
-    // mf ci run queues it again; the job that passed is kept, the other reruns.
-    let r = json(&mf(&s, &agent, &["-R", "ir", "ci", "run", branch, "--json"]));
-    assert_eq!(r["queued"], true, "{r}");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while note()["run"] == n["run"] {
-        assert!(Instant::now() < deadline, "the rerun never started: {}", note());
+#[test]
+fn a_restart_during_a_queued_branchs_test_doesnt_drop_it_from_the_queue() {
+    // mf-26g, 2026-12-05: a reboot cut off a merge queue candidate's run, the run read as failed,
+    // and the queue dropped the branch. Now the restarted server runs it again and it merges.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "rq"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/rq.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let commit = |branch: &str, base: Option<&str>, file: &str| {
+        match base {
+            None => ok(&git(&work, &["checkout", "-q", "-b", branch])),
+            Some(b) => ok(&git(&work, &["checkout", "-q", "-B", branch, b])),
+        };
+        write_ci(&work, "if [ -n \"${SLOW:-}\" ]; then sleep 120; fi");
+        std::fs::write(work.join(file), "x\n").unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let ci = json(&mf(&s, &tok, &["-R", "rq", "ci", "wait", branch, "--timeout", "60", "--json"]));
+        assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    };
+    commit("agent/mf-90-base", None, "base");
+    ok(&mf(&s, &tok, &["-R", "rq", "merge", "agent/mf-90-base"]));
+    commit("agent/mf-91-a", Some("agent/mf-90-base"), "a");
+    commit("agent/mf-91-b", Some("agent/mf-90-base"), "b");
+    ok(&mf(&s, &tok, &["-R", "rq", "merge", "agent/mf-91-a"]));
+    // b's candidate is b rebased onto main: a new commit, whose run is slow on this server.
+    edit_ci(&root, |ci| {
+        ci["env"].as_table_mut().unwrap().insert("SLOW".into(), "1".into());
+    });
+    ok(&mf(&s, &tok, &["-R", "rq", "merge", "--queue", "agent/mf-91-b"]));
+    let bare = root.join("repos/rq.git");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let o = Command::new("git").arg("--git-dir").arg(&bare).args(["for-each-ref", "--format=%(objectname)", "refs/mf/queue"]).output().unwrap();
+        let cand = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !cand.is_empty() {
+            let n = Command::new("git").arg("--git-dir").arg(&bare).args(["notes", "--ref", "refs/notes/ci", "show", &cand]).output().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&n.stdout).unwrap_or_default();
+            if v["status"] == "running" && v["jobs"][0]["status"] == "running" {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "the candidate's run never started");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let v = json(&mf(&s, &agent, &["-R", "ir", "ci", "wait", branch, "--timeout", "60", "--json"]));
-    assert_eq!(v["ci"]["status"], "pass", "{v}");
-    assert_eq!(v["ci"]["jobs"][1]["status"], "pass", "{v}");
+    drop(s); // killed mid-run, as a restart does
+    let s = start(&root); // a fresh mf.toml without SLOW
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let main = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "main"]).output().unwrap());
+        let b = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "agent/mf-91-b"]).output().unwrap());
+        let merged = Command::new("git").arg("--git-dir").arg(&bare).args(["merge-base", "--is-ancestor", b.trim(), main.trim()]).status().unwrap().success();
+        if merged {
+            break;
+        }
+        let q = ok(&mf(&s, &tok, &["-R", "rq", "queue"]));
+        assert!(!q.contains("dropped") && !q.contains("didn't pass"), "the restart dropped it: {q}");
+        assert!(Instant::now() < deadline, "b never merged after the restart: {q}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[test]

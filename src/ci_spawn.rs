@@ -721,6 +721,144 @@ mod tests {
         (format!("http://127.0.0.1:{port}/mcp"), done)
     }
 
+    /// A gateway with room for `cap` boxes at once (mf-26g): a spawn past that is refused for want
+    /// of room, as wicket refuses one. Each box runs the bootstrap here, in its own directory.
+    /// It counts how many boxes started after the first refusal ran at once, at most.
+    struct Capacity {
+        running: std::sync::atomic::AtomicUsize,
+        refused: AtomicBool,
+        late_running: std::sync::atomic::AtomicUsize,
+        late_max: std::sync::atomic::AtomicUsize,
+        started: std::sync::atomic::AtomicUsize,
+    }
+
+    fn capacity_gateway(feed_port: u16, cap: usize, base: std::path::PathBuf) -> (String, Arc<Capacity>) {
+        use std::sync::atomic::AtomicUsize;
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let st = Arc::new(Capacity { running: AtomicUsize::new(0), refused: AtomicBool::new(false), late_running: AtomicUsize::new(0), late_max: AtomicUsize::new(0), started: AtomicUsize::new(0) });
+        let (srv, st2) = (server.clone(), st.clone());
+        std::thread::spawn(move || {
+            for mut req in srv.incoming_requests() {
+                let (st, base) = (st2.clone(), base.clone());
+                std::thread::spawn(move || {
+                    let mut body = String::new();
+                    std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    let (err, text) = match v["params"]["name"].as_str().unwrap() {
+                        "spawn" => {
+                            // Taken or refused in one step, as wicket's scheduler does.
+                            let took = st.running.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < cap).then_some(n + 1)).is_ok();
+                            if !took {
+                                st.refused.store(true, Ordering::SeqCst);
+                                (true, "not started: no room on this node for the box: memory".to_string())
+                            } else {
+                                let late = st.refused.load(Ordering::SeqCst);
+                                if late {
+                                    let now = st.late_running.fetch_add(1, Ordering::SeqCst) + 1;
+                                    st.late_max.fetch_max(now, Ordering::SeqCst);
+                                }
+                                let i = st.started.fetch_add(1, Ordering::SeqCst);
+                                let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                                let mut args = cmd[3..].to_vec();
+                                let dir = base.join(format!("box{i}"));
+                                std::fs::create_dir_all(&dir).unwrap();
+                                args[4] = dir.display().to_string();
+                                let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                                let st = st.clone();
+                                std::thread::spawn(move || {
+                                    child.wait().unwrap();
+                                    if late {
+                                        st.late_running.fetch_sub(1, Ordering::SeqCst);
+                                    }
+                                    st.running.fetch_sub(1, Ordering::SeqCst);
+                                });
+                                (false, format!("started run_01cap{i}"))
+                            }
+                        }
+                        "connect" => (false, format!("linked: parent at 127.0.0.1:{feed_port}")),
+                        "expose" => (false, format!("exposed {}", v["params"]["arguments"]["port"])),
+                        "await_message" => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            (false, "no message".to_string())
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                    req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), st)
+    }
+
+    #[test]
+    fn jobs_of_one_size_use_all_the_room_there_is_even_after_a_refusal() {
+        // mf-26g, the property both of 2026-12-05's CI jams broke: a job waiting for room starts
+        // as soon as there is room, so with room for K boxes, K run at once, before and after a
+        // refusal. (mf-c4s let one box of a size run at a time once one was refused.)
+        let (cap, n) = (2, 4);
+        let feed = Feed::start(0).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let (gw, st) = capacity_gateway(feed.port, cap, base.path().to_path_buf());
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        // A size no other test uses: the room queue is shared by the tests running at once.
+        let c = Child { name: "mf-ci-test", image: None, memory: "444m", cpus: 4, reach: &[] };
+        let jobs: Vec<_> = (0..n).map(|_| job_dir("sleep 0.6; exit 0")).collect();
+        let logs = tempfile::tempdir().unwrap();
+        let ended: Vec<Ended> = std::thread::scope(|sc| {
+            let hs: Vec<_> = jobs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let (r, feed, c, log) = (&r, &feed, &c, File::create(logs.path().join(format!("log{i}"))).unwrap());
+                    sc.spawn(move || run(r, feed, c, d.path(), log, Duration::from_secs(30), None, None).unwrap())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(ended.iter().all(|e| *e == Ended::Exited(0)), "every job ran: {ended:?}");
+        assert!(st.refused.load(Ordering::SeqCst), "the test needs a refusal: {n} jobs for room for {cap}");
+        assert_eq!(st.late_max.load(Ordering::SeqCst), cap, "after a refusal, the waiting jobs filled all the room at once");
+        assert!(!RoomTicket::anyone_waiting(&c), "no job left waiting");
+    }
+
+    #[test]
+    fn a_job_waiting_for_room_keeps_no_other_job_out_of_its_slot() {
+        // mf-26g, the morning of 2026-12-05: jobs waiting for room for big boxes held every CI
+        // slot, and small jobs, with room enough, waited behind them. One slot here: the big job
+        // never gets room (and gives up after the test's 2 s room wait); the small job must run
+        // in the slot meanwhile.
+        let feed = Feed::start(0).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let (no_room, _) = capacity_gateway(feed.port, 0, base.path().join("big"));
+        let (room, _) = capacity_gateway(feed.port, 1, base.path().join("small"));
+        feed.offer_to_children(&room).unwrap();
+        let big = Child { name: "mf-ci-big", image: None, memory: "666m", cpus: 6, reach: &[] };
+        let small = Child { name: "mf-ci-small", image: None, memory: "222m", cpus: 2, reach: &[] };
+        let (bd, sd, logs) = (job_dir("exit 0"), job_dir("exit 0"), tempfile::tempdir().unwrap());
+        let t0 = Instant::now();
+        let (big_end, small_end) = std::thread::scope(|sc| {
+            let b = sc.spawn(|| {
+                let _slot = crate::ci::test_permit();
+                let r = SpawnRunner { gateway: no_room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+                let e = run(&r, &feed, &big, bd.path(), File::create(logs.path().join("big")).unwrap(), Duration::from_secs(30), None, None);
+                assert!(format!("{:#}", e.unwrap_err()).contains("not run: no node had room"));
+                t0.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let s = sc.spawn(|| {
+                let _slot = crate::ci::test_permit();
+                let r = SpawnRunner { gateway: room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+                assert_eq!(run(&r, &feed, &small, sd.path(), File::create(logs.path().join("small")).unwrap(), Duration::from_secs(30), None, None).unwrap(), Ended::Exited(0));
+                t0.elapsed()
+            });
+            (b.join().unwrap(), s.join().unwrap())
+        });
+        assert!(small_end < big_end, "the small job ran while the big one waited ({small_end:?}), not after it gave up ({big_end:?})");
+    }
+
     /// A stand-in for a link through wicket (2026-12-05): forwards to `to` until cut, then drops
     /// every connection and refuses new ones, as a link does when wicket re-executes.
     fn cuttable_link(to: u16) -> (u16, Arc<AtomicBool>) {

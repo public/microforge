@@ -462,6 +462,12 @@ fn permits() -> &'static Permits {
     PERMITS.get().expect("spawn_worker sets the job permits before any job runs")
 }
 
+/// One of the job permits, from a pool of one when no worker made the pool (mf-26g's tests).
+#[cfg(test)]
+pub(crate) fn test_permit() -> impl Drop {
+    PERMITS.get_or_init(|| Permits { free: Mutex::new(1), freed: Condvar::new() }).take()
+}
+
 /// The commits whose run is in progress: a second push of the same commit
 /// waits in the spool rather than run beside the first (they share a note).
 static IN_FLIGHT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
@@ -731,6 +737,13 @@ fn start_workers(forge: Arc<Forge>, jobs: usize) {
 /// What a run the server stopped mid-way says, once the next server finds it.
 pub const INTERRUPTED: &str = "interrupted: the server stopped during this run (mf ci run reruns it)";
 
+/// A run the server stopped during, queued again by the restarted server (mf-26g).
+pub const REQUEUED: &str = "the server stopped during this run: it runs again";
+
+/// How many times a job may be cut off by a restart and queued again (mf-26g): a job that itself
+/// brings the server down ends as an error, not in a loop.
+const REQUEUE_MAX: u32 = 3;
+
 /// At startup, before the worker takes a job: a note still `queued` or
 /// `running` belongs to a run the previous server never finished (it was
 /// stopped or restarted mid-job), since one worker runs one run at a time and
@@ -742,6 +755,8 @@ pub const INTERRUPTED: &str = "interrupted: the server stopped during this run (
 pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String]) -> Result<(usize, Vec<(String, String)>)> {
     let mut n = 0;
     let mut adopted = vec![];
+    // Commits already waiting in the spool: a run queued again by an earlier restart isn't twice.
+    let waiting: std::collections::HashSet<(String, String)> = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_waiting(&c)).map(|v| v.into_iter().map(|j| (j.repo, j.sha)).collect()).unwrap_or_default();
     for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let repo = forge.repo(&name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         for sha in git::note_list(&repo, crate::forge::CI_NOTES)? {
@@ -761,6 +776,28 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
                 forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 eprintln!("mf ci: {name}@{}: run {} goes on with its runner job(s); taken over", &sha[..12.min(sha.len())], note.run);
                 adopted.push((name.clone(), sha.clone()));
+                continue;
+            }
+            // A restart is no verdict (mf-26g, 2026-12-05: a reboot's interrupted runs read as
+            // failures, and the merge queue dropped a branch for one). The run is queued again:
+            // its passed jobs are kept, the rest run. Not a scheduled run (a push's rerun would plan
+            // other workflows), nor a job cut off REQUEUE_MAX times.
+            let cut: Vec<&JobResult> = note.jobs.iter().filter(|j| j.status == "queued" || j.status == "running").collect();
+            let again = note.pushed_by.as_deref() != Some("schedule") && cut.iter().all(|j| j.attempt.unwrap_or(1) < REQUEUE_MAX);
+            if again {
+                for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
+                    j.status = "queued".into();
+                    j.summary = Some(REQUEUED.into());
+                }
+                note.status = "queued".into();
+                note.summary = Some(REQUEUED.into());
+                forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                if !waiting.contains(&(name.clone(), sha.clone())) {
+                    let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
+                    crate::hooks::spool_job(&forge.root.dir, &job)?;
+                }
+                eprintln!("mf ci: {name}@{}: run {} was interrupted; queued again", &sha[..12.min(sha.len())], note.run);
+                n += 1;
                 continue;
             }
             for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
