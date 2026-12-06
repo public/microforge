@@ -36,6 +36,8 @@ pub fn ci_page() -> String {
 <script>
 const parts = location.pathname.replace(/^\/ui\/ci\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0], branch = parts.slice(1).join('/');
+// ?sha=: one commit's run, as the merge queue's candidate for this branch, not the branch's own.
+const only = new URLSearchParams(location.search).get('sha') || '';
 const enc = s => s.split('/').map(encodeURIComponent).join('/');
 const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
 const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
@@ -101,15 +103,16 @@ async function pollLog() {{
 }}
 async function run() {{
   clearTimeout(runTimer);
-  document.getElementById('h').textContent = branch;
-  const st = await get('/api/repos/' + encodeURIComponent(repo) + '/ci?ref=' + encodeURIComponent(branch));
+  document.getElementById('h').textContent = branch + (only ? ': merge queue candidate' : '');
+  const st = await get('/api/repos/' + encodeURIComponent(repo) + '/ci?ref=' + encodeURIComponent(branch) + (only ? '&sha=' + encodeURIComponent(only) : ''));
   ci = st.ci; sha = st.sha || ''; sub.replaceChildren(el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit');
   const t = el('table'); t.append(head(['', 'job', 'summary', 'took']));
   const all = row(['', 'every job', '', '']); all.className = 'job' + (job ? '' : ' on'); all.onclick = () => {{ job = null; stopStream(); run(); }}; t.append(all);
   for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, el('span', took(j.duration_s), 'when')]); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
   const again = el('button', 'Run CI again'); again.disabled = !!(ci && live(ci.status));
   again.onclick = async () => {{ try {{ const r = await fetch('/api/repos/' + encodeURIComponent(repo) + '/ci/run', {{method: 'POST', headers: {{'content-type': 'application/json', 'X-MF-Page': '1'}}, body: JSON.stringify({{ref: branch}})}}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); say(j.queued ? 'Queued.' : 'It is already queued or running.'); runTimer = setTimeout(run, 1500); }} catch (e) {{ say('Not queued: ' + e.message); }} }};
-  body.replaceChildren(t, el('p'), again);
+  // The queue starts its candidate's runs itself.
+  body.replaceChildren(...(only ? [t] : [t, el('p'), again]));
   // An open stream carries on across the run's refreshes; anything else draws the log again.
   if (!es) await showLog();
   if (ci && live(ci.status)) runTimer = setTimeout(() => run().catch(e => say(e.message)), 5000);
@@ -136,6 +139,12 @@ async function get(path) {{ const r = await fetch(path); if (r.status === 401) {
 function row(cells, tag) {{ const tr = el('tr'); for (const c of cells) {{ const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 const status = s => el('span', s || 'waiting', 's ' + (s || 'queued'));
 const branchLink = b => link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), short(b.ref));
+// A queue entry's CI is its candidate's run: linked there, and merging once it has passed.
+const ciOf = b => {{
+  if (!b.candidate) return status(b.ci);
+  const a = link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)) + '?sha=' + b.candidate, '');
+  a.append(b.ci === 'pass' ? el('span', 'merging', 's running') : status(b.ci)); a.title = 'the merge queue\'s run of ' + b.candidate.slice(0, 12); return a;
+}};
 // How long it's been at it: running since its run started, or waiting since it was queued.
 // How long it has waited and run, never as one total (Alex, 2026-12-06), and the estimates for
 // each from the repo's recent passed runs: waiting is in the queue and for room for its boxes;
@@ -175,7 +184,7 @@ async function draw() {{
   }}
   for (const repo of repos) {{
     const mq = live.filter(b => b.repo === repo && b.merge_queue).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
-    if (mq.length) out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', status(b.ci), timing(b), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'for', 'doing'], mq.map(keyOf)));
+    if (mq.length) out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', ciOf(b), b.candidate && b.ci === 'pass' ? '' : timing(b), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'for', 'doing'], mq.map(keyOf)));
   }}
   if (!live.some(b => b.merge_queue)) out.push(section('Merge queue', []));
   const ci = live.filter(b => !b.merge_queue && b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));

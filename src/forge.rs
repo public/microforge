@@ -359,6 +359,12 @@ impl Forge {
         }
     }
 
+    /// One commit's CI as people should read it (queued while it waits in the spool).
+    pub fn ci_of(&self, repo_name: &str, sha: &str) -> Result<Option<CiNote>> {
+        let repo = self.repo(repo_name)?;
+        Ok(self.ci_seen(repo_name, self.ci_note(&repo, sha)?, sha, &self.spooled()?))
+    }
+
     pub fn ci_note(&self, repo: &std::path::Path, sha: &str) -> Result<Option<CiNote>> {
         match git::note_show(repo, CI_NOTES, sha)? {
             None => Ok(None),
@@ -694,7 +700,7 @@ impl Forge {
         // When each waiting commit was queued, and when a running one started: the queue page's timing.
         let since = crate::store::open(&self.root.dir).and_then(|c| crate::store::spool_since(&c)).unwrap_or_default();
         let typical = crate::store::open(&self.root.dir).and_then(|c| crate::store::run_time_typical(&c)).unwrap_or_default();
-        let typical_of = |name: &str, main: bool| typical.get(&(name.to_string(), main)).copied();
+        let typical_of = |name: &str, kind: i64| typical.get(&(name.to_string(), kind)).copied();
         let places = crate::merge_queue::places(self);
         let drops = crate::merge_queue::drops(self);
         for name in repos {
@@ -780,18 +786,36 @@ impl Forge {
                 };
                 // How many commits it has that main lacks: a stacked branch's ancestors have fewer (mf-grr.3).
                 let ahead = known.as_ref().and_then(|a| a.ahead);
-                let queued = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| json!({ "place": n, "state": e.state, "why": e.why }));
+                let entry = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| (n, e));
+                let queued = entry.map(|(n, e)| json!({ "place": n, "state": e.state, "why": e.why }));
+                // A queue entry being tested waits on its candidate's run (the branch on main, with
+                // the `on: merge_queue` jobs), not the branch's own, which has long passed: show that
+                // run (Alex, 2026-12-06: finished-looking rows sat in the queue for minutes).
+                let cand = entry.and_then(|(_, e)| e.sha.clone().filter(|_| e.state == "rebased"));
+                let (run_sha, run_note, run_status, kind) = match &cand {
+                    Some(c) => {
+                        let n = self.ci_note(&repo, c)?.filter(|n| &n.sha == c);
+                        let mut st = n.as_ref().map(|n| n.status.clone());
+                        if spooled.contains(&(name.clone(), c.clone())) && !matches!(st.as_deref(), Some("queued") | Some("running")) {
+                            st = Some("queued".into());
+                        }
+                        (c.clone(), n, st, crate::store::RUN_QUEUE)
+                    }
+                    None => (sha.clone(), ci.clone().filter(|n| n.sha == sha), ci_status.clone(), if full == MAIN { crate::store::RUN_MAIN } else { crate::store::RUN_BRANCH }),
+                };
+                let running = run_note.as_ref().filter(|n| n.status == "running");
                 items.push(json!({
                     "repo": name,
                     "ref": full,
                     "merge_queue": queued,
-                    "ci_started": ci.as_ref().filter(|n| n.sha == sha && n.status == "running").map(|n| n.started.clone()),
+                    "candidate": cand,
+                    "ci_started": running.map(|n| n.started.clone()),
                     // When its first box started running (after waiting for room), while it runs.
-                    "ci_running_since": ci.as_ref().filter(|n| n.sha == sha && n.status == "running").and_then(|n| crate::ci::running_since(&name, n.run)),
-                    "queued_at": since.get(&(name.clone(), sha.clone())),
-                    // How long its runs usually wait, and then run: apart, never as one total.
-                    "ci_typical_wait_s": typical_of(&name, full == MAIN).map(|t| t.0),
-                    "ci_typical_run_s": typical_of(&name, full == MAIN).map(|t| t.1),
+                    "ci_running_since": running.and_then(|n| crate::ci::running_since(&name, n.run)),
+                    "queued_at": since.get(&(name.clone(), run_sha.clone())),
+                    // How long its kind of run usually waits, and then runs: apart, never as one total.
+                    "ci_typical_wait_s": typical_of(&name, kind).map(|t| t.0),
+                    "ci_typical_run_s": typical_of(&name, kind).map(|t| t.1),
                     // Why the queue dropped it, while it's where it was then (mf-ab8).
                     "dropped": drops.iter().find(|(r, f, _, at)| r == &name && f == &full && at == &sha && queued.is_none()).map(|(_, _, why, _)| why.clone()),
                     "ahead": ahead,
@@ -801,7 +825,7 @@ impl Forge {
                     "conflicts": merge["conflicts"],
                     "issue": issue,
                     "sha": sha,
-                    "ci": ci_status,
+                    "ci": run_status,
                     "verdict": verdict,
                     "requested": requested,
                     "waiting_on": waiting_on,

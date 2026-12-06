@@ -450,19 +450,24 @@ mod tests {
     fn a_runs_typical_waiting_and_running_are_medians_kept_apart() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path()).unwrap();
-        run_time_add(&c, "r", false, 10, 100, 1).unwrap();
-        run_time_add(&c, "r", false, 900, 300, 2).unwrap();
+        run_time_add(&c, "r", RUN_BRANCH, 10, 100, 1).unwrap();
+        run_time_add(&c, "r", RUN_BRANCH, 900, 300, 2).unwrap();
         assert!(run_time_typical(&c).unwrap().is_empty(), "two runs aren't enough to say");
-        run_time_add(&c, "r", false, 30, 200, 3).unwrap();
-        run_time_add(&c, "r", true, 5, 900, 4).unwrap();
+        run_time_add(&c, "r", RUN_BRANCH, 30, 200, 3).unwrap();
+        run_time_add(&c, "r", RUN_MAIN, 5, 900, 4).unwrap();
         let t = run_time_typical(&c).unwrap();
-        assert_eq!(t.get(&("r".to_string(), false)), Some(&(30, 200)), "each the median of its own, never summed");
-        assert_eq!(t.get(&("r".to_string(), true)), None, "main's runs are counted apart");
+        assert_eq!(t.get(&("r".to_string(), RUN_BRANCH)), Some(&(30, 200)), "each the median of its own, never summed");
+        assert_eq!(t.get(&("r".to_string(), RUN_MAIN)), None, "main's runs are counted apart");
+        for i in 0..3 {
+            run_time_add(&c, "r", RUN_QUEUE, 20, 2000, 5 + i).unwrap();
+        }
+        assert_eq!(run_time_typical(&c).unwrap().get(&("r".to_string(), RUN_QUEUE)), Some(&(20, 2000)), "and so are the merge queue's");
+        assert_eq!(run_time_typical(&c).unwrap().get(&("r".to_string(), RUN_BRANCH)), Some(&(30, 200)));
         // Only the newest 20 count, and only 50 are kept.
         for i in 0..60 {
-            run_time_add(&c, "r", false, 60, 1000, 10 + i).unwrap();
+            run_time_add(&c, "r", RUN_BRANCH, 60, 1000, 10 + i).unwrap();
         }
-        assert_eq!(run_time_typical(&c).unwrap().get(&("r".to_string(), false)), Some(&(60, 1000)));
+        assert_eq!(run_time_typical(&c).unwrap().get(&("r".to_string(), RUN_BRANCH)), Some(&(60, 1000)));
         let kept: i64 = c.query_row("SELECT COUNT(*) FROM run_times WHERE repo = 'r' AND main = 0", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, 50);
     }
@@ -749,22 +754,31 @@ pub fn spool_since(c: &Connection) -> Result<std::collections::HashMap<(String, 
 
 /// A passed run's waiting and running times, seconds, for estimates (never as one total, Alex
 /// 2026-12-06): waiting is in the queue and for room for its boxes; running is from its first box
-/// starting to its end. Only a repo's newest 50 of each kind (main's apart) are kept.
-pub fn run_time_add(c: &Connection, repo: &str, main: bool, wait_s: u64, run_s: u64, at: i64) -> Result<()> {
-    c.execute("INSERT INTO run_times (repo, main, wait_s, run_s, at) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![repo, main as i64, wait_s as i64, run_s as i64, at])?;
+/// starting to its end. Only a repo's newest 50 of each kind are kept. The `main` column holds the
+/// kind: [RUN_BRANCH], [RUN_MAIN] or [RUN_QUEUE].
+pub fn run_time_add(c: &Connection, repo: &str, kind: i64, wait_s: u64, run_s: u64, at: i64) -> Result<()> {
+    c.execute("INSERT INTO run_times (repo, main, wait_s, run_s, at) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![repo, kind, wait_s as i64, run_s as i64, at])?;
     c.execute(
         "DELETE FROM run_times WHERE repo = ?1 AND main = ?2 AND rowid NOT IN (SELECT rowid FROM run_times WHERE repo = ?1 AND main = ?2 ORDER BY at DESC LIMIT 50)",
-        rusqlite::params![repo, main as i64],
+        rusqlite::params![repo, kind],
     )?;
     Ok(())
 }
 
-/// How long a run usually waits and then runs, seconds, per (repo, main): each the median of its
+/// A branch's own run, as pushed.
+pub const RUN_BRANCH: i64 = 0;
+/// A run of main.
+pub const RUN_MAIN: i64 = 1;
+/// A merge queue candidate's run, which runs the `on: merge_queue` jobs too: counted apart, as it
+/// usually takes longer than the branch's own.
+pub const RUN_QUEUE: i64 = 2;
+
+/// How long a run usually waits and then runs, seconds, per (repo, kind): each the median of its
 /// newest 20 passed runs, once it has 3.
-pub fn run_time_typical(c: &Connection) -> Result<std::collections::HashMap<(String, bool), (u64, u64)>> {
+pub fn run_time_typical(c: &Connection) -> Result<std::collections::HashMap<(String, i64), (u64, u64)>> {
     let mut st = c.prepare("SELECT repo, main, wait_s, run_s FROM run_times ORDER BY at DESC")?;
-    let mut by: std::collections::HashMap<(String, bool), (Vec<u64>, Vec<u64>)> = Default::default();
-    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64)))? {
+    let mut by: std::collections::HashMap<(String, i64), (Vec<u64>, Vec<u64>)> = Default::default();
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64)))? {
         let (repo, main, w, run) = r?;
         let v = by.entry((repo, main)).or_default();
         if v.0.len() < 20 {

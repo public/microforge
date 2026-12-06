@@ -489,6 +489,13 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci"]) => {
             let git_ref = need(body, query, "ref")?;
+            // One commit's run, as a merge queue candidate's (the queue page links to it).
+            if let Some(sha) = query_param(query, "sha") {
+                if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Error::BadRequest("sha: a full commit id".into()));
+                }
+                return Ok(json_resp(200, &json!({ "sha": sha, "ref": git_ref, "ci": forge.ci_of(r, &sha)? })));
+            }
             // A long poll (mf-8sr.5): with wait=<s>, answer once the head's CI result is final, or
             // after up to CI_WAIT_MAX, so a waiting client hears within ~100 ms, not its next poll.
             let wait = query_param(query, "wait").and_then(|w| w.parse::<u64>().ok()).map(|w| std::time::Duration::from_secs(w).min(CI_WAIT_MAX));

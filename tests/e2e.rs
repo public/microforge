@@ -1184,6 +1184,58 @@ fn a_merge_queue_workflow_runs_on_the_candidate_and_not_on_a_branch_push() {
 }
 
 #[test]
+fn a_queued_branch_shows_its_candidates_run_not_its_own_passed_one() {
+    // Alex, 2026-12-06: rows that looked finished sat in the merge queue for minutes. The queue waits
+    // on its candidate's run (with the `on: merge_queue` jobs), and that is what the row must show.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "mc"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/mc.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "mc"], args].concat());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  checks:\n    steps:\n      - run: 'true'\n").unwrap();
+    std::fs::write(work.join(".mf/workflows/tests.yml"), "on:\n  merge_queue: {}\njobs:\n  full:\n    steps:\n      - run: sleep 8\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-52-base"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-52-base"]));
+    let _ = a(&["ci", "wait", "agent/mf-52-base", "--timeout", "60"]);
+    ok(&a(&["merge", "agent/mf-52-base"]));
+    std::fs::write(work.join("f"), "x").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-53-change"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "change"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-53-change"]));
+    let ci = json(&a(&["ci", "wait", "agent/mf-53-change", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    ok(&a(&["merge", "--queue", "agent/mf-53-change"]));
+    let (t0, mut running) = (Instant::now(), None);
+    while running.is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "never saw the candidate's run on the row: {}", ok(&a(&["queue"])));
+        let q = json(&a(&["queue", "--json"]));
+        if let Some(b) = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/mf-53-change" && b["merge_queue"].is_object()) {
+            if let Some(c) = b["candidate"].as_str() {
+                assert_ne!(b["ci"], "pass", "a candidate still in CI isn't shown as the branch's passed run: {b}");
+                if b["ci"] == "running" && b["ci_running_since"].as_str().is_some_and(|t| t.contains('T')) {
+                    running = Some(c.to_string());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // The CI page's link: the candidate's run, with the queue's job in it.
+    let c = running.unwrap();
+    let out = Command::new("curl").args(["-s", "-H", &format!("Authorization: Bearer {tok}")]).arg(format!("{}/api/repos/mc/ci?ref=agent/mf-53-change&sha={c}", s.url)).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["sha"], c.as_str(), "{v}");
+    assert!(v["ci"]["jobs"].as_array().unwrap().iter().any(|j| j["job"] == "tests/full"), "{v}");
+}
+
+#[test]
 fn ci_off_runs_nothing_and_says_so() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

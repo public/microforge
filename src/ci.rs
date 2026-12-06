@@ -1341,7 +1341,12 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
             let queued = crate::store::spool_added(&c, &job.repo, &job.sha).ok().flatten().and_then(|s| t(&s)).or(started);
             let first_box = note.jobs.iter().filter_map(|j| j.box_started.as_deref().and_then(t)).min().or(started);
             if let (Some(q), Some(b)) = (queued, first_box) {
-                let _ = crate::store::run_time_add(&c, &job.repo, job.git_ref == MAIN, (b - q).max(0) as u64, (end - b).max(0) as u64, end);
+                let kind = match (job.git_ref == MAIN, job.pushed_by == "mf-queue") {
+                    (true, _) => crate::store::RUN_MAIN,
+                    (false, true) => crate::store::RUN_QUEUE,
+                    (false, false) => crate::store::RUN_BRANCH,
+                };
+                let _ = crate::store::run_time_add(&c, &job.repo, kind, (b - q).max(0) as u64, (end - b).max(0) as u64, end);
             }
         }
     }
