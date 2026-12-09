@@ -481,6 +481,10 @@ impl Forge {
         if let Some(e) = bad {
             return Err(Error::Internal(anyhow::anyhow!("bad review note: {e}")));
         }
+        // And on the branch's review ref (mf-t50.1): readers move there once the two agree.
+        if let Err(e) = crate::review::record(&repo, &full, &review) {
+            eprintln!("mf: {repo_name}: recording the verdict on {full}'s review ref: {e:#}");
+        }
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
         crate::wake::event(self, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
@@ -565,6 +569,10 @@ impl Forge {
         // On its issue (mf-tj0.7): what merged and what now needs main. Closing stays the
         // coordinator's, against the done-when.
         crate::issues::merged(self, repo_name, &full, &sha, &p.actor());
+        // The branch's review is closed: its name's next review starts a new one (mf-t50.1).
+        if let Err(e) = crate::review::close(&repo, &full, &sha, &p.actor()) {
+            eprintln!("mf: {repo_name}: closing {full}'s review ref: {e:#}");
+        }
         crate::wake::event(self, "merged", repo_name, &full, &sha, json!({ "by": p.actor() }));
         Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "merged": sha, "previous_main": main, "audit": audit }))
     }
@@ -1160,6 +1168,9 @@ impl Forge {
                 now_.push(req.clone());
                 Some(serde_json::to_string(&now_).unwrap())
             })?;
+            if let Err(e) = crate::review::record(&repo, &full, &req) {
+                eprintln!("mf: {repo_name}: recording the review request on {full}'s review ref: {e:#}");
+            }
             self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": "request" }));
             let issue = issue_of(&full);
             let branch = full.trim_start_matches("refs/heads/");

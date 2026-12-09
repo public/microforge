@@ -33,6 +33,7 @@ mod policy;
 mod web;
 mod token_api;
 mod workflow;
+mod review;
 #[cfg(test)]
 mod testfx;
 
@@ -700,6 +701,9 @@ fn run(cli: Cli) -> Result<i32> {
             ci::spawn_worker(forge.clone(), ci.jobs);
             ci::spawn_scheduler(forge.clone());
             merge_queue::spawn(forge.clone());
+            // Copies review notes into review refs, once per repo (mf-t50.1), off the start's path.
+            let f = forge.clone();
+            std::thread::spawn(move || review::migrate_all(&f));
             let tls = match tls {
                 Some((tl, c, k)) => Some((tl, tls::config(&c, &k)?)),
                 None => None,

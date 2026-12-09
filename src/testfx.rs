@@ -14,7 +14,7 @@ pub struct Fx {
 
 pub fn fx() -> Fx {
     let d = tempfile::tempdir().unwrap();
-    let root = crate::config::Root::new(&d.path().join("root"));
+    let root = crate::config::Root::new(d.path().join("root"));
     root.ensure().unwrap();
     let forge = Forge::new(root);
     let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
@@ -47,8 +47,12 @@ impl Fx {
         self.git(&["rev-parse", "HEAD"])
     }
     pub fn note(&self, sha: &str, status: &str, run: u64, started: &str) {
+        self.note_on(sha, "refs/heads/agent/x", status, run, started)
+    }
+    /// A CI note for `sha`, run for `git_ref`.
+    pub fn note_on(&self, sha: &str, git_ref: &str, status: &str, run: u64, started: &str) {
         let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
-            "status": status, "run": run, "sha": sha, "ref": "refs/heads/agent/x", "started": started, "log": format!("mf ci log {run}"),
+            "status": status, "run": run, "sha": sha, "ref": git_ref, "started": started, "log": format!("mf ci log {run}"),
             "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": status, "summary": if status == "fail" { "step 3 (tests) failed: exit 101" } else { "" } }],
         }))
         .unwrap();
