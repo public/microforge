@@ -487,6 +487,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             json_resp(200, &json!({ "repo": r, "path": crate::client::PRIME_PATH, "text": text }))
         }
         (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
+        (Get, ["api", "repos", r, "outcome"]) => {
+            let target = query_param(query, "ref").or_else(|| query_param(query, "target")).filter(|s| !s.is_empty());
+            let since = query_param(query, "since").filter(|s| !s.is_empty());
+            json_resp(200, &forge.outcome(r, target.as_deref(), since.as_deref())?)
+        }
         (Get, ["api", "repos", r, "ci"]) => {
             let git_ref = need(body, query, "ref")?;
             // One commit's run, as a merge queue candidate's (the queue page links to it).

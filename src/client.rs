@@ -450,6 +450,21 @@ impl Client {
         Ok(())
     }
 
+    /// A branch's (or bead's) whole outcome history (mf-em5); with neither, --since names the batch.
+    pub fn outcome(&self, repo: &str, target: Option<&str>, since: Option<&str>) -> Result<()> {
+        let mut q: Vec<String> = vec![];
+        if let Some(t) = target {
+            q.push(format!("ref={}", enc(t)));
+        }
+        if let Some(s) = since {
+            q.push(format!("since={}", enc(s)));
+        }
+        let path = format!("/api/repos/{}/outcome{}", enc(repo), if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) });
+        let v = self.get(&path)?;
+        self.print(&v, outcome_text);
+        Ok(())
+    }
+
     fn ci(&self, repo: &str, branch: &str) -> Result<Value> {
         self.get(&format!("/api/repos/{}/ci?ref={}", enc(repo), enc(branch)))
     }
@@ -1316,6 +1331,66 @@ pub fn queue_by_issue(v: &Value) -> String {
         }
         if let Some(n) = idle.get(repo) {
             out.push(format!("  and {n} branch(es) with no CI yet (mf ci run starts one; --json lists them)"));
+        }
+    }
+    out.join("\n")
+}
+
+fn outcome_text(v: &Value) -> String {
+    let branches = v["branches"].as_array().cloned().unwrap_or_default();
+    if branches.is_empty() {
+        return "no branches in this history".to_string();
+    }
+    let mut out = vec![];
+    for b in branches {
+        let name = b["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
+        let issue = b["issue"].as_str().map(|i| format!(" ({i})")).unwrap_or_default();
+        out.push(format!("{name}{issue}"));
+        for h in b["heads"].as_array().into_iter().flatten() {
+            let sha = h["sha"].as_str().unwrap_or("");
+            let at = h["at"].as_str().unwrap_or("time unknown");
+            out.push(format!("  head {} pushed/seen {}", &sha[..12.min(sha.len())], at));
+            for r in h["runs"].as_array().into_iter().flatten() {
+                let failed: Vec<String> = r["failed_jobs"].as_array().into_iter().flatten().map(|j| format!("{} {}", j["job"].as_str().unwrap_or("?"), j["status"].as_str().unwrap_or("?"))).collect();
+                out.push(format!(
+                    "    CI run {} {} (started {}){}{}",
+                    r["run"],
+                    r["status"].as_str().unwrap_or("?"),
+                    r["started"].as_str().unwrap_or("?"),
+                    r["summary"].as_str().map(|s| format!(": {s}")).unwrap_or_default(),
+                    if failed.is_empty() { String::new() } else { format!("; failed: {}", failed.join(", ")) }
+                ));
+            }
+            for r in h["reviews"].as_array().into_iter().flatten() {
+                let who = match r["on_behalf_of"].as_str() {
+                    Some(b) => format!("{} for {b}", r["actor"].as_str().unwrap_or("?")),
+                    None => r["actor"].as_str().unwrap_or("?").to_string(),
+                };
+                let said = r["comments"].as_str().and_then(|c| c.lines().next()).map(|l| format!(" — {l}")).unwrap_or_default();
+                out.push(format!("    review {} by {who} at {}{said}", r["verdict"].as_str().unwrap_or("?"), r["at"].as_str().unwrap_or("?")));
+            }
+        }
+        for q in b["queue"].as_array().into_iter().flatten() {
+            let when = q["dropped_at"].as_str().or(q["at"].as_str()).or(q["added"].as_str()).unwrap_or("?");
+            let cand = q["candidate"].as_str().map(|s| format!(" {}", &s[..12.min(s.len())])).unwrap_or_default();
+            out.push(format!("  queue {} at {when}{cand}: {}", q["state"].as_str().unwrap_or("?"), q["why"].as_str().unwrap_or("")));
+        }
+        for m in b["merges"].as_array().into_iter().flatten() {
+            let who = m["on_behalf_of"].as_str().map(|x| format!("{} for {x}", m["by"].as_str().unwrap_or("?"))).unwrap_or_else(|| m["by"].as_str().unwrap_or("?").to_string());
+            out.push(format!("  merged {} into main at {} by {who}", &m["sha"].as_str().unwrap_or("")[..12.min(m["sha"].as_str().unwrap_or("").len())], m["at"].as_str().unwrap_or("?")));
+        }
+        for f in b["main_failed"].as_array().into_iter().flatten() {
+            out.push(format!(
+                "  main failed at {}{} (run {} {}), naming this merge via {}",
+                f["at"].as_str().unwrap_or("?"),
+                f["sha"].as_str().map(|s| format!(" {}", &s[..12.min(s.len())])).unwrap_or_default(),
+                f["run"],
+                f["status"].as_str().unwrap_or("?"),
+                f["named"].as_str().unwrap_or("range")
+            ));
+        }
+        for r in b["reverts"].as_array().into_iter().flatten() {
+            out.push(format!("  reverted by {} at {}: {}", &r["sha"].as_str().unwrap_or("")[..12.min(r["sha"].as_str().unwrap_or("").len())], r["at"].as_str().unwrap_or("?"), r["subject"].as_str().unwrap_or("")));
         }
     }
     out.join("\n")

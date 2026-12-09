@@ -15,6 +15,7 @@ mod logstream;
 mod wake;
 mod merge_queue;
 mod notify;
+mod outcome;
 mod packages;
 mod release;
 mod retention;
@@ -185,6 +186,17 @@ enum Cmd {
     },
     /// What the gate says about a branch.
     Status { branch: String },
+    /// A branch's (or bead's) whole outcome history (mf-em5): every head and CI run, each review
+    /// request and verdict, queue entries and drops, the merge, a red main that named it, and any
+    /// later revert. Reads refs and mf.db, so it still answers after the branch is gone. With
+    /// --since and no branch or bead: every bead branch merged since then.
+    Outcome {
+        /// A branch, or a bead id (every branch of it). Omit with --since for the batch.
+        target: Option<String>,
+        /// An RFC 3339 time or YYYY-MM-DD: only branches merged since then.
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// A commit's full id, whether it is on main and how far behind its head;
     /// with --since, whether it descends from that commit.
     Commit {
@@ -912,6 +924,7 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
         Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,
         Cmd::Status { branch } => client()?.status(&repo()?, branch)?,
+        Cmd::Outcome { target, since } => client()?.outcome(&repo()?, target.as_deref(), since.as_deref())?,
         Cmd::Audit { cmd: AuditCmd::Show { tail } } => client()?.audit_show(&repo()?, *tail)?,
         Cmd::Audit { cmd: AuditCmd::Verify { git_dir, file, expect } } => {
             let c = match (git_dir, file) {

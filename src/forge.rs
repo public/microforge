@@ -403,6 +403,12 @@ impl Forge {
         Ok(())
     }
 
+    /// A branch's (or bead's) whole outcome history (mf-em5): heads, CI runs, reviews, queue
+    /// entries and drops, merges, main failures and later reverts, from refs and mf.db.
+    pub fn outcome(&self, repo_name: &str, target: Option<&str>, since: Option<&str>) -> Result<Value> {
+        crate::outcome::of(self, repo_name, target, since)
+    }
+
     /// Everything the gate looks at for a branch, and whether it would pass.
     pub fn status(&self, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;

@@ -48,6 +48,8 @@ mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge o
 mf queue                                   # this clone's repo, grouped by repo, epic and issue, each branch with its merge state against main (--all: every repo)
 mf queue --by-state                        # the old view: grouped by what each branch waits on (review, merge, CI, the agent)
 mf status agent/mf-1-fix-thing             # what the gate says, and why
+mf outcome agent/mf-1-fix-thing            # its whole history: every head and CI run, reviews, queue drops, the merge, a red main that named it, later reverts (still there after the branch is deleted)
+mf outcome mf-7b2 --since 2026-12-01       # every bead branch merged since then (--json for footprint's mining)
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
 mf merge mf-7b2                            # every open branch of an issue or epic, a stack ancestors first

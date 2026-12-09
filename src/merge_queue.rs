@@ -388,6 +388,22 @@ fn drop_with(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String,
     if let (Some(b), Some(m)) = (body.as_object_mut(), more.as_object()) {
         b.extend(m.clone());
     }
+    // The rows keep only the newest 50 finished entries, so a drop that matters after the branch is
+    // gone has to be in the audit log (mf-em5). It names who queued it, the candidate that failed,
+    // the run and failing jobs when there were any, and the branch head at the drop.
+    let mut details = serde_json::json!({
+        "ref": e.git_ref, "sha": sha, "candidate": e.sha, "why": why,
+        "queued_by": e.by, "on_behalf_of_queued": e.on_behalf_of,
+    });
+    if let (Some(d), Some(m)) = (details.as_object_mut(), body.as_object()) {
+        for (k, v) in m {
+            if k != "why" && !d.contains_key(k) {
+                d.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let who = Principal { user: "mf-queue".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    forge.audit(repo, &who, "merge_queue_drop", details);
     crate::wake::event(forge, "queue_dropped", name, &e.git_ref, &sha, body);
 }
 

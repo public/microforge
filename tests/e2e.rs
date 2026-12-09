@@ -4637,3 +4637,46 @@ fn backups_go_to_s3_and_restore() {
     assert!(restored.join("packages/bk/builds/v1/app.tar.gz").is_file(), "packages restored");
     assert!(restored.join("repos/bk.git").is_dir() && restored.join("mf.toml").is_file());
 }
+
+#[test]
+fn a_branchs_outcome_over_http_still_reads_after_the_branch_is_deleted() {
+    // mf-em5: the whole history, not the gate's answer now. The branch ref is gone before it is asked.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "oc"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/oc.git", s.url.replace("http://", &format!("http://alex:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "oc"], args].concat());
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-em5-e"]));
+    write_ci(&work, "echo ok");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "worked"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-em5-e"]));
+    ok(&a(&["ci", "wait", "agent/mf-em5-e", "--timeout", "60"]));
+    ok(&a(&["review", "request", "agent/mf-em5-e"]));
+    ok(&a(&["approve", "agent/mf-em5-e"]));
+    // No main run to replace the branch's CI note, so the head's own run stays the record.
+    ok(&mf(&s, &tok, &["ci", "drain"]));
+    ok(&a(&["merge", "agent/mf-em5-e"]));
+    ok(&git(&work, &["push", "-q", "origin", "--delete", "agent/mf-em5-e"]));
+
+    let v = json(&a(&["outcome", "agent/mf-em5-e", "--json"]));
+    assert_eq!(v["branches"].as_array().unwrap().len(), 1, "{v}");
+    let b = &v["branches"][0];
+    assert_eq!(b["ref"], "refs/heads/agent/mf-em5-e");
+    assert_eq!(b["heads"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(b["heads"][0]["runs"][0]["status"], "pass", "{v}");
+    let verdicts: Vec<&str> = b["reviews"].as_array().unwrap().iter().map(|r| r["verdict"].as_str().unwrap()).collect();
+    assert_eq!(verdicts, ["request", "approve"], "{v}");
+    assert_eq!(b["merges"].as_array().unwrap().len(), 1, "{v}");
+
+    // A bead finds it too, and the batch --since sees it while a later date does not.
+    assert_eq!(json(&a(&["outcome", "mf-em5", "--json"]))["branches"][0]["ref"], "refs/heads/agent/mf-em5-e");
+    assert_eq!(json(&a(&["outcome", "--since", "2000-01-01", "--json"]))["branches"].as_array().unwrap().len(), 1);
+    assert_eq!(json(&a(&["outcome", "--since", "2999-01-01", "--json"]))["branches"].as_array().unwrap().len(), 0);
+    let human = ok(&a(&["outcome", "agent/mf-em5-e"]));
+    assert!(human.contains("agent/mf-em5-e (mf-em5)") && human.contains("CI run") && human.contains("merged "), "{human}");
+}
