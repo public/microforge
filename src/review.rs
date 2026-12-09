@@ -49,6 +49,15 @@ pub struct Doc {
     /// per commit (`sha`).
     #[serde(default)]
     pub verdicts: Vec<Review>,
+    /// How many of its threads are still to act on (open or addressed), kept by `act` (mf-t50.6),
+    /// so the queue counts every branch's threads from `list` alone, never reading thread files.
+    /// Absent (0) on a review with none, or from before this was kept; its next thread event sets it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub threads_open: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn git(repo: &Path) -> Command {
@@ -281,7 +290,7 @@ pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result
     let at = crate::forge::now();
     let (n, prev, doc) = match open {
         Some((n, sha, d)) => (n, Some(sha), d),
-        None => (all.last().map_or(1, |(n, ..)| n + 1), None, Doc { branch: Some(branch.into()), commit: None, opened: at.clone(), closed: None, verdicts: vec![] }),
+        None => (all.last().map_or(1, |(n, ..)| n + 1), None, Doc { branch: Some(branch.into()), commit: None, opened: at.clone(), closed: None, verdicts: vec![], threads_open: 0 }),
     };
     let mut ts = match &prev {
         Some(p) => threads(repo, p)?,
@@ -357,6 +366,9 @@ pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result
             (t, None, "reopen")
         }
     };
+    // Counted from every thread as it now is, not stepped up and down: a review whose threads came
+    // before the count was kept is right again after its next event.
+    let doc = Doc { threads_open: ts.iter().chain([&thread]).filter(|t| matches!(t.state.as_str(), "open" | "addressed")).count() as u32, ..doc };
     let text = format!("{kind} {}\n\n{}", thread.id, serde_json::to_string(thread.messages.last().unwrap())?);
     let new = commit_with(repo, prev.as_deref(), code.as_deref(), &doc, Some(&thread), &text, who.actor, &at)?;
     crate::git::update_ref(repo, &format!("{REVIEWS}{n}"), &new, prev.as_deref().unwrap_or(""), "mf review: thread")?;
@@ -373,16 +385,32 @@ fn take(ts: &mut Vec<Thread>, id: &str) -> Result<Thread> {
 /// Every reviewed commit's requests and verdicts, in the order given (review by review, then each
 /// review's own order), from the review refs; none until the repo's notes have been copied there.
 pub fn by_commit(repo: &Path) -> Result<Option<std::collections::HashMap<String, Vec<Review>>>> {
+    Ok(if_migrated(repo)?.map(|all| verdicts_of(&all)))
+}
+
+/// Every review (`list`), or none until the repo's notes have been copied into review refs.
+pub fn if_migrated(repo: &Path) -> Result<Option<Vec<(u64, String, Doc)>>> {
     if crate::git::resolve(repo, MIGRATED)?.is_none() {
         return Ok(None);
     }
+    Ok(Some(list(repo)?))
+}
+
+/// `by_commit` from reviews already read.
+pub fn verdicts_of(all: &[(u64, String, Doc)]) -> std::collections::HashMap<String, Vec<Review>> {
     let mut m: std::collections::HashMap<String, Vec<Review>> = Default::default();
-    for (_, _, d) in list(repo)? {
-        for r in d.verdicts {
-            m.entry(r.sha.clone()).or_default().push(r);
+    for (_, _, d) in all {
+        for r in &d.verdicts {
+            m.entry(r.sha.clone()).or_default().push(r.clone());
         }
     }
-    Ok(Some(m))
+    m
+}
+
+/// Each branch's threads still to act on, from its open review (mf-t50.6): a merged branch's
+/// closed review counts for nothing, so a branch name used again starts at none.
+pub fn threads_open_of(all: &[(u64, String, Doc)]) -> std::collections::HashMap<String, u32> {
+    all.iter().filter(|(_, _, d)| d.closed.is_none() && d.threads_open > 0).filter_map(|(_, _, d)| Some((d.branch.clone()?, d.threads_open))).collect()
 }
 
 /// One commit's requests and verdicts from the review refs, as `by_commit`.
@@ -480,7 +508,7 @@ pub fn record(repo: &Path, branch: &str, r: &Review) -> Result<()> {
     let open = all.iter().rev().find(|(_, _, d)| d.closed.is_none() && d.branch.as_deref() == Some(branch));
     let (n, prev, mut doc) = match open {
         Some((n, sha, d)) => (*n, Some(sha.clone()), d.clone()),
-        None => (all.last().map_or(1, |(n, ..)| n + 1), None, Doc { branch: Some(branch.into()), commit: None, opened: r.at.clone(), closed: None, verdicts: vec![] }),
+        None => (all.last().map_or(1, |(n, ..)| n + 1), None, Doc { branch: Some(branch.into()), commit: None, opened: r.at.clone(), closed: None, verdicts: vec![], threads_open: 0 }),
     };
     doc.verdicts.push(r.clone());
     let new = commit(repo, prev.as_deref(), Some(&r.sha), &doc, &message(r)?, &r.actor, &r.at)?;
@@ -563,7 +591,7 @@ pub fn migrate(repo: &Path) -> Result<usize> {
             (Some(_), Some(t)) if merged(t) => Some(t.clone()),
             _ => None,
         };
-        let mut doc = Doc { branch: branch.clone(), commit: commit_of.clone(), opened: rs.first().map(|r| r.at.clone()).unwrap_or_default(), closed: None, verdicts: vec![] };
+        let mut doc = Doc { branch: branch.clone(), commit: commit_of.clone(), opened: rs.first().map(|r| r.at.clone()).unwrap_or_default(), closed: None, verdicts: vec![], threads_open: 0 };
         let mut prev: Option<String> = None;
         let last = rs.len();
         for (k, r) in rs.into_iter().enumerate() {
@@ -857,6 +885,61 @@ mod tests {
         f.note_on(&a, MAIN, "pass", 9, "2026-12-09T11:00:00Z");
         assert_eq!(migrate(&f.bare).unwrap(), 1);
         assert_eq!(list(&f.bare).unwrap()[0].2.branch.as_deref(), Some("refs/heads/agent/a"));
+    }
+
+    #[test]
+    fn a_reviews_open_thread_count_follows_every_act_and_the_queue_reads_it() {
+        let f = fx();
+        green(&f, "agent/c", "c");
+        let (alex, dev) = (f.owner.clone(), agent("dev"));
+        let act = |p: &crate::config::Principal, a: Act| f.forge.review_thread(p, "r", "agent/c", a).unwrap();
+        let count = || of_branch(&f.bare, "refs/heads/agent/c").unwrap().map_or(0, |(_, _, d)| d.threads_open);
+        let queued = || f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/c").unwrap()["threads_open"].clone();
+        let open = |body: &str| act(&alex, Act::Open { anchor: None, body: body.into() });
+        assert_eq!(queued(), 0, "a branch with no review has none");
+        open("one");
+        open("two");
+        assert_eq!((count(), queued()), (2, serde_json::json!(2)));
+        // Addressed still waits on its reviewer; resolved and dismissed don't; reopened does again.
+        act(&dev, Act::Addressed { id: "r1".into(), commit: None, body: None });
+        assert_eq!(count(), 2, "addressed is still to act on");
+        act(&alex, Act::Resolve { id: "r1".into(), body: None });
+        assert_eq!(count(), 1);
+        act(&alex, Act::Dismiss { id: "r2".into(), body: "fine".into() });
+        assert_eq!(count(), 0);
+        act(&alex, Act::Reopen { id: "r1".into(), body: None });
+        act(&dev, Act::Reply { id: "r1".into(), body: "again".into() });
+        assert_eq!(count(), 1);
+        // A request and a verdict write review.json too: they keep the count.
+        f.forge.request_review(&f.owner, "r", "agent/c").unwrap();
+        assert_eq!(f.forge.review_show("r", "agent/c").unwrap()["requested"], true, "asked for, not yet answered");
+        f.forge.review(&f.owner, "r", "agent/c", "approve", None).unwrap();
+        assert_eq!(f.forge.review_show("r", "agent/c").unwrap()["requested"], false, "answered");
+        assert_eq!((count(), queued()), (1, serde_json::json!(1)));
+        // A review from before the count was kept reads as none, and is right after its next act.
+        let (n, at, mut doc) = of_branch(&f.bare, "refs/heads/agent/c").unwrap().unwrap();
+        doc.threads_open = 0;
+        let old = commit(&f.bare, Some(&at), None, &doc, "as before mf-t50.6", "alex", &crate::forge::now()).unwrap();
+        crate::git::update_ref(&f.bare, &format!("{REVIEWS}{n}"), &old, &at, "test").unwrap();
+        let mut c = git(&f.bare);
+        c.args(["cat-file", "blob", &format!("{old}:{FILE}")]);
+        assert!(!run(c).unwrap().contains("threads_open"), "a review with none doesn't write it");
+        assert_eq!(count(), 0);
+        open("three");
+        assert_eq!(count(), 2, "counted from every thread, not stepped from what was stored");
+        // Merged, its review closes: the queue counts no threads for the name used again.
+        act(&alex, Act::Resolve { id: "r1".into(), body: None });
+        act(&alex, Act::Resolve { id: "r3".into(), body: None });
+        f.forge.merge(&f.owner, "r", "agent/c").unwrap();
+        let (_, _, d) = list(&f.bare).unwrap().pop().unwrap();
+        assert!(d.closed.is_some());
+        // A closed review counts for nothing, even with threads left open: the name used again
+        // for new work starts at none.
+        let mut closed = d.clone();
+        closed.threads_open = 5;
+        assert!(threads_open_of(&[(9, String::new(), closed)]).is_empty());
+        green(&f, "agent/c", "c2");
+        assert_eq!(queued(), 0);
     }
 }
 

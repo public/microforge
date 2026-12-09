@@ -74,6 +74,51 @@ label input { display: block; margin-top: var(--ma-h); }
 /* CI paused or drained: something the operator should know, tinted as live. */
 .paused { margin-top: var(--ma-lh); padding: var(--ma-h) var(--ma-r3); background: color-mix(in srgb, var(--ma-live) 18%, transparent); box-shadow: inset 3px 0 var(--mf-live); }
 
+/* A review thread's state (mf-t50.6), a word after its shape: open needs someone (a squircle, colour
+   A: act on it); addressed waits on its reviewer (a still arc, live); resolved is settled (a filled
+   circle, colour B); dismissed is settled with nothing done (a ring, the default). */
+.s.open { color: var(--ma-a-text); } .s.open::before { border: 0; border-radius: .2em; corner-shape: squircle; background: currentColor; }
+.s.addressed { color: var(--mf-live); } .s.addressed::before { border-width: .14em; border-right-color: transparent; }
+.s.resolved { color: var(--ma-b-text); } .s.resolved::before { background: currentColor; }
+
+/* A queue row's branch with its open threads after it. */
+.branch { display: inline-flex; flex-wrap: wrap; gap: 0 var(--ma-r2); }
+.branch > a + a { color: var(--ma-fg-2); font-size: .8125rem; }
+
+/* The review page (mf-t50.6). Its sections are ruled by their headings, as elsewhere. */
+.ma-filters { margin-top: var(--ma-h); }
+table.threads caption { caption-side: bottom; text-align: left; padding-top: var(--ma-h); }
+table.threads .gist { color: var(--ma-fg-2); }
+table.threads code { white-space: nowrap; }
+
+/* A thread: its state and id, and what was said in order (the authored voice). In the diff it sits
+   at the reading edge, where the code's text starts. */
+.thread { padding: var(--ma-h) 0; box-shadow: inset 0 -1px var(--ma-rule); }
+.diff .thread { margin-left: calc(var(--ma-r5) * 2 + var(--ma-r2) * 2); }
+.th-head, .meta, #sub.facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--ma-r2); margin: 0; }
+.th-head code, .meta code { font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
+.msgs { list-style: none; margin: 0; padding: 0; }
+.meta { font-size: .8125rem; color: var(--ma-fg-2); }
+.meta .who { color: var(--ma-fg); font-weight: 600; }
+.said { margin: 0 0 var(--ma-h); font: 400 1rem / var(--ma-lh) var(--ma-serif); white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.snippet { margin: var(--ma-h) 0; padding: var(--ma-h) var(--ma-r3); }
+#reason { margin-block: 0 var(--ma-h); }
+
+/* The diff: a file's name stays in view while its lines go by; each line is its old and new
+   numbers, then its text, wrapped (never scrolled sideways). Added lines are tinted as information (colour B), removed ones grey: a removal isn't a
+   problem, so never colour A. */
+.file { margin-top: var(--ma-lh); }
+.fhead { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--ma-r2); margin: 0; padding: var(--ma-h) 0;
+  background: var(--ma-bg); box-shadow: inset 0 -1px var(--ma-rule); font: 500 .875rem / var(--ma-lh) var(--ma-sans); }
+.fhead code { font: 600 .8125rem / var(--ma-lh) var(--ma-mono); overflow-wrap: anywhere; }
+.fhead code.dim { font-weight: 400; }
+.hunk { margin-top: var(--ma-h); font: 400 .764rem / var(--ma-lh) var(--ma-mono); color: var(--ma-fg-2); overflow-wrap: anywhere; }
+.dl { display: grid; grid-template-columns: var(--ma-r5) var(--ma-r5) minmax(0, 1fr); column-gap: var(--ma-r2); font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
+.dl .lo, .dl .ln { align-self: start; text-align: right; color: var(--ma-fg-2); font-variant-numeric: tabular-nums; }
+.dl .tx { white-space: pre-wrap; overflow-wrap: anywhere; }
+.dl.add { background: color-mix(in srgb, var(--ma-b) 10%, transparent); }
+.dl.del { background: color-mix(in srgb, var(--ma-fg) 6%, transparent); }
+
 #out { margin-top: var(--ma-lh); color: var(--ma-fg-2); }
 #out:empty { display: none; }
 

@@ -675,6 +675,14 @@ impl Forge {
         };
         // Read once: a walk back over many commits reads one map, not every review per commit.
         let all = self.reviews_by_commit(&repo)?;
+        // Review asked for on the head and not answered since (by order, as `status`): the review
+        // page's "review requested" (mf-t50.6).
+        let on_head = all(&head)?;
+        let requested = match (on_head.iter().rposition(|r| r.verdict == "request"), on_head.iter().rposition(is_owner_verdict)) {
+            (Some(q), Some(v)) => q > v,
+            (Some(_), None) => true,
+            _ => false,
+        };
         for (i, sha) in commits.iter().enumerate() {
             let reviews = all(sha)?;
             // Only an owner's verdict is a review; requests are not.
@@ -682,11 +690,34 @@ impl Forge {
                 return Ok(json!({
                     "repo": repo_name, "ref": full, "head": head,
                     "reviewed": sha, "for_head": i == 0, "commits_since": i,
-                    "review": latest, "threads": open,
+                    "review": latest, "threads": open, "requested": requested,
                 }));
             }
         }
-        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": open }))
+        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": open, "requested": requested }))
+    }
+
+    /// The branch's changes against main, as `git diff main...<branch>` (from where they part), for
+    /// the review page (mf-t50.6): see `diff::diff`, cut at `diff::LIMITS`.
+    pub fn diff(&self, repo_name: &str, branch: &str) -> Result<Value> {
+        self.diff_within(repo_name, branch, &crate::diff::LIMITS)
+    }
+
+    pub(crate) fn diff_within(&self, repo_name: &str, branch: &str, lim: &crate::diff::Limits) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let (full, head) = self.head(&repo, branch)?;
+        let main = git::resolve(&repo, MAIN)?;
+        let base = match &main {
+            Some(m) => git::merge_base(&repo, m, &head)?.unwrap_or_else(|| crate::diff::EMPTY_TREE.to_string()),
+            None => crate::diff::EMPTY_TREE.to_string(),
+        };
+        let mut v = crate::diff::diff(&repo, &base, &head, lim)?;
+        v["repo"] = json!(repo_name);
+        v["ref"] = json!(full);
+        v["head"] = json!(head);
+        v["main"] = json!(main);
+        v["base"] = json!(base);
+        Ok(v)
     }
 
     /// Does `act` on the branch's review threads (mf-t50.3): opens a thread on lines of a file or
@@ -799,7 +830,10 @@ impl Forge {
             let shas: Vec<String> = branches.iter().map(|(_, s)| s.clone()).collect();
             let ci_notes = git::notes_for(&repo, CI_NOTES, &shas)?;
             // Every branch's reviews in one read: the review refs (mf-t50.2), else the notes.
-            let review_notes: std::collections::HashMap<String, Vec<Review>> = match crate::review::by_commit(&repo)? {
+            // The same read gives each branch's open thread count (mf-t50.6).
+            let all_reviews = crate::review::if_migrated(&repo)?;
+            let threads_open = all_reviews.as_deref().map(crate::review::threads_open_of).unwrap_or_default();
+            let review_notes: std::collections::HashMap<String, Vec<Review>> = match all_reviews.as_deref().map(crate::review::verdicts_of) {
                 Some(m) => m,
                 None => git::notes_for(&repo, REVIEW_NOTES, &shas)?.into_iter().map(|(k, n)| Ok((k, serde_json::from_str(&n).context("bad review note")?))).collect::<anyhow::Result<_>>()?,
             };
@@ -914,6 +948,8 @@ impl Forge {
                     "ci": run_status,
                     "verdict": verdict,
                     "requested": requested,
+                    // Review threads still to act on (open or addressed), from the review's own count.
+                    "threads_open": threads_open.get(&full).copied().unwrap_or(0),
                     "waiting_on": waiting_on,
                     "why": why,
                 }));

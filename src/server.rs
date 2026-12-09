@@ -546,6 +546,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
             text_resp(200, forge.run_log(r, run, query_param(query, "job").as_deref())?)
         }
+        (Get, ["api", "repos", r, "diff"]) => json_resp(200, &forge.diff(r, &need(body, query, "ref")?)?),
+        (Get, ["ui", "review", ..]) => html_resp(crate::web::review_page()),
         (Get, ["api", "repos", r, "review"]) => json_resp(200, &forge.review_show(r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "review"]) => {
             let comments = body.get("comments").and_then(Value::as_str).map(str::to_string);

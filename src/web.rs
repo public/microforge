@@ -105,7 +105,7 @@ async function run() {{
   clearTimeout(runTimer);
   document.getElementById('h').textContent = branch + (only ? ': merge queue candidate' : '');
   const st = await get('/api/repos/' + encodeURIComponent(repo) + '/ci?ref=' + encodeURIComponent(branch) + (only ? '&sha=' + encodeURIComponent(only) : ''));
-  ci = st.ci; sha = st.sha || ''; sub.replaceChildren(el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit');
+  ci = st.ci; sha = st.sha || ''; sub.replaceChildren(el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit', ' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'));
   const t = el('table'); t.append(head(['', 'job', 'summary', 'took']));
   const all = row(['', 'every job', '', '']); all.className = 'job' + (job ? '' : ' on'); all.onclick = () => {{ job = null; stopStream(); run(); }}; t.append(all);
   for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, el('span', took(j.duration_s), 'when')]); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
@@ -138,7 +138,12 @@ const short = r => r.replace(/^refs\/heads\//, '');
 async function get(path) {{ const r = await fetch(path); if (r.status === 401) {{ location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }} if (!r.ok) {{ let m = r.status; try {{ m = (await r.json()).error || m; }} catch (_) {{}} throw new Error(m); }} return r.json(); }}
 function row(cells, tag) {{ const tr = el('tr'); for (const c of cells) {{ const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 const status = s => el('span', s || 'waiting', 's ' + (s || 'queued'));
-const branchLink = b => link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), short(b.ref));
+// A branch, and its review threads still to act on, when it has any (mf-t50.6).
+const branchLink = b => {{
+  const a = link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), short(b.ref));
+  if (!b.threads_open) return a;
+  const c = el('span', null, 'branch'); c.append(a, link('/ui/review/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), b.threads_open + (b.threads_open === 1 ? ' open thread' : ' open threads'))); return c;
+}};
 // A queue entry's CI is its candidate's run: linked there, and merging once it has passed.
 const ciOf = b => {{
   if (!b.candidate) return status(b.ci);
@@ -171,7 +176,7 @@ function section(title, rows, head, keys) {{
   rows.forEach((r, k) => {{ const tr = row(r); if (keys && keys[k]) {{ tr.dataset.key = keys[k][0]; tr.dataset.state = keys[k][1]; }} t.append(tr); }});
   box.append(t); return box;
 }}
-const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '')];
+const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '') + ' ' + (b.threads_open || 0)];
 async function draw() {{
   const [queue, drain] = await Promise.all([get('/api/queue'), get('/api/ci/drain').catch(() => null)]);
   const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref));
@@ -245,4 +250,173 @@ document.addEventListener('visibilitychange', () => {{ if (document.visibilitySt
 tick();
 </script>"#
     )
+}
+
+/// `GET /ui/review/<repo>/<branch>` (mf-t50.6): a branch's review. Its verdict and whether review
+/// is asked for; its threads, filtered by state, each with what everyone said; and its changes
+/// against main with each thread at the lines it is on now. Read-only (Alex, 2026-12-09): threads
+/// are opened and answered with `mf review`. From `/api/repos/<r>/review`,
+/// `.../review/threads` and `.../diff`; the diff is fetched again only when the branch moves.
+pub fn review_page() -> String {
+    // Not format!: nothing here is filled in, so the script's braces stay as written.
+    PAGE_HEAD.to_string()
+        + r#"
+<nav id="nav"></nav><h1 id="h"></h1><p id="sub"></p><p id="reason" class="ma-reason" hidden></p><div id="body"></div><div id="out"></div>
+<script>
+const parts = location.pathname.replace(/^\/ui\/review\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+const repo = parts[0] || '', branch = parts.slice(1).join('/');
+const enc = s => s.split('/').map(encodeURIComponent).join('/');
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
+async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
+const api = '/api/repos/' + encodeURIComponent(repo), q = '?ref=' + encodeURIComponent(branch);
+const nav = document.getElementById('nav'), body = document.getElementById('body');
+nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link('/ui/ci', 'CI'), link('/ui/ci/' + encodeURIComponent(repo), repo));
+document.getElementById('h').textContent = branch;
+
+// The page's parts, made once: the thread list with its filters, the threads on the whole branch,
+// those with no place in the diff, and the diff.
+const listBox = el('section'), branchBox = el('section'), elseBox = el('section'), changes = el('section', null, 'diff');
+const filters = el('div', null, 'ma-filters'), table = el('table', null, 'threads');
+const branchList = el('div'), elseList = el('div');
+listBox.append(el('h2', 'Threads'), filters, table);
+branchBox.append(el('h2', 'On the whole branch'), branchList);
+elseBox.append(el('h2', 'Not on the changed lines'), elseList);
+body.append(listBox, branchBox, elseBox, changes);
+
+// What the filters show: these states, and (with outdated) every outdated thread besides.
+const KINDS = ['open', 'addressed', 'resolved', 'dismissed', 'outdated'];
+const shown = new Set(['open', 'addressed']);
+let diff = null, show = null, threads = [], sig = '';
+const outdated = t => !!(t.now && t.now.outdated);
+const visible = t => shown.has(t.state) || (shown.has('outdated') && outdated(t));
+const where = t => t.anchor ? (t.now && t.now.path && !t.now.outdated ? t.now.path + ':' + span(t.now.lines) : t.anchor.path + ':' + span(t.anchor.lines)) : 'whole branch';
+const span = ls => ls[0] === ls[1] ? String(ls[0]) : ls[0] + '-' + ls[1];
+const when = iso => { const w = el('span', ago(iso), 'when'); w.title = iso; return w; };
+const state = s => el('span', s, 's ' + s);
+const VERB = { open: 'opened it', reply: 'replied', addressed: 'marked it addressed', resolve: 'resolved it', dismiss: 'dismissed it', reopen: 'reopened it' };
+
+function threadEl(t, apart) {
+  const box = el('article', null, 'thread'); box.id = 't-' + t.id; box.hidden = !visible(t);
+  const head = el('p', null, 'th-head'); head.append(state(t.state), el('code', t.id));
+  if (apart) head.append(el('code', where(t), 'dim'));
+  if (outdated(t)) head.append(el('span', 'outdated', 'dim'));
+  box.append(head);
+  // Away from the diff, the lines it was opened on, as they were.
+  if (apart && t.anchor) box.append(el('pre', t.anchor.snippet.split('\n').map((l, i) => String(t.anchor.lines[0] + i).padStart(5) + '  ' + l).join('\n'), 'snippet'));
+  const ol = el('ol', null, 'msgs');
+  for (const m of t.messages) {
+    const li = el('li'), meta = el('p', null, 'meta');
+    meta.append(el('span', m.by + (m.on_behalf_of ? ' for ' + m.on_behalf_of : ''), 'who'), el('span', VERB[m.kind] || m.kind, 'dim'));
+    if (m.commit) meta.append(el('code', m.commit.slice(0, 12), 'dim'));
+    meta.append(when(m.at)); li.append(meta);
+    if (m.body) li.append(el('p', m.body, 'said'));
+    ol.append(li);
+  }
+  box.append(ol);
+  return box;
+}
+
+const fileEl = path => [...changes.querySelectorAll('.file')].find(f => f.dataset.path === path);
+const rowAt = (path, n) => { const f = fileEl(path); return f ? f.querySelector('.dl[data-n="' + n + '"]') : null; };
+function drawDiff() {
+  const files = diff.files || [], add = files.reduce((n, f) => n + (f.added || 0), 0), rem = files.reduce((n, f) => n + (f.removed || 0), 0);
+  const h = el('h2', 'Changes against main'), sum = el('p', null, 'dim');
+  sum.append(files.length + (files.length === 1 ? ' file, ' : ' files, '), el('code', '+' + add + ' -' + rem), ', from ', el('code', (diff.base || '').slice(0, 12)), ' to ', el('code', diff.head.slice(0, 12)));
+  const out = [h, sum];
+  if (diff.truncated) out.push(el('p', 'Only the first ' + diff.limit_lines + ' lines are shown; files after them are named, without their lines. git diff main...' + branch + ' has it all.', 'ma-callout'));
+  if (!files.length) out.push(el('p', 'No changes against main.', 'none'));
+  for (const f of files) {
+    const box = el('section', null, 'file'); box.dataset.path = f.path;
+    const head = el('h3', null, 'fhead'); head.append(el('code', f.old_path && f.old_path !== f.path ? f.old_path + ' → ' + f.path : f.path), el('span', f.status, 'dim'));
+    if (!f.omitted && !f.binary) head.append(el('code', '+' + f.added + ' -' + f.removed, 'dim'));
+    box.append(head);
+    if (f.omitted) box.append(el('p', 'Not shown: past the limit.', 'none'));
+    else if (f.binary) box.append(el('p', 'A binary file: not shown.', 'none'));
+    else if (!f.hunks.length) box.append(el('p', 'No lines changed (its mode or name only).', 'none'));
+    for (const hk of f.hunks || []) {
+      box.append(el('div', hk.header, 'hunk'));
+      for (const [k, o, n, text] of hk.lines) {
+        const r = el('div', null, 'dl' + (k === '+' ? ' add' : k === '-' ? ' del' : ''));
+        r.append(el('span', o == null ? '' : String(o), 'lo'));
+        r.append(el('span', n == null ? '' : String(n), 'ln'));
+        if (n != null) r.dataset.n = n;
+        r.append(el('span', k + text, 'tx'));
+        box.append(r);
+      }
+    }
+    if (f.cut) box.append(el('p', 'Cut here: the rest of this file is past the limit.', 'none'));
+    out.push(box);
+  }
+  changes.replaceChildren(...out);
+}
+
+function drawThreads() {
+  for (const t of changes.querySelectorAll('.thread')) t.remove();
+  const onBranch = [], apart = [];
+  for (const t of threads) {
+    if (!t.anchor) { onBranch.push(threadEl(t, false)); continue; }
+    // At its lines now, when they are in the diff; else (outdated, unchanged lines, past the
+    // limit) in the list away from it, with the lines it was opened on.
+    const row = !outdated(t) && t.now && t.now.lines ? rowAt(t.now.path, t.now.lines[1]) : null;
+    if (!row) { apart.push(threadEl(t, true)); continue; }
+    let at = row; while (at.nextElementSibling && at.nextElementSibling.classList.contains('thread')) at = at.nextElementSibling;
+    at.after(threadEl(t, false));
+  }
+  branchList.replaceChildren(...onBranch); elseList.replaceChildren(...apart);
+  filter();
+}
+
+// The filters hide and show what is drawn; nothing is drawn again, so nothing being written is lost.
+function filter() {
+  const counts = Object.fromEntries(KINDS.map(k => [k, threads.filter(t => k === 'outdated' ? outdated(t) : t.state === k).length]));
+  filters.replaceChildren(...KINDS.map(k => {
+    const b = el('button', k[0].toUpperCase() + k.slice(1) + ' ', 'ma-filter'); b.type = 'button'; b.append(el('span', String(counts[k]), 'ma-n'));
+    b.setAttribute('aria-pressed', String(shown.has(k)));
+    b.onclick = () => { shown.has(k) ? shown.delete(k) : shown.add(k); filter(); };
+    return b;
+  }));
+  const rows = threads.filter(visible);
+  table.replaceChildren(...rows.map(t => {
+    const tr = el('tr'), first = (t.messages[0] && t.messages[0].body || '').split('\n')[0], last = t.messages[t.messages.length - 1];
+    const cells = [state(t.state), link('#t-' + t.id, t.id), el('code', where(t)), el('span', first, 'gist'), last ? when(last.at) : ''];
+    for (const c of cells) { const td = el('td'); td.append(c); tr.append(td); }
+    tr.dataset.key = t.id; tr.dataset.state = t.state + ' ' + t.messages.length; return tr;
+  }));
+  if (!rows.length) table.replaceChildren(el('caption', threads.length ? 'None shown: ' + threads.length + ' hidden by the filters.' : 'No threads yet. A line number in the changes opens one.', 'none'));
+  settle(table);
+  for (const t of threads) { const e = document.getElementById('t-' + t.id); if (e) e.hidden = !visible(t); }
+  elseBox.hidden = ![...elseList.children].some(e => !e.hidden);
+}
+
+function drawTop() {
+  const sub = document.getElementById('sub'), reason = document.getElementById('reason'), rv = show.review;
+  const verdict = rv ? state(rv.verdict === 'approve' ? 'approved' : 'changes requested') : el('span', 'no verdict yet', 'dim');
+  if (rv) verdict.className = 's ' + (rv.verdict === 'approve' ? 'pass' : 'fail');
+  const parts = [el('code', (show.head || '').slice(0, 12)), verdict];
+  if (rv) { const by = el('span', 'by ' + rv.actor + ' '); by.append(when(rv.at)); if (!show.for_head) by.append(', ' + show.commits_since + (show.commits_since === 1 ? ' commit' : ' commits') + ' before the head'); parts.push(by); }
+  parts.push(el('span', show.requested ? 'review requested' : 'review not requested', show.requested ? null : 'dim'));
+  parts.push(link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(branch), 'CI'));
+  sub.className = 'facts'; sub.replaceChildren(...parts);
+  reason.hidden = !(rv && rv.comments); reason.textContent = rv && rv.comments || '';
+}
+
+async function load() {
+  const [th, sh] = await Promise.all([get(api + '/review/threads' + q), get(api + '/review' + q)]);
+  show = sh; drawTop();
+  if (!diff || th.head !== diff.head) {
+    diff = await get(api + '/diff' + q); sig = ''; drawDiff();
+  }
+  const s = JSON.stringify(th.threads);
+  if (s !== sig) {
+    threads = th.threads; sig = s; drawThreads();
+  }
+  say('');
+}
+// Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
+let timer = null;
+const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; load().catch(e => say(e.message)).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
+tick();
+</script>"#
 }

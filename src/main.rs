@@ -4,6 +4,7 @@ mod ci;
 mod ci_spawn;
 mod client;
 mod config;
+mod diff;
 mod forge;
 mod git;
 mod hooks;

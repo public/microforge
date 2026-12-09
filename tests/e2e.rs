@@ -977,6 +977,24 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert!(matches!(rerun(false), Err(ureq::Error::Status(403, _))));
     let again: serde_json::Value = rerun(true).unwrap().into_json().unwrap();
     assert_eq!(again["ref"], "refs/heads/agent/mf-14-page", "{again}");
+    // The review page (mf-t50.6) is read-only (Alex, 2026-12-09): a session can't open or answer
+    // threads, even with the page's header, nor give a verdict.
+    let wf = ".mf/workflows/ci.yml";
+    let thread = |hdr: bool| {
+        let mut q = ureq::post(&format!("{}/api/repos/pg/review/threads", s.url)).set("Cookie", &cookie);
+        if hdr {
+            q = q.set("X-MF-Page", "1");
+        }
+        q.send_json(serde_json::json!({ "ref": "agent/mf-14-page", "act": "open", "path": wf, "from": 1, "body": "From the page." }))
+    };
+    assert!(matches!(thread(false), Err(ureq::Error::Status(403, _))));
+    assert!(matches!(thread(true), Err(ureq::Error::Status(403, _))), "threads are the CLI's");
+    let verdict = ureq::post(&format!("{}/api/repos/pg/review", s.url)).set("Cookie", &cookie).set("X-MF-Page", "1").send_json(serde_json::json!({ "ref": "agent/mf-14-page", "verdict": "approve" }));
+    assert!(matches!(verdict, Err(ureq::Error::Status(403, _))), "a verdict is not the page's");
+    let d: serde_json::Value = ureq::get(&format!("{}/api/repos/pg/diff?ref=agent/mf-14-page", s.url)).set("Cookie", &cookie).call().unwrap().into_json().unwrap();
+    assert!(d["files"].as_array().unwrap().iter().any(|f| f["path"] == wf), "{d}");
+    let page = agent.get(&format!("{}/ui/review/pg/agent/mf-14-page", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(page.contains("/review/threads") && !page.contains("X-MF-Page"), "the page only reads");
     // Never for git.
     assert!(matches!(ureq::get(&format!("{}/git/rr.git/info/refs?service=git-upload-pack", s.url)).set("Cookie", &cookie).call(), Err(ureq::Error::Status(401, _))));
     // Signed out, the cookie is nothing.
