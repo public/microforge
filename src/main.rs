@@ -672,7 +672,8 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: signing CI releases (environment {}) with key {id}: {public}", rc.environment);
             }
             // One server per data root (mf-74s), before anything touches it.
-            serve_lock::acquire(&root.dir, serve_lock::TIMING)?.keep(serve_lock::TIMING);
+            let timing = serve_lock::timing();
+            serve_lock::acquire(&root.dir, timing)?.keep(timing);
             if let Some(b) = backup::BackupConfig::load(&root)? {
                 eprintln!("mf serve: backing up every {}h to {} (bucket {})", b.every_hours, b.s3.endpoint, b.s3.bucket);
                 backup::spawn(root.clone(), b);

@@ -5,3 +5,6 @@
 # missed (2026-12-06). `--test-threads` overrides it.
 [env]
 RUST_TEST_THREADS = "4"
+# A restarted server waits this long for the killed one's lock stamp to age, not 20 s
+# (mf-d74; serve_lock::timing). Children inherit it from the test process.
+MF_TEST_LOCK_STALE_MS = "3000"

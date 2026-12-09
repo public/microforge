@@ -54,6 +54,16 @@ pub struct Timing {
 /// mf serve's: a restart waits at most `stale` for its predecessor's stamp to age.
 pub const TIMING: Timing = Timing { beat: Duration::from_secs(5), stale: Duration::from_secs(20) };
 
+/// mf serve's timing, or with MF_TEST_LOCK_STALE_MS set, that `stale` and a beat a sixth of it.
+/// The test suite sets it (the repo's .cargo/config.toml): each restart test waited up to 25 s for
+/// the killed server's stamp to age (mf-d74). Production never sets it.
+pub fn timing() -> Timing {
+    match std::env::var("MF_TEST_LOCK_STALE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(ms) => Timing { beat: Duration::from_millis(ms / 6), stale: Duration::from_millis(ms) },
+        None => TIMING,
+    }
+}
+
 pub struct Lock {
     path: PathBuf,
     me: String,

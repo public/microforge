@@ -912,6 +912,10 @@ impl Client {
         } else {
             None
         };
+        if already.is_none() {
+            // Anything from here on wakes it (a test, or a person, can act once this is said).
+            eprintln!("mf: waiting from here on");
+        }
         let deadline = Instant::now() + timeout;
         let mut first = true;
         loop {

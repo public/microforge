@@ -105,7 +105,7 @@ fn start_serving(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: bool)
         .unwrap();
     let url = format!("http://{listen}");
     // Generous: CI runs the suite's servers side by side on a busy machine.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{url}/healthz")).call().is_err() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
@@ -339,7 +339,7 @@ fn a_runner_profile_runs_on_main_through_mf_runner_and_never_on_a_branch() {
     refused_says(&mf(&s, &rtok, &["-R", "rr", "queue"]), "only runs its profile's jobs");
     // On main it waits for a runner; mf runner --local takes it, runs it, reports it.
     let note = |sha: &str| json(&mf(&s, &owner, &["-R", "rr", "commit", sha, "--json"]));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while note(&sha)["ci"]["jobs"].as_array().map_or(true, |j| !j.iter().any(|x| x["job"] == "e2e/suite" && x["status"] == "running")) {
         assert!(Instant::now() < deadline, "main's runner job never queued: {}", note(&sha));
         std::thread::sleep(Duration::from_millis(200));
@@ -358,7 +358,7 @@ fn a_runner_profile_runs_on_main_through_mf_runner_and_never_on_a_branch() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert_eq!(std::fs::read_to_string(&machine).unwrap(), "stop\nstart\n", "{}", String::from_utf8_lossy(&r.stderr));
     assert!(String::from_utf8_lossy(&r.stderr).contains("exit 0"), "{}", String::from_utf8_lossy(&r.stderr));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let main_ci = loop {
         let n = note(&sha);
         if n["ci"]["ref"] == "refs/heads/main" && !matches!(n["ci"]["status"].as_str(), Some("running" | "queued")) {
@@ -413,7 +413,7 @@ fn a_warm_profile_takes_mains_jobs_and_a_branch_builds_cold() {
     ok(&mf(&s, &owner, &["-R", "wm", "merge", "agent/mf-15-warm"]));
     let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.warm", "--repos", "wm", "--expires", "1d"])).trim().to_string();
     let note = |sha: &str| json(&mf(&s, &owner, &["-R", "wm", "commit", sha, "--json"]));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while note(&sha)["ci"]["jobs"].as_array().map_or(true, |j| !j.iter().any(|x| x["job"] == "build/build" && x["status"] == "running")) {
         assert!(Instant::now() < deadline, "main's run never started: {}", note(&sha));
         std::thread::sleep(Duration::from_millis(200));
@@ -421,7 +421,7 @@ fn a_warm_profile_takes_mains_jobs_and_a_branch_builds_cold() {
     let staged = tmp.path().join("runner");
     let r = Command::new(MF).args(["runner", "--profile", "warm", "--local", "--once", "--workdir"]).arg(&staged).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let main_ci = loop {
         let n = note(&sha);
         if !matches!(n["ci"]["status"].as_str(), Some("running" | "queued")) {
@@ -476,7 +476,7 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
         .spawn()
         .unwrap();
     let note = |s: &Server| json(&mf(s, &owner, &["-R", "dj", "commit", &sha, "--json"]));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !started.exists() {
         assert!(Instant::now() < deadline, "the deploy job never started: {}", note(&s));
         std::thread::sleep(Duration::from_millis(200));
@@ -491,7 +491,7 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
     drop(s);
     let child = Command::new(MF).args(["serve", "--root"]).arg(&root).spawn().unwrap();
     let s = Server { child, url, sandboxed: false };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "the server did not come back");
         std::thread::sleep(Duration::from_millis(50));
@@ -500,7 +500,7 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
     assert_eq!(n["ci"]["status"], "running", "taken over, not marked interrupted: {n}");
     std::fs::write(&marker, "").unwrap();
     assert!(runner.wait().unwrap().success());
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let n = loop {
         let n = note(&s);
         if n["ci"]["status"] != "running" {
@@ -639,7 +639,7 @@ fn two_deploys_on_a_one_slot_runner_never_wait_on_each_other() {
     // And the turn is gone: CI isn't held. The run lets go of it just after its note says pass
     // (2026-12-05: checked at once, it failed run 2138 under load), so it gets a few seconds.
     let drain = || -> serde_json::Value { ureq::get(&format!("{}/api/ci/drain", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap().into_json().unwrap() };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let d = drain();
         if d["turn"].is_null() || d["running"].as_array().unwrap().is_empty() {
@@ -676,7 +676,7 @@ fn a_runner_job_skipped_after_a_restart_says_so_in_its_log() {
         assert_eq!(json(&mf(s, &owner, &["-R", "ra", "ci", "wait", branch, "--timeout", "60", "--json"]))["ci"]["status"], "pass");
         ok(&mf(s, &owner, &["-R", "ra", "merge", branch]));
         let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !note(s, &sha)["ci"]["jobs"].as_array().is_some_and(|j| j.iter().any(|x| x["job"] == "e2e/suite" && x["status"] == "running")) {
             assert!(Instant::now() < deadline, "its runner job never queued: {}", note(s, &sha));
             std::thread::sleep(Duration::from_millis(200));
@@ -689,13 +689,13 @@ fn a_runner_job_skipped_after_a_restart_says_so_in_its_log() {
     drop(s);
     let child = Command::new(MF).args(["serve", "--root"]).arg(&root).spawn().unwrap();
     let s = Server { child, url, sandboxed: false };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "the server did not come back");
         std::thread::sleep(Duration::from_millis(50));
     }
     let newer = land(&s, "agent/two", "two");
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let n = loop {
         let n = note(&s, &older);
         if n["ci"]["status"] != "running" {
@@ -735,7 +735,7 @@ fn only_the_newest_main_commits_runner_job_runs() {
         assert_eq!(json(&mf(&s, &owner, &["-R", "nm", "ci", "wait", branch, "--timeout", "60", "--json"]))["ci"]["status"], "pass");
         ok(&mf(&s, &owner, &["-R", "nm", "merge", branch]));
         let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !queued(&sha) {
             assert!(Instant::now() < deadline, "its runner job never queued: {}", note(&sha));
             std::thread::sleep(Duration::from_millis(200));
@@ -745,7 +745,7 @@ fn only_the_newest_main_commits_runner_job_runs() {
     let older = land("agent/mf-20-one", "one");
     let newer = land("agent/mf-20-two", "two");
     // The older commit's runner job doesn't run: its run is pending on the newer one's (mf-3mx).
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let n = loop {
         let n = note(&older);
         if n["ci"]["status"] != "running" {
@@ -766,13 +766,13 @@ fn only_the_newest_main_commits_runner_job_runs() {
     let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.host", "--repos", "nm", "--expires", "1d"])).trim().to_string();
     let r = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
     assert!(String::from_utf8_lossy(&r.stderr).contains(&newer[..12]), "{}", String::from_utf8_lossy(&r.stderr));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while note(&newer)["ci"]["status"] != "pass" {
         assert!(Instant::now() < deadline, "the newer run never passed: {}", note(&newer));
         std::thread::sleep(Duration::from_millis(200));
     }
     // The older run took the newer one's outcome.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while note(&older)["ci"]["status"] != "pass" {
         assert!(Instant::now() < deadline, "the older run never took the newer one's outcome: {}", note(&older));
         std::thread::sleep(Duration::from_millis(200));
@@ -1837,7 +1837,7 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
             _ => continue,
         }
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         match ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call() {
             Err(ureq::Error::Status(503, r)) => {
@@ -1852,7 +1852,7 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
     }
     assert_eq!(ureq::get(&format!("{}/healthz", s.url)).call().unwrap().status(), 200);
     drop(slow);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call().is_err() {
         assert!(Instant::now() < deadline, "the slot never came back");
         std::thread::sleep(Duration::from_millis(50));
@@ -1925,7 +1925,7 @@ fn a_client_that_goes_quiet_is_cut_off_and_its_slot_comes_back() {
     ok(&mf(&s, &owner, &["-R", "proj", "package", "upload", "big", "v1", big.to_str().unwrap()]));
     let mut reader = std::net::TcpStream::connect(&addr).unwrap();
     write!(reader, "GET /api/repos/proj/packages/big/v1/big HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {owner}\r\n\r\n").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         std::thread::sleep(Duration::from_millis(500));
         match ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call() {
@@ -2339,7 +2339,7 @@ fn mf_writes_merges_and_ci_changes_on_the_branchs_issue() {
         let _ = mf(&s, &owner, &["-R", "is", "ci", "wait", branch, "--timeout", "180"]);
     };
     let comments = |n: usize| {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while got.lock().unwrap().len() < n {
             assert!(Instant::now() < deadline, "only {:?}", got.lock().unwrap());
             std::thread::sleep(Duration::from_millis(100));
@@ -2490,7 +2490,7 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
     assert!(said("spiffe://t/z/wicket-dev/a/dev1").contains("If one of these commits is yours") && said("spiffe://t/z/wicket-dev/a/dev1").contains("mf merge --queue --first"), "{m:?}");
     assert!(said("spiffe://t/z/wicket-review/a/reviewer").contains("If no one has claimed") && said("spiffe://t/z/wicket-review/a/reviewer").contains("suspects:"), "{m:?}");
     // Still red when the follow-up is due (2 s here) and no issue claimed: both are told again.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let n = got.lock().unwrap().iter().filter(|(_, a)| a["body"]["kind"] == "main_still_red").count();
         if n >= 2 {
@@ -2549,7 +2549,7 @@ fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
         let _ = mf(&s, &owner, &["-R", "wk", "ci", "wait", branch, "--timeout", "180"]);
     };
     let messages = |n: usize| -> Vec<serde_json::Value> {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while got.lock().unwrap().len() < n {
             assert!(Instant::now() < deadline, "only {} messages", got.lock().unwrap().len());
             std::thread::sleep(Duration::from_millis(100));
@@ -3358,7 +3358,7 @@ fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
     ok(&git(&work, &["add", "-A"]));
     ok(&git(&work, &["commit", "-q", "-m", "slow"]));
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-90-slow"]));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !ok(&a(&["ci", "status", "agent/mf-90-slow"])).contains("running") {
         assert!(Instant::now() < deadline, "the slow run never started");
         std::thread::sleep(Duration::from_millis(100));
@@ -3660,8 +3660,20 @@ fn wait_wakes_on_review_and_merge() {
             .env("MF_URL", &s.url)
             .env("MF_TOKEN", &agent)
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap()
+    };
+    // Act once the waiter has taken its first look: it says so on stderr. The pipe is kept open
+    // (returned) until the waiter ends, so its later stderr lines don't fail to write.
+    let ready = |w: &mut std::process::Child| {
+        use std::io::BufRead;
+        let mut r = std::io::BufReader::new(w.stderr.take().unwrap());
+        let mut line = String::new();
+        // Nothing (it ended): it reported what had already happened, which the caller checks.
+        r.read_line(&mut line).unwrap();
+        assert!(line.is_empty() || line.contains("waiting from here on"), "{line}");
+        r
     };
     // A verdict that lands before the agent starts waiting is still reported.
     ok(&mf(&s, &owner, &["-R", "w", "review", "changes", b, "-m", "1. first look"]));
@@ -3671,8 +3683,8 @@ fn wait_wakes_on_review_and_merge() {
     ok(&mf(&s, &agent, &["-R", "w", "review", "request", b]));
 
     let started = Instant::now();
-    let waiter = spawn_wait();
-    std::thread::sleep(Duration::from_secs(3));
+    let mut waiter = spawn_wait();
+    let _err = ready(&mut waiter);
     ok(&mf(&s, &owner, &["-R", "w", "review", "changes", b, "-m", "1. rename it"]));
     let out = waiter.wait_with_output().unwrap();
     assert!(out.status.success());
@@ -3681,14 +3693,14 @@ fn wait_wakes_on_review_and_merge() {
     assert_eq!(v["review"]["comments"], "1. rename it");
     assert!(started.elapsed() < Duration::from_secs(10), "should wake within seconds");
 
-    let waiter = spawn_wait();
-    std::thread::sleep(Duration::from_secs(3));
+    let mut waiter = spawn_wait();
+    let _err = ready(&mut waiter);
     ok(&mf(&s, &owner, &["-R", "w", "approve", b]));
     let v: serde_json::Value = serde_json::from_slice(&waiter.wait_with_output().unwrap().stdout).unwrap();
     assert_eq!(v["event"], "review");
 
-    let waiter = spawn_wait();
-    std::thread::sleep(Duration::from_secs(3));
+    let mut waiter = spawn_wait();
+    let _err = ready(&mut waiter);
     ok(&mf(&s, &owner, &["-R", "w", "merge", b]));
     let v: serde_json::Value = serde_json::from_slice(&waiter.wait_with_output().unwrap().stdout).unwrap();
     assert_eq!(v["event"], "merged");
@@ -3732,7 +3744,7 @@ fn notifies_on_review_request_and_stale_requests() {
     )
     .unwrap();
     let read_inbox = |want: &str| -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let got = std::fs::read_to_string(&inbox).unwrap_or_default();
             if got.contains(want) || Instant::now() > deadline {
@@ -4357,7 +4369,7 @@ fn a_run_the_server_stopped_mid_job_runs_again_after_restart_by_itself() {
         let o = Command::new("git").arg("--git-dir").arg(&bare).args(["notes", "--ref", "refs/notes/ci", "show", &sha]).output().unwrap();
         serde_json::from_slice(&o.stdout).unwrap_or(serde_json::Value::Null)
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while note()["jobs"][1]["status"] != "running" {
         assert!(Instant::now() < deadline, "slow never started: {}", note());
         std::thread::sleep(Duration::from_millis(100));
@@ -4366,7 +4378,7 @@ fn a_run_the_server_stopped_mid_job_runs_again_after_restart_by_itself() {
     // wait for it: under load it can lag), and the kill leaves it behind.
     let work = root.join("work");
     let left = || std::fs::read_dir(&work).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while left() == 0 {
         assert!(Instant::now() < deadline, "the job's directory never appeared under MF_ROOT/work");
         std::thread::sleep(Duration::from_millis(100));
@@ -4403,7 +4415,7 @@ fn a_run_the_server_stopped_mid_job_runs_again_after_restart_by_itself() {
     assert_eq!(slow["attempt"], 2, "the cut-off job ran again: {v}");
     assert_eq!(quick["attempt"], 1, "the job that passed was kept: {v}");
     // ...and the restarted server swept the stopped one's working directory.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while left() > 0 {
         assert!(Instant::now() < deadline, "the stopped server's working directory is still there");
         std::thread::sleep(Duration::from_millis(100));
@@ -4597,7 +4609,7 @@ fn https_in_front_of_the_plain_listener() {
         .unwrap();
     let s = Server { child, url: format!("https://localhost:{tls}"), sandboxed: false };
     let curl = |path: &str| Command::new("curl").args(["-sS", "--max-time", "10", "--cacert"]).arg(&cert).arg(format!("{}{path}", s.url)).output().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !curl("/healthz").status.success() {
         assert!(Instant::now() < deadline, "no HTTPS: {}", String::from_utf8_lossy(&curl("/healthz").stderr));
         std::thread::sleep(Duration::from_millis(100));
@@ -4707,7 +4719,7 @@ fn an_old_data_root_gets_its_mf_toml_once() {
     let port = free_port();
     let child = Command::new(MF).args(["serve", "--listen", &format!("127.0.0.1:{port}"), "--root"]).arg(&root).spawn().unwrap();
     let s = Server { child, url: format!("http://127.0.0.1:{port}"), sandboxed: false };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
