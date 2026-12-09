@@ -966,8 +966,10 @@ impl Forge {
         let mut n = note?;
         let in_progress = n.sha == sha && (n.status == "queued" || n.status == "running");
         let key = (repo_name.to_string(), sha.to_string());
-        // Taken from the spool but not started yet: its run hasn't written its note.
-        let taken = || crate::ci::drain(None).1.contains(&key);
+        // Taken from the spool but not started yet: its run hasn't written its note. A flight that
+        // is this note's own run is only clearing up after it (mf-gc2: a fast-forwarded main is
+        // the branch run's sha, so this read must not say queued after that run said pass).
+        let taken = || crate::ci::in_flight_waits(repo_name, sha, n.run);
         if !in_progress && (spooled.contains(&key) || taken()) {
             n.summary = Some(format!("waiting for a free CI worker (run {} before it: {})", n.run, n.status));
             n.status = "queued".into();

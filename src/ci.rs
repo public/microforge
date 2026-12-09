@@ -502,9 +502,62 @@ pub fn running_since(repo: &str, run: u64) -> Option<String> {
     BOX_STARTED.lock().unwrap().iter().filter(|(r, n, _, _)| r == repo && *n == run).map(|(_, _, _, at)| at.clone()).min()
 }
 
-/// The commits whose run is in progress: a second push of the same commit
-/// waits in the spool rather than run beside the first (they share a note).
-static IN_FLIGHT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// How far a worker has got with a commit it took from the spool (mf-gc2).
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Taken, and it will run: until it writes its running note, the commit's note is its run before's.
+    Planning,
+    /// Writing the note of run n: until it has, that note is the run before it.
+    Run(u64),
+    /// Taken, and it will run nothing (a merge spools main's head, which usually adds no job): no
+    /// note of the commit's changes.
+    Nothing,
+}
+
+/// A commit a worker has taken from the spool, and how far it has got: a second push of the same
+/// commit waits in the spool rather than run beside the first (they share a note).
+struct InFlight {
+    repo: String,
+    sha: String,
+    stage: Stage,
+    /// The spool row it took, so only that worker removes this flight: a newer take of the same
+    /// commit (a merge spools main's head while its branch run ends) pushes its own. None for a
+    /// run adopted after a restart, which took no row.
+    spool: Option<i64>,
+}
+
+static IN_FLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
+
+/// Done with spool row `id`: its flight goes, and only its own.
+fn flight_done(id: i64) {
+    IN_FLIGHT.lock().unwrap().retain(|f| f.spool != Some(id));
+}
+
+/// Move the flight for (repo, sha), if a worker has one, to `stage`: the newest one, which the
+/// worker that just took the commit pushed.
+fn in_flight_stage(repo: &str, sha: &str, stage: Stage) {
+    if let Some(f) = IN_FLIGHT.lock().unwrap().iter_mut().rev().find(|f| f.repo == repo && f.sha == sha) {
+        f.stage = stage;
+    }
+}
+
+/// Whether a worker's flight on (repo, sha) may still change the commit's note, whose latest run is
+/// `run`: a job taken and not planned yet may; one that will run nothing won't; and a flight
+/// writing run `run` has already written its note (it keeps the commit in flight until it has
+/// cleared the spool row too, so that window is a finished run, not one waiting for a worker).
+/// Any flight of it may: the same commit can be taken again as the first finishes clearing up.
+pub fn in_flight_waits(repo: &str, sha: &str, run: u64) -> bool {
+    IN_FLIGHT
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f.repo == repo && f.sha == sha)
+        .any(|f| match f.stage {
+            Stage::Nothing => false,
+            Stage::Run(own) => own != run,
+            Stage::Planning => true,
+        })
+}
 
 /// Draining (mf-ils): no worker takes a new job; queued ones wait in the spool, and a restart
 /// (which starts undrained) picks them up. Running ones finish.
@@ -555,7 +608,8 @@ pub fn drain(on: Option<bool>) -> (bool, Vec<(String, String)>) {
             TURN.store(i64::MAX, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    (DRAINING.load(std::sync::atomic::Ordering::SeqCst), IN_FLIGHT.lock().unwrap().clone())
+    let running = IN_FLIGHT.lock().unwrap().iter().map(|f| (f.repo.clone(), f.sha.clone())).collect();
+    (DRAINING.load(std::sync::atomic::Ordering::SeqCst), running)
 }
 
 /// Drain in turn, as a deploy waits (mf-ils): the commits spooled now still run, in their order;
@@ -755,7 +809,7 @@ fn start_workers(forge: Arc<Forge>, jobs: usize) {
                         if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_done(&c, id)) {
                             eprintln!("mf ci: removing finished job {id} from the spool: {e:#}");
                         }
-                        IN_FLIGHT.lock().unwrap().retain(|k| k != &(job.repo.clone(), job.sha.clone()));
+                        flight_done(id);
                     }
                     Ok(None) => std::thread::sleep(Duration::from_millis(300)),
                     Err(e) => {
@@ -884,11 +938,12 @@ fn adoptable(forge: &Forge, repo: &str, note: &CiNote) -> bool {
 fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
     let repo = forge.repo(repo_name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
-    IN_FLIGHT.lock().unwrap().push((repo_name.to_string(), sha.to_string()));
+    // It writes the note of the run it takes over, so its flight is that run's from the start.
+    IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.to_string(), sha: sha.to_string(), stage: Stage::Run(note.run), spool: None });
     struct Out<'a>(&'a str, &'a str);
     impl Drop for Out<'_> {
         fn drop(&mut self) {
-            IN_FLIGHT.lock().unwrap().retain(|k| k != &(self.0.to_string(), self.1.to_string()));
+            IN_FLIGHT.lock().unwrap().retain(|f| !(f.repo == self.0 && f.sha == self.1 && f.spool.is_none()));
         }
     }
     let _out = Out(repo_name, sha);
@@ -945,7 +1000,10 @@ fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
     }
     let c = crate::store::open(&forge.root.dir)?;
     let Some((id, job)) = crate::store::spool_claim(&c, me(), live_turn())? else { return Ok(None) };
-    IN_FLIGHT.lock().unwrap().push((job.repo.clone(), job.sha.clone()));
+    // Whether it will run anything is known now: a job that won't (a merge spools main's head,
+    // which usually adds nothing) changes no note, so it isn't a run waiting while it's planned.
+    let stage = if would_run(forge, &job) { Stage::Planning } else { Stage::Nothing };
+    IN_FLIGHT.lock().unwrap().push(InFlight { repo: job.repo.clone(), sha: job.sha.clone(), stage, spool: Some(id) });
     Ok(Some((id, job)))
 }
 
@@ -1033,13 +1091,19 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     // a run still pending on a newer commit's (mf-3mx) would never settle under another run.
     if !job.scheduled.is_empty() && prior.as_ref().is_some_and(|n| matches!(n.status.as_str(), "queued" | "running" | "pending")) {
         eprintln!("mf ci: {}@{}: scheduled {} skipped: the commit's own run hasn't concluded", job.repo, &job.sha[..12.min(job.sha.len())], job.scheduled.join(", "));
+        in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
         return Ok(());
     }
     let kept = kept_jobs(&repo, job, prior.as_ref());
     if !runs_anything(&repo, job, prior.as_ref(), &kept) {
+        // It writes no note, so its flight ends here: a status read isn't a run waiting for it.
+        in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
         return Ok(());
     }
     let run = next_run(forge)?;
+    // From here this run's note is due: until it's written, a read sees the run before's, so the
+    // flight must name the run that is coming.
+    in_flight_stage(&job.repo, &job.sha, Stage::Run(run));
     let logs = forge.root.logs_dir().join(&job.repo);
     std::fs::create_dir_all(&logs)?;
     let mut note = CiNote {
@@ -3584,6 +3648,87 @@ mod tests {
         let t = BTreeMap::from([("TMPDIR".to_string(), "/workspace/.tmp".to_string())]);
         assert!(box_prelude(&t).contains("mkdir -p \"$TMPDIR\"\n"));
         assert!(!box_prelude(&BTreeMap::new()).contains("TMPDIR"));
+    }
+
+    #[test]
+    fn a_commit_whose_run_finished_reads_passed_while_its_worker_is_still_in_flight() {
+        // mf-gc2: a fast-forwarded main is the branch run's sha, and its worker keeps (repo, sha)
+        // in flight until it has cleared the spool row, after the note already says pass. Under
+        // load that window is long enough for a status read to land in it.
+        let f = crate::testfx::fx();
+        let sha = f.commit("main", None, "gc2-in-flight");
+        f.note(&sha, "pass", 7, "2026-12-06T10:00:00Z");
+        let flight = |stage: Stage| IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: sha.clone(), stage, spool: Some(0) });
+        let unflight = || IN_FLIGHT.lock().unwrap().retain(|f| f.repo != "r" || f.sha != sha);
+        let ci = || f.forge.status("r", "main").unwrap()["ci"].clone();
+        // The flight is the run that wrote this note: it is only clearing up, not waiting.
+        flight(Stage::Run(7));
+        let st = ci();
+        assert_eq!(st["status"], "pass", "a run that wrote its note isn't waiting for a worker: {st}");
+        // Taken again while that flight clears up (a merge spools the same commit): it waits.
+        flight(Stage::Planning);
+        let st = ci();
+        assert_eq!(st["status"], "queued", "a second take isn't hidden by the run before it: {st}");
+        // Taken for a rerun and not planned yet: a real run still waits.
+        unflight();
+        flight(Stage::Planning);
+        let st = ci();
+        assert_eq!(st["status"], "queued", "a rerun taken and not yet run waits: {st}");
+        // Taken, and it will run nothing (a merge spools main's head): nothing of it waits.
+        unflight();
+        flight(Stage::Nothing);
+        let st = ci();
+        assert_eq!(st["status"], "pass", "a flight that will run nothing isn't waiting: {st}");
+        unflight();
+    }
+
+    #[test]
+    fn a_workers_flight_says_whether_it_will_change_the_note() {
+        // mf-gc2: the status read leans on the flight's stage, so the worker must set it: Nothing
+        // for a job that will run nothing, and the run number once the note it writes is due.
+        let f = crate::testfx::fx();
+        let sha = f.commit("main", None, "gc2-nothing");
+        f.note(&sha, "pass", 7, "2026-12-06T10:00:00Z");
+        let spool = |f: &crate::testfx::Fx, sha: &str| {
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+            crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
+        };
+        let unflight = |sha: &str| IN_FLIGHT.lock().unwrap().retain(|x| x.repo != "r" || x.sha != sha);
+        // A merge spools main's head, which adds no job: taken, it still isn't a run waiting.
+        spool(&f, &sha);
+        let _ = take(&f.forge).unwrap().unwrap();
+        assert!(!in_flight_waits("r", &sha, 7), "a job that runs nothing isn't a run waiting");
+        let st = f.forge.status("r", "main").unwrap();
+        assert_eq!(st["ci"]["status"], "pass", "{st}");
+        unflight(&sha);
+
+        // A commit whose run is due: once the worker has planned run n, a note still saying the run
+        // before is a run coming, not the finished run the read sees.
+        let g = crate::testfx::fx();
+        let sha = g.commit("main", None, "gc2-planned");
+        spool(&g, &sha);
+        let (_, job) = take(&g.forge).unwrap().unwrap();
+        assert!(in_flight_waits("r", &sha, 7), "taken and not planned: a run is coming");
+        run_commit(&g.forge, &job).unwrap();
+        let note = g.forge.ci_note(&g.bare, &sha).unwrap().unwrap();
+        assert_eq!((note.status.as_str(), note.run), ("error", 1), "no [ci] config fails the run: {note:?}");
+        assert!(!in_flight_waits("r", &sha, note.run), "the note written is its own run's, not a wait");
+        let st = g.forge.status("r", "main").unwrap();
+        assert_eq!(st["ci"]["status"], "error", "the run that wrote this note isn't waiting: {st}");
+        unflight(&sha);
+    }
+
+    #[test]
+    fn a_finished_runs_cleanup_leaves_a_newer_take_of_the_same_commit_in_flight() {
+        // mf-gc2: a merge spools main's head (the branch's own sha) while the branch run ends, so
+        // the worker that finishes must not remove the flight the next take just pushed.
+        let put = |spool: i64| IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: "gc2-same-commit".into(), stage: Stage::Planning, spool: Some(spool) });
+        put(1);
+        put(2);
+        flight_done(1);
+        assert!(in_flight_waits("r", "gc2-same-commit", 7), "the newer take is still a run coming");
+        flight_done(2);
+        assert!(!in_flight_waits("r", "gc2-same-commit", 7), "both flights are done");
     }
 
     #[test]
