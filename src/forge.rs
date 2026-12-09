@@ -544,6 +544,25 @@ impl Forge {
                 "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons
             })));
         }
+        // Unresolved review threads hold the merge where main's policy says so (mf-t50.5).
+        if crate::policy::unresolved_threads_hold(&repo) {
+            if let Some((_, at, _)) = crate::review::of_branch(&repo, &full)?.filter(|(_, _, d)| d.closed.is_none()) {
+                let open: Vec<String> = crate::review::threads(&repo, &at)?
+                    .into_iter()
+                    .filter(|t| matches!(t.state.as_str(), "open" | "addressed"))
+                    .map(|t| {
+                        let at = t.anchor.as_ref().map(|a| format!(" on {}:{}", a.path, a.lines[0])).unwrap_or_default();
+                        let said = t.messages.first().and_then(|m| m.body.as_deref()).and_then(|b| b.lines().next()).unwrap_or("");
+                        format!("thread {} is {}{at}: {said}", t.id, t.state)
+                    })
+                    .collect();
+                if !open.is_empty() {
+                    let mut reasons = open;
+                    reasons.push(format!("this repo's policy holds merges on unresolved threads: resolve or dismiss them (mf review threads {} --open)", full.trim_start_matches("refs/heads/")));
+                    return Err(Error::Refused(json!({ "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons })));
+                }
+            }
+        }
         // Human-only paths (mf-spl.1, mf-spl.6): a merge changing one needs the person's passkey
         // approval of exactly this merge; the policy is main's, never the branch's.
         let human_only = crate::policy::human_only_changes(&repo, main.as_deref(), &sha)?;

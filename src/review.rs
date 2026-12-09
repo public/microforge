@@ -794,6 +794,41 @@ mod tests {
     }
 
     #[test]
+    fn where_the_policy_says_so_unresolved_threads_hold_a_merge() {
+        let f = fx();
+        green(&f, "agent/h", "h");
+        f.forge.review_thread(&f.owner, "r", "agent/h", Act::Open { anchor: None, body: "1. needs a test\nmore".into() }).unwrap();
+        // Off by default: threads are notes, as verdicts are.
+        let held = |f: &Fx| f.forge.merge(&f.owner, "r", "agent/h");
+        f.git(&["checkout", "-q", "main"]);
+        std::fs::create_dir_all(f.d.path().join("w/.mf")).unwrap();
+        std::fs::write(f.d.path().join("w/.mf/policy.toml"), "unresolved_threads_hold = true\n").unwrap();
+        f.commit("main", None, "policy");
+        // The branch is now behind main; put it on main again, keeping its review.
+        f.git(&["checkout", "-q", "agent/h"]);
+        f.git(&["rebase", "-q", "main"]);
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["fetch", "-q", "-f"]).arg(f.d.path().join("w")).arg("agent/h:refs/heads/agent/h").output().unwrap();
+        assert!(o.status.success());
+        let head = f.git(&["rev-parse", "HEAD"]);
+        f.note_on(&head, "refs/heads/agent/h", "pass", 3, "2026-12-09T12:00:00Z");
+        let e = format!("{:?}", held(&f).unwrap_err());
+        assert!(e.contains("thread r1 is open: 1. needs a test") && e.contains("holds merges on unresolved threads"), "{e}");
+        // Addressed isn't enough; resolved (or dismissed) is.
+        f.forge.review_thread(&f.owner, "r", "agent/h", Act::Addressed { id: "r1".into(), commit: None, body: None }).unwrap();
+        assert!(format!("{:?}", held(&f).unwrap_err()).contains("thread r1 is addressed"));
+        f.forge.review_thread(&f.owner, "r", "agent/h", Act::Resolve { id: "r1".into(), body: None }).unwrap();
+        held(&f).unwrap();
+    }
+
+    #[test]
+    fn without_the_policy_open_threads_hold_nothing() {
+        let f = fx();
+        green(&f, "agent/n", "n");
+        f.forge.review_thread(&f.owner, "r", "agent/n", Act::Open { anchor: None, body: "a note".into() }).unwrap();
+        f.forge.merge(&f.owner, "r", "agent/n").unwrap();
+    }
+
+    #[test]
     fn a_merged_branchs_threads_stay_with_its_closed_review_and_new_work_starts_a_new_one() {
         let f = fx();
         green(&f, "agent/m", "m");

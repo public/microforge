@@ -210,6 +210,9 @@ git config --global credential.https://home1.local:20000.helper \
   one is held, and asks the token's person to approve exactly that merge (repo, branch, commit and
   paths) at a link; once approved, the same `mf merge` goes through, and the audit names the
   approval. The policy is always main's, never the branch's. Everything else merges on green CI.
+- **Unresolved threads (mf-t50.5), opt-in.** `unresolved_threads_hold = true` in `.mf/policy.toml`
+  holds a branch's merge while its review has threads open or addressed, naming each; resolved
+  and dismissed ones don't hold it. Off by default: threads, like verdicts, are notes.
 - **Passkeys (mf-ys9.1).** With `[web]` in mf.toml (`origin`, the https:// origin mf's pages are
   served at, and `rp_id`, its host), a person can enrol a passkey: `mf passkey enrol` prints a
   one-time link (10 minutes) to open in their browser. Approvals ask that person to approve one

@@ -26,6 +26,20 @@ struct Policy {
     #[serde(default)]
     human_only: Vec<String>,
     protected_tags: Option<Vec<String>>,
+    /// A branch with review threads still open or addressed (not resolved or dismissed) can't
+    /// merge (mf-t50.5). Off unless set.
+    #[serde(default)]
+    unresolved_threads_hold: bool,
+}
+
+/// Whether main's policy holds merges on unresolved review threads. A policy that doesn't parse
+/// holds them (as it protects every tag): a broken policy never loosens a rule.
+pub fn unresolved_threads_hold(repo: &Path) -> bool {
+    match crate::git::read_blob(repo, &format!("{MAIN}:{PATH}")) {
+        Ok(Some(text)) => toml::from_str::<Policy>(&text).map_or(true, |p| p.unresolved_threads_hold),
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 /// The protected tag patterns on main (mf-wgx.13): the policy's, `v*` when it names none. A
