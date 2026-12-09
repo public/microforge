@@ -2,7 +2,8 @@
 //! runner profile. A runner token (an agent token named `runner.<profile>`) may use it for that
 //! profile alone. mf stays the writer of every note and log: the runner only streams bytes in.
 //!
-//!   POST /api/ci/runner/claim            {"profile"}: the next job, or {"job": null} (long poll)
+//!   POST /api/ci/runner/claim            {"profile"}: the next job, or {"job": null} (long poll),
+//!                                        saying whether a run it could still hand a job is coming
 //!   POST /api/ci/runner/jobs/<id>/beat    the runner is still on it
 //!   POST /api/ci/runner/jobs/<id>/log     raw bytes, appended to the job's log
 //!   PUT  /api/ci/runner/jobs/<id>/out     the job's $MF_OUT as a tarball (checked, then unpacked)
@@ -24,6 +25,24 @@ fn now() -> i64 {
 
 fn db(forge: &Forge) -> Result<rusqlite::Connection, Error> {
     crate::store::open(&forge.root.dir).map_err(Error::Internal)
+}
+
+/// Whether a run that could still queue this profile a job is in flight: one spooled in a repo
+/// the profile serves (a worker may not have planned it yet), or one a worker has taken and not
+/// finished. A one-shot runner (`mf runner --once`) waits for such a run rather than stop in the
+/// gap between a merge spooling its run and a worker queueing the job (mf-nfh). It is per repo,
+/// not per ref or workflow: waiting for a run of its repo to end is what a one-shot runner is
+/// for, and planning a run to see what it holds would take this outside the claim.
+fn pending(forge: &Forge, profile: &str) -> bool {
+    let Ok(settings) = crate::ci::Settings::load(&forge.root) else { return false };
+    let Some(scope) = settings.profiles.get(profile).and_then(|p| p.runner.as_ref()) else { return false };
+    let mut repos = crate::ci::in_flight_repos();
+    if let Ok(c) = db(forge)
+        && let Ok(spooled) = crate::store::spool_repos(&c)
+    {
+        repos.extend(spooled);
+    }
+    repos.iter().any(|r| scope.repos.contains(r))
 }
 
 /// The profile this principal may run jobs for, or why it may not.
@@ -61,7 +80,7 @@ pub fn claim(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error>
             return Ok(json!({ "job": { "id": j.id, "repo": j.repo, "sha": j.sha, "ref": j.git_ref, "job": j.job, "run": j.run, "script": j.script, "env": env, "timeout_s": j.timeout_s } }));
         }
         if Instant::now() >= until {
-            return Ok(json!({ "job": null }));
+            return Ok(json!({ "job": null, "pending": pending(forge, profile) }));
         }
         std::thread::sleep(Duration::from_millis(500));
     }

@@ -269,7 +269,7 @@ enum Cmd {
         /// Where jobs are staged here (each in its own directory, removed after).
         #[arg(long)]
         workdir: PathBuf,
-        /// Take one job (or none), then stop.
+        /// Take one job, then stop.
         #[arg(long)]
         once: bool,
         /// A shell command that starts the machine jobs run on (mf-myo.3: ci-vm), run before a job

@@ -544,6 +544,116 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
 }
 
 #[test]
+fn a_one_shot_runner_waits_for_a_run_still_being_planned() {
+    // mf-nfh: a merge spools main's run, and a worker plans its jobs a moment later. A runner
+    // --once that asks in that moment used to get no job and stop, leaving the run waiting for a
+    // runner that had gone (under a loaded server the moment outlasts its short claim).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    // One job at a time, and two blocked jobs: both of the server's workers are then busy, so
+    // main's run waits in the spool, unplanned, as it can on a server busy with other commits.
+    let ci = "sandbox = \"none\"\njobs = 1\ntimeout_s = 120\n[profile.deploy]\nrunner = true\nrepos = [\"dj\"]\nworkflows = [\"deploy\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.deploy.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    ok(&mf(&s, &owner, &["repo", "create", "dj"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/dj.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    let started = tmp.path().join("started");
+    std::fs::write(
+        work.join(".mf/workflows/deploy.yml"),
+        format!("on:\n  push:\n    branches: [main]\njobs:\n  deploy:\n    runs-on: deploy\n    steps:\n      - run: |\n          touch {}\n          echo deploy-ran\n", started.display()),
+    )
+    .unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-nfh-deploy"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "deploy"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-nfh-deploy"]));
+    assert_eq!(json(&mf(&s, &owner, &["-R", "dj", "ci", "wait", "agent/mf-nfh-deploy", "--timeout", "60", "--json"]))["ci"]["status"], "pass");
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    let note = |sha: &str| json(&mf(&s, &owner, &["-R", "dj", "commit", sha, "--json"]));
+    // Two branches whose one job waits for a file: each holds one of the server's two workers.
+    let release = tmp.path().join("release");
+    let mut held = vec![];
+    for n in ["one", "two"] {
+        let branch = format!("agent/mf-nfh-hold-{n}");
+        ok(&git(&work, &["checkout", "-q", "-B", &branch, "agent/mf-nfh-deploy"]));
+        std::fs::write(work.join(".mf/workflows/hold.yml"), format!("jobs:\n  hold:\n    steps:\n      - run: |\n          while [ ! -e {} ]; do sleep 0.2; done\n          echo released\n", release.display())).unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", &format!("hold {n}")]));
+        ok(&git(&work, &["push", "-q", "origin", &branch]));
+        held.push(ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string());
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !held.iter().all(|h| note(h)["ci"]["status"] == "running") {
+        assert!(Instant::now() < deadline, "the two holds never took both workers: {} {}", note(&held[0]), note(&held[1]));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Merged now: its run is spooled, and no worker is free to plan it.
+    ok(&mf(&s, &owner, &["-R", "dj", "merge", "agent/mf-nfh-deploy"]));
+    let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.deploy", "--repos", "dj", "--expires", "1d"])).trim().to_string();
+    let mut runner = Command::new(MF)
+        .args(["runner", "--profile", "deploy", "--local", "--once", "--workdir"])
+        .arg(tmp.path().join("runner"))
+        .env("MF_URL", &s.url)
+        .env("MF_TOKEN", &rtok)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Its stderr says it asked and found nothing while main's run was still being planned: the
+    // handshake showing the job is queued only after its first empty claim.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stderr = runner.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut said = String::new();
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let _ = tx.send(line.clone());
+            said.push_str(&line);
+            said.push('\n');
+        }
+        said
+    });
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(l) if l.contains("still being planned") => break,
+            Ok(_) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = runner.kill();
+                panic!("the runner never waited for main's run to be planned: {}", note(&sha));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the runner stopped instead of waiting for main's run to be planned: {} / {}", reader.join().unwrap_or_default(), note(&sha)),
+        }
+    }
+    // The workers are free to plan it now.
+    std::fs::write(&release, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the deploy job never started: {}", note(&sha));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let status = runner.wait().unwrap();
+    let said = reader.join().unwrap();
+    assert!(status.success(), "{said}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let n = loop {
+        let n = note(&sha);
+        if !matches!(n["ci"]["status"].as_str(), Some("running" | "queued")) {
+            break n;
+        }
+        assert!(Instant::now() < deadline, "main's run never finished: {n}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(n["ci"]["status"], "pass", "{n}");
+    let log = ok(&mf(&s, &owner, &["-R", "dj", "ci", "log", &n["ci"]["run"].to_string(), "--job", "deploy/deploy"]));
+    assert!(log.contains("waiting for a runner of profile deploy") && log.contains("deploy-ran"), "{log}");
+    assert!(said.contains("job ") && said.contains("exit 0"), "{said}");
+}
+
+#[test]
 fn a_developer_token_pushes_its_branches_and_never_merges_and_a_reviewer_merges() {
     // mf-ufy.3: wicket's agents push agent/* and ask a reviewer agent, who merges.
     let tmp = tempfile::tempdir().unwrap();

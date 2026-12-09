@@ -34,7 +34,7 @@ pub struct Runner {
     pub exec: Exec,
     /// Where jobs are staged here.
     pub workdir: PathBuf,
-    /// Take one job (or none), then stop.
+    /// Take one job, then stop: waiting while mf still plans a run that may hand it one.
     pub once: bool,
     /// The machine jobs run on, started for a job and stopped when idle (mf-myo.3).
     pub machine: Machine,
@@ -109,6 +109,7 @@ impl Runner {
         // one already up is harmless (the command is idempotent, as `systemctl start` is).
         let mut up = true;
         let mut idle_since = Instant::now();
+        let mut waiting = false;
         loop {
             if let (true, Some(cmd)) = (up, &self.machine.stop) {
                 if idle_since.elapsed() >= self.machine.idle_stop {
@@ -122,8 +123,8 @@ impl Runner {
                 }
             }
             let wait_s = if self.once { 2 } else { 20 };
-            let job = match self.client.post("/api/ci/runner/claim", json!({ "profile": self.profile, "wait_s": wait_s })) {
-                Ok(v) => v["job"].clone(),
+            let answer = match self.client.post("/api/ci/runner/claim", json!({ "profile": self.profile, "wait_s": wait_s })) {
+                Ok(v) => v,
                 Err(e) => {
                     eprintln!("mf runner: claiming: {e:#}");
                     if self.once {
@@ -133,6 +134,19 @@ impl Runner {
                     continue;
                 }
             };
+            let job = answer["job"].clone();
+            // A one-shot runner stops once nothing is due. A run mf is still planning (spooled, or
+            // taken by a worker that hasn't queued its jobs yet) may hand it one in a moment: mf
+            // says so, and it waits for that run rather than stopping in the gap (mf-nfh).
+            if job.is_null() && self.once {
+                if !answer["pending"].as_bool().unwrap_or(false) {
+                    return Ok(());
+                }
+                if !waiting {
+                    eprintln!("mf runner: waiting: this profile's runs are still being planned");
+                    waiting = true;
+                }
+            }
             if !job.is_null() {
                 let id = job["id"].as_i64().unwrap_or(0);
                 eprintln!("mf runner: job {id}: {} {} at {}", job["repo"].as_str().unwrap_or("?"), job["job"].as_str().unwrap_or("?"), &job["sha"].as_str().unwrap_or("?")[..12.min(job["sha"].as_str().unwrap_or("").len())]);
@@ -155,7 +169,7 @@ impl Runner {
                 }
                 idle_since = Instant::now();
             }
-            if self.once {
+            if self.once && !job.is_null() {
                 return Ok(());
             }
         }

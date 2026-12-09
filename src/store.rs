@@ -817,6 +817,14 @@ pub fn spool_holds(c: &Connection, repo: &str, sha: &str) -> Result<bool> {
     Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE repo = ?1 AND sha = ?2", rusqlite::params![repo, sha], |r| r.get::<_, i64>(0))? > 0)
 }
 
+/// The repos with a spooled run, claimed by a worker or still waiting: runs that may yet queue a
+/// runner's job (mf-nfh).
+pub fn spool_repos(c: &Connection) -> Result<Vec<String>> {
+    let mut st = c.prepare("SELECT DISTINCT repo FROM spool")?;
+    let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(v)
+}
+
 pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
     let mut st = c.prepare("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool WHERE claimed_by IS NULL ORDER BY first_at IS NULL, first_at DESC, id")?;
     let v = st.query_map([], job_row)?.collect::<rusqlite::Result<Vec<_>>>()?;

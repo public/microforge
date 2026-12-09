@@ -541,6 +541,15 @@ fn in_flight_stage(repo: &str, sha: &str, stage: Stage) {
     }
 }
 
+/// The repos with a run a worker has taken and not finished (adopted after a restart too): runs
+/// that may yet queue a runner's job (mf-nfh).
+pub fn in_flight_repos() -> Vec<String> {
+    let mut v: Vec<String> = IN_FLIGHT.lock().unwrap().iter().map(|f| f.repo.clone()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// Whether a worker's flight on (repo, sha) may still change the commit's note, whose latest run is
 /// `run`: a job taken and not planned yet may; one that will run nothing won't; and a flight
 /// writing run `run` has already written its note (it keeps the commit in flight until it has
