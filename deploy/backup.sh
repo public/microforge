@@ -16,9 +16,14 @@ OUT=${MF_BACKUP_DIR:-$HOME/.microforge-backups}
 KEEP=${MF_BACKUP_KEEP:-14}
 name=mf-backup-$(date -u +%Y%m%dT%H%M%SZ)
 
-tmp=$(mktemp -d)
+# The copy is made next to the tarballs, on the same disk, not in $TMPDIR: in mf's box /tmp is a
+# small tmpfs, which counts against the box's memory, and the repos plus the CI logs no longer fit
+# in it. Filling it crashed mf serve with SIGBUS, and since the backup is tried again every few
+# minutes until one succeeds, mf restarted every few minutes (2026-12-09; no backup since Dec 5).
+mkdir -p "$OUT"
+tmp=$(mktemp -d "$OUT/.backup-XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/$name/repos" "$OUT"
+mkdir -p "$tmp/$name/repos"
 for r in "$ROOT"/repos/*.git; do
   [ -d "$r" ] || continue
   repo=$(basename "$r" .git)
