@@ -65,7 +65,7 @@ branches, CI and reviews, then the top of `bd ready`. Start from what it says.
 | in progress | pushed, CI queued or running | mf | `mf ci wait <branch>` | queued long: `mf queue` says who it waits on |
 | in progress | CI fail | you | `mf ci status`, then `mf ci summary <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <wf>/<job> --tail 200`; fix, push | a failure outside the commit (a box that died): `mf ci run <branch>` reruns it |
 | in progress | CI pass | you | read `git diff origin/main...HEAD` as a reviewer would | |
-| in progress | review requested (optional) | a reviewer | `mf wait <branch>` for the verdict | changes requested: `mf review show <branch>`, fix, push |
+| in progress | review requested (optional) | a reviewer | `mf wait <branch>` for the verdict or a thread | changes requested or threads to act on: `mf review show <branch>`, `mf review threads <branch> --open`; fix, push, reply on each thread and `mf review addressed <branch> <id>` |
 | in progress | green, on main's head | you | `mf merge <branch>`, or `mf merge --queue <branch>` | "not a fast-forward": the queue squashes it onto main for you; by hand, `git rebase origin/main`, push, CI again |
 | in progress | merged | you | `bd close <id> --reason "<what landed>"` | the queue dropped it (a conflict): `mf queue` says why; rebase and queue again |
 | closed | merged | | | |
@@ -114,4 +114,9 @@ failure says what failed rather than `exit 1`.
   your `agent/*` branches, and reruns a head whose run failed for a reason
   outside the commit).
 - `mf review show <branch>`: the newest review and its comments, even after
-  you pushed fixes on top.
+  you pushed fixes on top, and how many threads are still to act on.
+- `mf review threads <branch> [--open]`: each point raised on lines of a file
+  (with those lines as they were) or on the whole branch, and what was said.
+  Answer with `mf review reply <branch> <id> -m ...`; once a push fixes it,
+  `mf review addressed <branch> <id>` (its opener resolves it, not you). If you
+  disagree, reply saying why rather than ignoring it.

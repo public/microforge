@@ -1383,6 +1383,41 @@ fn backup_and_restore_keep_the_gate_state() {
 }
 
 #[test]
+fn review_threads_from_the_cli() {
+    // mf-t50.3: a point on lines of a file, answered and settled from the command line. The rules
+    // are unit-tested in review.rs; this is the CLI and the HTTP route.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "dev1", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "th"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/th.git", s.url.replace("http://", &format!("http://dev1:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    std::fs::write(work.join("lib.txt"), "one\ntwo\nthree\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-4-th"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "lib"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-4-th"]));
+    let b = "agent/mf-4-th";
+    let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "th"], args].concat());
+    let a = |args: &[&str]| mf(&s, &agent, &[&["-R", "th"], args].concat());
+    ok(&o(&["review", "comment", b, "lib.txt:2-3", "-m", "1. say 2 and 3"]));
+    let v = json(&a(&["review", "threads", b, "--open", "--json"]));
+    assert_eq!((v["threads"][0]["id"].as_str(), v["threads"][0]["anchor"]["snippet"].as_str()), (Some("r1"), Some("two\nthree")), "{v}");
+    assert!(ok(&a(&["review", "show", b])).contains("1 thread(s) to act on"), "review show points at the threads");
+    ok(&a(&["review", "reply", b, "r1", "-m", "Done."]));
+    ok(&a(&["review", "addressed", b, "r1"]));
+    refused(&a(&["review", "resolve", b, "r1"]), "only its opener or an owner resolves it");
+    ok(&o(&["review", "resolve", b, "r1"]));
+    let text = ok(&a(&["review", "threads", b]));
+    assert!(text.contains("r1 resolved on lib.txt:2-3") && text.contains("reply dev1: Done."), "{text}");
+    assert!(json(&a(&["review", "threads", b, "--open", "--json"]))["threads"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn a_review_round_with_requested_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

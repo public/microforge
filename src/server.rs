@@ -551,6 +551,31 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let comments = body.get("comments").and_then(Value::as_str).map(str::to_string);
             json_resp(200, &forge.review(p, r, &need(body, query, "ref")?, &need(body, query, "verdict")?, comments)?)
         }
+        (Get, ["api", "repos", r, "review", "threads"]) => json_resp(200, &forge.review_threads(r, &need(body, query, "ref")?, query_param(query, "open").is_some_and(|v| v == "1" || v == "true"))?),
+        (Post, ["api", "repos", r, "review", "threads"]) => {
+            let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
+            let need_s = |k: &str| s(k).filter(|v| !v.trim().is_empty()).ok_or_else(|| Error::BadRequest(format!("{k}: required")));
+            let act = match need(body, query, "act")?.as_str() {
+                "open" => {
+                    let anchor = match s("path") {
+                        None => None,
+                        Some(p) => {
+                            let n = |k: &str| body.get(k).and_then(Value::as_u64).map(|x| x as u32);
+                            let a = n("from").ok_or_else(|| Error::BadRequest("from: the first line".into()))?;
+                            Some((p, a, n("to").unwrap_or(a)))
+                        }
+                    };
+                    crate::review::Act::Open { anchor, body: need_s("body")? }
+                }
+                "reply" => crate::review::Act::Reply { id: need_s("thread")?, body: need_s("body")? },
+                "addressed" => crate::review::Act::Addressed { id: need_s("thread")?, commit: s("commit"), body: s("body") },
+                "resolve" => crate::review::Act::Resolve { id: need_s("thread")?, body: s("body") },
+                "dismiss" => crate::review::Act::Dismiss { id: need_s("thread")?, body: need_s("body")? },
+                "reopen" => crate::review::Act::Reopen { id: need_s("thread")?, body: s("body") },
+                other => return Err(Error::BadRequest(format!("act {other:?}: open, reply, addressed, resolve, dismiss or reopen"))),
+            };
+            json_resp(200, &forge.review_thread(p, r, &need(body, query, "ref")?, act)?)
+        }
         (Post, ["api", "repos", r, "request"]) => json_resp(200, &forge.request_review(p, r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "approve"]) => json_resp(200, &forge.approve(p, r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "merge"]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),

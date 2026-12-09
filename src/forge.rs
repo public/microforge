@@ -649,6 +649,11 @@ impl Forge {
         if commits.first() != Some(&head) {
             commits.insert(0, head.clone());
         }
+        // The threads still to act on, beside the verdict (mf-t50.3): what an agent reads.
+        let open: Vec<crate::review::Thread> = match crate::review::of_branch(&repo, &full)? {
+            Some((_, at, _)) => crate::review::threads(&repo, &at)?.into_iter().filter(|t| matches!(t.state.as_str(), "open" | "addressed")).collect(),
+            None => vec![],
+        };
         // Read once: a walk back over many commits reads one map, not every review per commit.
         let all = self.reviews_by_commit(&repo)?;
         for (i, sha) in commits.iter().enumerate() {
@@ -658,11 +663,40 @@ impl Forge {
                 return Ok(json!({
                     "repo": repo_name, "ref": full, "head": head,
                     "reviewed": sha, "for_head": i == 0, "commits_since": i,
-                    "review": latest,
+                    "review": latest, "threads": open,
                 }));
             }
         }
-        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null }))
+        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": open }))
+    }
+
+    /// Does `act` on the branch's review threads (mf-t50.3): opens a thread on lines of a file or
+    /// the whole branch, replies, marks addressed, resolves, dismisses or reopens one. The branch's
+    /// owner hears of it as they hear of verdicts.
+    pub fn review_thread(&self, p: &Principal, repo_name: &str, branch: &str, act: crate::review::Act) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let (full, sha) = self.head(&repo, branch)?;
+        let _g = self.write.lock().unwrap();
+        let actor = p.actor();
+        let behalf = p.on_behalf_of();
+        let who = crate::review::Who { actor: &actor, user: &p.user, on_behalf_of: behalf.as_deref(), owner: p.role == Role::Owner };
+        let t = crate::review::act(&repo, &full, &sha, &who, act).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+        let last = t.messages.last().map(|m| m.kind.clone()).unwrap_or_default();
+        let audit = self.audit(&repo, p, "review_thread", json!({ "ref": full, "sha": sha, "thread": t.id, "kind": last, "state": t.state }));
+        crate::wake::event(self, "review_thread", repo_name, &full, &sha, json!({ "thread": t.id, "kind": last, "state": t.state, "by": actor }));
+        Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "thread": t, "audit": audit }))
+    }
+
+    /// The branch's review threads (its open review's, else its last one's): all, or only those
+    /// still to act on (open and addressed).
+    pub fn review_threads(&self, repo_name: &str, branch: &str, open_only: bool) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let (full, head) = self.head(&repo, branch)?;
+        let Some((n, at, doc)) = crate::review::of_branch(&repo, &full)? else {
+            return Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": [] }));
+        };
+        let threads: Vec<crate::review::Thread> = crate::review::threads(&repo, &at)?.into_iter().filter(|t| !open_only || matches!(t.state.as_str(), "open" | "addressed")).collect();
+        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": n, "closed": doc.closed, "threads": threads }))
     }
 
     /// Has review been requested on any commit of this branch since main?

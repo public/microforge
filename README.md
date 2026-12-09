@@ -57,6 +57,12 @@ mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they
 
 # the agent reads the newest review, even after pushing fixes:
 mf review show agent/mf-1-fix-thing
+# points on lines of a file, as threads that are answered and settled:
+mf review comment agent/mf-1-fix-thing src/x.rs:40-44 -m "handle the empty case"
+mf review threads agent/mf-1-fix-thing --open   # what is still to act on, with the lines
+mf review reply agent/mf-1-fix-thing r1 -m "Done in the next push."
+mf review addressed agent/mf-1-fix-thing r1    # the author; its opener (or an owner) resolves it
+mf review resolve agent/mf-1-fix-thing r1      # or: dismiss r1 -m "why", reopen r1
 ```
 
 Every client command takes `--json`.

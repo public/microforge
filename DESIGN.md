@@ -1,7 +1,7 @@
 # Microforge — the minimal design
 
 1. **Git is the database.** Code, CI results and reviews live in refs of each
-   bare repo (`main`, branches, `refs/notes/ci`, `refs/notes/review`). The server's
+   bare repo (`main`, branches, `refs/notes/ci`, `refs/mf/reviews/<n>`). The server's
    own bookkeeping (tokens, the CI spool, the merge queue, pins) is in `mf.db`.
 
 2. **One binary.** `mf` (Rust) serves git over HTTP and a JSON API, and the CLI
@@ -41,7 +41,10 @@ One `mf` binary, one data root (`MF_ROOT`), no web UI:
 - CI — `post-receive` queues the pushed SHA; a worker outside the jobs runs
   each job of `.mf/workflows/*.yml` in a throwaway checkout (bubblewrap, no
   network) and writes `refs/notes/ci`.
-- `mf approve` / `mf review` writes `refs/notes/review` for one SHA: a note, not a gate.
+- `mf approve` / `mf review` records on the branch's review, `refs/mf/reviews/<n>` (mf-t50): one
+  commit per event (verdicts, requests, threads on file lines and what was said and done on them),
+  its tree the review as it stands. A note, not a gate. Verdicts are also still written to
+  `refs/notes/review` while that is phased out.
 - `mf merge` fast-forwards `main` only when that SHA has a `pass` CI note;
   `mf merge --queue` lines branches up and squashes each onto `main` in turn.
 - Client commands (`mf repo`, `mf status`, `mf ci status|wait|log`,

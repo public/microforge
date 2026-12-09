@@ -931,7 +931,7 @@ impl Client {
                 Some("merged")
             } else if st["sha"] != st0["sha"] {
                 Some("moved")
-            } else if rv["review"] != rv0["review"] {
+            } else if rv["review"] != rv0["review"] || rv["threads"] != rv0["threads"] {
                 Some("review")
             } else if ci_final(&st) && st["ci"] != st0["ci"] {
                 Some("ci")
@@ -997,12 +997,70 @@ impl Client {
         Ok(())
     }
 
+    /// Acts on a review thread (open, reply, addressed, resolve, dismiss, reopen); `v` is the body.
+    pub fn review_thread(&self, repo: &str, v: Value) -> Result<()> {
+        let act = v["act"].as_str().unwrap_or("").to_string();
+        let r = self.post(&format!("/api/repos/{}/review/threads", enc(repo)), v)?;
+        self.print(&r, |r| {
+            let t = &r["thread"];
+            let what = match act.as_str() {
+                "open" => "opened",
+                "reply" => "replied on",
+                "addressed" => "marked addressed:",
+                "resolve" => "resolved",
+                "dismiss" => "dismissed",
+                _ => "reopened",
+            };
+            format!("{what} {} on {} ({})", t["id"].as_str().unwrap_or("?"), r["ref"].as_str().unwrap_or(""), t["state"].as_str().unwrap_or(""))
+        });
+        Ok(())
+    }
+
+    pub fn review_threads(&self, repo: &str, branch: &str, open: bool) -> Result<()> {
+        let v = self.get(&format!("/api/repos/{}/review/threads?ref={}{}", enc(repo), enc(branch), if open { "&open=1" } else { "" }))?;
+        self.print(&v, |v| {
+            let ts = v["threads"].as_array().cloned().unwrap_or_default();
+            if ts.is_empty() {
+                return format!("{}: no {}threads", v["ref"].as_str().unwrap_or(""), if open { "open " } else { "" });
+            }
+            let mut s = String::new();
+            for t in ts {
+                let at = match t["anchor"].as_object() {
+                    Some(a) => {
+                        let l = &a["lines"];
+                        let (x, y) = (l[0].as_u64().unwrap_or(0), l[1].as_u64().unwrap_or(0));
+                        let lines = if x == y { format!("{x}") } else { format!("{x}-{y}") };
+                        format!("{}:{lines} at {}", a["path"].as_str().unwrap_or("?"), &a["commit"].as_str().unwrap_or("")[..12.min(a["commit"].as_str().unwrap_or("").len())])
+                    }
+                    None => "the whole branch".into(),
+                };
+                s.push_str(&format!("{} {} on {at}\n", t["id"].as_str().unwrap_or("?"), t["state"].as_str().unwrap_or("?")));
+                if let Some(snip) = t["anchor"]["snippet"].as_str() {
+                    for l in snip.lines() {
+                        s.push_str(&format!("    | {l}\n"));
+                    }
+                }
+                for m in t["messages"].as_array().cloned().unwrap_or_default() {
+                    let by = m["by"].as_str().unwrap_or("?");
+                    let body = m["body"].as_str().unwrap_or("").trim_end();
+                    let extra = m["commit"].as_str().map(|c| format!(" in {}", &c[..12.min(c.len())])).unwrap_or_default();
+                    s.push_str(&format!("  {} {by}{extra}: {}\n", m["kind"].as_str().unwrap_or("?"), body.replace('\n', "\n    ")));
+                }
+            }
+            s.trim_end().to_string()
+        });
+        Ok(())
+    }
+
     pub fn review_show(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.get(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)))?;
         self.print(&v, |v| {
             let r = &v["review"];
+            // Threads still to act on (mf-t50.3), after the verdict or alone.
+            let n = v["threads"].as_array().map_or(0, Vec::len);
+            let threads = if n == 0 { String::new() } else { format!("\n\n{n} thread(s) to act on: mf review threads {branch} --open") };
             if r.is_null() {
-                return format!("{}: no review yet", v["ref"].as_str().unwrap_or(""));
+                return format!("{}: no review yet{threads}", v["ref"].as_str().unwrap_or(""));
             }
             let sha = v["reviewed"].as_str().unwrap_or("");
             let verdict = if r["verdict"] == "approve" { "approved" } else { "changes requested" };
@@ -1022,6 +1080,7 @@ impl Client {
                 s.push_str("\n\n");
                 s.push_str(c.trim_end());
             }
+            s.push_str(&threads);
             s
         });
         Ok(())

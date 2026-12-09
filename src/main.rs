@@ -446,6 +446,74 @@ enum ReviewCmd {
     Show { branch: String },
     /// Say the branch head is ready for review (needs green CI).
     Request { branch: String },
+    /// Open a thread: on lines of a file (src/ci.rs:120 or src/ci.rs:120-134), or on the whole
+    /// branch (no location). Text from -m, -F or stdin.
+    Comment {
+        branch: String,
+        /// path:line or path:first-last, in the branch's head commit.
+        at: Option<String>,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(short = 'F', long)]
+        file: Option<PathBuf>,
+    },
+    /// Reply on a thread.
+    Reply {
+        branch: String,
+        thread: String,
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(short = 'F', long)]
+        file: Option<PathBuf>,
+    },
+    /// Say a thread is addressed, by the branch's head or --in a commit. Its opener resolves it.
+    Addressed {
+        branch: String,
+        thread: String,
+        #[arg(long = "in")]
+        commit: Option<String>,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Resolve a thread (its opener or an owner).
+    Resolve {
+        branch: String,
+        thread: String,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Dismiss a thread, saying why (its opener or an owner).
+    Dismiss {
+        branch: String,
+        thread: String,
+        #[arg(short, long)]
+        message: String,
+    },
+    /// Reopen a resolved, dismissed or addressed thread (its opener or an owner).
+    Reopen {
+        branch: String,
+        thread: String,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// The branch's review threads, with where each points and what was said.
+    Threads {
+        branch: String,
+        /// Only those still to act on: open and addressed.
+        #[arg(long)]
+        open: bool,
+    },
+}
+
+/// Text from -m, or -F FILE ("-" for stdin): review comments and thread messages.
+fn text_of(message: &Option<String>, file: &Option<PathBuf>) -> Result<String> {
+    Ok(match (message, file) {
+        (Some(m), None) => m.clone(),
+        (None, Some(f)) if f.as_os_str() == "-" => std::io::read_to_string(std::io::stdin())?,
+        (None, Some(f)) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+        (None, None) => bail!("give the text with -m TEXT or -F FILE"),
+        (Some(_), Some(_)) => bail!("use -m or -F, not both"),
+    })
 }
 
 #[derive(Subcommand)]
@@ -974,17 +1042,39 @@ fn run(cli: Cli) -> Result<i32> {
             client()?.review(&repo()?, branch, "approve", message.clone())?
         }
         Cmd::Review { cmd: ReviewCmd::Changes { branch, message, file } } => {
-            let comments = match (message, file) {
-                (Some(m), None) => m.clone(),
-                (None, Some(f)) if f.as_os_str() == "-" => std::io::read_to_string(std::io::stdin())?,
-                (None, Some(f)) => std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
-                (None, None) => bail!("give comments with -m TEXT or -F FILE"),
-                (Some(_), Some(_)) => bail!("use -m or -F, not both"),
-            };
-            client()?.review(&repo()?, branch, "changes", Some(comments))?
+            client()?.review(&repo()?, branch, "changes", Some(text_of(message, file)?))?
         }
         Cmd::Review { cmd: ReviewCmd::Show { branch } } => client()?.review_show(&repo()?, branch)?,
         Cmd::Review { cmd: ReviewCmd::Request { branch } } => client()?.request_review(&repo()?, branch)?,
+        Cmd::Review { cmd: ReviewCmd::Comment { branch, at, message, file } } => {
+            let body = text_of(message, file)?;
+            let mut v = serde_json::json!({ "ref": branch, "act": "open", "body": body });
+            if let Some(at) = at {
+                let (path, lines) = at.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("{at}: say path:line or path:first-last"))?;
+                let (a, b) = lines.split_once('-').unwrap_or((lines, lines));
+                let num = |s: &str| s.parse::<u32>().map_err(|_| anyhow::anyhow!("{at}: lines are numbers"));
+                v["path"] = path.into();
+                v["from"] = num(a)?.into();
+                v["to"] = num(b)?.into();
+            }
+            client()?.review_thread(&repo()?, v)?
+        }
+        Cmd::Review { cmd: ReviewCmd::Reply { branch, thread, message, file } } => {
+            client()?.review_thread(&repo()?, serde_json::json!({ "ref": branch, "act": "reply", "thread": thread, "body": text_of(message, file)? }))?
+        }
+        Cmd::Review { cmd: ReviewCmd::Addressed { branch, thread, commit, message } } => {
+            client()?.review_thread(&repo()?, serde_json::json!({ "ref": branch, "act": "addressed", "thread": thread, "commit": commit, "body": message }))?
+        }
+        Cmd::Review { cmd: ReviewCmd::Resolve { branch, thread, message } } => {
+            client()?.review_thread(&repo()?, serde_json::json!({ "ref": branch, "act": "resolve", "thread": thread, "body": message }))?
+        }
+        Cmd::Review { cmd: ReviewCmd::Dismiss { branch, thread, message } } => {
+            client()?.review_thread(&repo()?, serde_json::json!({ "ref": branch, "act": "dismiss", "thread": thread, "body": message }))?
+        }
+        Cmd::Review { cmd: ReviewCmd::Reopen { branch, thread, message } } => {
+            client()?.review_thread(&repo()?, serde_json::json!({ "ref": branch, "act": "reopen", "thread": thread, "body": message }))?
+        }
+        Cmd::Review { cmd: ReviewCmd::Threads { branch, open } } => client()?.review_threads(&repo()?, branch, *open)?,
         Cmd::Hook { cmd: HookCmd::Update { refname, old, new } } => return Ok(hooks::run_update(refname, old, new)),
         Cmd::Hook { cmd: HookCmd::PostReceive } => hooks::run_post_receive()?,
         Cmd::Hook { cmd: HookCmd::Install { path } } => hooks::install(path)?,

@@ -111,6 +111,192 @@ pub fn list(repo: &Path) -> Result<Vec<(u64, String, Doc)>> {
     Ok(v)
 }
 
+/// A thread: a point raised on the branch, on some lines of a file or on the whole branch, and
+/// what everyone said and did about it since (mf-t50.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Thread {
+    /// `r1`, `r2`, ... within its review.
+    pub id: String,
+    /// open | addressed | resolved | dismissed
+    pub state: String,
+    /// The person who opened it (an agent's person when an agent did): who may resolve, dismiss
+    /// or reopen it, besides an owner.
+    pub opened_by: String,
+    pub opened_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Anchor>,
+    pub messages: Vec<Message>,
+}
+
+/// Where a thread points: lines `lines[0]..=lines[1]` (from 1) of `path` at `commit`, and those lines
+/// as they were, so a reader needn't look them up.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Anchor {
+    pub commit: String,
+    pub path: String,
+    pub lines: [u32; 2],
+    pub snippet: String,
+}
+
+/// One thing said or done on a thread.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Message {
+    /// open | reply | addressed | resolve | dismiss | reopen
+    pub kind: String,
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// For `addressed`: the commit that addresses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// The threads of the review whose ref is at `head`, by id.
+pub fn threads(repo: &Path, head: &str) -> Result<Vec<Thread>> {
+    if !has_path(repo, head, "threads") {
+        return Ok(vec![]);
+    }
+    let mut c = git(repo);
+    c.args(["ls-tree", "--name-only", &format!("{head}:threads")]);
+    let mut v = vec![];
+    for name in run(c)?.lines() {
+        let body = crate::git::read_blob(repo, &format!("{head}:threads/{name}"))?.unwrap_or_default();
+        v.push(serde_json::from_str::<Thread>(&body).with_context(|| format!("thread {name}"))?);
+    }
+    v.sort_by_key(|t| t.id.trim_start_matches('r').parse::<u64>().unwrap_or(0));
+    Ok(v)
+}
+
+/// The review a branch's threads live on: its open review, else its newest (closed) one.
+pub fn of_branch(repo: &Path, branch: &str) -> Result<Option<(u64, String, Doc)>> {
+    let all = list(repo)?;
+    let mine: Vec<_> = all.into_iter().filter(|(_, _, d)| d.branch.as_deref() == Some(branch)).collect();
+    Ok(match mine.iter().rposition(|(_, _, d)| d.closed.is_none()) {
+        Some(i) => Some(mine[i].clone()),
+        None => mine.last().cloned(),
+    })
+}
+
+/// What someone does on a branch's threads.
+pub enum Act {
+    /// Opens a thread, on lines of a file at `head` or (no anchor) on the whole branch.
+    Open { anchor: Option<(String, u32, u32)>, body: String },
+    Reply { id: String, body: String },
+    Addressed { id: String, commit: Option<String>, body: Option<String> },
+    Resolve { id: String, body: Option<String> },
+    Dismiss { id: String, body: String },
+    Reopen { id: String, body: Option<String> },
+}
+
+/// Who acts: `user` is the person (an agent's person); `owner` whether their role is owner.
+pub struct Who<'a> {
+    pub actor: &'a str,
+    pub user: &'a str,
+    pub on_behalf_of: Option<&'a str>,
+    pub owner: bool,
+}
+
+/// Does `act` on `branch` (at `head`), on its open review, opening one if it has none. Returns the
+/// thread as it now is. The caller holds the forge's write lock. Errors say what was refused and
+/// why, for the person to read.
+pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result<Thread> {
+    let all = list(repo)?;
+    let open = all.iter().rev().find(|(_, _, d)| d.closed.is_none() && d.branch.as_deref() == Some(branch)).cloned();
+    let at = crate::forge::now();
+    let (n, prev, doc) = match open {
+        Some((n, sha, d)) => (n, Some(sha), d),
+        None => (all.last().map_or(1, |(n, ..)| n + 1), None, Doc { branch: Some(branch.into()), commit: None, opened: at.clone(), closed: None, verdicts: vec![] }),
+    };
+    let mut ts = match &prev {
+        Some(p) => threads(repo, p)?,
+        None => vec![],
+    };
+    let msg = |kind: &str, body: Option<String>, commit: Option<String>| Message { kind: kind.into(), by: who.actor.into(), on_behalf_of: who.on_behalf_of.map(str::to_string), at: at.clone(), body, commit };
+    let may_settle = |t: &Thread| who.owner || t.opened_by == who.user;
+    let (thread, code, kind) = match act {
+        Act::Open { anchor, body } => {
+            let id = format!("r{}", ts.iter().filter_map(|t| t.id.trim_start_matches('r').parse::<u64>().ok()).max().unwrap_or(0) + 1);
+            let anchor = match anchor {
+                None => None,
+                Some((path, a, b)) => {
+                    let Some(text) = crate::git::read_blob(repo, &format!("{head}:{path}"))? else { bail!("{path} isn't in the branch's head commit {}", &head[..12]) };
+                    let lines: Vec<&str> = text.lines().collect();
+                    if a == 0 || b < a || b as usize > lines.len() {
+                        bail!("{path} has {} line(s): lines {a}-{b} aren't in it", lines.len());
+                    }
+                    Some(Anchor { commit: head.into(), path, lines: [a, b], snippet: lines[a as usize - 1..b as usize].join("\n") })
+                }
+            };
+            (Thread { id, state: "open".into(), opened_by: who.user.into(), opened_at: at.clone(), anchor, messages: vec![msg("open", Some(body), None)] }, Some(head.to_string()), "open")
+        }
+        Act::Reply { id, body } => {
+            let mut t = take(&mut ts, &id)?;
+            t.messages.push(msg("reply", Some(body), None));
+            (t, None, "reply")
+        }
+        Act::Addressed { id, commit, body } => {
+            let mut t = take(&mut ts, &id)?;
+            if t.state != "open" {
+                bail!("{id} is {}: only an open thread is addressed", t.state);
+            }
+            let commit = commit.unwrap_or_else(|| head.to_string());
+            t.state = "addressed".into();
+            t.messages.push(msg("addressed", body, Some(commit.clone())));
+            (t, Some(commit), "addressed")
+        }
+        Act::Resolve { id, body } => {
+            let mut t = take(&mut ts, &id)?;
+            if !may_settle(&t) {
+                bail!("{id} was opened by {}: only they or an owner resolve it (reply, or mark it addressed)", t.opened_by);
+            }
+            if matches!(t.state.as_str(), "resolved" | "dismissed") {
+                bail!("{id} is already {}", t.state);
+            }
+            t.state = "resolved".into();
+            t.messages.push(msg("resolve", body, None));
+            (t, None, "resolve")
+        }
+        Act::Dismiss { id, body } => {
+            let mut t = take(&mut ts, &id)?;
+            if !may_settle(&t) {
+                bail!("{id} was opened by {}: only they or an owner dismiss it", t.opened_by);
+            }
+            if matches!(t.state.as_str(), "resolved" | "dismissed") {
+                bail!("{id} is already {}", t.state);
+            }
+            t.state = "dismissed".into();
+            t.messages.push(msg("dismiss", Some(body), None));
+            (t, None, "dismiss")
+        }
+        Act::Reopen { id, body } => {
+            let mut t = take(&mut ts, &id)?;
+            if !may_settle(&t) {
+                bail!("{id} was opened by {}: only they or an owner reopen it", t.opened_by);
+            }
+            if t.state == "open" {
+                bail!("{id} is already open");
+            }
+            t.state = "open".into();
+            t.messages.push(msg("reopen", body, None));
+            (t, None, "reopen")
+        }
+    };
+    let text = format!("{kind} {}\n\n{}", thread.id, serde_json::to_string(thread.messages.last().unwrap())?);
+    let new = commit_with(repo, prev.as_deref(), code.as_deref(), &doc, Some(&thread), &text, who.actor, &at)?;
+    crate::git::update_ref(repo, &format!("{REVIEWS}{n}"), &new, prev.as_deref().unwrap_or(""), "mf review: thread")?;
+    Ok(thread)
+}
+
+fn take(ts: &mut Vec<Thread>, id: &str) -> Result<Thread> {
+    match ts.iter().position(|t| t.id == id) {
+        Some(i) => Ok(ts.remove(i)),
+        None => bail!("no thread {id} on the branch's open review (mf review threads lists them)"),
+    }
+}
+
 /// Every reviewed commit's requests and verdicts, in the order given (review by review, then each
 /// review's own order), from the review refs; none until the repo's notes have been copied there.
 pub fn by_commit(repo: &Path) -> Result<Option<std::collections::HashMap<String, Vec<Review>>>> {
@@ -134,12 +320,42 @@ pub fn for_commit(repo: &Path, sha: &str) -> Result<Option<Vec<Review>>> {
 /// A commit of the review `doc` after the event `msg`, on `prev`, with `code` (a commit the event
 /// is about, if the repo has it) as its second parent; dated `at`, by `actor`.
 fn commit(repo: &Path, prev: Option<&str>, code: Option<&str>, doc: &Doc, msg: &str, actor: &str, at: &str) -> Result<String> {
+    commit_with(repo, prev, code, doc, None, msg, actor, at)
+}
+
+/// As `commit`, with `thread` written to `threads/<id>.json`; every other thread is carried over
+/// from `prev` as it was (git shares the unchanged files between the two).
+#[allow(clippy::too_many_arguments)]
+fn commit_with(repo: &Path, prev: Option<&str>, code: Option<&str>, doc: &Doc, thread: Option<&Thread>, msg: &str, actor: &str, at: &str) -> Result<String> {
     let mut c = git(repo);
     c.args(["hash-object", "-w", "--stdin"]);
     let blob = with_stdin(c, serde_json::to_string_pretty(doc)?.as_bytes())?;
+    let mut entries: Vec<String> = match prev {
+        Some(p) if has_path(repo, p, "threads") => {
+            let mut c = git(repo);
+            c.args(["ls-tree", &format!("{p}:threads")]);
+            run(c)?.lines().map(str::to_string).collect()
+        }
+        _ => vec![],
+    };
+    if let Some(t) = thread {
+        let mut c = git(repo);
+        c.args(["hash-object", "-w", "--stdin"]);
+        let tb = with_stdin(c, serde_json::to_string_pretty(t)?.as_bytes())?;
+        let name = format!("{}.json", t.id);
+        entries.retain(|e| !e.ends_with(&format!("\t{name}")));
+        entries.push(format!("100644 blob {tb}\t{name}"));
+    }
+    let mut root = format!("100644 blob {blob}\t{FILE}\n");
+    if !entries.is_empty() {
+        let mut c = git(repo);
+        c.arg("mktree");
+        let tt = with_stdin(c, (entries.join("\n") + "\n").as_bytes())?;
+        root.push_str(&format!("040000 tree {tt}\tthreads\n"));
+    }
     let mut c = git(repo);
     c.arg("mktree");
-    let tree = with_stdin(c, format!("100644 blob {blob}\t{FILE}\n").as_bytes())?;
+    let tree = with_stdin(c, root.as_bytes())?;
     let code = code.filter(|s| has_commit(repo, s));
     // A review's first parent is always its previous event: a new review starts from a root commit
     // of its own, so `--first-parent` never walks into the code's history.
@@ -166,6 +382,10 @@ fn raw_commit(repo: &Path, tree: &str, parents: &[&str], msg: &str, actor: &str,
     c.env("GIT_AUTHOR_NAME", actor).env("GIT_AUTHOR_EMAIL", &email).env("GIT_AUTHOR_DATE", at);
     c.env("GIT_COMMITTER_NAME", "microforge").env("GIT_COMMITTER_EMAIL", "microforge@microforge").env("GIT_COMMITTER_DATE", at);
     run(c)
+}
+
+fn has_path(repo: &Path, commit: &str, path: &str) -> bool {
+    git(repo).args(["cat-file", "-e", &format!("{commit}:{path}")]).output().is_ok_and(|o| o.status.success())
 }
 
 fn has_commit(repo: &Path, sha: &str) -> bool {
@@ -404,6 +624,78 @@ mod tests {
         assert_eq!(migrate(&f.bare).unwrap(), 1);
         let d = list(&f.bare).unwrap().remove(0).2;
         assert_eq!((d.branch, d.commit.as_deref(), d.closed.as_deref(), d.verdicts), (None, Some(sha.as_str()), Some(sha.as_str()), vec![r]));
+    }
+
+    fn agent(user: &str) -> crate::config::Principal {
+        crate::config::Principal { user: user.into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    }
+
+    fn thread(f: &Fx, branch: &str, id: &str) -> Thread {
+        let v = f.forge.review_threads("r", branch, false).unwrap();
+        serde_json::from_value(v["threads"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn a_thread_on_file_lines_keeps_them_and_goes_open_addressed_resolved_by_its_rules() {
+        let f = fx();
+        f.git(&["checkout", "-q", "-B", "agent/t", "main"]);
+        std::fs::write(f.d.path().join("w/lib.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        let head = f.commit("agent/t", None, "x");
+        let (alex, dev1, dev2) = (f.owner.clone(), agent("dev1"), agent("dev2"));
+        let open = |p: &crate::config::Principal, path: Option<(&str, u32, u32)>, body: &str| f.forge.review_thread(p, "r", "agent/t", Act::Open { anchor: path.map(|(a, b, c)| (a.to_string(), b, c)), body: body.into() });
+        // On lines 2-3 of lib.rs at the head: the lines are kept with it.
+        open(&dev2, Some(("lib.rs", 2, 3)), "1. b and c belong together").unwrap();
+        let t = thread(&f, "agent/t", "r1");
+        assert_eq!((t.state.as_str(), t.opened_by.as_str()), ("open", "dev2"));
+        assert_eq!(t.anchor.as_ref().map(|a| (a.commit.as_str(), a.lines, a.snippet.as_str())), Some((head.as_str(), [2, 3], "fn b() {}\nfn c() {}")));
+        // Lines that aren't there, or a file that isn't, are refused, saying why.
+        assert!(format!("{:?}", open(&dev2, Some(("lib.rs", 3, 9)), "x").unwrap_err()).contains("has 3 line(s)"));
+        assert!(format!("{:?}", open(&dev2, Some(("nope.rs", 1, 1)), "x").unwrap_err()).contains("isn't in the branch's head"));
+        // The author replies and says it's addressed; that isn't resolving it for the reviewer.
+        f.forge.review_thread(&dev1, "r", "agent/t", Act::Reply { id: "r1".into(), body: "Merged them.".into() }).unwrap();
+        f.forge.review_thread(&dev1, "r", "agent/t", Act::Addressed { id: "r1".into(), commit: None, body: None }).unwrap();
+        assert_eq!(thread(&f, "agent/t", "r1").state, "addressed");
+        let no = f.forge.review_thread(&dev1, "r", "agent/t", Act::Resolve { id: "r1".into(), body: None }).unwrap_err();
+        assert!(format!("{no:?}").contains("only they or an owner resolve it"), "{no:?}");
+        // Its opener resolves it; an owner may reopen it, and dismiss it saying why.
+        f.forge.review_thread(&dev2, "r", "agent/t", Act::Resolve { id: "r1".into(), body: None }).unwrap();
+        assert_eq!(thread(&f, "agent/t", "r1").state, "resolved");
+        f.forge.review_thread(&alex, "r", "agent/t", Act::Reopen { id: "r1".into(), body: Some("Not quite.".into()) }).unwrap();
+        f.forge.review_thread(&alex, "r", "agent/t", Act::Dismiss { id: "r1".into(), body: "Fine as it is.".into() }).unwrap();
+        let t = thread(&f, "agent/t", "r1");
+        assert_eq!(t.state, "dismissed");
+        let kinds: Vec<&str> = t.messages.iter().map(|m| m.kind.as_str()).collect();
+        assert_eq!(kinds, ["open", "reply", "addressed", "resolve", "reopen", "dismiss"]);
+        // A thread on the whole branch; review show lists what is still to act on.
+        open(&alex, None, "Needs a changelog fragment.").unwrap();
+        let show = f.forge.review_show("r", "agent/t").unwrap();
+        let ids: Vec<&str> = show["threads"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["r2"], "{show}");
+        assert!(thread(&f, "agent/t", "r2").anchor.is_none());
+        // Every event is a commit on the review's ref; the thread opened on lib.rs keeps its commit.
+        let (_, at, _) = of_branch(&f.bare, "refs/heads/agent/t").unwrap().unwrap();
+        let mut c = git(&f.bare);
+        c.args(["rev-list", "--first-parent", "--count", &at]);
+        assert_eq!(run(c).unwrap(), "8", "the review's root and its seven events (refusals write nothing)");
+    }
+
+    #[test]
+    fn a_merged_branchs_threads_stay_with_its_closed_review_and_new_work_starts_a_new_one() {
+        let f = fx();
+        green(&f, "agent/m", "m");
+        f.forge.review_thread(&f.owner, "r", "agent/m", Act::Open { anchor: None, body: "Later: split this.".into() }).unwrap();
+        f.forge.merge(&f.owner, "r", "agent/m").unwrap();
+        // Still readable after the merge, from the closed review.
+        let v = f.forge.review_threads("r", "agent/m", false).unwrap();
+        assert!(v["closed"].is_string() && v["threads"][0]["id"] == "r1", "{v}");
+        // The name's next work is a new review: its threads start again at r1, and the old one
+        // can't be acted on through it.
+        f.commit("agent/m", Some("main"), "m2");
+        let e = f.forge.review_thread(&f.owner, "r", "agent/m", Act::Reply { id: "r1".into(), body: "x".into() }).unwrap_err();
+        assert!(format!("{e:?}").contains("no thread r1"), "{e:?}");
+        f.forge.review_thread(&f.owner, "r", "agent/m", Act::Open { anchor: None, body: "New point.".into() }).unwrap();
+        let v = f.forge.review_threads("r", "agent/m", false).unwrap();
+        assert_eq!((v["review"].as_u64(), v["threads"].as_array().unwrap().len()), (Some(2), 1), "{v}");
     }
 
     #[test]
