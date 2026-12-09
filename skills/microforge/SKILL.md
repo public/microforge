@@ -110,7 +110,8 @@ failure says what failed rather than `exit 1`.
   merge and why not (`--json` has `merged`).
 - `mf outcome <branch|bead> [--since <date>]`: the whole history for judging how a bead went,
   not just the gate's answer now: each head and CI run, every review request and verdict, queue
-  entries and drops, the merge, a red main that named it, and later reverts. It still works after
+  entries and drops, the merge, a red main that its merge broke (and the revert or fix that ended
+  it), and later reverts. It still works after
   the branch is deleted; with `--since` and no branch it lists every bead branch merged since then.
 - `mf queue`: every open branch and who it waits on; `--first` (on `mf merge --queue` and
   `mf ci run`) puts one at the front, audited, for a change that unblocks others ("no CI yet": a branch

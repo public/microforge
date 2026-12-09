@@ -187,8 +187,9 @@ enum Cmd {
     /// What the gate says about a branch.
     Status { branch: String },
     /// A branch's (or bead's) whole outcome history (mf-em5): every head and CI run, each review
-    /// request and verdict, queue entries and drops, the merge, a red main that named it, and any
-    /// later revert. Reads refs and mf.db, so it still answers after the branch is gone. With
+    /// request and verdict, queue entries and drops, the merge, a red main that its merge broke
+    /// (and the revert or fix), and any later revert. Reads refs and mf.db, so it still answers
+    /// after the branch is gone. With
     /// --since and no branch or bead: every bead branch merged since then.
     Outcome {
         /// A branch, or a bead id (every branch of it). Omit with --since for the batch.

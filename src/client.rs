@@ -1379,15 +1379,15 @@ fn outcome_text(v: &Value) -> String {
             let who = m["on_behalf_of"].as_str().map(|x| format!("{} for {x}", m["by"].as_str().unwrap_or("?"))).unwrap_or_else(|| m["by"].as_str().unwrap_or("?").to_string());
             out.push(format!("  merged {} into main at {} by {who}", &m["sha"].as_str().unwrap_or("")[..12.min(m["sha"].as_str().unwrap_or("").len())], m["at"].as_str().unwrap_or("?")));
         }
-        for f in b["main_failed"].as_array().into_iter().flatten() {
-            out.push(format!(
-                "  main failed at {}{} (run {} {}), naming this merge via {}",
-                f["at"].as_str().unwrap_or("?"),
-                f["sha"].as_str().map(|s| format!(" {}", &s[..12.min(s.len())])).unwrap_or_default(),
-                f["run"],
-                f["status"].as_str().unwrap_or("?"),
-                f["named"].as_str().unwrap_or("range")
-            ));
+        for f in b["main_broken_by"].as_array().into_iter().flatten() {
+            // The green run that ended the red streak says this merge broke main (mf-7ki): name
+            // the fix, so the branch's history reads as what happened, not just what failed.
+            let cut = |s: &Value| s.as_str().map(|s| s[..12.min(s.len())].to_string()).unwrap_or_else(|| "?".into());
+            let how = match f["how"].as_str() {
+                Some("revert") => "a revert",
+                _ => "a fix-forward",
+            };
+            out.push(format!("  broke main: merge {} (main red at {}, run {}), fixed by {} {}", cut(&f["sha"]), cut(&f["red"]), f["run"], how, cut(&f["fix"])));
         }
         for r in b["reverts"].as_array().into_iter().flatten() {
             out.push(format!("  reverted by {} at {}: {}", &r["sha"].as_str().unwrap_or("")[..12.min(r["sha"].as_str().unwrap_or("").len())], r["at"].as_str().unwrap_or("?"), r["subject"].as_str().unwrap_or("")));
@@ -1589,7 +1589,20 @@ pub fn repo_from_origin() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::server_of;
+    use super::{outcome_text, server_of};
+
+    #[test]
+    fn a_branchs_outcome_says_it_broke_main_and_what_fixed_it() {
+        let v = serde_json::json!({ "branches": [{
+            "ref": "refs/heads/agent/mf-7ki-a", "heads": [], "reviews": [], "queue": [], "merges": [], "reverts": [],
+            "main_broken_by": [{
+                "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "red": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "run": 20, "fix": "cccccccccccccccccccccccccccccccccccccccc", "how": "revert", "at": "2026-12-09T12:00:00Z",
+            }],
+        }] });
+        let text = outcome_text(&v);
+        assert!(text.contains("broke main: merge aaaaaaaaaaaa (main red at bbbbbbbbbbbb, run 20), fixed by a revert cccccccccccc"), "the outcome doesn't say it broke main: {text}");
+    }
 
     #[test]
     fn the_server_comes_from_an_mf_remote() {

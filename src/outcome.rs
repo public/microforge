@@ -11,8 +11,10 @@
 //! - `refs/notes/ci` keeps only a commit's latest run. A rerun of the same head replaces the
 //!   earlier run's verdict (its log file remains, but nothing ties that run to the commit).
 //! - a `main_failed` alert was only ever a message: mf.db's `main-red`/`main-green` meta holds the
-//!   current red streak, not every past one. The answer therefore includes the current alert when
-//!   it covers the merge, and says nothing about older ones.
+//!   current red streak, not every past one. What broke main is decided when main is green again,
+//!   by the revert that undid it or the fix that followed, and recorded from mf-7ki in the audit
+//!   log (`main_broken_by`): only the merge that record names is charged, and a red streak still
+//!   open has no culprit yet, so no merge in its range is.
 //! - merge-queue rows are pruned to the newest 50 finished entries. Drops are audited from mf-em5
 //!   on (`merge_queue_drop`); drops older than that audit line are not recoverable.
 
@@ -30,7 +32,7 @@ struct Hist {
     reviews: Vec<Value>,
     queue: Vec<Value>,
     merges: Vec<Value>,
-    main_failed: Vec<Value>,
+    broke_main: Vec<Value>,
     reverts: Vec<Value>,
 }
 
@@ -158,6 +160,15 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
                     }
                 }
             }
+            // The green run that ended a red streak named this branch's merge as the one that broke
+            // main (mf-7ki): the only merge in the window charged, and the fix it names.
+            "main_broken_by" => {
+                h.broke_main.push(json!({
+                    "sha": l["sha"], "red": l["red"], "run": l["run"], "fix": l["fix"],
+                    "how": l["how"], "range": l["range"], "suspects": l["suspects"],
+                    "unattributed": l["unattributed"], "at": l["at"], "seq": l["seq"],
+                }));
+            }
             "merge_queue_drop" => {
                 let why = l["why"].as_str().unwrap_or("");
                 let cand = l["candidate"].as_str();
@@ -230,31 +241,6 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
         }
         h.queue.sort_by(|a, b| at_key(a).cmp(&at_key(b)));
         h.merges.sort_by(|a, b| at_key(a).cmp(&at_key(b)).then(a["seq"].as_u64().cmp(&b["seq"].as_u64())));
-    }
-
-    // A main failure is only recorded as the current red streak. If this branch's merge is the red
-    // commit or lies between main's last green and it, the alert named it.
-    let main_failed = current_main_failure(forge, repo_name, &repo, main.as_deref())?;
-    if let Some(alert) = &main_failed {
-        for h in hists.values_mut() {
-            let mut named = false;
-            for m in &h.merges {
-                let Some(merge) = m["sha"].as_str() else { continue };
-                match merge_in_red(&repo, merge, alert, main.as_deref()) {
-                    Ok(Some(how)) => {
-                        let mut a = alert["alert"].clone();
-                        a["named"] = json!(how);
-                        a["merge"] = json!(merge);
-                        h.main_failed.push(a);
-                        named = true;
-                    }
-                    _ => {}
-                }
-            }
-            if named {
-                h.main_failed.sort_by(|a, b| at_key(a).cmp(&at_key(b)));
-            }
-        }
     }
 
     // A later main commit whose message reverts one of the branch's commits, or its merge.
@@ -342,7 +328,7 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
                 "reviews": h.reviews,
                 "queue": h.queue,
                 "merges": h.merges,
-                "main_failed": h.main_failed,
+                "main_broken_by": h.broke_main,
                 "reverts": h.reverts,
             })
         })
@@ -426,55 +412,6 @@ fn is_issue_id(s: &str) -> bool {
     crate::forge::issue_of(&format!("refs/heads/agent/{s}-x")).as_deref() == Some(s)
 }
 
-/// The current red main, if mf.db says one, with its run's failing jobs and the Beads issues filed
-/// for them.
-fn current_main_failure(forge: &Forge, repo_name: &str, repo: &Path, main: Option<&str>) -> Result<Option<Value>> {
-    let Ok(c) = crate::store::open(&forge.root.dir) else { return Ok(None) };
-    let Some(red) = crate::store::meta_get(&c, &format!("main-red:{repo_name}"))? else { return Ok(None) };
-    let green = crate::store::meta_get(&c, &format!("main-green:{repo_name}"))?;
-    let note = forge.ci_note(repo, &red)?;
-    let mut failed = vec![];
-    if let Some(n) = &note {
-        for j in n.jobs.iter().filter(|j| matches!(j.status.as_str(), "fail" | "error")) {
-            let key = format!("ci:{}", j.job);
-            let filed = crate::store::main_failure(&c, repo_name, &key).ok().flatten();
-            failed.push(json!({
-                "job": j.job, "status": j.status, "summary": j.summary,
-                "issue": filed.as_ref().map(|(id, _)| id), "issue_state": filed.as_ref().map(|(_, st)| st),
-            }));
-        }
-    }
-    Ok(Some(json!({
-        "red": red, "green": green, "main": main,
-        "alert": {
-            "kind": "main_failed", "sha": red, "run": note.as_ref().map(|n| n.run),
-            "status": note.as_ref().map(|n| n.status.clone()), "at": note.as_ref().map(|n| n.started.clone()),
-            "summary": note.as_ref().and_then(|n| n.summary.clone()),
-            "jobs": failed, "last_green": green,
-        },
-    })))
-}
-
-/// How a merge lies in the current red streak: `merge` when the red commit is the merge itself,
-/// `range` when it is later on main but after main was last green.
-fn merge_in_red(repo: &Path, merge: &str, alert: &Value, main: Option<&str>) -> Result<Option<&'static str>> {
-    let Some(red) = alert["red"].as_str() else { return Ok(None) };
-    let Some(main_head) = main else { return Ok(None) };
-    if merge == red {
-        return Ok(Some("merge"));
-    }
-    // With no last green, wake's range was just the red commit itself: no older merge is named.
-    let Some(green) = alert["green"].as_str() else { return Ok(None) };
-    if !git::is_ancestor(repo, merge, red)? || !git::is_ancestor(repo, red, main_head)? {
-        return Ok(None);
-    }
-    // Already inside an earlier green streak: this merge was on main when main last passed.
-    if git::is_ancestor(repo, merge, green)? || green == merge {
-        return Ok(None);
-    }
-    Ok(Some("range"))
-}
-
 struct MainCommit {
     sha: String,
     at: Option<String>,
@@ -516,7 +453,7 @@ fn commits_between(repo: &Path, base: &str, head: &str) -> Result<Vec<String>> {
 }
 
 /// The commits a message says it reverts: git's own `This reverts commit <sha>.` line.
-fn revert_targets(message: &str) -> Vec<String> {
+pub(crate) fn revert_targets(message: &str) -> Vec<String> {
     message
         .lines()
         .filter_map(|l| {
@@ -665,15 +602,14 @@ mod tests {
     }
 
     #[test]
-    fn a_later_main_commit_that_says_it_reverts_the_merge_is_in_the_outcome_and_main_failed_names_it() {
+    fn a_later_main_commit_that_says_it_reverts_the_merge_is_in_the_outcome() {
         let f = fx();
-        let base = f.git(&["rev-parse", "main"]);
         let h = f.commit("agent/mf-em5-r", Some("main"), "r");
         f.note_on(&h, "refs/heads/agent/mf-em5-r", "pass", 4, "2026-12-09T10:00:00Z");
         f.forge.merge(&f.owner, "r", "agent/mf-em5-r").unwrap();
         delete_branch(&f, "agent/mf-em5-r");
 
-        // A later main commit reverts the merge; its own run failed, so main is red since before it.
+        // A later main commit reverts the merge.
         f.git(&["checkout", "-q", "main"]);
         f.git(&["reset", "-q", "--hard", &h]);
         let w = f.d.path().join("w");
@@ -682,21 +618,14 @@ mod tests {
         f.git(&["commit", "-q", "-m", "Revert the change", "-m", &format!("This reverts commit {h}.")]);
         let red = f.git(&["rev-parse", "HEAD"]);
         f.git(&["--git-dir", f.bare.to_str().unwrap(), "fetch", "-q", "-f", w.to_str().unwrap(), "main:refs/heads/main"]);
-        f.note_on(&red, crate::forge::MAIN, "fail", 20, "2026-12-09T11:00:00Z");
-        let c = crate::store::open(&f.forge.root.dir).unwrap();
-        crate::store::meta_set(&c, "main-red:r", Some(&red)).unwrap();
-        crate::store::meta_set(&c, "main-green:r", Some(&base)).unwrap();
-        drop(c);
 
         let o = f.forge.outcome("r", Some("agent/mf-em5-r"), None).unwrap();
         let x = branch(&o, "refs/heads/agent/mf-em5-r");
         let rv = x["reverts"].as_array().unwrap();
         assert_eq!(rv.len(), 1, "{o}");
         assert_eq!((rv[0]["sha"].as_str(), rv[0]["reverts"].as_str()), (Some(red.as_str()), Some(h.as_str())), "{o}");
-        assert_eq!(x["main_failed"].as_array().unwrap().len(), 1, "{o}");
-        assert_eq!(x["main_failed"][0]["sha"], red);
-        assert_eq!(x["main_failed"][0]["named"], "range");
-        assert_eq!(x["main_failed"][0]["jobs"][0]["job"], "ci/test");
+        // A red main is decided when it is green again (mf-7ki): one still open charges no merge.
+        assert!(x["main_broken_by"].as_array().unwrap().is_empty(), "{o}");
     }
 
     #[test]
