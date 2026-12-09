@@ -132,7 +132,7 @@ sampler=$!
   exit "$c"
 } 2>&1 | tee "$joblog" | { curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || { say "log stream broke; the rest of the log goes after the job"; cat >/dev/null; }; }
 code=${PIPESTATUS[0]}
-# What mf hasn't got of the log, then the status: each tried for a while if the link is down.
+# What mf hasn't got of the log: tried for a while if the link is down.
 for i in $(seq 30); do
   have=$(curl -sSf --noproxy '*' "$u/logsize" 2>/dev/null) || { sleep 2; relink; continue; }
   total=$(wc -c < "$joblog")
@@ -146,9 +146,13 @@ rm -f "$joblog" "$peakf"
 # CACHEDIR.TAG, as cargo's target/ has.
 rm -rf "$dir/.cargo" "$dir/.tmp"
 find "$dir" -name CACHEDIR.TAG -type f 2>/dev/null | while read -r t; do rm -rf "${t%/*}"; done
-for i in $(seq 30); do
-  curl -sSf --noproxy '*' --data "$code" "$u/exit" >/dev/null && break
-  sleep 2
+# The status, which is the one thing mf can't work out for itself: a few more tries, a second or
+# so apart at first, each post bounded by --max-time, because mf stops waiting for a status 5 s
+# after the box's end (mf-j9m): a refused post, an answer that never comes or a link cut under it
+# (mf-5nu) must not lose it.
+for i in $(seq 6); do
+  curl -sSf --max-time 5 --noproxy '*' --data "$code" "$u/exit" >/dev/null && break
+  sleep "$i"
   relink
 done
 exit "$code"
@@ -660,15 +664,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// A run id no other test's box answers to. mf files a box's end under the run ids its message
+    /// names, in one map for the whole test process, and each job looks for its own: two mocks
+    /// naming their boxes alike let one test's box end reach another test's job (mf-j9m, run 2662).
+    fn test_run_id() -> String {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!("run_01testchild{}", N.fetch_add(1, Ordering::SeqCst))
+    }
+
     /// A stand-in gateway: `spawn` runs the bootstrap here as a process,
     /// `connect` answers with the feed's loopback address, and `await_message`
-    /// reports the child's end once its process has exited.
-    fn mock_gateway(feed_port: u16, dir: std::path::PathBuf, post_status: bool) -> (String, Arc<AtomicBool>) {
-        mock_gateway_with(feed_port, dir, post_status, false)
+    /// reports the child's end once its process has exited and its status is in.
+    fn mock_gateway(feed: &Feed, dir: std::path::PathBuf, post_status: bool) -> (String, Arc<AtomicBool>) {
+        mock_gateway_with(feed, dir, post_status, false)
     }
 
     /// `break_stream`: the link drops as the job streams its log (mf-5nu), so the first upload fails.
-    fn mock_gateway_with(feed_port: u16, dir: std::path::PathBuf, post_status: bool, break_stream: bool) -> (String, Arc<AtomicBool>) {
+    /// A box dir with a `.post-url` script sends the exit post where that says (a test's refused or
+    /// unanswered first post).
+    fn mock_gateway_with(feed: &Feed, dir: std::path::PathBuf, post_status: bool, break_stream: bool) -> (String, Arc<AtomicBool>) {
+        let (feed_port, slots) = (feed.port, feed.slots.clone());
+        let run = test_run_id();
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
         let done = Arc::new(AtomicBool::new(false));
@@ -689,7 +705,14 @@ mod tests {
                         args[4] = dir.display().to_string();
                         let mut boot = BOOT.to_string();
                         if !post_status {
-                            boot = boot.replace("curl -sSf --noproxy '*' --data \"$code\" \"$u/exit\" >/dev/null", "true");
+                            let silent = boot.replace("curl -sSf --max-time 5 --noproxy '*' --data \"$code\" \"$u/exit\" >/dev/null", "true");
+                            assert_ne!(silent, boot, "the status post is what this test takes out");
+                            boot = silent;
+                        }
+                        if dir.join(".post-url").exists() {
+                            let routed = boot.replace("\"$u/exit\"", "\"$(bash \"$dir/.post-url\" \"$u\")\"");
+                            assert_ne!(routed, boot, "the exit post's URL is where a .post-url test routes it");
+                            boot = routed;
                         }
                         if break_stream {
                             let broken = boot.replace("{ curl -sS --noproxy '*' -H 'Expect:' -T - \"$u/log\" >/dev/null ||", "{ false ||");
@@ -705,7 +728,7 @@ mod tests {
                             child.wait().unwrap();
                             d.store(true, Ordering::SeqCst);
                         });
-                        "started run_01testchild".to_string()
+                        format!("started {run}")
                     }
                     "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
                     "expose" => {
@@ -714,7 +737,14 @@ mod tests {
                     }
                     "await_message" => {
                         std::thread::sleep(Duration::from_millis(300));
-                        if d.load(Ordering::SeqCst) { r#"{"kind":"run_finished","run":"run_01testchild","status":"failed","cause":"oom"}"#.into() } else { "no message".into() }
+                        // wicket reports a box's end when its program exits, and the bootstrap
+                        // posts its status before exiting; mf waits only 5 s for the status after
+                        // the end (mf-j9m). Reporting the end before the post has reached the feed
+                        // is a race between two threads that a box which does post its status
+                        // can't have, so this mock doesn't either; a box that never posts one is
+                        // over when its process is.
+                        let posted = !post_status || slots.lock().unwrap().values().any(|s| s.exit.is_some());
+                        if d.load(Ordering::SeqCst) && posted { format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"oom"}}"#) } else { "no message".into() }
                     }
                     other => panic!("unexpected tool {other}"),
                 };
@@ -988,7 +1018,7 @@ mod tests {
         let feed = Feed::start(0).unwrap();
         let boxdir = job_dir(script);
         let childdir = tempfile::tempdir().unwrap();
-        let (gw, _) = mock_gateway_with(feed.port, childdir.path().to_path_buf(), post_status, break_stream);
+        let (gw, _) = mock_gateway_with(&feed, childdir.path().to_path_buf(), post_status, break_stream);
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
@@ -1025,7 +1055,7 @@ mod tests {
         let feed = Feed::start(0).unwrap();
         let boxdir = job_dir("mkdir -p target/debug \"$MF_BOX/.cargo/registry\" \"$MF_BOX/.tmp\"; touch target/CACHEDIR.TAG target/debug/big; exit 1");
         let childdir = tempfile::tempdir().unwrap();
-        let (gw, _) = mock_gateway(feed.port, childdir.path().to_path_buf(), true);
+        let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
@@ -1056,6 +1086,52 @@ mod tests {
     fn a_passing_job_exits_zero() {
         let (ended, _) = go("true", true);
         assert_eq!(ended, Ended::Exited(0));
+    }
+
+    /// A link that takes a connection and never answers it, as a half-open one does: the other
+    /// end is gone, but nothing closes the socket.
+    fn unanswered() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut open: Vec<std::net::TcpStream> = vec![];
+            for s in l.incoming() {
+                match s {
+                    Ok(s) => open.push(s), // held open, unanswered
+                    Err(_) => return,
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn an_exit_post_that_fails_the_first_time_is_tried_again_and_the_status_arrives() {
+        // mf-j9m: under load a job's status was lost and the job read as a box failure. The first
+        // post here goes into a half-open link, which never answers it: without a bound on each try
+        // the box sat there until mf stopped waiting for it.
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("true");
+        let childdir = tempfile::tempdir().unwrap();
+        // The first exit post goes to the unanswered link, later ones where they should go; each
+        // is counted, so a test that never lost one can't pass for the wrong reason.
+        std::fs::write(
+            childdir.path().join(".post-url"),
+            format!(
+                "#!/bin/bash\n# $1 is the job feed: the first post is the one lost to the half-open link.\necho post >> \"$MF_BOX/posts\"\nif [ -e \"$MF_BOX/.posted-once\" ]; then echo \"$1/exit\"; else : > \"$MF_BOX/.posted-once\"; echo \"http://127.0.0.1:{}/exit\"; fi\n",
+                unanswered()
+            ),
+        )
+        .unwrap();
+        let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
+        let logdir = tempfile::tempdir().unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(20), None, None).unwrap();
+        assert_eq!(ended, Ended::Exited(0), "the status arrived on the post after the one that went unanswered");
+        let posts = std::fs::read_to_string(childdir.path().join("posts")).unwrap_or_default();
+        assert!(posts.lines().count() >= 2, "the first post failed and another was made: {posts:?}");
     }
 
     #[test]
@@ -1131,14 +1207,18 @@ mod tests {
         assert_eq!(first_run_id("no id"), None);
     }
     /// A gateway whose children never run: `spawn` answers with a run id (and
-    /// `first_spawn` for the first one), `await_message` with `message(run)` or nothing.
-    fn idle_gateway(first_spawn: Option<&'static str>, message: fn(&str) -> Option<String>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    /// `first_spawn` for the first one), `await_message` with `message(i, run)` for the i'th and
+    /// latest spawn or nothing. Its run ids are its own, as a test's box end must not reach
+    /// another test's job (mf-j9m).
+    fn idle_gateway(first_spawn: Option<&'static str>, message: fn(usize, &str) -> Option<String>) -> (String, Arc<std::sync::atomic::AtomicUsize>, String) {
+        let run = test_run_id();
+        let base = run.clone();
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
         let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let n = spawns.clone();
         std::thread::spawn(move || {
-            let mut last = String::new();
+            let mut last = (0, String::new());
             for mut req in server.incoming_requests() {
                 let mut body = String::new();
                 std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
@@ -1146,15 +1226,15 @@ mod tests {
                 let (err, text) = match v["params"]["name"].as_str().unwrap() {
                     "spawn" => {
                         let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        last = format!("run_01idle{i}");
+                        last = (i, format!("{run}i{i}"));
                         match (i, first_spawn) {
                             (0, Some(t)) => (true, t.to_string()),
-                            _ => (false, format!("started {last}")),
+                            _ => (false, format!("started {}", last.1)),
                         }
                     }
                     "await_message" => {
                         std::thread::sleep(Duration::from_millis(100));
-                        (false, message(&last).unwrap_or_else(|| "no message".into()))
+                        (false, message(last.0, &last.1).unwrap_or_else(|| "no message".into()))
                     }
                     other => panic!("unexpected tool {other}"),
                 };
@@ -1162,7 +1242,7 @@ mod tests {
                 req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
             }
         });
-        (gw, spawns)
+        (gw, spawns, base)
     }
 
     fn go_idle(gw: String, start_timeout: Duration, timeout: Duration) -> (Ended, String, Duration) {
@@ -1179,10 +1259,10 @@ mod tests {
 
     #[test]
     fn a_box_that_never_fetches_ends_the_job_at_the_start_deadline() {
-        let (gw, _) = idle_gateway(None, |_| None);
+        let (gw, _, run) = idle_gateway(None, |_, _| None);
         let (ended, _, took) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         match ended {
-            Ended::Box(why) => assert!(why.contains("never fetched its payload") && why.contains("run_01idle0"), "{why}"),
+            Ended::Box(why) => assert!(why.contains("never fetched its payload") && why.contains(&format!("{run}i0")), "{why}"),
             other => panic!("{other:?}"),
         }
         assert!(took < Duration::from_secs(10), "waited {took:?}, not the start deadline");
@@ -1214,7 +1294,7 @@ mod tests {
         let feed = Feed::start(0).unwrap();
         let boxdir = job_dir("sleep 4; exit 0");
         let childdir = tempfile::tempdir().unwrap();
-        let (gw, _) = mock_gateway(feed.port, childdir.path().to_path_buf(), true);
+        let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         // A size of its own: the room queue is shared by tests running at once.
@@ -1241,8 +1321,8 @@ mod tests {
     #[test]
     fn no_room_on_the_node_asks_again_instead_of_failing() {
         // The first box's run ends at once for want of room; the second is refused at spawn; the third starts (and never fetches).
-        let (gw, spawns) = idle_gateway(None, |run| {
-            (run == "run_01idle0").then(|| format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#))
+        let (gw, spawns, _) = idle_gateway(None, |i, run| {
+            (i == 0).then(|| format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#))
         });
         let (ended, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node for the job's box yet"), "{log}");
@@ -1252,13 +1332,13 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        let (gw, spawns) = idle_gateway(Some("no room on this node for the box: memory: its limit is 8192 MiB"), |_| None);
+        let (gw, spawns, _) = idle_gateway(Some("no room on this node for the box: memory: its limit is 8192 MiB"), |_, _| None);
         let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node"), "{log}");
         assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a refusal at spawn is asked again too");
 
         // All of this box's child slots taken: asked again too, as one frees when a child ends.
-        let (gw, spawns) = idle_gateway(Some("not started: this box may start at most 4 boxes (theirs included), and has used 4"), |_| None);
+        let (gw, spawns, _) = idle_gateway(Some("not started: this box may start at most 4 boxes (theirs included), and has used 4"), |_, _| None);
         let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node"), "{log}");
         assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a full set of child slots is asked again");
@@ -1267,8 +1347,8 @@ mod tests {
     #[test]
     fn no_room_is_seen_however_long_the_end_message() {
         // As wicket sends it: the cause after a long "from" block.
-        let (gw, spawns) = idle_gateway(None, |run| {
-            (run == "run_01idle0").then(|| {
+        let (gw, spawns, _) = idle_gateway(None, |i, run| {
+            (i == 0).then(|| {
                 let pad = "x".repeat(900);
                 format!(r#"{{"message_id":"m-1","kind":"run_finished","from":{{"agent":"mf-ci-ci-rust","run":"{run}","pad":"{pad}"}},"status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#)
             })
@@ -1289,7 +1369,7 @@ mod tests {
     fn no_room_takes_none_of_the_jobs_time_and_too_long_a_wait_is_not_run_not_a_failure() {
         // mf-1t0: a 1 s job whose node never has room keeps asking (its time starts with its box),
         // and past the room wait (10 s in tests; 2 s was too short for a busy CI box, run 2308) it ends as an error, never as the job failing.
-        let (gw, spawns) = idle_gateway(None, |run| {
+        let (gw, spawns, _) = idle_gateway(None, |_, run| {
             Some(format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"no room on this node for the box"}}"#))
         });
         let feed = Feed::start(0).unwrap();
