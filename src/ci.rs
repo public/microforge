@@ -489,6 +489,14 @@ pub fn box_started_now() {
     });
 }
 
+/// As `box_started_now` for job `job` of `repo`'s run `run`: tests that have no CI worker.
+#[cfg(test)]
+pub fn box_started_for_test(repo: &str, run: u64, job: &str) {
+    CURRENT_JOB.with(|c| *c.borrow_mut() = Some((repo.into(), run, job.into())));
+    box_started_now();
+    CURRENT_JOB.with(|c| *c.borrow_mut() = None);
+}
+
 /// When a running run's first box started running, if one has.
 pub fn running_since(repo: &str, run: u64) -> Option<String> {
     BOX_STARTED.lock().unwrap().iter().filter(|(r, n, _, _)| r == repo && *n == run).map(|(_, _, _, at)| at.clone()).min()

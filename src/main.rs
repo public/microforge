@@ -33,6 +33,8 @@ mod policy;
 mod web;
 mod token_api;
 mod workflow;
+#[cfg(test)]
+mod testfx;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};

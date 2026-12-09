@@ -603,6 +603,79 @@ mod tests {
         assert!(msg.contains("2 commits"), "{msg}");
     }
 
+    use crate::testfx::fx;
+
+    /// The queue's helpers on the shared fixture.
+    trait Queue {
+        fn queue(&self, branch: &str);
+        fn entry(&self, branch: &str) -> Entry;
+        fn spooled(&self, sha: &str) -> i64;
+    }
+
+    impl Queue for crate::testfx::Fx {
+        fn queue(&self, branch: &str) {
+            add(&self.forge, &self.owner, "r", &[branch.to_string()]).unwrap();
+        }
+        fn entry(&self, branch: &str) -> Entry {
+            load(&self.forge).unwrap().into_iter().filter(|e| e.git_ref == format!("refs/heads/{branch}")).max_by_key(|e| e.id).unwrap()
+        }
+        fn spooled(&self, sha: &str) -> i64 {
+            db(&self.forge).unwrap().query_row("SELECT COUNT(*) FROM spool WHERE sha = ?1 AND pushed_by = 'mf-queue'", [sha], |r| r.get(0)).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_candidate_waiting_for_a_worker_is_spooled_once() {
+        // 2026-12-06: the queue spooled its candidate again on every step; 459 copies piled up.
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        for _ in 0..5 {
+            step(&f.forge).unwrap();
+        }
+        let e = f.entry("agent/b");
+        assert_eq!((e.state.as_str(), e.sha.as_deref()), ("rebased", Some(head.as_str())), "a branch one commit on main is its own candidate: {e:?}");
+        assert_eq!(f.spooled(&head), 1);
+    }
+
+    #[test]
+    fn a_requeued_branch_runs_its_candidate_again_and_a_new_failure_drops_it_naming_the_run() {
+        // mf-hss: a failure from before the entry was queued (an infrastructure fault, say) is no
+        // verdict on it. One after it is, and the drop names the run, its failing job and the log.
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.note(&head, "fail", 7, "2020-01-01T00:00:00Z");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "rebased", "dropped on the run from before it was queued: {e:?}");
+        assert_eq!(f.spooled(&head), 1, "its candidate runs again");
+        f.note(&head, "fail", 8, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "dropped");
+        assert!(e.why.contains("run 8") && e.why.contains("ci/test fail: step 3 (tests) failed: exit 101") && e.why.contains("mf ci log 8"), "{}", e.why);
+    }
+
+    #[test]
+    fn a_queued_branchs_row_shows_its_candidates_run_not_its_own() {
+        // Alex, 2026-12-06: rows that looked finished sat in the queue for minutes; the queue waits on
+        // its candidate's run, so the row shows that one.
+        let f = fx();
+        f.commit("agent/b", Some("main"), "b1");
+        let head = f.commit("agent/b", None, "b2");
+        f.note(&head, "pass", 1, "2020-01-01T00:00:00Z");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/b").sha.unwrap();
+        assert_ne!(cand, head, "two commits are squashed into a candidate");
+        f.note(&cand, "running", 2, "2999-01-01T00:00:00Z");
+        let q = f.forge.queue(Some("r")).unwrap();
+        let row = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/b").unwrap();
+        assert_eq!((row["candidate"].as_str(), row["ci"].as_str()), (Some(cand.as_str()), Some("running")), "{row}");
+    }
+
     #[test]
     fn first_goes_behind_the_entry_in_ci_and_ahead_of_the_rest() {
         let d = tempfile::tempdir().unwrap();

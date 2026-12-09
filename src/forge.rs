@@ -1383,6 +1383,35 @@ fn gate_reasons(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_queue_says_since_when_a_branch_waits_and_runs_and_how_long_its_runs_usually_take() {
+        // Alex, 2026-12-06: waiting and running shown apart, never as one total, with estimates.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/w", Some("main"), "w");
+        let row = |f: &crate::testfx::Fx| f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/w").cloned().unwrap();
+        // Waiting: since it was spooled, with no run started.
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/w".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
+        let b = row(&f);
+        assert_eq!(b["waiting_on"], "ci", "{b}");
+        assert!(b["queued_at"].as_str().is_some_and(|t| t.contains('T')) && b["ci_started"].is_null() && b["ci_running_since"].is_null(), "{b}");
+        // Running: since its run started, and since its first box did (after waiting for room).
+        f.note(&sha, "running", 41, "2026-12-06T10:00:00Z");
+        assert!(row(&f)["ci_running_since"].is_null(), "no box has started yet");
+        crate::ci::box_started_for_test("r", 41, "ci/test");
+        let b = row(&f);
+        assert_eq!((b["ci"].as_str(), b["ci_started"].as_str()), (Some("running"), Some("2026-12-06T10:00:00Z")), "{b}");
+        assert!(b["ci_running_since"].as_str().is_some_and(|t| t.contains('T')), "{b}");
+        // Three passed runs make a typical wait and run, each a median of its own, for branch runs.
+        assert!(b["ci_typical_run_s"].is_null(), "{b}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        for (w, r, at) in [(10, 100, 1), (900, 300, 2), (30, 200, 3)] {
+            crate::store::run_time_add(&c, "r", crate::store::RUN_BRANCH, w, r, at).unwrap();
+        }
+        let b = row(&f);
+        assert_eq!((b["ci_typical_wait_s"].as_u64(), b["ci_typical_run_s"].as_u64()), (Some(30), Some(200)), "{b}");
+    }
+
     use super::*;
 
     fn r(actor: &str, role: Role, verdict: &str) -> Review {
