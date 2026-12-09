@@ -163,6 +163,34 @@ fn json(o: &Output) -> serde_json::Value {
     serde_json::from_slice(&o.stdout).unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&o.stdout)))
 }
 
+/// A text another process writes in pieces, read again until it holds all of `want` (or the
+/// generous deadline passes, so a wrong guess fails with what did arrive). The notify command
+/// appends its event line, then the message it was given: a read between the two holds half a
+/// message, so what a check then reads has to be all of what it asks for (run 2853, mf-egf).
+fn wait_for_text(want: &[&str], mut read: impl FnMut() -> String) -> String {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let got = read();
+        if want.iter().all(|w| got.contains(w)) || Instant::now() > deadline {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_notify_message_is_read_once_all_of_it_is_written() {
+    // The first sight of the inbox is its event line alone, as run 2853's read was: the wait has to
+    // look again until the message on stdin is there too, not stop at the line naming the event.
+    let mut reads = 0;
+    let got = wait_for_text(&["[ci_failed mf-12]", "which is up for review"], || {
+        reads += 1;
+        if reads == 1 { "[ci_failed mf-12]\n".to_string() } else { "[ci_failed mf-12]\nCI fail on n/agent/mf-12-notify (run 7, step 3 failed), which is up for review\n".to_string() }
+    });
+    assert_eq!(reads, 2, "the first read held the event line only, and it was read: {got}");
+    assert!(got.contains("[ci_failed mf-12]") && got.contains("which is up for review"), "{got}");
+}
+
 #[test]
 fn the_gate_holds_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3527,24 +3555,17 @@ fn notifies_on_review_request_and_stale_requests() {
     let agent = token(&root, "alex", "agent");
     let s = start(&root);
     let inbox = tmp.path().join("inbox");
+    // The command appends its event line, and the message it was given on stdin two seconds later:
+    // that is the half-written inbox run 2853 read, so what waits on it has to look past the line.
     std::fs::write(
         root.join("notify.toml"),
         format!(
-            "command = [\"sh\", \"-c\", \"{{ echo \\\"[$MF_EVENT $MF_ISSUE]\\\"; cat; echo; }} >> {}\"]\n",
+            "command = [\"sh\", \"-c\", \"{{ echo \\\"[$MF_EVENT $MF_ISSUE]\\\"; [ \\\"$MF_EVENT\\\" = ci_failed ] && sleep 2; cat; echo; }} >> {}\"]\n",
             inbox.display()
         ),
     )
     .unwrap();
-    let read_inbox = |want: &str| -> String {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            let got = std::fs::read_to_string(&inbox).unwrap_or_default();
-            if got.contains(want) || Instant::now() > deadline {
-                return got;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    };
+    let read_inbox = |want: &[&str]| -> String { wait_for_text(want, || std::fs::read_to_string(&inbox).unwrap_or_default()) };
 
     ok(&mf(&s, &owner, &["repo", "create", "n"]));
     let work = tmp.path().join("work");
@@ -3561,7 +3582,7 @@ fn notifies_on_review_request_and_stale_requests() {
     assert!(!inbox.exists(), "nothing needs the owner yet, so nothing is sent");
 
     ok(&mf(&s, &agent, &["-R", "n", "review", "request", b]));
-    let got = read_inbox("Review requested");
+    let got = read_inbox(&["[review_requested mf-12]", "Review requested: n/agent/mf-12-notify (mf-12)"]);
     assert!(got.contains("[review_requested mf-12]") && got.contains("Review requested: n/agent/mf-12-notify (mf-12)"), "{got}");
 
     // Breaking CI on a branch that is up for review tells the owner.
@@ -3569,7 +3590,7 @@ fn notifies_on_review_request_and_stale_requests() {
     ok(&git(&work, &["commit", "-q", "-am", "break"]));
     ok(&git(&work, &["push", "-q", "origin", b]));
     refused(&mf(&s, &agent, &["-R", "n", "ci", "wait", b, "--timeout", "60"]), "red CI");
-    let got = read_inbox("ci_failed");
+    let got = read_inbox(&["[ci_failed mf-12]", "which is up for review"]);
     assert!(got.contains("[ci_failed mf-12]") && got.contains("which is up for review"), "{got}");
 }
 
