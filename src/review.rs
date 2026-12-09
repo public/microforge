@@ -12,9 +12,10 @@
 //!
 //! Only the server writes these refs, under its write lock; the push hook refuses `refs/mf/*`.
 //!
-//! This stage (mf-t50.1) keeps them alongside `refs/notes/review`: every verdict and review request
-//! is written to both, and `migrate` copies the notes once. Readers still read the notes until
-//! mf-t50.2 shows the two agree.
+//! They sit alongside `refs/notes/review` for now: every verdict and review request is written to
+//! both, and `migrate` copied the notes once (mf-t50.1). Since mf-t50.2 readers read the review
+//! refs, falling back to the notes in a repo not yet migrated; the notes stop being written once
+//! this has run for a while.
 
 use crate::forge::{Forge, MAIN, Review};
 use anyhow::{Context, Result, bail};
@@ -24,8 +25,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const REVIEWS: &str = "refs/mf/reviews/";
-/// Set when a repo's `refs/notes/review` has been copied into review refs: its value is the notes
-/// commit copied (or main, when the repo had none), and its presence means "never again".
+/// Set when a repo's `refs/notes/review` has been copied into review refs (a commit saying how
+/// many), and its presence means "never again". A new repo is made with it.
 pub const MIGRATED: &str = "refs/mf/reviews-migrated";
 const FILE: &str = "review.json";
 
@@ -108,6 +109,26 @@ pub fn list(repo: &Path) -> Result<Vec<(u64, String, Doc)>> {
     }
     v.sort_by_key(|(n, ..)| *n);
     Ok(v)
+}
+
+/// Every reviewed commit's requests and verdicts, in the order given (review by review, then each
+/// review's own order), from the review refs; none until the repo's notes have been copied there.
+pub fn by_commit(repo: &Path) -> Result<Option<std::collections::HashMap<String, Vec<Review>>>> {
+    if crate::git::resolve(repo, MIGRATED)?.is_none() {
+        return Ok(None);
+    }
+    let mut m: std::collections::HashMap<String, Vec<Review>> = Default::default();
+    for (_, _, d) in list(repo)? {
+        for r in d.verdicts {
+            m.entry(r.sha.clone()).or_default().push(r);
+        }
+    }
+    Ok(Some(m))
+}
+
+/// One commit's requests and verdicts from the review refs, as `by_commit`.
+pub fn for_commit(repo: &Path, sha: &str) -> Result<Option<Vec<Review>>> {
+    Ok(by_commit(repo)?.map(|mut m| m.remove(sha).unwrap_or_default()))
 }
 
 /// A commit of the review `doc` after the event `msg`, on `prev`, with `code` (a commit the event
@@ -264,14 +285,11 @@ pub fn migrate(repo: &Path) -> Result<usize> {
         }
     }
     let n = tx.lines().count();
-    let mark = match crate::git::resolve(repo, crate::forge::REVIEW_NOTES)? {
-        Some(s) => s,
-        None => match &main {
-            Some(m) => m.clone(),
-            // An empty repo: nothing to point the marker at yet; it is migrated when it has a main.
-            None => return Ok(0),
-        },
-    };
+    // The marker is a commit of its own (an empty repo has nothing else to point at).
+    let mut c = git(repo);
+    c.arg("mktree");
+    let empty = with_stdin(c, b"")?;
+    let mark = raw_commit(repo, &empty, &[], &format!("review notes copied into {n} review ref(s)"), "microforge", &crate::forge::now())?;
     tx.push_str(&format!("create {MIGRATED} {mark}\n"));
     let mut c = git(repo);
     c.args(["update-ref", "--stdin"]);
@@ -305,13 +323,22 @@ mod tests {
         sha
     }
 
+    /// The notes as they are, whatever the store holds.
     fn notes(f: &Fx, sha: &str) -> Vec<Review> {
-        f.forge.reviews(&f.bare, sha).unwrap()
+        crate::git::note_show(&f.bare, crate::forge::REVIEW_NOTES, sha).unwrap().map(|n| serde_json::from_str(&n).unwrap()).unwrap_or_default()
+    }
+
+    /// A repo as it was before review refs: no marker, reviews only as notes.
+    fn old_repo(f: &Fx) {
+        let mut c = git(&f.bare);
+        c.args(["update-ref", "-d", MIGRATED]);
+        run(c).unwrap();
     }
 
     #[test]
     fn the_migration_copies_each_branchs_verdicts_in_order_once_and_leaves_the_notes() {
         let f = fx();
+        old_repo(&f);
         let a = green(&f, "agent/a", "a");
         let b = green(&f, "agent/b", "b");
         f.forge.request_review(&f.owner, "r", "agent/a").unwrap();
@@ -346,8 +373,8 @@ mod tests {
     #[test]
     fn after_the_migration_verdicts_go_to_both_and_a_merge_closes_the_branchs_review() {
         let f = fx();
-        assert_eq!(migrate(&f.bare).unwrap(), 0, "a repo with no notes has nothing to copy, and is marked done");
-        assert!(crate::git::resolve(&f.bare, MIGRATED).unwrap().is_some());
+        assert!(crate::git::resolve(&f.bare, MIGRATED).unwrap().is_some(), "a new repo starts on review refs");
+        assert_eq!(migrate(&f.bare).unwrap(), 0);
         let a = green(&f, "agent/a", "a");
         f.forge.request_review(&f.owner, "r", "agent/a").unwrap();
         f.forge.review(&f.owner, "r", "agent/a", "approve", None).unwrap();
@@ -369,6 +396,7 @@ mod tests {
     fn a_reviewed_commit_with_no_known_branch_is_its_own_closed_review() {
         // Four approvals of 2026-11-27 were given on main before anything named their branch.
         let f = fx();
+        old_repo(&f);
         let sha = crate::git::resolve(&f.bare, MAIN).unwrap().unwrap();
         f.note_on(&sha, MAIN, "pass", 1, "2026-11-27T23:12:05Z");
         let r = Review { verdict: "approve".into(), actor: "alex".into(), role: crate::config::Role::Owner, on_behalf_of: None, sha: sha.clone(), at: "2026-11-27T23:12:05Z".into(), comments: Some("Reviewed.".into()) };
@@ -382,6 +410,7 @@ mod tests {
     fn a_branch_found_only_in_the_audit_log_is_still_its_reviews_branch() {
         // Main's run replaces a merged commit's CI note, so the note no longer names the branch.
         let f = fx();
+        old_repo(&f);
         let a = green(&f, "agent/a", "a");
         f.forge.request_review(&f.owner, "r", "agent/a").unwrap();
         f.note_on(&a, MAIN, "pass", 9, "2026-12-09T11:00:00Z");
@@ -420,5 +449,13 @@ mod real {
         let open = all.iter().filter(|(_, _, d)| d.closed.is_none()).count();
         let orphan = all.iter().filter(|(_, _, d)| d.branch.is_none()).count();
         println!("{dir}: {checked} reviewed commit(s) match their notes; {} reviews, {open} open, {orphan} with no branch", all.len());
+        // What the queue page pays: every review at once, against the notes' batched read.
+        let t = std::time::Instant::now();
+        let m = by_commit(repo).unwrap().unwrap();
+        let refs_took = t.elapsed();
+        let shas: Vec<String> = m.keys().cloned().collect();
+        let t = std::time::Instant::now();
+        let n = crate::git::notes_for(repo, crate::forge::REVIEW_NOTES, &shas).unwrap();
+        println!("{dir}: all reviews from review refs {refs_took:?}, from notes {:?} ({} commits)", t.elapsed(), n.len());
     }
 }

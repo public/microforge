@@ -280,6 +280,8 @@ impl Forge {
             return Err(Error::BadRequest(format!("repo {name:?} already exists")));
         }
         git::init_bare(&path)?;
+        // Reviews start on review refs: there are no notes to copy (mf-t50.2).
+        crate::review::migrate(&path).map_err(Error::Internal)?;
         crate::hooks::install(&path)?;
         let _g = self.write.lock().unwrap();
         let audit = self.audit(&path, p, "repo_create", json!({ "repo": name }));
@@ -330,6 +332,8 @@ impl Forge {
                 anyhow::bail!("the source has no main branch");
             }
             crate::hooks::install(&tmp)?;
+            // Marked as on review refs, with any review notes it brought copied in (mf-t50.2).
+            crate::review::migrate(&tmp)?;
             std::fs::rename(&tmp, &path)?;
             Ok(())
         })();
@@ -372,11 +376,25 @@ impl Forge {
         }
     }
 
+    /// A commit's review requests and verdicts, in order: from its review refs once the repo's
+    /// notes are copied there (mf-t50.2), else from `refs/notes/review`.
     pub fn reviews(&self, repo: &std::path::Path, sha: &str) -> Result<Vec<Review>> {
+        if let Some(v) = crate::review::for_commit(repo, sha)? {
+            return Ok(v);
+        }
         match git::note_show(repo, REVIEW_NOTES, sha)? {
             None => Ok(vec![]),
             Some(s) => Ok(serde_json::from_str(&s).context("bad review note")?),
         }
+    }
+
+    /// `reviews` for many commits: the review refs read once, or each commit's note.
+    fn reviews_by_commit<'a>(&'a self, repo: &'a std::path::Path) -> Result<impl Fn(&str) -> Result<Vec<Review>> + 'a> {
+        let store = crate::review::by_commit(repo)?;
+        Ok(move |sha: &str| match &store {
+            Some(m) => Ok(m.get(sha).cloned().unwrap_or_default()),
+            None => self.reviews(repo, sha),
+        })
     }
 
     pub fn write_ci_note(&self, repo: &std::path::Path, note: &CiNote) -> Result<()> {
@@ -631,8 +649,10 @@ impl Forge {
         if commits.first() != Some(&head) {
             commits.insert(0, head.clone());
         }
+        // Read once: a walk back over many commits reads one map, not every review per commit.
+        let all = self.reviews_by_commit(&repo)?;
         for (i, sha) in commits.iter().enumerate() {
-            let reviews = self.reviews(&repo, sha)?;
+            let reviews = all(sha)?;
             // Only an owner's verdict is a review; requests are not.
             if let Some(latest) = reviews.iter().rev().find(|r| is_owner_verdict(r)) {
                 return Ok(json!({
@@ -648,8 +668,9 @@ impl Forge {
     /// Has review been requested on any commit of this branch since main?
     pub fn ever_requested(&self, repo: &std::path::Path, head: &str) -> Result<bool> {
         let main = git::resolve(repo, MAIN)?;
+        let all = self.reviews_by_commit(repo)?;
         for sha in git::rev_list(repo, head, main.as_deref(), 200)? {
-            if self.reviews(repo, &sha)?.iter().any(|r| r.verdict == "request") {
+            if all(&sha)?.iter().any(|r| r.verdict == "request") {
                 return Ok(true);
             }
         }
@@ -724,7 +745,11 @@ impl Forge {
             let branches: Vec<(String, String)> = branches.into_iter().filter(|(full, _)| full != MAIN && !conf.ignores(full.trim_start_matches("refs/heads/"))).collect();
             let shas: Vec<String> = branches.iter().map(|(_, s)| s.clone()).collect();
             let ci_notes = git::notes_for(&repo, CI_NOTES, &shas)?;
-            let review_notes = git::notes_for(&repo, REVIEW_NOTES, &shas)?;
+            // Every branch's reviews in one read: the review refs (mf-t50.2), else the notes.
+            let review_notes: std::collections::HashMap<String, Vec<Review>> = match crate::review::by_commit(&repo)? {
+                Some(m) => m,
+                None => git::notes_for(&repo, REVIEW_NOTES, &shas)?.into_iter().map(|(k, n)| Ok((k, serde_json::from_str(&n).context("bad review note")?))).collect::<anyhow::Result<_>>()?,
+            };
             // What isn't known yet for this main, worked out eight branches at a time.
             if let Some(m) = &main {
                 let todo: Vec<&String> = {
@@ -752,7 +777,7 @@ impl Forge {
                     None => None,
                 };
                 let ci: Option<CiNote> = ci_notes.get(&sha).map(|n| serde_json::from_str(n).context("bad CI note")).transpose()?;
-                let reviews: Vec<Review> = review_notes.get(&sha).map(|n| serde_json::from_str(n).context("bad review note")).transpose()?.unwrap_or_default();
+                let reviews: Vec<Review> = review_notes.get(&sha).cloned().unwrap_or_default();
                 let verdict = owner_verdict(&reviews, &sha);
                 let requested = reviews.iter().any(|r| r.verdict == "request" && r.sha == sha);
                 // What the gate would say, from what's known (mf-ys9.4): a merge 0 behind main is a
