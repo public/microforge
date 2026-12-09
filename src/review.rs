@@ -170,7 +170,80 @@ pub fn threads(repo: &Path, head: &str) -> Result<Vec<Thread>> {
     Ok(v)
 }
 
-/// The review a branch's threads live on: its open review, else its newest (closed) one.
+/// Where a thread's lines are at `head`, worked out from `git diff -M` since the commit it was
+/// written on (mf-t50.4): moved with the code around them, or `outdated` once any of them changed
+/// or their file went. Read-time only: what was stored never changes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Now {
+    /// The file's path at `head` (it follows a rename); none once it's gone.
+    pub path: Option<String>,
+    pub lines: Option<[u32; 2]>,
+    pub outdated: bool,
+}
+
+/// `a`'s lines at `head`: see `Now`.
+pub fn follow(repo: &Path, a: &Anchor, head: &str) -> Result<Now> {
+    if a.commit == head {
+        return Ok(Now { path: Some(a.path.clone()), lines: Some(a.lines), outdated: false });
+    }
+    let mut c = git(repo);
+    c.args(["diff", "-M", "--unified=0", "--no-color", "--no-ext-diff", &a.commit, head]);
+    let diff = run(c)?;
+    let (mut path, mut shift, mut touched, mut seen) = (Some(a.path.clone()), 0i64, false, false);
+    let [from, to] = a.lines;
+    let mut in_file = false;
+    for l in diff.lines() {
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            if seen && in_file {
+                break;
+            }
+            // `a/<old> b/<new>`: paths with spaces are quoted; anchors on those are read as-is.
+            let old = rest.split(" b/").next().unwrap_or("").trim_start_matches("a/");
+            in_file = old == a.path;
+            if in_file {
+                seen = true;
+                path = Some(rest.rsplit(" b/").next().unwrap_or(&a.path).to_string());
+            }
+            continue;
+        }
+        if !in_file {
+            continue;
+        }
+        if l.starts_with("deleted file mode") {
+            return Ok(Now { path: None, lines: None, outdated: true });
+        }
+        if let Some(h) = l.strip_prefix("@@ -") {
+            // "@@ -s[,c] +t[,d] @@": c (default 1) old lines from s replaced by d new ones.
+            let mut parts = h.split_whitespace();
+            let old = parts.next().unwrap_or("");
+            let new = parts.next().unwrap_or("").trim_start_matches('+');
+            let num = |x: &str| -> (i64, i64) {
+                let (s, c) = x.split_once(',').unwrap_or((x, "1"));
+                (s.parse().unwrap_or(0), c.parse().unwrap_or(1))
+            };
+            let ((s, c), (_, d)) = (num(old), num(new));
+            if c == 0 {
+                // Lines added after line s: before the anchor if s < from, inside it if within.
+                if s < from as i64 {
+                    shift += d;
+                } else if s < to as i64 {
+                    touched = true;
+                }
+            } else if s + c - 1 < from as i64 {
+                shift += d - c;
+            } else if s <= to as i64 {
+                touched = true;
+            }
+        }
+    }
+    if touched {
+        return Ok(Now { path, lines: None, outdated: true });
+    }
+    let at = |n: u32| (n as i64 + shift).max(1) as u32;
+    Ok(Now { path, lines: Some([at(from), at(to)]), outdated: false })
+}
+
+/// The review a branch's threads live on/// The review a branch's threads live on: its open review, else its newest (closed) one.
 pub fn of_branch(repo: &Path, branch: &str) -> Result<Option<(u64, String, Doc)>> {
     let all = list(repo)?;
     let mine: Vec<_> = all.into_iter().filter(|(_, _, d)| d.branch.as_deref() == Some(branch)).collect();
@@ -677,6 +750,47 @@ mod tests {
         let mut c = git(&f.bare);
         c.args(["rev-list", "--first-parent", "--count", &at]);
         assert_eq!(run(c).unwrap(), "8", "the review's root and its seven events (refusals write nothing)");
+    }
+
+    #[test]
+    fn a_threads_lines_move_with_the_code_and_go_outdated_when_they_change() {
+        let f = fx();
+        f.git(&["checkout", "-q", "-B", "agent/a", "main"]);
+        // A file of realistic size: rename detection needs half of it unchanged.
+        let tail: String = (7..40).map(|n| format!("{n}\n")).collect();
+        let file = |body: &str, name: &str| {
+            std::fs::write(f.d.path().join("w").join(name), format!("{body}{tail}")).unwrap();
+        };
+        file("1\n2\n3\n4\n5\n6\n", "f.txt");
+        let c0 = f.commit("agent/a", None, "x0");
+        let a = Anchor { commit: c0.clone(), path: "f.txt".into(), lines: [3, 4], snippet: "3\n4".into() };
+        let now = |head: &str| follow(&f.bare, &a, head).unwrap();
+        assert_eq!(now(&c0), Now { path: Some("f.txt".into()), lines: Some([3, 4]), outdated: false });
+        // Two lines added above, and one above made two: it moves down three; changes after it
+        // change nothing.
+        file("0a\n0b\n1a\n1b\n2\n3\n4\n5\n6 changed\n", "f.txt");
+        let c1 = f.commit("agent/a", None, "x1");
+        assert_eq!(now(&c1), Now { path: Some("f.txt".into()), lines: Some([6, 7]), outdated: false });
+        // Renamed, same content: it follows the file.
+        f.git(&["mv", "f.txt", "g.txt"]);
+        let c2 = f.commit("agent/a", None, "x2");
+        assert_eq!(now(&c2).path.as_deref(), Some("g.txt"));
+        assert_eq!(now(&c2).lines, Some([6, 7]));
+        // One of its lines changed: outdated, wherever it is.
+        file("0a\n0b\n1a\n1b\n2\n3!\n4\n5\n6 changed\n", "g.txt");
+        let c3 = f.commit("agent/a", None, "x3");
+        assert!(now(&c3).outdated);
+        // A line added between its lines is a change to them too; the file gone is outdated.
+        let b = Anchor { commit: c0.clone(), path: "f.txt".into(), lines: [2, 5], snippet: String::new() };
+        let c4 = {
+            f.git(&["checkout", "-q", "-B", "agent/b", &c0]);
+            file("1\n2\n3\nnew\n4\n5\n6\n", "f.txt");
+            f.commit("agent/b", None, "y")
+        };
+        assert!(follow(&f.bare, &b, &c4).unwrap().outdated);
+        f.git(&["rm", "-q", "f.txt"]);
+        let c5 = f.commit("agent/b", None, "y2");
+        assert_eq!(follow(&f.bare, &b, &c5).unwrap(), Now { path: None, lines: None, outdated: true });
     }
 
     #[test]

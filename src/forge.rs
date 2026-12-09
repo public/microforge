@@ -650,8 +650,8 @@ impl Forge {
             commits.insert(0, head.clone());
         }
         // The threads still to act on, beside the verdict (mf-t50.3): what an agent reads.
-        let open: Vec<crate::review::Thread> = match crate::review::of_branch(&repo, &full)? {
-            Some((_, at, _)) => crate::review::threads(&repo, &at)?.into_iter().filter(|t| matches!(t.state.as_str(), "open" | "addressed")).collect(),
+        let open = match crate::review::of_branch(&repo, &full)? {
+            Some((_, at, _)) => with_now(&repo, &head, crate::review::threads(&repo, &at)?.into_iter().filter(|t| matches!(t.state.as_str(), "open" | "addressed")).collect())?,
             None => vec![],
         };
         // Read once: a walk back over many commits reads one map, not every review per commit.
@@ -696,7 +696,7 @@ impl Forge {
             return Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": [] }));
         };
         let threads: Vec<crate::review::Thread> = crate::review::threads(&repo, &at)?.into_iter().filter(|t| !open_only || matches!(t.state.as_str(), "open" | "addressed")).collect();
-        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": n, "closed": doc.closed, "threads": threads }))
+        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": n, "closed": doc.closed, "threads": with_now(&repo, &head, threads)? }))
     }
 
     /// Has review been requested on any commit of this branch since main?
@@ -1397,6 +1397,25 @@ impl Forge {
         }
         Ok(out)
     }
+}
+
+/// Threads as JSON, each anchored one with `now`: where its lines are at `head`, or that it's
+/// outdated (mf-t50.4).
+fn with_now(repo: &std::path::Path, head: &str, threads: Vec<crate::review::Thread>) -> Result<Vec<Value>> {
+    threads
+        .into_iter()
+        .map(|t| {
+            let now = match &t.anchor {
+                Some(a) => Some(crate::review::follow(repo, a, head)?),
+                None => None,
+            };
+            let mut v = serde_json::to_value(&t).map_err(|e| Error::Internal(e.into()))?;
+            if let Some(n) = now {
+                v["now"] = serde_json::to_value(n).map_err(|e| Error::Internal(e.into()))?;
+            }
+            Ok(v)
+        })
+        .collect()
 }
 
 fn is_owner_verdict(r: &Review) -> bool {

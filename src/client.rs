@@ -1034,7 +1034,22 @@ impl Client {
                     }
                     None => "the whole branch".into(),
                 };
-                s.push_str(&format!("{} {} on {at}\n", t["id"].as_str().unwrap_or("?"), t["state"].as_str().unwrap_or("?")));
+                // Where its lines are now (mf-t50.4): moved with the code, or outdated.
+                let now = match t["now"].as_object() {
+                    Some(n) if n["outdated"] == true => match n["path"].as_str() {
+                        Some(_) => ", outdated: those lines have changed since".to_string(),
+                        None => ", outdated: the file is gone".to_string(),
+                    },
+                    Some(n) => {
+                        let l = &n["lines"];
+                        let (x, y) = (l[0].as_u64().unwrap_or(0), l[1].as_u64().unwrap_or(0));
+                        let p = n["path"].as_str().unwrap_or("?");
+                        let same = Some(p) == t["anchor"]["path"].as_str() && n["lines"] == t["anchor"]["lines"];
+                        if same { String::new() } else { format!(", now {p}:{}", if x == y { format!("{x}") } else { format!("{x}-{y}") }) }
+                    }
+                    None => String::new(),
+                };
+                s.push_str(&format!("{} {} on {at}{now}\n", t["id"].as_str().unwrap_or("?"), t["state"].as_str().unwrap_or("?")));
                 if let Some(snip) = t["anchor"]["snippet"].as_str() {
                     for l in snip.lines() {
                         s.push_str(&format!("    | {l}\n"));
