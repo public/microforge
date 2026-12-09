@@ -134,7 +134,7 @@ HOME = "/home/agent"
 [ci.profile.wicket-host]
 runner = true
 repos = ["wicket"]
-workflows = ["e2e"]
+workflows = ["e2e", "e2e-nightly"]
 refs = ["refs/heads/main"]
 timeout_s = 7200
 
