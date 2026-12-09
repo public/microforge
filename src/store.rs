@@ -29,6 +29,14 @@ pub fn open(root: &Path) -> Result<Connection> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     c.busy_timeout(Duration::from_secs(10))?;
+    // The schema is set up once per process and file (the queue page opened the database several
+    // times a request, and each open ran some thirty schema statements; a busy day made that most of
+    // its time). Later opens only set this connection's own settings.
+    static SET_UP: std::sync::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> = std::sync::Mutex::new(None);
+    if !fresh && SET_UP.lock().unwrap().as_ref().is_some_and(|s| s.contains(&path)) {
+        c.pragma_update(None, "synchronous", "NORMAL")?;
+        return Ok(c);
+    }
     // Setting up a fresh database (WAL, the schema) while other connections do the same can be
     // refused at once as "database is locked", without waiting for the busy timeout: try again.
     let setup = || -> rusqlite::Result<()> {
@@ -158,6 +166,7 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "tokens", "no_merge", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
     import_spool_files(&c, root)?;
+    SET_UP.lock().unwrap().get_or_insert_with(Default::default).insert(path);
     Ok(c)
 }
 

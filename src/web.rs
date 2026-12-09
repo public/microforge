@@ -178,7 +178,7 @@ function section(title, rows, head, keys) {{
 }}
 const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '') + ' ' + (b.threads_open || 0)];
 async function draw() {{
-  const [queue, drain] = await Promise.all([get('/api/queue'), get('/api/ci/drain').catch(() => null)]);
+  const [queue, drain] = await Promise.all([get('/api/queue?known=1'), get('/api/ci/drain').catch(() => null)]);
   const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref));
   const repos = [...new Set(live.map(b => b.repo))].sort();
   const out = [];
@@ -199,8 +199,10 @@ async function draw() {{
   const green = live.filter(b => !b.merge_queue && b.waiting_on === 'merge');
   out.push(section('Green, not queued', green.map(b => [b.repo, branchLink(b), b.issue || '', b.why || '']), ['repo', 'branch', 'issue', 'state']));
   const agent = live.filter(b => b.waiting_on === 'agent').length;
+  // Branches mf hasn't yet worked out against main (just pushed, or main just moved): shown by the next refresh.
+  const pending = live.filter(b => b.waiting_on === 'pending').length;
   const queued = live.filter(b => b.merge_queue).length;
-  document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent.';
+  document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.');
   document.getElementById('body').replaceChildren(...out);
   settle(document.getElementById('body'));
 }}

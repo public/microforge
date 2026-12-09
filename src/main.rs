@@ -782,6 +782,7 @@ fn run(cli: Cli) -> Result<i32> {
             ci::spawn_worker(forge.clone(), ci.jobs);
             ci::spawn_scheduler(forge.clone());
             merge_queue::spawn(forge.clone());
+            forge::spawn_queue_warmer(forge.clone());
             // Copies review notes into review refs, once per repo (mf-t50.1), off the start's path.
             let f = forge.clone();
             std::thread::spawn(move || review::migrate_all(&f));

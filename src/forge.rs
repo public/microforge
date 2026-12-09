@@ -154,6 +154,48 @@ struct Against {
 
 static AGAINST: Mutex<Option<std::collections::HashMap<(std::path::PathBuf, String, String), Against>>> = Mutex::new(None);
 
+/// Works out what isn't known yet of `shas` against `main`, `threads` branches at a time.
+fn fill_against(repo: &std::path::Path, main: &str, shas: &[String], threads: usize) {
+    let todo: Vec<&String> = {
+        let g = AGAINST.lock().unwrap();
+        shas.iter().filter(|s| g.as_ref().is_none_or(|c| !c.contains_key(&(repo.to_path_buf(), main.to_string(), (*s).clone())))).collect()
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(todo.len()) {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(sha) = todo.get(i) else { break };
+                let _ = against(repo, main, sha);
+            });
+        }
+    });
+}
+
+/// Keeps the queue page's per-branch answers ready (Alex, 2026-12-09: anything over 1 s is too
+/// slow): every few seconds, for each repo, what each unmerged branch is against main is worked out
+/// here, so a request after mf starts, main moves or a branch is pushed finds it known instead of
+/// working out a hundred branches itself (2.2 s for the live repos, cold).
+pub fn spawn_queue_warmer(forge: std::sync::Arc<Forge>) {
+    std::thread::spawn(move || loop {
+        for name in forge.repo_list().unwrap_or_default() {
+            let Ok(repo) = forge.repo(&name) else { continue };
+            let Ok(Some(main)) = git::resolve(&repo, MAIN) else { continue };
+            let Ok(branches) = git::branches_not_merged(&repo, &main) else { continue };
+            let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
+            let shas: Vec<String> = branches.into_iter().filter(|(full, _)| full != MAIN && !conf.ignores(full.trim_start_matches("refs/heads/"))).map(|(_, s)| s).collect();
+            // Two at a time: it is never waited on, and leaves the box's CPUs to requests and CI.
+            fill_against(&repo, &main, &shas, 2);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+}
+
+/// `against`, if it's already known.
+fn against_known(repo: &std::path::Path, main: &str, sha: &str) -> Option<Against> {
+    AGAINST.lock().unwrap().as_ref().and_then(|m| m.get(&(repo.to_path_buf(), main.to_string(), sha.to_string())).cloned())
+}
+
 fn against(repo: &std::path::Path, main: &str, sha: &str) -> Result<Against> {
     let key = (repo.to_path_buf(), main.to_string(), sha.to_string());
     if let Some(a) = AGAINST.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
@@ -807,6 +849,17 @@ impl Forge {
     }
 
     pub fn queue(&self, only: Option<&str>) -> Result<Value> {
+        self.queue_with(only, false)
+    }
+
+    /// `queue` from what is already known (the queue page, which must answer within a second): a
+    /// branch not yet worked out against main (just pushed, or main just moved) is `pending`, and the
+    /// background warm-up has it by the page's next refresh. Nothing is worked out on the request.
+    pub fn queue_known(&self, only: Option<&str>) -> Result<Value> {
+        self.queue_with(only, true)
+    }
+
+    fn queue_with(&self, only: Option<&str>, known_only: bool) -> Result<Value> {
         let repos = match only {
             Some(r) => {
                 self.repo(r)?;
@@ -843,29 +896,21 @@ impl Forge {
                 Some(m) => m,
                 None => git::notes_for(&repo, REVIEW_NOTES, &shas)?.into_iter().map(|(k, n)| Ok((k, serde_json::from_str(&n).context("bad review note")?))).collect::<anyhow::Result<_>>()?,
             };
-            // What isn't known yet for this main, worked out eight branches at a time.
-            if let Some(m) = &main {
-                let todo: Vec<&String> = {
-                    let g = AGAINST.lock().unwrap();
-                    shas.iter().filter(|s| g.as_ref().is_none_or(|c| !c.contains_key(&(repo.clone(), m.clone(), (*s).clone())))).collect()
-                };
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                std::thread::scope(|sc| {
-                    for _ in 0..8.min(todo.len()) {
-                        sc.spawn(|| loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let Some(sha) = todo.get(i) else { break };
-                            let _ = against(&repo, m, sha);
-                        });
-                    }
-                });
+            // What isn't known yet for this main (the background warm-up usually has it already).
+            if let (Some(m), false) = (&main, known_only) {
+                fill_against(&repo, m, &shas, 8);
             }
             for (full, sha) in branches {
+                let mut pending = false;
                 let known = match &main {
                     // Every change already on main (a rebased copy landed).
-                    Some(m) => match against(&repo, m, &sha)? {
-                        a if a.all_in => continue,
-                        a => Some(a),
+                    Some(m) => match if known_only { against_known(&repo, m, &sha) } else { Some(against(&repo, m, &sha)?) } {
+                        Some(a) if a.all_in => continue,
+                        Some(a) => Some(a),
+                        None => {
+                            pending = true;
+                            None
+                        }
                     },
                     None => None,
                 };
@@ -889,6 +934,7 @@ impl Forge {
                         }
                         r
                     }
+                    None if pending => vec!["working out where it stands against main".to_string()],
                     None => gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?,
                 };
                 let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
@@ -900,6 +946,7 @@ impl Forge {
                     Some("fail") | Some("error") => ("agent", "fix CI"),
                     // Reviews hold nothing (mf-8n4), but a request for changes is still news.
                     _ if verdict.as_deref() == Some("changes") => ("agent", "address requested changes"),
+                    _ if pending => ("pending", "working out where it stands against main"),
                     _ if reasons.is_empty() => ("merge", "green: ready to merge"),
                     _ => ("agent", "rebase onto main"),
                 };
@@ -907,6 +954,7 @@ impl Forge {
                 // A branch no one has run CI on (an import's, say) can be one of many: skip the merge check.
                 let merge = match (&known, waiting_on) {
                     (_, "run") => json!({}),
+                    (None, _) if pending => json!({}),
                     (Some(a), _) => a.merge.clone(),
                     (None, _) => merge_json(&repo, main.as_deref(), &sha),
                 };
@@ -1535,6 +1583,23 @@ fn gate_reasons(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_queue_page_answers_from_what_is_known_and_marks_the_rest_pending() {
+        // Alex, 2026-12-09: anything over 1 s is too slow. The page's queue works nothing out on the
+        // request: a branch not yet worked out against main is pending until the warm-up has it.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/p", Some("main"), "p");
+        f.note_on(&sha, "refs/heads/agent/p", "pass", 1, "2026-12-09T20:00:00Z");
+        let row = |q: serde_json::Value| q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/p").cloned().unwrap();
+        let b = row(f.forge.queue_known(Some("r")).unwrap());
+        assert_eq!((b["waiting_on"].as_str(), b["merge"].is_null()), (Some("pending"), true), "{b}");
+        // Worked out (here by the full queue, as by the warm-up): now the page has it.
+        f.forge.queue(Some("r")).unwrap();
+        let b = row(f.forge.queue_known(Some("r")).unwrap());
+        assert_ne!(b["waiting_on"], "pending", "{b}");
+        assert_eq!(b["behind"].as_u64(), Some(0), "{b}");
+    }
+
     #[test]
     fn the_queue_says_since_when_a_branch_waits_and_runs_and_how_long_its_runs_usually_take() {
         // Alex, 2026-12-06: waiting and running shown apart, never as one total, with estimates.
