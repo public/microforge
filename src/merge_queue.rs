@@ -208,9 +208,36 @@ pub fn places(forge: &Forge) -> Vec<(String, String, usize, Entry)> {
 /// merges, into the conflicts they had resolved): the tree of `head` merged onto `base`, and a
 /// message keeping every commit's title and body, in order, but merges. The new commit, or the
 /// conflicting files. `main`: what the branch's own commits are counted from.
-fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
+/// `below`: the head of the queue entry whose candidate `base` is, when `head` is stacked on it (holds
+/// it). Then only `head`'s own changes since `below` go onto `base` (mf-uar, 2026-12-09: a branch
+/// stacked on another in one batch always conflicted, because the lower branch's original commits
+/// and its squashed candidate brought the same changes twice).
+fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
     let git = |args: &[&str]| std::process::Command::new("git").arg("--git-dir").arg(repo).args(args).output().context("running git");
-    let o = git(&["merge-tree", "--write-tree", "--name-only", "--no-messages", base, head])?;
+    let below = below.filter(|b| git::is_ancestor(repo, b, head).unwrap_or(false));
+    // Stacked: merge onto a throwaway commit holding `base`'s files whose only parent is `below`,
+    // so the merge base git finds is `below` (merge-tree's --merge-base needs git 2.40, newer than
+    // the git mf runs with). The candidate is made on `base` itself afterwards, from the tree.
+    let onto = match below {
+        Some(b) => {
+            let o = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(repo)
+                .args(["commit-tree", &format!("{base}^{{tree}}"), "-p", b, "-m", "mf merge queue: the candidate below, on its branch"])
+                .env("GIT_AUTHOR_NAME", "microforge")
+                .env("GIT_AUTHOR_EMAIL", "mf@localhost")
+                .env("GIT_COMMITTER_NAME", "microforge")
+                .env("GIT_COMMITTER_EMAIL", "mf@localhost")
+                .output()
+                .context("running git commit-tree")?;
+            if !o.status.success() {
+                bail!("git commit-tree: {}", String::from_utf8_lossy(&o.stderr).trim());
+            }
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        }
+        None => base.to_string(),
+    };
+    let o = git(&["merge-tree", "--write-tree", "--name-only", "--no-messages", &onto, head])?;
     let out = String::from_utf8_lossy(&o.stdout).to_string();
     let mut lines = out.lines();
     let tree = lines.next().unwrap_or("").trim().to_string();
@@ -221,9 +248,11 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>) -> Result<std
     }
     // The branch's own commits, leaving out any main already has by content (a branch that carried
     // copies of commits since squashed onto main listed them again, mf-cu4).
-    let o = match main {
-        Some(m) => git(&["log", "--reverse", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", &format!("{m}...{head}")])?,
-        None => git(&["log", "--reverse", "--no-merges", "--format=%H", head])?,
+    // Stacked: only its own commits; the lower branch's are in its own candidate's message.
+    let o = match (below, main) {
+        (Some(b), _) => git(&["log", "--reverse", "--no-merges", "--format=%H", &format!("{b}..{head}")])?,
+        (None, Some(m)) => git(&["log", "--reverse", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", &format!("{m}...{head}")])?,
+        (None, None) => git(&["log", "--reverse", "--no-merges", "--format=%H", head])?,
     };
     let commits: Vec<String> = String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect();
     let field = |c: &str, f: &str| -> Result<String> { Ok(String::from_utf8_lossy(&git(&["log", "-1", &format!("--format={f}"), c])?.stdout).trim_end().to_string()) };
@@ -472,6 +501,8 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     // 4. The open entries' candidates, stacked on main and each other: kept while they still
     //    stand on that, rebuilt where they don't (no CI yet: step 5 decides which run).
     let mut base = main.clone();
+    // The head of the entry whose candidate `base` is (none while `base` is main).
+    let mut below: Option<String> = None;
     let mut ahead = 0usize;
     let mut stack: Vec<usize> = vec![];
     let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(BATCH).collect();
@@ -488,7 +519,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                 // Already one commit on its base: its own commit, and its CI counts, unless the repo
                 // has `on: merge_queue` workflows its branch runs didn't run.
                 Some(b) if one_commit_on(&repo, &head, b) && !crate::ci::workflow_files(&repo, &head).is_ok_and(|f| crate::workflow::has_merge_queue(&f)) => head.clone(),
-                Some(b) => match squash(&repo, &head, b, main.as_deref())? {
+                Some(b) => match squash(&repo, &head, b, main.as_deref(), below.as_deref())? {
                     Ok(new) => new,
                     Err(files) => {
                         let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
@@ -504,6 +535,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             e.sha = Some(cand);
         }
         base = e.sha.clone();
+        below = e.head.clone();
         ahead += 1;
         stack.push(i);
     }
@@ -595,7 +627,7 @@ mod tests {
         g(&["cherry-pick", &x]);
         let main = g(&["rev-parse", "HEAD"]);
         let repo = w.join(".git");
-        let cand = squash(&repo, &head, &main, Some(&main)).unwrap().unwrap();
+        let cand = squash(&repo, &head, &main, Some(&main), None).unwrap().unwrap();
         let msg = g(&["log", "-1", "--format=%B", &cand]);
         assert!(msg.starts_with("what it ended as\n"), "titled by its last commit: {msg}");
         assert!(msg.contains("first of its own") && msg.contains("Its body."), "{msg}");
@@ -622,6 +654,38 @@ mod tests {
         fn spooled(&self, sha: &str) -> i64 {
             db(&self.forge).unwrap().query_row("SELECT COUNT(*) FROM spool WHERE sha = ?1 AND pushed_by = 'mf-queue'", [sha], |r| r.get(0)).unwrap()
         }
+    }
+
+    #[test]
+    fn a_branch_stacked_on_another_in_one_batch_goes_on_its_candidate_without_conflict() {
+        // mf-uar, 2026-12-09: mf-t50.4 (stacked on mf-t50.3) was dropped "conflicts with main" on
+        // every try. The lower branch's commits and its squashed candidate brought the same
+        // changes twice, and an edit next to them conflicted.
+        let f = fx();
+        let w = |body: &str| std::fs::write(f.d.path().join("w/f.txt"), body).unwrap();
+        f.git(&["checkout", "-q", "main"]);
+        w("1\n2\n3\n4\n");
+        f.commit("main", None, "m0");
+        f.git(&["checkout", "-q", "-B", "agent/a", "main"]);
+        w("1\n2a\n3\n4\n");
+        f.commit("agent/a", None, "a1");
+        w("1\n2b\n3\n4\n");
+        f.commit("agent/a", None, "a2");
+        f.git(&["checkout", "-q", "-B", "agent/b", "agent/a"]);
+        w("1\n2b\n3b\n4\n");
+        let b_head = f.commit("agent/b", None, "b1");
+        f.queue("agent/a");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let (a, b) = (f.entry("agent/a"), f.entry("agent/b"));
+        assert_eq!((a.state.as_str(), b.state.as_str()), ("rebased", "rebased"), "{a:?} {b:?}");
+        let (ac, bc) = (a.sha.unwrap(), b.sha.unwrap());
+        assert_eq!(f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", &format!("{bc}^")]), ac, "b's candidate sits on a's");
+        assert_eq!(crate::git::read_blob(&f.bare, &format!("{bc}:f.txt")).unwrap().as_deref(), Some("1\n2b\n3b\n4\n"));
+        assert_eq!(crate::git::read_blob(&f.bare, &format!("{bc}:b1")).unwrap().as_deref(), crate::git::read_blob(&f.bare, &format!("{b_head}:b1")).unwrap().as_deref());
+        // Its message is its own commits', not a's again.
+        let msg = f.git(&["--git-dir", f.bare.to_str().unwrap(), "log", "-1", "--format=%B", &bc]);
+        assert!(msg.starts_with("b1") && !msg.contains("a1") && !msg.contains("a2"), "{msg}");
     }
 
     #[test]
