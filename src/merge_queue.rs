@@ -208,10 +208,10 @@ pub fn places(forge: &Forge) -> Vec<(String, String, usize, Entry)> {
 /// merges, into the conflicts they had resolved): the tree of `head` merged onto `base`, and a
 /// message keeping every commit's title and body, in order, but merges. The new commit, or the
 /// conflicting files. `main`: what the branch's own commits are counted from.
-/// `below`: the head of the queue entry whose candidate `base` is, when `head` is stacked on it (holds
-/// it). Then only `head`'s own changes since `below` go onto `base` (mf-uar, 2026-12-09: a branch
-/// stacked on another in one batch always conflicted, because the lower branch's original commits
-/// and its squashed candidate brought the same changes twice).
+/// `below`: the head of the nearest queue entry below it whose head `head` holds, when `head` is
+/// stacked on one. Then only `head`'s own changes since `below` go onto `base` (mf-uar, 2026-12-09: a
+/// branch stacked on another in one batch always conflicted, because the lower branch's original
+/// commits and its squashed candidate brought the same changes twice).
 fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
     let git = |args: &[&str]| std::process::Command::new("git").arg("--git-dir").arg(repo).args(args).output().context("running git");
     let below = below.filter(|b| git::is_ancestor(repo, b, head).unwrap_or(false));
@@ -517,8 +517,11 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     // 4. The open entries' candidates, stacked on main and each other: kept while they still
     //    stand on that, rebuilt where they don't (no CI yet: step 5 decides which run).
     let mut base = main.clone();
-    // The head of the entry whose candidate `base` is (none while `base` is main).
-    let mut below: Option<String> = None;
+    // The heads of the entries stacked below, nearest last. A branch may be stacked on any of them,
+    // not only the one directly below it (mf-gxe, 2026-12-09: mf-7ki sat on mf-em5 with mf-gc2 and
+    // mf-j9m queued between them, and was dropped "conflicts with main"): with only the entry
+    // directly below as `below`, its squash brought in changes the entries between already had.
+    let mut heads: Vec<String> = vec![];
     let mut ahead = 0usize;
     let mut stack: Vec<usize> = vec![];
     let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(BATCH).collect();
@@ -528,6 +531,9 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             drop_entry(forge, name, &repo, e, "the branch is gone".into());
             continue;
         };
+        // The nearest entry below whose head this branch holds: its head is the merge base its
+        // squash needs, since everything between is already in `base`'s tree.
+        let below = heads.iter().rev().find(|h| git::is_ancestor(&repo, h, &head).unwrap_or(false));
         let kept = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base == base && e.sha.is_some();
         if !kept {
             let cand = match &base {
@@ -535,7 +541,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                 // Already one commit on its base: its own commit, and its CI counts, unless the repo
                 // has `on: merge_queue` workflows its branch runs didn't run.
                 Some(b) if one_commit_on(&repo, &head, b) && !crate::ci::workflow_files(&repo, &head).is_ok_and(|f| crate::workflow::has_merge_queue(&f)) => head.clone(),
-                Some(b) => match squash(&repo, &head, b, main.as_deref(), below.as_deref())? {
+                Some(b) => match squash(&repo, &head, b, main.as_deref(), below.map(String::as_str))? {
                     Ok(new) => new,
                     Err(files) => {
                         let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
@@ -551,7 +557,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             e.sha = Some(cand);
         }
         base = e.sha.clone();
-        below = e.head.clone();
+        heads.push(head);
         ahead += 1;
         stack.push(i);
     }
@@ -700,6 +706,42 @@ mod tests {
         assert_eq!(crate::git::read_blob(&f.bare, &format!("{bc}:f.txt")).unwrap().as_deref(), Some("1\n2b\n3b\n4\n"));
         assert_eq!(crate::git::read_blob(&f.bare, &format!("{bc}:b1")).unwrap().as_deref(), crate::git::read_blob(&f.bare, &format!("{b_head}:b1")).unwrap().as_deref());
         // Its message is its own commits', not a's again.
+        let msg = f.git(&["--git-dir", f.bare.to_str().unwrap(), "log", "-1", "--format=%B", &bc]);
+        assert!(msg.starts_with("b1") && !msg.contains("a1") && !msg.contains("a2"), "{msg}");
+    }
+
+    #[test]
+    fn a_branch_stacked_on_an_earlier_entry_holds_only_its_own_commits() {
+        // mf-gxe, 2026-12-09: mf-7ki sat on mf-em5 with mf-gc2 and mf-j9m queued between them, and
+        // was dropped "conflicts with main": its squash used only the entry directly below as the
+        // merge base, so the changes the entries between already carried came in again.
+        let f = fx();
+        let w = |body: &str| std::fs::write(f.d.path().join("w/f.txt"), body).unwrap();
+        f.git(&["checkout", "-q", "main"]);
+        w("1\n2\n3\n4\n");
+        f.commit("main", None, "m0");
+        f.git(&["checkout", "-q", "-B", "agent/a", "main"]);
+        w("1\n2a\n3\n4\n");
+        f.commit("agent/a", None, "a1");
+        w("1\n2b\n3\n4\n");
+        f.commit("agent/a", None, "a2");
+        // c is unrelated to a: it branches from main and adds a file of its own.
+        f.git(&["checkout", "-q", "-B", "agent/c", "main"]);
+        f.commit("agent/c", None, "c1");
+        f.git(&["checkout", "-q", "-B", "agent/b", "agent/a"]);
+        w("1\n2b\n3b\n4\n");
+        f.commit("agent/b", None, "b1");
+        f.queue("agent/a");
+        f.queue("agent/c");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let (a, c, b) = (f.entry("agent/a"), f.entry("agent/c"), f.entry("agent/b"));
+        assert_eq!((a.state.as_str(), c.state.as_str(), b.state.as_str()), ("rebased", "rebased", "rebased"), "{a:?} {c:?} {b:?}");
+        let (ac, cc, bc) = (a.sha.unwrap(), c.sha.unwrap(), b.sha.unwrap());
+        assert_eq!(f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", &format!("{cc}^")]), ac, "c's candidate sits on a's");
+        assert_eq!(f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", &format!("{bc}^")]), cc, "b's candidate sits on c's");
+        assert_eq!(crate::git::read_blob(&f.bare, &format!("{bc}:f.txt")).unwrap().as_deref(), Some("1\n2b\n3b\n4\n"));
+        // Its message is its own commits', not a's again through c's candidate.
         let msg = f.git(&["--git-dir", f.bare.to_str().unwrap(), "log", "-1", "--format=%B", &bc]);
         assert!(msg.starts_with("b1") && !msg.contains("a1") && !msg.contains("a2"), "{msg}");
     }
