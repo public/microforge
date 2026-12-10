@@ -438,7 +438,11 @@ Where mf can't reach another machine by ssh (mf in a wicket box), mf.toml's `[ba
 serve make one every `every_hours` itself: it runs backup.sh, uploads the tarball and any package
 files the store lacks to an S3 store (`[backup.s3]`: endpoint, bucket, region, prefix, key id,
 and the file holding the secret; signed with SigV4), and keeps the newest `keep` tarballs there.
-`mf backup now` makes one at once.
+`mf backup now` makes one at once. Each backup also puts what a restore from scratch needs at the
+top of the store, beside the tarballs rather than inside them: `RESTORE.md` (deploy/RESTORE.md,
+filled in with the store's endpoint, bucket and prefix: a guide an agent can follow with nothing but
+the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its
+`tools/mf.sha256` (uploaded when it changes).
 
 ## Not yet
 

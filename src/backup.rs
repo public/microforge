@@ -66,6 +66,9 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
     let name = tarball.file_name().unwrap().to_string_lossy().to_string();
     let s3 = Client::new(c.s3.clone())?;
     s3.put_file(&s3.key(&name), &tarball)?;
+    // How to restore, beside the backups rather than inside them: someone starting from nothing
+    // but the store's key reads this first (Alex, 2026-12-10).
+    let tools = publish_restore_kit(&s3, c, &tools_exe()?)?;
 
     // Package files: uploaded once each (a published file never changes).
     let pk_prefix = s3.key("packages/");
@@ -99,7 +102,59 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
     for k in &tarballs[..gone] {
         s3.delete(k)?;
     }
-    Ok(format!("{name} uploaded; {sent} package file(s) uploaded, {removed} removed; {gone} old tarball(s) removed from the store"))
+    Ok(format!("{name} uploaded; {sent} package file(s) uploaded, {removed} removed; {gone} old tarball(s) removed from the store; {tools}"))
+}
+
+/// The guide an agent restores from (deploy/RESTORE.md), filled in with this store's endpoint,
+/// bucket, region and prefix.
+fn restore_guide(c: &BackupConfig) -> String {
+    include_str!("../deploy/RESTORE.md")
+        .replace("{{ENDPOINT}}", &c.s3.endpoint)
+        .replace("{{BUCKET}}", &c.s3.bucket)
+        .replace("{{REGION}}", &c.s3.region)
+        .replace("{{PREFIX}}", &c.s3.prefix)
+        .replace("{{WRITTEN}}", &chrono::Utc::now().format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// The mf a backup puts in the store as tools/mf: this one.
+#[cfg(not(test))]
+fn tools_exe() -> Result<PathBuf> {
+    std::env::current_exe().context("finding mf's own path")
+}
+
+/// In tests, a small stand-in, not the whole test binary.
+#[cfg(test)]
+fn tools_exe() -> Result<PathBuf> {
+    Ok(tests::TOOLS_EXE.lock().unwrap().clone().context("a test sets tests::TOOLS_EXE")?)
+}
+
+/// Puts what a restore from scratch needs at the top of the store, beside the tarballs: RESTORE.md,
+/// restore.sh, and the mf that wrote them as tools/mf with its tools/mf.sha256 (uploaded only when
+/// the store's differs, since it is megabytes). Small files are written next to the tarballs first:
+/// the client uploads files.
+fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path) -> Result<String> {
+    use sha2::Digest;
+    let put = |key: &str, body: &[u8]| -> Result<()> {
+        let tmp = c.dir.join(format!(".upload-{}", key.replace('/', "_")));
+        std::fs::write(&tmp, body)?;
+        let r = s3.put_file(&s3.key(key), &tmp);
+        std::fs::remove_file(&tmp).ok();
+        r
+    };
+    put("RESTORE.md", restore_guide(c).as_bytes())?;
+    put("restore.sh", include_str!("../deploy/restore.sh").as_bytes())?;
+    let mut h = sha2::Sha256::new();
+    std::io::copy(&mut std::fs::File::open(exe).with_context(|| format!("reading {}", exe.display()))?, &mut h)?;
+    let sum = format!("{}  mf\n", hex::encode(h.finalize()));
+    let have = c.dir.join(".store-mf.sha256");
+    let stored = s3.get_file(&s3.key("tools/mf.sha256"), &have).ok().and_then(|_| std::fs::read_to_string(&have).ok());
+    std::fs::remove_file(&have).ok();
+    if stored.as_deref() == Some(sum.as_str()) {
+        return Ok("restore guide uploaded, tools/mf unchanged".into());
+    }
+    s3.put_file(&s3.key("tools/mf"), exe)?;
+    put("tools/mf.sha256", sum.as_bytes())?;
+    Ok("restore guide and tools/mf uploaded".into())
 }
 
 /// What the store holds under the prefix: one line per tarball (newest last), then the package files in all.
@@ -218,6 +273,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
+    /// What tools_exe gives in tests (see it). Set by every test that runs a backup.
+    pub(super) static TOOLS_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
     /// Just enough of S3 (path style) for a backup: list, put, get, delete. Signatures go unchecked.
     fn fake_s3() -> (String, Arc<Mutex<BTreeMap<String, Vec<u8>>>>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -259,8 +317,119 @@ mod tests {
         (url, objects)
     }
 
+    /// One stand-in mf for every test that runs a backup (they run in parallel, and share it).
+    fn stand_in_mf() -> PathBuf {
+        let mut g = TOOLS_EXE.lock().unwrap();
+        g.get_or_insert_with(|| {
+            let d = tempfile::tempdir().unwrap().keep();
+            std::fs::write(d.join("mf"), b"a stand-in mf").unwrap();
+            d.join("mf")
+        })
+        .clone()
+    }
+
+    fn a_config(d: &Path, endpoint: String) -> BackupConfig {
+        let script = d.join("backup.sh");
+        std::fs::write(&script, "touch \"$MF_BACKUP_DIR/mf-backup-20261130T000000Z.tar.gz\"\n").unwrap();
+        let secret = d.join("secret");
+        std::fs::write(&secret, "s").unwrap();
+        BackupConfig {
+            every_hours: 1,
+            script,
+            dir: d.join("backups"),
+            keep_local: 2,
+            keep: 2,
+            s3: S3Config { endpoint, bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
+        }
+    }
+
+    #[test]
+    fn a_backup_puts_the_restore_guide_restore_sh_and_mf_at_the_top_of_the_store() {
+        // Alex, 2026-12-10: instructions hidden inside a tarball are hard to find when everything
+        // else is gone. They go beside the backups, with the mf they need.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = a_config(d.path(), endpoint.clone());
+        stand_in_mf();
+        let said = run_once(&root, &c).unwrap();
+        assert!(said.contains("restore guide and tools/mf uploaded"), "{said}");
+        let o = objects.lock().unwrap().clone();
+        let guide = String::from_utf8(o["mf/RESTORE.md"].clone()).unwrap();
+        assert!(!guide.contains("{{"), "every placeholder filled: {guide}");
+        assert!(guide.contains(&format!("S3='{endpoint}/b/mf/'")) && guide.contains("'aws:amz:r:s3'") && guide.contains("prefix = \"mf/\""), "{guide}");
+        assert_eq!(o["mf/restore.sh"], include_bytes!("../deploy/restore.sh"));
+        assert_eq!(o["mf/tools/mf"], b"a stand-in mf");
+        use sha2::Digest;
+        assert_eq!(String::from_utf8(o["mf/tools/mf.sha256"].clone()).unwrap(), format!("{}  mf\n", hex::encode(sha2::Sha256::digest(b"a stand-in mf"))), "as sha256sum -c reads it");
+        assert!(!o.keys().any(|k| k.starts_with("mf/.") || k.contains(".upload-")), "no scratch file in the store: {:?}", o.keys());
+    }
+
+    #[test]
+    fn mf_goes_to_the_store_again_only_when_it_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        std::fs::create_dir_all(&c.dir).unwrap();
+        let s3 = Client::new(c.s3.clone()).unwrap();
+        let exe = d.path().join("mf");
+        std::fs::write(&exe, "v1").unwrap();
+        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap(), "restore guide and tools/mf uploaded");
+        // Changed in the store behind its back: an unchanged mf isn't uploaded again.
+        objects.lock().unwrap().insert("mf/tools/mf".into(), b"left alone".to_vec());
+        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap(), "restore guide uploaded, tools/mf unchanged");
+        assert_eq!(objects.lock().unwrap()["mf/tools/mf"], b"left alone");
+        std::fs::write(&exe, "v2").unwrap();
+        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap(), "restore guide and tools/mf uploaded");
+        assert_eq!(objects.lock().unwrap()["mf/tools/mf"], b"v2");
+    }
+
+    #[test]
+    fn every_mf_command_in_the_restore_guide_is_one_mf_takes() {
+        // The guide is followed by someone with nothing else to go on: a flag renamed in mf must
+        // fail here, not on the day of a restore.
+        use clap::Parser;
+        let guide = include_str!("../deploy/RESTORE.md");
+        let mut n = 0;
+        for line in guide.lines().map(str::trim) {
+            let Some(rest) = line.strip_prefix("./mf ") else { continue };
+            let cmd = rest.split(['#', '|', '>', '&']).next().unwrap();
+            let args: Vec<&str> = std::iter::once("mf").chain(cmd.split_whitespace()).collect();
+            if let Err(e) = crate::Cli::try_parse_from(&args) {
+                assert!(matches!(e.kind(), clap::error::ErrorKind::DisplayVersion), "{line}: {e}");
+            }
+            n += 1;
+        }
+        assert!(n >= 6, "the guide's mf commands were found: {n}");
+    }
+
+    #[test]
+    fn the_restore_guides_fetch_config_fetches_the_newest_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, _objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        stand_in_mf();
+        run_once(&root, &c).unwrap();
+        // fetch.toml as the guide has it, filled in as for this store, with the reader's $HOME and key.
+        let guide = restore_guide(&c);
+        let body = guide.split("cat > fetch.toml <<EOF\n").nth(1).unwrap().split("\nEOF\n").next().unwrap();
+        let home = d.path().join("home");
+        std::fs::create_dir_all(home.join("restore")).unwrap();
+        std::fs::write(home.join("restore/s3.secret"), "s").unwrap();
+        let toml = body.replace("$HOME", &home.to_string_lossy()).replace("<key ID>", "k");
+        let fetch_root = Root { config: home.join("restore/fetch.toml"), ..Root::new(home.join("restore")) };
+        std::fs::write(&fetch_root.config, toml).unwrap();
+        let b = BackupConfig::load(&fetch_root).unwrap().expect("its [backup]");
+        let said = fetch(&b, None, &home.join("restore/fetched")).unwrap();
+        assert!(home.join("restore/fetched/mf-backup-20261130T000000Z.tar.gz").is_file(), "{said}");
+    }
+
     #[test]
     fn a_backup_removes_from_the_store_only_the_files_of_versions_that_went() {
+        stand_in_mf();
         let d = tempfile::tempdir().unwrap();
         let root = Root::new(d.path().join("root"));
         root.ensure().unwrap();
