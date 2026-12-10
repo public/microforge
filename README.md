@@ -43,10 +43,10 @@ git push origin agent/mf-1-fix-thing       # queues CI
 mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>
 mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imported), or a rerun
-mf review request agent/mf-1-fix-thing     # ask someone to look (needs green CI); optional
+mf review request agent/mf-1-fix-thing     # ask someone to look (whatever its CI); optional
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
 mf queue                                   # this clone's repo, grouped by repo, epic and issue, each branch with its merge state against main (--all: every repo)
-mf queue --by-state                        # the old view: grouped by what each branch waits on (review, merge, CI, the agent)
+mf queue --by-state                        # the old view: grouped by what each branch waits on (review requests oldest first, the merge queue, merge, CI, the agent)
 mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf outcome agent/mf-1-fix-thing            # its whole history: every head and CI run, reviews, queue drops, the merge, a red main it broke (and the fix), later reverts (still there after the branch is deleted)
 mf outcome mf-7b2 --since 2026-12-01       # every bead branch merged since then (--json for footprint's mining)
@@ -134,7 +134,12 @@ mf identity remove dev1 wicket
 
 One provider delivers today: `wicket`. When mf runs in a wicket box it sends that principal a
 wicket message through its gateway, which wakes a sleeping agent. The message's body is JSON:
-`kind` (`ci`, `review` or `merged`), `repo`, `branch`, `issue`, `sha`, and the result.
+`kind` (`ci`, `review`, `merged` or `review_requested`), `repo`, `branch`, `issue`, `sha`, and the result.
+
+A repo's `.mf/config.toml` may name `reviewers` (actors with a linked wicket identity): each is
+told of every review request, as `main_watchers` are told of a red main. Its message is kind
+`review_requested`, with `repo`, `branch`, `issue`, `sha`, the head's `ci` state and
+`requested_at`, the request's time.
 
 ## The merge queue
 
@@ -142,9 +147,15 @@ wicket message through its gateway, which wakes a sleeping agent. The message's 
 a stacked candidate: main, every branch ahead of it in the queue, and it, squashed on the server
 into one commit (its net change, so merges of main into the branch are fine; every commit's title
 and body in order, merges left out; its first author, others as Co-authored-by; microforge the
-committer) and kept under `refs/mf/queue/<id>`. `mf queue` says why a branch was dropped. Up to four
-candidates per repo run CI at once, so a branch doesn't wait for the one ahead to merge and then
-run again. When the front candidate passes, its branch moves to it and main fast-forwards; the
+committer) and kept under `refs/mf/queue/<id>`. `mf queue` says why a branch was dropped. A branch
+behind main with nothing conflicting is not the agent's to rebase: the queue squashes it onto main
+itself, and the queue row classes it by its CI and review as a fast-forward's would be; only a real
+conflict says "rebase onto main", and while its entry is open the row waits on the queue, with its
+place (`waiting_on` "queue"). A review request that no verdict has answered puts a branch in
+`waiting_on` "review" (the by-state "Needs your review"), whatever its CI and whatever commit the
+request or the verdict was on; `requested_at` is when it was asked for, and the by-state group
+lists the oldest first. Up to four candidates per repo run CI at once, so a branch doesn't wait for
+the one ahead to merge and then run again. When the front candidate passes, its branch moves to it and main fast-forwards; the
 next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
 branch, saying why; a failure counts against a branch only when everything ahead of it passed
 (otherwise the failure may be the one ahead's, which is dropped first), and the candidates
@@ -237,7 +248,8 @@ git config --global credential.https://home1.local:20000.helper \
   `MF_CA_FILE=<cert.pem>`; git with `http.sslCAInfo`.
 - A repo's own settings are `.mf/config.toml` on `main` (never a branch's copy):
   `ignore_branches = ["__dolt_*"]` gives the branches it matches no CI and leaves them out of the
-  queue. The queue also leaves out a branch whose every change is already on `main`, such as one
+  queue; `reviewers = ["..."]` names who hears of every review request (as `main_watchers` do of a
+  red main). The queue also leaves out a branch whose every change is already on `main`, such as one
   whose squashed copy was merged.
 - `mf merge` moves `main` only to a commit with a `pass` CI note, as a fast-forward. Reviews
   (approve, changes, request) are notes for whoever reads them; they don't hold `main`.

@@ -861,42 +861,7 @@ impl Client {
             self.print(&v, queue_by_issue);
             return Ok(());
         }
-        self.print(&v, |v| {
-            let items = v.as_array().cloned().unwrap_or_default();
-            if items.is_empty() {
-                return "nothing open".to_string();
-            }
-            let mut out = vec![];
-            for (key, title) in [
-                ("review", "Needs your review"),
-                ("merge", "Ready to merge"),
-                ("ci", "Waiting on CI"),
-                ("agent", "Waiting on the agent"),
-                ("run", "No CI yet"),
-            ] {
-                let group: Vec<_> = items.iter().filter(|i| i["waiting_on"] == key).collect();
-                if group.is_empty() {
-                    continue;
-                }
-                out.push(format!("{title}:"));
-                // Branches that never had CI can be many (an import's): show a few.
-                let show = if key == "run" { 10 } else { group.len() };
-                if group.len() > show {
-                    out.push(format!("  ({} branches; the first {show}, all with --json)", group.len()));
-                }
-                for i in group.into_iter().take(show) {
-                    let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
-                    let sha = i["sha"].as_str().unwrap_or("");
-                    out.push(format!(
-                        "  {}/{branch} {} — {}",
-                        i["repo"].as_str().unwrap_or(""),
-                        &sha[..8.min(sha.len())],
-                        i["why"].as_str().unwrap_or("")
-                    ));
-                }
-            }
-            out.join("\n")
-        });
+        self.print(&v, queue_by_state);
         Ok(())
     }
 
@@ -1266,6 +1231,48 @@ fn bd_json(args: &[&str]) -> std::result::Result<Value, String> {
     serde_json::from_slice(&o.stdout).map_err(|e| format!("unreadable output: {e}"))
 }
 
+pub fn queue_by_state(v: &Value) -> String {
+    let items = v.as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        return "nothing open".to_string();
+    }
+    let mut out = vec![];
+    for (key, title) in [
+        ("review", "Needs your review"),
+        ("queue", "In the merge queue"),
+        ("merge", "Ready to merge"),
+        ("ci", "Waiting on CI"),
+        ("agent", "Waiting on the agent"),
+        ("run", "No CI yet"),
+    ] {
+        let mut group: Vec<_> = items.iter().filter(|i| i["waiting_on"] == key).collect();
+        if group.is_empty() {
+            continue;
+        }
+        // A reviewer picks the oldest request first (mf-a2w), not the queue's repo order.
+        if key == "review" {
+            group.sort_by(|a, b| a["requested_at"].as_str().unwrap_or("").cmp(b["requested_at"].as_str().unwrap_or("")));
+        }
+        out.push(format!("{title}:"));
+        // Branches that never had CI can be many (an import's): show a few.
+        let show = if key == "run" { 10 } else { group.len() };
+        if group.len() > show {
+            out.push(format!("  ({} branches; the first {show}, all with --json)", group.len()));
+        }
+        for i in group.into_iter().take(show) {
+            let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
+            let sha = i["sha"].as_str().unwrap_or("");
+            out.push(format!(
+                "  {}/{branch} {} — {}",
+                i["repo"].as_str().unwrap_or(""),
+                &sha[..8.min(sha.len())],
+                i["why"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    out.join("\n")
+}
+
 pub fn queue_by_issue(v: &Value) -> String {
     use std::collections::BTreeMap;
     let items = v.as_array().cloned().unwrap_or_default();
@@ -1589,7 +1596,25 @@ pub fn repo_from_origin() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{outcome_text, server_of};
+    use super::{outcome_text, queue_by_state, server_of};
+
+    #[test]
+    fn the_by_state_queue_names_the_merge_queue_and_puts_the_oldest_request_first() {
+        // mf-a2w: a reviewer picks their work from what mf says is ready, so the by-state view has
+        // a merge-queue group, and review requests oldest first.
+        let items = serde_json::json!([
+            { "repo": "r", "ref": "refs/heads/agent/new", "sha": "bbbbbbbb", "waiting_on": "review", "why": "review requested 2026-12-10T09:00:00Z", "requested_at": "2026-12-10T09:00:00Z" },
+            { "repo": "r", "ref": "refs/heads/agent/q", "sha": "cccccccc", "waiting_on": "queue", "why": "in the merge queue, place 1", "requested_at": null },
+            { "repo": "r", "ref": "refs/heads/agent/old", "sha": "aaaaaaaa", "waiting_on": "review", "why": "review requested 2026-12-09T21:45:00Z", "requested_at": "2026-12-09T21:45:00Z" },
+        ]);
+        let out = queue_by_state(&items);
+        let review = out.find("Needs your review:").unwrap_or_else(|| panic!("no review group: {out}"));
+        let queue = out.find("In the merge queue:").unwrap_or_else(|| panic!("no merge queue group: {out}"));
+        assert!(review < queue, "a request to answer comes before the queue: {out}");
+        let (new, old) = (out.find("r/agent/new").unwrap(), out.find("r/agent/old").unwrap());
+        assert!(old < new, "the oldest request first: {out}");
+        assert!(out[queue..].contains("r/agent/q") && out[queue..].contains("in the merge queue, place 1"), "{out}");
+    }
 
     #[test]
     fn a_branchs_outcome_says_it_broke_main_and_what_fixed_it() {

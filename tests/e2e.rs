@@ -1632,7 +1632,9 @@ fn a_review_round_with_requested_changes() {
 }
 
 #[test]
-fn review_requests_need_green_ci() {
+fn review_requests_work_whatever_the_ci() {
+    // mf-a2w: a request is recorded whatever the head's CI (the reviewer decides whether it is
+    // worth a look), and asking again with no verdict since is the same request.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let owner = token(&root, "alex", "owner");
@@ -1649,13 +1651,6 @@ fn review_requests_need_green_ci() {
     ok(&git(&work, &["commit", "-q", "-m", "red"]));
     ok(&git(&work, &["push", "-q", "origin", b]));
     refused(&mf(&s, &agent, &["-R", "req", "ci", "wait", b, "--timeout", "60"]), "red CI");
-    let err = refused(&mf(&s, &agent, &["-R", "req", "review", "request", b]), "requesting review on red CI");
-    assert!(err.contains("CI is fail"), "{err}");
-
-    write_ci(&work, "echo ok");
-    ok(&git(&work, &["commit", "-q", "-am", "green"]));
-    ok(&git(&work, &["push", "-q", "origin", b]));
-    ok(&mf(&s, &agent, &["-R", "req", "ci", "wait", b, "--timeout", "60"]));
     ok(&mf(&s, &agent, &["-R", "req", "review", "request", b]));
     assert!(ok(&mf(&s, &agent, &["-R", "req", "review", "request", b])).contains("already"));
     let st = json(&mf(&s, &owner, &["-R", "req", "status", b, "--json"]));
@@ -3542,11 +3537,15 @@ fn queue_says_who_each_branch_waits_on() {
         .collect();
     assert!(!by.contains_key("agent/mf-5-merged"), "merged branches drop out: {q}");
     assert_eq!(by["agent/mf-6-red"], ("agent".into(), "fix CI".into()));
-    // Green is ready: a review request or an approval adds nothing to the gate (mf-8n4).
+    // Green is ready: an approval adds nothing to the gate (mf-8n4). An unanswered request is the
+    // reviewer's (mf-a2w), whatever its CI, with when it was asked for.
     assert_eq!(by["agent/mf-7-idle"].0, "merge");
-    assert_eq!(by["agent/mf-8-asked"].0, "merge");
+    assert_eq!(by["agent/mf-8-asked"].0, "review");
     assert_eq!(by["agent/mf-9-ok"].0, "merge");
     assert_eq!(by["agent/mf-10-changes"], ("agent".into(), "address requested changes".into()));
+    let asked = q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-8-asked").unwrap();
+    assert!(asked["why"].as_str().is_some_and(|w| w.starts_with("review requested ")), "{asked}");
+    assert!(asked["requested_at"].as_str().is_some_and(|t| t.contains('T')), "{asked}");
     assert_eq!(q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-9-ok").unwrap()["issue"], "mf-9");
 
     // Once main moves, a green branch that is not on top of it must rebase.
@@ -3558,7 +3557,8 @@ fn queue_says_who_each_branch_waits_on() {
     assert_eq!((idle["merge"].as_str(), idle["behind"].as_u64()), (Some("conflicts"), Some(1)), "{idle}");
     assert_eq!(idle["conflicts"], serde_json::json!(["which"]), "{idle}");
     let human = ok(&o(&["queue", "--by-state"]));
-    assert!(human.contains("Waiting on the agent:") && human.contains("agent/mf-8-asked"), "{human}");
+    assert!(human.contains("Needs your review:") && human.contains("agent/mf-8-asked"), "{human}");
+    assert!(human.contains("Waiting on the agent:") && human.contains("agent/mf-6-red"), "{human}");
     // By issue: each branch under its issue, with its merge state (mf-grr.1).
     let human = ok(&o(&["queue"]));
     assert!(human.contains("mf-7: 1 branch(es)") && human.contains("conflicts with main: which"), "{human}");

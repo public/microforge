@@ -8,6 +8,8 @@
 //! ignore_branches = ["__dolt_*", "archive/*"]
 //! # Who hears when main goes red, and when it's green again (actors with a linked identity).
 //! main_watchers = ["reviewer"]
+//! # Who hears of every review request (actors with a linked identity, as main_watchers).
+//! reviewers = ["reviewer"]
 //! # What a red main asks of the suspect commits' authors and of the watchers; mf's own wording
 //! # when left out ({issue}, {deadline} and {suspects} are filled in).
 //! # red_main_author_actions = "If it's yours: claim {issue} and fix or revert it by {deadline}."
@@ -35,6 +37,10 @@ pub struct RepoConfig {
     /// commit is told too, every time.
     #[serde(default)]
     pub main_watchers: Vec<String>,
+    /// Actors told of every review request (mf-a2w): a reviewer picks their work from mf instead of
+    /// polling the queue. Each hears at their linked wicket identity, as main_watchers do.
+    #[serde(default)]
+    pub reviewers: Vec<String>,
     /// What a red main's message asks of each commit's author and of the watchers (Alex,
     /// 2026-12-06: the owner fixes or reverts at the front of the queue, no review first). mf's
     /// own wording when unset; {issue}, {deadline} and {suspects} are filled in.

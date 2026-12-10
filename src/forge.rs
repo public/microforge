@@ -896,6 +896,20 @@ impl Forge {
                 Some(m) => m,
                 None => git::notes_for(&repo, REVIEW_NOTES, &shas)?.into_iter().map(|(k, n)| Ok((k, serde_json::from_str(&n).context("bad review note")?))).collect::<anyhow::Result<_>>()?,
             };
+            // Each branch's unanswered review request, from its open review once per repo (mf-a2w):
+            // a request stands for the branch until an owner's verdict answers it, whatever commit
+            // either was on, so a new push doesn't clear it.
+            let mut requested_at: std::collections::HashMap<String, String> = Default::default();
+            for (_, _, d) in all_reviews.iter().flatten().filter(|(_, _, d)| d.closed.is_none()) {
+                let Some(branch) = &d.branch else { continue };
+                let last_request = d.verdicts.iter().rposition(|r| r.verdict == "request");
+                let last_verdict = d.verdicts.iter().rposition(is_owner_verdict);
+                if let Some(q) = last_request {
+                    if last_verdict.is_none_or(|v| q > v) {
+                        requested_at.insert(branch.clone(), d.verdicts[q].at.clone());
+                    }
+                }
+            }
             // What isn't known yet for this main (the background warm-up usually has it already).
             if let (Some(m), false) = (&main, known_only) {
                 fill_against(&repo, m, &shas, 8);
@@ -918,18 +932,18 @@ impl Forge {
                 let reviews: Vec<Review> = review_notes.get(&sha).cloned().unwrap_or_default();
                 let verdict = owner_verdict(&reviews, &sha);
                 let requested = reviews.iter().any(|r| r.verdict == "request" && r.sha == sha);
-                // What the gate would say, from what's known (mf-ys9.4): a merge 0 behind main is a
-                // fast-forward, so no git process per branch.
+                // What the gate would say, from what's known (mf-ys9.4).
                 let reasons = match &known {
                     Some(a) => {
-                        let ff = a.merge["behind"].as_u64() == Some(0);
                         let mut r = vec![];
                         match &ci {
                             Some(n) if n.status == "pass" && n.sha == sha => {}
                             Some(n) => r.push(format!("CI is {} (run {})", n.status, n.run)),
                             None => r.push("no CI result for this commit yet".to_string()),
                         }
-                        if !ff {
+                        // A branch behind main with nothing conflicting is the queue's: it rebases
+                        // it on the server (mf-a2w). Only a real conflict is the agent's to fix.
+                        if a.merge["conflicts"].as_array().is_some_and(|c| !c.is_empty()) {
                             r.push("not a fast-forward: rebase onto main".to_string());
                         }
                         r
@@ -938,17 +952,27 @@ impl Forge {
                     None => gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?,
                 };
                 let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
-                let (waiting_on, why) = match ci_status.as_deref() {
-                    _ if spooled.contains(&(name.clone(), sha.clone())) && !matches!(ci_status.as_deref(), Some("queued") | Some("running")) => ("ci", "CI queued"),
-                    // Never built: a branch that came in by import, or a push before CI saw it.
-                    None => ("run", "no CI yet: mf ci run starts it"),
-                    Some("queued") | Some("running") => ("ci", "CI has not finished"),
-                    Some("fail") | Some("error") => ("agent", "fix CI"),
-                    // Reviews hold nothing (mf-8n4), but a request for changes is still news.
-                    _ if verdict.as_deref() == Some("changes") => ("agent", "address requested changes"),
-                    _ if pending => ("pending", "working out where it stands against main"),
-                    _ if reasons.is_empty() => ("merge", "green: ready to merge"),
-                    _ => ("agent", "rebase onto main"),
+                // A branch in the merge queue is nobody's work (mf-a2w), and one with an unanswered
+                // request waits on its reviewer, whatever its CI: both come before the CI arms.
+                let entry = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| (n, e));
+                let (waiting_on, why) = if let Some((n, _)) = entry {
+                    ("queue", format!("in the merge queue, place {n}"))
+                } else if let Some(at) = requested_at.get(&full) {
+                    ("review", format!("review requested {at}"))
+                } else {
+                    let (w, said) = match ci_status.as_deref() {
+                        _ if spooled.contains(&(name.clone(), sha.clone())) && !matches!(ci_status.as_deref(), Some("queued") | Some("running")) => ("ci", "CI queued"),
+                        // Never built: a branch that came in by import, or a push before CI saw it.
+                        None => ("run", "no CI yet: mf ci run starts it"),
+                        Some("queued") | Some("running") => ("ci", "CI has not finished"),
+                        Some("fail") | Some("error") => ("agent", "fix CI"),
+                        // Reviews hold nothing (mf-8n4), but a request for changes is still news.
+                        _ if verdict.as_deref() == Some("changes") => ("agent", "address requested changes"),
+                        _ if pending => ("pending", "working out where it stands against main"),
+                        _ if reasons.is_empty() => ("merge", "green: ready to merge"),
+                        _ => ("agent", "rebase onto main"),
+                    };
+                    (w, said.to_string())
                 };
                 let issue = issue_of(&full);
                 // A branch no one has run CI on (an import's, say) can be one of many: skip the merge check.
@@ -960,7 +984,6 @@ impl Forge {
                 };
                 // How many commits it has that main lacks: a stacked branch's ancestors have fewer (mf-grr.3).
                 let ahead = known.as_ref().and_then(|a| a.ahead);
-                let entry = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| (n, e));
                 let queued = entry.map(|(n, e)| json!({ "place": n, "state": e.state, "why": e.why }));
                 // A queue entry being tested waits on its candidate's run (the branch on main, with
                 // the `on: merge_queue` jobs), not the branch's own, which has long passed: show that
@@ -1002,6 +1025,8 @@ impl Forge {
                     "ci": run_status,
                     "verdict": verdict,
                     "requested": requested,
+                    // When the branch's unanswered request was made, for the reviewer's order (mf-a2w).
+                    "requested_at": requested_at.get(&full),
                     // Review threads still to act on (open or addressed), from the review's own count.
                     "threads_open": threads_open.get(&full).copied().unwrap_or(0),
                     "waiting_on": waiting_on,
@@ -1305,19 +1330,9 @@ impl Forge {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         let _g = self.write.lock().unwrap();
-        match self.ci_note(&repo, &sha)? {
-            Some(n) if n.status == "pass" && n.sha == sha => {}
-            ci => {
-                let why = match ci {
-                    None => "no CI result for this commit yet".to_string(),
-                    Some(n) => format!("CI is {} (run {})", n.status, n.run),
-                };
-                return Err(Error::Refused(json!({
-                    "error": "review request refused", "ref": full, "sha": sha,
-                    "reasons": [why, "wait for green CI: mf ci wait"],
-                })));
-            }
-        }
+        // Whatever the head's CI (mf-a2w): the reviewer decides whether it is worth a look, and
+        // the request stands for the branch until a verdict answers it.
+        let ci = self.ci_note(&repo, &sha)?;
         let mut reviews = self.reviews(&repo, &sha)?;
         // Already requested only if no verdict came in since the last request:
         // asking again after "changes" on the same commit is a new request.
@@ -1344,6 +1359,8 @@ impl Forge {
             self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": "request" }));
             let issue = issue_of(&full);
             let branch = full.trim_start_matches("refs/heads/");
+            // The repo's reviewers (`.mf/config.toml`), who pick their work from mf (mf-a2w).
+            crate::wake::review_requested(self, repo_name, &full, &sha, ci.as_ref().map(|n| n.status.as_str()), &req.at);
             crate::notify::send(&self.root, crate::notify::Event {
                 kind: "review_requested",
                 repo: repo_name,
@@ -1630,6 +1647,84 @@ mod tests {
     }
 
     use super::*;
+
+    /// One branch's row from a repo's queue.
+    fn row(f: &crate::testfx::Fx, branch: &str) -> serde_json::Value {
+        let full = format!("refs/heads/{branch}");
+        f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == full.as_str()).cloned().unwrap_or_else(|| panic!("no row for {branch}: {}", f.forge.queue(Some("r")).unwrap()))
+    }
+
+    #[test]
+    fn a_branch_behind_main_without_conflicts_is_the_queues_not_the_agents() {
+        // mf-a2w: the queue rebases a branch behind main on the server, so only a real conflict
+        // is the agent's to rebase; behind but clean is classed by its CI, as a fast-forward is.
+        let f = crate::testfx::fx();
+        let clean = f.commit("agent/clean", Some("main"), "clean");
+        f.note_on(&clean, "refs/heads/agent/clean", "pass", 1, "2026-12-09T20:00:00Z");
+        let clash = f.commit("agent/clash", Some("main"), "clash");
+        f.note_on(&clash, "refs/heads/agent/clash", "pass", 2, "2026-12-09T20:00:00Z");
+        // Main moves on, changing the file the clashing branch changes too.
+        f.commit_file("main", Some("main"), "clash", "main's side\n");
+        let b = row(&f, "agent/clean");
+        assert_eq!((b["merge"].as_str(), b["behind"].as_u64(), b["waiting_on"].as_str(), b["why"].as_str()), (Some("behind"), Some(1), Some("merge"), Some("green: ready to merge")), "behind but clean is no one's work: {b}");
+        let b = row(&f, "agent/clash");
+        assert_eq!((b["merge"].as_str(), b["waiting_on"].as_str(), b["why"].as_str()), (Some("conflicts"), Some("agent"), Some("rebase onto main")), "a real conflict is: {b}");
+        assert_eq!(b["conflicts"], json!(["clash"]), "{b}");
+    }
+
+    #[test]
+    fn a_branch_in_the_merge_queue_waits_on_the_queue_with_its_place() {
+        // mf-a2w: a queued branch is nobody's work, before the CI and review arms both.
+        let f = crate::testfx::fx();
+        for (branch, file, run) in [("agent/one", "one", 1), ("agent/two", "two", 2)] {
+            let sha = f.commit(branch, Some("main"), file);
+            f.note_on(&sha, &format!("refs/heads/{branch}"), "pass", run, "2026-12-09T20:00:00Z");
+        }
+        // The first is also asked for review: the queue still comes first.
+        f.forge.request_review(&f.owner, "r", "agent/one").unwrap();
+        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/one".to_string(), "agent/two".to_string()]).unwrap();
+        let b = row(&f, "agent/one");
+        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str(), b["merge_queue"]["place"].as_u64()), (Some("queue"), Some("in the merge queue, place 1"), Some(1)), "{b}");
+        let b = row(&f, "agent/two");
+        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("queue"), Some("in the merge queue, place 2")), "{b}");
+    }
+
+    #[test]
+    fn an_unanswered_request_stands_for_the_branch_until_a_verdict_answers_it() {
+        // mf-a2w: the request is of the branch, not of the commit, so a push doesn't clear it; an
+        // owner's verdict answers it whatever commit that verdict was on.
+        let f = crate::testfx::fx();
+        let a = f.commit("agent/req", Some("main"), "a");
+        f.note_on(&a, "refs/heads/agent/req", "pass", 1, "2026-12-09T20:00:00Z");
+        f.forge.request_review(&f.owner, "r", "agent/req").unwrap();
+        let at = crate::review::of_branch(&f.bare, "refs/heads/agent/req").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
+        // A new push with red CI: still the reviewer's, not the agent's.
+        let b = f.commit("agent/req", None, "b");
+        f.note_on(&b, "refs/heads/agent/req", "fail", 2, "2026-12-09T20:05:00Z");
+        let r = row(&f, "agent/req");
+        assert_eq!((r["waiting_on"].as_str(), r["why"].as_str()), (Some("review"), Some(format!("review requested {at}").as_str())), "{r}");
+        assert_eq!(r["requested_at"], at, "{r}");
+        // A verdict on the new head answers the request on the old one.
+        f.forge.review(&f.owner, "r", "agent/req", "changes", Some("say why".to_string())).unwrap();
+        let r = row(&f, "agent/req");
+        assert_ne!(r["waiting_on"], "review", "{r}");
+        assert!(r["requested_at"].is_null(), "{r}");
+    }
+
+    #[test]
+    fn a_review_can_be_asked_for_whatever_the_ci() {
+        // mf-a2w: the request is recorded whatever the head's CI; the reviewer decides.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/red", Some("main"), "red");
+        f.note_on(&sha, "refs/heads/agent/red", "fail", 7, "2026-12-09T20:00:00Z");
+        let v = f.forge.request_review(&f.owner, "r", "agent/red").unwrap();
+        assert_eq!((v["requested"].as_bool(), v["already"].as_bool()), (Some(true), Some(false)), "{v}");
+        // Asking again with no verdict since is the same request.
+        let v = f.forge.request_review(&f.owner, "r", "agent/red").unwrap();
+        assert_eq!(v["already"], true, "{v}");
+        let st = f.forge.status("r", "agent/red").unwrap();
+        assert_eq!((st["requested"].as_bool(), st["approved"].as_bool()), (Some(true), Some(false)), "{st}");
+    }
 
     fn r(actor: &str, role: Role, verdict: &str) -> Review {
         Review { verdict: verdict.into(), actor: actor.into(), role, on_behalf_of: None, sha: "s".into(), at: String::new(), comments: None }

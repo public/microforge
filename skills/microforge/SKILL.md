@@ -65,7 +65,7 @@ branches, CI and reviews, then the top of `bd ready`. Start from what it says.
 | in progress | pushed, CI queued or running | mf | `mf ci wait <branch>` | queued long: `mf queue` says who it waits on |
 | in progress | CI fail | you | `mf ci status`, then `mf ci summary <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <wf>/<job> --tail 200`; fix, push | a failure outside the commit (a box that died): `mf ci run <branch>` reruns it |
 | in progress | CI pass | you | read `git diff origin/main...HEAD` as a reviewer would | |
-| in progress | review requested (optional) | a reviewer | `mf wait <branch>` for the verdict or a thread | changes requested or threads to act on: `mf review show <branch>`, `mf review threads <branch> --open`; fix, push, reply on each thread and `mf review addressed <branch> <id>` |
+| in progress | review requested (optional) | a reviewer | `mf wait <branch>` for the verdict or a thread (`mf review request` works whatever the CI; a repo's `reviewers` hear of it through wicket) | changes requested or threads to act on: `mf review show <branch>`, `mf review threads <branch> --open`; fix, push, reply on each thread and `mf review addressed <branch> <id>` |
 | in progress | green, on main's head | you | `mf merge <branch>`, or `mf merge --queue <branch>` | "not a fast-forward": the queue squashes it onto main for you; by hand, `git rebase origin/main`, push, CI again |
 | in progress | merged | you | `bd close <id> --reason "<what landed>"` | the queue dropped it (a conflict): `mf queue` says why; rebase and queue again |
 | closed | merged | | | |
@@ -95,7 +95,8 @@ A review is a note, not a lock: it never holds a merge. CI is the gate.
    the queue sets it to its squashed commit on the server when it merges (`git fetch` first).
    Then `bd close <id> --reason "<what landed>"` (at most 255 characters: bd serve refuses
    more). If you want another pair of eyes first,
-   `mf review request <branch>` and `mf wait <branch>` for the verdict.
+   `mf review request <branch>` (whatever the CI) and `mf wait <branch>` for the verdict. The request
+   stands for the branch until a verdict answers it, so a push fixing the CI doesn't clear it.
 
 ## A job's own report
 
@@ -113,7 +114,10 @@ failure says what failed rather than `exit 1`.
   entries and drops, the merge, a red main that its merge broke (and the revert or fix that ended
   it), and later reverts. It still works after
   the branch is deleted; with `--since` and no branch it lists every bead branch merged since then.
-- `mf queue`: every open branch and who it waits on; `--first` (on `mf merge --queue` and
+- `mf queue`: every open branch and who it waits on (`waiting_on` "review" for a request no
+  verdict has answered, with `requested_at`; "queue" while a merge-queue entry is open); `--by-state`
+  groups them, review requests oldest first then the merge queue; `--first` (on
+  `mf merge --queue` and
   `mf ci run`) puts one at the front, audited, for a change that unblocks others ("no CI yet": a branch
   CI never ran on, such as an imported one; `mf ci run <branch>` starts it on
   your `agent/*` branches, and reruns a head whose run failed for a reason

@@ -36,10 +36,17 @@ impl Fx {
     }
     /// A commit adding `file` on `branch` (from `from`, or where it is), put in the repo; its sha.
     pub fn commit(&self, branch: &str, from: Option<&str>, file: &str) -> String {
+        self.commit_file(branch, from, file, file)
+    }
+    /// A commit writing `body` to `file` on `branch` (from `from`, or where it is), put in the
+    /// repo; its sha. Directories in `file`'s path are made.
+    pub fn commit_file(&self, branch: &str, from: Option<&str>, file: &str, body: &str) -> String {
         if let Some(b) = from {
             self.git(&["checkout", "-q", "-B", branch, b]);
         }
-        std::fs::write(self.d.path().join("w").join(file), file).unwrap();
+        let path = self.d.path().join("w").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", file]);
         let o = std::process::Command::new("git").arg("--git-dir").arg(&self.bare).args(["fetch", "-q", "-f"]).arg(self.d.path().join("w")).arg(format!("{branch}:refs/heads/{branch}")).output().unwrap();

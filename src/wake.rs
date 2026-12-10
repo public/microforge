@@ -22,6 +22,10 @@
 //! their Beads `issues`. Once per red streak each (a new failing commit's own people each time);
 //! `main_green` to all of them when it recovers.
 //!
+//! A review request (mf-a2w) tells the repo's `reviewers` (`.mf/config.toml`): kind
+//! `review_requested`, with `repo`, `branch`, `issue`, `sha`, the head's `ci` state and
+//! `requested_at`, so a reviewer picks their work from mf rather than polling the queue.
+//!
 //! Best effort, off the request path: a message that fails is logged.
 //!
 //! A message is not history, though: mf.db keeps only the current red streak, and the conclusion
@@ -70,6 +74,27 @@ pub fn event(forge: &Forge, kind: &str, repo: &str, full_ref: &str, sha: &str, f
             Err(e) => eprintln!("mf: telling {what}: {e:#}"),
         }
     });
+}
+
+/// A review was asked for on a branch (mf-a2w): tell the repo's `reviewers` (`.mf/config.toml`) at
+/// their linked wicket identities, as a red main tells its `main_watchers`, so a reviewer picks the
+/// work from what mf says is ready rather than polling the queue.
+pub fn review_requested(forge: &Forge, repo: &str, full_ref: &str, sha: &str, ci: Option<&str>, at: &str) {
+    let Ok(repo_dir) = forge.repo(repo) else { return };
+    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    if config.reviewers.is_empty() {
+        return;
+    }
+    let Some(gateway) = gateway(forge) else { return };
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let mut to: Vec<String> = config.reviewers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
+    to.sort();
+    to.dedup();
+    let body = serde_json::json!({
+        "kind": "review_requested", "repo": repo, "branch": full_ref.trim_start_matches("refs/heads/"),
+        "issue": crate::forge::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
+    });
+    send_all(&gateway, repo, to, body, None, None);
 }
 
 /// A run on main concluded: tell who should know (module doc). Called for every concluded main run.
@@ -370,7 +395,7 @@ fn send_all(gateway: &str, repo: &str, to: Vec<String>, mut body: serde_json::Va
         }
         let issue = body["issues"].as_array().filter(|a| !a.is_empty()).map(|a| a.iter().filter_map(|i| i["issue"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "the red main".to_string());
         for t in to {
-            let what = format!("{} on {repo}'s main for {t}", body["kind"].as_str().unwrap_or("?"));
+            let what = format!("{} on {repo}'s {} for {t}", body["kind"].as_str().unwrap_or("?"), body["branch"].as_str().unwrap_or("main"));
             let mut b = body.clone();
             if let Some(said) = actions.as_ref().and_then(|a| a.for_whom(&t, &issue)) {
                 b["actions"] = said.into();
@@ -508,5 +533,60 @@ mod tests {
         let suspects: Vec<&str> = line["suspects"].as_array().unwrap().iter().map(|s| s["sha"].as_str().unwrap()).collect();
         assert_eq!(suspects, [a.as_str(), b.as_str()], "{line}");
         assert_eq!(line["range"].as_array().unwrap().len(), 2, "{line}");
+    }
+
+    /// A stand-in wicket gateway: records each `send_message`'s arguments and answers as wicket does.
+    fn fake_gateway() -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let g = got.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["params"]["name"], "send_message", "{v}");
+                g.lock().unwrap().push(v["params"]["arguments"].clone());
+                let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "routed" }] } }).to_string();
+                req.respond(tiny_http::Response::from_string(answer)).unwrap();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), got)
+    }
+
+    #[test]
+    fn a_review_request_tells_each_of_the_repos_reviewers_at_their_identity() {
+        // mf-a2w (5): a reviewer picks their work from mf, so a request messages each of the repo's
+        // reviewers (`.mf/config.toml`), as a red main messages its main_watchers.
+        let f = crate::testfx::fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\", \"rev2\", \"unlinked\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "rev1", WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
+        crate::store::identity_set(&c, "rev2", WICKET, "spiffe://t/z/wicket-review/a/rev2").unwrap();
+        // A request on a head whose CI is red: the reviewer hears what it is, whatever the CI.
+        let sha = f.commit("agent/mf-7-rq", Some("main"), "work");
+        f.note_on(&sha, "refs/heads/agent/mf-7-rq", "fail", 3, "2026-12-09T20:00:00Z");
+        f.forge.request_review(&f.owner, "r", "agent/mf-7-rq").unwrap();
+        let at = crate::review::of_branch(&f.bare, "refs/heads/agent/mf-7-rq").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
+        // The messages go off the request's thread: wait on them, not on a guess.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let sent = loop {
+            let sent = got.lock().unwrap().clone();
+            if sent.len() >= 2 {
+                break sent;
+            }
+            assert!(std::time::Instant::now() < deadline, "only {} message(s): {sent:?}", sent.len());
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut by_to: Vec<(&str, &serde_json::Value)> = sent.iter().map(|m| (m["to"].as_str().unwrap_or(""), &m["body"])).collect();
+        by_to.sort_by_key(|(to, _)| *to);
+        let to: Vec<&str> = by_to.iter().map(|(to, _)| *to).collect();
+        assert_eq!(to, ["spiffe://t/z/wicket-review/a/rev1", "spiffe://t/z/wicket-review/a/rev2"], "each linked reviewer once, nobody unlinked: {sent:?}");
+        for (to, body) in by_to {
+            assert_eq!((body["kind"].as_str(), body["repo"].as_str(), body["branch"].as_str(), body["issue"].as_str(), body["sha"].as_str(), body["ci"].as_str(), body["requested_at"].as_str()), (Some("review_requested"), Some("r"), Some("agent/mf-7-rq"), Some("mf-7"), Some(sha.as_str()), Some("fail"), Some(at.as_str())), "{to}: {body}");
+        }
     }
 }
