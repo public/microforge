@@ -455,11 +455,27 @@ fn node_of_answer(said: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The node a child's run_finished body names, if this wicket names one (mf-30k).
+/// A field of a child's run_finished, wherever this wicket puts it: in the message's body (as
+/// wicket sends it), at the top, or in its sender's record.
+fn end_field(v: &Value, k: &str) -> Option<Value> {
+    [v.get("body"), Some(v), v.get("from")].into_iter().flatten().find_map(|o| o.get(k).filter(|x| !x.is_null()).cloned())
+}
+
+fn end_str(v: &Value, k: &str) -> Option<String> {
+    end_field(v, k).map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).filter(|s| !s.is_empty())
+}
+
+/// The node a child's run_finished names, if this wicket names one (mf-30k).
 fn node_of_end(m: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(m).ok()?;
-    let name = v.get("node").and_then(Value::as_str).or_else(|| v.get("from").and_then(|f| f.get("node")).and_then(Value::as_str))?;
-    (!name.is_empty()).then(|| name.to_string())
+    end_str(&serde_json::from_str(m).ok()?, "node")
+}
+
+/// A box's end in a few words for the job log: the status, cause and note wicket gave, rather
+/// than the start of its message (whose sender's record fills the first few hundred characters).
+fn end_words(why: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(why) else { return why.chars().take(300).collect() };
+    let parts: Vec<String> = ["status", "cause", "note", "exit_status"].iter().filter_map(|k| end_str(&v, k).map(|x| format!("{k} {x}"))).collect();
+    if parts.is_empty() { why.chars().take(300).collect() } else { parts.join(", ") }
 }
 
 fn secret() -> String {
@@ -544,7 +560,7 @@ fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: 
 #[allow(clippy::too_many_arguments)]
 pub fn run_retrying<F>(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, root: &Path, infra: F) -> Result<BoxEnd>
 where
-    F: Fn(&Ended, &Path) -> Option<String>,
+    F: Fn(&Ended, &str) -> Option<String>,
 {
     let mut avoid = crate::ci_nodes::avoid(root, None).unwrap_or_default();
     for n in child.nodes.avoid {
@@ -553,8 +569,9 @@ where
         }
     }
     let asked = Nodes { avoid: &avoid, only: child.nodes.only };
+    let from = log_len(log);
     let first = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
-    let Some(why) = infra(&first.ended, log) else { return Ok(first) };
+    let Some(why) = infra(&first.ended, &log_since(log, from)) else { return Ok(first) };
     let node = first.node.clone();
     record_failure(root, node.as_deref(), &why);
     let line = match &node {
@@ -582,11 +599,27 @@ where
         std::fs::remove_file(p.with_extension("toobig")).ok();
     }
     let asked = Nodes { avoid: &avoid, only: child.nodes.only };
+    let from = log_len(log);
     let second = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
-    if let Some(why) = infra(&second.ended, log) {
+    if let Some(why) = infra(&second.ended, &log_since(log, from)) {
         record_failure(root, second.node.as_deref(), &why);
     }
     Ok(second)
+}
+
+fn log_len(log: &Path) -> u64 {
+    std::fs::metadata(log).map(|m| m.len()).unwrap_or(0)
+}
+
+/// What one attempt wrote to the job's log: the log is shared with the job's notices and an
+/// earlier attempt, whose network errors are not this box's.
+fn log_since(log: &Path, from: u64) -> String {
+    use std::io::{Read, Seek};
+    let mut s = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(log) {
+        let _ = f.seek(std::io::SeekFrom::Start(from)).and_then(|_| f.read_to_end(&mut s));
+    }
+    String::from_utf8_lossy(&s).into_owned()
 }
 
 /// Counts an infrastructure failure against the node, when wicket named one; a node mf can't
@@ -607,7 +640,7 @@ pub fn job_infrastructure(e: &Ended) -> Option<String> {
         Ended::Exited(97) => Some("its box couldn't reach mf's job feed or fetch its job (exit 97)".into()),
         Ended::Box(why) if why.contains("never fetched its payload") => Some("its box never fetched its payload".into()),
         Ended::Box(why) if jobs_own_end(why) => None,
-        Ended::Box(why) => Some(format!("its box ended without a status: {}", why.chars().take(300).collect::<String>())),
+        Ended::Box(why) => Some(format!("its box ended without a status: {}", end_words(why))),
         _ => None,
     }
 }
@@ -617,10 +650,9 @@ pub fn job_infrastructure(e: &Ended) -> Option<String> {
 /// end the same way, and the node did nothing wrong, so it is neither retried nor scored.
 fn jobs_own_end(why: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(why) else { return false };
-    let v = v.get("from").filter(|f| f.get("status").is_some()).unwrap_or(&v);
-    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let field = |k: &str| end_str(&v, k).unwrap_or_default().to_ascii_lowercase();
     let cause = field("cause");
-    field("status") == "timeout" || v.get("oom_killed").and_then(Value::as_bool) == Some(true) || cause.contains("oom") || cause.contains("out of memory") || cause.contains("memory limit")
+    field("status") == "timeout" || end_field(&v, "oom_killed").and_then(|x| x.as_bool()) == Some(true) || cause.contains("oom") || cause.contains("out of memory") || cause.contains("memory limit")
 }
 
 /// Why a fetch box's end is the infrastructure's failure; None when it failed as itself (a
@@ -629,9 +661,9 @@ pub fn fetch_infrastructure(e: &Ended, log: &str, sent: bool) -> Option<String> 
     match e {
         Ended::Exited(97) => Some("its fetch box couldn't reach mf's job feed or fetch its job (exit 97)".into()),
         Ended::Box(why) if jobs_own_end(why) => None,
-        Ended::Box(why) => Some(format!("its fetch box ended without a status: {}", why.chars().take(300).collect::<String>())),
+        Ended::Box(why) => Some(format!("its fetch box ended without a status: {}", end_words(why))),
         Ended::Exited(0) if !sent => Some("its fetch box sent no output".into()),
-        Ended::Exited(c) if network_error(log) => Some(format!("its fetch box failed on network errors (exit {c})")),
+        Ended::Exited(c) if *c != 0 && network_error(log) => Some(format!("its fetch box failed on network errors (exit {c})")),
         _ => None,
     }
 }
@@ -1800,6 +1832,39 @@ mod tests {
         let dir = job_dir("true");
         let end = run_one(gw, &feed, dir.path(), &root.path().join("job.log"));
         assert_eq!(end.node, None);
+    }
+
+    #[test]
+    fn a_fetch_that_exited_0_and_sent_its_crates_is_no_failure_whatever_cargo_retried() {
+        // 2026-12-10 07:39: cargo retried past a "spurious network error", exited 0 and sent its
+        // crates, and the box was counted against its node and run again.
+        let out = "warning: spurious network error (3 tries remaining): connection reset\n  Downloaded serde v1";
+        assert_eq!(fetch_infrastructure(&Ended::Exited(0), out, true), None);
+        assert!(fetch_infrastructure(&Ended::Exited(101), out, true).unwrap().contains("network errors"));
+    }
+
+    #[test]
+    fn an_attempt_is_judged_on_what_it_wrote_not_the_attempt_before() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("job.log");
+        std::fs::write(&log, "microforge: fetching\nerror: failed to download: connection refused\n").unwrap();
+        let from = log_len(&log);
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"error: lockfile needs updating\n").unwrap();
+        let second = log_since(&log, from);
+        assert_eq!(second, "error: lockfile needs updating\n");
+        assert_eq!(fetch_infrastructure(&Ended::Exited(101), &second, false).filter(|w| w.contains("network")), None, "the first attempt's network error isn't the second's");
+    }
+
+    #[test]
+    fn a_run_finished_is_read_from_its_body_as_wicket_sends_it() {
+        let m = |body: &str| format!(r#"{{"message_id":"m-01","kind":"run_finished","from":{{"agent":"mf-ci-x","zone":"mf.mf-ci-x.01","run":"run_01abc","id":"spiffe://wicket/t/t0/z/mf.mf-ci-x.01/{}"}},"body":{body}}}"#, "a".repeat(200));
+        let oom = m(r#"{"status":"failed","cause":"oom","node":"n2"}"#);
+        assert_eq!(job_infrastructure(&Ended::Box(oom.clone())), None, "an OOM under body is the job's own");
+        assert_eq!(node_of_end(&oom).as_deref(), Some("n2"));
+        assert_eq!(job_infrastructure(&Ended::Box(m(r#"{"status":"timeout","cause":null,"node":"n2"}"#))), None);
+        let lost = m(r#"{"status":"failed","cause":"its box didn't start: node lost","node":"n2"}"#);
+        let why = job_infrastructure(&Ended::Box(lost)).unwrap();
+        assert_eq!(why, "its box ended without a status: status failed, cause its box didn't start: node lost", "the log line names the status and cause, not the sender's record");
     }
 
     #[test]

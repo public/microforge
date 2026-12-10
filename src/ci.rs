@@ -2619,7 +2619,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
     let dest = boxdir.join(FETCHED);
     // A box that failed for the network's sake, not the checkout's, runs again once elsewhere
     // (mf-30k): what is in the log says which, and whether its crates came back at all.
-    let infra = |e: &ci_spawn::Ended, log: &Path| ci_spawn::fetch_infrastructure(e, &std::fs::read_to_string(log).unwrap_or_default(), dest.is_file());
+    let infra = |e: &ci_spawn::Ended, out: &str| ci_spawn::fetch_infrastructure(e, out, dest.is_file());
     let end = ci_spawn::run_retrying(r, feed, &child, &dir, log_path, f.timeout, Some(&dest), None, root, infra)?;
     std::fs::remove_dir_all(&dir).ok();
     let ended_at = crate::forge::now();
