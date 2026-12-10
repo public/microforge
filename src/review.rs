@@ -626,7 +626,11 @@ pub fn migrate_all(forge: &Forge) {
         let Ok(repo) = forge.repo(&name) else { continue };
         match migrate(&repo) {
             Ok(0) => {}
-            Ok(n) => eprintln!("mf: {name}: review notes copied into {n} review ref(s) under {REVIEWS}"),
+            Ok(n) => {
+                eprintln!("mf: {name}: review notes copied into {n} review ref(s) under {REVIEWS}");
+                // The queue's copy reads the refs now: rebuild it (mf-g5o).
+                crate::forge::mark_queue_dirty(&forge.root.dir, &name);
+            }
             Err(e) => eprintln!("mf: {name}: copying review notes into review refs: {e:#}"),
         }
     }

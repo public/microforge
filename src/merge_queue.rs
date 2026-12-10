@@ -127,6 +127,11 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
         [KEEP_DONE],
     )?;
     tx.commit()?;
+    if !changed.is_empty() {
+        for name in changed.iter().map(|e| e.repo.as_str()).collect::<std::collections::HashSet<_>>() {
+            crate::forge::mark_queue_dirty(&forge.root.dir, name);
+        }
+    }
     Ok(())
 }
 
@@ -167,6 +172,9 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<
         added.push(e);
     }
     tx.commit()?;
+    if !added.is_empty() {
+        crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+    }
     Ok(added)
 }
 
@@ -186,6 +194,9 @@ pub fn first(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Resul
             forge.audit(&r, p, "merge_queue_first", serde_json::json!({ "ref": full }));
             moved.push(full);
         }
+    }
+    if !moved.is_empty() {
+        crate::forge::mark_queue_dirty(&forge.root.dir, repo);
     }
     Ok(moved)
 }

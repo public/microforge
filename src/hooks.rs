@@ -164,7 +164,10 @@ pub struct Job {
 /// (this hook, mf serve, the shell's mf) queues and claims through one transaction.
 pub fn spool_job(root: &Path, job: &Job) -> Result<()> {
     let c = crate::store::open(root)?;
-    crate::store::spool_add(&c, job)
+    crate::store::spool_add(&c, job)?;
+    // A queue row's CI state is part of the page's copy (mf-g5o): rebuild it soon.
+    crate::forge::mark_queue_dirty(root, &job.repo);
+    Ok(())
 }
 
 /// `mf hook post-receive`: one spool file per updated branch head.
@@ -199,7 +202,13 @@ pub fn run_post_receive() -> Result<()> {
             }
             continue;
         }
-        if new == ZERO || !refname.starts_with("refs/heads/") {
+        if !refname.starts_with("refs/heads/") {
+            continue;
+        }
+        // Any branch move or deletion changes the queue, whether or not it queues CI: the page's
+        // copy is rebuilt next pass (mf-g5o).
+        crate::forge::mark_queue_dirty(&root, &repo);
+        if new == ZERO {
             continue;
         }
         if conf.ignores(refname.trim_start_matches("refs/heads/")) {

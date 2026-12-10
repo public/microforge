@@ -160,6 +160,54 @@ struct Against {
 
 static AGAINST: Mutex<Option<std::collections::HashMap<(std::path::PathBuf, String, String), Against>>> = Mutex::new(None);
 
+/// One repo's whole queue answer, ready for the page (mf-g5o): built in the background and
+/// replaced whole, with when it was built.
+#[derive(Clone)]
+struct CachedQueue {
+    items: Vec<Value>,
+    started: chrono::DateTime<chrono::Utc>,
+    built: chrono::DateTime<chrono::Utc>,
+}
+
+static QUEUE_CACHE: Mutex<Option<std::collections::HashMap<PathBuf, CachedQueue>>> = Mutex::new(None);
+
+/// Where a repo's "its queue answer is out of date" flag lives. A file, not only a static: a push
+/// arrives in the `mf hook post-receive` process, whose memory this server's does not share.
+fn queue_dirty_marker(root: &Path, repo: &str) -> PathBuf {
+    root.join("queue-dirty").join(repo)
+}
+
+/// Says a repo's cached queue answer is out of date (mf-g5o). Cheap enough for every write path.
+pub fn mark_queue_dirty(root: &Path, repo: &str) {
+    let p = queue_dirty_marker(root, repo);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&p, b"");
+}
+
+/// Takes the flag, so a write that happens during the build marks the repo again.
+fn take_queue_dirty(root: &Path, repo: &str) -> bool {
+    std::fs::remove_file(queue_dirty_marker(root, repo)).is_ok()
+}
+
+fn queue_cached(repo: &Path) -> Option<CachedQueue> {
+    QUEUE_CACHE.lock().unwrap().as_ref().and_then(|m| m.get(repo)).cloned()
+}
+
+fn queue_cache_put(repo: &Path, items: Vec<Value>, started: chrono::DateTime<chrono::Utc>, built: chrono::DateTime<chrono::Utc>) {
+    let mut g = QUEUE_CACHE.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    // A build that started earlier can end later: keep the newer snapshot rather than the later end.
+    if m.get(repo).is_some_and(|old| old.started > started) {
+        return;
+    }
+    if m.len() > 1000 {
+        m.clear(); // temp roots in tests that are gone: a real server has few repos
+    }
+    m.insert(repo.to_path_buf(), CachedQueue { items, started, built });
+}
+
 /// Works out what isn't known yet of `shas` against `main`, `threads` branches at a time.
 fn fill_against(repo: &std::path::Path, main: &str, shas: &[String], threads: usize) {
     let todo: Vec<&String> = {
@@ -178,20 +226,16 @@ fn fill_against(repo: &std::path::Path, main: &str, shas: &[String], threads: us
     });
 }
 
-/// Keeps the queue page's per-branch answers ready (Alex, 2026-12-09: anything over 1 s is too
-/// slow): every few seconds, for each repo, what each unmerged branch is against main is worked out
-/// here, so a request after mf starts, main moves or a branch is pushed finds it known instead of
-/// working out a hundred branches itself (2.2 s for the live repos, cold).
+/// Keeps each repo's whole queue answer ready (mf-g5o; Alex, 2026-12-09: anything over 1 s is too
+/// slow): every few seconds it builds the copy the page serves when a write path has marked the repo
+/// dirty (or the copy isn't there yet), so a request after mf starts, main moves or a branch is
+/// pushed reads it instead of working out a hundred branches itself (2.2 s for the live repos, cold).
 pub fn spawn_queue_warmer(forge: std::sync::Arc<Forge>) {
     std::thread::spawn(move || loop {
         for name in forge.repo_list().unwrap_or_default() {
-            let Ok(repo) = forge.repo(&name) else { continue };
-            let Ok(Some(main)) = git::resolve(&repo, MAIN) else { continue };
-            let Ok(branches) = git::branches_not_merged(&repo, &main) else { continue };
-            let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
-            let shas: Vec<String> = branches.into_iter().filter(|(full, _)| full != MAIN && !conf.ignores(full.trim_start_matches("refs/heads/"))).map(|(_, s)| s).collect();
-            // Two at a time: it is never waited on, and leaves the box's CPUs to requests and CI.
-            fill_against(&repo, &main, &shas, 2);
+            if let Err(e) = forge.warm_queue(&name) {
+                eprintln!("mf queue: warming {name}: {e:?}");
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(3));
     });
@@ -456,6 +500,9 @@ impl Forge {
     pub fn write_ci_note(&self, repo: &std::path::Path, note: &CiNote) -> Result<()> {
         let _g = self.write.lock().unwrap();
         git::note_write(repo, CI_NOTES, &note.sha, &serde_json::to_string(note).unwrap())?;
+        if let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")) {
+            mark_queue_dirty(&self.root.dir, name);
+        }
         Ok(())
     }
 
@@ -567,6 +614,7 @@ impl Forge {
             eprintln!("mf: {repo_name}: recording the verdict on {full}'s review ref: {e:#}");
         }
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
+        mark_queue_dirty(&self.root.dir, repo_name);
         crate::wake::event(self, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
     }
@@ -651,6 +699,7 @@ impl Forge {
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
+        mark_queue_dirty(&self.root.dir, repo_name);
         // Main as it was before this merge (mf-spl.6): the workflows a publishing job on main
         // runs from, so a branch can't change what gets signed by merging.
         if let Some(m) = &main {
@@ -796,6 +845,7 @@ impl Forge {
         let t = crate::review::act(&repo, &full, &sha, &who, act).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
         let last = t.messages.last().map(|m| m.kind.clone()).unwrap_or_default();
         let audit = self.audit(&repo, p, "review_thread", json!({ "ref": full, "sha": sha, "thread": t.id, "kind": last, "state": t.state }));
+        mark_queue_dirty(&self.root.dir, repo_name);
         crate::wake::event(self, "review_thread", repo_name, &full, &sha, json!({ "thread": t.id, "kind": last, "state": t.state, "by": actor }));
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "thread": t, "audit": audit }))
     }
@@ -864,17 +914,65 @@ impl Forge {
     }
 
     pub fn queue(&self, only: Option<&str>) -> Result<Value> {
-        self.queue_with(only, false)
+        self.queue_with(only, false, 8)
     }
 
-    /// `queue` from what is already known (the queue page, which must answer within a second): a
-    /// branch not yet worked out against main (just pushed, or main just moved) is `pending`, and the
-    /// background warm-up has it by the page's next refresh. Nothing is worked out on the request.
+    /// Builds a repo's whole queue answer in the background, replacing the copy the page serves
+    /// (mf-g5o): when there is no copy yet, a write path marked the repo dirty, or it is 30 s old.
+    fn warm_queue(&self, name: &str) -> Result<bool> {
+        let path = self.root.repo_path(name).map_err(|e| Error::BadRequest(e.to_string()))?;
+        let dirty = take_queue_dirty(&self.root.dir, name);
+        // Also rebuilt when 30 s old: what no write path marks (a job's box starting, the time a
+        // run has waited) still shows within half a minute.
+        let fresh = queue_cached(&path).is_some_and(|c| (chrono::Utc::now() - c.built).num_seconds() < 30);
+        if !dirty && fresh {
+            return Ok(false);
+        }
+        // Two at a time: this is never waited on, and leaves the box's CPUs to requests and CI.
+        // Full, not known-only: the copy must have no `pending` rows, or no later pass would fix them.
+        let started = chrono::Utc::now();
+        match self.queue_with(Some(name), false, 2) {
+            Ok(v) => {
+                queue_cache_put(&path, v.as_array().cloned().unwrap_or_default(), started, chrono::Utc::now());
+                Ok(true)
+            }
+            Err(e) => {
+                // Taking the flag before the build lost nothing: a write during it sets it again.
+                // This build failed, though, so keep it dirty for the next pass.
+                mark_queue_dirty(&self.root.dir, name);
+                Err(e)
+            }
+        }
+    }
+
+    /// `queue` from the copies the warmer built (the queue page): no git or database work on the
+    /// request, and each row says how old its repo's copy is. A repo not built yet (mf just started,
+    /// or a new repo) is worked out once, on this request.
     pub fn queue_known(&self, only: Option<&str>) -> Result<Value> {
-        self.queue_with(only, true)
+        let repos = match only {
+            Some(r) => vec![r.to_string()],
+            // A directory listing, not git or the database: just enough to find a repo not built yet.
+            None => self.repo_list()?,
+        };
+        let mut items = vec![];
+        for name in repos {
+            let path = self.root.repo_path(&name).map_err(|e| Error::BadRequest(e.to_string()))?;
+            if queue_cached(&path).is_none() {
+                self.warm_queue(&name)?;
+            }
+            let Some(c) = queue_cached(&path) else { continue };
+            let age = (chrono::Utc::now() - c.built).num_seconds().max(0);
+            for mut i in c.items {
+                if let Some(o) = i.as_object_mut() {
+                    o.insert("queue_age_s".into(), json!(age));
+                }
+                items.push(i);
+            }
+        }
+        Ok(json!(items))
     }
 
-    fn queue_with(&self, only: Option<&str>, known_only: bool) -> Result<Value> {
+    fn queue_with(&self, only: Option<&str>, known_only: bool, fill_threads: usize) -> Result<Value> {
         let repos = match only {
             Some(r) => {
                 self.repo(r)?;
@@ -932,7 +1030,7 @@ impl Forge {
             let newest: std::collections::HashMap<&str, &crate::review::Doc> = all_reviews.iter().flatten().filter_map(|(_, _, d)| Some((d.branch.as_deref()?, d))).collect();
             // What isn't known yet for this main (the background warm-up usually has it already).
             if let (Some(m), false) = (&main, known_only) {
-                fill_against(&repo, m, &shas, 8);
+                fill_against(&repo, m, &shas, fill_threads);
             }
             // Which open branch each one sits on (mf-nqs), from one walk of the repo's branches:
             // the queue page must answer within a second, so not a git process per candidate.
@@ -1420,6 +1518,7 @@ impl Forge {
                 eprintln!("mf: {repo_name}: recording the review request on {full}'s review ref: {e:#}");
             }
             self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": "request" }));
+            mark_queue_dirty(&self.root.dir, repo_name);
             let issue = issue_of(&full);
             let branch = full.trim_start_matches("refs/heads/");
             // The repo's reviewers (`.mf/config.toml`), who pick their work from mf (mf-a2w).
@@ -1664,20 +1763,33 @@ fn gate_reasons(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_queue_page_answers_from_what_is_known_and_marks_the_rest_pending() {
-        // Alex, 2026-12-09: anything over 1 s is too slow. The page's queue works nothing out on the
-        // request: a branch not yet worked out against main is pending until the warm-up has it.
+    fn the_queue_page_answers_from_a_copy_built_in_the_background_without_touching_git() {
+        // mf-g5o: after the warmer has built a repo's answer, a known-only read is a copy: no git
+        // process, even with the repo unreadable. A write marks the repo dirty, and the next build
+        // includes it (Alex, 2026-12-09: live requests took 0.9-6.2 s at load).
         let f = crate::testfx::fx();
-        let sha = f.commit("agent/p", Some("main"), "p");
-        f.note_on(&sha, "refs/heads/agent/p", "pass", 1, "2026-12-09T20:00:00Z");
-        let row = |q: serde_json::Value| q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/p").cloned().unwrap();
+        let sha = f.commit("agent/c", Some("main"), "c");
+        f.note_on(&sha, "refs/heads/agent/c", "pass", 1, "2026-12-09T20:00:00Z");
+        let row = |q: serde_json::Value| q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/c").cloned().unwrap();
+        // Not built yet: the first read builds it once, as the warmer does in the background.
+        assert_eq!(row(f.forge.queue_known(Some("r")).unwrap())["waiting_on"].as_str(), Some("merge"));
+        // No git work on the read: the repo could not be read at all. The copy says how old it is.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&f.bare).unwrap().permissions().mode();
+        std::fs::set_permissions(&f.bare, std::fs::Permissions::from_mode(0o000)).unwrap();
         let b = row(f.forge.queue_known(Some("r")).unwrap());
-        assert_eq!((b["waiting_on"].as_str(), b["merge"].is_null()), (Some("pending"), true), "{b}");
-        // Worked out (here by the full queue, as by the warm-up): now the page has it.
-        f.forge.queue(Some("r")).unwrap();
+        std::fs::set_permissions(&f.bare, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(b["waiting_on"].as_str(), Some("merge"), "the copy answered: {b}");
+        assert!(b["queue_age_s"].as_u64().is_some(), "the copy says how old it is: {b}");
+        // A review request marks the repo dirty; until the next build the page keeps the copy.
+        f.forge.request_review(&f.owner, "r", "agent/c", Some("look".into()), None).unwrap();
         let b = row(f.forge.queue_known(Some("r")).unwrap());
-        assert_ne!(b["waiting_on"], "pending", "{b}");
-        assert_eq!(b["behind"].as_u64(), Some(0), "{b}");
+        assert_eq!(b["waiting_on"].as_str(), Some("merge"), "still the old copy: {b}");
+        assert!(f.forge.warm_queue("r").unwrap(), "the write marked it dirty");
+        let b = row(f.forge.queue_known(Some("r")).unwrap());
+        assert_eq!((b["waiting_on"].as_str(), b["requested"].as_bool()), (Some("review"), Some(true)), "the next build has the request: {b}");
+        // Nothing changed since: the next pass builds nothing.
+        assert!(!f.forge.warm_queue("r").unwrap(), "an unchanged repo is not rebuilt");
     }
 
     #[test]
