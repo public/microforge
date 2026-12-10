@@ -1055,11 +1055,26 @@ fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
         return Ok(None);
     }
     let c = crate::store::open(&forge.root.dir)?;
+    // The claim and its flight are one step to a reader (mf-61h). A status read looks at the spool's
+    // waiting rows first and then at the flights; once the row is claimed it is no longer waiting,
+    // so until its flight is there the commit read as its last verdict: `mf ci wait` on a rerun
+    // returned the run before's "fail" as final, in a loaded CI box. Holding the flights' lock from
+    // before the claim until the flight is pushed makes a reader that saw the row claimed wait
+    // for the flight.
+    let mut flights = IN_FLIGHT.lock().unwrap();
     let Some((id, job)) = crate::store::spool_claim(&c, me(), live_turn())? else { return Ok(None) };
+    #[cfg(test)]
+    tests::after_claim(&job);
+    flights.push(InFlight { repo: job.repo.clone(), sha: job.sha.clone(), stage: Stage::Planning, spool: Some(id) });
+    drop(flights);
     // Whether it will run anything is known now: a job that won't (a merge spools main's head,
     // which usually adds nothing) changes no note, so it isn't a run waiting while it's planned.
-    let stage = if would_run(forge, &job) { Stage::Planning } else { Stage::Nothing };
-    IN_FLIGHT.lock().unwrap().push(InFlight { repo: job.repo.clone(), sha: job.sha.clone(), stage, spool: Some(id) });
+    // It reads git, so it runs after the lock is let go.
+    if !would_run(forge, &job) {
+        if let Some(f) = IN_FLIGHT.lock().unwrap().iter_mut().find(|f| f.spool == Some(id)) {
+            f.stage = Stage::Nothing;
+        }
+    }
     Ok(Some((id, job)))
 }
 
@@ -4441,6 +4456,61 @@ mod tests {
         let st = g.forge.status("r", "main").unwrap();
         assert_eq!(st["ci"]["status"], "error", "the run that wrote this note isn't waiting: {st}");
         unflight(&sha);
+    }
+
+    /// Called by `take` just after a claim, while it holds the flights' lock (mf-61h's test).
+    type AfterClaim = Box<dyn Fn(&crate::hooks::Job) + Send>;
+    static AFTER_CLAIM: Mutex<Option<AfterClaim>> = Mutex::new(None);
+
+    pub(super) fn after_claim(job: &crate::hooks::Job) {
+        if let Some(f) = AFTER_CLAIM.lock().unwrap().as_ref() {
+            f(job);
+        }
+    }
+
+    #[test]
+    fn a_claimed_rerun_never_reads_as_the_verdict_before_it() {
+        // mf-61h: between a worker claiming a rerun and its flight being there, a status read saw
+        // neither (the row no longer waiting, no flight yet) and gave the run before's "fail" as the
+        // commit's result: `mf ci wait` on the rerun returned at once, in a loaded CI box. A read in
+        // that moment must say queued.
+        drop(crate::ci::test_permit());
+        let f = crate::testfx::fx();
+        std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: exit 1\n";
+        let branch = "agent/mf-61h-claimed";
+        let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
+        let (id, taken) = take(&f.forge).unwrap().unwrap();
+        run_commit(&f.forge, &taken, Some(id)).unwrap();
+        flight_done(id);
+        let ci = |forge: &Forge| forge.status("r", branch).unwrap()["ci"]["status"].as_str().unwrap_or_default().to_string();
+        assert_eq!(ci(&f.forge), "fail", "run 1's verdict");
+        // A rerun, and a worker held just after claiming it.
+        crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (claimed_tx, go_rx) = (Mutex::new(claimed_tx), Mutex::new(go_rx));
+        let mine = sha.clone();
+        *AFTER_CLAIM.lock().unwrap() = Some(Box::new(move |j| {
+            if j.sha == mine {
+                claimed_tx.lock().unwrap().send(()).unwrap();
+                let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            }
+        }));
+        std::thread::scope(|sc| {
+            let worker = sc.spawn(|| take(&f.forge).unwrap().unwrap());
+            claimed_rx.recv_timeout(Duration::from_secs(30)).expect("the worker claimed the rerun");
+            let read = sc.spawn(|| ci(&f.forge));
+            // The read can't finish while the claim's flight isn't there; with it there, it says queued.
+            std::thread::sleep(Duration::from_millis(300));
+            go_tx.send(()).unwrap();
+            let (id, _) = worker.join().unwrap();
+            assert_eq!(read.join().unwrap(), "queued", "a rerun just claimed is queued, not the run before's verdict");
+            flight_done(id);
+        });
+        *AFTER_CLAIM.lock().unwrap() = None;
     }
 
     #[test]
