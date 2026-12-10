@@ -3545,6 +3545,20 @@ fn a_rerun_waiting_for_a_worker_reads_as_queued_not_as_the_last_verdict() {
     ok(&mf(&s, &tok, &["ci", "drain", "--off"]));
     let _ = a(&["ci", "wait", "agent/mf-92-flaky", "--timeout", "60"]);
     let st = ok(&a(&["ci", "status", "agent/mf-92-flaky"]));
+    if !(st.contains("fail") && !st.contains("queued")) {
+        // mf-61h: this fails now and then in a loaded CI box and never outside one. Say why: the
+        // spool's rows (claimed or not), the workers, and what the server has in flight.
+        let rows = |sql: &str| -> String {
+            let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+            let mut q = c.prepare(sql).unwrap();
+            let n = q.column_count();
+            q.query_map([], |r| Ok((0..n).map(|i| match r.get_ref(i).unwrap() {
+                rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                v => format!("{v:?}"),
+            }).collect::<Vec<_>>().join(" | "))).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join("\n")
+        };
+        eprintln!("spool:\n{}\nworkers:\n{}\ndrain: {}", rows("select * from spool"), rows("select * from workers"), String::from_utf8_lossy(&mf(&s, &tok, &["ci", "drain", "--status"]).stdout));
+    }
     assert!(st.contains("fail") && !st.contains("queued"), "{st}");
 }
 
