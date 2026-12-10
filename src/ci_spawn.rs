@@ -2021,8 +2021,86 @@ mod tests {
         assert_eq!(crate::ci_nodes::suspects(root.path()).unwrap().len(), 1, "n2 is still avoided");
     }
 
+    /// A gate a test opens to hold a spawned box's answer: the spawn is recorded, then waits until
+    /// the test has the other job where it wants it (mf-3i7's shared-fetch tests).
+    pub(crate) struct SpawnGate {
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl SpawnGate {
+        pub(crate) fn shut() -> SpawnGate {
+            SpawnGate { open: Mutex::new(false), opened: std::sync::Condvar::new() }
+        }
+        pub(crate) fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+        fn wait(&self) {
+            let mut o = self.open.lock().unwrap();
+            while !*o {
+                o = self.opened.wait(o).unwrap();
+            }
+        }
+    }
+
+    /// A gateway for boxes that pass, each spawn counted: the real bootstrap runs as the box, with
+    /// `bin` first on its PATH (a test's stand-ins for cargo or npm), so what comes back is what its
+    /// script sends. `gate`, when a test gives one, holds each spawn's answer until it opens it.
+    pub(crate) fn passing_gateway(feed: &Feed, base: std::path::PathBuf, bin: &Path, gate: Option<Arc<SpawnGate>>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let feed_port = feed.port;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let spawns: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let s = spawns.clone();
+        let run_base = test_run_id();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        std::thread::spawn(move || {
+            let mut i = 0usize;
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let args = &v["params"]["arguments"];
+                        let run = format!("{run_base}b{i}");
+                        s.lock().unwrap().push(run.clone());
+                        let cmd: Vec<String> = args["command"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+                        let mut argv = cmd[3..].to_vec();
+                        let dir = base.join(format!("box{i}"));
+                        std::fs::create_dir_all(&dir).unwrap();
+                        argv[4] = dir.display().to_string();
+                        // Started off this thread, so another spawn can be answered while a gate
+                        // holds this box: a second box a test didn't want shows up as a second spawn.
+                        let (path, gate) = (path.clone(), gate.clone());
+                        std::thread::spawn(move || {
+                            if let Some(g) = &gate {
+                                g.wait();
+                            }
+                            let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&argv).env("PATH", &path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                            child.wait().unwrap();
+                        });
+                        i += 1;
+                        format!("started {run} on node n1")
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        "no message".into()
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), spawns)
+    }
+
 }
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).
 #[cfg(test)]
-pub(crate) use tests::{BoxPlan, box_gateway};
+pub(crate) use tests::{BoxPlan, box_gateway, passing_gateway, SpawnGate};

@@ -69,6 +69,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci_spawn.rs` `ROOM_QUEUE` `ROOM_TICKET` | jobs waiting for room, per box size, oldest first (mf-c4s) | one process asks for every box | a shared queue in mf.db, if two processes ever spawn boxes |
 | `ci.rs` `BOX_STARTED` | when each running job's box started (after waiting for room), for the queue page | one process runs every job | the same claims naming their worker |
 | `ci.rs` `IN_FLIGHT` | what this process has taken from the spool and how far it got (planning, the run it writes, or nothing to run), for "running" vs "queued" | one process runs every job | claims naming their worker (mf-chb.3) |
+| `ci.rs` `FETCHING` | the fetch boxes this process runs, by data root and fetch key, and the jobs waiting for each (mf-3i7) | one process runs every job, so jobs of one key meet here instead of starting a second box; a kept archive is the shared thing on disk | the archive under the data root with a lock on its key, if two processes ever spawn boxes |
 | `store.rs` `SET_UP` | the database files whose schema this process has set up, so later opens skip the schema statements | a schema change ships with a new process | a schema version read on each open |
 | `ci.rs` `DRAINING` | whether this server starts new runs | one server to drain | a drain row in the database |
 | `forge.rs` `AGAINST` | the queue's answers for a branch head against a main commit (already on main, merge state, ahead), worked out once | none: each process works them out again | none needed |
@@ -87,8 +88,8 @@ is still process-local, and why it's safe while there is one process:
 | `forge.rs` `Forge::write` | read-check-write sequences on refs | one server writes; main moves by compare-and-swap | compare-and-swap everywhere (notes already are, mf-chb.2) |
 
 Also local to the data root's disk: CI logs and `$MF_OUT` (`logs/`), packages (`packages/`),
-the backup stamp. A second process would need them on shared storage (object storage, mf-chb.8's
-store interface for the rest).
+fetched crates (`fetch/`, the newest few, mf-3i7), the backup stamp. A second process would need
+them on shared storage (object storage, mf-chb.8's store interface for the rest).
 
 A test (`serve_lock::tests::every_process_wide_static_is_listed_in_design`) fails on any new
 process-wide `static` holding a `Mutex`, `OnceLock`, `RwLock`, `Condvar` or atomic in mf's own

@@ -17,7 +17,7 @@ use crate::hooks::Job;
 use crate::workflow::{self, PlannedJob};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -2514,17 +2514,52 @@ fn publish_files(ctx: &JobCtx, job_id: &str, p: &workflow::Publish, dir: &Path, 
 /// The file a fetch box's crates come back in, in the job's box directory (and so its payload).
 pub const FETCHED: &str = ".mf-fetched.tar";
 
+/// How many passed fetches' archives the data root keeps (mf-3i7): later runs' jobs use them
+/// instead of fetching again. The oldest goes when a new one is kept.
+pub const FETCH_KEEP: usize = 6;
+
+/// What a fetch box's payload was made of: how many lockfiles it will fetch, and a digest of
+/// every lockfile it packed, by path and contents, which keys the fetch (mf-3i7).
+struct FetchPayload {
+    locks: usize,
+    digest: Vec<u8>,
+}
+
+/// What a fetch's result depends on (mf-3i7), so jobs needing the same one share it: a sha256 of
+/// the lockfiles' paths and contents, the image its box runs (whose cargo and npm decide what it
+/// downloads), and the fetch settings that change what is fetched.
+fn fetch_key(p: &FetchPayload, profile: &Profile, f: &ci_spawn::Fetch) -> String {
+    use sha2::Digest;
+    fn field(h: &mut sha2::Sha256, what: &str, v: &[u8]) {
+        h.update(what.as_bytes());
+        h.update([0]);
+        h.update((v.len() as u64).to_be_bytes());
+        h.update(v);
+    }
+    let mut h = sha2::Sha256::new();
+    h.update(b"mf-fetch-v1\0");
+    field(&mut h, "lockfiles", &p.digest);
+    field(&mut h, "image", profile.boxed.image.as_deref().unwrap_or_default().as_bytes());
+    // Its reach decides what it can download, its seed what it must, and its skip what it leaves out.
+    field(&mut h, "reach", f.reach.join("\n").as_bytes());
+    field(&mut h, "seed", f.seed.to_string_lossy().as_bytes());
+    field(&mut h, "skip", f.skip.join("\n").as_bytes());
+    hex::encode(h.finalize())
+}
+
 /// The fetch box's own payload: every lockfile (but those under `skip`), every Cargo.toml,
 /// toolchain and cargo config file beside them, and an empty stand-in for every .rs file (cargo
 /// reads a package's targets by their paths, never their contents, to fetch); and for npm
 /// (mf-xxc), every package.json, package-lock.json and .npmrc. No other source.
-fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<usize> {
+fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPayload> {
+    use sha2::Digest;
     let out = Command::new("git").arg("-C").arg(work).args(["ls-files", "-z"]).output().context("listing the checkout")?;
     if !out.status.success() {
         bail!("git ls-files: {}", String::from_utf8_lossy(&out.stderr));
     }
     let src = dir.join("src");
     let mut locks = 0;
+    let mut digest = sha2::Sha256::new();
     for rel in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let rel = String::from_utf8_lossy(rel).to_string();
         if rel.split('/').any(|p| p == "target") {
@@ -2543,9 +2578,19 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<usize> 
         let to = src.join(&rel);
         std::fs::create_dir_all(to.parent().unwrap())?;
         if keep {
-            std::fs::copy(work.join(&rel), &to).with_context(|| format!("copying {rel}"))?;
-            if matches!(name, "Cargo.lock" | "package-lock.json") && !f.skip.iter().any(|s| rel.starts_with(s.as_str())) {
-                locks += 1;
+            let body = std::fs::read(work.join(&rel)).with_context(|| format!("copying {rel}"))?;
+            std::fs::write(&to, &body)?;
+            // What the fetch is keyed by (mf-3i7): every file the box gets but the empty .rs
+            // stand-ins, its path and contents. The lockfiles decide most of what is fetched, but a
+            // manifest, a toolchain file, cargo's config or an .npmrc (a registry, say) can too.
+            digest.update(rel.as_bytes());
+            digest.update([0]);
+            digest.update(&body);
+            digest.update([0]);
+            if matches!(name, "Cargo.lock" | "package-lock.json") {
+                if !f.skip.iter().any(|s| rel.starts_with(s.as_str())) {
+                    locks += 1;
+                }
             }
         } else {
             std::fs::write(&to, "")?;
@@ -2597,44 +2642,297 @@ curl -sSf --noproxy '*' -H 'Expect:' -T "$MF_BOX/fetched.tar" "$MF_FEED/result"
 "#
         ),
     )?;
-    Ok(locks)
+    Ok(FetchPayload { locks, digest: digest.finalize().to_vec() })
 }
 
-/// Runs a job's fetch box. Ok(None) when the crates are in `<boxdir>/.mf-fetched.tar` (or there
-/// was nothing to fetch); Ok(Some(outcome)) when the job ends here, its log saying why.
-#[allow(clippy::too_many_arguments)]
-fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, work: &Path, boxdir: &Path, profile: &Profile, name: &str, log_path: &Path, root: &Path) -> Result<Option<Outcome>> {
-    let dir = boxdir.with_extension("fetch");
-    std::fs::create_dir_all(&dir)?;
-    let locks = fetch_payload(work, &dir, f)?;
-    let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
-    if locks == 0 {
-        std::io::Write::write_all(&mut log, b"microforge: no Cargo.lock or package-lock.json to fetch for\n")?;
-        std::fs::remove_dir_all(&dir).ok();
-        return Ok(None);
+/// The archives of passed fetches, beside the work dirs in the data root (mf-3i7).
+fn fetch_dir(root: &Path) -> PathBuf {
+    root.join("fetch")
+}
+
+/// One fetch box other jobs wait for (mf-3i7), in this process.
+struct SharedFetch {
+    end: Mutex<Option<SharedEnd>>,
+    done: Condvar,
+    /// How many jobs wait for it (a test's, to know one has).
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// How a shared fetch ended, as a job waiting for it reads it.
+#[derive(Clone)]
+struct SharedEnd {
+    /// The archive it kept, for a waiting job to link into its own box directory.
+    kept: Option<PathBuf>,
+    /// The run whose job started the box.
+    run: u64,
+    /// Why it failed, for a waiting job's log.
+    why: Option<String>,
+    /// Whether the first job ended with an error rather than a failed box: a waiting job ends
+    /// as it did, with the same summary.
+    error: bool,
+}
+
+/// The fetch boxes running in this process, by data root and key (mf-3i7). One process runs
+/// every job, so jobs that need one fetch at once meet here rather than start a second box.
+static FETCHING: Mutex<Option<HashMap<String, Arc<SharedFetch>>>> = Mutex::new(None);
+
+fn fetch_id(root: &Path, key: &str) -> String {
+    format!("{}:{key}", root.display())
+}
+
+/// The archive kept for `key`, and the run whose job fetched it (mf-3i7).
+fn kept_fetch(root: &Path, key: &str) -> Option<(PathBuf, u64)> {
+    let dir = fetch_dir(root);
+    let run = std::fs::read_to_string(dir.join(format!("{key}.run"))).ok()?.trim().parse().ok()?;
+    let tar = dir.join(format!("{key}.tar"));
+    tar.is_file().then_some((tar, run))
+}
+
+/// Puts a kept archive where a job box's prelude looks for a fetch box's upload: a link into the
+/// box directory, as it is only read from there, so the cache dropping it doesn't take it away.
+fn take_fetch(tar: &Path, dest: &Path) -> Result<()> {
+    std::fs::remove_file(dest).ok();
+    if std::fs::hard_link(tar, dest).is_err() {
+        std::fs::copy(tar, dest).with_context(|| format!("copying {} to {}", tar.display(), dest.display()))?;
     }
+    Ok(())
+}
+
+/// Keeps a passed fetch's archive for later runs and jobs (mf-3i7), then drops the oldest past
+/// FETCH_KEEP. The box directory that made it keeps its own link, and so do the jobs using it.
+fn keep_fetch(root: &Path, key: &str, run: u64, from: &Path) -> Result<PathBuf> {
+    let dir = fetch_dir(root);
+    std::fs::create_dir_all(&dir)?;
+    let tar = dir.join(format!("{key}.tar"));
+    let tmp = dir.join(format!(".{key}.tar.{}", std::process::id()));
+    std::fs::remove_file(&tmp).ok();
+    if std::fs::hard_link(from, &tmp).is_err() {
+        std::fs::copy(from, &tmp).with_context(|| format!("copying {} into {}", from.display(), dir.display()))?;
+    }
+    std::fs::rename(&tmp, &tar)?;
+    std::fs::write(dir.join(format!("{key}.run")), format!("{run}\n"))?;
+    // The prune takes the fetch lock, as a job taking a kept archive does: what a job has just
+    // linked into its own box directory is its own, but the lookup and the link are one step.
+    let _pruning = FETCHING.lock().unwrap();
+    // Oldest first, by when its run's job kept it (a kept archive never changes after that).
+    let mut kept: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&dir)?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let old = name.strip_suffix(".tar")?.to_string();
+            let at = std::fs::metadata(dir.join(format!("{old}.run"))).and_then(|m| m.modified()).or_else(|_| e.metadata().and_then(|m| m.modified())).ok()?;
+            Some((at, old))
+        })
+        .collect();
+    kept.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    while kept.len() > FETCH_KEEP {
+        // Never the one just kept, even if the clock can't tell it from the others.
+        let Some(i) = kept.iter().position(|(_, k)| k != key) else { break };
+        let (_, old) = kept.remove(i);
+        std::fs::remove_file(dir.join(format!("{old}.tar"))).ok();
+        std::fs::remove_file(dir.join(format!("{old}.run"))).ok();
+    }
+    Ok(tar)
+}
+
+/// Ends a shared fetch: jobs waiting for it wake to its archive, or to its failure.
+fn finish_fetch(id: &str, shared: &Arc<SharedFetch>, end: SharedEnd) {
+    {
+        let mut g = FETCHING.lock().unwrap();
+        if let Some(m) = g.as_mut() {
+            m.remove(id);
+        }
+        *shared.end.lock().unwrap() = Some(end);
+    }
+    shared.done.notify_all();
+}
+
+/// The job that started a shared fetch, so a job waiting for it can't wait forever if this one
+/// dies before its box ends (mf-3i7).
+struct FetchOwner {
+    id: String,
+    shared: Arc<SharedFetch>,
+    run: u64,
+    done: bool,
+}
+
+impl FetchOwner {
+    fn finish(mut self, end: SharedEnd) {
+        self.done = true;
+        finish_fetch(&self.id, &self.shared, end);
+    }
+}
+
+impl Drop for FetchOwner {
+    fn drop(&mut self) {
+        if !self.done {
+            finish_fetch(&self.id, &self.shared, SharedEnd { kept: None, run: self.run, why: Some("the job that ran its fetch box ended before it did".into()), error: true });
+        }
+    }
+}
+
+/// Runs the one fetch box for `key`, keeping its archive and waking the jobs waiting for it.
+#[allow(clippy::too_many_arguments)]
+fn run_fetch_box(
+    r: &SpawnRunner,
+    f: &ci_spawn::Fetch,
+    feed: &ci_spawn::Feed,
+    dir: &Path,
+    dest: &Path,
+    profile: &Profile,
+    name: &str,
+    run: u64,
+    log_path: &Path,
+    root: &Path,
+    key: &str,
+    id: String,
+    shared: Arc<SharedFetch>,
+    locks: usize,
+) -> Result<Option<Outcome>> {
+    // Made before anything that can fail: a waiting job must be told either way.
+    let owner = FetchOwner { id, shared, run, done: false };
+    let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
     std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::forge::now()).as_bytes())?;
     let fname = format!("{name}-fetch");
     let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default() };
-    let dest = boxdir.join(FETCHED);
     // A box that failed for the network's sake, not the checkout's, runs again once elsewhere
     // (mf-30k): what is in the log says which, and whether its crates came back at all.
     let infra = |e: &ci_spawn::Ended, out: &str| ci_spawn::fetch_infrastructure(e, out, dest.is_file());
-    let end = ci_spawn::run_retrying(r, feed, &child, &dir, log_path, f.timeout, Some(&dest), None, root, infra)?;
-    std::fs::remove_dir_all(&dir).ok();
+    let end = match ci_spawn::run_retrying(r, feed, &child, dir, log_path, f.timeout, Some(dest), None, root, infra) {
+        Ok(e) => e,
+        Err(e) => {
+            let why = format!("{e:#}");
+            let _ = std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed: {why}\n").as_bytes());
+            owner.finish(SharedEnd { kept: None, run, why: Some(why), error: true });
+            return Err(e);
+        }
+    };
     let ended_at = crate::forge::now();
     let why = match end.ended {
-        ci_spawn::Ended::Exited(0) if dest.is_file() => {
-            std::io::Write::write_all(&mut log, format!("microforge: the fetch box ended at {ended_at}\n").as_bytes())?;
-            return Ok(None);
-        }
+        ci_spawn::Ended::Exited(0) if dest.is_file() => match keep_fetch(root, key, run, dest) {
+            Ok(tar) => {
+                std::io::Write::write_all(&mut log, format!("microforge: the fetch box ended at {ended_at}\n").as_bytes())?;
+                owner.finish(SharedEnd { kept: Some(tar), run, why: None, error: false });
+                return Ok(None);
+            }
+            Err(e) => format!("its archive couldn't be kept: {e:#}"),
+        },
         ci_spawn::Ended::Exited(0) => "it sent no crates".to_string(),
         ci_spawn::Ended::Exited(c) => format!("it exited {c}"),
         ci_spawn::Ended::Box(why) => explain_box_end(&why),
         ci_spawn::Ended::TimedOut => format!("it took longer than {}s", f.timeout.as_secs()),
     };
     std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed at {ended_at}: {why}\n").as_bytes())?;
+    owner.finish(SharedEnd { kept: None, run, why: Some(why), error: false });
     Ok(Some(Outcome::BoxFailed(-1)))
+}
+
+/// Runs a job's fetch, once per set of lockfiles (mf-3i7): an archive an earlier fetch kept, or
+/// the box another job is running for the same key now, so a job starts no box of its own then.
+/// Ok(None) when the crates are in `<boxdir>/.mf-fetched.tar` (or there was nothing to fetch);
+/// Ok(Some(outcome)) when the job ends here, its log saying why.
+#[allow(clippy::too_many_arguments)]
+fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, work: &Path, boxdir: &Path, profile: &Profile, name: &str, run: u64, log_path: &Path, root: &Path) -> Result<Option<Outcome>> {
+    let dir = boxdir.with_extension("fetch");
+    std::fs::create_dir_all(&dir)?;
+    let payload = fetch_payload(work, &dir, f)?;
+    let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
+    if payload.locks == 0 {
+        std::io::Write::write_all(&mut log, b"microforge: no Cargo.lock or package-lock.json to fetch for\n")?;
+        std::fs::remove_dir_all(&dir).ok();
+        return Ok(None);
+    }
+    let key = fetch_key(&payload, profile, f);
+    let short = &key[..12];
+    let dest = boxdir.join(FETCHED);
+    let id = fetch_id(root, &key);
+    enum Claim {
+        Kept(u64),
+        Wait(Arc<SharedFetch>),
+        First(Arc<SharedFetch>),
+    }
+    // The cache and the running boxes under one lock: between them a job must find one or the
+    // other, never neither (a box that just ended has kept its archive first).
+    let claim = {
+        let mut g = FETCHING.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        match (kept_fetch(root, &key), map.get(&id).cloned()) {
+            (Some((tar, from_run)), _) => {
+                // Taken under the lock the prune takes, so it can't go between the lookup and this.
+                take_fetch(&tar, &dest)?;
+                Claim::Kept(from_run)
+            }
+            (None, Some(s)) => Claim::Wait(s),
+            (None, None) => {
+                let s = Arc::new(SharedFetch { end: Mutex::new(None), done: Condvar::new(), #[cfg(test)] waiting: Default::default() });
+                map.insert(id.clone(), s.clone());
+                Claim::First(s)
+            }
+        }
+    };
+    let out = match claim {
+        Claim::Kept(from_run) => {
+            std::io::Write::write_all(&mut log, format!("microforge: crates from an earlier fetch ({short}, run {from_run})\n").as_bytes())?;
+            Ok(None)
+        }
+        Claim::Wait(shared) => {
+            #[cfg(test)]
+            shared.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let end = {
+                let mut e = shared.end.lock().unwrap();
+                while e.is_none() {
+                    e = shared.done.wait(e).unwrap();
+                }
+                e.clone().unwrap()
+            };
+            match &end.kept {
+                Some(tar) => {
+                    // Under the fetch lock, as the prune takes it: the archive it was told of is
+                    // there to link, not taken by another key's keep before this job has it.
+                    let linked = {
+                        let _g = FETCHING.lock().unwrap();
+                        tar.is_file().then(|| take_fetch(tar, &dest)).transpose()?
+                    };
+                    match linked {
+                        Some(()) => {
+                            std::io::Write::write_all(&mut log, format!("microforge: crates from an earlier fetch ({short}, run {})\n", end.run).as_bytes())?;
+                            Ok(None)
+                        }
+                        // Kept, then pruned before this job linked it (the oldest, and other keys
+                        // were kept meanwhile): fetch it here instead, alone now that that box ended.
+                        None => {
+                            let s = Arc::new(SharedFetch { end: Mutex::new(None), done: Condvar::new(), #[cfg(test)] waiting: Default::default() });
+                            FETCHING.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.clone(), s.clone());
+                            run_fetch_box(r, f, feed, &dir, &dest, profile, name, run, log_path, root, &key, id, s, payload.locks)
+                        }
+                    }
+                }
+                None => {
+                    // The same end as the job whose box it was: the same outcome, and the same
+                    // summary in the note (mf-3i7).
+                    let why = end.why.clone().unwrap_or_default();
+                    if end.error {
+                        return Err(anyhow::anyhow!("{why}"));
+                    }
+                    std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed: {why}\n").as_bytes())?;
+                    Ok(Some(Outcome::BoxFailed(-1)))
+                }
+            }
+        }
+        Claim::First(shared) => run_fetch_box(r, f, feed, &dir, &dest, profile, name, run, log_path, root, &key, id, shared, payload.locks),
+    };
+    std::fs::remove_dir_all(&dir).ok();
+    out
+}
+
+/// How many jobs this process has waiting for a fetch in `root`'s data root (mf-3i7's tests,
+/// to know a second job reached the shared fetch rather than start a box).
+#[cfg(test)]
+fn fetch_waiters(root: &Path) -> usize {
+    use std::sync::atomic::Ordering;
+    let prefix = format!("{}:", root.display());
+    FETCHING.lock().unwrap().as_ref().map_or(0, |m| m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, s)| s.waiting.load(Ordering::SeqCst)).sum())
 }
 
 fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, PathBuf)], overlays: &[(PathBuf, PathBuf)]) -> String {
@@ -2782,7 +3080,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         feed.offer_to_children(&r.gateway)?;
         let name = box_name(job);
         if let (true, Some(f)) = (profile.fetch, &r.fetch) {
-            if let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, log_path, &ctx.forge.root.dir)? {
+            if let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, ctx.run, log_path, &ctx.forge.root.dir)? {
                 return Ok(failed);
             }
         }
@@ -3252,7 +3550,7 @@ mod tests {
             ("README.md", "words\n"),
         ]);
         let out = tempfile::tempdir().unwrap();
-        let locks = fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).unwrap();
+        let locks = fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).unwrap().locks;
         assert_eq!(locks, 2, "the root's and fuzz/'s, not experiments/'s");
         let src = out.path().join("src");
         for f in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "crates/a/Cargo.toml", "fuzz/Cargo.lock"] {
@@ -3318,7 +3616,7 @@ mod tests {
         let seed = t.path().join("seed"); // an image with no cargo registry
         let w = repo_with(&[("package.json", "{}\n"), ("package-lock.json", "{}\n"), ("node_modules/x/package.json", "{}\n"), ("src/a.js", "x\n")]);
         let boxdir = t.path().join("fetch");
-        assert_eq!(fetch_payload(w.path(), &boxdir, &fetch_cfg(&seed)).unwrap(), 1, "one lockfile");
+        assert_eq!(fetch_payload(w.path(), &boxdir, &fetch_cfg(&seed)).unwrap().locks, 1, "one lockfile");
         assert!(boxdir.join("src/package-lock.json").is_file() && boxdir.join("src/package.json").is_file());
         assert!(!boxdir.join("src/node_modules").exists() && !boxdir.join("src/src/a.js").exists(), "manifests only");
         let bin = t.path().join("bin");
@@ -3365,7 +3663,7 @@ mod tests {
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()) };
         feed.offer_to_children(&r.gateway).unwrap();
         let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None };
-        let out = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", &log, root.path()).unwrap();
+        let out = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", 7, &log, root.path()).unwrap();
         assert!(matches!(out, Some(Outcome::BoxFailed(-1))), "a second fetch box that ends too ends the job");
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("retried on n1: its fetch box ended without a status"), "{text}");
@@ -3373,6 +3671,264 @@ mod tests {
         let a = asks.lock().unwrap();
         assert_eq!(a.len(), 2, "one retry, not more: {:?}", *a);
         assert!(a[1].0.iter().any(|n| n == "n1"), "the retry avoids the node that failed: {:?}", a[1]);
+    }
+
+    /// A profile with `fetch = true`, as `[ci]` and `[ci.profile.*]` give one.
+    fn fetch_profile() -> Profile {
+        Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None }
+    }
+
+    /// Stand-ins for what a fetch box's npm does: puts one package in its cache, or fails as it
+    /// would at a registry that refused the download.
+    fn fake_fetch_bin(dir: &Path, code: i32) -> PathBuf {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let body = format!(
+            "#!/bin/sh\nif [ {code} -ne 0 ]; then echo 'npm: the registry refused the download' >&2; exit {code}; fi\nc=\nwhile [ $# -gt 0 ]; do [ \"$1\" = --cache ] && c=$2; shift; done\nmkdir -p \"$c/_cacache\" && echo pkg > \"$c/_cacache/lit\"\n"
+        );
+        std::fs::write(bin.join("npm"), body).unwrap();
+        assert!(Command::new("chmod").arg("+x").arg(bin.join("npm")).status().unwrap().success());
+        bin
+    }
+
+    /// One job's fetch of run `run`, through the same path a job's `execute` takes.
+    #[allow(clippy::too_many_arguments)]
+    fn a_fetch(gw: &str, feed: &ci_spawn::Feed, f: &ci_spawn::Fetch, work: &Path, boxdir: &Path, log: &Path, root: &Path, run: u64) -> Result<Option<Outcome>> {
+        std::fs::create_dir_all(boxdir).unwrap();
+        std::fs::write(log, "").unwrap();
+        let r = SpawnRunner { gateway: gw.to_string(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()) };
+        feed.offer_to_children(&r.gateway).unwrap();
+        fetch_crates(&r, f, feed, work, boxdir, &fetch_profile(), "wf/job", run, log, root)
+    }
+
+    /// The keys of the archives the data root keeps now.
+    fn kept_keys(root: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(fetch_dir(root))
+            .map(|d| {
+                d.flatten()
+                    .filter_map(|e| e.file_name().to_string_lossy().to_string().strip_suffix(".tar").map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// The key a checkout's lockfiles and this fetch make (mf-3i7).
+    fn key_of(work: &Path, probe: &Path, f: &ci_spawn::Fetch) -> String {
+        fetch_key(&fetch_payload(work, probe, f).unwrap(), &fetch_profile(), f)
+    }
+
+    /// Waits for `until` (an event another thread works towards), with a generous bound.
+    fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let t0 = Instant::now();
+        while !ok() && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ok(), "waited {} s for {what}", t0.elapsed().as_secs());
+    }
+
+    #[test]
+    fn two_jobs_with_the_same_lockfiles_in_a_run_start_one_fetch_box() {
+        // mf-3i7: a run's jobs read the same lockfiles. The first fetches; the next uses what it
+        // fetched, so a job waits for room for its job's box only.
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let bin = fake_fetch_bin(t.path(), 0);
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &bin, None);
+        let f = fetch_cfg(&t.path().join("seed"));
+        let w = repo_with(&[("package.json", "{}\n"), ("package-lock.json", "{}\n")]);
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        a_fetch(&gw, &feed, &f, w.path(), &a, &t.path().join("a.log"), root.path(), 7).unwrap();
+        a_fetch(&gw, &feed, &f, w.path(), &b, &t.path().join("b.log"), root.path(), 7).unwrap();
+        let boxes = spawns.lock().unwrap().clone();
+        assert_eq!(boxes.len(), 1, "one fetch box for the run: {boxes:?}");
+        assert!(a.join(FETCHED).is_file() && b.join(FETCHED).is_file(), "both job boxes have the crates at {FETCHED}");
+        let log = std::fs::read_to_string(t.path().join("b.log")).unwrap();
+        assert!(log.contains("microforge: crates from an earlier fetch (") && log.contains(", run 7)"), "{log}");
+    }
+
+    #[test]
+    fn a_second_run_with_the_same_lockfiles_starts_no_fetch_box() {
+        // mf-3i7: what a passed fetch kept serves the next run of the same lockfiles, image and
+        // fetch settings.
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let bin = fake_fetch_bin(t.path(), 0);
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &bin, None);
+        let f = fetch_cfg(&t.path().join("seed"));
+        let w = repo_with(&[("package-lock.json", "{}\n")]);
+        a_fetch(&gw, &feed, &f, w.path(), &t.path().join("a"), &t.path().join("a.log"), root.path(), 7).unwrap();
+        assert_eq!(spawns.lock().unwrap().len(), 1);
+        a_fetch(&gw, &feed, &f, w.path(), &t.path().join("b"), &t.path().join("b.log"), root.path(), 8).unwrap();
+        let boxes = spawns.lock().unwrap().clone();
+        assert_eq!(boxes.len(), 1, "the second run starts no box: {boxes:?}");
+        assert!(t.path().join("b").join(FETCHED).is_file(), "the earlier archive is in its box directory");
+        let log = std::fs::read_to_string(t.path().join("b.log")).unwrap();
+        assert!(log.contains("crates from an earlier fetch (") && log.contains(", run 7)"), "the run that fetched it: {log}");
+    }
+
+    #[test]
+    fn a_changed_npmrc_starts_a_fetch_and_a_changed_source_file_does_not() {
+        // mf-3i7: a registry in .npmrc changes what is fetched though the lockfile doesn't; a
+        // source file (the box gets only an empty stand-in for it) never does.
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let bin = fake_fetch_bin(t.path(), 0);
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &bin, None);
+        let f = fetch_cfg(&t.path().join("seed"));
+        let lock = ("package-lock.json", "{\"v\":1}\n");
+        let a = repo_with(&[lock, (".npmrc", "registry=https://a.example/\n"), ("src/main.rs", "fn main() {}\n")]);
+        let b = repo_with(&[lock, (".npmrc", "registry=https://a.example/\n"), ("src/main.rs", "fn main() { println!(); }\n")]);
+        let c = repo_with(&[lock, (".npmrc", "registry=https://b.example/\n"), ("src/main.rs", "fn main() {}\n")]);
+        a_fetch(&gw, &feed, &f, a.path(), &t.path().join("a"), &t.path().join("a.log"), root.path(), 7).unwrap();
+        a_fetch(&gw, &feed, &f, b.path(), &t.path().join("b"), &t.path().join("b.log"), root.path(), 8).unwrap();
+        assert_eq!(spawns.lock().unwrap().len(), 1, "a changed source file reuses the archive");
+        a_fetch(&gw, &feed, &f, c.path(), &t.path().join("c"), &t.path().join("c.log"), root.path(), 9).unwrap();
+        assert_eq!(spawns.lock().unwrap().len(), 2, "a changed .npmrc is fetched anew");
+    }
+
+    #[test]
+    fn a_changed_lockfile_starts_a_fetch_of_its_own() {
+        // mf-3i7: the key is the lockfiles' contents, so a changed one is fetched, not answered
+        // from the archive of the one before it.
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let bin = fake_fetch_bin(t.path(), 0);
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &bin, None);
+        let f = fetch_cfg(&t.path().join("seed"));
+        let old = repo_with(&[("package-lock.json", "{\"v\":1}\n")]);
+        let new = repo_with(&[("package-lock.json", "{\"v\":2}\n")]);
+        a_fetch(&gw, &feed, &f, old.path(), &t.path().join("a"), &t.path().join("a.log"), root.path(), 7).unwrap();
+        a_fetch(&gw, &feed, &f, old.path(), &t.path().join("b"), &t.path().join("b.log"), root.path(), 7).unwrap();
+        assert_eq!(spawns.lock().unwrap().len(), 1, "the old lockfiles' archive serves again");
+        a_fetch(&gw, &feed, &f, new.path(), &t.path().join("c"), &t.path().join("c.log"), root.path(), 8).unwrap();
+        let boxes = spawns.lock().unwrap().clone();
+        assert_eq!(boxes.len(), 2, "the changed lockfile is fetched: {boxes:?}");
+        let log = std::fs::read_to_string(t.path().join("c.log")).unwrap();
+        assert!(!log.contains("crates from an earlier fetch"), "{log}");
+        let keys = kept_keys(root.path());
+        assert!(keys.contains(&key_of(old.path(), &t.path().join("p1"), &f)) && keys.contains(&key_of(new.path(), &t.path().join("p2"), &f)), "{keys:?}");
+    }
+
+    #[test]
+    fn a_failed_fetch_is_neither_kept_nor_reused() {
+        // mf-3i7: a box that failed kept nothing, so the next job of those lockfiles fetches
+        // again rather than use an archive that isn't there.
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let f = fetch_cfg(&t.path().join("seed"));
+        let good = repo_with(&[("package-lock.json", "{\"v\":1}\n")]);
+        let bad = repo_with(&[("package-lock.json", "{\"v\":2}\n")]);
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &fake_fetch_bin(t.path(), 0), None);
+        a_fetch(&gw, &feed, &f, good.path(), &t.path().join("a"), &t.path().join("a.log"), root.path(), 7).unwrap();
+        assert_eq!(kept_keys(root.path()).len(), 1, "a passed fetch is kept");
+        // This box's npm fails as its own (no network errors): no retry, and nothing to keep.
+        let bad_bin = fake_fetch_bin(&t.path().join("bad"), 3);
+        let (bad_gw, bad_spawns) = ci_spawn::passing_gateway(&feed, t.path().join("bad-boxes"), &bad_bin, None);
+        let out = a_fetch(&bad_gw, &feed, &f, bad.path(), &t.path().join("b"), &t.path().join("b.log"), root.path(), 8).unwrap();
+        let failed = matches!(out, Some(Outcome::BoxFailed(-1)));
+        assert!(failed, "the job ends where its fetch failed");
+        assert_eq!(bad_spawns.lock().unwrap().len(), 1, "a failure of the box's own isn't retried");
+        let key_b = key_of(bad.path(), &t.path().join("p"), &f);
+        assert!(!fetch_dir(root.path()).join(format!("{key_b}.tar")).exists(), "a failed fetch is never kept");
+        a_fetch(&gw, &feed, &f, bad.path(), &t.path().join("c"), &t.path().join("c.log"), root.path(), 9).unwrap();
+        let boxes = spawns.lock().unwrap().clone();
+        assert_eq!(boxes.len(), 2, "the same lockfiles fetch again after the failure: {boxes:?}");
+        assert!(fetch_dir(root.path()).join(format!("{key_b}.tar")).exists(), "and what passed is kept");
+    }
+
+    #[test]
+    fn the_oldest_fetch_archive_goes_when_the_bound_is_passed() {
+        // mf-3i7: a data root keeps FETCH_KEEP archives, newest; the oldest goes as one is kept,
+        // and never from under a job whose box meanwhile uses it.
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let bin = fake_fetch_bin(t.path(), 0);
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &bin, None);
+        let f = fetch_cfg(&t.path().join("seed"));
+        let mut keys = vec![];
+        for i in 0..FETCH_KEEP + 1 {
+            let w = repo_with(&[("package-lock.json", &format!("{{\"v\":{i}}}\n"))]);
+            keys.push(key_of(w.path(), &t.path().join(format!("probe{i}")), &f));
+            a_fetch(&gw, &feed, &f, w.path(), &t.path().join(format!("job{i}")), &t.path().join(format!("job{i}.log")), root.path(), i as u64 + 1).unwrap();
+        }
+        assert_eq!(spawns.lock().unwrap().len(), FETCH_KEEP + 1, "each new lockfile fetches");
+        let kept = kept_keys(root.path());
+        assert_eq!(kept.len(), FETCH_KEEP, "the bound holds: {kept:?}");
+        assert!(!kept.contains(&keys[0]), "the oldest went: {kept:?}");
+        assert!(kept.contains(keys.last().unwrap()));
+        // The first job's box directory still has its archive: the cache dropped its link, not
+        // the job's.
+        let first = t.path().join("job0").join(FETCHED);
+        assert!(first.is_file(), "the job's own link to the archive stays");
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&first).output().unwrap().stdout).unwrap();
+        assert!(listed.contains(".npm-cache/_cacache/lit"), "{listed}");
+    }
+
+    #[test]
+    fn two_jobs_asking_at_once_share_one_fetch_box() {
+        // mf-3i7: jobs that need the same fetch at the same time share the first one's box; the
+        // second waits in the process (no second box, no polling of files).
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let gate = Arc::new(ci_spawn::SpawnGate::shut());
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &fake_fetch_bin(t.path(), 0), Some(gate.clone()));
+        let f = fetch_cfg(&t.path().join("seed"));
+        let w = repo_with(&[("package-lock.json", "{}\n")]);
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        let (boxes, waiting) = std::thread::scope(|sc| {
+            let ta = sc.spawn(|| a_fetch(&gw, &feed, &f, w.path(), &a, &t.path().join("a.log"), root.path(), 7));
+            // Its box is at the gateway, held there: the fetch is this process's now.
+            until("the first fetch box to start", || !spawns.lock().unwrap().is_empty());
+            let tb = sc.spawn(|| a_fetch(&gw, &feed, &f, w.path(), &b, &t.path().join("b.log"), root.path(), 7));
+            // It waits here, or starts a box of its own (which the gateway holds too).
+            until("the second job to wait for the first", || fetch_waiters(root.path()) == 1 || spawns.lock().unwrap().len() > 1);
+            let seen = (spawns.lock().unwrap().len(), fetch_waiters(root.path()));
+            gate.open();
+            ta.join().unwrap().unwrap();
+            tb.join().unwrap().unwrap();
+            seen
+        });
+        assert_eq!(boxes, 1, "one box, not two: {:?}", *spawns.lock().unwrap());
+        assert_eq!(waiting, 1, "the second job waits for the first's box");
+        assert!(a.join(FETCHED).is_file() && b.join(FETCHED).is_file(), "both jobs get the crates");
+        let log = std::fs::read_to_string(t.path().join("b.log")).unwrap();
+        assert!(log.contains("crates from an earlier fetch (") && log.contains(", run 7)"), "{log}");
+    }
+
+    #[test]
+    fn jobs_that_share_a_failed_fetch_fail_as_the_first_did() {
+        // mf-3i7: a shared box that fails ends every job waiting for it as it ended the first,
+        // with the same summary, rather than each waiting for a box that will not come.
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let gate = Arc::new(ci_spawn::SpawnGate::shut());
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &fake_fetch_bin(t.path(), 3), Some(gate.clone()));
+        let f = fetch_cfg(&t.path().join("seed"));
+        let w = repo_with(&[("package-lock.json", "{}\n")]);
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        let (out_a, out_b, boxes, waiting) = std::thread::scope(|sc| {
+            let ta = sc.spawn(|| a_fetch(&gw, &feed, &f, w.path(), &a, &t.path().join("a.log"), root.path(), 7));
+            until("the first fetch box to start", || !spawns.lock().unwrap().is_empty());
+            let tb = sc.spawn(|| a_fetch(&gw, &feed, &f, w.path(), &b, &t.path().join("b.log"), root.path(), 7));
+            // It waits here, or starts a box of its own (which the gateway holds too).
+            until("the second job to wait for the first", || fetch_waiters(root.path()) == 1 || spawns.lock().unwrap().len() > 1);
+            let seen = (spawns.lock().unwrap().len(), fetch_waiters(root.path()));
+            gate.open();
+            let (out_a, out_b) = (ta.join().unwrap().unwrap(), tb.join().unwrap().unwrap());
+            (out_a, out_b, seen.0, seen.1)
+        });
+        assert!(matches!(out_a, Some(Outcome::BoxFailed(-1))), "the first job ends where its fetch failed");
+        assert!(matches!(out_b, Some(Outcome::BoxFailed(-1))), "the waiting job fails as the first did");
+        let seen = spawns.lock().unwrap().clone();
+        assert_eq!(boxes, 1, "one box for both: {seen:?}");
+        assert_eq!(waiting, 1, "the second job waits for the first's box");
+        for who in ["a", "b"] {
+            let log = std::fs::read_to_string(t.path().join(format!("{who}.log"))).unwrap();
+            assert!(log.contains("fetching crates or npm packages failed"), "{who}: {log}");
+        }
+        assert!(kept_keys(root.path()).is_empty(), "a failed fetch is never kept");
     }
 
     #[test]
