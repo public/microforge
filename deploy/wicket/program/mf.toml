@@ -72,6 +72,13 @@ CARGO_NET_OFFLINE = "true"
 # runs-on: rust (microforge)
 [ci.profile.rust]
 fetch = true
+# mf's own tests take about 4 minutes on home1 and 25 on ovh (6 older vCPUs, Wicket 2026-12-10):
+# home1 first, ovh only when home1 has no room, and time enough to finish there.
+prefer = ["local"]
+timeout_s = 2700
+# 4 cpus, as the wicket profile: wicket admits a box only if its cpus fit beside the running ones,
+# so ovh (6 vCPUs) runs at most one of these heavy boxes at a time (Alex, 2026-12-10).
+cpus = 4
 
 # runs-on: web (mf-xxc; repo ma, a Lit design system). Node and Chromium (CHROME_PATH), no Rust; the
 # fetch box npm-installs each package-lock.json into a cache the job reads offline (npm ci --offline).

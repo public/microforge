@@ -3,7 +3,7 @@
 jobs:
   test:
     runs-on: rust
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: scripts parse
         run: for f in deploy/*.sh; do sh -n "$f"; done
