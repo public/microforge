@@ -249,6 +249,12 @@ git config --global credential.https://home1.local:20000.helper \
   head's run, its jobs, and a log that follows a running job, with "Run CI again". A browser that
   isn't signed in is sent to `/ui/signin` and back. `GET /api/repos/<repo>/ci/branches` is the
   same list for a token.
+- **A job's or run's time is waiting and running, apart (mf-og6).** `mf ci status`, `mf status`,
+  `mf queue`, `mf outcome`, the CI page and `--json` say e.g. `ran 1m11s after waiting 9m34s`,
+  never one total. Waiting is the queue, room for the fetch box, the fetch box itself and room for
+  the job's box; running starts when the job's own box fetches its payload and ends with the job.
+  The job log says, with times, when it began waiting for room, got it, ran the fetch box, and
+  started the job box; an older note without the split still shows its one duration.
 - `mf serve --tls-listen 0.0.0.0:443 --tls-cert C --tls-key K` also serves HTTPS, beside
   plain HTTP on `--listen` (then keep that on loopback). A client trusts a self-signed certificate with
   `MF_CA_FILE=<cert.pem>`; git with `http.sslCAInfo`.

@@ -26,6 +26,13 @@ pub struct CiNote {
     pub started: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_s: Option<u64>,
+    /// Time before its first job box ran, and from then to its end (mf-og6): waiting is the
+    /// queue, room for a fetch box, the fetch box itself and room for the job box; running is
+    /// the job box's own time. `duration_s` stays for older readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub log: String,
@@ -54,6 +61,12 @@ pub struct JobResult {
     pub started: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_s: Option<u64>,
+    /// Waiting from its start to its job box fetching its payload, and running from there to its
+    /// end (mf-og6). Never one total: `duration_s` stays for older readers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// The run whose log this job's is in, when it isn't the note's run: a
@@ -1151,6 +1164,10 @@ impl Forge {
                     // How long its kind of run usually waits, and then runs: apart, never as one total.
                     "ci_typical_wait_s": typical_of(&name, kind).map(|t| t.0),
                     "ci_typical_run_s": typical_of(&name, kind).map(|t| t.1),
+                    // How long this run waited and ran, once it has a verdict: from its job boxes.
+                    "ci_waited_s": run_note.as_ref().and_then(|n| n.waited_s),
+                    "ci_ran_s": run_note.as_ref().and_then(|n| n.ran_s),
+                    "ci_duration_s": run_note.as_ref().and_then(|n| n.duration_s),
                     // Why the queue dropped it, while it's where it was then (mf-ab8).
                     "dropped": drops.iter().find(|(r, f, _, at)| r == &name && f == &full && at == &sha && queued.is_none()).map(|(_, _, why, _)| why.clone()),
                     "ahead": ahead,
@@ -1203,9 +1220,16 @@ impl Forge {
             for j in n.jobs.iter_mut().filter(|j| j.status != "pass") {
                 j.summary = Some(format!("runs again (was {}{})", j.status, j.summary.as_deref().map(|x| format!(": {x}")).unwrap_or_default()));
                 j.status = "queued".into();
+                // Its run before's timing isn't this run's: it has not started yet.
+                j.duration_s = None;
+                j.waited_s = None;
+                j.ran_s = None;
+                j.box_started = None;
             }
             n.sha = sha.to_string();
             n.duration_s = None;
+            n.waited_s = None;
+            n.ran_s = None;
         }
         Some(n)
     }
@@ -1254,6 +1278,8 @@ impl Forge {
                     "run": ci.as_ref().map(|n| n.run),
                     "started": ci.as_ref().map(|n| n.started.clone()),
                     "duration_s": ci.as_ref().and_then(|n| n.duration_s),
+                    "waited_s": ci.as_ref().and_then(|n| n.waited_s),
+                    "ran_s": ci.as_ref().and_then(|n| n.ran_s),
                 }))
                 .collect::<Vec<_>>()
         ))
@@ -1790,6 +1816,26 @@ mod tests {
         assert_eq!((b["waiting_on"].as_str(), b["requested"].as_bool()), (Some("review"), Some(true)), "the next build has the request: {b}");
         // Nothing changed since: the next pass builds nothing.
         assert!(!f.forge.warm_queue("r").unwrap(), "an unchanged repo is not rebuilt");
+    }
+
+    #[test]
+    fn the_queue_and_ci_json_carry_a_runs_waiting_and_running_apart() {
+        // mf-og6: the API hands the new fields on, never only their sum.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/t", Some("main"), "t");
+        let n: CiNote = serde_json::from_value(json!({
+            "status": "pass", "run": 7, "sha": sha, "ref": "refs/heads/agent/t", "started": "2026-12-09T19:00:00Z",
+            "duration_s": 645, "waited_s": 574, "ran_s": 71, "log": "mf ci log 7",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "duration_s": 645, "waited_s": 574, "ran_s": 71 }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        let q = f.forge.queue(Some("r")).unwrap();
+        let b = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/t").unwrap_or_else(|| panic!("no branch in {q}"));
+        assert_eq!((b["ci_waited_s"].as_u64(), b["ci_ran_s"].as_u64()), (Some(574), Some(71)), "{b}");
+        let bs = f.forge.ci_branches("r").unwrap();
+        let b = bs.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/t").unwrap_or_else(|| panic!("no branch in {bs}"));
+        assert_eq!((b["waited_s"].as_u64(), b["ran_s"].as_u64()), (Some(574), Some(71)), "{b}");
     }
 
     #[test]

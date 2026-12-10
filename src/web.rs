@@ -50,6 +50,8 @@ nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), here
 if (repo) nav.append(link('/ui/ci/' + encodeURIComponent(repo), repo));
 function row(cells) {{ const tr = el('tr'); for (const c of cells) {{ const td = el('td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 function status(s) {{ return el('span', s || 'none', 's ' + (s || '')); }}
+// A job's waiting and running apart, never one total (mf-og6); an old note has only its duration.
+const jobTiming = j => j.waited_s != null && j.ran_s != null ? 'ran ' + took(j.ran_s) + ' after waiting ' + took(j.waited_s) : took(j.duration_s);
 const head = cells => {{ const tr = row(cells); tr.className = 'head'; return tr; }};
 async function repos() {{
   const rs = await get('/api/repos'); const t = el('table');
@@ -108,7 +110,7 @@ async function run() {{
   ci = st.ci; sha = st.sha || ''; sub.replaceChildren(el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit', ' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'));
   const t = el('table'); t.append(head(['', 'job', 'summary', 'took']));
   const all = row(['', 'every job', '', '']); all.className = 'job' + (job ? '' : ' on'); all.onclick = () => {{ job = null; stopStream(); run(); }}; t.append(all);
-  for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, el('span', took(j.duration_s), 'when')]); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
+  for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, el('span', jobTiming(j), 'when')]); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
   const again = el('button', 'Run CI again'); again.disabled = !!(ci && live(ci.status));
   again.onclick = async () => {{ try {{ const r = await fetch('/api/repos/' + encodeURIComponent(repo) + '/ci/run', {{method: 'POST', headers: {{'content-type': 'application/json', 'X-MF-Page': '1'}}, body: JSON.stringify({{ref: branch}})}}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); say(j.queued ? 'Queued.' : 'It is already queued or running.'); runTimer = setTimeout(run, 1500); }} catch (e) {{ say('Not queued: ' + e.message); }} }};
   // The queue starts its candidate's runs itself.
@@ -152,8 +154,9 @@ const ciOf = b => {{
 }};
 // How long it's been at it: running since its run started, or waiting since it was queued.
 // How long it has waited and run, never as one total (Alex, 2026-12-06), and the estimates for
-// each from the repo's recent passed runs: waiting is in the queue and for room for its boxes;
-// running is from its first box starting. Exact times on hover.
+// each from the repo's recent passed runs: waiting is in the queue, room for its fetch box, the
+// fetch box itself and room for its job box; running is from its job box's own start (mf-og6).
+// Exact times on hover.
 const timing = b => {{
   const secs = iso => (Date.now() - Date.parse(iso)) / 1000, apart = (a, z) => (Date.parse(z) - Date.parse(a)) / 1000;
   const from = b.queued_at || b.ci_started, tw = b.ci_typical_wait_s, tr = b.ci_typical_run_s;
@@ -422,4 +425,19 @@ const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityS
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
 tick();
 </script>"#
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_ci_page_shows_a_jobs_waiting_and_running_apart_never_one_total() {
+        // mf-og6: the "took" column says "ran ... after waiting ..." from the job's own box start,
+        // and an older note's single duration still reads.
+        let page = super::ci_page();
+        assert!(page.contains("j.waited_s") && page.contains("j.ran_s"), "the job table reads the split");
+        assert!(page.contains("jobTiming(j)"), "the job table uses the split");
+        assert!(!page.contains("el('span', took(j.duration_s), 'when')"), "the job table never shows one combined total");
+        let queue = super::queue_page();
+        assert!(queue.contains("ci_running_since"), "the queue's timing starts with the job box");
+    }
 }

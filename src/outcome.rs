@@ -358,10 +358,11 @@ fn run_json(n: &CiNote) -> Value {
         .jobs
         .iter()
         .filter(|j| !matches!(j.status.as_str(), "pass" | "skipped"))
-        .map(|j| json!({ "job": j.job, "status": j.status, "summary": j.summary, "run": j.run }))
+        .map(|j| json!({ "job": j.job, "status": j.status, "summary": j.summary, "run": j.run, "waited_s": j.waited_s, "ran_s": j.ran_s, "duration_s": j.duration_s }))
         .collect();
     json!({
         "run": n.run, "status": n.status, "started": n.started, "duration_s": n.duration_s,
+        "waited_s": n.waited_s, "ran_s": n.ran_s,
         "summary": n.summary, "log": n.log, "failed_jobs": failed,
     })
 }
@@ -532,6 +533,25 @@ mod tests {
         let by_bead = f.forge.outcome("r", Some("mf-em5"), None).unwrap();
         assert_eq!(by_bead["branches"].as_array().unwrap().len(), 1, "{by_bead}");
         assert_eq!(by_bead["branches"][0]["ref"], b);
+    }
+
+    #[test]
+    fn a_runs_json_carries_its_waiting_and_running_apart() {
+        // mf-og6: the outcome hands the new fields on, for --json and its text.
+        let f = fx();
+        let b = "refs/heads/agent/mf-og6-run";
+        let sha = f.commit("agent/mf-og6-run", Some("main"), "run");
+        let n: CiNote = serde_json::from_value(json!({
+            "status": "pass", "run": 9, "sha": sha, "ref": b, "started": "2026-12-09T19:00:00Z",
+            "duration_s": 645, "waited_s": 574, "ran_s": 71, "log": "mf ci log 9",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "duration_s": 645, "waited_s": 574, "ran_s": 71 }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        let o = f.forge.outcome("r", Some("agent/mf-og6-run"), None).unwrap();
+        let r = &branch(&o, b)["heads"][0]["runs"][0];
+        assert_eq!((r["waited_s"].as_u64(), r["ran_s"].as_u64()), (Some(574), Some(71)), "{o}");
+        assert_eq!(r["failed_jobs"].as_array().unwrap().len(), 0);
     }
 
     #[test]

@@ -431,7 +431,10 @@ impl Client {
             let sha = v["sha"].as_str().unwrap_or("");
             let ci = match &v["ci"] {
                 Value::Null => "none".to_string(),
-                c => format!("{} (run {})", c["status"].as_str().unwrap_or("?"), c["run"]),
+                c => {
+                    let timing = timed(c);
+                    format!("{} (run {}){}", c["status"].as_str().unwrap_or("?"), c["run"], if timing.is_empty() { String::new() } else { format!(" — {timing}") })
+                }
             };
             let issue = v["issue"].as_str().map(|i| format!(" (issue {i})")).unwrap_or_default();
             let mut s = format!(
@@ -478,14 +481,17 @@ impl Client {
         let sha = v["sha"].as_str().unwrap_or("");
         match &v["ci"] {
             Value::Null => format!("{}: no CI result yet", &sha[..12.min(sha.len())]),
-            c => format!(
-                "{}: {} (run {}, {}){}",
-                &sha[..12.min(sha.len())],
-                c["status"].as_str().unwrap_or("?"),
-                c["run"],
-                c["summary"].as_str().unwrap_or("in progress"),
-                c["duration_s"].as_u64().map(|d| format!(" in {d}s")).unwrap_or_default()
-            ),
+            c => {
+                let timing = timed(c);
+                format!(
+                    "{}: {} (run {}, {}){}",
+                    &sha[..12.min(sha.len())],
+                    c["status"].as_str().unwrap_or("?"),
+                    c["run"],
+                    c["summary"].as_str().unwrap_or("in progress"),
+                    if timing.is_empty() { String::new() } else { format!(" — {timing}") }
+                )
+            }
         }
     }
 
@@ -494,13 +500,15 @@ impl Client {
         self.print(&v, |v| {
             let mut s = Self::ci_line(v);
             for j in v["ci"]["jobs"].as_array().into_iter().flatten() {
+                let timing = timed(j);
                 s.push_str(&format!(
-                    "\n  {:<9} {} ({}){}{}",
+                    "\n  {:<9} {} ({}){}{}{}",
                     j["status"].as_str().unwrap_or("?"),
                     j["job"].as_str().unwrap_or("?"),
                     j["runs_on"].as_str().unwrap_or("?"),
                     j["summary"].as_str().map(|x| format!(" — {x}")).unwrap_or_default(),
-                    j["run"].as_u64().map(|r| format!(" [run {r}]")).unwrap_or_default()
+                    j["run"].as_u64().map(|r| format!(" [run {r}]")).unwrap_or_default(),
+                    if timing.is_empty() { String::new() } else { format!(" — {timing}") }
                 ));
                 // A job that failed lists its steps: which failed, and what never ran.
                 if j["status"] == "fail" {
@@ -1117,6 +1125,51 @@ impl Client {
     }
 }
 
+/// A duration as people say it: seconds, then minutes and hours once they read better.
+fn span(s: u64) -> String {
+    let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 {
+        if m > 0 { format!("{h}h{m}m") } else { format!("{h}h") }
+    } else if m > 0 {
+        if sec > 0 { format!("{m}m{sec}s") } else { format!("{m}m") }
+    } else {
+        format!("{sec}s")
+    }
+}
+
+/// How long something waited and then ran, never as one total (mf-og6). An old note without the
+/// split still shows its one duration.
+fn timed_parts(waited_s: Option<u64>, ran_s: Option<u64>, duration_s: Option<u64>) -> String {
+    match (waited_s, ran_s) {
+        (Some(w), Some(r)) => format!("ran {} after waiting {}", span(r), span(w)),
+        _ => duration_s.map(|d| format!("took {}", span(d))).unwrap_or_default(),
+    }
+}
+
+fn timed(v: &Value) -> String {
+    timed_parts(v["waited_s"].as_u64(), v["ran_s"].as_u64(), v["duration_s"].as_u64())
+}
+
+/// How long a queued branch has waited and run so far, never as one total: a finished run from
+/// its note's split, a running one from its queued/started time to its job box's start and then
+/// to now.
+fn queue_timing(i: &Value) -> String {
+    let finished = timed_parts(i["ci_waited_s"].as_u64(), i["ci_ran_s"].as_u64(), i["ci_duration_s"].as_u64());
+    if !finished.is_empty() {
+        return finished;
+    }
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp());
+    let from = i["queued_at"].as_str().or(i["ci_started"].as_str());
+    match (i["ci"].as_str(), from.and_then(at), i["ci_running_since"].as_str().and_then(at)) {
+        (Some("running"), Some(from), Some(box_start)) => {
+            let ran = (chrono::Utc::now().timestamp() - box_start).max(0) as u64;
+            format!("ran {} after waiting {}", span(ran), span((box_start - from).max(0) as u64))
+        }
+        (Some("queued") | Some("running"), Some(from), _) => format!("waiting {}", span((chrono::Utc::now().timestamp() - from).max(0) as u64)),
+        _ => String::new(),
+    }
+}
+
 fn origin_url() -> Option<String> {
     let out = std::process::Command::new("git").args(["remote", "get-url", "origin"]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -1358,6 +1411,10 @@ pub fn queue_by_issue(v: &Value) -> String {
                         if let Some(d) = i["dropped"].as_str() {
                             said = format!("{said}; dropped from the merge queue: {d}");
                         }
+                        let timing = queue_timing(i);
+                        if !timing.is_empty() {
+                            said = format!("{said}; {timing}");
+                        }
                         out.push(format!("{indent}{branch} {} — {said}", &sha[..8.min(sha.len())]));
                     }
                 }
@@ -1386,12 +1443,14 @@ fn outcome_text(v: &Value) -> String {
             out.push(format!("  head {} pushed/seen {}", &sha[..12.min(sha.len())], at));
             for r in h["runs"].as_array().into_iter().flatten() {
                 let failed: Vec<String> = r["failed_jobs"].as_array().into_iter().flatten().map(|j| format!("{} {}", j["job"].as_str().unwrap_or("?"), j["status"].as_str().unwrap_or("?"))).collect();
+                let timing = timed(r);
                 out.push(format!(
-                    "    CI run {} {} (started {}){}{}",
+                    "    CI run {} {} (started {}){}{}{}",
                     r["run"],
                     r["status"].as_str().unwrap_or("?"),
                     r["started"].as_str().unwrap_or("?"),
                     r["summary"].as_str().map(|s| format!(": {s}")).unwrap_or_default(),
+                    if timing.is_empty() { String::new() } else { format!("; {timing}") },
                     if failed.is_empty() { String::new() } else { format!("; failed: {}", failed.join(", ")) }
                 ));
             }
@@ -1624,6 +1683,60 @@ pub fn repo_from_origin() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{outcome_text, queue_by_state, server_of};
+    use serde_json::json;
+
+    #[test]
+    fn a_ci_line_says_how_long_it_ran_after_waiting_never_one_total() {
+        let v = json!({"sha": "abcdef012345", "ci": {"status": "pass", "run": 3, "summary": "green", "waited_s": 574, "ran_s": 71, "duration_s": 645}});
+        let s = super::Client::ci_line(&v);
+        assert!(s.contains("ran 1m11s after waiting 9m34s"), "{s}");
+        assert!(!s.contains("645"), "one combined total isn't shown: {s}");
+        // An older note has no split, and still shows its own duration.
+        let old = json!({"sha": "abcdef012345", "ci": {"status": "pass", "run": 3, "summary": "green", "duration_s": 645}});
+        let s = super::Client::ci_line(&old);
+        assert!(s.contains("took 10m45s") && !s.contains("after waiting"), "{s}");
+    }
+
+    #[test]
+    fn a_queue_line_says_how_long_a_run_ran_after_waiting() {
+        let v = json!([{
+            "repo": "r", "ref": "refs/heads/agent/mf-og6", "sha": "abcdef012345", "issue": "mf-og6",
+            "why": "green: ready to merge", "waiting_on": "merge", "ci_waited_s": 574, "ci_ran_s": 71, "ci_duration_s": 645
+        }]);
+        let s = super::queue_by_issue(&v);
+        assert!(s.contains("ran 1m11s after waiting 9m34s"), "{s}");
+        assert!(!s.contains("645"), "one combined total isn't shown: {s}");
+    }
+
+    #[test]
+    fn a_queue_line_says_how_long_a_running_branch_has_run_after_waiting() {
+        // A running branch has no note split yet: its job box's live start and its queue time
+        // say how long it has run and waited so far.
+        let now = chrono::Utc::now();
+        let q = (now - chrono::Duration::seconds(645)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let b = (now - chrono::Duration::seconds(71)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let v = json!([{
+            "repo": "r", "ref": "refs/heads/agent/mf-og6", "sha": "abcdef012345", "issue": "mf-og6",
+            "why": "CI has not finished", "waiting_on": "ci", "ci": "running", "queued_at": q, "ci_running_since": b
+        }]);
+        let s = super::queue_by_issue(&v);
+        assert!(s.contains("ran 1m1") && s.contains("after waiting 9m3"), "{s}");
+        assert!(s.contains("; ran ") && !s.contains("; took "), "{s}");
+    }
+
+    #[test]
+    fn an_outcome_run_says_how_long_it_ran_after_waiting() {
+        let v = json!({"branches": [{
+            "ref": "refs/heads/agent/mf-og6", "issue": "mf-og6",
+            "heads": [{"sha": "abcdef012345", "at": "2026-12-09T19:00:00Z", "runs": [{
+                "run": 3, "status": "pass", "started": "2026-12-09T19:00:00Z", "summary": "green",
+                "waited_s": 574, "ran_s": 71, "duration_s": 645
+            }], "reviews": []}]
+        }]});
+        let s = super::outcome_text(&v);
+        assert!(s.contains("ran 1m11s after waiting 9m34s"), "{s}");
+        assert!(!s.contains("645"), "one combined total isn't shown: {s}");
+    }
 
     #[test]
     fn the_by_state_queue_names_the_merge_queue_and_puts_the_oldest_request_first() {

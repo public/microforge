@@ -492,9 +492,24 @@ pub fn box_started_now() {
 /// As `box_started_now` for job `job` of `repo`'s run `run`: tests that have no CI worker.
 #[cfg(test)]
 pub fn box_started_for_test(repo: &str, run: u64, job: &str) {
+    with_current_job(repo, run, job, box_started_now);
+}
+
+/// Runs `f` as job `job` of `repo`'s run `run`, so what it records is that job's (a test's
+/// stand-in for the worker's own thread setting `CURRENT_JOB` before it executes a job).
+#[cfg(test)]
+pub fn with_current_job<T>(repo: &str, run: u64, job: &str, f: impl FnOnce() -> T) -> T {
     CURRENT_JOB.with(|c| *c.borrow_mut() = Some((repo.into(), run, job.into())));
-    box_started_now();
+    let out = f();
     CURRENT_JOB.with(|c| *c.borrow_mut() = None);
+    out
+}
+
+/// Forgets a job's live box start once a test has read it (it lives until the run writes its
+/// note; a test's run never does).
+#[cfg(test)]
+pub fn box_started_forget_for_test(repo: &str, run: u64, job: &str) {
+    BOX_STARTED.lock().unwrap().retain(|(r, n, j, _)| r != repo || *n != run || j != job);
 }
 
 /// When a running run's first box started running, if one has.
@@ -1088,6 +1103,18 @@ fn explain_box_end(why: &str) -> String {
     }
 }
 
+/// A run's or job's time split as people read it: waiting up to the box's start, and running
+/// from there. `total` is the measured duration, so the two always add up to it.
+fn split_seconds(total: u64, started: Option<&str>, box_started: Option<&str>) -> (u64, u64) {
+    let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp());
+    let waited = match (started.and_then(t), box_started.and_then(t)) {
+        (Some(s), Some(b)) => (b - s).max(0) as u64,
+        _ => total,
+    }
+    .min(total);
+    (waited, total - waited)
+}
+
 /// Run every job a push of this commit triggers, and record one verdict.
 fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let repo = forge.repo(&job.repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -1122,6 +1149,8 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         git_ref: job.git_ref.clone(),
         started: now(),
         duration_s: None,
+        waited_s: None,
+        ran_s: None,
         summary: None,
         log: format!("mf ci log {run}"),
         pushed_by: Some(job.pushed_by.clone()).filter(|s| !s.is_empty()),
@@ -1136,7 +1165,14 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     let finish = |note: &mut CiNote, status: &str, summary: String| -> Result<()> {
         note.status = status.into();
         note.summary = Some(summary);
-        note.duration_s = Some(t0.elapsed().as_secs());
+        let total = t0.elapsed().as_secs();
+        // The run's first job box: a kept job's box ran in an earlier run, so it isn't this
+        // run's wait. With no box at all, all of its time was waiting.
+        let first_box = note.jobs.iter().filter(|j| j.run.is_none()).filter_map(|j| j.box_started.as_deref()).min();
+        let (waited_s, ran_s) = split_seconds(total, Some(&note.started), first_box);
+        note.duration_s = Some(total);
+        note.waited_s = Some(waited_s);
+        note.ran_s = Some(ran_s);
         write(note)
     };
     // Planning failures (no workflows, a bad file, an unknown profile) are the
@@ -1224,6 +1260,8 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                 status: "queued".into(),
                 started: None,
                 duration_s: None,
+                waited_s: None,
+                ran_s: None,
                 summary: None,
                 run: None,
                 // One more than the last run of this commit on this ref had for it, if it had it.
@@ -1370,7 +1408,11 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
                         n.jobs[i].status = status.into();
                         n.jobs[i].summary = Some(summary);
                         n.jobs[i].steps = steps;
-                        n.jobs[i].duration_s = Some(jt.elapsed().as_secs());
+                        let total = jt.elapsed().as_secs();
+                        let (waited_s, ran_s) = split_seconds(total, n.jobs[i].started.as_deref(), box_started.as_deref());
+                        n.jobs[i].duration_s = Some(total);
+                        n.jobs[i].waited_s = Some(waited_s);
+                        n.jobs[i].ran_s = Some(ran_s);
                         n.jobs[i].box_started = box_started;
                         write_m(&n).ok();
                         done_tx.send(i).ok();
@@ -1420,7 +1462,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
             let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp());
             let (started, end) = (t(&note.started), chrono::Utc::now().timestamp());
             let queued = crate::store::spool_added(&c, &job.repo, &job.sha).ok().flatten().and_then(|s| t(&s)).or(started);
-            let first_box = note.jobs.iter().filter_map(|j| j.box_started.as_deref().and_then(t)).min().or(started);
+            let first_box = note.jobs.iter().filter(|j| j.run.is_none()).filter_map(|j| j.box_started.as_deref().and_then(t)).min().or(started);
             if let (Some(q), Some(b)) = (queued, first_box) {
                 let kind = match (job.git_ref == MAIN, job.pushed_by == "mf-queue") {
                     (true, _) => crate::store::RUN_MAIN,
@@ -2556,20 +2598,24 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
         std::fs::remove_dir_all(&dir).ok();
         return Ok(None);
     }
-    std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}\n", f.reach.join(", ")).as_bytes())?;
+    std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::forge::now()).as_bytes())?;
     let fname = format!("{name}-fetch");
-    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach };
+    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false };
     let dest = boxdir.join(FETCHED);
     let ended = ci_spawn::run(r, feed, &child, &dir, log.try_clone()?, f.timeout, Some(&dest), None);
     std::fs::remove_dir_all(&dir).ok();
+    let ended_at = crate::forge::now();
     let why = match ended? {
-        ci_spawn::Ended::Exited(0) if dest.is_file() => return Ok(None),
+        ci_spawn::Ended::Exited(0) if dest.is_file() => {
+            std::io::Write::write_all(&mut log, format!("microforge: the fetch box ended at {ended_at}\n").as_bytes())?;
+            return Ok(None);
+        }
         ci_spawn::Ended::Exited(0) => "it sent no crates".to_string(),
         ci_spawn::Ended::Exited(c) => format!("it exited {c}"),
         ci_spawn::Ended::Box(why) => explain_box_end(&why),
         ci_spawn::Ended::TimedOut => format!("it took longer than {}s", f.timeout.as_secs()),
     };
-    std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed: {why}\n").as_bytes())?;
+    std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed at {ended_at}: {why}\n").as_bytes())?;
     Ok(Some(Outcome::BoxFailed(-1)))
 }
 
@@ -2722,7 +2768,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 return Ok(failed);
             }
         }
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[] };
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
         let ended = ci_spawn::run(r, feed, &child, &boxdir, log, timeout, publish.map(|_| sent.as_path()), Some(&out_tar))?;
@@ -3725,6 +3771,43 @@ mod tests {
         let st = g.forge.status("r", "main").unwrap();
         assert_eq!(st["ci"]["status"], "error", "the run that wrote this note isn't waiting: {st}");
         unflight(&sha);
+    }
+
+    #[test]
+    fn a_runs_and_its_jobs_time_split_into_waiting_and_running_and_add_up() {
+        // mf-og6: the job's box start (not a fetch box's) divides its time; the run's starts with
+        // its first job box. The two each add up to the duration kept for older readers.
+        // A job permit, as the worker's threads have: run_commit's job threads take one.
+        drop(crate::ci::test_permit());
+        let f = crate::testfx::fx();
+        std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let (started, go) = (d.path().join("started"), d.path().join("go"));
+        let workflow = format!("jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          touch \"{}\"\n          while [ ! -e \"{}\" ]; do sleep 0.05; done\n", started.display(), go.display());
+        let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", &workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        std::thread::scope(|sc| {
+            let run = sc.spawn(|| run_commit(&f.forge, &job).unwrap());
+            // Wait for the job's own script to be running (an event, not a guess at a delay),
+            // then let it end.
+            let t0 = Instant::now();
+            while !started.exists() && t0.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let saw = started.exists();
+            std::fs::write(&go, "").unwrap();
+            run.join().unwrap();
+            assert!(saw, "the job never began its script");
+        });
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "pass", "{note:?}");
+        let j = &note.jobs[0];
+        assert!(j.box_started.is_some(), "the job box's start is kept: {j:?}");
+        let (total, waited, ran) = (j.duration_s.unwrap(), j.waited_s.unwrap(), j.ran_s.unwrap());
+        assert_eq!(waited + ran, total, "the job's split adds up to its duration: {j:?}");
+        let (nt, nw, nr) = (note.duration_s.unwrap(), note.waited_s.unwrap(), note.ran_s.unwrap());
+        assert_eq!(nw + nr, nt, "the run's split adds up to its duration: {note:?}");
+        assert!(nw <= nt);
     }
 
     #[test]

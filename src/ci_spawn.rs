@@ -436,6 +436,9 @@ pub struct Child<'a> {
     pub cpus: u32,
     /// Hosts its zone reaches, GET and HEAD only (a fetch box's); none for a job's box.
     pub reach: &'a [String],
+    /// Whether this is the job's own box rather than a fetch box before it (mf-og6): only the
+    /// job box's fetching its payload starts the job's running time.
+    pub job_box: bool,
 }
 
 /// How long past the job's timeout mf waits for its box to start, fetch and stop.
@@ -533,8 +536,14 @@ pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(10) } el
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
     let since = Instant::now();
     let not_run = |why: &str| anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60);
+    let kind = if child.job_box { "job" } else { "fetch" };
     // Others of its size already waiting: it queues behind them before asking at all.
     let mut waiting: Option<RoomTicket> = RoomTicket::anyone_waiting(child).then(|| RoomTicket::new(child));
+    // The job log says when it began waiting for room, so a long wait reads as one (mf-og6).
+    {
+        let mut f = log.lock().unwrap();
+        let _ = writeln!(f, "microforge: {kind} box waiting for room since {}", crate::forge::now());
+    }
     loop {
         // Behind an older job of the same size: wait for it to get its room (or give up) first.
         if let Some(t) = &waiting {
@@ -560,7 +569,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
                 }
                 {
                     let mut f = log.lock().unwrap();
-                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet (or no free child slot); asking again in {}s, first among jobs of its size, without holding a CI slot meanwhile; its timeout starts with its box ({})", NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
+                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet at {} (or no free child slot); asking again in {}s, first among jobs of its size, without holding a CI slot meanwhile; its timeout starts with its box ({})", crate::forge::now(), NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
                 }
                 crate::ci::wait_for_room(NO_ROOM_RETRY);
             }
@@ -575,6 +584,7 @@ const CHILD_FILES_RETENTION: &str = "1h";
 /// room is its then, and the next job of its size may ask (held to the job's end, it let one job
 /// of a size run at a time, 2026-12-05).
 fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>) -> Result<Try> {
+    let kind = if child.job_box { "job" } else { "fetch" };
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
         "name": child.name,
@@ -603,17 +613,26 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     let run = first_run_id(&said);
     {
         let mut f = log.lock().unwrap();
-        let _ = writeln!(f, "microforge: job box {}", run.as_deref().unwrap_or("(no run id in the answer)"));
+        let _ = writeln!(f, "microforge: got room for its {kind} box at {}: {kind} box {}", crate::forge::now(), run.as_deref().unwrap_or("(no run id in the answer)"));
     }
     let start_by = Instant::now() + r.start_timeout;
     let mut ended_at: Option<(Instant, String)> = None;
+    let mut started = false;
     loop {
         if waiting.is_some() && feed.fetched(secret) {
             *waiting = None;
         }
         // Its box has its job: it runs from here (waiting for room ends), as the queue page shows.
-        if feed.fetched(secret) {
-            crate::ci::box_started_now();
+        // A fetch box's fetch is still waiting for the job, not the job running (mf-og6).
+        if feed.fetched(secret) && !started {
+            started = true;
+            {
+                let mut f = log.lock().unwrap();
+                let _ = writeln!(f, "microforge: {kind} box fetched its payload at {}: it runs from here", crate::forge::now());
+            }
+            if child.job_box {
+                crate::ci::box_started_now();
+            }
         }
         if let Some(c) = feed.exit(secret) {
             return Ok(Try::Ended(Ended::Exited(c)));
@@ -838,7 +857,7 @@ mod tests {
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         feed.offer_to_children(&r.gateway).unwrap();
         // A size no other test uses: the room queue is shared by the tests running at once.
-        let c = Child { name: "mf-ci-test", image: None, memory: "444m", cpus: 4, reach: &[] };
+        let c = Child { name: "mf-ci-test", image: None, memory: "444m", cpus: 4, reach: &[], job_box: true };
         let jobs: Vec<_> = (0..n).map(|_| job_dir("sleep 0.6; exit 0")).collect();
         let logs = tempfile::tempdir().unwrap();
         let ended: Vec<Ended> = std::thread::scope(|sc| {
@@ -869,8 +888,8 @@ mod tests {
         let (no_room, _) = capacity_gateway(feed.port, 0, base.path().join("big"));
         let (room, _) = capacity_gateway(feed.port, 1, base.path().join("small"));
         feed.offer_to_children(&room).unwrap();
-        let big = Child { name: "mf-ci-big", image: None, memory: "666m", cpus: 6, reach: &[] };
-        let small = Child { name: "mf-ci-small", image: None, memory: "222m", cpus: 2, reach: &[] };
+        let big = Child { name: "mf-ci-big", image: None, memory: "666m", cpus: 6, reach: &[], job_box: true };
+        let small = Child { name: "mf-ci-small", image: None, memory: "222m", cpus: 2, reach: &[], job_box: true };
         let (bd, sd, logs) = (job_dir("exit 0"), job_dir("exit 0"), tempfile::tempdir().unwrap());
         let t0 = Instant::now();
         let (big_end, small_end) = std::thread::scope(|sc| {
@@ -985,7 +1004,7 @@ mod tests {
         });
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         feed.offer_to_children(&r.gateway).unwrap();
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
         let ended = std::thread::scope(|sc| {
             sc.spawn(|| {
                 let t0 = Instant::now();
@@ -1022,7 +1041,7 @@ mod tests {
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20), None, None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap())
@@ -1058,7 +1077,7 @@ mod tests {
         let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(20), None, None).unwrap();
         assert_eq!(ended, Ended::Exited(1), "a failed job is cleaned too, and its status kept");
@@ -1126,7 +1145,7 @@ mod tests {
         let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(20), None, None).unwrap();
         assert_eq!(ended, Ended::Exited(0), "the status arrived on the post after the one that went unanswered");
@@ -1202,6 +1221,45 @@ mod tests {
     }
 
     #[test]
+    fn only_the_job_boxs_payload_marks_when_the_job_started_running() {
+        // mf-og6: a job's fetch box fetches its payload before its job box does, under the same
+        // job thread. Only the job box's fetch starts the job's running time; the fetch box and
+        // the wait for room are waiting.
+        let (repo, run_no, job) = ("mf-og6-box", 99001, "ci/test");
+        let feed = Feed::start(0).unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let fetch_log = logs.path().join("fetch.log");
+        let fetch_dir = job_dir("true");
+        let fetch_children = tempfile::tempdir().unwrap();
+        let (fetch_gw, _) = mock_gateway(&feed, fetch_children.path().to_path_buf(), true);
+        let r = SpawnRunner { gateway: fetch_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let fetch = Child { name: "mf-ci-test-fetch", image: None, memory: "1g", cpus: 1, reach: &[], job_box: false };
+        crate::ci::with_current_job(repo, run_no, job, || {
+            run(&r, &feed, &fetch, fetch_dir.path(), File::create(&fetch_log).unwrap(), Duration::from_secs(20), None, None).unwrap()
+        });
+        assert!(crate::ci::running_since(repo, run_no).is_none(), "the fetch box's payload is not the job running");
+        let text = std::fs::read_to_string(&fetch_log).unwrap();
+        assert!(text.contains("fetch box waiting for room since") && text.contains("got room for its fetch box at") && text.contains("fetch box fetched its payload at"), "{text}");
+        assert!(!text.contains("job box"), "a fetch box logs as a fetch box: {text}");
+
+        // The job box, in the same job thread, is what starts it.
+        let job_log = logs.path().join("job.log");
+        let job_boxdir = job_dir("true");
+        let job_children = tempfile::tempdir().unwrap();
+        let (job_gw, _) = mock_gateway(&feed, job_children.path().to_path_buf(), true);
+        let r = SpawnRunner { gateway: job_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        let child = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
+        crate::ci::with_current_job(repo, run_no, job, || {
+            run(&r, &feed, &child, job_boxdir.path(), File::create(&job_log).unwrap(), Duration::from_secs(20), None, None).unwrap()
+        });
+        assert!(crate::ci::running_since(repo, run_no).is_some(), "the job box's payload starts the job's running time");
+        let text = std::fs::read_to_string(&job_log).unwrap();
+        assert!(text.contains("job box waiting for room since") && text.contains("got room for its job box at") && text.contains("job box fetched its payload at"), "{text}");
+        crate::ci::box_started_forget_for_test(repo, run_no, job);
+    }
+
+    #[test]
     fn run_ids_are_read_from_spawns_answer() {
         assert_eq!(first_run_id("started program mf-ci-x: run run_01m8abc, zone z").as_deref(), Some("run_01m8abc"));
         assert_eq!(first_run_id("no id"), None);
@@ -1251,7 +1309,7 @@ mod tests {
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[] };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
         let t0 = Instant::now();
         let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), timeout, None, None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap(), t0.elapsed())
@@ -1271,8 +1329,8 @@ mod tests {
     #[test]
     fn jobs_of_one_size_get_room_oldest_first_and_other_sizes_dont_wait() {
         // mf-c4s: a size no other test uses, as the queue is shared by tests running at once.
-        let big = Child { name: "a", image: None, memory: "777m", cpus: 7, reach: &[] };
-        let small = Child { name: "b", image: None, memory: "333m", cpus: 3, reach: &[] };
+        let big = Child { name: "a", image: None, memory: "777m", cpus: 7, reach: &[], job_box: true };
+        let small = Child { name: "b", image: None, memory: "333m", cpus: 3, reach: &[], job_box: true };
         assert!(!RoomTicket::anyone_waiting(&big));
         let first = RoomTicket::new(&big);
         let second = RoomTicket::new(&big);
@@ -1298,7 +1356,7 @@ mod tests {
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         // A size of its own: the room queue is shared by tests running at once.
-        let c = Child { name: "mf-ci-test", image: None, memory: "555m", cpus: 5, reach: &[] };
+        let c = Child { name: "mf-ci-test", image: None, memory: "555m", cpus: 5, reach: &[], job_box: true };
         feed.offer_to_children(&r.gateway).unwrap();
         // An older job of its size waits for room, so this one queues behind it.
         let older = RoomTicket::new(&c);
@@ -1377,7 +1435,7 @@ mod tests {
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(200), fetch: None };
         // A size of its own: jobs of one size queue for room together, and other tests use 1g/1.
-        let c = Child { name: "mf-ci-test", image: None, memory: "999m", cpus: 9, reach: &[] };
+        let c = Child { name: "mf-ci-test", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true };
         let e = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(1), None, None).unwrap_err();
         assert!(format!("{e:#}").contains("not run: no node had room"), "{e:#}");
         assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "it asked again past its own 1 s timeout");
