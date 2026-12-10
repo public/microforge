@@ -127,6 +127,13 @@ pub fn open(root: &Path) -> Result<Connection> {
             sig      BLOB,
             decided  INTEGER
          );
+         -- A node's recent CI box failures (mf-30k): when each was, and since when the node is
+         -- suspect (NULL: not). JSON times, so the score outlives a restart of mf.
+         CREATE TABLE IF NOT EXISTS node_health (
+            node          TEXT PRIMARY KEY,
+            failures      TEXT NOT NULL,
+            suspect_since INTEGER
+         );
          CREATE TABLE IF NOT EXISTS remote_jobs (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
             profile    TEXT NOT NULL,

@@ -2026,6 +2026,21 @@ pub fn spawn_scheduler(forge: Arc<Forge>) {
         }
         // A red main's follow-up, an hour on, when no one has claimed it (Alex, 2026-12-06).
         crate::wake::main_followups(&forge);
+        // A canary on each node CI is avoiding, every ten minutes (mf-30k): one that passes there
+        // takes the node back into CI, and no one has to put it back by hand. Its own thread: a
+        // canary box can take a minute, and the schedules this loop fires must not wait for it.
+        match crate::ci_nodes::due(&forge.root.dir, chrono::Utc::now().timestamp()) {
+            Ok(true) => {
+                let forge = forge.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::ci_nodes::canary_suspects(&forge) {
+                        eprintln!("mf ci: canaries: {e:#}");
+                    }
+                });
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("mf ci: canaries: {e:#}"),
+        }
         std::thread::sleep(Duration::from_secs(10));
     });
 }
@@ -2588,7 +2603,7 @@ curl -sSf --noproxy '*' -H 'Expect:' -T "$MF_BOX/fetched.tar" "$MF_FEED/result"
 /// Runs a job's fetch box. Ok(None) when the crates are in `<boxdir>/.mf-fetched.tar` (or there
 /// was nothing to fetch); Ok(Some(outcome)) when the job ends here, its log saying why.
 #[allow(clippy::too_many_arguments)]
-fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, work: &Path, boxdir: &Path, profile: &Profile, name: &str, log_path: &Path) -> Result<Option<Outcome>> {
+fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, work: &Path, boxdir: &Path, profile: &Profile, name: &str, log_path: &Path, root: &Path) -> Result<Option<Outcome>> {
     let dir = boxdir.with_extension("fetch");
     std::fs::create_dir_all(&dir)?;
     let locks = fetch_payload(work, &dir, f)?;
@@ -2600,12 +2615,15 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
     }
     std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::forge::now()).as_bytes())?;
     let fname = format!("{name}-fetch");
-    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false };
+    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default() };
     let dest = boxdir.join(FETCHED);
-    let ended = ci_spawn::run(r, feed, &child, &dir, log.try_clone()?, f.timeout, Some(&dest), None);
+    // A box that failed for the network's sake, not the checkout's, runs again once elsewhere
+    // (mf-30k): what is in the log says which, and whether its crates came back at all.
+    let infra = |e: &ci_spawn::Ended, log: &Path| ci_spawn::fetch_infrastructure(e, &std::fs::read_to_string(log).unwrap_or_default(), dest.is_file());
+    let end = ci_spawn::run_retrying(r, feed, &child, &dir, log_path, f.timeout, Some(&dest), None, root, infra)?;
     std::fs::remove_dir_all(&dir).ok();
     let ended_at = crate::forge::now();
-    let why = match ended? {
+    let why = match end.ended {
         ci_spawn::Ended::Exited(0) if dest.is_file() => {
             std::io::Write::write_all(&mut log, format!("microforge: the fetch box ended at {ended_at}\n").as_bytes())?;
             return Ok(None);
@@ -2764,20 +2782,22 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         feed.offer_to_children(&r.gateway)?;
         let name = box_name(job);
         if let (true, Some(f)) = (profile.fetch, &r.fetch) {
-            if let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, log_path)? {
+            if let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, log_path, &ctx.forge.root.dir)? {
                 return Ok(failed);
             }
         }
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true };
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default() };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
-        let ended = ci_spawn::run(r, feed, &child, &boxdir, log, timeout, publish.map(|_| sent.as_path()), Some(&out_tar))?;
+        // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
+        // a real exit code is the job's own failure, and is reported as it is.
+        let end = ci_spawn::run_retrying(r, feed, &child, &boxdir, log_path, timeout, publish.map(|_| sent.as_path()), Some(&out_tar), &ctx.forge.root.dir, |e, _| ci_spawn::job_infrastructure(e))?;
         if out_tar.with_extension("toobig").exists() {
             log_out(log_path, Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20))));
         } else if out_tar.exists() {
             log_out(log_path, unpack_out(&out_tar, &tmp.path().join("out"), &out_dir(log_path)));
         }
-        return Ok(match ended {
+        return Ok(match end.ended {
             ci_spawn::Ended::Exited(0) if publish.is_some() => {
                 let files = tmp.path().join("published");
                 std::fs::create_dir_all(&files)?;
@@ -3325,6 +3345,34 @@ mod tests {
         let prelude = box_prelude_in(&env, &job.display().to_string(), &[], &[]);
         let o = Command::new("bash").arg("-c").arg(&prelude).output().unwrap();
         assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("pkg"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn a_fetch_box_that_ends_without_a_status_is_retried_on_another_node() {
+        // mf-30k: the fetch box before a job goes through the same retry, so a node that can't
+        // start it (or whose image/downloads fail) doesn't end the job as a test failure.
+        use crate::ci_spawn::{BoxPlan, box_gateway};
+        let root = tempfile::tempdir().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let w = repo_with(&[("package-lock.json", "{}\n")]);
+        let boxdir = t.path().join("box");
+        std::fs::create_dir_all(&boxdir).unwrap();
+        let log = t.path().join("log");
+        std::fs::write(&log, "").unwrap();
+        let f = fetch_cfg(&t.path().join("seed"));
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, t.path().join("boxes"), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()) };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None };
+        let out = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", &log, root.path()).unwrap();
+        assert!(matches!(out, Some(Outcome::BoxFailed(-1))), "a second fetch box that ends too ends the job");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("retried on n1: its fetch box ended without a status"), "{text}");
+        assert!(text.contains("fetching crates or npm packages failed"), "{text}");
+        let a = asks.lock().unwrap();
+        assert_eq!(a.len(), 2, "one retry, not more: {:?}", *a);
+        assert!(a[1].0.iter().any(|n| n == "n1"), "the retry avoids the node that failed: {:?}", a[1]);
     }
 
     #[test]

@@ -206,7 +206,7 @@ async function draw() {{
   // Branches mf hasn't yet worked out against main (just pushed, or main just moved): shown by the next refresh.
   const pending = live.filter(b => b.waiting_on === 'pending').length;
   const queued = live.filter(b => b.merge_queue).length;
-  document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.');
+  document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.') + (drain && drain.nodes_text ? ' ' + drain.nodes_text + '.' : '');
   document.getElementById('body').replaceChildren(...out);
   settle(document.getElementById('body'));
 }}
@@ -439,5 +439,7 @@ mod tests {
         assert!(!page.contains("el('span', took(j.duration_s), 'when')"), "the job table never shows one combined total");
         let queue = super::queue_page();
         assert!(queue.contains("ci_running_since"), "the queue's timing starts with the job box");
+        // mf-30k: the sub line says which nodes CI is kept off, from the drain's own words.
+        assert!(queue.contains("drain.nodes_text"), "the queue's sub line shows the avoided nodes");
     }
 }

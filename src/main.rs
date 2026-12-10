@@ -1,6 +1,7 @@
 mod audit;
 mod backup;
 mod ci;
+mod ci_nodes;
 mod ci_spawn;
 mod client;
 mod config;

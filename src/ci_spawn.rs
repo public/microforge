@@ -170,6 +170,9 @@ struct Slot {
     result: Option<Arc<std::path::PathBuf>>,
     /// Where a box's `out` upload (its $MF_OUT, mf-pvx.1) goes, if it may send one.
     out: Option<Arc<std::path::PathBuf>>,
+    /// The node its box ran on (mf-30k): spawn's answer, else the box's run_finished; None when
+    /// this wicket names neither (an older one).
+    node: Option<String>,
     /// How many log bytes the box has sent (`logsize`), so a box whose stream broke sends the rest.
     received: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -232,6 +235,27 @@ impl Feed {
 
     fn fetched(&self, secret: &str) -> bool {
         self.slots.lock().unwrap().get(secret).is_some_and(|s| s.fetched)
+    }
+
+    /// The node a box's spawn answer named: every spawn of a job's box (a no-room retry included)
+    /// starts its record afresh, so the node kept is the one its last box ran on.
+    fn set_node(&self, secret: &str, node: Option<String>) {
+        if let Some(s) = self.slots.lock().unwrap().get_mut(secret) {
+            s.node = node;
+        }
+    }
+
+    /// Notes the node a box's end named, if spawn's answer hadn't (an older wicket's answer may
+    /// name none: mf-30k).
+    fn note_node(&self, secret: &str, node: Option<String>) {
+        let Some(node) = node else { return };
+        if let Some(s) = self.slots.lock().unwrap().get_mut(secret) {
+            s.node.get_or_insert(node);
+        }
+    }
+
+    fn node(&self, secret: &str) -> Option<String> {
+        self.slots.lock().unwrap().get(secret).and_then(|s| s.node.clone())
     }
 }
 
@@ -421,6 +445,23 @@ fn first_run_id(s: &str) -> Option<String> {
     (id.len() > 4).then_some(id)
 }
 
+/// The node a spawn's answer names ("started ... on node n2: run ..."), if this wicket names
+/// one: an older one doesn't, and then mf has none to score or avoid (mf-30k). The built-in node
+/// is "local".
+fn node_of_answer(said: &str) -> Option<String> {
+    let i = said.find(" on node ")?;
+    let name: String = said[i + " on node ".len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+    let name = name.trim_end_matches('.').to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The node a child's run_finished body names, if this wicket names one (mf-30k).
+fn node_of_end(m: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(m).ok()?;
+    let name = v.get("node").and_then(Value::as_str).or_else(|| v.get("from").and_then(|f| f.get("node")).and_then(Value::as_str))?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 fn secret() -> String {
     use rand::RngCore;
     let mut b = [0u8; 24];
@@ -428,7 +469,17 @@ fn secret() -> String {
     hex::encode(b)
 }
 
+/// Where wicket may place a box (wicket's spawn arguments, mf-30k): `avoid` is soft, so an
+/// avoided node is still used when nothing else fits, and `only` is hard, refused when none of
+/// its nodes fits.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Nodes<'a> {
+    pub avoid: &'a [String],
+    pub only: &'a [String],
+}
+
 /// The child box's spec, as `spawn` takes it.
+#[derive(Debug, Clone, Copy)]
 pub struct Child<'a> {
     pub name: &'a str,
     pub image: Option<&'a str>,
@@ -439,6 +490,16 @@ pub struct Child<'a> {
     /// Whether this is the job's own box rather than a fetch box before it (mf-og6): only the
     /// job box's fetching its payload starts the job's running time.
     pub job_box: bool,
+    /// The nodes it may be placed on, and those to keep it off (mf-30k).
+    pub nodes: Nodes<'a>,
+}
+
+/// How a box ended, and the node it ran on (spawn's answer, else its run_finished; None with an
+/// older wicket that names neither).
+#[derive(Debug)]
+pub struct BoxEnd {
+    pub ended: Ended,
+    pub node: Option<String>,
 }
 
 /// How long past the job's timeout mf waits for its box to start, fetch and stop.
@@ -448,21 +509,185 @@ pub const GRACE: Duration = Duration::from_secs(120);
 /// its payload, `log` gets its output. The child's zone has no reach and its
 /// timeout is the job's plus time to fetch its payload.
 /// `result`: where a `result` upload from the box goes (a fetch box's crates), or None.
-pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: File, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>) -> Result<Ended> {
+/// The log is opened for appending: a caller may have written the job's notices there, and a
+/// retry must leave them and the first attempt's output in place.
+pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>) -> Result<BoxEnd> {
+    run_bounded(r, feed, child, boxdir, log, timeout, result, mf_out, ROOM_WAIT_MAX)
+}
+
+/// `run`, with how long it may wait for room for its box: a job's own wait is long (ROOM_WAIT_MAX),
+/// a canary's is its own, so a node with no room doesn't hold the canaries up for hours.
+#[allow(clippy::too_many_arguments)]
+fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, room_wait: Duration) -> Result<BoxEnd> {
     // Beside the box directory, not in it, so the tarball doesn't pack itself.
     let tarball = boxdir.with_extension("tar");
     let out = Command::new("tar").arg("-C").arg(boxdir).arg("-cf").arg(&tarball).arg(".").output().context("packing the job")?;
     if !out.status.success() {
         bail!("packing the job: {}", String::from_utf8_lossy(&out.stderr));
     }
-    let log = Arc::new(Mutex::new(log));
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(log).with_context(|| format!("opening {}", log.display()))?;
+    let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), received: Default::default() });
-    let ended = run_child(r, feed, child, &secret, &log, timeout);
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default() });
+    let ended = run_child(r, feed, child, &secret, &log, timeout, room_wait);
+    let node = feed.node(&secret);
     feed.slots.lock().unwrap().remove(&secret);
     std::fs::remove_file(&tarball).ok();
-    ended
+    ended.map(|ended| BoxEnd { ended, node })
 }
+
+/// Runs a box, and a box that ends for an infrastructure reason (not the job's own) once more,
+/// with the node it failed on avoided (mf-30k). `infra` says why an end is the infrastructure's
+/// (None: the job's own). Both ends are counted against the node they ran on, and the job's log
+/// says "retried on <node>: <why>", or "retried: <why>" when its wicket names no node. A second
+/// infrastructure failure is reported as any box's is.
+#[allow(clippy::too_many_arguments)]
+pub fn run_retrying<F>(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, root: &Path, infra: F) -> Result<BoxEnd>
+where
+    F: Fn(&Ended, &Path) -> Option<String>,
+{
+    let mut avoid = crate::ci_nodes::avoid(root, None).unwrap_or_default();
+    for n in child.nodes.avoid {
+        if !avoid.contains(n) {
+            avoid.push(n.clone());
+        }
+    }
+    let asked = Nodes { avoid: &avoid, only: child.nodes.only };
+    let first = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
+    let Some(why) = infra(&first.ended, log) else { return Ok(first) };
+    let node = first.node.clone();
+    record_failure(root, node.as_deref(), &why);
+    let line = match &node {
+        Some(n) => format!("microforge: retried on {n}: {why}\n"),
+        None => format!("microforge: retried: {why}\n"),
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
+        let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+    }
+    // The failed node too, and any node that became suspect since the first spawn.
+    if let Some(n) = &node {
+        if !avoid.contains(n) {
+            avoid.push(n.clone());
+        }
+    }
+    for n in crate::ci_nodes::avoid(root, None).unwrap_or_default() {
+        if !avoid.contains(&n) {
+            avoid.push(n);
+        }
+    }
+    // What the failed box sent is not the retried box's: an out or publish tar from the box that
+    // ended, or its "too big" mark, would otherwise be read as the box that ran now.
+    for p in [result, mf_out].into_iter().flatten() {
+        std::fs::remove_file(p).ok();
+        std::fs::remove_file(p.with_extension("toobig")).ok();
+    }
+    let asked = Nodes { avoid: &avoid, only: child.nodes.only };
+    let second = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
+    if let Some(why) = infra(&second.ended, log) {
+        record_failure(root, second.node.as_deref(), &why);
+    }
+    Ok(second)
+}
+
+/// Counts an infrastructure failure against the node, when wicket named one; a node mf can't
+/// write down (an older wicket, or a database error) just isn't scored.
+fn record_failure(root: &Path, node: Option<&str>, why: &str) {
+    let Some(node) = node else { return };
+    if let Err(e) = crate::ci_nodes::record_failure(root, node, chrono::Utc::now().timestamp()) {
+        eprintln!("mf ci: counting a box failure against {node} ({why}): {e:#}");
+    }
+}
+
+/// Why a job box's end is the infrastructure's failure, not the job's own; None when the job
+/// failed as itself (a real exit code, or its own timeout).
+pub fn job_infrastructure(e: &Ended) -> Option<String> {
+    match e {
+        // mf's own bootstrap's code: the box never reached the job feed or got its job, so none
+        // of the job ran (mf-lac).
+        Ended::Exited(97) => Some("its box couldn't reach mf's job feed or fetch its job (exit 97)".into()),
+        Ended::Box(why) if why.contains("never fetched its payload") => Some("its box never fetched its payload".into()),
+        Ended::Box(why) if jobs_own_end(why) => None,
+        Ended::Box(why) => Some(format!("its box ended without a status: {}", why.chars().take(300).collect::<String>())),
+        _ => None,
+    }
+}
+
+/// Whether wicket's word on a box's end (its run_finished) says the job ended it: its own
+/// memory (an OOM kill) or its own time (wicket's "timeout" status). Running it elsewhere would
+/// end the same way, and the node did nothing wrong, so it is neither retried nor scored.
+fn jobs_own_end(why: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(why) else { return false };
+    let v = v.get("from").filter(|f| f.get("status").is_some()).unwrap_or(&v);
+    let field = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let cause = field("cause");
+    field("status") == "timeout" || v.get("oom_killed").and_then(Value::as_bool) == Some(true) || cause.contains("oom") || cause.contains("out of memory") || cause.contains("memory limit")
+}
+
+/// Why a fetch box's end is the infrastructure's failure; None when it failed as itself (a
+/// lockfile cargo won't accept, say). `sent`: whether the box sent its crates back (its result).
+pub fn fetch_infrastructure(e: &Ended, log: &str, sent: bool) -> Option<String> {
+    match e {
+        Ended::Exited(97) => Some("its fetch box couldn't reach mf's job feed or fetch its job (exit 97)".into()),
+        Ended::Box(why) if jobs_own_end(why) => None,
+        Ended::Box(why) => Some(format!("its fetch box ended without a status: {}", why.chars().take(300).collect::<String>())),
+        Ended::Exited(0) if !sent => Some("its fetch box sent no output".into()),
+        Ended::Exited(c) if network_error(log) => Some(format!("its fetch box failed on network errors (exit {c})")),
+        _ => None,
+    }
+}
+
+/// Whether a fetch box's output reads as network trouble rather than the checkout's own: the
+/// phrases cargo and npm use when a download, the index, the proxy or the DNS fails (mf-30k).
+pub fn network_error(log: &str) -> bool {
+    let w = log.to_ascii_lowercase();
+    [
+        "spurious network error",
+        "failed to download",
+        "network failure",
+        "error sending request",
+        "could not resolve host",
+        "name resolution",
+        "connection refused",
+        "connection reset",
+        "connection timed out",
+        "network is unreachable",
+        "failed to get successful http response",
+        "tls handshake",
+        "etimedout",
+        "econnreset",
+        "enotfound",
+        "eai_again",
+    ]
+    .iter()
+    .any(|m| w.contains(m))
+}
+
+/// A canary on `node` (mf-30k): a minimal box in the CI image running `true`, placed with
+/// `only: [node]`. True when it passed on that node, and its score is cleared; a wicket that
+/// names another node in its answer (one older than `only`) hasn't tested the node, so it isn't
+/// a pass. The other suspect nodes are avoided, as every spawn avoids them.
+pub fn canary(r: &SpawnRunner, feed: &Feed, node: &str, image: Option<&str>, memory: &str, cpus: u32, root: &Path) -> Result<bool> {
+    std::fs::create_dir_all(root)?;
+    let dir = tempfile::Builder::new().prefix("mf-canary-").tempdir_in(root)?;
+    std::fs::write(dir.path().join("run.sh"), "# A canary box (mf-30k): it proves the node runs a job.\ntrue\n")?;
+    let only = [node.to_string()];
+    let avoid = crate::ci_nodes::avoid(root, Some(node)).unwrap_or_default();
+    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, only: &only } };
+    let end = run_bounded(r, feed, &child, dir.path(), &dir.path().join("log"), CANARY_TIMEOUT, None, None, CANARY_ROOM_WAIT)?;
+    let pass = end.ended == Ended::Exited(0) && end.node.as_deref() == Some(node);
+    if pass {
+        crate::ci_nodes::clear(root, node)?;
+    }
+    Ok(pass)
+}
+
+/// How long a canary box has, including a wait for room on the node: it only runs `true`, and a
+/// node that can't start it is unhealthy. Short, so a node without room doesn't hold the canaries.
+pub const CANARY_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(20) } else { Duration::from_secs(60) };
+
+/// How long a canary may wait for room on its node: a node with none is not tried for long, so the
+/// next suspect still gets its turn. Its own bound, since a job's room wait is most of a day.
+const CANARY_ROOM_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { CANARY_TIMEOUT };
 
 /// What one try at a job's box came to.
 enum Try {
@@ -533,7 +758,7 @@ const ROOM_TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } els
 /// error, rerun with `mf ci run`), never as a test failure. Long, so in practice it waits.
 pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(12 * 3600) };
 
-fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration) -> Result<Ended> {
+fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, room_wait: Duration) -> Result<Ended> {
     let since = Instant::now();
     let not_run = |why: &str| anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60);
     let kind = if child.job_box { "job" } else { "fetch" };
@@ -548,7 +773,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         // Behind an older job of the same size: wait for it to get its room (or give up) first.
         if let Some(t) = &waiting {
             if !t.first() {
-                if since.elapsed() >= ROOM_WAIT_MAX {
+                if since.elapsed() >= room_wait {
                     return Err(not_run("it waited behind older jobs of its size"));
                 }
                 crate::ci::wait_for_room(ROOM_TURN_POLL);
@@ -561,7 +786,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         match try_child(r, feed, child, secret, log, timeout, deadline, &mut waiting)? {
             Try::Ended(e) => return Ok(e),
             Try::NoRoom(why) => {
-                if since.elapsed() + NO_ROOM_RETRY >= ROOM_WAIT_MAX {
+                if since.elapsed() + NO_ROOM_RETRY >= room_wait {
                     return Err(not_run(&why.chars().take(300).collect::<String>()));
                 }
                 if waiting.is_none() {
@@ -605,15 +830,26 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     if let Some(i) = child.image {
         args["image"] = i.into();
     }
+    // Where wicket may place it (mf-30k): the suspect nodes to keep it off, and for a canary the
+    // one node it must use.
+    if !child.nodes.avoid.is_empty() {
+        args["avoid"] = json!(child.nodes.avoid);
+    }
+    if !child.nodes.only.is_empty() {
+        args["only"] = json!(child.nodes.only);
+    }
     let said = match call(&r.gateway, "spawn", args, Duration::from_secs(60)) {
         Ok(s) => s,
         Err(e) if no_room(&format!("{e:#}")) => return Ok(Try::NoRoom(format!("{e:#}"))),
         Err(e) => return Err(e).context("starting the job's box"),
     };
     let run = first_run_id(&said);
+    // The node it ran on: spawn's answer names it, or its run_finished does later (mf-30k).
+    feed.set_node(secret, node_of_answer(&said));
     {
         let mut f = log.lock().unwrap();
-        let _ = writeln!(f, "microforge: got room for its {kind} box at {}: {kind} box {}", crate::forge::now(), run.as_deref().unwrap_or("(no run id in the answer)"));
+        let on = feed.node(secret).map(|n| format!(" on node {n}")).unwrap_or_default();
+        let _ = writeln!(f, "microforge: got room for its {kind} box at {}: {kind} box {}{on}", crate::forge::now(), run.as_deref().unwrap_or("(no run id in the answer)"));
     }
     let start_by = Instant::now() + r.start_timeout;
     let mut ended_at: Option<(Instant, String)> = None;
@@ -661,6 +897,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
             // a run_finished under the runs it names, and each job looks for its own.
             // Without a run id from spawn, mf waits for the status or the deadline.
             if let Some(m) = run.as_deref().and_then(ended_message) {
+                feed.note_node(secret, node_of_end(&m));
                 ended_at = Some((Instant::now(), m));
                 continue;
             }
@@ -747,7 +984,7 @@ mod tests {
                             child.wait().unwrap();
                             d.store(true, Ordering::SeqCst);
                         });
-                        format!("started {run}")
+                        format!("started {run} on node local")
                     }
                     "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
                     "expose" => {
@@ -763,7 +1000,7 @@ mod tests {
                         // can't have, so this mock doesn't either; a box that never posts one is
                         // over when its process is.
                         let posted = !post_status || slots.lock().unwrap().values().any(|s| s.exit.is_some());
-                        if d.load(Ordering::SeqCst) && posted { format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"oom"}}"#) } else { "no message".into() }
+                        if d.load(Ordering::SeqCst) && posted { format!(r#"{{"kind":"run_finished","run":"{run}","node":"local","status":"failed","cause":"oom"}}"#) } else { "no message".into() }
                     }
                     other => panic!("unexpected tool {other}"),
                 };
@@ -857,7 +1094,7 @@ mod tests {
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         feed.offer_to_children(&r.gateway).unwrap();
         // A size no other test uses: the room queue is shared by the tests running at once.
-        let c = Child { name: "mf-ci-test", image: None, memory: "444m", cpus: 4, reach: &[], job_box: true };
+        let c = Child { name: "mf-ci-test", image: None, memory: "444m", cpus: 4, reach: &[], job_box: true, nodes: Nodes::default() };
         let jobs: Vec<_> = (0..n).map(|_| job_dir("sleep 0.6; exit 0")).collect();
         let logs = tempfile::tempdir().unwrap();
         let ended: Vec<Ended> = std::thread::scope(|sc| {
@@ -865,8 +1102,8 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, d)| {
-                    let (r, feed, c, log) = (&r, &feed, &c, File::create(logs.path().join(format!("log{i}"))).unwrap());
-                    sc.spawn(move || run(r, feed, c, d.path(), log, Duration::from_secs(30), None, None).unwrap())
+                    let (r, feed, c, log) = (&r, &feed, &c, logs.path().join(format!("log{i}")));
+                    sc.spawn(move || run(r, feed, c, d.path(), &log, Duration::from_secs(30), None, None).unwrap().ended)
                 })
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
@@ -888,15 +1125,15 @@ mod tests {
         let (no_room, _) = capacity_gateway(feed.port, 0, base.path().join("big"));
         let (room, _) = capacity_gateway(feed.port, 1, base.path().join("small"));
         feed.offer_to_children(&room).unwrap();
-        let big = Child { name: "mf-ci-big", image: None, memory: "666m", cpus: 6, reach: &[], job_box: true };
-        let small = Child { name: "mf-ci-small", image: None, memory: "222m", cpus: 2, reach: &[], job_box: true };
+        let big = Child { name: "mf-ci-big", image: None, memory: "666m", cpus: 6, reach: &[], job_box: true, nodes: Nodes::default() };
+        let small = Child { name: "mf-ci-small", image: None, memory: "222m", cpus: 2, reach: &[], job_box: true, nodes: Nodes::default() };
         let (bd, sd, logs) = (job_dir("exit 0"), job_dir("exit 0"), tempfile::tempdir().unwrap());
         let t0 = Instant::now();
         let (big_end, small_end) = std::thread::scope(|sc| {
             let b = sc.spawn(|| {
                 let _slot = crate::ci::test_permit();
                 let r = SpawnRunner { gateway: no_room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-                let e = run(&r, &feed, &big, bd.path(), File::create(logs.path().join("big")).unwrap(), Duration::from_secs(30), None, None);
+                let e = run(&r, &feed, &big, bd.path(), &logs.path().join("big"), Duration::from_secs(30), None, None);
                 assert!(format!("{:#}", e.unwrap_err()).contains("not run: no node had room"));
                 t0.elapsed()
             });
@@ -904,7 +1141,7 @@ mod tests {
             let s = sc.spawn(|| {
                 let _slot = crate::ci::test_permit();
                 let r = SpawnRunner { gateway: room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-                assert_eq!(run(&r, &feed, &small, sd.path(), File::create(logs.path().join("small")).unwrap(), Duration::from_secs(30), None, None).unwrap(), Ended::Exited(0));
+                assert_eq!(run(&r, &feed, &small, sd.path(), &logs.path().join("small"), Duration::from_secs(30), None, None).unwrap().ended, Ended::Exited(0));
                 t0.elapsed()
             });
             (b.join().unwrap(), s.join().unwrap())
@@ -1004,7 +1241,7 @@ mod tests {
         });
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         feed.offer_to_children(&r.gateway).unwrap();
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
         let ended = std::thread::scope(|sc| {
             sc.spawn(|| {
                 let t0 = Instant::now();
@@ -1013,10 +1250,10 @@ mod tests {
                 }
                 cut.store(true, Ordering::SeqCst);
             });
-            run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(60), None, None).unwrap()
+            run(&r, &feed, &c, boxdir.path(), &logp, Duration::from_secs(60), None, None).unwrap()
         });
         let log = std::fs::read_to_string(&logp).unwrap();
-        assert_eq!(ended, Ended::Exited(3), "its status arrived over a new link: {log}");
+        assert_eq!(ended.ended, Ended::Exited(3), "its status arrived over a new link: {log}");
         assert!(log.contains("before") && log.contains("after-50\n"), "its whole log arrived: {log}");
         assert!(connects.load(Ordering::SeqCst) >= 2, "it linked again");
     }
@@ -1041,9 +1278,9 @@ mod tests {
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
         feed.offer_to_children(&r.gateway).unwrap();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), Duration::from_secs(20), None, None).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logp, Duration::from_secs(20), None, None).unwrap().ended;
         (ended, std::fs::read_to_string(&logp).unwrap())
     }
 
@@ -1077,9 +1314,9 @@ mod tests {
         let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
         feed.offer_to_children(&r.gateway).unwrap();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(20), None, None).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(20), None, None).unwrap().ended;
         assert_eq!(ended, Ended::Exited(1), "a failed job is cleaned too, and its status kept");
         let d = childdir.path();
         assert!(d.join("work/file.txt").exists(), "the checkout stays");
@@ -1145,9 +1382,9 @@ mod tests {
         let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
         feed.offer_to_children(&r.gateway).unwrap();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(20), None, None).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(20), None, None).unwrap().ended;
         assert_eq!(ended, Ended::Exited(0), "the status arrived on the post after the one that went unanswered");
         let posts = std::fs::read_to_string(childdir.path().join("posts")).unwrap_or_default();
         assert!(posts.lines().count() >= 2, "the first post failed and another was made: {posts:?}");
@@ -1178,6 +1415,7 @@ mod tests {
             fetched: false,
             result: None,
             out: None,
+            node: None,
             received: Default::default(),
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
@@ -1234,9 +1472,9 @@ mod tests {
         let (fetch_gw, _) = mock_gateway(&feed, fetch_children.path().to_path_buf(), true);
         let r = SpawnRunner { gateway: fetch_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         feed.offer_to_children(&r.gateway).unwrap();
-        let fetch = Child { name: "mf-ci-test-fetch", image: None, memory: "1g", cpus: 1, reach: &[], job_box: false };
+        let fetch = Child { name: "mf-ci-test-fetch", image: None, memory: "1g", cpus: 1, reach: &[], job_box: false, nodes: Nodes::default() };
         crate::ci::with_current_job(repo, run_no, job, || {
-            run(&r, &feed, &fetch, fetch_dir.path(), File::create(&fetch_log).unwrap(), Duration::from_secs(20), None, None).unwrap()
+            run(&r, &feed, &fetch, fetch_dir.path(), &fetch_log, Duration::from_secs(20), None, None).unwrap()
         });
         assert!(crate::ci::running_since(repo, run_no).is_none(), "the fetch box's payload is not the job running");
         let text = std::fs::read_to_string(&fetch_log).unwrap();
@@ -1249,9 +1487,9 @@ mod tests {
         let job_children = tempfile::tempdir().unwrap();
         let (job_gw, _) = mock_gateway(&feed, job_children.path().to_path_buf(), true);
         let r = SpawnRunner { gateway: job_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
-        let child = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
+        let child = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
         crate::ci::with_current_job(repo, run_no, job, || {
-            run(&r, &feed, &child, job_boxdir.path(), File::create(&job_log).unwrap(), Duration::from_secs(20), None, None).unwrap()
+            run(&r, &feed, &child, job_boxdir.path(), &job_log, Duration::from_secs(20), None, None).unwrap()
         });
         assert!(crate::ci::running_since(repo, run_no).is_some(), "the job box's payload starts the job's running time");
         let text = std::fs::read_to_string(&job_log).unwrap();
@@ -1303,15 +1541,15 @@ mod tests {
         (gw, spawns, base)
     }
 
-    fn go_idle(gw: String, start_timeout: Duration, timeout: Duration) -> (Ended, String, Duration) {
+    fn go_idle(gw: String, start_timeout: Duration, timeout: Duration) -> (BoxEnd, String, Duration) {
         let feed = Feed::start(0).unwrap();
         let boxdir = job_dir("true");
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None };
-        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
         let t0 = Instant::now();
-        let ended = run(&r, &feed, &c, boxdir.path(), File::create(&logp).unwrap(), timeout, None, None).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logp, timeout, None, None).unwrap();
         (ended, std::fs::read_to_string(&logp).unwrap(), t0.elapsed())
     }
 
@@ -1319,7 +1557,7 @@ mod tests {
     fn a_box_that_never_fetches_ends_the_job_at_the_start_deadline() {
         let (gw, _, run) = idle_gateway(None, |_, _| None);
         let (ended, _, took) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
-        match ended {
+        match ended.ended {
             Ended::Box(why) => assert!(why.contains("never fetched its payload") && why.contains(&format!("{run}i0")), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -1329,8 +1567,8 @@ mod tests {
     #[test]
     fn jobs_of_one_size_get_room_oldest_first_and_other_sizes_dont_wait() {
         // mf-c4s: a size no other test uses, as the queue is shared by tests running at once.
-        let big = Child { name: "a", image: None, memory: "777m", cpus: 7, reach: &[], job_box: true };
-        let small = Child { name: "b", image: None, memory: "333m", cpus: 3, reach: &[], job_box: true };
+        let big = Child { name: "a", image: None, memory: "777m", cpus: 7, reach: &[], job_box: true, nodes: Nodes::default() };
+        let small = Child { name: "b", image: None, memory: "333m", cpus: 3, reach: &[], job_box: true, nodes: Nodes::default() };
         assert!(!RoomTicket::anyone_waiting(&big));
         let first = RoomTicket::new(&big);
         let second = RoomTicket::new(&big);
@@ -1356,12 +1594,12 @@ mod tests {
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
         // A size of its own: the room queue is shared by tests running at once.
-        let c = Child { name: "mf-ci-test", image: None, memory: "555m", cpus: 5, reach: &[], job_box: true };
+        let c = Child { name: "mf-ci-test", image: None, memory: "555m", cpus: 5, reach: &[], job_box: true, nodes: Nodes::default() };
         feed.offer_to_children(&r.gateway).unwrap();
         // An older job of its size waits for room, so this one queues behind it.
         let older = RoomTicket::new(&c);
         let ended = std::thread::scope(|sc| {
-            let job = sc.spawn(|| run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(30), None, None).unwrap());
+            let job = sc.spawn(|| run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(30), None, None).unwrap().ended);
             std::thread::sleep(Duration::from_millis(500));
             assert!(childdir.path().read_dir().unwrap().next().is_none(), "it waited behind the older job");
             drop(older);
@@ -1385,7 +1623,7 @@ mod tests {
         let (ended, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node for the job's box yet"), "{log}");
         assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again");
-        match ended {
+        match ended.ended {
             Ended::Box(why) => assert!(why.contains("never fetched"), "{why}"),
             other => panic!("{other:?}"),
         }
@@ -1435,10 +1673,291 @@ mod tests {
         let logdir = tempfile::tempdir().unwrap();
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(200), fetch: None };
         // A size of its own: jobs of one size queue for room together, and other tests use 1g/1.
-        let c = Child { name: "mf-ci-test", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true };
-        let e = run(&r, &feed, &c, boxdir.path(), File::create(logdir.path().join("log")).unwrap(), Duration::from_secs(1), None, None).unwrap_err();
+        let c = Child { name: "mf-ci-test", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true, nodes: Nodes::default() };
+        let e = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(1), None, None).unwrap_err();
         assert!(format!("{e:#}").contains("not run: no node had room"), "{e:#}");
         assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "it asked again past its own 1 s timeout");
     }
 
+    /// What one spawn of a test's gateway does: the node its answer names (None: an older
+    /// wicket, naming none), the node its run_finished names, and whether its box ends without
+    /// posting a status (an infrastructure failure, mf-30k).
+    #[derive(Clone, Copy)]
+    pub(crate) struct BoxPlan {
+        pub(crate) spawn: Option<&'static str>,
+        pub(crate) end: Option<&'static str>,
+        pub(crate) fails: bool,
+    }
+
+    /// A gateway for the boxes one run starts: each spawn runs the bootstrap here, in a directory
+    /// of its own, as its plan says. Every spawn's `avoid` and `only` are kept, so a test sees
+    /// what mf asked for.
+    pub(crate) fn box_gateway(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2]) -> (String, Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>) {
+        let feed_port = feed.port;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let asks: Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>> = Arc::new(Mutex::new(vec![]));
+        let a = asks.clone();
+        let run_base = test_run_id();
+        std::thread::spawn(move || {
+            let (mut i, mut last, mut done) = (0usize, String::new(), Arc::new(AtomicBool::new(false)));
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let args = &v["params"]["arguments"];
+                        let names = |k: &str| -> Vec<String> { args[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect() };
+                        a.lock().unwrap().push((names("avoid"), names("only")));
+                        let run = format!("{run_base}b{i}");
+                        last = run.clone();
+                        let cmd: Vec<String> = args["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        let mut boot = BOOT.to_string();
+                        if plans[i].fails {
+                            let silent = boot.replace("curl -sSf --max-time 5 --noproxy '*' --data \"$code\" \"$u/exit\" >/dev/null", "true");
+                            assert_ne!(silent, boot, "the status post is what a failing box leaves out");
+                            boot = silent;
+                        }
+                        let mut argv = cmd[3..].to_vec();
+                        let dir = base.join(format!("box{i}"));
+                        std::fs::create_dir_all(&dir).unwrap();
+                        argv[4] = dir.display().to_string();
+                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&argv).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let d = Arc::new(AtomicBool::new(false));
+                        let d2 = d.clone();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                            d2.store(true, Ordering::SeqCst);
+                        });
+                        done = d;
+                        let on = plans[i].spawn.map(|n| format!(" on node {n}")).unwrap_or_default();
+                        i += 1;
+                        format!("started {run}{on}")
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        let at = i.saturating_sub(1);
+                        if plans[at].fails && done.load(Ordering::SeqCst) {
+                            let node = plans[at].end.map(|n| format!(",\"node\":\"{n}\"")).unwrap_or_default();
+                            format!(r#"{{"kind":"run_finished","run":"{last}"{node},"status":"failed","cause":"its box didn't start: node lost"}}"#)
+                        } else {
+                            "no message".into()
+                        }
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), asks)
+    }
+
+    fn run_job(gw: String, feed: &Feed, root: &Path, dir: &Path, log: &Path) -> BoxEnd {
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
+        run_retrying(&r, feed, &c, dir, log, Duration::from_secs(30), None, None, root, |e, _| job_infrastructure(e)).unwrap()
+    }
+
+    /// One box, with no retry after it: how a box alone records its node (mf-30k).
+    fn run_one(gw: String, feed: &Feed, dir: &Path, log: &Path) -> BoxEnd {
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
+        run(&r, feed, &c, dir, log, Duration::from_secs(30), None, None).unwrap()
+    }
+
+    #[test]
+    fn a_boxs_node_is_kept_from_spawns_answer_or_its_end() {
+        // spawn's answer names it (and then its run_finished need not).
+        let feed = Feed::start(0).unwrap();
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let end = run_one(gw, &feed, dir.path(), &log);
+        assert_eq!(end.node.as_deref(), Some("n2"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("job box ") && text.contains(" on node n2"), "{text}");
+
+        // An answer that names none (an older wicket): its run_finished does.
+        let feed = Feed::start(0).unwrap();
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: Some("n3"), fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let end = run_one(gw, &feed, dir.path(), &log);
+        assert_eq!(end.node.as_deref(), Some("n3"));
+
+        // Neither does: mf has no node to score or avoid.
+        let feed = Feed::start(0).unwrap();
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let end = run_one(gw, &feed, dir.path(), &root.path().join("job.log"));
+        assert_eq!(end.node, None);
+    }
+
+    #[test]
+    fn only_a_boxs_own_end_is_infrastructure_a_failing_step_is_the_jobs() {
+        assert_eq!(job_infrastructure(&Ended::Exited(3)), None, "a real exit code is the job's own");
+        assert_eq!(job_infrastructure(&Ended::TimedOut), None, "the job's own timeout");
+        assert!(job_infrastructure(&Ended::Exited(97)).unwrap().contains("job feed"), "mf's bootstrap couldn't reach the feed");
+        assert_eq!(job_infrastructure(&Ended::Box("its box (run_01x) never fetched its payload within 30s of starting".into())).as_deref(), Some("its box never fetched its payload"));
+        assert!(job_infrastructure(&Ended::Box("lost".into())).unwrap().contains("without a status"));
+        // The job's own memory or time: the same anywhere, and not the node's fault.
+        assert_eq!(job_infrastructure(&Ended::Box(r#"{"status":"failed","cause":"oom","exit_status":137}"#.into())), None);
+        assert_eq!(job_infrastructure(&Ended::Box(r#"{"kind":"run_finished","node":"n1","status":"timeout","cause":null}"#.into())), None);
+        assert!(job_infrastructure(&Ended::Box(r#"{"status":"failed","cause":"its box didn't start: no image"}"#.into())).is_some());
+
+        assert_eq!(fetch_infrastructure(&Ended::Exited(0), "", true), None, "its crates came back");
+        assert!(fetch_infrastructure(&Ended::Exited(0), "", false).unwrap().contains("sent no output"));
+        let net = "error: failed to download from `https://index.crates.io/in/de/index`: spurious network error (2 tries)";
+        assert!(fetch_infrastructure(&Ended::Exited(1), net, false).unwrap().contains("network errors"));
+        assert_eq!(fetch_infrastructure(&Ended::Exited(101), "error: the lock file at Cargo.lock needs to be updated", false), None, "a bad lockfile is the checkout's");
+        assert_eq!(fetch_infrastructure(&Ended::TimedOut, "connection timed out", false), None, "its own timeout, not an end without a status");
+        assert!(fetch_infrastructure(&Ended::Box("lost".into()), "", false).unwrap().contains("without a status"));
+        assert_eq!(fetch_infrastructure(&Ended::Box(r#"{"status":"failed","cause":"oom"}"#.into()), "", false), None);
+    }
+
+    #[test]
+    fn an_infrastructure_failure_runs_the_job_once_more_on_another_node() {
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: None, fails: false }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        // What the failed box (or a test) left where its outputs go isn't the retry's.
+        let (sent, out) = (root.path().join("publish.tar"), root.path().join("out.tar"));
+        std::fs::write(&sent, "from the failed box").unwrap();
+        std::fs::write(out.with_extension("toobig"), "").unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
+        let end = run_retrying(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), Some(&sent), Some(&out), root.path(), |e, _| job_infrastructure(e)).unwrap();
+        assert_eq!(end.ended, Ended::Exited(0), "the retry ran, and its status came back");
+        assert!(!sent.exists() && !out.with_extension("toobig").exists(), "the failed box's outputs and marks went before the retry");
+        assert_eq!(end.node.as_deref(), Some("n2"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("retried on n1: its box ended without a status"), "{text}");
+        assert!(text.contains(" on node n1") && text.contains(" on node n2"), "both boxes' nodes are in the log: {text}");
+        let a = asks.lock().unwrap();
+        assert_eq!(a.len(), 2, "one retry, not more");
+        assert!(a[0].0.is_empty(), "the first box had nothing to avoid: {:?}", a[0]);
+        assert!(a[1].0.iter().any(|n| n == "n1"), "the retry avoids the node it failed on: {:?}", a[1]);
+        assert!(crate::ci_nodes::suspects(root.path()).unwrap().is_empty(), "one failure isn't a suspect node");
+    }
+
+    #[test]
+    fn a_retry_with_no_node_to_avoid_says_so_and_a_second_failure_is_reported_as_any() {
+        // An older wicket names no node: the retry can't avoid one, and says just why.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let end = run_job(gw, &feed, root.path(), dir.path(), &log);
+        assert_eq!(end.ended, Ended::Exited(0));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("microforge: retried: its box ended without a status"), "{text}");
+        assert!(!text.contains("retried on"), "{text}");
+        assert!(asks.lock().unwrap()[1].0.is_empty(), "nothing to avoid without a node");
+
+        // Its second box fails the same way: that is the job's result, after one retry only.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let end = run_job(gw, &feed, root.path(), dir.path(), &log);
+        assert!(matches!(end.ended, Ended::Box(_)), "{:?}", end.ended);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("microforge: retried").count(), 1, "retried once, then reported: {text}");
+        assert!(text.contains("retried on n1:"), "{text}");
+    }
+
+    #[test]
+    fn every_spawn_avoids_the_nodes_that_are_suspect() {
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..3 {
+            crate::ci_nodes::record_failure(root.path(), "n7", now - i).unwrap();
+        }
+        let (base, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let end = run_job(gw, &feed, root.path(), dir.path(), &logs.path().join("job.log"));
+        assert_eq!(end.ended, Ended::Exited(0));
+        assert!(asks.lock().unwrap()[0].0.iter().any(|n| n == "n7"), "the suspect node is avoided");
+    }
+
+    #[test]
+    fn a_canary_asks_only_for_its_node_and_a_pass_clears_it() {
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for (node, i) in [("n2", 0), ("m2", 1)] {
+            for k in 0..3 {
+                crate::ci_nodes::record_failure(root.path(), node, now - i - k).unwrap();
+            }
+        }
+        let (base, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        assert!(canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap(), "the canary passed on n2");
+        let left = crate::ci_nodes::suspects(root.path()).unwrap();
+        assert!(left.iter().all(|s| s.node != "n2"), "n2 is back in CI: {left:?}");
+        assert!(left.iter().any(|s| s.node == "m2"), "the other suspect is still avoided: {left:?}");
+        let a = asks.lock().unwrap();
+        assert_eq!(a[0].1, ["n2"], "the box may only be placed on the node under test");
+        assert!(a[0].0.iter().any(|n| n == "m2") && !a[0].0.iter().any(|n| n == "n2"), "the others are avoided, not its own: {:?}", a[0]);
+        let _ = logs;
+    }
+
+    #[test]
+    fn a_canary_waits_its_own_time_for_room_not_a_jobs() {
+        // A node with no room refuses every spawn; a canary mustn't then wait a job's room time
+        // (12 hours on a server) before the next suspect is tried.
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..3 {
+            crate::ci_nodes::record_failure(root.path(), "n2", now - i).unwrap();
+        }
+        let base = tempfile::tempdir().unwrap();
+        let feed = Feed::start(0).unwrap();
+        let (gw, _) = capacity_gateway(feed.port, 0, base.path().to_path_buf());
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let t0 = Instant::now();
+        let e = canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("not run: no node had room"), "{e:#}");
+        assert!(t0.elapsed() < Duration::from_secs(6), "a canary's wait for room is its own, not a job's: {:?}", t0.elapsed());
+        assert_eq!(crate::ci_nodes::suspects(root.path()).unwrap().len(), 1, "a canary that never started doesn't clear the node");
+    }
+
+    #[test]
+    fn a_canary_that_lands_on_another_node_does_not_clear_it() {
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..3 {
+            crate::ci_nodes::record_failure(root.path(), "n2", now - i).unwrap();
+        }
+        let (base, _logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        // An older wicket (it ignores `only`) placed it on n3, and says so.
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n3"), end: Some("n3"), fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        assert!(!canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap(), "a box on n3 didn't test n2");
+        assert_eq!(crate::ci_nodes::suspects(root.path()).unwrap().len(), 1, "n2 is still avoided");
+    }
+
 }
+
+/// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).
+#[cfg(test)]
+pub(crate) use tests::{BoxPlan, box_gateway};

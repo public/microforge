@@ -296,7 +296,13 @@ git config --global credential.https://home1.local:20000.helper \
   per-job secret, and streams its output and exit status back. A box that hasn't fetched its job
   within `[spawn] start_timeout_s` ends the job as an error; one its node had no room for is
   asked for again every 30 s until the job's time runs out. Profiles name an `image`, as for
-  `"wicket"`.
+  `"wicket"`. Each box records the node it ran on (spawn's answer, else its `run_finished`); a
+  box that ends for the infrastructure's sake, not the job's (no status, its payload never
+  fetched, or a fetch box with no output or network errors), runs once more with that node
+  avoided, saying `retried on <node>: <why>` in the job log. A node with three such failures in
+  an hour is suspect: every spawn avoids it, and every ten minutes a canary box (the CI image
+  running `true`, `only: [node]`) tests it, taking it back into CI when one passes. `mf ci drain
+  --json` and the queue page name the suspect nodes.
 - **Signed releases (mf-22u).** A job may say what it publishes, and mf signs it with a CI
   release key no job holds (`[release]` in mf.toml; `mf release keygen` makes one):
 

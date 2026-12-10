@@ -4882,3 +4882,23 @@ fn a_branchs_outcome_over_http_still_reads_after_the_branch_is_deleted() {
     let human = ok(&a(&["outcome", "agent/mf-em5-e"]));
     assert!(human.contains("agent/mf-em5-e (mf-em5)") && human.contains("CI run") && human.contains("merged "), "{human}");
 }
+
+#[test]
+fn the_drain_json_names_the_nodes_ci_avoids() {
+    // mf-30k: an operator, and the queue page, see which nodes mf is keeping CI off, and why.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    // The server made the table on its first open of mf.db; three failures in the hour make it
+    // suspect, as a run of boxes ending without a status would.
+    let now = chrono::Utc::now().timestamp();
+    let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    let times = format!("[{},{},{}]", now - 120, now - 60, now);
+    c.execute("INSERT INTO node_health (node, failures, suspect_since) VALUES (?1, ?2, ?3)", rusqlite::params!["n2", times, now]).unwrap();
+    drop(c);
+    let d: serde_json::Value = ureq::get(&format!("{}/api/ci/drain", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap().into_json().unwrap();
+    assert_eq!(d["nodes"][0]["node"], "n2", "{d}");
+    assert_eq!(d["nodes"][0]["failures"], 3, "{d}");
+    assert!(d["nodes_text"].as_str().unwrap().starts_with("node n2 avoided: 3 box failures, last "), "{d}");
+}
