@@ -820,6 +820,18 @@ pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[Str
 /// stay bounded by the permits (and wicket's max_children and the nodes' room).
 const WORKERS_PER_PERMIT: usize = 2;
 
+/// A worker's run of spool row `id` has its verdict: the row goes (its flight stays until the
+/// worker is done, so a drain still waits for the work after the verdict). A run's worker
+/// calls this as soon as its verdict is written, before the bookkeeping after it, so a rerun of the
+/// commit is claimable then (mf-61h). It calls it again when it takes the next job, for a run that
+/// ended before writing a verdict. Two workers still never run one commit at once: until the
+/// verdict is written its row stays claimed.
+fn spool_finished(forge: &Forge, id: i64) {
+    if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_done(&c, id)) {
+        eprintln!("mf ci: removing finished job {id} from the spool: {e:#}");
+    }
+}
+
 fn start_workers(forge: Arc<Forge>, jobs: usize) {
     for _ in 0..jobs * WORKERS_PER_PERMIT {
         let forge = forge.clone();
@@ -827,12 +839,13 @@ fn start_workers(forge: Arc<Forge>, jobs: usize) {
             loop {
                 match take(&forge) {
                     Ok(Some((id, job))) => {
-                        if let Err(e) = run_commit(&forge, &job) {
+                        if let Err(e) = run_commit(&forge, &job, Some(id)) {
                             eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
                         }
-                        if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_done(&c, id)) {
-                            eprintln!("mf ci: removing finished job {id} from the spool: {e:#}");
-                        }
+                        spool_finished(&forge, id);
+                        // Still running until here, for a drain or a deploy: what follows the
+                        // verdict (issue comments, wake events, a red main's issue) is lost if mf
+                        // restarts in the middle of it.
                         flight_done(id);
                     }
                     Ok(None) => std::thread::sleep(Duration::from_millis(300)),
@@ -1115,8 +1128,16 @@ fn split_seconds(total: u64, started: Option<&str>, box_started: Option<&str>) -
     (waited, total - waited)
 }
 
-/// Run every job a push of this commit triggers, and record one verdict.
-fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
+/// Run every job a push of this commit triggers, and record one verdict. `spool` is the worker's
+/// spool row, released as soon as the verdict is written.
+fn run_commit(forge: &Forge, job: &Job, spool: Option<i64>) -> Result<()> {
+    run_commit_after_verdict(forge, job, spool, || {})
+}
+
+/// As run_commit, with `after_verdict` run once the verdict is written and the spool row released,
+/// before the bookkeeping that follows: a test holds it there to see the rerun claimable in that
+/// window.
+fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, after_verdict: impl FnOnce()) -> Result<()> {
     let repo = forge.repo(&job.repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let branch = job.git_ref.trim_start_matches("refs/heads/");
     // A job that passed for this commit is never run again. A commit that
@@ -1179,7 +1200,11 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     // commit's own fault: an `error` verdict, explained in <run>.log.
     let fail_early = |note: &mut CiNote, why: String| -> Result<()> {
         std::fs::write(log_file(&logs, run, None), format!("microforge: {why}\n")).ok();
-        finish(note, "error", why)
+        finish(note, "error", why)?;
+        if let Some(id) = spool {
+            spool_finished(forge, id);
+        }
+        Ok(())
     };
 
     let settings = match Settings::load(&forge.root) {
@@ -1454,6 +1479,19 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
     settle_pending(forge, &job.repo, &repo, &mut note)?;
     let (status, summary) = verdict(&note, &allowed);
     finish(&mut note, status, summary.clone())?;
+    // When this run was first queued, read while its spool row is still there (the release below
+    // removes it).
+    let queued_at = match status {
+        "pass" => crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_added(&c, &job.repo, &job.sha)).ok().flatten(),
+        _ => None,
+    };
+    // The run has concluded. Let a rerun of this commit be claimed now, not after the bookkeeping
+    // below, which another run need not wait for (mf-61h). Its jobs are all done, and its verdict is
+    // written, so no second worker can run this commit beside it.
+    if let Some(id) = spool {
+        spool_finished(forge, id);
+    }
+    after_verdict();
     // A passed run's waiting and running times, apart, for the queue page's estimates: waiting is in
     // the queue (from when it was first spooled) and for room (until its first box ran); running is
     // from its first box to its end.
@@ -1461,7 +1499,7 @@ fn run_commit(forge: &Forge, job: &Job) -> Result<()> {
         if let Ok(c) = crate::store::open(&forge.root.dir) {
             let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp());
             let (started, end) = (t(&note.started), chrono::Utc::now().timestamp());
-            let queued = crate::store::spool_added(&c, &job.repo, &job.sha).ok().flatten().and_then(|s| t(&s)).or(started);
+            let queued = queued_at.as_deref().and_then(t).or(started);
             let first_box = note.jobs.iter().filter(|j| j.run.is_none()).filter_map(|j| j.box_started.as_deref().and_then(t)).min().or(started);
             if let (Some(q), Some(b)) = (queued, first_box) {
                 let kind = match (job.git_ref == MAIN, job.pushed_by == "mf-queue") {
@@ -4368,13 +4406,65 @@ mod tests {
         spool(&g, &sha);
         let (_, job) = take(&g.forge).unwrap().unwrap();
         assert!(in_flight_waits("r", &sha, 7), "taken and not planned: a run is coming");
-        run_commit(&g.forge, &job).unwrap();
+        run_commit(&g.forge, &job, None).unwrap();
         let note = g.forge.ci_note(&g.bare, &sha).unwrap().unwrap();
         assert_eq!((note.status.as_str(), note.run), ("error", 1), "no [ci] config fails the run: {note:?}");
         assert!(!in_flight_waits("r", &sha, note.run), "the note written is its own run's, not a wait");
         let st = g.forge.status("r", "main").unwrap();
         assert_eq!(st["ci"]["status"], "error", "the run that wrote this note isn't waiting: {st}");
         unflight(&sha);
+    }
+
+    #[test]
+    fn a_rerun_is_claimable_once_the_runs_verdict_is_written() {
+        // mf-61h: a worker clears its spool row only after run_commit has returned, and run_commit
+        // keeps working after it writes the verdict. That window held a rerun of the same commit
+        // behind the first run's row under load, until `mf ci wait` timed out. The row must go as
+        // the verdict is written, while a run still going keeps its row claimed (the spool's test).
+        drop(crate::ci::test_permit());
+        let f = crate::testfx::fx();
+        std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: exit 1\n";
+        let sha = f.commit_file("agent/mf-61h-rerun", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = |sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-61h-rerun".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::hooks::spool_job(&f.forge.root.dir, &job(&sha)).unwrap();
+        let (id, taken) = take(&f.forge).unwrap().unwrap();
+        // Hold the worker just after the verdict is written and its row released, where it used to
+        // keep working with the row still claimed.
+        let (verdict_tx, verdict_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        struct Release(std::sync::mpsc::Sender<()>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        std::thread::scope(|sc| {
+            let forge = &f.forge;
+            let run = sc.spawn(move || {
+                run_commit_after_verdict(forge, &taken, Some(id), move || {
+                    let _ = verdict_tx.send(());
+                    let _ = go_rx.recv();
+                })
+                .unwrap()
+            });
+            verdict_rx.recv_timeout(Duration::from_secs(120)).expect("the run reached its verdict");
+            let release = Release(go_tx);
+            let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+            assert_eq!(note.status, "fail", "the first run's verdict is written: {note:?}");
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            crate::store::spool_add(&c, &job(&sha)).unwrap();
+            let rerun = crate::store::spool_claim(&c, "next", i64::MAX).unwrap();
+            let flight_running = drain(None).1.iter().any(|(r, s)| r == "r" && s == &sha);
+            if let Some((id, _)) = &rerun {
+                crate::store::spool_done(&c, *id).unwrap();
+            }
+            drop(release);
+            run.join().unwrap();
+            flight_done(id);
+            assert_eq!(rerun.as_ref().map(|(_, j)| j.sha.as_str()), Some(sha.as_str()), "a rerun is claimable as soon as the first run's verdict is written");
+            assert!(flight_running, "a drain still waits for the run's work after its verdict");
+        });
     }
 
     #[test]
@@ -4391,7 +4481,7 @@ mod tests {
         let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", &workflow);
         let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
         std::thread::scope(|sc| {
-            let run = sc.spawn(|| run_commit(&f.forge, &job).unwrap());
+            let run = sc.spawn(|| run_commit(&f.forge, &job, None).unwrap());
             // Wait for the job's own script to be running (an event, not a guess at a delay),
             // then let it end.
             let t0 = Instant::now();
