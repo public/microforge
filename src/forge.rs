@@ -970,10 +970,20 @@ impl Forge {
         let mut items = vec![];
         for name in repos {
             let path = self.root.repo_path(&name).map_err(|e| Error::BadRequest(e.to_string()))?;
-            if queue_cached(&path).is_none() {
-                self.warm_queue(&name)?;
-            }
-            let Some(c) = queue_cached(&path) else { continue };
+            // Not built yet (mf just started): what is known now, with pending rows, rather than
+            // building it all on this request (12 s for wicket's 140 branches just after a
+            // restart, 2026-12-10); the warm-up builds the copy in the background.
+            let Some(c) = queue_cached(&path) else {
+                if let Some(v) = self.queue_with(Some(&name), true, 0)?.as_array() {
+                    for mut i in v.clone() {
+                        if let Some(o) = i.as_object_mut() {
+                            o.insert("queue_age_s".into(), json!(null));
+                        }
+                        items.push(i);
+                    }
+                }
+                continue;
+            };
             let age = (chrono::Utc::now() - c.built).num_seconds().max(0);
             for mut i in c.items {
                 if let Some(o) = i.as_object_mut() {
@@ -1797,7 +1807,11 @@ mod tests {
         let sha = f.commit("agent/c", Some("main"), "c");
         f.note_on(&sha, "refs/heads/agent/c", "pass", 1, "2026-12-09T20:00:00Z");
         let row = |q: serde_json::Value| q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/c").cloned().unwrap();
-        // Not built yet: the first read builds it once, as the warmer does in the background.
+        // Not built yet (mf just started): the read answers from what is known, the branch pending,
+        // without building it on the request; the warmer builds it in the background.
+        let b = row(f.forge.queue_known(Some("r")).unwrap());
+        assert_eq!((b["waiting_on"].as_str(), b["queue_age_s"].is_null()), (Some("pending"), true), "{b}");
+        assert!(f.forge.warm_queue("r").unwrap(), "the warmer builds the first copy");
         assert_eq!(row(f.forge.queue_known(Some("r")).unwrap())["waiting_on"].as_str(), Some("merge"));
         // No git work on the read: the repo could not be read at all. The copy says how old it is.
         use std::os::unix::fs::PermissionsExt;
