@@ -49,6 +49,17 @@ impl Fx {
         std::fs::write(path, body).unwrap();
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "-m", file]);
+        self.publish(branch)
+    }
+    /// A merge of main into `branch` (from where it is), put in the repo; its sha.
+    pub fn merge_main(&self, branch: &str) -> String {
+        self.git(&["checkout", "-q", branch]);
+        let msg = format!("merge main into {branch}");
+        self.git(&["merge", "-q", "--no-ff", "-m", &msg, "main"]);
+        self.publish(branch)
+    }
+    /// Puts the work tree's HEAD at `branch` in the repo, with no commit of its own; its sha.
+    pub fn publish(&self, branch: &str) -> String {
         let o = std::process::Command::new("git").arg("--git-dir").arg(&self.bare).args(["fetch", "-q", "-f"]).arg(self.d.path().join("w")).arg(format!("{branch}:refs/heads/{branch}")).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         self.git(&["rev-parse", "HEAD"])

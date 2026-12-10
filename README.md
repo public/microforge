@@ -44,6 +44,7 @@ mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>
 mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imported), or a rerun
 mf review request agent/mf-1-fix-thing     # ask someone to look (whatever its CI); optional
+mf review request agent/mf-1-fix-thing -m "tested: cargo test --bin mf; not run: e2e" --replaces agent/mf-0-base   # the reviewer's summary, and the branch this one continues (mf-nqs)
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
 mf queue                                   # this clone's repo, grouped by repo, epic and issue, each branch with its merge state against main (--all: every repo)
 mf queue --by-state                        # the old view: grouped by what each branch waits on (review requests oldest first, the merge queue, merge, CI, the agent)
@@ -154,7 +155,12 @@ conflict says "rebase onto main", and while its entry is open the row waits on t
 place (`waiting_on` "queue"). A review request that no verdict has answered puts a branch in
 `waiting_on` "review" (the by-state "Needs your review"), whatever its CI and whatever commit the
 request or the verdict was on; `requested_at` is when it was asked for, and the by-state group
-lists the oldest first. Up to four candidates per repo run CI at once, so a branch doesn't wait for
+lists the oldest first. The entry carries what the reviewer needs (mf-nqs): the request's `note`
+(the by-state view shows its first line), `pushed_since_request` when the head moved since, and
+`last_verdict` (`sha`, `kind`, `at`) with `since` (`commits`, `merges` of main) — the verdict on
+this branch, or on the predecessor a request named with `--replaces`, so the reviewer diffs from
+the last reviewed sha. `stacked_on` names the nearest open branch whose head this one holds.
+Up to four candidates per repo run CI at once, so a branch doesn't wait for
 the one ahead to merge and then run again. When the front candidate passes, its branch moves to it and main fast-forwards; the
 next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
 branch, saying why; a failure counts against a branch only when everything ahead of it passed

@@ -569,7 +569,7 @@ mod tests {
         // A request on a head whose CI is red: the reviewer hears what it is, whatever the CI.
         let sha = f.commit("agent/mf-7-rq", Some("main"), "work");
         f.note_on(&sha, "refs/heads/agent/mf-7-rq", "fail", 3, "2026-12-09T20:00:00Z");
-        f.forge.request_review(&f.owner, "r", "agent/mf-7-rq").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/mf-7-rq", None, None).unwrap();
         let at = crate::review::of_branch(&f.bare, "refs/heads/agent/mf-7-rq").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
         // The messages go off the request's thread: wait on them, not on a guess.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);

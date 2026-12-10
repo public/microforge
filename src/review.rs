@@ -662,9 +662,9 @@ mod tests {
         old_repo(&f);
         let a = green(&f, "agent/a", "a");
         let b = green(&f, "agent/b", "b");
-        f.forge.request_review(&f.owner, "r", "agent/a").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/a", None, None).unwrap();
         f.forge.review(&f.owner, "r", "agent/a", "changes", Some("1. rename it".into())).unwrap();
-        f.forge.request_review(&f.owner, "r", "agent/a").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/a", None, None).unwrap();
         f.forge.review(&f.owner, "r", "agent/a", "approve", None).unwrap();
         f.forge.review(&f.owner, "r", "agent/b", "approve", None).unwrap();
         assert!(list(&f.bare).unwrap().is_empty(), "nothing is recorded on review refs before the migration");
@@ -697,7 +697,7 @@ mod tests {
         assert!(crate::git::resolve(&f.bare, MIGRATED).unwrap().is_some(), "a new repo starts on review refs");
         assert_eq!(migrate(&f.bare).unwrap(), 0);
         let a = green(&f, "agent/a", "a");
-        f.forge.request_review(&f.owner, "r", "agent/a").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/a", None, None).unwrap();
         f.forge.review(&f.owner, "r", "agent/a", "approve", None).unwrap();
         let all = list(&f.bare).unwrap();
         assert_eq!(all.len(), 1);
@@ -707,7 +707,7 @@ mod tests {
         // The name comes back for new work: its review is a new one.
         let a2 = f.commit("agent/a", Some("main"), "a2");
         f.note_on(&a2, "refs/heads/agent/a", "pass", 2, "2026-12-09T10:00:00Z");
-        f.forge.request_review(&f.owner, "r", "agent/a").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/a", None, None).unwrap();
         let all = list(&f.bare).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!((all[1].0, all[1].2.verdicts.len(), all[1].2.closed.is_none()), (2, 1, true));
@@ -720,7 +720,7 @@ mod tests {
         old_repo(&f);
         let sha = crate::git::resolve(&f.bare, MAIN).unwrap().unwrap();
         f.note_on(&sha, MAIN, "pass", 1, "2026-11-27T23:12:05Z");
-        let r = Review { verdict: "approve".into(), actor: "alex".into(), role: crate::config::Role::Owner, on_behalf_of: None, sha: sha.clone(), at: "2026-11-27T23:12:05Z".into(), comments: Some("Reviewed.".into()) };
+        let r = Review { verdict: "approve".into(), actor: "alex".into(), role: crate::config::Role::Owner, on_behalf_of: None, sha: sha.clone(), at: "2026-11-27T23:12:05Z".into(), comments: Some("Reviewed.".into()), replaces: None };
         crate::git::note_write(&f.bare, crate::forge::REVIEW_NOTES, &sha, &serde_json::to_string(&vec![r.clone()]).unwrap()).unwrap();
         assert_eq!(migrate(&f.bare).unwrap(), 1);
         let d = list(&f.bare).unwrap().remove(0).2;
@@ -881,7 +881,7 @@ mod tests {
         let f = fx();
         old_repo(&f);
         let a = green(&f, "agent/a", "a");
-        f.forge.request_review(&f.owner, "r", "agent/a").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/a", None, None).unwrap();
         f.note_on(&a, MAIN, "pass", 9, "2026-12-09T11:00:00Z");
         assert_eq!(migrate(&f.bare).unwrap(), 1);
         assert_eq!(list(&f.bare).unwrap()[0].2.branch.as_deref(), Some("refs/heads/agent/a"));
@@ -911,7 +911,7 @@ mod tests {
         act(&dev, Act::Reply { id: "r1".into(), body: "again".into() });
         assert_eq!(count(), 1);
         // A request and a verdict write review.json too: they keep the count.
-        f.forge.request_review(&f.owner, "r", "agent/c").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/c", None, None).unwrap();
         assert_eq!(f.forge.review_show("r", "agent/c").unwrap()["requested"], true, "asked for, not yet answered");
         f.forge.review(&f.owner, "r", "agent/c", "approve", None).unwrap();
         assert_eq!(f.forge.review_show("r", "agent/c").unwrap()["requested"], false, "answered");

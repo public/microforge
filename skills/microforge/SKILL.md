@@ -95,8 +95,11 @@ A review is a note, not a lock: it never holds a merge. CI is the gate.
    the queue sets it to its squashed commit on the server when it merges (`git fetch` first).
    Then `bd close <id> --reason "<what landed>"` (at most 255 characters: bd serve refuses
    more). If you want another pair of eyes first,
-   `mf review request <branch>` (whatever the CI) and `mf wait <branch>` for the verdict. The request
-   stands for the branch until a verdict answers it, so a push fixing the CI doesn't clear it.
+   `mf review request <branch> -m "tested: …; not run: …" --replaces <the base branch>` (whatever
+   the CI) and `mf wait <branch>` for the verdict. The note is the reviewer's summary; --replaces
+   names the branch yours continues, so they diff from the last reviewed commit there (mf-nqs).
+   The request stands for the branch until a verdict answers it, so a push fixing the CI doesn't
+   clear it.
 
 ## A job's own report
 
@@ -115,7 +118,10 @@ failure says what failed rather than `exit 1`.
   it), and later reverts. It still works after
   the branch is deleted; with `--since` and no branch it lists every bead branch merged since then.
 - `mf queue`: every open branch and who it waits on (`waiting_on` "review" for a request no
-  verdict has answered, with `requested_at`; "queue" while a merge-queue entry is open); `--by-state`
+  verdict has answered, with `requested_at`, its `note` and `pushed_since_request`; "queue" while a
+  merge-queue entry is open); each row also has `last_verdict` and `since` (the author's commits
+  and merges of main after it) so a reviewer diffs from the last reviewed sha, and `stacked_on`
+  (the nearest open branch whose head it holds) (mf-nqs); `--by-state`
   groups them, review requests oldest first then the merge queue; `--first` (on
   `mf merge --queue` and
   `mf ci run`) puts one at the front, audited, for a change that unblocks others ("no CI yet": a branch

@@ -100,9 +100,15 @@ pub struct Review {
     pub on_behalf_of: Option<String>,
     pub sha: String,
     pub at: String,
-    /// Markdown, typically numbered points citing file:line.
+    /// Markdown, typically numbered points citing file:line. On a request, the author's summary
+    /// of the submission (what was tested, what not, the evidence it fails without the fix): what
+    /// the reviewer reads before the diff (mf-nqs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comments: Option<String>,
+    /// On a request: the branch whose last reviewed commit this one continues (`mf review request
+    /// --replaces <branch>`), so a reviewer diffs from there (mf-nqs). A full ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 #[derive(Debug)]
@@ -239,6 +245,14 @@ pub fn issue_of(full_ref: &str) -> Option<String> {
 
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// A branch's unanswered review request as the queue reads it (mf-a2w, mf-nqs): when it was made,
+/// on which commit, and with the author's note.
+struct Request {
+    at: String,
+    sha: String,
+    note: Option<String>,
 }
 
 pub struct Forge {
@@ -528,6 +542,7 @@ impl Forge {
             sha: sha.clone(),
             at: now(),
             comments,
+            replaces: None,
         };
         // Appended to the note as it is when written (compare-and-swap, mf-chb.2): another
         // writer's verdict is never lost.
@@ -898,23 +913,34 @@ impl Forge {
             };
             // Each branch's unanswered review request, from its open review once per repo (mf-a2w):
             // a request stands for the branch until an owner's verdict answers it, whatever commit
-            // either was on, so a new push doesn't clear it.
-            let mut requested_at: std::collections::HashMap<String, String> = Default::default();
+            // either was on, so a new push doesn't clear it. Its note and the commit it was asked on
+            // are the reviewer's to read (mf-nqs).
+            let mut requests: std::collections::HashMap<&str, Request> = Default::default();
             for (_, _, d) in all_reviews.iter().flatten().filter(|(_, _, d)| d.closed.is_none()) {
-                let Some(branch) = &d.branch else { continue };
+                let Some(branch) = d.branch.as_deref() else { continue };
                 let last_request = d.verdicts.iter().rposition(|r| r.verdict == "request");
                 let last_verdict = d.verdicts.iter().rposition(is_owner_verdict);
                 if let Some(q) = last_request {
                     if last_verdict.is_none_or(|v| q > v) {
-                        requested_at.insert(branch.clone(), d.verdicts[q].at.clone());
+                        let r = &d.verdicts[q];
+                        requests.insert(branch, Request { at: r.at.clone(), sha: r.sha.clone(), note: r.comments.clone() });
                     }
                 }
             }
+            // Each branch's newest review, open or closed (`list` is by number): the last verdict
+            // on the branch, and a predecessor's it was asked to stand on (mf-nqs).
+            let newest: std::collections::HashMap<&str, &crate::review::Doc> = all_reviews.iter().flatten().filter_map(|(_, _, d)| Some((d.branch.as_deref()?, d))).collect();
             // What isn't known yet for this main (the background warm-up usually has it already).
             if let (Some(m), false) = (&main, known_only) {
                 fill_against(&repo, m, &shas, 8);
             }
-            for (full, sha) in branches {
+            // Which open branch each one sits on (mf-nqs), from one walk of the repo's branches:
+            // the queue page must answer within a second, so not a git process per candidate.
+            let stacked = match &main {
+                Some(m) if branches.len() > 1 => git::stacked_heads(&repo, m, &branches)?,
+                _ => Default::default(),
+            };
+            for (full, sha) in branches.clone() {
                 let mut pending = false;
                 let known = match &main {
                     // Every change already on main (a rebased copy landed).
@@ -957,8 +983,8 @@ impl Forge {
                 let entry = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| (n, e));
                 let (waiting_on, why) = if let Some((n, _)) = entry {
                     ("queue", format!("in the merge queue, place {n}"))
-                } else if let Some(at) = requested_at.get(&full) {
-                    ("review", format!("review requested {at}"))
+                } else if let Some(req) = requests.get(full.as_str()) {
+                    ("review", format!("review requested {}", req.at))
                 } else {
                     let (w, said) = match ci_status.as_deref() {
                         _ if spooled.contains(&(name.clone(), sha.clone())) && !matches!(ci_status.as_deref(), Some("queued") | Some("running")) => ("ci", "CI queued"),
@@ -984,6 +1010,20 @@ impl Forge {
                 };
                 // How many commits it has that main lacks: a stacked branch's ancestors have fewer (mf-grr.3).
                 let ahead = known.as_ref().and_then(|a| a.ahead);
+                // What the reviewer picks this up from (mf-nqs): the unanswered request's note and
+                // whether the branch moved since it; the last verdict, this branch's or the
+                // predecessor's a request named, and what the author added since it with merges of
+                // main apart; and the open branch this one is stacked on.
+                let req = requests.get(full.as_str());
+                let last = newest.get(full.as_str()).and_then(|d| d.verdicts.iter().rev().find(|r| is_owner_verdict(r))).or_else(|| {
+                    let pred = newest.get(full.as_str())?.verdicts.iter().rev().find(|r| r.verdict == "request")?.replaces.as_deref()?;
+                    newest.get(pred)?.verdicts.iter().rev().find(|r| is_owner_verdict(r))
+                });
+                let since_reviewed = match last {
+                    Some(v) => git::since_split(&repo, main.as_deref(), &v.sha, &sha)?,
+                    None => None,
+                };
+                let stacked_on = stacked.get(&full).map(|r| r.trim_start_matches("refs/heads/").to_string());
                 let queued = entry.map(|(n, e)| json!({ "place": n, "state": e.state, "why": e.why }));
                 // A queue entry being tested waits on its candidate's run (the branch on main, with
                 // the `on: merge_queue` jobs), not the branch's own, which has long passed: show that
@@ -1022,11 +1062,20 @@ impl Forge {
                     "conflicts": merge["conflicts"],
                     "issue": issue,
                     "sha": sha,
+                    // The open branch whose head this one holds, for a stack's review order (mf-nqs).
+                    "stacked_on": stacked_on,
                     "ci": run_status,
                     "verdict": verdict,
                     "requested": requested,
                     // When the branch's unanswered request was made, for the reviewer's order (mf-a2w).
-                    "requested_at": requested_at.get(&full),
+                    "requested_at": req.map(|r| r.at.clone()),
+                    // Its note (the submission summary), and whether the branch moved since (mf-nqs).
+                    "note": req.and_then(|r| r.note.clone()),
+                    "pushed_since_request": req.map(|r| r.sha != sha),
+                    // The last verdict on the branch, or on the predecessor a request named, and
+                    // what it has since: the author's own commits, and merges of main (mf-nqs).
+                    "last_verdict": last.map(|v| json!({ "sha": v.sha, "kind": v.verdict, "at": v.at })),
+                    "since": since_reviewed.map(|(commits, merges)| json!({ "commits": commits, "merges": merges })),
                     // Review threads still to act on (open or addressed), from the review's own count.
                     "threads_open": threads_open.get(&full).copied().unwrap_or(0),
                     "waiting_on": waiting_on,
@@ -1324,11 +1373,24 @@ impl Forge {
         Ok(json!(tags.into_iter().map(|(tag, sha, message)| json!({ "tag": tag, "sha": sha, "message": message })).collect::<Vec<_>>()))
     }
 
-    /// Say the branch head is ready for review. Only a commit whose CI
-    /// passed can be put in front of the owner.
-    pub fn request_review(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
+    /// Say the branch head is ready for review, with the author's note if given (what was tested,
+    /// what not, the evidence it fails without the fix) and the branch this one replaces
+    /// (`--replaces`), whose last reviewed commit the reviewer diffs from (mf-nqs).
+    pub fn request_review(&self, p: &Principal, repo_name: &str, branch: &str, note: Option<String>, replaces: Option<String>) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
+        let note = note.filter(|n| !n.trim().is_empty());
+        // Stored as a full ref, as a review names its branch, so the queue finds its review.
+        let replaces = match replaces {
+            Some(r) => {
+                let full_ref = git::branch_ref(&r).map_err(|e| Error::BadRequest(e.to_string()))?;
+                if full_ref == full {
+                    return Err(Error::BadRequest("a request can't replace its own branch".into()));
+                }
+                Some(full_ref)
+            }
+            None => None,
+        };
         let _g = self.write.lock().unwrap();
         // Whatever the head's CI (mf-a2w): the reviewer decides whether it is worth a look, and
         // the request stands for the branch until a verdict answers it.
@@ -1345,7 +1407,8 @@ impl Forge {
                 on_behalf_of: p.on_behalf_of(),
                 sha: sha.clone(),
                 at: now(),
-                comments: None,
+                comments: note,
+                replaces,
             });
             let req = reviews.last().cloned().unwrap();
             git::note_update(&repo, REVIEW_NOTES, &sha, |cur| {
@@ -1681,7 +1744,7 @@ mod tests {
             f.note_on(&sha, &format!("refs/heads/{branch}"), "pass", run, "2026-12-09T20:00:00Z");
         }
         // The first is also asked for review: the queue still comes first.
-        f.forge.request_review(&f.owner, "r", "agent/one").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/one", None, None).unwrap();
         crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/one".to_string(), "agent/two".to_string()]).unwrap();
         let b = row(&f, "agent/one");
         assert_eq!((b["waiting_on"].as_str(), b["why"].as_str(), b["merge_queue"]["place"].as_u64()), (Some("queue"), Some("in the merge queue, place 1"), Some(1)), "{b}");
@@ -1696,7 +1759,7 @@ mod tests {
         let f = crate::testfx::fx();
         let a = f.commit("agent/req", Some("main"), "a");
         f.note_on(&a, "refs/heads/agent/req", "pass", 1, "2026-12-09T20:00:00Z");
-        f.forge.request_review(&f.owner, "r", "agent/req").unwrap();
+        f.forge.request_review(&f.owner, "r", "agent/req", None, None).unwrap();
         let at = crate::review::of_branch(&f.bare, "refs/heads/agent/req").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
         // A new push with red CI: still the reviewer's, not the agent's.
         let b = f.commit("agent/req", None, "b");
@@ -1717,17 +1780,104 @@ mod tests {
         let f = crate::testfx::fx();
         let sha = f.commit("agent/red", Some("main"), "red");
         f.note_on(&sha, "refs/heads/agent/red", "fail", 7, "2026-12-09T20:00:00Z");
-        let v = f.forge.request_review(&f.owner, "r", "agent/red").unwrap();
+        let v = f.forge.request_review(&f.owner, "r", "agent/red", None, None).unwrap();
         assert_eq!((v["requested"].as_bool(), v["already"].as_bool()), (Some(true), Some(false)), "{v}");
         // Asking again with no verdict since is the same request.
-        let v = f.forge.request_review(&f.owner, "r", "agent/red").unwrap();
+        let v = f.forge.request_review(&f.owner, "r", "agent/red", None, None).unwrap();
         assert_eq!(v["already"], true, "{v}");
         let st = f.forge.status("r", "agent/red").unwrap();
         assert_eq!((st["requested"].as_bool(), st["approved"].as_bool()), (Some(true), Some(false)), "{st}");
     }
 
+    #[test]
+    fn a_reviews_request_carries_its_note_and_says_when_the_branch_has_moved() {
+        // mf-nqs (a, d): the reviewer reads the author's submission summary on the pending entry,
+        // whole in --json and its first line in the by-state view, and sees whether the branch
+        // moved since the request (the entry still stands for the branch).
+        let f = crate::testfx::fx();
+        let a = f.commit("agent/n", Some("main"), "n");
+        f.note_on(&a, "refs/heads/agent/n", "pass", 1, "2026-12-09T20:00:00Z");
+        let note = "tested: cargo test --bin mf\nnot run: the e2e suite\nfail-without-fix: the new test times out";
+        f.forge.request_review(&f.owner, "r", "agent/n", Some(note.into()), None).unwrap();
+        let r = row(&f, "agent/n");
+        assert_eq!(r["note"].as_str(), Some(note), "the whole note for --json: {r}");
+        assert_eq!((r["sha"].as_str(), r["pushed_since_request"].as_bool()), (Some(a.as_str()), Some(false)), "{r}");
+        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        assert!(text.contains("note: tested: cargo test --bin mf"), "the note's first line: {text}");
+        assert!(!text.contains("not run:"), "a row is one line: {text}");
+        assert!(!text.contains("pushed since request"), "nothing pushed yet: {text}");
+        // A push since the request: the entry keeps the note and says the branch moved, and its
+        // sha is the head the reviewer is asked about.
+        let b = f.commit("agent/n", None, "moved");
+        let r = row(&f, "agent/n");
+        assert_eq!((r["sha"].as_str(), r["pushed_since_request"].as_bool()), (Some(b.as_str()), Some(true)), "{r}");
+        assert_eq!(r["note"].as_str(), Some(note), "the request still stands for the branch: {r}");
+        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        assert!(text.contains("pushed since request") && text.contains("note: tested: cargo test --bin mf"), "{text}");
+    }
+
+    #[test]
+    fn the_last_verdict_and_what_came_since_it_are_on_the_entry() {
+        // mf-nqs (b): a reviewer diffs from the last reviewed sha; the entry says what that
+        // verdict was and how much the author added since, with merges of main counted apart.
+        let f = crate::testfx::fx();
+        let a = f.commit("agent/v", Some("main"), "v");
+        f.note_on(&a, "refs/heads/agent/v", "pass", 1, "2026-12-09T20:00:00Z");
+        f.forge.request_review(&f.owner, "r", "agent/v", None, None).unwrap();
+        f.forge.review(&f.owner, "r", "agent/v", "changes", Some("1. say why".into())).unwrap();
+        let at = crate::review::of_branch(&f.bare, "refs/heads/agent/v").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
+        // The author pushes a fix, then brings main in with a merge: two commits, one of them main's.
+        let b = f.commit("agent/v", None, "w");
+        f.note_on(&b, "refs/heads/agent/v", "pass", 2, "2026-12-09T20:05:00Z");
+        f.commit("main", Some("main"), "m");
+        let c = f.merge_main("agent/v");
+        let r = row(&f, "agent/v");
+        assert_eq!(r["last_verdict"], json!({ "sha": a, "kind": "changes", "at": at }), "the verdict is the one on the branch, whatever commit it was on: {r}");
+        assert_eq!(r["since"], json!({ "commits": 2, "merges": 1 }), "the commit since and main's merge apart: {r}");
+        assert_eq!(r["sha"], c, "the entry is the current head: {r}");
+        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        assert!(text.contains(&format!("since changes on {}: 2 commits (1 merge of main)", &a[..12])), "{text}");
+    }
+
+    #[test]
+    fn a_request_can_name_the_branch_it_replaces_for_the_last_verdict() {
+        // mf-nqs (b): a branch that continues another names it with --replaces, so the reviewer
+        // starts from the last commit reviewed there, with the author's commits since counted.
+        let f = crate::testfx::fx();
+        let a = f.commit("agent/a", Some("main"), "a");
+        f.note_on(&a, "refs/heads/agent/a", "pass", 1, "2026-12-09T20:00:00Z");
+        f.forge.request_review(&f.owner, "r", "agent/a", None, None).unwrap();
+        f.forge.review(&f.owner, "r", "agent/a", "changes", Some("1. no".into())).unwrap();
+        let at = crate::review::of_branch(&f.bare, "refs/heads/agent/a").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
+        let b = f.commit("agent/b", Some("agent/a"), "b");
+        f.note_on(&b, "refs/heads/agent/b", "pass", 2, "2026-12-09T20:05:00Z");
+        f.forge.request_review(&f.owner, "r", "agent/b", Some("tested: cargo test --bin mf".into()), Some("agent/a".into())).unwrap();
+        let r = row(&f, "agent/b");
+        assert_eq!(r["last_verdict"], json!({ "sha": a, "kind": "changes", "at": at }), "the predecessor's last verdict: {r}");
+        assert_eq!(r["since"], json!({ "commits": 1, "merges": 0 }), "only this branch's own commit since: {r}");
+        assert_eq!(r["stacked_on"], "agent/a", "{r}");
+    }
+
+    #[test]
+    fn a_branch_below_another_names_the_nearest_open_branch_it_is_stacked_on() {
+        // mf-nqs (c): a stack is reviewed from the bottom up, so an entry names the branch whose
+        // head it holds -- the nearest, and never one main's config says mf ignores.
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "ignore_branches = [\"__dolt_*\"]\n");
+        let a = f.commit("agent/a", Some("main"), "a");
+        f.note_on(&a, "refs/heads/agent/a", "pass", 1, "2026-12-09T20:00:00Z");
+        // An ignored branch between two of them: nearer than the branch that is right to name.
+        f.commit("__dolt_skip", Some("agent/a"), "skip");
+        let b = f.commit("agent/b", Some("__dolt_skip"), "b");
+        f.note_on(&b, "refs/heads/agent/b", "pass", 2, "2026-12-09T20:00:00Z");
+        f.commit("agent/c", Some("agent/b"), "c");
+        assert!(row(&f, "agent/a")["stacked_on"].is_null(), "main holds nothing below it: {}", row(&f, "agent/a"));
+        assert_eq!(row(&f, "agent/b")["stacked_on"], "agent/a", "the ignored branch, nearer but not mf's, doesn't count: {}", row(&f, "agent/b"));
+        assert_eq!(row(&f, "agent/c")["stacked_on"], "agent/b", "the nearest, not every ancestor: {}", row(&f, "agent/c"));
+    }
+
     fn r(actor: &str, role: Role, verdict: &str) -> Review {
-        Review { verdict: verdict.into(), actor: actor.into(), role, on_behalf_of: None, sha: "s".into(), at: String::new(), comments: None }
+        Review { verdict: verdict.into(), actor: actor.into(), role, on_behalf_of: None, sha: "s".into(), at: String::new(), comments: None, replaces: None }
     }
 
     #[test]

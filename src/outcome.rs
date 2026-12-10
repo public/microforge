@@ -481,6 +481,7 @@ mod tests {
             sha: sha.into(),
             at: at.into(),
             comments: comments.map(str::to_string),
+            replaces: None,
         };
         crate::review::record(&f.bare, branch, &r).unwrap();
     }
@@ -592,8 +593,8 @@ mod tests {
         f.note_on(&h, "refs/heads/agent/mf-em5-n", "pass", 3, "2026-12-09T10:00:00Z");
         f.git(&["--git-dir", f.bare.to_str().unwrap(), "update-ref", "-d", crate::review::MIGRATED]);
         let rs = vec![
-            Review { verdict: "request".into(), actor: "alex".into(), role: Role::Owner, on_behalf_of: None, sha: h.clone(), at: "2026-12-09T10:05:00Z".into(), comments: None },
-            Review { verdict: "approve".into(), actor: "alex".into(), role: Role::Owner, on_behalf_of: None, sha: h.clone(), at: "2026-12-09T10:10:00Z".into(), comments: None },
+            Review { verdict: "request".into(), actor: "alex".into(), role: Role::Owner, on_behalf_of: None, sha: h.clone(), at: "2026-12-09T10:05:00Z".into(), comments: None, replaces: None },
+            Review { verdict: "approve".into(), actor: "alex".into(), role: Role::Owner, on_behalf_of: None, sha: h.clone(), at: "2026-12-09T10:10:00Z".into(), comments: None, replaces: None },
         ];
         crate::git::note_write(&f.bare, crate::forge::REVIEW_NOTES, &h, &serde_json::to_string(&rs).unwrap()).unwrap();
         let o = f.forge.outcome("r", Some("agent/mf-em5-n"), None).unwrap();

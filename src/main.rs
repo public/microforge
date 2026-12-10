@@ -458,8 +458,21 @@ enum ReviewCmd {
     },
     /// The newest review on the branch, with its comments (what agents read).
     Show { branch: String },
-    /// Say the branch head is ready for review (needs green CI).
-    Request { branch: String },
+    /// Say the branch head is ready for review, whatever its CI. A note (-m/-F) is the
+    /// submission summary the reviewer reads: what was tested, what not, and the evidence it
+    /// fails without the fix. --replaces names the branch this one continues, so the reviewer
+    /// diffs from the last commit reviewed there.
+    Request {
+        branch: String,
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Read the note from a file ("-" for stdin).
+        #[arg(short = 'F', long)]
+        file: Option<PathBuf>,
+        /// The branch this one continues: its last reviewed commit is where the reviewer starts.
+        #[arg(long)]
+        replaces: Option<String>,
+    },
     /// Open a thread: on lines of a file (src/ci.rs:120 or src/ci.rs:120-134), or on the whole
     /// branch (no location). Text from -m, -F or stdin.
     Comment {
@@ -1061,7 +1074,10 @@ fn run(cli: Cli) -> Result<i32> {
             client()?.review(&repo()?, branch, "changes", Some(text_of(message, file)?))?
         }
         Cmd::Review { cmd: ReviewCmd::Show { branch } } => client()?.review_show(&repo()?, branch)?,
-        Cmd::Review { cmd: ReviewCmd::Request { branch } } => client()?.request_review(&repo()?, branch)?,
+        Cmd::Review { cmd: ReviewCmd::Request { branch, message, file, replaces } } => {
+            let note = if message.is_none() && file.is_none() { None } else { Some(text_of(message, file)?) };
+            client()?.request_review(&repo()?, branch, note, replaces.clone())?
+        }
         Cmd::Review { cmd: ReviewCmd::Comment { branch, at, message, file } } => {
             let body = text_of(message, file)?;
             let mut v = serde_json::json!({ "ref": branch, "act": "open", "body": body });

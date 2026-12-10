@@ -124,6 +124,43 @@ pub fn branches_not_merged(repo: &Path, main: &str) -> Result<Vec<(String, Strin
     Ok(run(c)?.lines().filter_map(|l| l.split_once(' ').map(|(r, s)| (r.to_string(), s.to_string()))).collect())
 }
 
+/// Each branch's nearest other branch whose head is in its history, from one `rev-list` of the
+/// repo's open branches (mf-nqs): the branch it is stacked on, as full ref -> full ref. Breadth
+/// first from each head, so the one with the fewest commits between wins; heads on `main` are not
+/// candidates (main's commits are left out of the walk).
+pub fn stacked_heads(repo: &Path, main: &str, heads: &[(String, String)]) -> Result<std::collections::HashMap<String, String>> {
+    let mut parents: std::collections::HashMap<String, Vec<String>> = Default::default();
+    if !heads.is_empty() {
+        let mut c = git(repo);
+        c.args(["rev-list", "--parents"]).args(heads.iter().map(|(_, s)| s)).arg(format!("^{main}")).arg("--");
+        for l in run(c)?.lines() {
+            let mut f = l.split(' ');
+            if let Some(sha) = f.next() {
+                parents.insert(sha.to_string(), f.map(str::to_string).collect());
+            }
+        }
+    }
+    let at: std::collections::HashMap<&str, &str> = heads.iter().map(|(r, s)| (s.as_str(), r.as_str())).collect();
+    let mut out = std::collections::HashMap::new();
+    for (head_ref, head) in heads {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::from([head.as_str()]);
+        let mut q: std::collections::VecDeque<&str> = std::collections::VecDeque::from([head.as_str()]);
+        while let Some(n) = q.pop_front() {
+            // The first other head met is the nearest: breadth first, and main's side is not walked.
+            if n != head.as_str() && at.contains_key(n) {
+                out.insert(head_ref.clone(), at[n].to_string());
+                break;
+            }
+            for p in parents.get(n).into_iter().flatten() {
+                if seen.insert(p.as_str()) {
+                    q.push_back(p.as_str());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
     let st = git(repo)
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
@@ -449,6 +486,44 @@ pub fn merge_state(repo: &Path, main: &str, branch: &str) -> Result<MergeState> 
         }
         _ => bail!("git merge-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
     }
+}
+
+/// How many commits `head` has that `base` lacks, and how many of those are merges of `main` (a
+/// merge with a parent on main): the rest are the author's own, which a reviewer reads (mf-nqs).
+/// Commits main brought in are its history, not the branch's, and aren't counted. None when
+/// `base` isn't in `head`'s history (a force-push since), so there is no "since".
+pub fn since_split(repo: &Path, main: Option<&str>, base: &str, head: &str) -> Result<Option<(u64, u64)>> {
+    if !is_ancestor(repo, base, head)? {
+        return Ok(None);
+    }
+    // One process for the commits and their parents, rather than a count and a walk of merges.
+    let mut c = git(repo);
+    c.args(["rev-list", "--parents", head, &format!("^{base}")]);
+    if let Some(m) = main {
+        c.arg(format!("^{m}"));
+    }
+    c.arg("--");
+    let out = run(c)?;
+    let (mut commits, mut merges) = (0u64, 0u64);
+    for l in out.lines() {
+        let mut f = l.split(' ');
+        f.next(); // the commit itself
+        let parents: Vec<&str> = f.collect();
+        commits += 1;
+        if parents.len() < 2 {
+            continue;
+        }
+        // A parent on main means the merge brought main in: the reviewer can skip that commit.
+        for p in &parents {
+            if let Some(m) = main {
+                if is_ancestor(repo, p, m)? {
+                    merges += 1;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some((commits, merges)))
 }
 
 /// How many commits are reachable from `head` but not from `base`.

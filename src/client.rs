@@ -966,9 +966,9 @@ impl Client {
         Ok(())
     }
 
-    pub fn request_review(&self, repo: &str, branch: &str) -> Result<()> {
+    pub fn request_review(&self, repo: &str, branch: &str, note: Option<String>, replaces: Option<String>) -> Result<()> {
         heartbeat_branch(branch);
-        let v = self.post(&format!("/api/repos/{}/request", enc(repo)), json!({ "ref": branch }))?;
+        let v = self.post(&format!("/api/repos/{}/request", enc(repo)), json!({ "ref": branch, "note": note, "replaces": replaces }))?;
         self.print(&v, |v| {
             let sha = v["sha"].as_str().unwrap_or("");
             let again = if v["already"] == true { " (already requested)" } else { "" };
@@ -1262,15 +1262,42 @@ pub fn queue_by_state(v: &Value) -> String {
         for i in group.into_iter().take(show) {
             let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
             let sha = i["sha"].as_str().unwrap_or("");
+            let extra = review_entry_notes(i);
             out.push(format!(
-                "  {}/{branch} {} — {}",
+                "  {}/{branch} {} — {}{}",
                 i["repo"].as_str().unwrap_or(""),
                 &sha[..8.min(sha.len())],
-                i["why"].as_str().unwrap_or("")
+                i["why"].as_str().unwrap_or(""),
+                if extra.is_empty() { String::new() } else { format!("; {extra}") }
             ));
         }
     }
     out.join("\n")
+}
+
+/// What a reviewer needs on a row beyond its state (mf-nqs): what the last verdict was on and how
+/// much the author added since, merges of main counted apart, whether the branch moved since its
+/// request, and the request's note (its first line: a row is one line).
+fn review_entry_notes(i: &Value) -> String {
+    let mut parts: Vec<String> = vec![];
+    if let (Some(v), Some(s)) = (i["last_verdict"].as_object(), i["since"].as_object()) {
+        let sha = v["sha"].as_str().unwrap_or("");
+        let (commits, merges) = (s["commits"].as_u64().unwrap_or(0), s["merges"].as_u64().unwrap_or(0));
+        let commits_said = if commits == 1 { "1 commit".to_string() } else { format!("{commits} commits") };
+        let merges_said = match merges {
+            0 => String::new(),
+            1 => " (1 merge of main)".to_string(),
+            n => format!(" ({n} merges of main)"),
+        };
+        parts.push(format!("since {} on {}: {commits_said}{merges_said}", v["kind"].as_str().unwrap_or("a verdict"), &sha[..12.min(sha.len())]));
+    }
+    if i["pushed_since_request"] == true {
+        parts.push("pushed since request".to_string());
+    }
+    if let Some(n) = i["note"].as_str().and_then(|n| n.lines().find(|l| !l.trim().is_empty())) {
+        parts.push(format!("note: {n}"));
+    }
+    parts.join("; ")
 }
 
 pub fn queue_by_issue(v: &Value) -> String {
@@ -1614,6 +1641,25 @@ mod tests {
         let (new, old) = (out.find("r/agent/new").unwrap(), out.find("r/agent/old").unwrap());
         assert!(old < new, "the oldest request first: {out}");
         assert!(out[queue..].contains("r/agent/q") && out[queue..].contains("in the merge queue, place 1"), "{out}");
+    }
+
+    #[test]
+    fn the_by_state_rows_carry_the_note_what_changed_since_and_the_stack() {
+        // mf-nqs: a reviewer reading `mf queue --by-state` sees the author's note (its first line),
+        // that the branch moved since the request, and the last verdict with what came after it.
+        let items = serde_json::json!([
+            { "repo": "r", "ref": "refs/heads/agent/x", "sha": "abcdef0123456789", "waiting_on": "review",
+              "why": "review requested 2026-12-10T09:00:00Z", "requested_at": "2026-12-10T09:00:00Z",
+              "note": "tested: cargo test --bin mf\nnot run: e2e", "pushed_since_request": true,
+              "stacked_on": "agent/base",
+              "last_verdict": { "sha": "0123456789abcdef", "kind": "changes", "at": "2026-12-09T21:00:00Z" },
+              "since": { "commits": 3, "merges": 1 } },
+        ]);
+        let out = queue_by_state(&items);
+        assert!(out.contains("note: tested: cargo test --bin mf"), "the note's first line: {out}");
+        assert!(!out.contains("not run: e2e"), "a row is one line: {out}");
+        assert!(out.contains("pushed since request"), "{out}");
+        assert!(out.contains("since changes on 0123456789ab: 3 commits (1 merge of main)"), "{out}");
     }
 
     #[test]

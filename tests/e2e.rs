@@ -1667,6 +1667,77 @@ fn review_requests_work_whatever_the_ci() {
 }
 
 #[test]
+fn review_request_entries_carry_the_note_the_predecessor_verdict_and_the_stack() {
+    // mf-nqs: through the CLI, a request's -m/-F note and --replaces reach the queue, where the
+    // reviewer reads the note (first line in the by-state view), the last verdict on the branch
+    // this one replaces, what the author added since, and the branch it is stacked on.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "nq"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/nq.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &agent, &[&["-R", "nq"], args].concat());
+    let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "nq"], args].concat());
+
+    // Main first, through the gate: the stack is above it.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-0-root"]));
+    write_ci(&work, "echo ok");
+    std::fs::write(work.join("root"), "root\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "root"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-0-root"]));
+    ok(&o(&["ci", "wait", "agent/mf-0-root", "--timeout", "60"]));
+    ok(&o(&["merge", "agent/mf-0-root"]));
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+
+    // A stack: one branch, and a second built on its head.
+    ok(&git(&work, &["checkout", "-q", "-B", "agent/mf-1-base", "origin/main"]));
+    std::fs::write(work.join("base"), "base\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    let base_sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-2-next", "agent/mf-1-base"]));
+    std::fs::write(work.join("next"), "next\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "next"]));
+    let next_sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-base", "agent/mf-2-next"]));
+    // The base's request with -m; the owner asks for changes on it.
+    ok(&o(&["review", "request", "agent/mf-1-base", "-m", "tested: cargo test --bin mf"]));
+    ok(&o(&["review", "changes", "agent/mf-1-base", "-m", "1. say why"]));
+    // The next branch's request: the note from a file, and the predecessor it continues.
+    let note = tmp.path().join("note.txt");
+    std::fs::write(&note, "tested: the unit suite\nnot run: the network\nfail-without-fix: the new test times out").unwrap();
+    ok(&a(&["review", "request", "agent/mf-2-next", "-F", note.to_str().unwrap(), "--replaces", "agent/mf-1-base"]));
+
+    let q = json(&a(&["queue", "--json"]));
+    let next = q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-2-next").unwrap();
+    assert_eq!(next["note"], "tested: the unit suite\nnot run: the network\nfail-without-fix: the new test times out", "the whole note: {next}");
+    assert_eq!((next["last_verdict"]["sha"].as_str(), next["last_verdict"]["kind"].as_str()), (Some(base_sha.as_str()), Some("changes")), "the predecessor's last verdict: {next}");
+    assert_eq!(next["since"], serde_json::json!({ "commits": 1, "merges": 0 }), "this branch's own commit since it: {next}");
+    assert_eq!((next["stacked_on"].as_str(), next["sha"].as_str(), next["pushed_since_request"].as_bool()), (Some("agent/mf-1-base"), Some(next_sha.as_str()), Some(false)), "{next}");
+    let human = ok(&a(&["queue", "--by-state"]));
+    assert!(human.contains("note: tested: the unit suite") && !human.contains("not run: the network"), "the note's first line only: {human}");
+    assert!(human.contains(&format!("since changes on {}: 1 commit", &base_sha[..12])), "{human}");
+
+    // A push since the request: the entry says so, still for the reviewer.
+    std::fs::write(work.join("more"), "more\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "more"]));
+    let more_sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-2-next"]));
+    let q = json(&a(&["queue", "--json"]));
+    let next = q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-2-next").unwrap();
+    assert_eq!((next["sha"].as_str(), next["pushed_since_request"].as_bool(), next["since"]["commits"].as_u64()), (Some(more_sha.as_str()), Some(true), Some(2)), "{next}");
+    let human = ok(&a(&["queue", "--by-state"]));
+    assert!(human.contains("pushed since request") && human.contains("note: tested: the unit suite"), "{human}");
+}
+
+#[test]
 fn a_reader_token_is_refused_every_write_route() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
