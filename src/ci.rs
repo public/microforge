@@ -116,6 +116,13 @@ struct ProfileConfig {
     /// On main, this profile's jobs go to this runner profile instead, whose machine keeps a warm
     /// build cache (mf-7b2.5); everywhere else they run here, cold.
     warm: Option<String>,
+    /// The wicket nodes its job boxes go to first (soft: another is used when none of these has
+    /// room), and the only ones they may use (hard), for sandbox = "spawn" (wk-6ynry.81): a heavy
+    /// job on the fast machine, as mf's own tests on home1 (Alex, 2026-12-10).
+    #[serde(default)]
+    prefer: Vec<String>,
+    #[serde(default)]
+    only: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,6 +175,9 @@ pub struct Profile {
     pub runner: Option<RunnerScope>,
     /// On main, run by this runner profile instead: a warm cache for trusted runs (mf-7b2.5).
     pub warm: Option<String>,
+    /// Where its job boxes go (sandbox = "spawn"): the nodes tried first, and the only ones allowed.
+    pub prefer: Vec<String>,
+    pub only: Vec<String>,
 }
 
 /// What a runner profile serves: jobs of these repos, from these workflow files, on these refs.
@@ -308,6 +318,8 @@ impl Settings {
             fetch: false,
             runner: None,
             warm: None,
+            prefer: vec![],
+            only: vec![],
         };
         let mut profiles = BTreeMap::new();
         for (name, pc) in cfg.profile {
@@ -323,6 +335,13 @@ impl Settings {
             }
             let pc_env = pc.env.clone();
             p.warm = pc.warm.clone();
+            if !pc.prefer.is_empty() || !pc.only.is_empty() {
+                if !matches!(&sandbox, Sandbox::Spawn(_)) {
+                    bail!("mf.toml: [ci.profile.{name}] prefer and only name wicket nodes: they need sandbox = \"spawn\"");
+                }
+                p.prefer = pc.prefer.clone();
+                p.only = pc.only.clone();
+            }
             let has_box_keys = !pc.ro_binds.is_empty() || !pc.overlays.is_empty() || pc.image.is_some() || pc.memory.is_some() || pc.cpus.is_some() || pc.fetch.is_some() || pc.inherit_binds.is_some();
             if pc.inherit_binds == Some(false) {
                 p.ro_binds.clear();
@@ -3122,7 +3141,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 return Ok(failed);
             }
         }
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default() };
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() } };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
@@ -3700,7 +3719,7 @@ mod tests {
         let (gw, asks) = box_gateway(&feed, t.path().join("boxes"), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()) };
         feed.offer_to_children(&r.gateway).unwrap();
-        let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None };
+        let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, prefer: vec![], only: vec![] };
         let out = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", 7, &log, root.path()).unwrap();
         assert!(matches!(out, Some(Outcome::BoxFailed(-1))), "a second fetch box that ends too ends the job");
         let text = std::fs::read_to_string(&log).unwrap();
@@ -3713,7 +3732,7 @@ mod tests {
 
     /// A profile with `fetch = true`, as `[ci]` and `[ci.profile.*]` give one.
     fn fetch_profile() -> Profile {
-        Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None }
+        Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, prefer: vec![], only: vec![] }
     }
 
     /// Stand-ins for what a fetch box's npm does: puts one package in its cache, or fails as it
@@ -4029,6 +4048,15 @@ mod tests {
         TURN_SEEN.store(now - TURN_LEASE - 1, SeqCst);
         assert_eq!(live_turn(), i64::MAX, "its holder stopped asking: lapsed");
         assert_eq!(TURN.load(SeqCst), i64::MAX, "and dropped");
+    }
+
+    #[test]
+    fn a_profile_names_the_nodes_its_jobs_prefer_and_may_use_only_with_spawn() {
+        let ok = parse("sandbox = \"spawn\"\n[profile.rust]\nprefer = [\"local\"]\nonly = [\"local\", \"ovh\"]\n").unwrap();
+        assert_eq!((ok.profiles["rust"].prefer.as_slice(), ok.profiles["rust"].only.as_slice()), (&["local".to_string()][..], &["local".to_string(), "ovh".to_string()][..]));
+        assert!(ok.profiles.values().all(|p| p.prefer.is_empty() || p.only.len() == 2), "set on its own profile only");
+        let e = parse("[profile.rust]\nprefer = [\"local\"]\n").unwrap_err().to_string();
+        assert!(e.contains("need sandbox = \"spawn\""), "{e}");
     }
 
     #[test]

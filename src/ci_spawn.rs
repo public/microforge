@@ -491,6 +491,8 @@ fn secret() -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Nodes<'a> {
     pub avoid: &'a [String],
+    /// Soft too: these first, among the nodes allowed (a profile's, mf's own tests on home1).
+    pub prefer: &'a [String],
     pub only: &'a [String],
 }
 
@@ -568,7 +570,7 @@ where
             avoid.push(n.clone());
         }
     }
-    let asked = Nodes { avoid: &avoid, only: child.nodes.only };
+    let asked = Nodes { avoid: &avoid, prefer: child.nodes.prefer, only: child.nodes.only };
     let from = log_len(log);
     let first = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
     let Some(why) = infra(&first.ended, &log_since(log, from)) else { return Ok(first) };
@@ -598,7 +600,7 @@ where
         std::fs::remove_file(p).ok();
         std::fs::remove_file(p.with_extension("toobig")).ok();
     }
-    let asked = Nodes { avoid: &avoid, only: child.nodes.only };
+    let asked = Nodes { avoid: &avoid, prefer: child.nodes.prefer, only: child.nodes.only };
     let from = log_len(log);
     let second = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
     if let Some(why) = infra(&second.ended, &log_since(log, from)) {
@@ -704,7 +706,7 @@ pub fn canary(r: &SpawnRunner, feed: &Feed, node: &str, image: Option<&str>, mem
     std::fs::write(dir.path().join("run.sh"), "# A canary box (mf-30k): it proves the node runs a job.\ntrue\n")?;
     let only = [node.to_string()];
     let avoid = crate::ci_nodes::avoid(root, Some(node)).unwrap_or_default();
-    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, only: &only } };
+    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, prefer: &[], only: &only } };
     let end = run_bounded(r, feed, &child, dir.path(), &dir.path().join("log"), CANARY_TIMEOUT, None, None, CANARY_ROOM_WAIT)?;
     let pass = end.ended == Ended::Exited(0) && end.node.as_deref() == Some(node);
     if pass {
@@ -866,6 +868,9 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     // one node it must use.
     if !child.nodes.avoid.is_empty() {
         args["avoid"] = json!(child.nodes.avoid);
+    }
+    if !child.nodes.prefer.is_empty() {
+        args["prefer"] = json!(child.nodes.prefer);
     }
     if !child.nodes.only.is_empty() {
         args["only"] = json!(child.nodes.only);
@@ -1724,11 +1729,11 @@ mod tests {
     /// A gateway for the boxes one run starts: each spawn runs the bootstrap here, in a directory
     /// of its own, as its plan says. Every spawn's `avoid` and `only` are kept, so a test sees
     /// what mf asked for.
-    pub(crate) fn box_gateway(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2]) -> (String, Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>) {
+    pub(crate) fn box_gateway(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2]) -> (String, Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>)>>>) {
         let feed_port = feed.port;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
-        let asks: Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>> = Arc::new(Mutex::new(vec![]));
+        let asks: Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>)>>> = Arc::new(Mutex::new(vec![]));
         let a = asks.clone();
         let run_base = test_run_id();
         std::thread::spawn(move || {
@@ -1741,7 +1746,7 @@ mod tests {
                     "spawn" => {
                         let args = &v["params"]["arguments"];
                         let names = |k: &str| -> Vec<String> { args[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect() };
-                        a.lock().unwrap().push((names("avoid"), names("only")));
+                        a.lock().unwrap().push((names("avoid"), names("only"), names("prefer")));
                         let run = format!("{run_base}b{i}");
                         last = run.clone();
                         let cmd: Vec<String> = args["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
@@ -1943,6 +1948,29 @@ mod tests {
         let text = std::fs::read_to_string(&log).unwrap();
         assert_eq!(text.matches("microforge: retried").count(), 1, "retried once, then reported: {text}");
         assert!(text.contains("retried on n1:"), "{text}");
+    }
+
+    #[test]
+    fn a_profiles_prefer_and_only_go_with_the_job_box_and_its_retry() {
+        // A heavy job on the fast node (mf's own tests on home1, Alex 2026-12-10): wicket is asked
+        // for it on the first box and on the retry after an infrastructure failure.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("local"), end: None, fails: false }]);
+        let dir = job_dir("true");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let (prefer, only) = (vec!["local".to_string()], vec!["local".to_string(), "ovh".to_string()]);
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes { prefer: &prefer, only: &only, ..Default::default() } };
+        let end = run_retrying(&r, &feed, &c, dir.path(), &root.path().join("job.log"), Duration::from_secs(30), None, None, root.path(), |e, _| job_infrastructure(e)).unwrap();
+        assert_eq!(end.ended, Ended::Exited(0));
+        let asks = asks.lock().unwrap().clone();
+        assert_eq!(asks.len(), 2, "{asks:?}");
+        for (avoid, o, p) in &asks {
+            assert_eq!((o, p), (&only, &prefer), "{asks:?}");
+            let _ = avoid;
+        }
+        assert_eq!(asks[1].0, ["n1"], "the retry still avoids the node that failed");
     }
 
     #[test]

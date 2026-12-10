@@ -345,6 +345,11 @@ git config --global credential.https://home1.local:20000.helper \
   branch's code reads or writes the cache. A job the warm runner's repos or workflows don't name
   stays cold on main too. Main keeps the jobs its commit passed on the branch, so the warm runner
   speeds up main-only jobs, such as a release build.
+- **Which nodes a profile's jobs use (sandbox = "spawn"):** `prefer = ["<node>", ...]` asks wicket
+  to place the profile's job boxes on those nodes first, and to use another only when none of them
+  has room; `only = [...]` allows those nodes and no others (wicket refuses the spawn when none of
+  them fits). Both go with every job box and its retry, beside the nodes mf avoids. For a heavy
+  job on the fast machine: mf's own tests take about 4 minutes on home1 and 25 on ovh.
 - **On main, only the newest commit's runner jobs run (mf-chb.9).** When a main commit queues a
   runner job, the same job still waiting for a runner for an older main commit of that repo is
   skipped ("superseded by a newer main commit"): the newer commit holds everything before it. The
