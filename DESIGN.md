@@ -75,6 +75,7 @@ is still process-local, and why it's safe while there is one process:
 | `forge.rs` `AGAINST` | the queue's answers for a branch head against a main commit (already on main, merge state, ahead), worked out once | none: each process works them out again | none needed |
 | `forge.rs` `QUEUE_CACHE` | each repo's whole queue answer for the page, built by the warmer and replaced whole (mf-g5o) | one server builds and serves it, as it runs the warmer; a write path marks the repo dirty through a file the push hook can reach too | each process builds its own: it is a cache, not a decision |
 | `issues.rs` `LINKS` | each repo's bd serve URL once linked, or when to try linking again (mf-tj0.7) | none: each process links on its own (one link per box) | none needed |
+| `lfs.rs` `UPLOADS` | each upload's step times for the rolling summary (mf-1l2.10), by data root | one mf serve serves one root, and a summary only measures; `mf lfs status` reads the last announced one from mf.db | each process measures its own |
 | `logstream.rs` `OPEN` | how many log streams this process has open (mf-huo), to cap them | per process by design: each caps its own | none needed |
 | `ci.rs` `TURN` | where a drain in turn (a deploy) waits in the spool: workers take commits only up to it | one server to drain | a turn row in the database |
 | `ci.rs` `TURN_SEEN` | when the turn's holder last asked for it; a turn nobody asks for lapses (TURN_LEASE) | one server to drain | the turn row's lease |

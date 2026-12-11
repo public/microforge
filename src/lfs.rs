@@ -82,6 +82,201 @@ pub struct Chunk {
 /// manifest, outside the GC lock, and a pass between the two mustn't take the chunk.
 const CHUNK_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// How many uploads the rolling summary keeps: the "last N" its line and `mf lfs status` report.
+const UPLOAD_WINDOW: usize = 100;
+
+/// A summary line goes out at this many uploads, or after this long with uploads in it (a slow
+/// trickle still gets measured), whichever comes first.
+const UPLOAD_PRINT_EVERY: usize = 100;
+const UPLOAD_PRINT_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// mf.db's meta key for the last summary a server announced, so `mf lfs status` (which is a
+/// process of its own) can show the numbers the server's log last said (mf-1l2.10).
+const UPLOAD_META: &str = "lfs-uploads";
+
+/// One upload's steps, in whole milliseconds, rounded up so a step that happened never reads as
+/// zero. A step an upload did not take is zero: an object the store already has sends no PUT, and
+/// an upload that fails is not recorded at all (its error says why it stopped).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadTimes {
+    pub read_hash_ms: u64,
+    /// Hashing the chunk and compressing it, before the store gets it.
+    pub compress_ms: u64,
+    pub chunk_put_ms: u64,
+    pub manifest_put_ms: u64,
+    /// Waiting for the lock an upload shares with a GC pass.
+    pub lock_ms: u64,
+    /// mf.db's lookups and the record, under that lock.
+    pub record_ms: u64,
+    pub cache_ms: u64,
+    /// How many PUTs the upload sent: a shared object sends none, and a store that lost an object's
+    /// last holder sends its chunk and manifest again inside the lock.
+    pub chunk_puts: u64,
+    pub manifest_puts: u64,
+}
+
+/// One step's typical time over the window, in milliseconds: the median and the p90.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadStep {
+    pub median_ms: u64,
+    pub p90_ms: u64,
+}
+
+/// The rolling summary of uploads' steps (mf-1l2.10): the last [`UPLOAD_WINDOW`] uploads, as the
+/// stderr line and `mf lfs status` report them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadSummary {
+    pub uploads: u64,
+    pub read_hash: UploadStep,
+    pub compress: UploadStep,
+    pub chunk_put: UploadStep,
+    pub manifest_put: UploadStep,
+    pub lock: UploadStep,
+    pub record: UploadStep,
+    pub cache: UploadStep,
+    pub chunk_puts: u64,
+    pub manifest_puts: u64,
+}
+
+impl UploadSummary {
+    /// The one line an uploading server writes to stderr at the threshold: every step's median and
+    /// p90, so the next bottleneck is measured rather than guessed (mf-1l2.10).
+    pub fn line(&self) -> String {
+        let s = |s: &UploadStep| format!("{}/{}", s.median_ms, s.p90_ms);
+        format!(
+            "mf lfs: last {} uploads: read+hash {} ms, compress {} ms, chunk PUT {} ms, manifest PUT {} ms, lock {} ms, record {} ms, cache {} ms (medians and p90)",
+            self.uploads,
+            s(&self.read_hash),
+            s(&self.compress),
+            s(&self.chunk_put),
+            s(&self.manifest_put),
+            s(&self.lock),
+            s(&self.record),
+            s(&self.cache)
+        )
+    }
+}
+
+/// A data root's window of upload times, and when it last printed. One mf serve serves one root, so
+/// there is one window in practice; it is keyed by root because unit tests share this process and
+/// each forge's uploads must not land in another's summary.
+#[derive(Debug)]
+struct UploadWindow {
+    samples: std::collections::VecDeque<UploadTimes>,
+    since_print: usize,
+    last_print: std::time::Instant,
+    /// The lines this window printed, for a test to see the threshold (the print itself is one
+    /// eprintln and changes nothing else).
+    #[cfg(test)]
+    printed: Vec<String>,
+}
+
+impl UploadWindow {
+    fn new() -> UploadWindow {
+        UploadWindow {
+            samples: std::collections::VecDeque::new(),
+            since_print: 0,
+            last_print: std::time::Instant::now(),
+            #[cfg(test)]
+            printed: vec![],
+        }
+    }
+
+    /// Keep this upload's times, and answer the summary to announce when the threshold is reached.
+    fn record(&mut self, t: UploadTimes) -> Option<UploadSummary> {
+        if self.samples.len() == UPLOAD_WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(t);
+        self.since_print += 1;
+        if self.since_print < UPLOAD_PRINT_EVERY && self.last_print.elapsed() < UPLOAD_PRINT_AFTER {
+            return None;
+        }
+        let summary = self.summary();
+        self.since_print = 0;
+        self.last_print = std::time::Instant::now();
+        #[cfg(test)]
+        self.printed.push(summary.line());
+        Some(summary)
+    }
+
+    fn summary(&self) -> UploadSummary {
+        let step = |f: fn(&UploadTimes) -> u64| {
+            let mut v: Vec<u64> = self.samples.iter().map(f).collect();
+            v.sort_unstable();
+            // The nearest rank at or above the 90th percentile: the largest sample for a window of
+            // a few, so a single slow PUT shows in the p90 and not only in the median.
+            let p90 = (v.len() * 9).div_ceil(10).saturating_sub(1).min(v.len().saturating_sub(1));
+            UploadStep { median_ms: v.get(v.len() / 2).copied().unwrap_or(0), p90_ms: v.get(p90).copied().unwrap_or(0) }
+        };
+        UploadSummary {
+            uploads: self.samples.len() as u64,
+            read_hash: step(|t| t.read_hash_ms),
+            compress: step(|t| t.compress_ms),
+            chunk_put: step(|t| t.chunk_put_ms),
+            manifest_put: step(|t| t.manifest_put_ms),
+            lock: step(|t| t.lock_ms),
+            record: step(|t| t.record_ms),
+            cache: step(|t| t.cache_ms),
+            chunk_puts: self.samples.iter().map(|t| t.chunk_puts).sum(),
+            manifest_puts: self.samples.iter().map(|t| t.manifest_puts).sum(),
+        }
+    }
+}
+
+/// The process's upload windows: what the stderr line and `mf lfs status` summarise (mf-1l2.10).
+static UPLOADS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, UploadWindow>>> = std::sync::OnceLock::new();
+
+/// The windows, without a poisoned lock keeping every later upload from being measured.
+fn uploads() -> &'static std::sync::Mutex<HashMap<PathBuf, UploadWindow>> {
+    UPLOADS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// A duration in whole milliseconds, rounded up, so a step that took any time at all is not a zero.
+fn millis(d: std::time::Duration) -> u64 {
+    d.as_micros().div_ceil(1000) as u64
+}
+
+/// Keep one finished upload's times, and write the summary line when it is due. Its best-effort
+/// record in mf.db is what lets `mf lfs status`, a separate process, show the last line's numbers.
+fn note_upload(root: &Path, t: UploadTimes) {
+    let announced = {
+        let mut all = uploads().lock().unwrap_or_else(|e| e.into_inner());
+        all.entry(root.to_path_buf()).or_insert_with(UploadWindow::new).record(t)
+    };
+    let Some(summary) = announced else { return };
+    let line = summary.line();
+    eprintln!("{line}");
+    // Losing this record costs status its last summary, never the upload: the store and mf.db's
+    // object record are already written, and the stderr line has gone out.
+    if let Ok(c) = crate::store::open(root) {
+        if let Ok(json) = serde_json::to_string(&summary) {
+            let _ = crate::store::meta_set(&c, UPLOAD_META, Some(&json));
+        }
+    }
+}
+
+/// The summary this process has measured for `root`, if it has any uploads yet.
+fn measured_uploads(root: &Path) -> Option<UploadSummary> {
+    let all = uploads().lock().unwrap_or_else(|e| e.into_inner());
+    all.get(root).filter(|w| !w.samples.is_empty()).map(UploadWindow::summary)
+}
+
+/// Forget a root's window, so a test can see what a status command in another process reads.
+#[cfg(test)]
+fn forget_uploads(root: &Path) {
+    if let Some(all) = UPLOADS.get() {
+        all.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+    }
+}
+
+/// The summary lines a root's window has printed, for its threshold test.
+#[cfg(test)]
+fn printed_upload_lines(root: &Path) -> Vec<String> {
+    let all = uploads().lock().unwrap_or_else(|e| e.into_inner());
+    all.get(root).map(|w| w.printed.clone()).unwrap_or_default()
+}
+
 pub struct Lfs {
     cfg: LfsConfig,
     s3: Client,
@@ -224,6 +419,11 @@ impl Lfs {
         let mut hash = Sha256::new();
         let mut got = 0u64;
         let mut buf = vec![0u8; 1 << 16];
+        // The steps are timed apart (mf-1l2.10): the body's read and sha256, the chunk's own work,
+        // each PUT, the GC lock's wait, mf.db's record, and the cache copy. A step not taken stays
+        // zero, and an upload that fails is not recorded: its error says where it stopped.
+        let mut times = UploadTimes::default();
+        let started = std::time::Instant::now();
         loop {
             let n = body.read(&mut buf).map_err(|e| match e.kind() {
                 std::io::ErrorKind::TimedOut => Error::BadRequest(format!("the upload stalled: {e}")),
@@ -247,55 +447,73 @@ impl Lfs {
             return Err(Error::BadRequest(format!("the upload's sha256 is {sum}, not the oid {oid}: nothing kept")));
         }
         tmp.as_file().sync_all()?;
+        times.read_hash_ms = millis(started.elapsed());
         // The store's writes happen outside the GC lock, so uploads run side by side (under it,
         // they went one at a time: 0.9 MB/s for pen's 54 GB of references). An object some repo
         // already holds is in the store, so its bytes aren't sent again. A pass can't take what this
         // puts: it sweeps no chunk younger than CHUNK_SWEEP_AGE, and deletes manifests only of
         // objects it has records for, which this one gets only below (mf-1l2.6).
+        let started = std::time::Instant::now();
         let stored = {
             let c = crate::store::open(&self.root).map_err(Error::Internal)?;
             crate::store::lfs_holders(&c, oid).map_err(Error::Internal)? > 0
         };
+        times.record_ms += millis(started.elapsed());
         if !stored {
-            self.put_object(oid, got, tmp.path()).map_err(Error::Internal)?;
+            self.put_object(oid, got, tmp.path(), &mut times).map_err(Error::Internal)?;
         }
         // The record, under the lock, with a last look: if the object was skipped as stored but a
         // pass has since removed its last holder (and so its manifest), it's put again here.
+        let started = std::time::Instant::now();
         crate::store::with_file_lock(&self.gc_lock(), || -> anyhow::Result<()> {
+            times.lock_ms = millis(started.elapsed());
+            let started = std::time::Instant::now();
             let c = crate::store::open(&self.root)?;
             if crate::store::lfs_held(&c, repo, oid)?.is_some() {
                 // Held already: uploaded again because a push is coming, so it is seen now.
                 crate::store::lfs_touch(&c, oid, &crate::forge::now())?;
+                times.record_ms += millis(started.elapsed());
                 return Ok(());
             }
+            times.record_ms += millis(started.elapsed());
             if stored && crate::store::lfs_holders(&c, oid)? == 0 {
-                self.put_object(oid, got, tmp.path())?;
+                self.put_object(oid, got, tmp.path(), &mut times)?;
             }
+            let started = std::time::Instant::now();
             crate::store::lfs_record(&c, repo, oid, got, &crate::forge::now())?;
+            times.record_ms += millis(started.elapsed());
             Ok(())
         })
         .map_err(Error::Internal)?;
+        let started = std::time::Instant::now();
         self.cache_put(oid, tmp.path())?;
+        times.cache_ms = millis(started.elapsed());
+        note_upload(&self.root, times);
         Ok(())
     }
 
     /// Put an object in the store: its chunk(s), then the manifest that names them, last, so a
     /// manifest in the store never lists a chunk that isn't there yet.
-    fn put_object(&self, oid: &str, size: u64, plain: &Path) -> anyhow::Result<()> {
-        let chunk = self.put_chunk(plain)?;
+    fn put_object(&self, oid: &str, size: u64, plain: &Path, times: &mut UploadTimes) -> anyhow::Result<()> {
+        let chunk = self.put_chunk(plain, times)?;
         let manifest = Manifest { oid: oid.to_string(), size, chunks: vec![chunk] };
         let mut f = self.tmp()?;
         serde_json::to_writer(&mut f, &manifest)?;
         f.as_file().sync_all()?;
+        let started = std::time::Instant::now();
         self.s3
             .put_file(&self.s3.key(&format!("lfs/manifests/{oid}")), f.path())
             .map_err(|e| e.context(format!("putting the manifest of {oid} in the store")))?;
+        times.manifest_put_ms += millis(started.elapsed());
+        times.manifest_puts += 1;
         Ok(())
     }
 
     /// One chunk: zstd-compressed when that makes it smaller, raw otherwise, under the sha256 of
-    /// its plain bytes.
-    fn put_chunk(&self, plain: &Path) -> anyhow::Result<Chunk> {
+    /// its plain bytes. Its own hash and compression are one step (`compress`): the work mf does
+    /// between the body arriving and the chunk reaching the store.
+    fn put_chunk(&self, plain: &Path, times: &mut UploadTimes) -> anyhow::Result<Chunk> {
+        let started = std::time::Instant::now();
         let mut h = Sha256::new();
         let size = std::io::copy(&mut std::fs::File::open(plain)?, &mut h)?;
         let hash = hex::encode(h.finalize());
@@ -308,10 +526,14 @@ impl Lfs {
         }
         let packed_len = packed.as_file().metadata()?.len();
         let zstd = packed_len < size;
+        times.compress_ms += millis(started.elapsed());
         let (path, stored) = if zstd { (packed.path().to_path_buf(), packed) } else { (plain.to_path_buf(), packed) };
+        let started = std::time::Instant::now();
         self.s3
             .put_file(&self.s3.key(&chunk_key(&hash)), &path)
             .map_err(|e| e.context(format!("putting chunk {hash} in the store")))?;
+        times.chunk_put_ms += millis(started.elapsed());
+        times.chunk_puts += 1;
         drop(stored);
         Ok(Chunk { hash, size, zstd })
     }
@@ -490,7 +712,14 @@ impl Lfs {
             cache.objects += 1;
             cache.bytes += n;
         }
-        Ok(Status { cache, store: StoreTotals { objects: store.len() as u64, bytes: store.values().sum() }, last_gc: crate::store::lfs_gc_last(&c)? })
+        // This process measures its own uploads; a status command in another process shows the
+        // last summary the server announced, which is the same line its log last said (mf-1l2.10).
+        // Without either, status says it has measured no uploads yet.
+        let uploads = match measured_uploads(&self.root) {
+            Some(s) => Some(s),
+            None => crate::store::meta_get(&c, UPLOAD_META)?.and_then(|v| serde_json::from_str(&v).ok()),
+        };
+        Ok(Status { cache, store: StoreTotals { objects: store.len() as u64, bytes: store.values().sum() }, last_gc: crate::store::lfs_gc_last(&c)?, uploads })
     }
 
     /// One GC pass at this machine's clock (mf-1l2.6).
@@ -832,12 +1061,15 @@ pub fn gc_pass(root: &crate::config::Root, dry_run: bool) -> anyhow::Result<Opti
 }
 
 /// What `mf lfs status` says (mf-1l2.5): the cache against its cap, the store's totals from mf.db,
-/// and the last GC pass.
+/// the last GC pass, and the upload summary (mf-1l2.10).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Status {
     pub cache: CacheUse,
     pub store: StoreTotals,
     pub last_gc: Option<crate::store::LfsGc>,
+    /// The last uploads' step times: this process's window, or the last summary another process
+    /// (the server) announced. None until an upload has been measured.
+    pub uploads: Option<UploadSummary>,
 }
 
 /// The whole objects the cache holds and their bytes, and the cap it keeps them under.
@@ -863,6 +1095,23 @@ impl Status {
         match &self.last_gc {
             None => out.push_str("last gc: never\n"),
             Some(g) => out.push_str(&format!("last gc: {} (grace {} day(s)): removed {} object(s), {} chunk(s), {} stale claim(s)\n", g.at, g.grace_days, g.objects, g.chunks, g.claims)),
+        }
+        match &self.uploads {
+            None => out.push_str("uploads: none measured yet\n"),
+            Some(u) => {
+                out.push_str(&format!("uploads: last {} upload(s), {} chunk PUT(s), {} manifest PUT(s)\n", u.uploads, u.chunk_puts, u.manifest_puts));
+                for (name, s) in [
+                    ("read+hash", &u.read_hash),
+                    ("compress", &u.compress),
+                    ("chunk PUT", &u.chunk_put),
+                    ("manifest PUT", &u.manifest_put),
+                    ("lock", &u.lock),
+                    ("record", &u.record),
+                    ("cache", &u.cache),
+                ] {
+                    out.push_str(&format!("  {name}: {} ms median, {} ms p90\n", s.median_ms, s.p90_ms));
+                }
+            }
         }
         out
     }
@@ -1587,6 +1836,95 @@ mod tests {
         assert!(chrono::DateTime::parse_from_rfc3339(&g.at).unwrap() >= before, "when it ran: {}", g.at);
         assert_eq!((st.store.objects, st.store.bytes, st.cache.objects, st.cache.bytes), (0, 0, 0, 0), "it removed what the pass recorded: {}", st.text());
         assert!(st.text().contains("last gc: ") && st.text().contains("removed 2 object(s)"), "{}", st.text());
+    }
+
+    #[test]
+    fn a_few_uploads_leave_a_summary_with_every_step_and_their_puts() {
+        // mf-1l2.10: the last uploads' time split, so the next bottleneck is measured, not guessed.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        for i in 0..3 {
+            upload(&l, "r", format!("object {i} for the summary\n").repeat(20).as_bytes());
+        }
+        let u = status_pass(&f.forge.root).unwrap().unwrap().uploads.expect("three uploads were measured");
+        assert_eq!((u.uploads, u.chunk_puts, u.manifest_puts), (3, 3, 3), "each upload is counted, with its chunk and manifest PUT");
+        // Every step has a median and a p90 over the window, and each reads as a time a local store
+        // and tiny bodies could take: not a missing value, and not a minute for one small object.
+        for (name, s) in [
+            ("read+hash", u.read_hash),
+            ("compress", u.compress),
+            ("chunk PUT", u.chunk_put),
+            ("manifest PUT", u.manifest_put),
+            ("lock", u.lock),
+            ("record", u.record),
+            ("cache", u.cache),
+        ] {
+            assert!(s.median_ms <= s.p90_ms, "{name}: the p90 is at or past the median: {s:?}");
+            assert!(s.p90_ms < 60_000, "{name}: a fake store and tiny bodies take milliseconds: {s:?}");
+        }
+    }
+
+    #[test]
+    fn the_upload_summary_line_goes_out_at_the_hundredth_upload_and_not_before() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let root = f.forge.root.dir.clone();
+        let body = |i: usize| format!("summary threshold object {i}\n").repeat(8).into_bytes();
+        for i in 0..99 {
+            upload(&l, "r", &body(i));
+        }
+        assert!(printed_upload_lines(&root).is_empty(), "no line before the threshold: {:?}", printed_upload_lines(&root));
+        upload(&l, "r", &body(99));
+        let lines = printed_upload_lines(&root);
+        assert_eq!(lines.len(), 1, "one line at the hundredth upload: {lines:?}");
+        let line = &lines[0];
+        assert!(line.starts_with("mf lfs: last 100 uploads: "), "{line}");
+        for step in ["read+hash", "compress", "chunk PUT", "manifest PUT", "lock", "record", "cache"] {
+            assert!(line.contains(&format!("{step} ")), "{step} is in the line: {line}");
+        }
+        assert!(line.ends_with("(medians and p90)"), "{line}");
+        // The count starts again at that line: the next upload is not another line.
+        upload(&l, "r", &body(100));
+        assert_eq!(printed_upload_lines(&root).len(), 1, "not every upload prints");
+    }
+
+    #[test]
+    fn lfs_status_shows_the_upload_summary() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        upload(&l, "r", b"one upload for status\n");
+        upload(&l, "r", b"a second upload for status\n");
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        let text = st.text();
+        assert!(text.contains("uploads: last 2 upload(s), 2 chunk PUT(s), 2 manifest PUT(s)"), "{text}");
+        for step in ["read+hash", "compress", "chunk PUT", "manifest PUT", "lock", "record", "cache"] {
+            assert!(text.contains(&format!("  {step}: ")) && text.contains(" ms median, ") && text.contains(" ms p90"), "{step} in status: {text}");
+        }
+        assert_eq!(st.uploads.expect("status carries the summary").uploads, 2);
+    }
+
+    #[test]
+    fn status_in_another_process_reads_the_last_upload_summary_announced() {
+        // `mf lfs status` is a process of its own, so it cannot see the server's window. It shows
+        // the summary the server recorded in mf.db when it wrote the line (mf-1l2.10).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        let root = f.forge.root.dir.clone();
+        for i in 0..100 {
+            upload(&l, "r", format!("object {i} announced once\n").as_bytes());
+        }
+        let live = status_pass(&f.forge.root).unwrap().unwrap().uploads.expect("the server measured its uploads");
+        assert_eq!(live.uploads, 100);
+        forget_uploads(&root);
+        let other = status_pass(&f.forge.root).unwrap().unwrap().uploads.expect("the announced summary is in mf.db");
+        assert_eq!(other, live, "the numbers the line last said");
     }
 
     #[test]

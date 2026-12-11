@@ -537,7 +537,9 @@ nothing names: kept or removed later, never an object a ref needs. mf serve runs
 same pass with its `[maintenance]` schedule, beside git gc; without `[maintenance]` run it from
 a timer.
 `mf lfs status` shows the cache's size against its cap, the store's object count and bytes (from
-`mf.db`, so it asks the store nothing), and what the last GC pass removed. `mf lfs download
+`mf.db`, so it asks the store nothing), and what the last GC pass removed. It also shows the last
+upload summary: every 100 uploads (or a minute with uploads) mf serve writes one stderr line with
+the median and p90 of each step of an upload, and status shows the last one it announced. `mf lfs download
 <repo> <oid> -o FILE` writes one object out, which checks that the store still has it. LFS
 objects are not in a backup tarball: the store is canonical, the cache refills on demand, and a
 backup carries `mf.db`'s record of which repo holds which oid (deploy/RESTORE.md says how a
