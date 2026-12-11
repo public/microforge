@@ -2764,27 +2764,27 @@ fn kept_fetch(root: &Path, key: &str) -> Option<(PathBuf, u64)> {
     tar.is_file().then_some((tar, run))
 }
 
-/// Puts a kept archive where a job box's prelude looks for a fetch box's upload: a link into the
-/// box directory, as it is only read from there, so the cache dropping it doesn't take it away.
+/// Puts a kept archive where a job box's prelude looks for a fetch box's upload: a copy of its own
+/// in the box directory, never a hard link. A link shares the cache's inode, whose change time
+/// moves whenever another job links or unlinks it (or the cache drops it), and the job's packing
+/// (`tar -c` of the box directory) then fails with "file changed as we read it" though no byte did:
+/// that dropped every wicket candidate taking crates from one shared fetch (wk-gaox4).
 fn take_fetch(tar: &Path, dest: &Path) -> Result<()> {
     std::fs::remove_file(dest).ok();
-    if std::fs::hard_link(tar, dest).is_err() {
-        std::fs::copy(tar, dest).with_context(|| format!("copying {} to {}", tar.display(), dest.display()))?;
-    }
+    std::fs::copy(tar, dest).with_context(|| format!("copying {} to {}", tar.display(), dest.display()))?;
     Ok(())
 }
 
 /// Keeps a passed fetch's archive for later runs and jobs (mf-3i7), then drops the oldest past
-/// FETCH_KEEP. The box directory that made it keeps its own link, and so do the jobs using it.
+/// FETCH_KEEP. A copy, not a link: the box directory that made it keeps its own file, which the
+/// cache's links and prunes never touch (see take_fetch).
 fn keep_fetch(root: &Path, key: &str, run: u64, from: &Path) -> Result<PathBuf> {
     let dir = fetch_dir(root);
     std::fs::create_dir_all(&dir)?;
     let tar = dir.join(format!("{key}.tar"));
     let tmp = dir.join(format!(".{key}.tar.{}", std::process::id()));
     std::fs::remove_file(&tmp).ok();
-    if std::fs::hard_link(from, &tmp).is_err() {
-        std::fs::copy(from, &tmp).with_context(|| format!("copying {} into {}", from.display(), dir.display()))?;
-    }
+    std::fs::copy(from, &tmp).with_context(|| format!("copying {} into {}", from.display(), dir.display()))?;
     std::fs::rename(&tmp, &tar)?;
     std::fs::write(dir.join(format!("{key}.run")), format!("{run}\n"))?;
     // The prune takes the fetch lock, as a job taking a kept archive does: what a job has just
@@ -3898,6 +3898,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(ok(), "waited {} s for {what}", t0.elapsed().as_secs());
+    }
+
+    #[test]
+    fn a_job_gets_a_fetched_archive_of_its_own_never_a_link_to_the_caches() {
+        // wk-gaox4: a hard link shares the cache's inode; another job linking or unlinking it moved
+        // its change time while this job's packing read it, and tar failed ("file changed as we
+        // read it"). Each job's and the cache's archive are separate files, each its only link.
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("fetched.tar");
+        std::fs::write(&src, b"the crates").unwrap();
+        let kept = keep_fetch(root.path(), "k", 7, &src).unwrap();
+        let (a, b) = (root.path().join("a.tar"), root.path().join("b.tar"));
+        take_fetch(&kept, &a).unwrap();
+        take_fetch(&kept, &b).unwrap();
+        for p in [&src, &kept, &a, &b] {
+            assert_eq!(std::fs::metadata(p).unwrap().nlink(), 1, "{} is its only link", p.display());
+        }
+        let inode = |p: &Path| std::fs::metadata(p).unwrap().ino();
+        assert!(inode(&kept) != inode(&src) && inode(&a) != inode(&kept) && inode(&b) != inode(&a));
+        assert_eq!(std::fs::read(&a).unwrap(), b"the crates");
     }
 
     #[test]
