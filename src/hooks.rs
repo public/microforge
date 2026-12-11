@@ -125,6 +125,151 @@ fn repo_name() -> Result<String> {
     Ok(cwd.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")).context("hook not running inside <name>.git")?.to_string())
 }
 
+/// The objects a push adds: one rev-list, with the path git names each by where it has one. A new
+/// ref adds what no existing ref reaches; an update adds what is not already in its old tip; a
+/// deletion adds nothing.
+fn added_objects(repo: &Path, old: &str, new: &str) -> std::result::Result<Vec<(String, Option<String>)>, String> {
+    let mut c = std::process::Command::new("git");
+    c.arg("--git-dir").arg(repo).args(["rev-list", "--objects"]);
+    if old == ZERO {
+        c.arg(new).args(["--not", "--all"]);
+    } else {
+        c.arg(format!("{old}..{new}"));
+    }
+    let out = c.output().map_err(|e| format!("git rev-list: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git rev-list: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (oid, path) = l.split_once(' ').unwrap_or((l, ""));
+            Some((oid.to_string(), (!path.is_empty()).then(|| path.to_string())))
+        })
+        .collect())
+}
+
+/// Run a git command whose input is its stdin (many object ids, not one per process), collecting
+/// its output. The writer is a thread so a big input and a big output cannot deadlock each other.
+fn git_with_input(repo: &Path, args: &[&str], input: &str) -> std::result::Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    let mut stdin = child.stdin.take().context("git's stdin").map_err(|e| format!("{e:#}"))?;
+    let bytes = input.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
+    let out = child.wait_with_output().map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    let _ = writer.join();
+    if !out.status.success() {
+        return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(out)
+}
+
+/// The push check for Git LFS (mf-1l2.2): a branch may not add a pointer whose object this repo
+/// does not hold. Without [lfs] in mf.toml there is no LFS, so pushes are exactly as before.
+///
+/// The pointer is tiny, so the blobs are filtered by `cat-file --batch-check` before any is read:
+/// a large push costs one rev-list and two batch processes, however many blobs it adds.
+pub fn check_lfs(root: &crate::config::Root, repo: &Path, repo_name: &str, refname: &str, old: &str, new: &str) -> std::result::Result<(), String> {
+    // LFS lives on branches; a tag only names a commit whose branch was checked when it arrived.
+    if new == ZERO || !refname.starts_with("refs/heads/") {
+        return Ok(());
+    }
+    let cfg = crate::lfs::LfsConfig::load(root).map_err(|e| format!("{e:#}"))?;
+    if cfg.is_none() {
+        return Ok(());
+    }
+    let objects = added_objects(repo, old, new)?;
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let mut paths: std::collections::HashMap<&str, &str> = Default::default();
+    let mut ids = String::new();
+    for (oid, path) in &objects {
+        if let Some(p) = path {
+            paths.entry(oid).or_insert(p);
+        }
+        ids.push_str(oid);
+        ids.push('\n');
+    }
+    let checked = git_with_input(repo, &["cat-file", "--batch-check"], &ids)?;
+    let mut small = vec![];
+    let mut read = String::new();
+    for line in String::from_utf8_lossy(&checked.stdout).lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if let [oid, "blob", size] = f[..] {
+            if size.parse::<u64>().is_ok_and(|n| n < crate::lfs::POINTER_MAX) {
+                small.push((oid.to_string(), paths.get(oid).copied().map(str::to_string)));
+                read.push_str(oid);
+                read.push('\n');
+            }
+        }
+    }
+    if small.is_empty() {
+        return Ok(());
+    }
+    let out = git_with_input(repo, &["cat-file", "--batch"], &read)?;
+    let mut r = std::io::BufReader::new(&out.stdout[..]);
+    let mut pointers = vec![];
+    for (oid, path) in small {
+        use std::io::Read;
+        let mut head = String::new();
+        r.read_line(&mut head).map_err(|e| format!("cat-file's answer for {oid}: {e}"))?;
+        let f: Vec<&str> = head.split_whitespace().collect();
+        let [got, "blob", size] = f[..] else { continue };
+        if got != oid {
+            return Err(format!("git cat-file answered for {got}, not {oid}"));
+        }
+        let n: usize = size.parse().map_err(|_| format!("cat-file's size for {oid}: {size}"))?;
+        let mut body = vec![0u8; n + 1]; // and the newline after a batch object
+        r.read_exact(&mut body).map_err(|e| format!("cat-file's bytes for {oid}: {e}"))?;
+        body.truncate(n);
+        if let Some(p) = crate::lfs::parse_pointer(&body) {
+            pointers.push((path, p));
+        }
+    }
+    if pointers.is_empty() {
+        return Ok(());
+    }
+    let c = crate::store::open(&root.dir).map_err(|e| format!("{e:#}"))?;
+    let branch = refname.strip_prefix("refs/heads/").unwrap_or(refname);
+    for (path, p) in pointers {
+        if crate::store::lfs_held(&c, repo_name, &p.oid).map_err(|e| format!("{e:#}"))?.is_none() {
+            let named = path.map(|p| format!("{p}: ")).unwrap_or_default();
+            return Err(format!("{named}is a Git LFS pointer to {}, which this repo does not hold: run `git lfs push --all origin {branch}` and push again", p.oid));
+        }
+    }
+    Ok(())
+}
+
+/// The LFS check with the data root and repo from the hook's environment and working directory.
+fn check_lfs_push(refname: &str, old: &str, new: &str) -> std::result::Result<(), String> {
+    let root = std::env::var("MF_ROOT").map_err(|_| "MF_ROOT not set".to_string())?;
+    let here = std::env::current_dir().map_err(|e| e.to_string())?.canonicalize().map_err(|e| e.to_string())?;
+    let repo = repo_name().map_err(|e| format!("{e:#}"))?;
+    check_lfs(&hook_root(&root, std::env::var_os("MF_CONFIG")), &here, &repo, refname, old, new)
+}
+
+/// The server's data root and config file as the hook is told them: mf serve may name its config
+/// outside the data root (`--config`, as mf on wicket does: /workspace/mf.toml), and then
+/// `<root>/mf.toml` isn't there. Without MF_CONFIG (an older server), the data root's own.
+fn hook_root(root: &str, config: Option<std::ffi::OsString>) -> crate::config::Root {
+    let mut r = crate::config::Root::new(PathBuf::from(root));
+    if let Some(c) = config.filter(|c| !c.is_empty()) {
+        r.config = PathBuf::from(c);
+    }
+    r
+}
+
 /// `mf hook update <ref> <old> <new>`: exit status decides the push.
 pub fn run_update(refname: &str, old: &str, new: &str) -> i32 {
     let role = std::env::var("MF_ROLE").ok().and_then(|r| Role::parse(&r));
@@ -133,7 +278,15 @@ pub fn run_update(refname: &str, old: &str, new: &str) -> i32 {
         None => None,
         Some(s) => Some(serde_json::from_str(&s).unwrap_or_else(|_| vec![String::new()])),
     };
-    let checked = check_push(role, refname, push.as_deref()).and_then(|()| if refname.starts_with("refs/tags/") { check_tag(role, refname, old, new) } else { Ok(()) });
+    let checked = check_push(role, refname, push.as_deref()).and_then(|()| {
+        if refname.starts_with("refs/tags/") {
+            check_tag(role, refname, old, new)
+        } else if refname.starts_with("refs/heads/") {
+            check_lfs_push(refname, old, new)
+        } else {
+            Ok(())
+        }
+    });
     match checked {
         Ok(()) => 0,
         Err(why) => {
@@ -250,6 +403,7 @@ fn release_pushed_tag(root: &Path, repo: &str, name: &str, new: &str, user: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     #[test]
     fn any_token_pushes_any_branch_but_main() {
@@ -312,4 +466,97 @@ mod tests {
     fn no_role_means_no() {
         assert!(check_push(None, "refs/heads/agent/x", None).is_err());
     }
+
+    /// A fixture with [lfs] in its mf.toml, and the store those settings name. The object bytes
+    /// are uploaded by the returned `Lfs`, so the fake S3 and mf.db's lfs table are real.
+    fn lfs_fixture(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3) -> crate::lfs::Lfs {
+        let secret = f.d.path().join("lfs.secret");
+        std::fs::write(&secret, "s").unwrap();
+        std::fs::write(
+            f.forge.root.config.clone(),
+            format!(
+                "[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"mf/\"\naccess_key_id = \"k\"\nsecret_file = \"{}\"\n",
+                s3.url,
+                secret.display()
+            ),
+        )
+        .unwrap();
+        let cfg = crate::lfs::LfsConfig::load(&f.forge.root).unwrap().unwrap();
+        let l = crate::lfs::Lfs::new(cfg.clone(), crate::s3::Client::new(cfg.s3).unwrap(), f.forge.root.dir.clone());
+        l
+    }
+
+    fn pointer(oid: &str, size: usize) -> String {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n")
+    }
+
+    /// The fixture's commit is already fetched into its bare repo; a real push's ref is not there
+    /// yet when the update hook runs, so take it away to leave exactly the objects the push adds.
+    fn unpublish(f: &crate::testfx::Fx, branch: &str) {
+        f.git(&["--git-dir", f.bare.to_str().unwrap(), "update-ref", "-d", &format!("refs/heads/{branch}")]);
+    }
+
+    #[test]
+    fn a_pushed_lfs_pointer_without_its_object_is_refused() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs_fixture(&f, &s3);
+        let body = b"the bytes behind the pointer\n".repeat(50);
+        let oid = hex::encode(sha2::Sha256::digest(&body));
+        let head = f.commit_file("agent/lfs", Some("main"), "data/big.bin", &pointer(&oid, body.len()));
+        unpublish(&f, "agent/lfs");
+        let refname = "refs/heads/agent/lfs";
+        let why = check_lfs(&f.forge.root, &f.bare, "r", refname, ZERO, &head).unwrap_err();
+        assert!(why.contains("data/big.bin: "), "names the file: {why}");
+        assert!(why.contains(&oid), "names the oid: {why}");
+        assert!(why.contains("git lfs push --all origin agent/lfs"), "says how to bring it: {why}");
+
+        // Another repo holding the object is not enough: this repo must hold it.
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        l.upload("other", &oid, body.len() as u64, &mut std::io::Cursor::new(&body)).unwrap();
+        assert!(check_lfs(&f.forge.root, &f.bare, "r", refname, ZERO, &head).is_err());
+
+        // This repo's own upload records it, and then the same push is allowed.
+        l.upload("r", &oid, body.len() as u64, &mut std::io::Cursor::new(&body)).unwrap();
+        assert!(check_lfs(&f.forge.root, &f.bare, "r", refname, ZERO, &head).is_ok());
+
+        // A deletion adds no objects, and an update is checked by old..new, not by every ref.
+        assert!(check_lfs(&f.forge.root, &f.bare, "r", refname, &head, ZERO).is_ok());
+        let first = f.commit_file("agent/update", Some("main"), "base.txt", "base");
+        let later_oid = hex::encode(sha2::Sha256::digest(b"later missing"));
+        let later = f.commit_file("agent/update", None, "later.bin", &pointer(&later_oid, 13));
+        let why = check_lfs(&f.forge.root, &f.bare, "r", "refs/heads/agent/update", &first, &later).unwrap_err();
+        assert!(why.contains("later.bin: ") && why.contains(&later_oid), "{why}");
+
+        // With no [lfs] at all, pushes are as they were.
+        std::fs::write(&f.forge.root.config, "[serve]\nlisten = \"127.0.0.1:1\"\n").unwrap();
+        let missing = f.commit_file("agent/other", Some("main"), "big.bin", &pointer(&hex::encode(sha2::Sha256::digest(b"missing")), 7));
+        assert!(check_lfs(&f.forge.root, &f.bare, "r", "refs/heads/agent/other", ZERO, &missing).is_ok());
+    }
+
+    #[test]
+    fn a_blob_past_the_pointer_size_limit_is_never_read_as_one() {
+        // An LFS pointer is under 1024 bytes: a bigger blob is filtered by cat-file --batch-check,
+        // not read, so text that looks like a pointer cannot refuse a push.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let _l = lfs_fixture(&f, &s3);
+        let oid = hex::encode(sha2::Sha256::digest(b"not uploaded"));
+        let mut big = pointer(&oid, 7);
+        big.push_str(&"#".repeat(crate::lfs::POINTER_MAX as usize));
+        assert!(big.len() as u64 > crate::lfs::POINTER_MAX);
+        let head = f.commit_file("agent/big", Some("main"), "big.txt", &big);
+        unpublish(&f, "agent/big");
+        assert!(check_lfs(&f.forge.root, &f.bare, "r", "refs/heads/agent/big", ZERO, &head).is_ok());
+    }
+
+    #[test]
+    fn the_hook_reads_the_config_it_is_told_else_the_data_roots() {
+        let told = hook_root("/volumes/mf", Some("/workspace/mf.toml".into()));
+        assert_eq!((told.dir.as_path(), told.config.as_path()), (Path::new("/volumes/mf"), Path::new("/workspace/mf.toml")));
+        let older = hook_root("/volumes/mf", None);
+        assert_eq!(older.config, Path::new("/volumes/mf/mf.toml"), "an older server sets no MF_CONFIG");
+        assert_eq!(hook_root("/r", Some("".into())).config, Path::new("/r/mf.toml"));
+    }
+
 }

@@ -4917,6 +4917,116 @@ fn the_drain_json_names_the_nodes_ci_avoids() {
     assert!(d["nodes_text"].as_str().unwrap().starts_with("node n2 avoided: 3 box failures, last "), "{d}");
 }
 
+/// The push check reads [lfs] from the config mf serve was given (mf-1l2.2), wherever it is. mf on
+/// wicket serves with `--config /workspace/mf.toml` and its data root holds no mf.toml: looking for
+/// `<root>/mf.toml` there would refuse every push to every repo.
+#[test]
+fn the_lfs_push_check_reads_the_config_mf_serve_was_given_not_the_data_roots() {
+    use sha2::Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let port = free_port();
+    let listen = format!("127.0.0.1:{port}");
+    write_config(&root, &listen, "");
+    let (s3url, _store) = fake_s3();
+    let secret = tmp.path().join("lfs.secret");
+    std::fs::write(&secret, "the-lfs-secret\n").unwrap();
+    // The config moves out of the data root, as mf on wicket has it.
+    let conf = tmp.path().join("program/mf.toml");
+    std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+    let plain = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    std::fs::write(&conf, format!("{plain}\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"lf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n", secret.display())).unwrap();
+    std::fs::remove_file(root.join("mf.toml")).unwrap();
+    let child = Command::new(MF).args(["serve", "--root"]).arg(&root).arg("--config").arg(&conf).spawn().unwrap();
+    let url = format!("http://{listen}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while ureq::get(&format!("{url}/healthz")).call().is_err() {
+        assert!(Instant::now() < deadline, "server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let s = Server { child, url, sandboxed: false };
+    assert!(!root.join("mf.toml").exists(), "the data root has no mf.toml, as on wicket");
+    ok(&mf(&s, &owner, &["repo", "create", "lc"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/lc.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    // A push with no LFS in it goes through.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/plain"]));
+    std::fs::write(work.join("a.txt"), "plain\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "plain"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/plain"]));
+    // A pointer without its object is refused: the hook found [lfs] in the given config.
+    let oid = hex::encode(sha2::Sha256::digest(b"never uploaded"));
+    std::fs::write(work.join("big.bin"), format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 14\n")).unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "a pointer"]));
+    let said = refused(&git(&work, &["push", "-q", "origin", "agent/plain"]), "an LFS pointer whose object the repo doesn't hold");
+    assert!(said.contains(&oid), "{said}");
+}
+
+/// [lfs]'s push check (mf-1l2.2): a hand-written pointer file needs no git-lfs, so CI runs this.
+/// Its object is missing: the push is refused, naming the file, the oid and the command that brings
+/// it. Uploaded through the batch API, the same push is accepted.
+#[test]
+fn a_pushed_lfs_pointer_without_its_object_is_refused_until_it_is_uploaded() {
+    use sha2::Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "lp"]));
+    // Read by the update hook on each push, so writing [lfs] now takes effect without a restart.
+    let (s3url, _store) = fake_s3();
+    let secret = tmp.path().join("lfs.secret");
+    std::fs::write(&secret, "the-lfs-secret\n").unwrap();
+    let plain = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    let lfs_toml = format!(
+        "\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"lf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
+        secret.display()
+    );
+    std::fs::write(root.join("mf.toml"), format!("{plain}{lfs_toml}")).unwrap();
+
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/lp.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1l2-lfs"]));
+    let body = b"the object behind a hand-written pointer\n".repeat(100);
+    let oid = hex::encode(sha2::Sha256::digest(&body));
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n", body.len());
+    std::fs::create_dir_all(work.join("data")).unwrap();
+    std::fs::write(work.join("data/big.bin"), &pointer).unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "an LFS pointer without its object"]));
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+
+    let first = git(&work, &["push", "-q", "origin", "agent/mf-1l2-lfs"]);
+    let said = refused(&first, "an LFS pointer whose object the repo doesn't hold");
+    for want in ["data/big.bin", oid.as_str(), "git lfs push --all origin agent/mf-1l2-lfs"] {
+        assert!(said.contains(want), "expected {want:?} in: {said}");
+    }
+
+    // The batch API hands back the upload mf holds the object at; the PUT records it for lp.
+    let batch = ureq::post(&format!("{}/git/lp.git/info/lfs/objects/batch", s.url))
+        .set("Authorization", &format!("Bearer {owner}"))
+        .set("Content-Type", "application/vnd.git-lfs+json")
+        .send_json(serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid, "size": body.len() }] }))
+        .unwrap()
+        .into_json::<serde_json::Value>()
+        .unwrap();
+    let href = batch["objects"][0]["actions"]["upload"]["href"].as_str().unwrap_or_else(|| panic!("no upload action: {batch}")).to_string();
+    match ureq::put(&href).set("Authorization", &format!("Bearer {owner}")).send_bytes(&body) {
+        Ok(_) => {}
+        Err(e) => panic!("the batch's upload failed: {e}"),
+    }
+
+    let again = git(&work, &["push", "-q", "origin", "agent/mf-1l2-lfs"]);
+    ok(&again);
+    let ls = ok(&git(&work, &["ls-remote", "origin", "refs/heads/agent/mf-1l2-lfs"]));
+    assert!(ls.starts_with(&sha), "the branch is at {sha}: {ls}");
+}
+
 /// [lfs]: plain git-lfs pushes a tracked file to mf and clones it back with an mf token, mf's
 /// store (S3 here) canonical, the local cache in front rebuildable at any time, and a read-only
 /// token downloading but never uploading.

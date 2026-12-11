@@ -438,27 +438,40 @@ fn chunk_key(hash: &str) -> String {
     format!("lfs/chunks/{}/{}/{hash}", &hash[..2], &hash[2..4])
 }
 
-/// A pointer file's object and size, when `text` is one in git-lfs's format. Extensions are
-/// allowed and ignored: only the version, oid and size lines make it a pointer.
-pub fn pointer(text: &str) -> Option<(String, u64)> {
-    let mut version = false;
-    let mut oid = None;
-    let mut size = None;
+/// A pointer is tiny; a blob at or past this size is not read to see whether it is one.
+pub const POINTER_MAX: u64 = 1024;
+
+/// The fields of a Git LFS pointer, the small blob git keeps in place of an object. `size` is the
+/// object's size, not the pointer's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pointer {
+    pub oid: String,
+    pub size: u64,
+}
+
+/// Parse the pointer git-lfs writes (`version`, `oid sha256:` and `size`, one per line). Other
+/// lines are kept for git-lfs's extensions; all three fields must be there, and the oid must be a
+/// sha256, or the blob is just a blob that happens to mention LFS.
+pub fn parse_pointer(body: &[u8]) -> Option<Pointer> {
+    let text = std::str::from_utf8(body).ok()?;
+    let (mut version, mut oid, mut size) = (None, None, None);
     for line in text.lines() {
-        if line == "version https://git-lfs.github.com/spec/v1" {
-            version = true;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(v) = line.strip_prefix("version ") {
+            version = Some(v);
         } else if let Some(v) = line.strip_prefix("oid sha256:") {
-            if valid_oid(v) {
-                oid = Some(v.to_string());
+            if !valid_oid(v) {
+                return None;
             }
+            oid = Some(v);
         } else if let Some(v) = line.strip_prefix("size ") {
-            size = v.parse::<u64>().ok();
+            size = Some(v.parse::<u64>().ok()?);
         }
     }
-    if !version {
+    if version != Some("https://git-lfs.github.com/spec/v1") {
         return None;
     }
-    Some((oid?, size?))
+    Some(Pointer { oid: oid?.to_string(), size: size? })
 }
 
 /// An LFS oid: the sha256 of the object, in lowercase hex.
@@ -711,6 +724,26 @@ mod tests {
         assert!(valid_oid(&sha(b"x")));
         for bad in ["", "abc", &sha(b"x").to_uppercase(), &"g".repeat(64)] {
             assert!(!valid_oid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pointer_is_the_version_its_sha256_oid_and_its_objects_size() {
+        let oid = sha(b"the object");
+        let body = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 4096\n");
+        assert_eq!(parse_pointer(body.as_bytes()), Some(Pointer { oid: oid.clone(), size: 4096 }));
+        // git on Windows may leave CRLF; git-lfs's extension lines do not make it not a pointer.
+        let crlf = format!("version https://git-lfs.github.com/spec/v1\r\noid sha256:{oid}\r\nsize 7\r\next-0-foo sha256:{}\r\n", sha(b"x"));
+        assert_eq!(parse_pointer(crlf.as_bytes()), Some(Pointer { oid: oid.clone(), size: 7 }));
+        // A blob that merely mentions LFS, or has a bad oid or size, is not a pointer.
+        for bad in [
+            String::new(),
+            format!("oid sha256:{oid}\nsize 7\n"),
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 7\n", sha(b"x").to_uppercase()),
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize many\n"),
+            format!("version https://git-lfs.github.com/spec/v2\noid sha256:{oid}\nsize 7\n"),
+        ] {
+            assert_eq!(parse_pointer(bad.as_bytes()), None, "{bad:?}");
         }
     }
 }

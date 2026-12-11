@@ -3089,8 +3089,6 @@ struct JobCtx<'a> {
     scheduled: bool,
 }
 
-/// LFS pointers are short text files; a blob larger than this can't be one, so it is never read.
-const LFS_POINTER_MAX: u64 = 1024;
 
 
 /// The checkout's tracked regular files that are LFS pointers, as (path in the checkout, oid).
@@ -3141,7 +3139,7 @@ fn lfs_pointers(work: &Path) -> Result<Vec<(PathBuf, String)>> {
         // `<oid> blob <size>`: anything else (a missing object, another type) can't be a pointer.
         let mut it = line.split(' ');
         let (Some(oid), Some("blob"), Some(size)) = (it.next(), it.next(), it.next().and_then(|s| s.parse::<u64>().ok())) else { continue };
-        if size <= LFS_POINTER_MAX {
+        if size < crate::lfs::POINTER_MAX {
             small.insert(oid.to_string());
         }
     }
@@ -3151,9 +3149,8 @@ fn lfs_pointers(work: &Path) -> Result<Vec<(PathBuf, String)>> {
             continue;
         }
         let Ok(bytes) = std::fs::read(work.join(&path)) else { continue };
-        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-        if let Some((oid, _)) = crate::lfs::pointer(text) {
-            pointers.push((path, oid));
+        if let Some(p) = crate::lfs::parse_pointer(&bytes) {
+            pointers.push((path, p.oid));
         }
     }
     Ok(pointers)

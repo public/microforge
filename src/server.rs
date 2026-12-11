@@ -771,6 +771,8 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         .env("REMOTE_ADDR", req.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default())
         .env("MF_EXE", exe)
         .env("MF_ROOT", &forge.root.dir)
+        // Its config may be outside the data root (--config): the update hook reads [lfs] there.
+        .env("MF_CONFIG", &forge.root.config)
         .env("MF_USER", &p.user)
         .env("MF_ROLE", p.role.to_string())
         .env("MF_ACTOR", p.actor())

@@ -629,6 +629,7 @@ pub fn spawn(forge: std::sync::Arc<Forge>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     #[test]
     fn a_squash_is_titled_by_its_last_commit_and_leaves_out_what_main_has() {
@@ -687,6 +688,60 @@ mod tests {
         fn spooled(&self, sha: &str) -> i64 {
             db(&self.forge).unwrap().query_row("SELECT COUNT(*) FROM spool WHERE sha = ?1 AND pushed_by = 'mf-queue'", [sha], |r| r.get(0)).unwrap()
         }
+    }
+
+    /// The fixture's LFS store, configured by a real [lfs] in its mf.toml and backed by the fake S3.
+    fn lfs_fixture(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3) -> crate::lfs::Lfs {
+        let secret = f.d.path().join("lfs.secret");
+        std::fs::write(&secret, "s").unwrap();
+        std::fs::write(
+            f.forge.root.config.clone(),
+            format!(
+                "[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"mf/\"\naccess_key_id = \"k\"\nsecret_file = \"{}\"\n",
+                s3.url,
+                secret.display()
+            ),
+        )
+        .unwrap();
+        let cfg = crate::lfs::LfsConfig::load(&f.forge.root).unwrap().unwrap();
+        crate::lfs::Lfs::new(cfg.clone(), crate::s3::Client::new(cfg.s3).unwrap(), f.forge.root.dir.clone())
+    }
+
+    #[test]
+    fn an_lfs_pointer_is_squashed_onto_main_and_its_object_still_downloads_with_no_new_upload() {
+        // mf-1l2.2: the queue squashes commits, not LFS objects. The branch's own upload recorded
+        // the oid for the repo; the squash moves the pointer blob, and main serves the object.
+        let f = fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs_fixture(&f, &s3);
+        let body = b"a branch's LFS object\n".repeat(100);
+        let oid = hex::encode(sha2::Sha256::digest(&body));
+        l.upload("r", &oid, body.len() as u64, &mut std::io::Cursor::new(&body)).unwrap();
+        let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n", body.len());
+        f.commit("agent/lfs", Some("main"), "first");
+        let head = f.commit_file("agent/lfs", None, "data/big.bin", &pointer);
+        let puts = s3.puts.load(std::sync::atomic::Ordering::SeqCst);
+        f.queue("agent/lfs");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/lfs");
+        assert_eq!(e.state, "rebased", "{e:?}");
+        let cand = e.sha.unwrap();
+        assert_ne!(cand, head, "two commits are squashed into a candidate");
+        assert_eq!(crate::git::read_blob(&f.bare, &format!("{cand}:data/big.bin")).unwrap().as_deref(), Some(pointer.as_str()));
+        f.note(&cand, "pass", 1, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/lfs");
+        assert_eq!((e.state.as_str(), e.sha.as_deref()), ("merged", Some(cand.as_str())), "{e:?}");
+        let main = f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", "main"]);
+        assert_eq!(main, cand, "main holds the squash");
+        assert_eq!(crate::git::read_blob(&f.bare, &format!("{main}:data/big.bin")).unwrap().as_deref(), Some(pointer.as_str()));
+        assert_eq!(s3.puts.load(std::sync::atomic::Ordering::SeqCst), puts, "the squash and merge upload no object");
+        // The cache emptied: what main's pointer names still comes from the store, for this repo.
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs/cache")).unwrap();
+        let (mut file, size) = l.download("r", &oid).unwrap();
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut got).unwrap();
+        assert_eq!((size as usize, got), (body.len(), body));
     }
 
     #[test]
