@@ -22,6 +22,7 @@ use crate::config::{Principal, Role};
 use crate::forge::{Forge, MAIN};
 use crate::git;
 use anyhow::{Context, Result, bail};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -79,6 +80,13 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
         "CREATE TABLE IF NOT EXISTS merge_queue (
             id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, by TEXT NOT NULL,
             on_behalf_of TEXT, added TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL, sha TEXT, first_at INTEGER)",
+    )?;
+    // The current run of drops on one failure line (mf-7iv), per repo: a restart must neither
+    // forget how far a streak got nor tell its watchers twice.
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS queue_streak (
+            repo TEXT PRIMARY KEY, line TEXT NOT NULL, sample TEXT NOT NULL, count INTEGER NOT NULL,
+            drops TEXT NOT NULL, base TEXT NOT NULL, told INTEGER NOT NULL)",
     )?;
     crate::store::add_column(&c, "merge_queue", "first_at", "INTEGER")?;
     crate::store::add_column(&c, "merge_queue", "base", "TEXT")?;
@@ -426,6 +434,259 @@ fn drop_with(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String,
     let who = Principal { user: "mf-queue".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.audit(repo, &who, "merge_queue_drop", details);
     crate::wake::event(forge, "queue_dropped", name, &e.git_ref, &sha, body);
+    record_drop(forge, name, repo, e, &more);
+}
+
+/// One candidate a repo's queue dropped in its current streak, as the stuck alert names it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct DropRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<u64>,
+    #[serde(rename = "ref")]
+    git_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate: Option<String>,
+}
+
+/// A repo's current run of drops whose failures share one line (mf-7iv): kept in mf.db so a
+/// restart continues the streak, and its `told` flag keeps the alert to one per streak.
+struct Streak {
+    /// The failure line normalised, for comparing one drop with the last.
+    line: String,
+    /// The first drop's line as it read, for whoever the alert reaches.
+    sample: String,
+    count: i64,
+    drops: Vec<DropRecord>,
+    /// main when the streak began: any merge moves it, which ends the streak.
+    base: String,
+    told: bool,
+}
+
+/// The first line of the first job that failed, which is the failure's own summary of why.
+fn first_failure_line(more: &serde_json::Value) -> Option<String> {
+    let jobs = more.get("jobs")?.as_array()?;
+    jobs.iter().filter(|j| matches!(j["status"].as_str(), Some("fail" | "error"))).find_map(|j| {
+        let summary = j["summary"].as_str()?.trim();
+        summary.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)
+    })
+}
+
+fn trim_edges(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '"' | '\'' | '`'))
+}
+
+fn is_hex(s: &str) -> bool {
+    s.len() >= 7 && s.chars().all(|c| c.is_ascii_hexdigit()) && (s.len() == 40 || s.chars().any(|c| c.is_ascii_digit()))
+}
+
+fn is_time(s: &str) -> bool {
+    let allowed_date = |c: char| c.is_ascii_digit() || matches!(c, '-' | ':' | 'T' | '.' | 'Z' | '+');
+    let date = s.len() >= 10 && s.as_bytes()[..4].iter().all(u8::is_ascii_digit) && s.as_bytes()[4] == b'-';
+    let clock = s.len() >= 4 && s.contains(':') && s.chars().all(allowed_date);
+    let duration = ["ms", "s", "m", "h", "d"].iter().any(|unit| {
+        s.strip_suffix(unit).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    });
+    (date && s.chars().all(allowed_date)) || clock || duration
+}
+
+/// A path part that carries an id: two or more digits together, or six hex digits or more. A
+/// temp file named after a run or a commit then reads the same each time.
+fn part_has_id(part: &str) -> bool {
+    let (mut digits, mut hex) = (0usize, 0usize);
+    for c in part.chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else {
+            if digits >= 2 {
+                return true;
+            }
+            digits = 0;
+        }
+        if c.is_ascii_hexdigit() {
+            hex += 1;
+        } else {
+            if hex >= 6 {
+                return true;
+            }
+            hex = 0;
+        }
+    }
+    digits >= 2 || hex >= 6
+}
+
+fn replace_digit_runs(s: &str, with: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            while chars.peek().is_some_and(char::is_ascii_digit) {
+                chars.next();
+            }
+            out.push_str(with);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `run 3094`, `run=3094`, `(run 3094)` and the like: the number after the word run is not the
+/// failure's identity, so it must not split a streak.
+fn replace_run_digits(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let run = i + 3 <= chars.len() && chars[i..i + 3].iter().collect::<String>().eq_ignore_ascii_case("run");
+        let before_ok = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        let after_ok = i + 3 >= chars.len() || !chars[i + 3].is_ascii_alphabetic();
+        if run && before_ok && after_ok {
+            out.push_str(&chars[i..i + 3].iter().collect::<String>());
+            i += 3;
+            while i < chars.len() && matches!(chars[i], '=' | ':' | '#' | '-') {
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() && chars[i].is_ascii_digit() {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                out.push_str("<n>");
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_path(s: &str) -> String {
+    s.split('/').map(|part| if part_has_id(part) { "<id>" } else { part }).collect::<Vec<_>>().join("/")
+}
+
+fn is_run_word(s: &str) -> bool {
+    s.trim_matches(|c: char| !c.is_ascii_alphanumeric()).eq_ignore_ascii_case("run")
+}
+
+/// A failure line without the parts that change from one run to the next: run numbers, commit
+/// shas, times, and path parts that carry ids (mf-7iv: wicket's queue dropped every candidate for
+/// ten hours on the same packing error, and the runs and shas made each drop look new).
+fn normalize_line(line: &str) -> String {
+    let mut out = vec![];
+    let mut after_run = false;
+    for raw in line.split_whitespace() {
+        let mut tok = raw.to_string();
+        if after_run {
+            tok = replace_digit_runs(&tok, "<n>");
+        }
+        tok = replace_run_digits(&tok);
+        let core = trim_edges(&tok);
+        if is_time(core) {
+            tok = "<time>".into();
+        } else if is_hex(core) {
+            tok = "<sha>".into();
+        } else if core.contains('/') {
+            let path = normalize_path(core);
+            if path != core {
+                tok = path;
+            }
+        }
+        after_run = is_run_word(&tok);
+        out.push(tok);
+    }
+    out.join(" ")
+}
+
+fn load_streak(c: &rusqlite::Connection, repo: &str) -> Option<Streak> {
+    let row: Option<(String, String, i64, String, String, i64)> = c
+        .query_row("SELECT line, sample, count, drops, base, told FROM queue_streak WHERE repo = ?1", [repo], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+        .optional()
+        .ok()?;
+    let (line, sample, count, drops, base, told) = row?;
+    Some(Streak { line, sample, count, drops: serde_json::from_str(&drops).ok()?, base, told: told != 0 })
+}
+
+fn save_streak(c: &rusqlite::Connection, repo: &str, s: &Streak) -> Result<()> {
+    c.execute(
+        "INSERT INTO queue_streak (repo, line, sample, count, drops, base, told) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(repo) DO UPDATE SET line = excluded.line, sample = excluded.sample, count = excluded.count,
+         drops = excluded.drops, base = excluded.base, told = excluded.told",
+        rusqlite::params![repo, s.line, s.sample, s.count, serde_json::to_string(&s.drops)?, s.base, s.told as i64],
+    )?;
+    Ok(())
+}
+
+/// main may have merged a candidate, which ends the streak: clear it now rather than waiting for
+/// the next drop to notice the base moved.
+fn clear_streak(forge: &Forge, repo: &str) {
+    if let Ok(c) = db(forge) {
+        let _ = c.execute("DELETE FROM queue_streak WHERE repo = ?1", [repo]);
+    }
+}
+
+/// Count one drop toward its repo's streak (mf-7iv). A drop with no failure summary, a different
+/// line, or one after main moved starts or ends a streak; the third in a row is told once.
+fn record_drop(forge: &Forge, name: &str, repo: &Path, e: &Entry, more: &serde_json::Value) {
+    let Ok(c) = db(forge) else { return };
+    let base = git::resolve(repo, MAIN).ok().flatten().unwrap_or_default();
+    let Some(sample) = first_failure_line(more) else {
+        let _ = c.execute("DELETE FROM queue_streak WHERE repo = ?1", [name]);
+        return;
+    };
+    let line = normalize_line(&sample);
+    let old = load_streak(&c, name).filter(|s| s.line == line && s.base == base);
+    let mut s = old.unwrap_or(Streak { line, sample, count: 0, drops: vec![], base, told: false });
+    s.count += 1;
+    s.drops.push(DropRecord {
+        run: more.get("run").and_then(|v| v.as_u64()),
+        git_ref: e.git_ref.clone(),
+        candidate: more.get("candidate").and_then(|v| v.as_str()).map(str::to_string).or_else(|| e.sha.clone()),
+    });
+    let tell = s.count >= 3 && !s.told;
+    if tell {
+        s.told = true;
+    }
+    if let Err(x) = save_streak(&c, name, &s) {
+        eprintln!("mf merge queue: keeping {name}'s drop streak: {x:#}");
+        return;
+    }
+    if tell {
+        tell_queue_stuck(forge, name, &s);
+    }
+}
+
+/// Tell the owner (notify.toml) and the repo's main_watchers that one repo's queue keeps dropping
+/// candidates on the same line, naming the line, the runs and the candidates.
+fn tell_queue_stuck(forge: &Forge, name: &str, s: &Streak) {
+    let runs: Vec<u64> = s.drops.iter().filter_map(|d| d.run).collect();
+    let candidates: Vec<serde_json::Value> = s.drops.iter().map(|d| serde_json::json!({ "ref": d.git_ref, "candidate": d.candidate })).collect();
+    let drop = format!("{} candidates dropped in a row on the same failure line; the cause is probably not the candidates' own", s.count);
+    let details = serde_json::json!({ "line": s.sample, "drops": s.count, "runs": runs, "candidates": candidates });
+    crate::wake::queue_stuck(forge, name, &drop, details);
+    let listed = s
+        .drops
+        .iter()
+        .map(|d| format!("{} ({})", d.git_ref.trim_start_matches("refs/heads/"), d.candidate.as_deref().map(|c| &c[..12.min(c.len())]).unwrap_or("?")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let runs = s.drops.iter().filter_map(|d| d.run).map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+    crate::notify::send(
+        &forge.root,
+        crate::notify::Event {
+            kind: "queue_stuck",
+            repo: name,
+            git_ref: MAIN,
+            issue: None,
+            message: format!("Queue stuck: {name}'s merge queue dropped {} candidates in a row on the same failure line, so the cause is probably not the candidates' own.
+{}
+runs: {runs}
+dropped: {listed}
+", s.count, s.sample),
+        },
+    );
 }
 
 /// Why a candidate's run didn't pass, so whoever gets the drop can read the log at once (Wicket,
@@ -536,6 +797,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                     e.why = format!("merged {}", &cand[..12]);
                     main = Some(cand.clone());
                     merged += 1;
+                    clear_streak(forge, name);
                 }
                 Err(x) => {
                     drop_entry(forge, name, &repo, e, format!("the merge was refused: {x:?}"));
@@ -736,6 +998,220 @@ mod tests {
         fn spooled(&self, sha: &str) -> i64 {
             db(&self.forge).unwrap().query_row("SELECT COUNT(*) FROM spool WHERE sha = ?1 AND pushed_by = 'mf-queue'", [sha], |r| r.get(0)).unwrap()
         }
+    }
+
+    /// A stand-in wicket gateway: records each `send_message`'s arguments, as wake's own tests do.
+    fn stuck_gateway() -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let g = got.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["params"]["name"], "send_message", "{v}");
+                g.lock().unwrap().push(v["params"]["arguments"].clone());
+                let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "routed" }] } }).to_string();
+                req.respond(tiny_http::Response::from_string(answer)).unwrap();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), got)
+    }
+
+    /// The fixture with a repo whose main_watchers are linked, and a gateway to hear what they do.
+    fn stuck_fixture() -> (crate::testfx::Fx, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let f = fx();
+        let (url, got) = stuck_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "main_watchers = [\"reviewer\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "reviewer", crate::wake::WICKET, "spiffe://t/z/wicket-review/a/reviewer").unwrap();
+        (f, got)
+    }
+
+    fn a_failed_note(f: &crate::testfx::Fx, sha: &str, git_ref: &str, run: u64, summary: &str) {
+        let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "fail", "run": run, "sha": sha, "ref": git_ref, "started": "2999-01-01T00:00:00Z",
+            "log": format!("mf ci log {run}"),
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "fail", "summary": summary }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+    }
+
+    /// Queue one new branch, let its candidate exist, fail its run with `line`, and step until the
+    /// queue drops it: the real path from a queue drop through the streak and its alert.
+    fn drop_on_line(f: &crate::testfx::Fx, n: usize, run: u64, line: &str) {
+        let branch = format!("agent/mf-7iv-{n}");
+        let head = f.commit(&branch, Some("main"), &format!("f-{n}"));
+        f.queue(&branch);
+        step(&f.forge).unwrap();
+        let summary = format!("{line} (run {run}, sha {})", &head[..12]);
+        a_failed_note(f, &head, &format!("refs/heads/{branch}"), run, &summary);
+        step(&f.forge).unwrap();
+        let e = f.entry(&branch);
+        assert_eq!(e.state, "dropped", "{e:?}");
+    }
+
+    fn stuck_messages(got: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>, n: usize) -> Vec<serde_json::Value> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let seen = got.lock().unwrap().clone();
+            if seen.len() >= n {
+                return seen;
+            }
+            assert!(std::time::Instant::now() < deadline, "only {} queue_stuck message(s): {seen:?}", seen.len());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn streak_row(f: &crate::testfx::Fx) -> (String, i64, i64) {
+        let c = db(&f.forge).unwrap();
+        c.query_row("SELECT line, count, told FROM queue_streak WHERE repo = 'r'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+    }
+
+    #[test]
+    fn a_failure_line_ignores_runs_shas_times_and_paths_with_ids() {
+        // The two shapes of wicket's 2026-12-11 incident: packing's tar line, whose temp path and
+        // suffix carry a run and a sha, and cargo deny's advisories line, whose run differs.
+        let packing = "packing the job: tar: /tmp/mf-3094/.mf-fetched.tar: file changed as we read it (run 3094, sha 1a2b3c4d, at 2026-12-11T08:22:00Z)";
+        let packing2 = "packing the job: tar: /tmp/mf-3350/.mf-fetched.tar: file changed as we read it (run 3350, sha 9f8e7d6c, at 2026-12-11T09:00:00Z)";
+        let a = normalize_line(packing);
+        let b = normalize_line(packing2);
+        assert_eq!(a, b, "run, sha, time and path id are not the failure");
+        assert!(a.contains("file changed as we read it"), "{a}");
+        assert!(!a.contains("3094") && !a.contains("1a2b3c4d") && !a.contains("2026-12-11"), "{a}");
+        let deny = normalize_line("step 2 (cargo deny) failed: advisories FAILED (run 3350)");
+        let deny2 = normalize_line("step 2 (cargo deny) failed: advisories FAILED (run 3359)");
+        assert_eq!(deny, deny2, "the run number is not the failure");
+        assert!(deny.contains("advisories FAILED"), "{deny}");
+        assert_eq!(
+            normalize_line("step 2 (cargo deny) failed: advisories FAILED, run: 3350"),
+            normalize_line("step 2 (cargo deny) failed: advisories FAILED, run: 3359"),
+            "a run number after a colon is no part of the failure either"
+        );
+        assert_ne!(a, deny, "different failures stay different");
+    }
+
+    #[test]
+    fn three_drops_on_one_line_tell_the_repos_watchers_once() {
+        let (f, got) = stuck_fixture();
+        for i in 0..3 {
+            let run = 100 + i as u64;
+            drop_on_line(&f, i, run, &format!("packing the job: tar: /tmp/mf-{run}/.mf-fetched.tar: file changed as we read it"));
+        }
+        let seen = stuck_messages(&got, 1);
+        assert_eq!(seen.len(), 1, "the third drop tells once: {seen:?}");
+        assert_eq!(seen[0]["to"], "spiffe://t/z/wicket-review/a/reviewer", "{seen:?}");
+        let body = &seen[0]["body"];
+        assert_eq!((body["kind"].as_str(), body["repo"].as_str(), body["branch"].as_str()), (Some("queue_stuck"), Some("r"), Some("main")), "{body}");
+        assert!(body["line"].as_str().unwrap_or("").contains("file changed as we read it"), "{body}");
+        assert_eq!(body["runs"], serde_json::json!([100, 101, 102]), "{body}");
+        assert_eq!(body["drops"], 3, "{body}");
+        assert_eq!(body["candidates"].as_array().unwrap().len(), 3, "{body}");
+        assert!(body["summary"].as_str().unwrap_or("").contains("not the candidates' own"), "{body}");
+    }
+
+    #[test]
+    fn a_stuck_queue_tells_the_owner_through_notify_toml() {
+        let (f, _got) = stuck_fixture();
+        let out = f.d.path().join("notify.out");
+        let script = f.d.path().join("notify.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf '[%s %s]\\n' \"$MF_EVENT\" \"$MF_REPO\" >> \"$1\"\ncat >> \"$1\"\n").unwrap();
+        std::fs::write(f.forge.root.dir.join("notify.toml"), format!("command = [\"sh\", {:?}, {:?}]\n", script.to_str().unwrap(), out.to_str().unwrap())).unwrap();
+        for i in 0..3 {
+            let run = 150 + i as u64;
+            drop_on_line(&f, i, run, &format!("packing the job: tar: /tmp/mf-{run}/.mf-fetched.tar: file changed as we read it"));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let text = loop {
+            let text = std::fs::read_to_string(&out).unwrap_or_default();
+            if text.contains("[queue_stuck r]") && text.contains("file changed as we read it") && text.contains("runs: 150, 151, 152") {
+                break text;
+            }
+            assert!(std::time::Instant::now() < deadline, "notify.toml got only: {text:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(text.contains("dropped 3 candidates in a row") && text.contains("not the candidates' own"), "{text}");
+        assert!(text.contains("agent/mf-7iv-0") && text.contains("agent/mf-7iv-2"), "the candidates are named: {text}");
+    }
+
+    #[test]
+    fn a_fourth_drop_on_the_same_line_does_not_tell_again() {
+        let (f, got) = stuck_fixture();
+        for i in 0..3 {
+            let run = 200 + i as u64;
+            drop_on_line(&f, i, run, &format!("packing the job: tar: /tmp/mf-{run}/.mf-fetched.tar: file changed as we read it"));
+        }
+        let seen = stuck_messages(&got, 1);
+        assert_eq!(seen.len(), 1, "once per streak: {seen:?}");
+        // A new server on the same root is a restart: it reads the streak from mf.db and does not
+        // tell again on the fourth drop.
+        let restarted = Forge::new(f.forge.root.clone());
+        let branch = "agent/mf-7iv-restart";
+        let head = f.commit(branch, Some("main"), "f-restart");
+        add(&restarted, &f.owner, "r", &[branch.to_string()]).unwrap();
+        step(&restarted).unwrap();
+        let run = 203;
+        a_failed_note(&f, &head, &format!("refs/heads/{branch}"), run, &format!("packing the job: tar: /tmp/mf-{run}/.mf-fetched.tar: file changed as we read it (run {run}, sha {})", &head[..12]));
+        step(&restarted).unwrap();
+        let e = load(&restarted).unwrap().into_iter().filter(|e| e.git_ref == format!("refs/heads/{branch}")).max_by_key(|e| e.id).unwrap();
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert_eq!(got.lock().unwrap().len(), 1, "after a restart the fourth drop keeps quiet");
+        let (_, count, told) = streak_row(&f);
+        assert_eq!((count, told), (4, 1), "the streak is kept, and already told");
+    }
+
+    #[test]
+    fn a_merge_between_drops_starts_the_streak_again() {
+        let (f, got) = stuck_fixture();
+        let line = "packing the job: tar: ./.mf-fetched.tar: file changed as we read it";
+        drop_on_line(&f, 0, 300, line);
+        drop_on_line(&f, 1, 301, line);
+        let good = f.commit("agent/mf-7iv-good", Some("main"), "good");
+        f.note_on(&good, "refs/heads/agent/mf-7iv-good", "pass", 400, "2999-01-01T00:00:00Z");
+        f.queue("agent/mf-7iv-good");
+        step(&f.forge).unwrap();
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/mf-7iv-good").state, "merged");
+        // The work tree's main is where the fixture's next branch starts: follow the merge.
+        let merged = f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", "main"]);
+        f.git(&["checkout", "-q", "-B", "main", &merged]);
+        // The two before the merge don't count toward the next streak.
+        drop_on_line(&f, 2, 302, line);
+        assert_eq!(streak_row(&f).1, 1, "a merge began the streak again");
+        drop_on_line(&f, 3, 303, line);
+        assert_eq!(streak_row(&f).1, 2);
+        assert!(got.lock().unwrap().is_empty(), "two after the merge don't tell yet");
+        drop_on_line(&f, 4, 304, line);
+        let seen = stuck_messages(&got, 1);
+        assert_eq!(seen[0]["body"]["runs"], serde_json::json!([302, 303, 304]), "only the drops after the merge: {:?}", seen[0]);
+        assert_eq!(seen[0]["body"]["drops"], 3, "{:?}", seen[0]);
+    }
+
+    #[test]
+    fn drops_on_different_lines_do_not_count_together() {
+        let (f, got) = stuck_fixture();
+        let line_a = "packing the job: tar: ./.mf-fetched.tar: file changed as we read it";
+        let line_b = "step 2 (cargo deny) failed: advisories FAILED";
+        let line_c = "link failed: no space left on device";
+        drop_on_line(&f, 0, 500, line_a);
+        drop_on_line(&f, 1, 501, line_b);
+        drop_on_line(&f, 2, 502, line_c);
+        let (kept, count, told) = streak_row(&f);
+        assert!(kept.contains("no space left on device"), "{kept}");
+        assert_eq!((count, told), (1, 0), "a different line starts a new streak, not a third drop");
+        assert!(got.lock().unwrap().is_empty(), "three different lines tell nobody");
+        // A run of three on A now does, and names only that run.
+        drop_on_line(&f, 3, 503, line_a);
+        drop_on_line(&f, 4, 504, line_a);
+        assert_eq!(streak_row(&f).1, 2);
+        drop_on_line(&f, 5, 505, line_a);
+        let seen = stuck_messages(&got, 1);
+        assert_eq!(seen[0]["body"]["runs"], serde_json::json!([503, 504, 505]), "{:?}", seen[0]);
+        assert_eq!(seen[0]["body"]["drops"], 3, "{:?}", seen[0]);
     }
 
     /// The fixture's LFS store, configured by a real [lfs] in its mf.toml and backed by the fake S3.

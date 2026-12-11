@@ -168,6 +168,11 @@ branch, saying why; a failure counts against a branch only when everything ahead
 behind a dropped branch are rebuilt without it. A run that failed only on mf's own setup (never on
 any job of the branch: its jobs' results say so) is no verdict on the branch: the queue tests the
 candidate once more before dropping it (mf-cgr). A push to a queued branch rebuilds its candidate.
+When a repo's queue drops three candidates in a row on the same failure line (no merge between,
+with runs, shas, times and ids in paths ignored), the cause is more likely mf's or main's than
+each candidate's own: mf tells the repo's `main_watchers` (kind `queue_stuck`) and the owner
+(notify.toml), once per streak, naming the line, the runs and the candidates. A merge or a drop
+with another line ends the streak; mf.db keeps it across a restart.
 
 ## Credentials
 
@@ -550,9 +555,10 @@ strong isolation (`sandbox = "wicket"` is). There is no web UI, no policy file a
 
 ## Notifications
 
-When an agent requests review, or CI fails on a branch that is up for
-review, `mf` runs the command in `MF_ROOT/notify.toml` with the message on
-stdin (and `MF_EVENT`, `MF_REPO`, `MF_REF`, `MF_ISSUE` in its environment):
+When an agent requests review, CI fails on a branch that is up for review, or a repo's merge
+queue keeps dropping candidates on the same failure line (`queue_stuck`), `mf` runs the command
+in `MF_ROOT/notify.toml` with the message on stdin (and `MF_EVENT`, `MF_REPO`, `MF_REF`,
+`MF_ISSUE` in its environment):
 
 ```toml
 command = ["curl", "-fsS", "-H", "Title: microforge", "-d", "@-", "https://ntfy.sh/<your-topic>"]

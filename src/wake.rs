@@ -26,6 +26,10 @@
 //! `review_requested`, with `repo`, `branch`, `issue`, `sha`, the head's `ci` state and
 //! `requested_at`, so a reviewer picks their work from mf rather than polling the queue.
 //!
+//! When a repo's queue drops several candidates in a row on one failure line (mf-7iv), its
+//! `main_watchers` hear kind `queue_stuck`, with `repo`, the first `line`, `drops`, `runs` and
+//! `candidates`, as a red main's watchers do. The owner hears the same through notify.toml.
+//!
 //! Best effort, off the request path: a message that fails is logged.
 //!
 //! A message is not history, though: mf.db keeps only the current red streak, and the conclusion
@@ -94,6 +98,30 @@ pub fn review_requested(forge: &Forge, repo: &str, full_ref: &str, sha: &str, ci
         "kind": "review_requested", "repo": repo, "branch": full_ref.trim_start_matches("refs/heads/"),
         "issue": crate::forge::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
     });
+    send_all(&gateway, repo, to, body, None, None);
+}
+
+/// One repo's merge queue has dropped several candidates in a row on the same failure line
+/// (mf-7iv): tell the repo's `main_watchers` (`.mf/config.toml`) at their linked identities, as a
+/// red main does. The queue repeats one line across different candidates when the cause is mf's or
+/// main's, not each candidate's own. Best effort, off the queue's thread.
+pub fn queue_stuck(forge: &Forge, repo: &str, summary: &str, details: serde_json::Value) {
+    let Ok(repo_dir) = forge.repo(repo) else { return };
+    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    if config.main_watchers.is_empty() {
+        return;
+    }
+    let Some(gateway) = gateway(forge) else { return };
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let mut to: Vec<String> = config.main_watchers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
+    to.sort();
+    to.dedup();
+    let mut body = serde_json::json!({ "kind": "queue_stuck", "repo": repo, "branch": "main", "summary": summary });
+    if let (Some(b), Some(d)) = (body.as_object_mut(), details.as_object()) {
+        for (k, v) in d {
+            b.insert(k.clone(), v.clone());
+        }
+    }
     send_all(&gateway, repo, to, body, None, None);
 }
 
