@@ -1015,10 +1015,16 @@ impl Client {
             for t in ts {
                 let at = match t["anchor"].as_object() {
                     Some(a) => {
-                        let l = &a["lines"];
-                        let (x, y) = (l[0].as_u64().unwrap_or(0), l[1].as_u64().unwrap_or(0));
-                        let lines = if x == y { format!("{x}") } else { format!("{x}-{y}") };
-                        format!("{}:{lines} at {}", a["path"].as_str().unwrap_or("?"), &a["commit"].as_str().unwrap_or("")[..12.min(a["commit"].as_str().unwrap_or("").len())])
+                        let p = a["path"].as_str().unwrap_or("?");
+                        // No lines: the thread is on the whole file (mf-1l2.4).
+                        let lines = match a.get("lines") {
+                            Some(l) => {
+                                let (x, y) = (l[0].as_u64().unwrap_or(0), l[1].as_u64().unwrap_or(0));
+                                format!("{p}:{}", if x == y { x.to_string() } else { format!("{x}-{y}") })
+                            }
+                            None => p.to_string(),
+                        };
+                        format!("{lines} at {}", &a["commit"].as_str().unwrap_or("")[..12.min(a["commit"].as_str().unwrap_or("").len())])
                     }
                     None => "the whole branch".into(),
                 };
@@ -1029,16 +1035,24 @@ impl Client {
                         None => ", outdated: the file is gone".to_string(),
                     },
                     Some(n) => {
-                        let l = &n["lines"];
-                        let (x, y) = (l[0].as_u64().unwrap_or(0), l[1].as_u64().unwrap_or(0));
                         let p = n["path"].as_str().unwrap_or("?");
-                        let same = Some(p) == t["anchor"]["path"].as_str() && n["lines"] == t["anchor"]["lines"];
-                        if same { String::new() } else { format!(", now {p}:{}", if x == y { format!("{x}") } else { format!("{x}-{y}") }) }
+                        let same = Some(p) == t["anchor"].get("path").and_then(Value::as_str) && n.get("lines") == t["anchor"].get("lines");
+                        if same {
+                            String::new()
+                        } else {
+                            match n.get("lines") {
+                                Some(l) => {
+                                    let (x, y) = (l[0].as_u64().unwrap_or(0), l[1].as_u64().unwrap_or(0));
+                                    format!(", now {p}:{}", if x == y { format!("{x}") } else { format!("{x}-{y}") })
+                                }
+                                None => format!(", now {p}"),
+                            }
+                        }
                     }
                     None => String::new(),
                 };
                 s.push_str(&format!("{} {} on {at}{now}\n", t["id"].as_str().unwrap_or("?"), t["state"].as_str().unwrap_or("?")));
-                if let Some(snip) = t["anchor"]["snippet"].as_str() {
+                if let Some(snip) = t["anchor"].get("snippet").and_then(Value::as_str) {
                     for l in snip.lines() {
                         s.push_str(&format!("    | {l}\n"));
                     }

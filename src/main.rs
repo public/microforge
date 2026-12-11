@@ -1116,12 +1116,20 @@ fn run(cli: Cli) -> Result<i32> {
             let body = text_of(message, file)?;
             let mut v = serde_json::json!({ "ref": branch, "act": "open", "body": body });
             if let Some(at) = at {
-                let (path, lines) = at.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("{at}: say path:line or path:first-last"))?;
-                let (a, b) = lines.split_once('-').unwrap_or((lines, lines));
-                let num = |s: &str| s.parse::<u32>().map_err(|_| anyhow::anyhow!("{at}: lines are numbers"));
+                // `path:line`, `path:first-last`, or just `path` for the whole file (mf-1l2.4):
+                // an LFS object's page has no pointer lines to point at.
+                let lines = at.rsplit_once(':').filter(|(_, l)| {
+                    let (a, b) = l.split_once('-').unwrap_or((l, l));
+                    a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok()
+                });
+                let (path, lines) = lines.map_or((at.as_str(), None), |(p, l)| (p, Some(l)));
                 v["path"] = path.into();
-                v["from"] = num(a)?.into();
-                v["to"] = num(b)?.into();
+                if let Some(lines) = lines {
+                    let (a, b) = lines.split_once('-').unwrap_or((lines, lines));
+                    let num = |s: &str| s.parse::<u32>().map_err(|_| anyhow::anyhow!("{at}: lines are numbers"));
+                    v["from"] = num(a)?.into();
+                    v["to"] = num(b)?.into();
+                }
             }
             client()?.review_thread(&repo()?, v)?
         }

@@ -5,7 +5,8 @@
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -23,10 +24,11 @@ pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// The diff from `base` to `head`: `{"files": [...], "truncated": bool, "lines": n}`. Each file is
 /// `{path, old_path?, status: added|deleted|modified|renamed|copied, binary, added, removed, hunks,
-/// cut?, omitted?}`; each hunk `{header, lines}`, and each line `[kind, old, new, text]`: kind
+/// cut?, omitted?, lfs?}`; each hunk `{header, lines}`, and each line `[kind, old, new, text]`: kind
 /// ` `, `+` or `-`, and its line numbers in the old and new file (null on the side it isn't on).
 /// Past the limit, the file being read is `cut`, and the files after it are listed `omitted`
-/// (named, with no hunks).
+/// (named, with no hunks). A file whose old or new blob is an LFS pointer is an object instead
+/// (mf-1l2.4): `lfs: {old, new}`, each `{oid, size}` or null, and no hunk of the pointer's text.
 pub fn diff(repo: &Path, base: &str, head: &str, lim: &Limits) -> Result<Value> {
     let mut c = git(repo);
     c.args(["diff", "-M", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", base, head]);
@@ -70,6 +72,7 @@ pub fn diff(repo: &Path, base: &str, head: &str, lim: &Limits) -> Result<Value> 
             }
         }
     }
+    mark_lfs(repo, base, head, &mut v)?;
     Ok(json!({ "files": v, "truncated": truncated, "lines": lines.min(lim.lines), "limit_lines": lim.lines, "limit_bytes": lim.bytes }))
 }
 
@@ -204,6 +207,113 @@ fn read_line(files: &mut Vec<File>, l: String) {
     }
 }
 
+/// Every changed file that is an LFS object on either side says so: `lfs: {old, new}`, each
+/// `{oid, size}` (null on a side the file isn't on), and no hunk of the pointer's own text
+/// (mf-1l2.4). The pointer's three lines are not the change to review; the object is. A file that
+/// isn't a pointer is left exactly as it was.
+fn mark_lfs(repo: &Path, base: &str, head: &str, files: &mut [Value]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let blobs = changed_blobs(repo, base, head)?;
+    let mut shas = HashSet::new();
+    for p in files.iter().filter_map(|f| f["path"].as_str()) {
+        if let Some((old, new)) = blobs.get(p) {
+            shas.extend(old.iter().chain(new.iter()).cloned());
+        }
+    }
+    let bodies = pointer_sized_blobs(repo, &shas)?;
+    let pointer = |sha: &Option<String>| sha.as_ref().and_then(|s| bodies.get(s)).and_then(|b| crate::lfs::parse_pointer(b));
+    for f in files.iter_mut() {
+        let Some(path) = f["path"].as_str().map(str::to_string) else { continue };
+        let Some((old, new)) = blobs.get(&path) else { continue };
+        let (old, new) = (pointer(old), pointer(new));
+        if old.is_none() && new.is_none() {
+            continue;
+        }
+        let side = |p: &Option<crate::lfs::Pointer>| match p {
+            Some(p) => json!({ "oid": p.oid, "size": p.size }),
+            None => Value::Null,
+        };
+        f["lfs"] = json!({ "old": side(&old), "new": side(&new) });
+        f["hunks"] = json!([]);
+        f["added"] = json!(0);
+        f["removed"] = json!(0);
+    }
+    Ok(())
+}
+
+/// Each changed file's old and new blob, by its new path (as `File.path` is, a rename's too). The
+/// all-zero sha is a side the file isn't on. `--raw` is how a diff names the blobs themselves.
+fn changed_blobs(repo: &Path, base: &str, head: &str) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
+    let out = git_input(repo, &["diff", "-M", "--raw", "--no-abbrev", "-z", base, head], "")?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let mut it = text.split('\0').filter(|s| !s.is_empty());
+    let mut m = HashMap::new();
+    while let Some(header) = it.next() {
+        let Some(fields) = header.strip_prefix(':') else { continue };
+        let f: Vec<&str> = fields.splitn(5, ' ').collect();
+        let (Some(old), Some(new), Some(status)) = (f.get(2), f.get(3), f.get(4)) else { continue };
+        let sha = |s: &str| (!s.bytes().all(|b| b == b'0')).then(|| s.to_string());
+        let (old, new) = (sha(old), sha(new));
+        // A rename or copy names its old path and then its new one; the rest name one path.
+        if matches!(status.as_bytes().first(), Some(b'R' | b'C')) {
+            it.next();
+        }
+        if let Some(path) = it.next() {
+            m.insert(path.to_string(), (old, new));
+        }
+    }
+    Ok(m)
+}
+
+/// The blobs among `shas` no larger than a pointer, by id: a pointer is tiny (`lfs::POINTER_MAX`),
+/// so a bigger blob is never read whole to see whether it is one.
+fn pointer_sized_blobs(repo: &Path, shas: &HashSet<String>) -> Result<HashMap<String, Vec<u8>>> {
+    if shas.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let input: String = shas.iter().map(|s| format!("{s}\n")).collect();
+    let checked = git_input(repo, &["cat-file", "--batch-check"], &input)?;
+    let small: Vec<String> = String::from_utf8_lossy(&checked)
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let [sha, "blob", size] = f.as_slice() else { return None };
+            size.parse::<u64>().ok().filter(|n| *n <= crate::lfs::POINTER_MAX).map(|_| sha.to_string())
+        })
+        .collect();
+    if small.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let input: String = small.iter().map(|s| format!("{s}\n")).collect();
+    let out = git_input(repo, &["cat-file", "--batch"], &input)?;
+    let mut m = HashMap::new();
+    let mut rest = &out[..];
+    for sha in small {
+        let Some(nl) = rest.iter().position(|b| *b == b'\n') else { break };
+        let size: usize = String::from_utf8_lossy(&rest[..nl]).rsplit(' ').next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        rest = &rest[nl + 1..];
+        if rest.len() < size {
+            break;
+        }
+        m.insert(sha, rest[..size].to_vec());
+        rest = &rest[(size + 1).min(rest.len())..];
+    }
+    Ok(m)
+}
+
+/// `git` in `repo` with `input` on its stdin, and its stdout: for `cat-file`'s batch answers.
+fn git_input(repo: &Path, args: &[&str], input: &str) -> Result<Vec<u8>> {
+    let mut child = git(repo).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running git")?;
+    child.stdin.take().unwrap().write_all(input.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        anyhow::bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
 fn strip_side(p: &str, side: &str) -> String {
     p.strip_prefix(side).unwrap_or(p).to_string()
 }
@@ -331,6 +441,48 @@ mod tests {
         let m = crate::git::resolve(&f.bare, "refs/heads/agent/same").unwrap().unwrap();
         crate::git::update_ref(&f.bare, crate::forge::MAIN, &m, &crate::git::resolve(&f.bare, crate::forge::MAIN).unwrap().unwrap(), "test").unwrap();
         assert_eq!(f.forge.diff("r", "agent/same").unwrap()["files"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn an_lfs_pointer_is_an_object_with_its_sizes_and_oids_not_its_lines() {
+        // mf-1l2.4: a changed LFS file is the object, not the pointer's three lines; a normal
+        // file beside it keeps its hunks, status and counts as any other.
+        use sha2::{Digest, Sha256};
+        let f = fx();
+        let oid = |body: &str| hex::encode(Sha256::digest(body.as_bytes()));
+        let pointer = |body: &str, size: u64| format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {size}\n", oid(body));
+        f.commit_file("main", None, "big.bin", &pointer("the old object", 4_096));
+        f.commit_file("main", None, "plain.txt", "one\ntwo\n");
+        // The branch: the pointer changes size, another is added, and a normal file changes.
+        f.commit_file("agent/lfs", Some("main"), "big.bin", &pointer("another object", 5 << 20));
+        f.commit_file("agent/lfs", None, "new.bin", &pointer("a new object", 12_000));
+        f.commit_file("agent/lfs", None, "plain.txt", "one\nTWO\n");
+        let v = f.forge.diff("r", "agent/lfs").unwrap();
+        let files = v["files"].as_array().unwrap();
+        let file = |p: &str| files.iter().find(|x| x["path"] == p).unwrap_or_else(|| panic!("{p} in {v}")).clone();
+
+        let changed = file("big.bin");
+        assert_eq!(changed["status"], "modified");
+        assert_eq!(changed["lfs"], serde_json::json!({
+            "old": { "oid": oid("the old object"), "size": 4_096 },
+            "new": { "oid": oid("another object"), "size": 5 << 20 },
+        }), "{changed}");
+        assert_eq!(changed["hunks"], serde_json::json!([]), "no pointer text: {changed}");
+        assert_eq!((changed["added"].as_u64(), changed["removed"].as_u64()), (Some(0), Some(0)), "the pointer's lines are not additions: {changed}");
+
+        let added = file("new.bin");
+        assert_eq!(added["status"], "added");
+        assert_eq!(added["lfs"], serde_json::json!({
+            "old": null,
+            "new": { "oid": oid("a new object"), "size": 12_000 },
+        }), "{added}");
+        assert_eq!(added["hunks"], serde_json::json!([]), "{added}");
+
+        // A normal file is unchanged in shape: its hunks and counts, and no lfs key at all.
+        let plain = file("plain.txt");
+        assert!(plain.get("lfs").is_none(), "{plain}");
+        assert_eq!(plain["hunks"][0]["lines"][1], serde_json::json!(["-", 2, null, "two"]), "{plain}");
+        assert_eq!((plain["added"].as_u64(), plain["removed"].as_u64()), (Some(1), Some(1)), "{plain}");
     }
 
     #[test]

@@ -477,11 +477,18 @@ serves only its own. A read-only token downloads LFS objects and never uploads t
 `gc_grace_days` has passed since it was uploaded or a pass last saw a ref reach it; `--dry-run`
 lists what would go and why. Every repo's refs count (`refs/heads`, tags, `refs/mf/*` such as
 reviews and the queue, and `refs/notes/*`), and a repo that no longer exists drops its claims.
-The manifest goes first, then every chunk no remaining manifest names (so a chunk shared by
-another object stays), then the cache copy and the repo's record. A pass that stops between
-steps leaves only chunks no manifest names, and the next pass removes them. mf serve runs the
+Each object's record goes first, in one transaction with a last look: a push that brought the
+object back meanwhile (its batch or upload found it held, and marked it seen) keeps it. Then its
+manifest, then every chunk no remaining manifest names (so a chunk shared by another object
+stays), then the cache copy. A pass that stops between steps leaves only a manifest or chunks
+nothing names: kept or removed later, never an object a ref needs. mf serve runs the
 same pass with its `[maintenance]` schedule, beside git gc; without `[maintenance]` run it from
 a timer.
+
+A review shows a changed LFS file as what it is (mf-1l2.4): "LFS object", the old and new size
+and short oid, and a link that downloads the new object (the page's session cookie reads it as a
+token reads any of the repo's objects), never the pointer's lines. A review thread on it is on the
+file.
 
 ## Not yet
 

@@ -179,8 +179,9 @@ fn handle(forge: &Forge, mut req: Request) {
     }
 
     // A browser signed in with a passkey (mf-ys9.1) carries a session cookie instead of a token,
-    // for mf's pages and API (never git). A token, when given, is what counts.
-    let session = (token_from(&req).is_none() && (path.starts_with("/api/") || path.starts_with("/ui/")))
+    // for mf's pages and API (never git). Its LFS object's download link is the one exception
+    // (mf-1l2.4): a page's GET of one object's bytes, as a read token makes it too.
+    let session = (token_from(&req).is_none() && session_may_read(&path, req.method()))
         .then(|| cookie_from(&req, crate::passkeys::SESSION_COOKIE))
         .flatten()
         .and_then(|s| crate::passkeys::session_principal(forge, &s));
@@ -414,6 +415,19 @@ fn public_passkey_route(forge: &Forge, req: &mut Request, path: &str) -> Option<
     Some(r.unwrap_or_else(error_resp))
 }
 
+/// Where a page's session cookie acts: mf's pages and API, and the download link an LFS object's
+/// diff gives a browser (a plain GET a read-only token may make too, mf-1l2.4). Never git's own
+/// paths.
+fn session_may_read(path: &str, method: &Method) -> bool {
+    path.starts_with("/api/") || path.starts_with("/ui/") || (*method == Method::Get && lfs_object_path(path))
+}
+
+/// `/git/<repo>.git/info/lfs/objects/<oid>`: one LFS object's bytes, as a GET.
+fn lfs_object_path(path: &str) -> bool {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    matches!(segs.as_slice(), ["git", repo, "info", "lfs", "objects", oid] if repo.ends_with(".git") && crate::lfs::valid_oid(oid))
+}
+
 /// The repo a request is about, from its path: `/git/<repo>.git/...` or
 /// `/api/repos/<repo>/...` (not `/api/repos` itself, or `/api/repos/import`).
 fn repo_in_path(path: &str) -> Option<String> {
@@ -578,9 +592,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                     let anchor = match s("path") {
                         None => None,
                         Some(p) => {
+                            // With no first line, the thread is on the whole file (mf-1l2.4): an
+                            // LFS object's page has no lines of its pointer to point at.
                             let n = |k: &str| body.get(k).and_then(Value::as_u64).map(|x| x as u32);
-                            let a = n("from").ok_or_else(|| Error::BadRequest("from: the first line".into()))?;
-                            Some((p, a, n("to").unwrap_or(a)))
+                            let lines = n("from").map(|a| [a, n("to").unwrap_or(a)]);
+                            Some((p, lines))
                         }
                     };
                     crate::review::Act::Open { anchor, body: need_s("body")? }
@@ -841,6 +857,22 @@ mod tests {
         // it terminated it), and the Host it asked for, never mf's listen address behind a proxy.
         assert_eq!(lfs_origin(false, "mf.local:8470"), "http://mf.local:8470");
         assert_eq!(lfs_origin(true, "home1.local"), "https://home1.local");
+    }
+
+    #[test]
+    fn a_pages_session_reads_its_pages_and_an_lfs_objects_bytes_never_git() {
+        // mf-1l2.4: the review page's download link is a GET of one LFS object, which the page's
+        // session cookie opens as a read token does; git's own paths still need a token.
+        let oid = "a".repeat(64);
+        assert!(session_may_read(&format!("/git/r.git/info/lfs/objects/{oid}"), &Method::Get));
+        assert!(session_may_read("/api/repos/r/diff", &Method::Get));
+        assert!(session_may_read("/ui/review/r/b", &Method::Get));
+        assert!(!session_may_read(&format!("/git/r.git/info/lfs/objects/{oid}"), &Method::Put), "never a write");
+        assert!(!session_may_read(&format!("/git/r.git/info/lfs/objects/{oid}/verify"), &Method::Get), "only an object's bytes");
+        assert!(!session_may_read("/git/r.git/info/lfs/objects/batch", &Method::Get), "not the batch's paths");
+        assert!(!session_may_read("/git/r.git/info/lfs/objects/abc", &Method::Get), "only a sha256 oid");
+        assert!(!session_may_read("/git/r.git/info/refs", &Method::Get), "never git");
+        assert!(!session_may_read("/git/r.git/git-upload-pack", &Method::Post), "never git");
     }
 
     #[test]

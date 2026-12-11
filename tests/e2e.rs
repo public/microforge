@@ -1571,6 +1571,11 @@ fn review_threads_from_the_cli() {
     let text = ok(&a(&["review", "threads", b]));
     assert!(text.contains("r1 resolved on lib.txt:2-3") && text.contains("reply dev1: Done."), "{text}");
     assert!(json(&a(&["review", "threads", b, "--open", "--json"]))["threads"].as_array().unwrap().is_empty());
+    // A thread on the whole file, with no line to point at (mf-1l2.4): `path`, no `:line`.
+    ok(&o(&["review", "comment", b, "lib.txt", "-m", "The file as a whole."]));
+    let v = json(&a(&["review", "threads", b, "--open", "--json"]));
+    assert_eq!((v["threads"][0]["id"].as_str(), v["threads"][0]["anchor"]["path"].as_str(), v["threads"][0]["anchor"]["lines"].is_null()), (Some("r2"), Some("lib.txt"), true), "{v}");
+    assert!(ok(&a(&["review", "threads", b])).contains("r2 open on lib.txt at"), "{}", ok(&a(&["review", "threads", b])));
 }
 
 #[test]
@@ -5025,6 +5030,61 @@ fn a_pushed_lfs_pointer_without_its_object_is_refused_until_it_is_uploaded() {
     ok(&again);
     let ls = ok(&git(&work, &["ls-remote", "origin", "refs/heads/agent/mf-1l2-lfs"]));
     assert!(ls.starts_with(&sha), "the branch is at {sha}: {ls}");
+}
+
+/// The review page's LFS download (mf-1l2.4): its link is a GET of one object's bytes, and the
+/// page is signed in by its session cookie, so that route takes the session as any read does.
+/// Git's own paths still never do, and an upload is a write.
+#[test]
+fn a_pages_session_downloads_an_lfs_object_and_never_fetches_git() {
+    use sha2::Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "sess"]));
+    // [lfs] is read on each LFS request, so adding it now takes effect without a restart.
+    let (s3url, _store) = fake_s3();
+    let secret = tmp.path().join("lfs.secret");
+    std::fs::write(&secret, "s\n").unwrap();
+    let plain = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    std::fs::write(
+        root.join("mf.toml"),
+        format!("{plain}\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"lf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n", secret.display()),
+    )
+    .unwrap();
+    let body = b"a session's lfs object\n".repeat(50);
+    let oid = hex::encode(sha2::Sha256::digest(&body));
+    let batch: serde_json::Value = ureq::post(&format!("{}/git/sess.git/info/lfs/objects/batch", s.url))
+        .set("Authorization", &format!("Bearer {owner}"))
+        .set("Content-Type", "application/vnd.git-lfs+json")
+        .send_json(serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid, "size": body.len() }] }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let href = batch["objects"][0]["actions"]["upload"]["href"].as_str().unwrap_or_else(|| panic!("no upload: {batch}")).to_string();
+    ureq::put(&href).set("Authorization", &format!("Bearer {owner}")).send_bytes(&body).unwrap();
+    // A session row as passkey sign-in writes one; the ceremony itself is the passkey test's.
+    let cookie_secret = "a-page-session";
+    let now = chrono::Utc::now().timestamp();
+    let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    c.execute(
+        "INSERT INTO sessions (sha256, user, passkey, created, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![hex::encode(sha2::Sha256::digest(cookie_secret.as_bytes())), "alex", "p", now, now + 3600],
+    )
+    .unwrap();
+    drop(c);
+    let cookie = format!("mf_session={cookie_secret}");
+    let r = ureq::get(&format!("{}/git/sess.git/info/lfs/objects/{oid}", s.url)).set("Cookie", &cookie).call().unwrap();
+    let mut got = vec![];
+    std::io::Read::read_to_end(&mut r.into_reader(), &mut got).unwrap();
+    assert_eq!(got, body, "the page's session read the object");
+    // Never git, and never a write.
+    assert!(matches!(ureq::get(&format!("{}/git/sess.git/info/refs?service=git-upload-pack", s.url)).set("Cookie", &cookie).call(), Err(ureq::Error::Status(401, _))), "never git");
+    assert!(
+        matches!(ureq::put(&format!("{}/git/sess.git/info/lfs/objects/{oid}?size={}", s.url, body.len())).set("Cookie", &cookie).send_bytes(&body), Err(ureq::Error::Status(401, _))),
+        "a session changes nothing"
+    );
 }
 
 /// [lfs]: plain git-lfs pushes a tracked file to mf and clones it back with an mf token, mf's

@@ -296,7 +296,7 @@ const shown = new Set(['open', 'addressed']);
 let diff = null, show = null, threads = [], sig = '';
 const outdated = t => !!(t.now && t.now.outdated);
 const visible = t => shown.has(t.state) || (shown.has('outdated') && outdated(t));
-const where = t => t.anchor ? (t.now && t.now.path && !t.now.outdated ? t.now.path + ':' + span(t.now.lines) : t.anchor.path + ':' + span(t.anchor.lines)) : 'whole branch';
+const where = t => t.anchor ? (t.now && t.now.path && !t.now.outdated ? (t.now.lines ? t.now.path + ':' + span(t.now.lines) : t.now.path) : (t.anchor.lines ? t.anchor.path + ':' + span(t.anchor.lines) : t.anchor.path)) : 'whole branch';
 const span = ls => ls[0] === ls[1] ? String(ls[0]) : ls[0] + '-' + ls[1];
 const when = iso => { const w = el('span', ago(iso), 'when'); w.title = iso; return w; };
 const state = s => el('span', s, 's ' + s);
@@ -308,8 +308,9 @@ function threadEl(t, apart) {
   if (apart) head.append(el('code', where(t), 'dim'));
   if (outdated(t)) head.append(el('span', 'outdated', 'dim'));
   box.append(head);
-  // Away from the diff, the lines it was opened on, as they were.
-  if (apart && t.anchor) box.append(el('pre', t.anchor.snippet.split('\n').map((l, i) => String(t.anchor.lines[0] + i).padStart(5) + '  ' + l).join('\n'), 'snippet'));
+  // Away from the diff, the lines it was opened on, as they were; a thread on the whole file
+  // (mf-1l2.4) has no lines to show.
+  if (apart && t.anchor && t.anchor.lines) box.append(el('pre', t.anchor.snippet.split('\n').map((l, i) => String(t.anchor.lines[0] + i).padStart(5) + '  ' + l).join('\n'), 'snippet'));
   const ol = el('ol', null, 'msgs');
   for (const m of t.messages) {
     const li = el('li'), meta = el('p', null, 'meta');
@@ -325,6 +326,23 @@ function threadEl(t, apart) {
 
 const fileEl = path => [...changes.querySelectorAll('.file')].find(f => f.dataset.path === path);
 const rowAt = (path, n) => { const f = fileEl(path); return f ? f.querySelector('.dl[data-n="' + n + '"]') : null; };
+// A thread on a whole file, or on an LFS object whose pointer has no lines on the page (mf-1l2.4),
+// sits under the file's own head, with the file it is about.
+const fileHead = path => { const f = fileEl(path); return f ? f.querySelector('.fhead') : null; };
+// An object's size as people say it (mf-1l2.4): bytes, KB or MB.
+const bytes = n => n < 1000 ? n + ' B' : n < 1000000 ? (n / 1000).toFixed(1) + ' KB' : (n / 1000000).toFixed(1) + ' MB';
+// An LFS file as what it is (mf-1l2.4): an object, its old and new size and short oid, and the new
+// object's own download. The pointer's lines are not the change; the object is.
+function lfsEl(f) {
+  const l = f.lfs, box = el('div', null, 'lfs'), line = el('p');
+  const side = (o, none) => { if (!o) { line.append(none); return; } line.append(bytes(o.size) + ' ', el('code', o.oid.slice(0, 12))); };
+  line.append(el('strong', 'LFS object'), ' ');
+  side(l.old, 'new file'); line.append(' → '); side(l.new, 'deleted');
+  // The page is signed in by its cookie, so the object's own GET is the link (mf-1l2.4).
+  if (l.new) line.append(' · ', link('/git/' + encodeURIComponent(repo) + '.git/info/lfs/objects/' + l.new.oid, 'Download'));
+  box.append(line);
+  return box;
+}
 function drawDiff() {
   const files = diff.files || [], add = files.reduce((n, f) => n + (f.added || 0), 0), rem = files.reduce((n, f) => n + (f.removed || 0), 0);
   const h = el('h2', 'Changes against main'), sum = el('p', null, 'dim');
@@ -335,9 +353,10 @@ function drawDiff() {
   for (const f of files) {
     const box = el('section', null, 'file'); box.dataset.path = f.path;
     const head = el('h3', null, 'fhead'); head.append(el('code', f.old_path && f.old_path !== f.path ? f.old_path + ' → ' + f.path : f.path), el('span', f.status, 'dim'));
-    if (!f.omitted && !f.binary) head.append(el('code', '+' + f.added + ' -' + f.removed, 'dim'));
+    if (!f.omitted && !f.binary && !f.lfs) head.append(el('code', '+' + f.added + ' -' + f.removed, 'dim'));
     box.append(head);
     if (f.omitted) box.append(el('p', 'Not shown: past the limit.', 'none'));
+    else if (f.lfs) box.append(lfsEl(f));
     else if (f.binary) box.append(el('p', 'A binary file: not shown.', 'none'));
     else if (!f.hunks.length) box.append(el('p', 'No lines changed (its mode or name only).', 'none'));
     for (const hk of f.hunks || []) {
@@ -363,8 +382,10 @@ function drawThreads() {
   for (const t of threads) {
     if (!t.anchor) { onBranch.push(threadEl(t, false)); continue; }
     // At its lines now, when they are in the diff; else (outdated, unchanged lines, past the
-    // limit) in the list away from it, with the lines it was opened on.
-    const row = !outdated(t) && t.now && t.now.lines ? rowAt(t.now.path, t.now.lines[1]) : null;
+    // limit) in the list away from it, with the lines it was opened on. A thread on the file
+    // itself goes under the file's head.
+    let row = null;
+    if (!outdated(t) && t.now && t.now.path) row = t.now.lines ? rowAt(t.now.path, t.now.lines[1]) : fileHead(t.now.path);
     if (!row) { apart.push(threadEl(t, true)); continue; }
     let at = row; while (at.nextElementSibling && at.nextElementSibling.classList.contains('thread')) at = at.nextElementSibling;
     at.after(threadEl(t, false));
@@ -429,6 +450,19 @@ tick();
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_review_page_shows_an_lfs_object_with_its_sizes_and_download_not_its_pointer_lines() {
+        // mf-1l2.4: the file's lines are the object, not the pointer; a thread on the whole file
+        // (which has no lines on the page) sits under the file's head.
+        let page = super::review_page();
+        assert!(page.contains("LFS object"), "the file says what it is");
+        assert!(page.contains("f.lfs") && page.contains("bytes(o.size)"), "its old and new size, as people say them");
+        assert!(page.contains("o.oid.slice(0, 12)"), "short oids");
+        assert!(page.contains(".git/info/lfs/objects/' + l.new.oid"), "the new object's own download");
+        assert!(page.contains("else if (f.lfs) box.append(lfsEl(f))"), "an LFS file draws its object, not hunks");
+        assert!(page.contains("fileHead(t.now.path)"), "a thread on the file sits at the file");
+    }
+
     #[test]
     fn the_ci_page_shows_a_jobs_waiting_and_running_apart_never_one_total() {
         // mf-og6: the "took" column says "ran ... after waiting ..." from the job's own box start,

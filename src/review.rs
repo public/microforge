@@ -138,12 +138,17 @@ pub struct Thread {
 }
 
 /// Where a thread points: lines `lines[0]..=lines[1]` (from 1) of `path` at `commit`, and those lines
-/// as they were, so a reader needn't look them up.
+/// as they were, so a reader needn't look them up; or the whole file (`lines` none), where it has no
+/// lines a page can show, as an LFS pointer's text is not what a reviewer reads (mf-1l2.4).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Anchor {
     pub commit: String,
     pub path: String,
-    pub lines: [u32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<[u32; 2]>,
+    /// Those lines as they were; empty for a thread on the whole file. Always written, as before,
+    /// so a reader of a line anchor finds it even when the lines are blank.
+    #[serde(default)]
     pub snippet: String,
 }
 
@@ -186,20 +191,20 @@ pub fn threads(repo: &Path, head: &str) -> Result<Vec<Thread>> {
 pub struct Now {
     /// The file's path at `head` (it follows a rename); none once it's gone.
     pub path: Option<String>,
+    /// The lines at `head`; none for a thread on the whole file (mf-1l2.4), or once they went.
     pub lines: Option<[u32; 2]>,
     pub outdated: bool,
 }
 
-/// `a`'s lines at `head`: see `Now`.
+/// `a`'s lines (or its whole file, when it has none) at `head`: see `Now`.
 pub fn follow(repo: &Path, a: &Anchor, head: &str) -> Result<Now> {
     if a.commit == head {
-        return Ok(Now { path: Some(a.path.clone()), lines: Some(a.lines), outdated: false });
+        return Ok(Now { path: Some(a.path.clone()), lines: a.lines, outdated: false });
     }
     let mut c = git(repo);
     c.args(["diff", "-M", "--unified=0", "--no-color", "--no-ext-diff", &a.commit, head]);
     let diff = run(c)?;
     let (mut path, mut shift, mut touched, mut seen) = (Some(a.path.clone()), 0i64, false, false);
-    let [from, to] = a.lines;
     let mut in_file = false;
     for l in diff.lines() {
         if let Some(rest) = l.strip_prefix("diff --git ") {
@@ -221,6 +226,8 @@ pub fn follow(repo: &Path, a: &Anchor, head: &str) -> Result<Now> {
         if l.starts_with("deleted file mode") {
             return Ok(Now { path: None, lines: None, outdated: true });
         }
+        // A thread on the whole file follows the file, not any lines in it (mf-1l2.4).
+        let Some([from, to]) = a.lines else { continue };
         if let Some(h) = l.strip_prefix("@@ -") {
             // "@@ -s[,c] +t[,d] @@": c (default 1) old lines from s replaced by d new ones.
             let mut parts = h.split_whitespace();
@@ -248,8 +255,14 @@ pub fn follow(repo: &Path, a: &Anchor, head: &str) -> Result<Now> {
     if touched {
         return Ok(Now { path, lines: None, outdated: true });
     }
-    let at = |n: u32| (n as i64 + shift).max(1) as u32;
-    Ok(Now { path, lines: Some([at(from), at(to)]), outdated: false })
+    match a.lines {
+        // A thread on the whole file follows the file, not any lines in it.
+        None => Ok(Now { path, lines: None, outdated: false }),
+        Some([from, to]) => {
+            let at = |n: u32| (n as i64 + shift).max(1) as u32;
+            Ok(Now { path, lines: Some([at(from), at(to)]), outdated: false })
+        }
+    }
 }
 
 /// The review a branch's threads live on/// The review a branch's threads live on: its open review, else its newest (closed) one.
@@ -264,8 +277,9 @@ pub fn of_branch(repo: &Path, branch: &str) -> Result<Option<(u64, String, Doc)>
 
 /// What someone does on a branch's threads.
 pub enum Act {
-    /// Opens a thread, on lines of a file at `head` or (no anchor) on the whole branch.
-    Open { anchor: Option<(String, u32, u32)>, body: String },
+    /// Opens a thread, on lines of a file at `head`, on the whole file when those lines are none
+    /// (an LFS pointer has no lines a page shows), or (no anchor) on the whole branch.
+    Open { anchor: Option<(String, Option<[u32; 2]>)>, body: String },
     Reply { id: String, body: String },
     Addressed { id: String, commit: Option<String>, body: Option<String> },
     Resolve { id: String, body: Option<String> },
@@ -303,13 +317,19 @@ pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result
             let id = format!("r{}", ts.iter().filter_map(|t| t.id.trim_start_matches('r').parse::<u64>().ok()).max().unwrap_or(0) + 1);
             let anchor = match anchor {
                 None => None,
-                Some((path, a, b)) => {
+                Some((path, lines)) => {
                     let Some(text) = crate::git::read_blob(repo, &format!("{head}:{path}"))? else { bail!("{path} isn't in the branch's head commit {}", &head[..12]) };
-                    let lines: Vec<&str> = text.lines().collect();
-                    if a == 0 || b < a || b as usize > lines.len() {
-                        bail!("{path} has {} line(s): lines {a}-{b} aren't in it", lines.len());
-                    }
-                    Some(Anchor { commit: head.into(), path, lines: [a, b], snippet: lines[a as usize - 1..b as usize].join("\n") })
+                    let snippet = match lines {
+                        None => String::new(),
+                        Some([a, b]) => {
+                            let lines: Vec<&str> = text.lines().collect();
+                            if a == 0 || b < a || b as usize > lines.len() {
+                                bail!("{path} has {} line(s): lines {a}-{b} aren't in it", lines.len());
+                            }
+                            lines[a as usize - 1..b as usize].join("\n")
+                        }
+                    };
+                    Some(Anchor { commit: head.into(), path, lines, snippet })
                 }
             };
             (Thread { id, state: "open".into(), opened_by: who.user.into(), opened_at: at.clone(), anchor, messages: vec![msg("open", Some(body), None)] }, Some(head.to_string()), "open")
@@ -747,12 +767,12 @@ mod tests {
         std::fs::write(f.d.path().join("w/lib.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
         let head = f.commit("agent/t", None, "x");
         let (alex, dev1, dev2) = (f.owner.clone(), agent("dev1"), agent("dev2"));
-        let open = |p: &crate::config::Principal, path: Option<(&str, u32, u32)>, body: &str| f.forge.review_thread(p, "r", "agent/t", Act::Open { anchor: path.map(|(a, b, c)| (a.to_string(), b, c)), body: body.into() });
+        let open = |p: &crate::config::Principal, path: Option<(&str, u32, u32)>, body: &str| f.forge.review_thread(p, "r", "agent/t", Act::Open { anchor: path.map(|(a, b, c)| (a.to_string(), Some([b, c]))), body: body.into() });
         // On lines 2-3 of lib.rs at the head: the lines are kept with it.
         open(&dev2, Some(("lib.rs", 2, 3)), "1. b and c belong together").unwrap();
         let t = thread(&f, "agent/t", "r1");
         assert_eq!((t.state.as_str(), t.opened_by.as_str()), ("open", "dev2"));
-        assert_eq!(t.anchor.as_ref().map(|a| (a.commit.as_str(), a.lines, a.snippet.as_str())), Some((head.as_str(), [2, 3], "fn b() {}\nfn c() {}")));
+        assert_eq!(t.anchor.as_ref().map(|a| (a.commit.as_str(), a.lines, a.snippet.as_str())), Some((head.as_str(), Some([2, 3]), "fn b() {}\nfn c() {}")));
         // Lines that aren't there, or a file that isn't, are refused, saying why.
         assert!(format!("{:?}", open(&dev2, Some(("lib.rs", 3, 9)), "x").unwrap_err()).contains("has 3 line(s)"));
         assert!(format!("{:?}", open(&dev2, Some(("nope.rs", 1, 1)), "x").unwrap_err()).contains("isn't in the branch's head"));
@@ -785,6 +805,36 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_on_a_file_with_no_lines_anchors_to_the_file_and_follows_it() {
+        // mf-1l2.4: an LFS file's page has no lines to point at, so a thread on it is on the
+        // file: it follows the file's name, and pointer lines changing in it don't make it
+        // outdated.
+        let f = fx();
+        f.git(&["checkout", "-q", "-B", "agent/l", "main"]);
+        let pointer = |size: u64| format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {size}\n", "a".repeat(64));
+        f.commit_file("agent/l", None, "big.bin", &pointer(4_096));
+        let t = f.forge.review_thread(&f.owner, "r", "agent/l", Act::Open { anchor: Some(("big.bin".into(), None)), body: "Is this the right object?".into() }).unwrap();
+        assert_eq!(t["thread"]["anchor"]["path"], "big.bin", "{t}");
+        assert!(t["thread"]["anchor"]["lines"].is_null(), "no lines: {t}");
+        assert_eq!(t["thread"]["anchor"]["snippet"], "", "and no snippet: {t}");
+        // Renamed, then its pointer changed: the thread is still on the file, not outdated.
+        f.git(&["mv", "big.bin", "huge.bin"]);
+        f.commit_file("agent/l", None, "huge.bin", &pointer(8_192));
+        let v = f.forge.review_threads("r", "agent/l", false).unwrap();
+        let now = &v["threads"][0]["now"];
+        assert_eq!((now["path"].as_str(), now["lines"].is_null(), now["outdated"].as_bool()), (Some("huge.bin"), true, Some(false)), "{v}");
+        // Gone, it is outdated.
+        f.git(&["rm", "-q", "huge.bin"]);
+        f.git(&["commit", "-q", "-m", "gone"]);
+        f.publish("agent/l");
+        let v = f.forge.review_threads("r", "agent/l", false).unwrap();
+        assert_eq!((v["threads"][0]["now"]["path"].is_null(), v["threads"][0]["now"]["outdated"].as_bool()), (true, Some(true)), "{v}");
+        // A file that isn't in the head is refused.
+        let e = f.forge.review_thread(&f.owner, "r", "agent/l", Act::Open { anchor: Some(("nope.bin".into(), None)), body: "x".into() }).unwrap_err();
+        assert!(format!("{e:?}").contains("isn't in the branch's head"), "{e:?}");
+    }
+
+    #[test]
     fn a_threads_lines_move_with_the_code_and_go_outdated_when_they_change() {
         let f = fx();
         f.git(&["checkout", "-q", "-B", "agent/a", "main"]);
@@ -795,7 +845,7 @@ mod tests {
         };
         file("1\n2\n3\n4\n5\n6\n", "f.txt");
         let c0 = f.commit("agent/a", None, "x0");
-        let a = Anchor { commit: c0.clone(), path: "f.txt".into(), lines: [3, 4], snippet: "3\n4".into() };
+        let a = Anchor { commit: c0.clone(), path: "f.txt".into(), lines: Some([3, 4]), snippet: "3\n4".into() };
         let now = |head: &str| follow(&f.bare, &a, head).unwrap();
         assert_eq!(now(&c0), Now { path: Some("f.txt".into()), lines: Some([3, 4]), outdated: false });
         // Two lines added above, and one above made two: it moves down three; changes after it
@@ -813,7 +863,7 @@ mod tests {
         let c3 = f.commit("agent/a", None, "x3");
         assert!(now(&c3).outdated);
         // A line added between its lines is a change to them too; the file gone is outdated.
-        let b = Anchor { commit: c0.clone(), path: "f.txt".into(), lines: [2, 5], snippet: String::new() };
+        let b = Anchor { commit: c0.clone(), path: "f.txt".into(), lines: Some([2, 5]), snippet: String::new() };
         let c4 = {
             f.git(&["checkout", "-q", "-B", "agent/b", &c0]);
             file("1\n2\n3\nnew\n4\n5\n6\n", "f.txt");

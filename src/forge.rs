@@ -675,7 +675,14 @@ impl Forge {
                     .into_iter()
                     .filter(|t| matches!(t.state.as_str(), "open" | "addressed"))
                     .map(|t| {
-                        let at = t.anchor.as_ref().map(|a| format!(" on {}:{}", a.path, a.lines[0])).unwrap_or_default();
+                        let at = t
+                            .anchor
+                            .as_ref()
+                            .map(|a| match a.lines {
+                                Some([n, _]) => format!(" on {}:{n}", a.path),
+                                None => format!(" on {}", a.path),
+                            })
+                            .unwrap_or_default();
                         let said = t.messages.first().and_then(|m| m.body.as_deref()).and_then(|b| b.lines().next()).unwrap_or("");
                         format!("thread {} is {}{at}: {said}", t.id, t.state)
                     })
