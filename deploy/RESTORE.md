@@ -25,6 +25,8 @@ Not in the backup, and how each comes back:
   clients that pinned the old certificate must be given the new one.
 - **Secrets** (this store's key, and any the config names under `/run/secrets`). They live in the
   owner's secret store (wicket's vault), never in a backup. Ask the owner.
+- **Git LFS objects.** Their canonical copies are in the LFS store, not in a tarball; the cache
+  that holds some of them locally is a cache. See "Git LFS" below.
 - Caches and working directories (CI's work, fetched crates): rebuilt as CI runs.
 
 ## What you need
@@ -119,6 +121,35 @@ kill "$(cat serve.pid)"
 
 Each repository serves its refs on disk plus `HEAD`. Clone one if in doubt. The tokens people and
 agents had are in `mf.db` and work again once the forge serves.
+
+## Git LFS
+
+LFS objects are not in a tarball. Their canonical copies are in the store `[lfs.s3]` in the
+restored config names: its own endpoint, bucket, prefix and key, which is a different key from this
+backup store's (the key you restored with cannot read it; ask the owner for the LFS key). Point
+`[lfs.s3]` at the same bucket and prefix it used before, and nothing has to be copied or migrated.
+
+What the tarball did bring is `mf.db`, which records which repository holds which oid, and the
+repositories themselves (their pointers). With those, mf serves the objects from the store; the
+local cache (`MF_ROOT/lfs/cache`) is not in the backup and needs no restoring, it refills on
+demand. Check it once the installation's config (the one with `[lfs]`, from the `microforge`
+repository restored in step 3, or a copy of it with its paths changed to this root) is here as
+`mf.toml`:
+
+```sh
+./mf lfs status --root ./root --config mf.toml
+# One object downloads from the LFS store with the cache empty; its sha256 is its oid. An oid is
+# in a pointer in a restored repo (in a clone: git show <commit>:<path>), or in the store's
+# lfs/manifests/ keys.
+REPO=microforge   # a repo under ./root/repos
+OID=...           # an oid that repo's pointers name
+./mf lfs download "$REPO" "$OID" -o ~/restore/one-object.bin --root ./root --config mf.toml
+sha256sum ~/restore/one-object.bin
+```
+
+`status` reads the store's object count and bytes from `mf.db`, so it answers even before mf can
+reach the store; `download` is the check that the store really has them. A clone with `git lfs`
+works once mf serves with that config, as it did before the restore.
 
 ## 5. Put it back in service
 

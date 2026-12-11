@@ -9,6 +9,12 @@
 # files never change, so they go to MF_BACKUP_DEST/packages/ with one
 # incremental rsync instead of a copy in every tarball. A deleted version stays
 # there. Without MF_BACKUP_DEST they live only in MF_ROOT.
+#
+# LFS (mf-1l2.5): neither MF_ROOT/lfs/cache (a size-capped cache that refills on
+# demand) nor the LFS objects themselves are here: their canonical copies are in
+# the store [lfs.s3] names, its own bucket and key. What a restore needs is which
+# repo holds which oid, and that is in mf.db, which goes below. So list what is
+# taken, as here; never sweep MF_ROOT in.
 set -eu
 umask 077
 ROOT=${MF_ROOT:-$HOME/.microforge}
@@ -37,6 +43,8 @@ done
 for f in users.toml mf.toml ci.toml audit.jsonl; do
   [ -e "$ROOT/$f" ] && cp "$ROOT/$f" "$tmp/$name/"
 done
+# mf.db carries the LFS records (which repo holds which oid), so a restore can
+# serve an object whose bytes the LFS store still holds (mf-1l2.5).
 # The server's database (tokens, mf-chb.1): a consistent copy, made by mf while it runs. MF is
 # the mf binary (mf serve sets it for its own backups).
 if [ -e "$ROOT/mf.db" ]; then

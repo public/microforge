@@ -123,6 +123,27 @@ enum LfsCmd {
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
+    /// The cache's size against its cap, the store's object count and bytes, and the last GC pass.
+    Status {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Write one object a repo holds to a file, from the cache or the store (a restore check).
+    Download {
+        /// The repo that holds the object.
+        repo: String,
+        /// The object's oid (its sha256).
+        oid: String,
+        /// Where to write it.
+        #[arg(long, short)]
+        out: PathBuf,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -874,6 +895,30 @@ fn run(cli: Cli) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("{}", report.text());
+            }
+        }
+        Cmd::Lfs { cmd: LfsCmd::Status { root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let st = lfs::status_pass(&root)?.context("mf.toml has no [lfs]")?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                print!("{}", st.text());
+            }
+        }
+        Cmd::Lfs { cmd: LfsCmd::Download { repo, oid, out, root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let size = lfs::download_to(&root, repo, oid, out)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "repo": repo, "oid": oid, "size": size, "out": out }))?);
+            } else {
+                println!("{oid}: {size} bytes in {}", out.display());
             }
         }
         Cmd::Config { cmd: ConfigCmd::Example { kind } } => {

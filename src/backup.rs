@@ -469,4 +469,54 @@ mod tests {
         run_once(&root, &c).unwrap();
         assert_eq!(objects.lock().unwrap()["mf/packages/proj/builds/v2/mf"], b"v2 again");
     }
+
+    /// A stand-in mf for deploy/backup.sh: `db snapshot --root ROOT DEST` is a copy of mf.db, and
+    /// the hooks a restore installs are not used (these tests never push).
+    fn stand_in_mf_exe(d: &Path) -> PathBuf {
+        let p = d.join("stand-in-mf");
+        std::fs::write(&p, "#!/bin/sh\n# db snapshot --root ROOT DEST: what mf db snapshot writes\n[ \"$1\" = db ] && cp \"$4/mf.db\" \"$5\"\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_backup_takes_mf_db_with_its_lfs_records_and_not_the_lfs_store_or_cache() {
+        // mf-1l2.5: the LFS store is canonical and the cache is a cache, so a tarball holds
+        // neither; what it must hold is mf.db's record of which repo holds which oid. backup.sh
+        // names its items, so a later change must not sweep MF_ROOT/lfs in.
+        let f = crate::testfx::fx();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let oid = "ab".repeat(32);
+        crate::store::lfs_record(&c, "r", &oid, 42, "2026-12-01T00:00:00Z").unwrap();
+        drop(c);
+        // Files where the store's copy and the cache's would be, if a backup swept the root in.
+        let cache = f.forge.root.dir.join("lfs/cache").join(&oid[..2]).join(&oid[2..4]);
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join(&oid), b"a cached object, not a backup's").unwrap();
+        let bin = stand_in_mf_exe(f.d.path());
+        let backups = f.d.path().join("backups");
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+            .env("MF_ROOT", &f.forge.root.dir)
+            .env("MF", &bin)
+            .env("MF_BACKUP_DIR", &backups)
+            .env("MF_BACKUP_FORMAT", "gzip")
+            .env_remove("MF_BACKUP_DEST")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "backup.sh: {}", String::from_utf8_lossy(&out.stderr));
+        let tarball = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).expect("a tarball");
+        let names = String::from_utf8(Command::new("tar").arg("tzf").arg(&tarball).output().unwrap().stdout).unwrap();
+        assert!(names.lines().any(|n| n.ends_with("/repos/r.bundle")), "{names}");
+        assert!(names.lines().any(|n| n.ends_with("/mf.db")), "the LFS records go with mf.db: {names}");
+        assert!(!names.lines().any(|n| n.contains("/lfs")), "neither the store nor the cache is in it: {names}");
+        // And the record really is in the mf.db the tarball holds.
+        let untarred = f.d.path().join("untarred");
+        std::fs::create_dir_all(&untarred).unwrap();
+        assert!(Command::new("tar").arg("xzf").arg(&tarball).arg("-C").arg(&untarred).status().unwrap().success());
+        let dir = std::fs::read_dir(&untarred).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).expect("the backup's directory");
+        let c = crate::store::open(&dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "r", &oid).unwrap(), Some(42), "the oid's record is in the tarball's mf.db");
+    }
 }

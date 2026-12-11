@@ -168,6 +168,10 @@ pub fn open(root: &Path) -> Result<Connection> {
     // found a ref reaching the object (mf-1l2.6), so the grace runs from its upload until then.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_objects (repo TEXT NOT NULL, oid TEXT NOT NULL, size INTEGER NOT NULL, added TEXT NOT NULL, seen TEXT, PRIMARY KEY (repo, oid))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "lfs_objects", "seen", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    // The last LFS GC pass (mf-1l2.5): when it ran and what it removed, which `mf lfs status`
+    // reports. One row, replaced by each pass: only the newest one is worth keeping, and a row
+    // already present when a restored mf.db arrives must be replaced, not fail its insert.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_gc (id INTEGER PRIMARY KEY CHECK (id = 1), at TEXT NOT NULL, objects INTEGER NOT NULL, chunks INTEGER NOT NULL, claims INTEGER NOT NULL, grace_days INTEGER NOT NULL)")).with_context(|| format!("setting up {}", path.display()))?;
     // Identities (mf-7b2.4): a principal (an actor: an agent's name or a person) as known to another
     // provider, e.g. ("dev1", "wicket", "spiffe://…/a/dev1"); and who last pushed each branch.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS identities (actor TEXT NOT NULL, provider TEXT NOT NULL, subject TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (actor, provider))")).with_context(|| format!("setting up {}", path.display()))?;
@@ -1319,6 +1323,35 @@ pub fn lfs_forget_if_unchanged(c: &Connection, oid: &str, want: &[(String, Strin
 pub fn lfs_forget_claim(c: &Connection, repo: &str, oid: &str) -> Result<()> {
     c.execute("DELETE FROM lfs_objects WHERE repo = ?1 AND oid = ?2", params![repo, oid])?;
     Ok(())
+}
+
+/// One LFS GC pass, as `mf lfs status` reports it (mf-1l2.5): when it ran, and how much it
+/// removed from the store and the repo records. A dry run removes nothing and is not recorded.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LfsGc {
+    pub at: String,
+    pub objects: u64,
+    pub chunks: u64,
+    pub claims: u64,
+    pub grace_days: u64,
+}
+
+/// Record the pass that just completed, replacing the one before it: a data root needs the newest.
+pub fn lfs_gc_record(c: &Connection, g: &LfsGc) -> Result<()> {
+    c.execute(
+        "INSERT INTO lfs_gc (id, at, objects, chunks, claims, grace_days) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET at = excluded.at, objects = excluded.objects, chunks = excluded.chunks, claims = excluded.claims, grace_days = excluded.grace_days",
+        params![g.at, g.objects as i64, g.chunks as i64, g.claims as i64, g.grace_days as i64],
+    )?;
+    Ok(())
+}
+
+/// The last LFS GC pass that ran here, or None when none has.
+pub fn lfs_gc_last(c: &Connection) -> Result<Option<LfsGc>> {
+    Ok(c.query_row("SELECT at, objects, chunks, claims, grace_days FROM lfs_gc WHERE id = 1", [], |r| {
+        Ok(LfsGc { at: r.get(0)?, objects: r.get::<_, i64>(1)? as u64, chunks: r.get::<_, i64>(2)? as u64, claims: r.get::<_, i64>(3)? as u64, grace_days: r.get::<_, i64>(4)? as u64 })
+    })
+    .optional()?)
 }
 
 

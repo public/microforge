@@ -451,6 +451,30 @@ impl Lfs {
         }
     }
 
+    /// What `mf lfs status` says (mf-1l2.5): the cache's size against its cap, the store's object
+    /// count and bytes, and the last GC pass. The store's totals are mf.db's records, not a listing
+    /// of the store, so this answers on a host whose store is unreachable, and for a restored root
+    /// before it serves anything.
+    pub fn status(&self) -> anyhow::Result<Status> {
+        let c = crate::store::open(&self.root)?;
+        // One object two repos hold is one row each and one object in the store: count its oid once.
+        let mut store: BTreeMap<String, u64> = BTreeMap::new();
+        for r in crate::store::lfs_objects(&c)? {
+            store.entry(r.oid).or_insert(r.size);
+        }
+        // A `.part` is a cache_put that crashed: make_room's count of the cache leaves it out, so
+        // the status does too, or it would say the cache is over its cap when it is not.
+        let mut cache = CacheUse { objects: 0, bytes: 0, cap: self.cache };
+        for (p, n, _) in self.cache_files()? {
+            if p.extension().is_some_and(|x| x == "part") {
+                continue;
+            }
+            cache.objects += 1;
+            cache.bytes += n;
+        }
+        Ok(Status { cache, store: StoreTotals { objects: store.len() as u64, bytes: store.values().sum() }, last_gc: crate::store::lfs_gc_last(&c)? })
+    }
+
     /// One GC pass at this machine's clock (mf-1l2.6).
     pub fn gc(&self, dry_run: bool) -> anyhow::Result<GcReport> {
         self.gc_at(chrono::Utc::now(), dry_run)
@@ -599,6 +623,21 @@ impl Lfs {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("removing {} from the cache", o.oid)),
             }
+        }
+        // What this pass removed is status's to report (mf-1l2.5), and only now is it known: a
+        // record changed while the pass judged it kept its object, so it was not removed. A dry
+        // run removed nothing and records nothing, leaving the last real pass as the one to show.
+        if !dry_run {
+            crate::store::lfs_gc_record(
+                &c,
+                &crate::store::LfsGc {
+                    at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    objects: report.objects.len() as u64,
+                    chunks: report.chunks.len() as u64,
+                    claims: report.claims.len() as u64,
+                    grace_days: self.cfg.gc_grace_days,
+                },
+            )?;
         }
         Ok(report)
     }
@@ -766,6 +805,80 @@ pub fn gc_pass(root: &crate::config::Root, dry_run: bool) -> anyhow::Result<Opti
     Ok(Some(lfs.gc(dry_run)?))
 }
 
+/// What `mf lfs status` says (mf-1l2.5): the cache against its cap, the store's totals from mf.db,
+/// and the last GC pass.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Status {
+    pub cache: CacheUse,
+    pub store: StoreTotals,
+    pub last_gc: Option<crate::store::LfsGc>,
+}
+
+/// The whole objects the cache holds and their bytes, and the cap it keeps them under.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct CacheUse {
+    pub objects: u64,
+    pub bytes: u64,
+    pub cap: u64,
+}
+
+/// What mf.db records the store holds: each object once, however many repos hold it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StoreTotals {
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+impl Status {
+    /// The human text `mf lfs status` prints: what a person reads at a glance, sizes in their unit.
+    pub fn text(&self) -> String {
+        let mut out = format!("cache: {} of {} in {} object(s)\n", size(self.cache.bytes), size(self.cache.cap), self.cache.objects);
+        out.push_str(&format!("store: {} object(s), {}\n", self.store.objects, size(self.store.bytes)));
+        match &self.last_gc {
+            None => out.push_str("last gc: never\n"),
+            Some(g) => out.push_str(&format!("last gc: {} (grace {} day(s)): removed {} object(s), {} chunk(s), {} stale claim(s)\n", g.at, g.grace_days, g.objects, g.chunks, g.claims)),
+        }
+        out
+    }
+}
+
+/// A byte count as a person reads it: the unit that leaves it under 1024, to one decimal.
+fn size(n: u64) -> String {
+    let mut v = n as f64;
+    for unit in ["bytes", "KiB", "MiB", "GiB", "TiB"] {
+        if unit == "TiB" || v < 1024.0 {
+            return if unit == "bytes" { format!("{n} bytes") } else { format!("{v:.1} {unit}") };
+        }
+        v /= 1024.0;
+    }
+    unreachable!("the units end with TiB")
+}
+
+/// `mf lfs status`: None when mf.toml has no [lfs], as for a GC pass.
+pub fn status_pass(root: &crate::config::Root) -> anyhow::Result<Option<Status>> {
+    if !root.config.exists() {
+        return Ok(None);
+    }
+    let Some(lfs) = Lfs::for_root(root).map_err(|e| anyhow::anyhow!("{e}"))? else { return Ok(None) };
+    Ok(Some(lfs.status()?))
+}
+
+/// `mf lfs download`: one object a repo holds, from the cache or rebuilt from the store, written to
+/// `out`; its size. A restored root checks its store this way (mf-1l2.5).
+pub fn download_to(root: &crate::config::Root, repo: &str, oid: &str, out: &Path) -> anyhow::Result<u64> {
+    let lfs = Lfs::for_root(root).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("mf.toml has no [lfs]"))?;
+    let (mut f, size) = lfs.download(repo, oid).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Written beside `out` and renamed, so a download that stops part way leaves no half object
+    // where a full one is expected.
+    if let Some(d) = out.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let part = out.with_extension("part");
+    std::io::copy(&mut f, &mut std::fs::File::create(&part)?)?;
+    std::fs::rename(&part, out)?;
+    Ok(size)
+}
+
 /// A time in mf.db. A bad one aborts the pass before anything is deleted: never guess that the
 /// grace has passed.
 fn parse_time(s: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
@@ -877,17 +990,42 @@ mod tests {
 
     /// An LFS store on the fixture's data root, its cache cap set to `cache` bytes.
     fn lfs(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3, cache: u64) -> Lfs {
+        let cfg = lfs_cfg(f, s3);
+        let mut l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        l.cache = cache;
+        l
+    }
+
+    /// The `[lfs]` this fixture's store would have in mf.toml: its cache cap from `cache_gb`.
+    fn lfs_cfg(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3) -> LfsConfig {
         let secret = f.d.path().join("lfs.secret");
         std::fs::write(&secret, "s").unwrap();
-        let cfg = LfsConfig {
+        LfsConfig {
             cache_gb: 1,
             max_object_mb: 8,
             gc_grace_days: 14,
             s3: S3Config { endpoint: s3.url.clone(), bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
-        };
-        let mut l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
-        l.cache = cache;
-        l
+        }
+    }
+
+    /// mf.toml with `[lfs]`, for the code that reads it (`mf lfs status`, a maintenance pass).
+    fn write_config(f: &crate::testfx::Fx, cfg: &LfsConfig) {
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[lfs]\ncache_gb = {}\nmax_object_mb = {}\ngc_grace_days = {}\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"{}\"\nregion = \"{}\"\nprefix = \"{}\"\naccess_key_id = \"{}\"\nsecret_file = \"{}\"\n",
+                cfg.cache_gb,
+                cfg.max_object_mb,
+                cfg.gc_grace_days,
+                cfg.s3.endpoint,
+                cfg.s3.bucket,
+                cfg.s3.region,
+                cfg.s3.prefix,
+                cfg.s3.access_key_id,
+                cfg.s3.secret_file.display()
+            ),
+        )
+        .unwrap();
     }
 
     fn upload(l: &Lfs, repo: &str, body: &[u8]) -> String {
@@ -1240,12 +1378,7 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let secret = f.d.path().join("lfs.secret");
-        std::fs::write(&secret, "s").unwrap();
-        std::fs::write(
-            &f.forge.root.config,
-            format!("[maintenance]\nevery_hours = 24\nprune_days = 0\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\ngc_grace_days = 14\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"mf/\"\naccess_key_id = \"k\"\nsecret_file = \"{}\"\n", s3.url, secret.display()),
-        ).unwrap();
+        write_config(&f, &lfs_cfg(&f, &s3));
         let body = b"old and unreferenced\n".repeat(20);
         let oid = upload(&l, "r", &body);
         set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
@@ -1253,6 +1386,138 @@ mod tests {
         assert!(said.contains("lfs: removed 1 object(s)"), "{said}");
         assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid) && !l.cache_path(&oid).exists());
         assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn status_says_the_cache_against_its_cap_the_stores_totals_and_the_last_gc() {
+        // mf-1l2.5: what the cache holds against the cap it must stay under, what the store holds
+        // (one object once, from mf.db's records, not a listing), and the last GC pass's outcome.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_cfg(&f, &s3);
+        write_config(&f, &cfg);
+        let l = lfs(&f, &s3, 1 << 20);
+        let one = b"one object, held by one repo\n".repeat(50);
+        let shared = b"the object both repos hold\n".repeat(50);
+        let one_oid = upload(&l, "r", &one);
+        upload(&l, "r", &shared);
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        upload(&l, "other", &shared);
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        assert_eq!((st.store.objects, st.store.bytes), (2, (one.len() + shared.len()) as u64), "an object two repos hold is one object in the store: {}", st.text());
+        assert_eq!((st.cache.objects, st.cache.bytes, st.cache.cap), (2, (one.len() + shared.len()) as u64, cfg.cache_gb << 30), "{}", st.text());
+        assert_eq!(st.last_gc, None);
+        assert!(st.text().contains("last gc: never"), "{}", st.text());
+        // A `.part` is a cache_put that crashed; make_room leaves it out of the cap's count, so the
+        // status does too.
+        std::fs::write(l.cache_path(&one_oid).with_extension("part"), b"half an object").unwrap();
+        assert_eq!(status_pass(&f.forge.root).unwrap().unwrap().cache.bytes, (one.len() + shared.len()) as u64);
+        // The store's totals are mf.db's, so status answers with the store unreachable. (A port
+        // nothing listens on: a listing would fail rather than this quietly using the records.)
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = live.local_addr().unwrap().port();
+        drop(live);
+        let mut down = cfg.clone();
+        down.s3.endpoint = format!("http://127.0.0.1:{port}");
+        write_config(&f, &down);
+        assert_eq!(status_pass(&f.forge.root).unwrap().unwrap().store, st.store, "the store was not asked");
+        write_config(&f, &cfg);
+        // A dry run removes nothing and is not the last pass status reports.
+        assert!(l.gc_at(later(15), true).unwrap().dry_run);
+        assert_eq!(status_pass(&f.forge.root).unwrap().unwrap().last_gc, None);
+        // A real pass records when it ran and what it removed; the totals follow it.
+        let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.len(), 2, "{}", r.text());
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        let g = st.last_gc.clone().expect("the pass was recorded");
+        assert_eq!((g.objects, g.chunks, g.claims, g.grace_days), (2, 2, 0, cfg.gc_grace_days), "{}", st.text());
+        assert!(chrono::DateTime::parse_from_rfc3339(&g.at).unwrap() >= before, "when it ran: {}", g.at);
+        assert_eq!((st.store.objects, st.store.bytes, st.cache.objects, st.cache.bytes), (0, 0, 0, 0), "it removed what the pass recorded: {}", st.text());
+        assert!(st.text().contains("last gc: ") && st.text().contains("removed 2 object(s)"), "{}", st.text());
+    }
+
+    #[test]
+    fn the_lfs_download_command_writes_a_repos_object_from_an_empty_cache() {
+        // The check a restore makes (mf-1l2.5): the bytes come from the store, the cache refills,
+        // and a repo that does not hold the oid gets nothing.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"an object a restore check downloads\n".repeat(200);
+        let oid = upload(&l, "r", &body);
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        let out = f.d.path().join("got/one-object.bin");
+        let n = download_to(&f.forge.root, "r", &oid, &out).unwrap();
+        assert_eq!((n, sha(&std::fs::read(&out).unwrap())), (body.len() as u64, oid.clone()));
+        assert_eq!(sha(&std::fs::read(l.cache_path(&oid)).unwrap()), oid, "the cache refilled");
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        let elsewhere = f.d.path().join("got/not-mine.bin");
+        let e = download_to(&f.forge.root, "other", &oid, &elsewhere).unwrap_err();
+        assert!(format!("{e:#}").contains("holds no LFS object"), "{e:#}");
+        assert!(!elsewhere.exists(), "nothing written for an object the repo does not hold");
+    }
+
+    /// A stand-in mf for deploy/backup.sh and restore.sh: the tarball's mf.db is a copy here, and
+    /// the hooks a restore installs are not used (this test never pushes).
+    fn stand_in_mf_exe(f: &crate::testfx::Fx) -> PathBuf {
+        let p = f.d.path().join("stand-in/mf");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "#!/bin/sh\n# db snapshot --root ROOT DEST: what mf db snapshot writes\n[ \"$1\" = db ] && cp \"$4/mf.db\" \"$5\"\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn deploy_script(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy").join(name)
+    }
+
+    #[test]
+    fn a_restore_brings_back_a_repo_whose_lfs_objects_download_from_the_same_store() {
+        // mf-1l2.5's acceptance: the tarball carries the repo and mf.db's LFS records, not the
+        // objects (the store is canonical), and the restored root downloads them with an empty
+        // cache from the same bucket.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_cfg(&f, &s3);
+        write_config(&f, &cfg);
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"the object a restored repo needs\n".repeat(500);
+        let oid = upload(&l, "r", &body);
+        let commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &commit);
+        let bin = stand_in_mf_exe(&f);
+        let backups = f.d.path().join("backups");
+        let out = std::process::Command::new("sh")
+            .arg(deploy_script("backup.sh"))
+            .env("MF_ROOT", &f.forge.root.dir)
+            .env("MF", &bin)
+            .env("MF_BACKUP_DIR", &backups)
+            .env("MF_BACKUP_FORMAT", "gzip")
+            .env_remove("MF_BACKUP_DEST")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "backup.sh: {}", String::from_utf8_lossy(&out.stderr));
+        let tarball = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).expect("a tarball");
+        let names = String::from_utf8(std::process::Command::new("tar").arg("tzf").arg(&tarball).output().unwrap().stdout).unwrap();
+        assert!(names.lines().any(|n| n.ends_with("/mf.db")), "the LFS records are in it with mf.db: {names}");
+        assert!(names.lines().any(|n| n.ends_with("/repos/r.bundle")), "{names}");
+        assert!(!names.lines().any(|n| n.contains("/lfs")), "neither an object nor the cache is in it: {names}");
+        let restored = f.d.path().join("restored");
+        let out = std::process::Command::new("sh").arg(deploy_script("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", &bin).output().unwrap();
+        assert!(out.status.success(), "restore.sh: {}", String::from_utf8_lossy(&out.stderr));
+        let l2 = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), restored.clone());
+        assert!(!l2.cache_path(&oid).exists(), "the restored root's cache is empty");
+        let (mut file, size) = l2.download("r", &oid).unwrap();
+        let mut got = vec![];
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!((size, sha(&got)), (body.len() as u64, oid.clone()), "from the store, checked against its oid");
+        assert_eq!(sha(&std::fs::read(l2.cache_path(&oid)).unwrap()), oid, "the cache refilled from the store");
+        // And the restored repo still holds the pointer at main, so a clone gets the repo too.
+        let head = std::process::Command::new("git").arg("--git-dir").arg(restored.join("repos/r.git")).args(["rev-parse", "refs/heads/main"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), commit);
     }
 
     #[test]

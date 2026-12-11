@@ -150,6 +150,18 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// The message a person reads: the reason without mf's own error kind around it, for a command's
+/// line or a log.
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::BadRequest(m) | Error::Forbidden(m) | Error::NotFound(m) | Error::TooLarge(m) | Error::TooMany(m) => f.write_str(m),
+            Error::Refused(v) => f.write_str(v.get("error").and_then(Value::as_str).unwrap_or("refused")),
+            Error::Internal(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The Beads issue an agent branch works on: `agent/<issue>-<slug>`, where an

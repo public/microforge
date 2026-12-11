@@ -429,7 +429,8 @@ review notes, Beads' `refs/dolt`), plus a consistent copy of `mf.db` (tokens; `m
 snapshot`, so `MF` must name the mf binary, which mf serve sets for its own backups), `mf.toml`
 and the CI logs. With `MF_BACKUP_DEST=user@host:dir` it also rsyncs each one off the
 box, and packages (whose files never change) to `MF_BACKUP_DEST/packages/`
-incrementally rather than in every tarball. `deploy/mf-backup.timer` runs it
+incrementally rather than in every tarball. LFS objects are not in a tarball either: the LFS
+store is canonical and its cache refills on demand (Git LFS below). `deploy/mf-backup.timer` runs it
 nightly; `deploy/restore.sh <tarball> <new-root> [<packages-dir>]` rebuilds a
 data root you can point `mf serve` at. The tarball is zstd where it's installed, else gzip;
 restore.sh takes either.
@@ -484,6 +485,12 @@ stays), then the cache copy. A pass that stops between steps leaves only a manif
 nothing names: kept or removed later, never an object a ref needs. mf serve runs the
 same pass with its `[maintenance]` schedule, beside git gc; without `[maintenance]` run it from
 a timer.
+`mf lfs status` shows the cache's size against its cap, the store's object count and bytes (from
+`mf.db`, so it asks the store nothing), and what the last GC pass removed. `mf lfs download
+<repo> <oid> -o FILE` writes one object out, which checks that the store still has it. LFS
+objects are not in a backup tarball: the store is canonical, the cache refills on demand, and a
+backup carries `mf.db`'s record of which repo holds which oid (deploy/RESTORE.md says how a
+restore brings them back).
 
 A review shows a changed LFS file as what it is (mf-1l2.4): "LFS object", the old and new size
 and short oid, and a link that downloads the new object (the page's session cookie reads it as a
