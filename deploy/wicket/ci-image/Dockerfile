@@ -52,7 +52,11 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates git git-lfs curl jq python3 iproute2 procps make pkg-config \
  && rm -rf /var/lib/apt/lists/* \
- && git config --system core.hooksPath /dev/null && git config --system advice.detachedHead false
+ && git config --system core.hooksPath /dev/null && git config --system advice.detachedHead false \
+ # Debian's git-lfs registers its filter for every repo on install: undone, so git checks out
+ # pointers as plain files, as before git-lfs was here, and a test that wants LFS sets it up in
+ # its own repo (git lfs install --local, with its own hooks).
+ && git lfs uninstall --system && ! git config --system --get-regexp '^filter\.lfs\.'
 # Node and npm (wicket's web tests), as the Node image has them.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm

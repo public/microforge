@@ -5133,6 +5133,10 @@ fn lfs_objects_push_and_clone_through_mf_with_the_store_canonical() {
     };
     let work = tmp.path().join("work");
     ok(&Command::new("git").args(["-c", &format!("credential.helper={helper}"), "clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    // Its own hooks: CI's image sets core.hooksPath to /dev/null for every repo, where git-lfs
+    // can't install its pre-push hook (3.3.0 fails trying), and without that hook a push sends
+    // no objects.
+    ok(&lgit(&work, &helper, &["config", "--local", "core.hooksPath", ".git/hooks"]));
     ok(&lgit(&work, &helper, &["lfs", "install", "--local"]));
     ok(&lgit(&work, &helper, &["lfs", "track", "big.bin"]));
     let body = b"microforge lfs test\n".repeat(5000);
@@ -5166,6 +5170,7 @@ fn lfs_objects_push_and_clone_through_mf_with_the_store_canonical() {
     let ro_helper = format!("{MF} git-credential --token-file {}", ro_file.display());
     let back = tmp.path().join("back");
     ok(&Command::new("git").args(["-c", &format!("credential.helper={ro_helper}"), "clone", "-q", &remote]).arg(&back).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&lgit(&back, &ro_helper, &["config", "--local", "core.hooksPath", ".git/hooks"]));
     ok(&lgit(&back, &ro_helper, &["lfs", "install", "--local"]));
     ok(&lgit(&back, &ro_helper, &["checkout", "-q", "agent/mf-1-lfs"]));
     assert_eq!(std::fs::read(back.join("big.bin")).unwrap(), body, "the clone got every byte, through mf, from the store");
