@@ -16,8 +16,10 @@
 use crate::config::Principal;
 use crate::forge::{Error, Forge};
 use crate::s3::{Client, S3Config};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -33,8 +35,15 @@ pub struct LfsConfig {
     pub cache_gb: u64,
     /// The largest one object may be, in MiB.
     pub max_object_mb: u64,
+    /// How long an unreferenced object stays before a GC pass removes it (mf-1l2.6).
+    #[serde(default = "default_gc_grace_days")]
+    pub gc_grace_days: u64,
     /// Where the canonical copies live, under its own key (never the backups').
     pub s3: S3Config,
+}
+
+fn default_gc_grace_days() -> u64 {
+    14
 }
 
 impl LfsConfig {
@@ -84,9 +93,14 @@ impl Lfs {
     /// Read (and the S3 client built) on each LFS request rather than kept for the process: a
     /// config change takes effect without a restart, and only LFS requests pay for it.
     pub fn for_forge(forge: &Forge) -> Result<Option<Lfs>, Error> {
-        let Some(cfg) = LfsConfig::load(&forge.root).map_err(Error::Internal)? else { return Ok(None) };
+        Self::for_root(&forge.root)
+    }
+
+    /// The same, for a command or a maintenance pass that has only the data root (mf-1l2.6).
+    pub fn for_root(root: &crate::config::Root) -> Result<Option<Lfs>, Error> {
+        let Some(cfg) = LfsConfig::load(root).map_err(Error::Internal)? else { return Ok(None) };
         let s3 = Client::new(cfg.s3.clone()).map_err(Error::Internal)?;
-        Ok(Some(Lfs::new(cfg, s3, forge.root.dir.clone())))
+        Ok(Some(Lfs::new(cfg, s3, root.dir.clone())))
     }
 
     pub fn new(cfg: LfsConfig, s3: Client, root: PathBuf) -> Lfs {
@@ -148,7 +162,11 @@ impl Lfs {
                     continue;
                 }
                 // The repo already holds it: nothing to send, and the href's size would be a guess.
+                // It's about to be pushed again, so it is seen now: a GC pass that has already
+                // judged it unreferenced finds its record changed and leaves it (mf-1l2.6).
                 if self.held(repo, oid)?.is_some() {
+                    let c = crate::store::open(&self.root).map_err(Error::Internal)?;
+                    crate::store::lfs_touch(&c, oid, &crate::forge::now()).map_err(Error::Internal)?;
                     out.push(json!({ "oid": oid, "size": size }));
                     continue;
                 }
@@ -224,49 +242,66 @@ impl Lfs {
         }
         tmp.as_file().sync_all()?;
         // Already held here: the store has it, so a second upload of the same bytes sends nothing.
-        if self.held(repo, oid)?.is_none() {
-            self.put_object(oid, got, tmp.path())?;
+        // The check, the store's writes and the record are under the GC lock: a pass must never
+        // delete a chunk that an upload is about to name in its manifest, or an object just as a
+        // second upload of it says it is held (mf-1l2.6).
+        crate::store::with_file_lock(&self.gc_lock(), || -> anyhow::Result<()> {
             let c = crate::store::open(&self.root)?;
-            crate::store::lfs_record(&c, repo, oid, got, &crate::forge::now())?;
-        }
+            if crate::store::lfs_held(&c, repo, oid)?.is_none() {
+                self.put_object(oid, got, tmp.path())?;
+                crate::store::lfs_record(&c, repo, oid, got, &crate::forge::now())?;
+            } else {
+                // Held already: uploaded again because a push is coming, so it is seen now.
+                crate::store::lfs_touch(&c, oid, &crate::forge::now())?;
+            }
+            Ok(())
+        })
+        .map_err(Error::Internal)?;
         self.cache_put(oid, tmp.path())?;
         Ok(())
     }
 
     /// Put an object in the store: its chunk(s), then the manifest that names them, last, so a
     /// manifest in the store never lists a chunk that isn't there yet.
-    fn put_object(&self, oid: &str, size: u64, plain: &Path) -> Result<(), Error> {
+    fn put_object(&self, oid: &str, size: u64, plain: &Path) -> anyhow::Result<()> {
         let chunk = self.put_chunk(plain)?;
         let manifest = Manifest { oid: oid.to_string(), size, chunks: vec![chunk] };
         let mut f = self.tmp()?;
-        serde_json::to_writer(&mut f, &manifest).map_err(|e| Error::Internal(e.into()))?;
+        serde_json::to_writer(&mut f, &manifest)?;
         f.as_file().sync_all()?;
         self.s3
             .put_file(&self.s3.key(&format!("lfs/manifests/{oid}")), f.path())
-            .map_err(|e| Error::Internal(e.context(format!("putting the manifest of {oid} in the store"))))
+            .map_err(|e| e.context(format!("putting the manifest of {oid} in the store")))?;
+        Ok(())
     }
 
     /// One chunk: zstd-compressed when that makes it smaller, raw otherwise, under the sha256 of
     /// its plain bytes.
-    fn put_chunk(&self, plain: &Path) -> Result<Chunk, Error> {
+    fn put_chunk(&self, plain: &Path) -> anyhow::Result<Chunk> {
         let mut h = Sha256::new();
         let size = std::io::copy(&mut std::fs::File::open(plain)?, &mut h)?;
         let hash = hex::encode(h.finalize());
         let mut packed = self.tmp()?;
         {
             let mut src = std::fs::File::open(plain)?;
-            let mut enc = zstd::stream::write::Encoder::new(packed.as_file_mut(), 3).map_err(|e| Error::Internal(e.into()))?;
+            let mut enc = zstd::stream::write::Encoder::new(packed.as_file_mut(), 3)?;
             std::io::copy(&mut src, &mut enc)?;
-            enc.finish().map_err(|e| Error::Internal(e.into()))?;
+            enc.finish()?;
         }
         let packed_len = packed.as_file().metadata()?.len();
         let zstd = packed_len < size;
         let (path, stored) = if zstd { (packed.path().to_path_buf(), packed) } else { (plain.to_path_buf(), packed) };
         self.s3
             .put_file(&self.s3.key(&chunk_key(&hash)), &path)
-            .map_err(|e| Error::Internal(e.context(format!("putting chunk {hash} in the store"))))?;
+            .map_err(|e| e.context(format!("putting chunk {hash} in the store")))?;
         drop(stored);
         Ok(Chunk { hash, size, zstd })
+    }
+
+    /// The lock an upload and a GC pass share, so the pass never sees an upload's chunk without
+    /// the manifest that names it.
+    fn gc_lock(&self) -> PathBuf {
+        self.root.join("lfs/gc.lock")
     }
 
     /// The object, from the cache when it is there, otherwise rebuilt from the store (its
@@ -415,6 +450,351 @@ impl Lfs {
             let _ = f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
         }
     }
+
+    /// One GC pass at this machine's clock (mf-1l2.6).
+    pub fn gc(&self, dry_run: bool) -> anyhow::Result<GcReport> {
+        self.gc_at(chrono::Utc::now(), dry_run)
+    }
+
+    /// The pass itself, at `now` so a test can put the grace behind it without waiting. It holds
+    /// the same lock as an upload's store writes: a chunk is never deleted between an upload
+    /// putting it and the manifest that names it (the upload holds the lock across both).
+    pub fn gc_at(&self, now: chrono::DateTime<chrono::Utc>, dry_run: bool) -> anyhow::Result<GcReport> {
+        let now = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        crate::store::with_file_lock(&self.gc_lock(), || self.gc_locked(&now, dry_run))
+    }
+
+    fn gc_locked(&self, now: &str, dry_run: bool) -> anyhow::Result<GcReport> {
+        let now_at = parse_time(now)?;
+        let grace = chrono::Duration::days(self.cfg.gc_grace_days as i64);
+        let c = crate::store::open(&self.root)?;
+        let rows = crate::store::lfs_objects(&c)?;
+        let repos = self.repo_dirs()?;
+        let names: HashSet<String> = repos.iter().map(|(n, _)| n.clone()).collect();
+        let mut reachable: HashMap<String, HashSet<String>> = HashMap::new();
+        for (name, path) in &repos {
+            reachable.insert(name.clone(), self.pointers(path)?);
+        }
+        let mut by_oid: BTreeMap<String, Vec<crate::store::LfsObject>> = BTreeMap::new();
+        for r in rows {
+            by_oid.entry(r.oid.clone()).or_default().push(r);
+        }
+        // What each object's record said when the pass judged it: a batch or upload that finds it
+        // held marks it seen, outside this lock, as a push of it is coming (mf-1l2.6).
+        let judged: HashMap<String, Vec<(String, String, Option<String>)>> =
+            by_oid.iter().map(|(oid, rs)| (oid.clone(), rs.iter().map(|r| (r.repo.clone(), r.added.clone(), r.seen.clone())).collect())).collect();
+        let mut report = GcReport { dry_run, grace_days: self.cfg.gc_grace_days, objects: vec![], chunks: vec![], claims: vec![] };
+        for (oid, holders) in by_oid {
+            // A bad oid cannot name a cache path or a manifest: stop before any deletion, rather
+            // than guess at what is safe.
+            if !valid_oid(&oid) {
+                anyhow::bail!("mf.db has an LFS object with a bad oid {oid:?}");
+            }
+            let live: Vec<&crate::store::LfsObject> = holders.iter().filter(|r| names.contains(&r.repo)).collect();
+            let referenced = live.iter().any(|r| reachable.get(&r.repo).is_some_and(|s| s.contains(&oid)));
+            if referenced {
+                if !dry_run {
+                    crate::store::lfs_touch(&c, &oid, now)?;
+                }
+                // A repo that is gone drops its claim: the object stays for the live repo that
+                // still reaches it, and no missing repo can keep it alive forever.
+                for r in holders.iter().filter(|r| !names.contains(&r.repo)) {
+                    report.claims.push(GcClaim { repo: r.repo.clone(), oid: oid.clone(), why: "the repo no longer exists".into() });
+                    if !dry_run {
+                        crate::store::lfs_forget_claim(&c, &r.repo, &oid)?;
+                    }
+                }
+                continue;
+            }
+            // The grace runs from the later of its upload and the last pass that saw any ref
+            // reach it. A malformed time deletes nothing: it cannot prove the grace has passed.
+            // An object only a gone repo held keeps its row until the grace lets it go: then the
+            // row is the only record of when it was last seen, so it is dropped with the object.
+            let mut last: Option<chrono::DateTime<chrono::Utc>> = None;
+            for r in &holders {
+                let t = parse_time(&r.added)?;
+                let t = match &r.seen {
+                    Some(s) => t.max(parse_time(s)?),
+                    None => t,
+                };
+                last = Some(last.map_or(t, |x| x.max(t)));
+            }
+            let last = last.expect("an oid has at least one holder");
+            if now_at.signed_duration_since(last) < grace {
+                continue;
+            }
+            let held_by: Vec<String> = holders.iter().map(|r| r.repo.clone()).collect();
+            let why = if live.is_empty() {
+                format!("no repo that held it exists; last uploaded or referenced {}", last.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            } else {
+                let live_names: Vec<&str> = live.iter().map(|r| r.repo.as_str()).collect();
+                format!(
+                    "no ref of {} reaches it; last uploaded or referenced {}, grace {} day(s) passed",
+                    live_names.join(", "),
+                    last.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    self.cfg.gc_grace_days
+                )
+            };
+            report.objects.push(GcObject { oid: oid.clone(), size: holders[0].size, repos: held_by, why, cached: self.cache_path(&oid).exists() });
+        }
+        // Its record goes first, in one transaction with a last look at it: if a batch or upload
+        // marked it seen since it was judged (a push of it is on its way), it stays this pass.
+        // Once the record is gone a batch finds the object not held and has it uploaded again,
+        // and that upload waits for this lock. A crash after this leaves a manifest no record
+        // names: kept, never an object a ref needs and the store lost (mf-1l2.6).
+        #[cfg(test)]
+        tests::after_judging(&self.root);
+        if !dry_run {
+            let mut kept = vec![];
+            for o in report.objects.drain(..) {
+                let want = judged.get(&o.oid).cloned().unwrap_or_default();
+                if crate::store::lfs_forget_if_unchanged(&c, &o.oid, &want)? {
+                    kept.push(o);
+                }
+            }
+            report.objects = kept;
+        }
+        let doomed: BTreeSet<String> = report.objects.iter().map(|o| o.oid.clone()).collect();
+        // Manifests first. If this stops part way, no manifest can name a chunk that has gone;
+        // the chunks it named are simply unreferenced, and every pass removes those below.
+        if !dry_run {
+            for oid in &doomed {
+                self.s3.delete(&self.s3.key(&format!("lfs/manifests/{oid}"))).with_context(|| format!("deleting the manifest of {oid} from the store"))?;
+            }
+        }
+        let manifest_keys = self.s3.list(&self.s3.key("lfs/manifests/"))?;
+        let mut manifests = BTreeMap::new();
+        for key in manifest_keys {
+            manifests.insert(key.clone(), self.read_manifest(&key)?);
+        }
+        let mut named: HashMap<String, usize> = HashMap::new();
+        for (key, manifest) in &manifests {
+            let oid = key.rsplit('/').next().unwrap_or(key);
+            // A dry run leaves the doomed manifests in the store, so leave their chunks out of
+            // the count as if their deletes had happened.
+            if dry_run && doomed.contains(oid) {
+                continue;
+            }
+            for chunk in &manifest.chunks {
+                *named.entry(chunk.hash.clone()).or_default() += 1;
+            }
+        }
+        for key in self.s3.list(&self.s3.key("lfs/chunks/"))? {
+            let hash = key.rsplit('/').next().unwrap_or(&key).to_string();
+            if named.contains_key(&hash) {
+                continue;
+            }
+            report.chunks.push(GcChunk { hash: hash.clone(), why: "no remaining manifest names it".into() });
+            if !dry_run {
+                self.s3.delete(&key).with_context(|| format!("deleting chunk {hash} from the store"))?;
+            }
+        }
+        // The cache follows the store, and the claim goes only after the manifest is really gone.
+        for o in &report.objects {
+            if dry_run {
+                continue;
+            }
+            match std::fs::remove_file(self.cache_path(&o.oid)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("removing {} from the cache", o.oid)),
+            }
+        }
+        Ok(report)
+    }
+
+    /// The bare repos under this data root, in name order: the only ones that can still hold a
+    /// reference. A repo directory that is gone drops out, and its claims with it.
+    fn repo_dirs(&self) -> anyhow::Result<Vec<(String, PathBuf)>> {
+        let mut out = vec![];
+        let rd = match std::fs::read_dir(self.root.join("repos")) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(anyhow::Error::from(e)),
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")) else { continue };
+            if !name.starts_with('.') && p.is_dir() {
+                out.push((name.to_string(), p));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// The LFS oids any ref of `repo` reaches: every ref (`--all`, so branches, tags, refs/mf/*
+    /// and refs/notes/*), one rev-list of their objects, one batch-check for sizes, then only the
+    /// tiny blobs are read and parsed as pointers.
+    fn pointers(&self, repo: &Path) -> anyhow::Result<HashSet<String>> {
+        let out = std::process::Command::new("git").arg("--git-dir").arg(repo).args(["rev-list", "--objects", "--all"]).output().with_context(|| format!("listing the refs of {}", repo.display()))?;
+        if !out.status.success() {
+            anyhow::bail!("git rev-list --objects --all in {}: {}", repo.display(), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let mut ids = BTreeSet::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let id = line.split_once(' ').map(|(id, _)| id).unwrap_or(line);
+            if !id.is_empty() {
+                ids.insert(id.to_string());
+            }
+        }
+        let mut found = HashSet::new();
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        let checked = git_with_input(repo, &["cat-file", "--batch-check"], &input)?;
+        let mut read = String::new();
+        for line in String::from_utf8_lossy(&checked).lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if let [oid, "blob", size] = f[..] {
+                if size.parse::<u64>().is_ok_and(|n| n < POINTER_MAX) {
+                    read.push_str(oid);
+                    read.push('\n');
+                }
+            }
+        }
+        if read.is_empty() {
+            return Ok(found);
+        }
+        let out = git_with_input(repo, &["cat-file", "--batch"], &read)?;
+        let mut r = std::io::BufReader::new(&out[..]);
+        for oid in read.lines() {
+            let mut head = String::new();
+            use std::io::BufRead;
+            r.read_line(&mut head)?;
+            let f: Vec<&str> = head.split_whitespace().collect();
+            let [got, "blob", size] = f[..] else { continue };
+            if got != oid {
+                anyhow::bail!("git cat-file answered for {got}, not {oid}");
+            }
+            let n: usize = size.parse()?;
+            let mut body = vec![0u8; n + 1]; // and the newline after a batch object
+            r.read_exact(&mut body)?;
+            body.truncate(n);
+            if let Some(p) = parse_pointer(&body) {
+                found.insert(p.oid);
+            }
+        }
+        Ok(found)
+    }
+
+    fn read_manifest(&self, key: &str) -> anyhow::Result<Manifest> {
+        let tmp = self.tmp()?;
+        self.s3.get_file(key, tmp.path()).with_context(|| format!("reading {key} from the store"))?;
+        serde_json::from_reader(std::fs::File::open(tmp.path())?).with_context(|| format!("parsing {key} from the store"))
+    }
+}
+
+/// What one GC pass removed, or would remove with `--dry-run` (mf-1l2.6).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub grace_days: u64,
+    pub objects: Vec<GcObject>,
+    pub chunks: Vec<GcChunk>,
+    pub claims: Vec<GcClaim>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GcObject {
+    pub oid: String,
+    pub size: u64,
+    pub repos: Vec<String>,
+    pub why: String,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GcChunk {
+    pub hash: String,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GcClaim {
+    pub repo: String,
+    pub oid: String,
+    pub why: String,
+}
+
+impl GcReport {
+    /// A short line for a log: what this pass did, or would do.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} {} object(s), {} chunk(s), {} stale claim(s), grace {} day(s)",
+            if self.dry_run { "would remove" } else { "removed" },
+            self.objects.len(),
+            self.chunks.len(),
+            self.claims.len(),
+            self.grace_days
+        )
+    }
+
+    /// What would go and why, one line each, for `mf lfs gc` and `--dry-run`.
+    pub fn text(&self) -> String {
+        let mut lines = vec![];
+        for c in &self.claims {
+            lines.push(format!("{} claim {} -> {} ({})", if self.dry_run { "would drop" } else { "dropped" }, c.repo, c.oid, c.why));
+        }
+        for o in &self.objects {
+            let cache = if o.cached { if self.dry_run { "; its cache copy would go" } else { "; its cache copy went" } } else { "" };
+            lines.push(format!("{} object {} ({} bytes; held by {}{}): {}", if self.dry_run { "would delete" } else { "deleted" }, o.oid, o.size, o.repos.join(", "), cache, o.why));
+        }
+        for ch in &self.chunks {
+            lines.push(format!("{} chunk {} ({})", if self.dry_run { "would delete" } else { "deleted" }, ch.hash, ch.why));
+        }
+        if lines.is_empty() {
+            format!("nothing to remove (grace {} day(s))", self.grace_days)
+        } else {
+            if self.dry_run {
+                lines.push(format!("dry run: nothing was deleted; {}", self.summary()));
+            }
+            lines.join("\n")
+        }
+    }
+}
+
+/// A GC pass for a command or mf serve's maintenance loop: None when mf.toml has no [lfs].
+pub fn gc_pass(root: &crate::config::Root, dry_run: bool) -> anyhow::Result<Option<GcReport>> {
+    // A data root without mf.toml (a maintenance run on a test root, or before setup) has no
+    // [lfs], just as it has no [backup]: that is not an error for a scheduled pass.
+    if !root.config.exists() {
+        return Ok(None);
+    }
+    let Some(lfs) = Lfs::for_root(root).map_err(|e| anyhow::anyhow!("{e:?}"))? else { return Ok(None) };
+    Ok(Some(lfs.gc(dry_run)?))
+}
+
+/// A time in mf.db. A bad one aborts the pass before anything is deleted: never guess that the
+/// grace has passed.
+fn parse_time(s: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    Ok(chrono::DateTime::parse_from_rfc3339(s)
+        .with_context(|| format!("parsing the time {s:?} in mf.db"))?
+        .with_timezone(&chrono::Utc))
+}
+
+/// Run git with many object ids on stdin, collecting its output (one batch process, not one per).
+fn git_with_input(repo: &Path, args: &[&str], input: &str) -> anyhow::Result<Vec<u8>> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("git {} in {}", args.join(" "), repo.display()))?;
+    let mut stdin = child.stdin.take().context("git's stdin")?;
+    let bytes = input.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
+    let out = child.wait_with_output()?;
+    let _ = writer.join();
+    if !out.status.success() {
+        anyhow::bail!("git {} in {}: {}", args.join(" "), repo.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
 }
 
 /// Copy `r` into `w`, hashing it into both the chunk's hash and the whole object's as it goes.
@@ -502,6 +882,7 @@ mod tests {
         let cfg = LfsConfig {
             cache_gb: 1,
             max_object_mb: 8,
+            gc_grace_days: 14,
             s3: S3Config { endpoint: s3.url.clone(), bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
         };
         let mut l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
@@ -513,6 +894,365 @@ mod tests {
         let oid = sha(body);
         l.upload(repo, &oid, body.len() as u64, &mut Cursor::new(body)).unwrap();
         oid
+    }
+
+    fn later(days: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + chrono::Duration::days(days)
+    }
+
+    fn pointer(body: &[u8]) -> Vec<u8> {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n", sha(body), body.len()).into_bytes()
+    }
+
+    /// A commit in the fixture's work tree adding `body`'s pointer over main, and its sha. It goes
+    /// into no repo until `put_ref` does, so a test can make its only ref a branch, a tag or refs/mf.
+    fn pointer_commit(f: &crate::testfx::Fx, body: &[u8]) -> String {
+        f.git(&["checkout", "-q", "-B", "ptrwork", "main"]);
+        std::fs::write(f.d.path().join("w/ptr.bin"), pointer(body)).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "a pointer"]);
+        f.git(&["rev-parse", "HEAD"])
+    }
+
+    fn put_ref(f: &crate::testfx::Fx, repo: &str, refname: &str, sha: &str) {
+        let bare = f.forge.repo(repo).unwrap();
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&bare).args(["fetch", "-q", "-f"]).arg(f.d.path().join("w")).arg(sha).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&bare).args(["update-ref", refname, sha]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    fn del_ref(f: &crate::testfx::Fx, repo: &str, refname: &str) {
+        let bare = f.forge.repo(repo).unwrap();
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&bare).args(["update-ref", "-d", refname]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    fn has_manifest(s3: &crate::testfx::FakeS3, oid: &str) -> bool {
+        s3.objects.lock().unwrap().contains_key(&format!("mf/lfs/manifests/{oid}"))
+    }
+
+    fn has_chunk(s3: &crate::testfx::FakeS3, hash: &str) -> bool {
+        s3.objects.lock().unwrap().contains_key(&format!("mf/{}", chunk_key(hash)))
+    }
+
+    fn set_added(f: &crate::testfx::Fx, oid: &str, at: &str) {
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE lfs_objects SET added = ?1 WHERE oid = ?2", rusqlite::params![at, oid]).unwrap();
+    }
+
+    /// Every manifest left in the store names chunks the store still has: the invariant a crash
+    /// between deleting a manifest and its chunks must not break.
+    fn every_manifest_names_chunks_that_are_there(s3: &crate::testfx::FakeS3) {
+        let o = s3.objects.lock().unwrap();
+        let mut seen = 0;
+        for (k, v) in o.iter().filter(|(k, _)| k.starts_with("mf/lfs/manifests/")) {
+            let m: Manifest = serde_json::from_slice(v).unwrap();
+            for c in &m.chunks {
+                assert!(o.contains_key(&format!("mf/{}", chunk_key(&c.hash))), "{k} names chunk {} but it is missing: {:?}", c.hash, o.keys().collect::<Vec<_>>());
+            }
+            seen += 1;
+        }
+        assert!(seen > 0, "the store still has a manifest to check: {:?}", o.keys().collect::<Vec<_>>());
+    }
+
+    /// Called by a GC pass once it has judged what goes, before it deletes anything (its tests).
+    type AfterJudging = Box<dyn Fn(&Path) + Send>;
+    static AFTER_JUDGING: std::sync::Mutex<Option<AfterJudging>> = std::sync::Mutex::new(None);
+
+    pub(super) fn after_judging(root: &Path) {
+        if let Some(f) = AFTER_JUDGING.lock().unwrap().as_ref() {
+            f(root);
+        }
+    }
+
+    fn writer() -> Principal {
+        Principal { read_only: false, agent: Some("dev".into()), ..read_only() }
+    }
+
+    #[test]
+    fn an_object_a_push_brings_back_while_a_pass_runs_is_kept() {
+        // A pass judges an object unreferenced past the grace; before it deletes it, a batch for
+        // a push that brings it back finds it held (so sends nothing). It must stay: the pushed
+        // pointer would otherwise name an object the store just lost (mf-1l2.6).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"brought back by a push\n".repeat(40);
+        let oid = upload(&l, "r", &body);
+        let mine = f.forge.root.dir.clone();
+        let (oid2, size) = (oid.clone(), body.len());
+        let l2 = lfs(&f, &s3, 1 << 20);
+        *AFTER_JUDGING.lock().unwrap() = Some(Box::new(move |root| {
+            if root == mine.as_path() {
+                let b = serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid2, "size": size }] });
+                let v = l2.batch(&writer(), "r", "http://mf", &b).unwrap();
+                assert!(v["objects"][0]["actions"].is_null(), "held: nothing to send: {v}");
+            }
+        }));
+        let r = l.gc_at(later(15), false);
+        *AFTER_JUDGING.lock().unwrap() = None;
+        let r = r.unwrap();
+        assert!(r.objects.is_empty(), "kept: {}", r.text());
+        assert!(has_manifest(&s3, &oid) && has_chunk(&s3, &oid), "still in the store");
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64), "still the repo's");
+        let (mut f2, n) = l.download("r", &oid).unwrap();
+        let mut got = vec![];
+        std::io::Read::read_to_end(&mut f2, &mut got).unwrap();
+        assert_eq!((got, n), (body.clone(), body.len() as u64));
+    }
+
+    #[test]
+    fn uploading_an_object_the_repo_holds_marks_it_seen() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"uploaded twice\n".to_vec();
+        let oid = upload(&l, "r", &body);
+        let seen = || crate::store::lfs_objects(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap().into_iter().find(|r| r.oid == oid).unwrap().seen;
+        assert_eq!(seen(), None);
+        upload(&l, "r", &body);
+        assert!(seen().is_some(), "a second upload means a push of it is coming");
+    }
+
+    #[test]
+    fn a_record_changed_since_it_was_judged_is_not_dropped() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let oid = upload(&l, "r", b"judged, then seen\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let judged: Vec<(String, String, Option<String>)> = crate::store::lfs_objects(&c).unwrap().into_iter().filter(|r| r.oid == oid).map(|r| (r.repo, r.added, r.seen)).collect();
+        crate::store::lfs_touch(&c, &oid, "2026-12-11T00:00:00Z").unwrap();
+        assert!(!crate::store::lfs_forget_if_unchanged(&c, &oid, &judged).unwrap(), "changed: kept");
+        let now: Vec<(String, String, Option<String>)> = crate::store::lfs_objects(&c).unwrap().into_iter().filter(|r| r.oid == oid).map(|r| (r.repo, r.added, r.seen)).collect();
+        assert!(crate::store::lfs_forget_if_unchanged(&c, &oid, &now).unwrap(), "unchanged: dropped");
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn an_unreferenced_object_past_the_grace_goes_completely() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"nobody refers to these bytes\n".repeat(50);
+        let oid = upload(&l, "r", &body);
+        assert!(l.cache_path(&oid).exists());
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [oid.as_str()], "{}", r.text());
+        assert!(!has_manifest(&s3, &oid), "the manifest went");
+        assert!(!has_chunk(&s3, &oid), "its only chunk went");
+        assert!(!l.cache_path(&oid).exists(), "the cache copy went");
+        assert_eq!(l.held("r", &oid).unwrap(), None, "the repo's record went");
+    }
+
+    #[test]
+    fn an_object_on_any_ref_stays() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kinds = ["refs/heads/live", "refs/tags/v1", "refs/mf/reviews/1", "refs/notes/ci"];
+        let oids: Vec<String> = kinds.iter().copied().map(|kind| {
+            let body = format!("on {kind}\n").into_bytes();
+            let oid = upload(&l, "r", &body);
+            let sha = pointer_commit(&f, &body);
+            put_ref(&f, "r", kind, &sha);
+            if kind != "refs/heads/live" {
+                // The commit is reachable only from the ref under test, not also a branch.
+                del_ref(&f, "r", "refs/heads/ptrwork");
+            }
+            oid
+        }).collect();
+        let at = later(15);
+        let r = l.gc_at(at, false).unwrap();
+        assert!(r.objects.is_empty(), "nothing goes while a ref reaches it: {}", r.text());
+        for oid in &oids {
+            assert!(has_manifest(&s3, oid), "{oid} stayed");
+            assert!(has_chunk(&s3, oid), "{oid}'s chunk stayed");
+            assert!(l.cache_path(oid).exists(), "{oid} stayed cached");
+            assert_eq!(l.held("r", oid).unwrap(), Some(format!("on {}\n", kinds[oids.iter().position(|x| x == oid).unwrap()]).len() as u64));
+        }
+        // Each pass that found a ref records it, so the grace runs from then.
+        let seen = crate::store::lfs_objects(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap();
+        assert!(seen.iter().all(|r| r.seen.as_deref() == Some(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true).as_str())), "{seen:?}");
+    }
+
+    #[test]
+    fn an_upload_within_the_grace_stays_though_unreferenced() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"too new to delete\n".repeat(20);
+        let oid = upload(&l, "r", &body);
+        let r = l.gc_at(chrono::Utc::now(), false).unwrap();
+        assert!(r.objects.is_empty() && r.chunks.is_empty(), "{}", r.text());
+        assert!(has_manifest(&s3, &oid) && has_chunk(&s3, &oid) && l.cache_path(&oid).exists());
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64));
+        // The same object, after its grace, does go: the upload time is what held it.
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.len(), 1, "{}", r.text());
+        assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid));
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn two_repos_keep_an_object_until_neither_references_it() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        let body = b"shared by two repos\n".repeat(30);
+        let oid = upload(&l, "r", &body);
+        upload(&l, "other", &body);
+        // Old enough that the grace would allow it, but one repo's ref is enough to keep it.
+        set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "other", "refs/heads/main", &sha);
+        let at = chrono::Utc::now();
+        assert!(l.gc_at(at, false).unwrap().objects.is_empty(), "other holds it, though r does not");
+        put_ref(&f, "r", "refs/heads/hold", &sha);
+        del_ref(&f, "other", "refs/heads/main");
+        assert!(l.gc_at(at + chrono::Duration::days(15), false).unwrap().objects.is_empty(), "r holds it, though other does not");
+        del_ref(&f, "r", "refs/heads/hold");
+        let r = l.gc_at(at + chrono::Duration::days(30), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [oid.as_str()], "{}", r.text());
+        assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid));
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+        assert_eq!(l.held("other", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn a_deleted_repo_drops_its_claim() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        let body = b"claimed by a repo that goes\n".repeat(20);
+        let oid = upload(&l, "r", &body);
+        upload(&l, "other", &body);
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        std::fs::remove_dir_all(f.forge.root.repo_path("other").unwrap()).unwrap();
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.claims.iter().map(|c| (c.repo.as_str(), c.oid.as_str())).collect::<Vec<_>>(), [("other", oid.as_str())], "{}", r.text());
+        assert!(r.objects.is_empty(), "r still references it");
+        let rows = crate::store::lfs_objects(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.repo.as_str(), r.oid.as_str())).collect::<Vec<_>>(), [("r", oid.as_str())], "the missing repo's claim went");
+    }
+
+    #[test]
+    fn a_chunk_shared_by_two_manifests_stays_when_one_goes() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = b"the object that stays\n".repeat(30);
+        let kept_oid = upload(&l, "r", &kept);
+        let commit = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &commit);
+        // A second manifest naming the first object's chunk, as FastCDC's later shared chunks will.
+        let gone_oid = sha(b"the object that goes");
+        let m: Manifest = serde_json::from_slice(&s3.objects.lock().unwrap()[&format!("mf/lfs/manifests/{kept_oid}")]).unwrap();
+        let other = Manifest { oid: gone_oid.clone(), size: m.size, chunks: m.chunks.clone() };
+        s3.objects.lock().unwrap().insert(format!("mf/lfs/manifests/{gone_oid}"), serde_json::to_vec(&other).unwrap());
+        set_added(&f, &gone_oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
+        crate::store::lfs_record(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &gone_oid, m.size, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339()).unwrap();
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", r.text());
+        assert!(!has_manifest(&s3, &gone_oid), "the unreferenced manifest went");
+        assert!(has_manifest(&s3, &kept_oid), "the referenced one stayed");
+        assert!(has_chunk(&s3, &kept_oid), "the chunk both named stayed for the one that remains");
+        assert!(r.chunks.is_empty(), "no chunk left alone: {}", r.text());
+        assert_eq!(l.held("r", &kept_oid).unwrap(), Some(kept.len() as u64));
+        assert_eq!(l.held("r", &gone_oid).unwrap(), None);
+    }
+
+    #[test]
+    fn a_dry_run_lists_what_the_real_pass_deletes_and_deletes_nothing() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = b"still on a branch\n".repeat(20);
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = b"nothing reaches this\n".repeat(20);
+        let gone_oid = upload(&l, "r", &gone);
+        let at = later(15);
+        let would = l.gc_at(at, true).unwrap();
+        assert_eq!(would.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", would.text());
+        assert_eq!(would.chunks.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", would.text());
+        assert!(would.text().contains("would delete object") && would.text().contains("nothing was deleted"), "{}", would.text());
+        // Nothing moved: manifest, chunk, cache and the claim are all still there.
+        assert!(has_manifest(&s3, &gone_oid) && has_chunk(&s3, &gone_oid) && l.cache_path(&gone_oid).exists());
+        assert_eq!(l.held("r", &gone_oid).unwrap(), Some(gone.len() as u64));
+        let did = l.gc_at(at, false).unwrap();
+        assert_eq!(would.objects, did.objects, "the dry run listed the same objects");
+        assert_eq!(would.chunks, did.chunks, "and the same chunks");
+        assert!(!has_manifest(&s3, &gone_oid) && !has_chunk(&s3, &gone_oid) && !l.cache_path(&gone_oid).exists());
+        assert_eq!(l.held("r", &gone_oid).unwrap(), None);
+        assert!(has_manifest(&s3, &kept_oid) && has_chunk(&s3, &kept_oid) && l.cache_path(&kept_oid).exists());
+        assert_eq!(l.held("r", &kept_oid).unwrap(), Some(kept.len() as u64));
+    }
+
+    #[test]
+    fn a_crash_between_the_manifest_and_its_chunks_leaves_no_manifest_naming_a_missing_chunk() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = b"the object that stays\n".repeat(20);
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = b"the object whose chunks cannot go\n".repeat(20);
+        let gone_oid = upload(&l, "r", &gone);
+        let at = later(15);
+        *s3.fail_delete.lock().unwrap() = Some("mf/lfs/chunks/".into());
+        let e = l.gc_at(at, false).unwrap_err();
+        assert!(format!("{e:#}").contains("deleting chunk"), "{e:#}");
+        assert!(!has_manifest(&s3, &gone_oid), "its manifest went first");
+        assert!(has_chunk(&s3, &gone_oid), "its chunk is an orphan, not a missing chunk");
+        every_manifest_names_chunks_that_are_there(&s3);
+        // The next pass removes what the crash left, and still keeps the referenced object whole.
+        *s3.fail_delete.lock().unwrap() = None;
+        l.gc_at(at, false).unwrap();
+        assert!(!has_chunk(&s3, &gone_oid), "the orphan chunk went");
+        every_manifest_names_chunks_that_are_there(&s3);
+        assert!(has_manifest(&s3, &kept_oid) && has_chunk(&s3, &kept_oid));
+        assert_eq!(l.held("r", &kept_oid).unwrap(), Some(kept.len() as u64));
+        assert_eq!(l.held("r", &gone_oid).unwrap(), None);
+    }
+
+    #[test]
+    fn the_lfs_gc_command_takes_a_dry_run_and_a_root() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from(["mf", "lfs", "gc", "--dry-run", "--root", "/data"]).unwrap();
+        match cli.cmd {
+            crate::Cmd::Lfs { cmd: crate::LfsCmd::Gc { dry_run, root, .. } } => {
+                assert!(dry_run);
+                assert_eq!(root.as_deref(), Some(std::path::Path::new("/data")));
+            }
+            _ => panic!("mf lfs gc is a command"),
+        }
+    }
+
+    #[test]
+    fn the_maintenance_pass_runs_lfs_gc_too() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let secret = f.d.path().join("lfs.secret");
+        std::fs::write(&secret, "s").unwrap();
+        std::fs::write(
+            &f.forge.root.config,
+            format!("[maintenance]\nevery_hours = 24\nprune_days = 0\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\ngc_grace_days = 14\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"mf/\"\naccess_key_id = \"k\"\nsecret_file = \"{}\"\n", s3.url, secret.display()),
+        ).unwrap();
+        let body = b"old and unreferenced\n".repeat(20);
+        let oid = upload(&l, "r", &body);
+        set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
+        let said = crate::maintenance::run_once(&f.forge.root, &crate::maintenance::MaintenanceConfig { every_hours: 24, prune_days: 0 }).unwrap();
+        assert!(said.contains("lfs: removed 1 object(s)"), "{said}");
+        assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid) && !l.cache_path(&oid).exists());
+        assert_eq!(l.held("r", &oid).unwrap(), None);
     }
 
     #[test]

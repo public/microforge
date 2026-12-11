@@ -112,6 +112,20 @@ enum BackupCmd {
 }
 
 #[derive(Subcommand)]
+enum LfsCmd {
+    /// Remove LFS objects no ref reaches after [lfs] gc_grace_days; with --dry-run, list them.
+    Gc {
+        /// List what would go and why; delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ConfigCmd {
     /// Print a complete mf.toml to start from: `host` (CI in bubblewrap on this machine)
     /// or `box` (mf in a wicket box, CI in child boxes).
@@ -159,6 +173,11 @@ enum Cmd {
     Backup {
         #[command(subcommand)]
         cmd: BackupCmd,
+    },
+    /// Git LFS: remove objects no ref reaches, after [lfs] gc_grace_days.
+    Lfs {
+        #[command(subcommand)]
+        cmd: LfsCmd,
     },
     /// The server's own database (mf.db: tokens), on the server's machine (mf-chb.1).
     Db {
@@ -844,6 +863,18 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
             print!("{}", backup::list(&b)?);
+        }
+        Cmd::Lfs { cmd: LfsCmd::Gc { dry_run, root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let report = lfs::gc_pass(&root, *dry_run)?.context("mf.toml has no [lfs]")?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.text());
+            }
         }
         Cmd::Config { cmd: ConfigCmd::Example { kind } } => {
             print!(

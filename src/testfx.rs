@@ -30,12 +30,14 @@ pub fn fx() -> Fx {
 
 /// A fake S3 store (path style) for tests of what mf puts in one: list, get, put and delete,
 /// signatures unchecked. `puts` counts what was sent there, and with `fail_puts` a PUT fails as
-/// a store that is down or refuses would.
+/// a store that is down or refuses would. `fail_delete` is a key prefix whose DELETEs fail, for
+/// a pass that crashes between its steps (mf-1l2.6).
 pub struct FakeS3 {
     pub url: String,
     pub objects: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
     pub puts: Arc<AtomicUsize>,
     pub fail_puts: Arc<AtomicBool>,
+    pub fail_delete: Arc<Mutex<Option<String>>>,
 }
 
 pub fn fake_s3() -> FakeS3 {
@@ -44,7 +46,8 @@ pub fn fake_s3() -> FakeS3 {
     let objects: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>> = Arc::default();
     let puts = Arc::new(AtomicUsize::new(0));
     let fail_puts = Arc::new(AtomicBool::new(false));
-    let (o, n, fail) = (objects.clone(), puts.clone(), fail_puts.clone());
+    let fail_delete: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let (o, n, fail, fail_del) = (objects.clone(), puts.clone(), fail_puts.clone(), fail_delete.clone());
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
             let url = req.url().to_string();
@@ -73,8 +76,13 @@ pub fn fake_s3() -> FakeS3 {
                     }
                 }
                 tiny_http::Method::Delete => {
-                    m.remove(&key);
-                    tiny_http::Response::from_string("").with_status_code(204)
+                    let blocked = fail_del.lock().unwrap().clone().is_some_and(|p| key.starts_with(&p));
+                    if blocked {
+                        tiny_http::Response::from_string("the store refused the delete").with_status_code(500)
+                    } else {
+                        m.remove(&key);
+                        tiny_http::Response::from_string("").with_status_code(204)
+                    }
                 }
                 _ => tiny_http::Response::from_string("").with_status_code(400),
             };
@@ -82,7 +90,7 @@ pub fn fake_s3() -> FakeS3 {
             let _ = req.respond(resp);
         }
     });
-    FakeS3 { url, objects, puts, fail_puts }
+    FakeS3 { url, objects, puts, fail_puts, fail_delete }
 }
 
 impl Fx {

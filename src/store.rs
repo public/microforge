@@ -164,8 +164,10 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // The LFS objects each repo holds (mf-1l2.1): the store has them all, its own copies are
-    // canonical, and a repo serves only the oids recorded for it.
-    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_objects (repo TEXT NOT NULL, oid TEXT NOT NULL, size INTEGER NOT NULL, added TEXT NOT NULL, PRIMARY KEY (repo, oid))")).with_context(|| format!("setting up {}", path.display()))?;
+    // canonical, and a repo serves only the oids recorded for it. `seen` is when a GC pass last
+    // found a ref reaching the object (mf-1l2.6), so the grace runs from its upload until then.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_objects (repo TEXT NOT NULL, oid TEXT NOT NULL, size INTEGER NOT NULL, added TEXT NOT NULL, seen TEXT, PRIMARY KEY (repo, oid))")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "lfs_objects", "seen", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     // Identities (mf-7b2.4): a principal (an actor: an agent's name or a person) as known to another
     // provider, e.g. ("dev1", "wicket", "spiffe://…/a/dev1"); and who last pushed each branch.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS identities (actor TEXT NOT NULL, provider TEXT NOT NULL, subject TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (actor, provider))")).with_context(|| format!("setting up {}", path.display()))?;
@@ -1258,6 +1260,67 @@ pub fn lfs_held(c: &Connection, repo: &str, oid: &str) -> Result<Option<u64>> {
     let n: Option<i64> = c.query_row("SELECT size FROM lfs_objects WHERE repo = ?1 AND oid = ?2", params![repo, oid], |r| r.get(0)).optional()?;
     Ok(n.map(|n| n as u64))
 }
+
+/// One repo's claim on an LFS object, and when it was added and last seen referenced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LfsObject {
+    pub repo: String,
+    pub oid: String,
+    pub size: u64,
+    pub added: String,
+    pub seen: Option<String>,
+}
+
+/// Every repo's LFS claims, for a garbage collection pass (mf-1l2.6).
+pub fn lfs_objects(c: &Connection) -> Result<Vec<LfsObject>> {
+    let mut st = c.prepare("SELECT repo, oid, size, added, seen FROM lfs_objects ORDER BY oid, repo")?;
+    let rows = st.query_map([], |r| {
+        Ok(LfsObject { repo: r.get(0)?, oid: r.get(1)?, size: r.get::<_, i64>(2)? as u64, added: r.get(3)?, seen: r.get(4)? })
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Say an object was referenced in this pass: every repo's row for it moves together, so the
+/// grace starts from the last ref any of them reaches, not one repo's older upload.
+pub fn lfs_touch(c: &Connection, oid: &str, seen: &str) -> Result<()> {
+    c.execute("UPDATE lfs_objects SET seen = ?1 WHERE oid = ?2", params![seen, oid])?;
+    Ok(())
+}
+
+/// Drop every claim on `oid`, only if its records are still `want` (repo, added, seen), in one
+/// transaction: true when dropped. A garbage collection pass's last look before it deletes the
+/// object (mf-1l2.6): a batch or upload that marked it seen meanwhile keeps it.
+pub fn lfs_forget_if_unchanged(c: &Connection, oid: &str, want: &[(String, String, Option<String>)]) -> Result<bool> {
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let r = (|| -> Result<bool> {
+        let mut st = c.prepare("SELECT repo, added, seen FROM lfs_objects WHERE oid = ?1 ORDER BY repo")?;
+        let now: Vec<(String, String, Option<String>)> = st.query_map([oid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut want = want.to_vec();
+        want.sort();
+        if now != want {
+            return Ok(false);
+        }
+        c.execute("DELETE FROM lfs_objects WHERE oid = ?1", [oid])?;
+        Ok(true)
+    })();
+    match r {
+        Ok(v) => {
+            c.execute_batch("COMMIT")?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Drop one repo's claim (a repo that no longer exists, mf-1l2.6).
+pub fn lfs_forget_claim(c: &Connection, repo: &str, oid: &str) -> Result<()> {
+    c.execute("DELETE FROM lfs_objects WHERE repo = ?1 AND oid = ?2", params![repo, oid])?;
+    Ok(())
+}
+
 
 /// Record a token minted over the API for `user` at `now` (unix seconds), if they've minted fewer
 /// than `per_hour` in the hour before it; otherwise how many they have (mf-gah.4). Revoking a

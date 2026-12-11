@@ -454,6 +454,7 @@ With `[lfs]` in mf.toml, a repo can hold files tracked by Git LFS (mf-1l2.1), an
 [lfs]
 cache_gb = 20         # whole objects kept on the data root's volume; the least recently used go first
 max_object_mb = 500   # one object's cap
+gc_grace_days = 14    # how long an object no ref reaches stays before mf lfs gc removes it
 [lfs.s3]
 endpoint = "https://s3.us-west-004.backblazeb2.com"
 bucket = "microforge-lfs"
@@ -471,6 +472,16 @@ and keeps nothing on a mismatch, and rebuilds an object from the store when the 
 it, so the cache can be emptied at any time. Which repo holds which oid is in `mf.db`, and a repo
 serves only its own. A read-only token downloads LFS objects and never uploads them. Without
 `[lfs]`, LFS is off and the batch API says so.
+
+`mf lfs gc` removes an object whose manifest no ref of any repo holding it reaches, once
+`gc_grace_days` has passed since it was uploaded or a pass last saw a ref reach it; `--dry-run`
+lists what would go and why. Every repo's refs count (`refs/heads`, tags, `refs/mf/*` such as
+reviews and the queue, and `refs/notes/*`), and a repo that no longer exists drops its claims.
+The manifest goes first, then every chunk no remaining manifest names (so a chunk shared by
+another object stays), then the cache copy and the repo's record. A pass that stops between
+steps leaves only chunks no manifest names, and the next pass removes them. mf serve runs the
+same pass with its `[maintenance]` schedule, beside git gc; without `[maintenance]` run it from
+a timer.
 
 ## Not yet
 

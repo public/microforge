@@ -56,10 +56,23 @@ pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
             failed.push(format!("{name} ({})", String::from_utf8_lossy(&out.stderr).trim()));
         }
     }
+    // The same clock runs LFS's GC (mf-1l2.6): an unreferenced object past [lfs] gc_grace_days
+    // leaves the store and cache here, once per maintenance pass. Without [lfs] it does nothing.
+    let lfs = match crate::lfs::gc_pass(root, false) {
+        Ok(r) => r,
+        Err(e) => {
+            failed.push(format!("lfs gc ({e:#})"));
+            None
+        }
+    };
     if !failed.is_empty() {
         bail!("gc'd {}; failed: {}", done.join(", "), failed.join("; "));
     }
-    Ok(format!("gc'd {} repo(s), pruning objects unreachable since {prune}", done.len()))
+    let mut said = format!("gc'd {} repo(s), pruning objects unreachable since {prune}", done.len());
+    if let Some(r) = lfs {
+        said.push_str(&format!("; lfs: {}", r.summary()));
+    }
+    Ok(said)
 }
 
 /// mf serve's upkeep loop: ten minutes after start (out of a deploy's way), then every
