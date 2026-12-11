@@ -14,7 +14,9 @@ use std::time::Duration;
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// An object store: `[backup.s3]` or `[lfs.s3]` in mf.toml. Nothing has a default.
-#[derive(Debug, Clone, serde::Deserialize)]
+/// Its values are the cache key for this process's client (`Client::shared`), so it compares by
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3Config {
     /// `https://host[:port]` (or `http://` for a store on loopback), no path.
@@ -30,12 +32,42 @@ pub struct S3Config {
     pub ca_file: Option<PathBuf>,
 }
 
+/// Cloning shares the agent, and so its connection pool: a clone is another handle on the same
+/// connections.
+#[derive(Clone)]
 pub struct Client {
     cfg: S3Config,
     agent: ureq::Agent,
 }
 
+/// The idle connections one client keeps per store (mf-1l2.11). ureq's default is one: fine for a
+/// single request, but pen's reference upload runs 12 uploads at once, and after a burst of 12 the
+/// default would drop 11 of their connections, so the next burst would handshake 11 more times.
+/// 32 leaves room for 12 parallel uploads plus a few downloads beside them.
+const MAX_IDLE_PER_HOST: usize = 32;
+
+/// This process's client for `cfg`: one per distinct config, so every request through it reuses
+/// the same connections (mf-1l2.11). mf.toml is re-read per LFS request, so the key is the
+/// config's own values: a changed config builds a new client. The files it names are not part of
+/// the key: the secret is read at each use, but a rotated CA file or a changed proxy environment
+/// takes a restart. The old client's idle connections stay open until the store or the OS closes
+/// them; they cost nothing after that.
+static CLIENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<S3Config, Client>>> = std::sync::OnceLock::new();
+
 impl Client {
+    /// The process's client for `cfg`, built on first use and kept for later requests.
+    pub fn shared(cfg: S3Config) -> Result<Client> {
+        let mut clients = CLIENTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = clients.get(&cfg) {
+            return Ok(c.clone());
+        }
+        // Built under the lock so two requests for a new config wait for one build rather than
+        // making two clients, and one of their pools being dropped.
+        let c = Client::new(cfg.clone())?;
+        clients.insert(cfg, c.clone());
+        Ok(c)
+    }
+
     pub fn new(cfg: S3Config) -> Result<Client> {
         if !(cfg.endpoint.starts_with("https://") || cfg.endpoint.starts_with("http://")) || cfg.endpoint.contains('@') {
             bail!("an s3 endpoint must be http(s)://host[:port], with no user info");
@@ -44,7 +76,7 @@ impl Client {
         // machine's loopback, which the proxy can't reach.
         let host = cfg.endpoint.split_once("://").map(|(_, h)| h).unwrap_or_default();
         let local = ["127.0.0.1", "localhost", "[::1]"].iter().any(|l| host.starts_with(l));
-        let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(600)).try_proxy_from_env(!local);
+        let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(600)).try_proxy_from_env(!local).max_idle_connections_per_host(MAX_IDLE_PER_HOST);
         if let Some(ca) = &cfg.ca_file {
             use rustls::pki_types::{CertificateDer, pem::PemObject};
             let mut roots = rustls::RootCertStore::empty();

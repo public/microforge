@@ -64,7 +64,9 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
     }
     let tarball = newest_tarball(&c.dir)?.context("backup.sh made no tarball")?;
     let name = tarball.file_name().unwrap().to_string_lossy().to_string();
-    let s3 = Client::new(c.s3.clone())?;
+    // This process's client for the backup's config: a backup's own uploads reuse one connection,
+    // and a second backup or a `mf backup list` beside it reuses it too (mf-1l2.11).
+    let s3 = Client::shared(c.s3.clone())?;
     s3.put_file(&s3.key(&name), &tarball)?;
     // How to restore, beside the backups rather than inside them: someone starting from nothing
     // but the store's key reads this first (Alex, 2026-12-10).
@@ -159,7 +161,7 @@ fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path) -> Result<Stri
 
 /// What the store holds under the prefix: one line per tarball (newest last), then the package files in all.
 pub fn list(c: &BackupConfig) -> Result<String> {
-    let s3 = Client::new(c.s3.clone())?;
+    let s3 = Client::shared(c.s3.clone())?;
     let mut out = String::new();
     let mut tarballs = s3.objects(&s3.key("mf-backup-"))?;
     tarballs.sort_by(|a, b| a.key.cmp(&b.key));
@@ -181,7 +183,7 @@ pub fn list(c: &BackupConfig) -> Result<String> {
 
 /// Download a tarball (the newest, or `name`) and every package file into `into`, for restore.sh.
 pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path) -> Result<String> {
-    let s3 = Client::new(c.s3.clone())?;
+    let s3 = Client::shared(c.s3.clone())?;
     let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?;
     tarballs.sort();
     let key = match name {
@@ -383,6 +385,19 @@ mod tests {
         std::fs::write(&exe, "v2").unwrap();
         assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap(), "restore guide and tools/mf uploaded");
         assert_eq!(objects.lock().unwrap()["mf/tools/mf"], b"v2");
+    }
+
+    #[test]
+    fn two_backup_listings_reuse_one_connection_to_the_store() {
+        // run_once, list and fetch all take the process's client for the config: a backup's own
+        // PUTs reuse one connection, and a listing beside it reuses the same keep-alive one
+        // rather than handshaking to the store again (mf-1l2.11).
+        let d = tempfile::tempdir().unwrap();
+        let s3 = crate::testfx::counting_fake_s3();
+        let c = a_config(d.path(), s3.url.clone());
+        list(&c).unwrap();
+        list(&c).unwrap();
+        assert_eq!(s3.connections.load(std::sync::atomic::Ordering::SeqCst), 1, "one connection carried both listings' list GETs; a client per call would open one for each");
     }
 
     #[test]

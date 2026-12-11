@@ -38,59 +38,129 @@ pub struct FakeS3 {
     pub puts: Arc<AtomicUsize>,
     pub fail_puts: Arc<AtomicBool>,
     pub fail_delete: Arc<Mutex<Option<String>>>,
+    /// TCP connections opened to it, counted by the relay in front when there is one
+    /// (`counting_fake_s3`); otherwise 0 (mf-1l2.11).
+    pub connections: Arc<AtomicUsize>,
 }
 
+/// One answer the fake store writes back. Every arm builds this type.
+type FakeResp = tiny_http::Response<std::io::Cursor<Vec<u8>>>;
+
 pub fn fake_s3() -> FakeS3 {
+    fake_s3_with(false, 0)
+}
+
+/// The same store behind a TCP relay that counts the connections opened to it (mf-1l2.11): an
+/// HTTP keep-alive connection carries many requests, so each accepted connection is one handshake
+/// a client paid for.
+pub fn counting_fake_s3() -> FakeS3 {
+    fake_s3_with(true, 0)
+}
+
+/// The counting store, and it answers only once `hold` requests are waiting: every client of the
+/// batch has its connection checked out at once, so the pool's per-host cap shows in the count
+/// (mf-1l2.11).
+pub fn holding_fake_s3(hold: usize) -> FakeS3 {
+    fake_s3_with(true, hold)
+}
+
+fn fake_s3_with(fronted: bool, hold: usize) -> FakeS3 {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+    let addr = server.server_addr().to_ip().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let url = if fronted { relay(addr, connections.clone()) } else { format!("http://127.0.0.1:{}", addr.port()) };
     let objects: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>> = Arc::default();
     let puts = Arc::new(AtomicUsize::new(0));
     let fail_puts = Arc::new(AtomicBool::new(false));
     let fail_delete: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (o, n, fail, fail_del) = (objects.clone(), puts.clone(), fail_puts.clone(), fail_delete.clone());
     std::thread::spawn(move || {
+        // With a hold, requests wait here for the rest of their batch; their bodies are read
+        // already (a PUT's whole object is small in tests).
+        let mut held: Vec<(tiny_http::Request, FakeResp)> = vec![];
         for mut req in server.incoming_requests() {
-            let url = req.url().to_string();
-            let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-            let key = path.trim_start_matches('/').split_once('/').map(|(_, k)| crate::server::percent_decode(k)).unwrap_or_default();
-            let mut m = o.lock().unwrap();
-            let resp = match req.method() {
-                tiny_http::Method::Get if query.contains("list-type=2") => {
-                    let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
-                    let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>", v.len(), chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))).collect();
-                    tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
+            let resp = answer(&mut req, &o, &n, &fail, &fail_del);
+            if hold == 0 {
+                let _ = req.respond(resp);
+                continue;
+            }
+            held.push((req, resp));
+            if held.len() >= hold {
+                for (req, resp) in held.drain(..) {
+                    let _ = req.respond(resp);
                 }
-                tiny_http::Method::Get => match m.get(&key) {
-                    Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
-                    None => tiny_http::Response::from_string("").with_status_code(404),
-                },
-                tiny_http::Method::Put => {
-                    let mut b = vec![];
-                    req.as_reader().read_to_end(&mut b).unwrap();
-                    if fail.load(Ordering::SeqCst) {
-                        tiny_http::Response::from_string("the store refused it").with_status_code(500)
-                    } else {
-                        n.fetch_add(1, Ordering::SeqCst);
-                        m.insert(key, b);
-                        tiny_http::Response::from_string("")
-                    }
-                }
-                tiny_http::Method::Delete => {
-                    let blocked = fail_del.lock().unwrap().clone().is_some_and(|p| key.starts_with(&p));
-                    if blocked {
-                        tiny_http::Response::from_string("the store refused the delete").with_status_code(500)
-                    } else {
-                        m.remove(&key);
-                        tiny_http::Response::from_string("").with_status_code(204)
-                    }
-                }
-                _ => tiny_http::Response::from_string("").with_status_code(400),
-            };
-            drop(m);
-            let _ = req.respond(resp);
+            }
         }
     });
-    FakeS3 { url, objects, puts, fail_puts, fail_delete }
+    FakeS3 { url, objects, puts, fail_puts, fail_delete, connections }
+}
+
+/// The fake store's answer to one request.
+fn answer(req: &mut tiny_http::Request, o: &Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>, n: &Arc<AtomicUsize>, fail: &Arc<AtomicBool>, fail_del: &Arc<Mutex<Option<String>>>) -> FakeResp {
+    let url = req.url().to_string();
+    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    let key = path.trim_start_matches('/').split_once('/').map(|(_, k)| crate::server::percent_decode(k)).unwrap_or_default();
+    let mut m = o.lock().unwrap();
+    match req.method() {
+        tiny_http::Method::Get if query.contains("list-type=2") => {
+            let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
+            let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>", v.len(), chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))).collect();
+            tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
+        }
+        tiny_http::Method::Get => match m.get(&key) {
+            Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
+            None => tiny_http::Response::from_string("").with_status_code(404),
+        },
+        tiny_http::Method::Put => {
+            let mut b = vec![];
+            req.as_reader().read_to_end(&mut b).unwrap();
+            if fail.load(Ordering::SeqCst) {
+                tiny_http::Response::from_string("the store refused it").with_status_code(500)
+            } else {
+                n.fetch_add(1, Ordering::SeqCst);
+                m.insert(key, b);
+                tiny_http::Response::from_string("")
+            }
+        }
+        tiny_http::Method::Delete => {
+            let blocked = fail_del.lock().unwrap().clone().is_some_and(|p| key.starts_with(&p));
+            if blocked {
+                tiny_http::Response::from_string("the store refused the delete").with_status_code(500)
+            } else {
+                m.remove(&key);
+                tiny_http::Response::from_string("").with_status_code(204)
+            }
+        }
+        _ => tiny_http::Response::from_string("").with_status_code(400),
+    }
+}
+
+/// A relay in front of the fake store, counting each connection accepted. It copies both ways, so
+/// the client's keep-alive connection stays open, and closing one side ends the other too.
+fn relay(backend: std::net::SocketAddr, connections: Arc<AtomicUsize>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            connections.fetch_add(1, Ordering::SeqCst);
+            let Ok(up) = std::net::TcpStream::connect(backend) else { continue };
+            // As ureq sets its own: the relay's two sockets are in the path, and Nagle on them
+            // would add tens of milliseconds per small request to what a test times.
+            let _ = client.set_nodelay(true);
+            let _ = up.set_nodelay(true);
+            let (mut from_client, mut to_client) = (client.try_clone().unwrap(), client);
+            let (mut from_store, mut to_store) = (up.try_clone().unwrap(), up);
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from_client, &mut to_store);
+                let _ = to_store.shutdown(std::net::Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from_store, &mut to_client);
+                let _ = to_client.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    format!("http://{local}")
 }
 
 impl Fx {

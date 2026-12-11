@@ -94,8 +94,10 @@ pub struct Lfs {
 impl Lfs {
     /// The store this server's config names, or None when mf.toml has no [lfs].
     ///
-    /// Read (and the S3 client built) on each LFS request rather than kept for the process: a
-    /// config change takes effect without a restart, and only LFS requests pay for it.
+    /// mf.toml is read on each LFS request, so a config change takes effect without a restart.
+    /// The client is this process's for that config (`Client::shared`), not a new one: its
+    /// connection pool serves every request, and its connections are reused rather than
+    /// handshaked again to the store (mf-1l2.11).
     pub fn for_forge(forge: &Forge) -> Result<Option<Lfs>, Error> {
         Self::for_root(&forge.root)
     }
@@ -103,7 +105,7 @@ impl Lfs {
     /// The same, for a command or a maintenance pass that has only the data root (mf-1l2.6).
     pub fn for_root(root: &crate::config::Root) -> Result<Option<Lfs>, Error> {
         let Some(cfg) = LfsConfig::load(root).map_err(Error::Internal)? else { return Ok(None) };
-        let s3 = Client::new(cfg.s3.clone()).map_err(Error::Internal)?;
+        let s3 = Client::shared(cfg.s3.clone()).map_err(Error::Internal)?;
         Ok(Some(Lfs::new(cfg, s3, root.dir.clone())))
     }
 
@@ -1130,6 +1132,78 @@ mod tests {
 
     fn writer() -> Principal {
         Principal { read_only: false, agent: Some("dev".into()), ..read_only() }
+    }
+
+    /// The Lfs an LFS request gets from mf.toml: what `lfs_route` builds for each request.
+    fn routed(f: &crate::testfx::Fx) -> Lfs {
+        Lfs::for_forge(&f.forge).unwrap().expect("the fixture's mf.toml has [lfs]")
+    }
+
+    #[test]
+    fn two_uploads_in_a_row_reuse_one_connection_to_the_store() {
+        // mf-1l2.11: each request builds an Lfs, and the client behind it is this process's for
+        // the config, so its keeping-alive connection carries the next request's PUTs too, rather
+        // than a new TCP connection (and, against B2, a new TLS handshake) for every object.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::counting_fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        for body in [b"the first object".as_slice(), b"the second object".as_slice()] {
+            upload(&routed(&f), "r", body);
+        }
+        assert_eq!(s3.puts.load(Ordering::SeqCst), 4, "each upload is two PUTs: its chunk, then its manifest");
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 1, "one connection carried every PUT; a client per request would have opened one for each");
+    }
+
+    #[test]
+    fn a_changed_store_config_builds_a_new_client() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::counting_fake_s3();
+        let mut cfg = lfs_cfg(&f, &s3);
+        write_config(&f, &cfg);
+        upload(&routed(&f), "r", b"before the change");
+        upload(&routed(&f), "r", b"still before the change");
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 1, "the same config's client was reused");
+        // mf.toml is re-read per request: a changed [lfs.s3] names a different store namespace,
+        // and must not keep being served by the old config's client and pool.
+        cfg.s3.prefix = "changed/".into();
+        write_config(&f, &cfg);
+        let body = b"after the change";
+        upload(&routed(&f), "r", body);
+        let manifest = format!("changed/lfs/manifests/{}", sha(body));
+        let keys: Vec<String> = s3.objects.lock().unwrap().keys().cloned().collect();
+        assert!(keys.iter().any(|k| k == &manifest), "written under the changed prefix: {keys:?}");
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 2, "the changed config built a client, not reused the old one: its pool starts empty, so the PUTs need a connection");
+    }
+
+    #[test]
+    fn twelve_parallel_uploads_keep_their_connections_for_the_next_batch() {
+        // ureq keeps one idle connection per host by default: after twelve uploads at once, the
+        // next twelve would handshake eleven times more. The store's client keeps 32, and this
+        // store answers only when all twelve requests of a batch wait, so every connection is
+        // checked out at once and the count shows what the pool kept (mf-1l2.11).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::holding_fake_s3(12);
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let batch = |start: usize| {
+            let root = f.forge.root.clone();
+            let hs: Vec<_> = (0..12)
+                .map(|i| {
+                    let root = root.clone();
+                    std::thread::spawn(move || {
+                        let body = format!("object {start} of the batch: {i}");
+                        let forge = Forge::new(root);
+                        upload(&Lfs::for_forge(&forge).unwrap().unwrap(), "r", body.as_bytes());
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
+            }
+        };
+        batch(0);
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 12, "twelve uploads at once opened twelve connections");
+        batch(12);
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 12, "the second batch reused all twelve; one idle per host would have opened eleven more");
     }
 
     #[test]
