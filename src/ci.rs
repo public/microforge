@@ -3045,7 +3045,14 @@ fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, Pat
   fi
   # npm (mf-xxc): the packages the job's npm ci --offline reads.
   if tar -tf {dir}/{FETCHED} | grep -q '^\.npm-cache/'; then
-    n="${{npm_config_cache:-$HOME/.npm}}"; mkdir -p "$n"
+    n="${{npm_config_cache:-$HOME/.npm}}"
+    # The image's own cache (its npm_config_cache, /opt/npm-cache in CI's image) is read-only in a
+    # box unless the profile copies it somewhere writable: then the fetched packages go to a cache
+    # of the job's own, and npm is told so (wicket's ci/checks failed on every run, unpacking onto
+    # the read-only one).
+    if ! mkdir -p "$n" 2>/dev/null || [ ! -w "$n" ]; then
+      n="$HOME/.npm-cache"; mkdir -p "$n"; export npm_config_cache="$n"
+    fi
     tar -xf {dir}/{FETCHED} -C "$n" --strip-components=1 --wildcards '.npm-cache/*'
   fi
   rm -f {dir}/{FETCHED}
@@ -3815,6 +3822,39 @@ mod tests {
         let prelude = box_prelude_in(&env, &job.display().to_string(), &[], &[]);
         let o = Command::new("bash").arg("-c").arg(&prelude).output().unwrap();
         assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("pkg"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn a_job_whose_npm_cache_is_read_only_gets_the_fetched_packages_in_one_of_its_own() {
+        // CI's image sets npm_config_cache to /opt/npm-cache, read-only in a box unless the profile
+        // copies it somewhere writable: wicket's ci/checks (wicket-small) unpacked the fetched
+        // packages onto it and failed on every run. They go to $HOME/.npm-cache, and npm is told.
+        if String::from_utf8_lossy(&Command::new("id").arg("-u").output().unwrap().stdout).trim() == "0" {
+            eprintln!("SKIP: root writes a read-only directory anyway");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let stage = t.path().join("stage");
+        std::fs::create_dir_all(stage.join(".npm-cache/_cacache")).unwrap();
+        std::fs::write(stage.join(".npm-cache/_cacache/lit"), "pkg\n").unwrap();
+        let job = t.path().join("job");
+        std::fs::create_dir_all(job.join("work")).unwrap();
+        assert!(Command::new("tar").arg("-cf").arg(job.join(FETCHED)).arg("-C").arg(&stage).arg(".npm-cache").status().unwrap().success());
+        let ro = t.path().join("image-npm-cache");
+        std::fs::create_dir_all(&ro).unwrap();
+        Command::new("chmod").arg("555").arg(&ro).status().unwrap();
+        let home = t.path().join("home");
+        std::fs::write(job.join("job.sh"), "echo \"cache=$npm_config_cache\"; cat \"$npm_config_cache/_cacache/lit\"\n").unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("npm_config_cache".to_string(), ro.display().to_string());
+        env.insert("HOME".to_string(), home.display().to_string());
+        let prelude = box_prelude_in(&env, &job.display().to_string(), &[], &[]);
+        let o = Command::new("bash").arg("-c").arg(&prelude).output().unwrap();
+        Command::new("chmod").arg("755").arg(&ro).status().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(o.status.success() && out.contains("pkg"), "{out}{}", String::from_utf8_lossy(&o.stderr));
+        assert!(out.contains(&format!("cache={}/.npm-cache", home.display())), "npm reads the job's own cache: {out}");
+        assert!(std::fs::read_dir(&ro).unwrap().next().is_none(), "the image's cache is untouched");
     }
 
     #[test]
