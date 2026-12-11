@@ -125,9 +125,10 @@ agents had are in `mf.db` and work again once the forge serves.
 ## Git LFS
 
 LFS objects are not in a tarball. Their canonical copies are in the store `[lfs.s3]` in the
-restored config names: its own endpoint, bucket, prefix and key, which is a different key from this
-backup store's (the key you restored with cannot read it; ask the owner for the LFS key). Point
-`[lfs.s3]` at the same bucket and prefix it used before, and nothing has to be copied or migrated.
+restored config names: its endpoint, bucket, prefix and key. On home1's forge that is this same bucket
+and key, under the prefix `home1/lfs/`; another installation may give LFS a bucket and key of its own
+(ask the owner for that key). Point `[lfs.s3]` at the same bucket and prefix it used before, and
+nothing has to be copied or migrated.
 
 What the tarball did bring is `mf.db`, which records which repository holds which oid, and the
 repositories themselves (their pointers). With those, mf serves the objects from the store; the

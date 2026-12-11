@@ -173,6 +173,22 @@ prefix = "home1/"
 access_key_id = "00375ac6a7f0ead0000000004"
 secret_file = "/run/secrets/backblaze-microforge"
 
+# Git LFS (mf-1l2): the store is the canonical copy, here the backup bucket under its own prefix
+# with the backup key (Alex, 2026-12-11), beside the backups' home1/mf-backup-* and home1/packages/,
+# which backups alone touch. The cache is whole objects on the data volume, least recently used
+# going first. One object may be as large as pen's reference scans (1.6 GB).
+[lfs]
+cache_gb = 10
+max_object_mb = 2048
+gc_grace_days = 14
+[lfs.s3]
+endpoint = "https://s3.eu-central-003.backblazeb2.com"
+bucket = "public-microforge"
+region = "eu-central-003"
+prefix = "home1/lfs/"
+access_key_id = "00375ac6a7f0ead0000000004"
+secret_file = "/run/secrets/backblaze-microforge"
+
 # Repo upkeep (mf-abr): git gc on every repo once a day, pruning objects unreachable for 3 days,
 # and clearing gc.log, so pushes stop warning "too many unreachable loose objects".
 [maintenance]
