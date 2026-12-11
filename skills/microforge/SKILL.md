@@ -47,9 +47,41 @@ cd <repo> && mf setup        # mf setup --check says what's missing; --remove un
 `mf setup` keeps the credential helper for the clone, checks the repo's Beads config, installs
 this skill, and adds Claude Code hooks that run `mf prime` when a session starts and before it
 compacts (with `BEADS_ACTOR` set to your agent, so `bd` and mf agree on whose claims are whose).
+On an mf clone it also checks git-lfs is installed, sets the clone's LFS filters, and says
+whether the repo's LFS endpoint answers your token (`mf setup --check` lists what is missing).
 
 Issues are Beads (`bd`). The repo's `.beads/metadata.json` (from main) points `bd` at the shared
 Beads server, so claims and closes are seen by everyone at once: there is nothing to sync.
+
+## Git LFS
+
+Big files are Git LFS: git holds a pointer, mf holds the bytes. Track the file once, from the
+clone `mf setup` readied, and commit `.gitattributes` with it:
+
+```sh
+git lfs track big.bin
+git add .gitattributes big.bin
+git commit -m "add the big file"
+git push origin agent/<id>-<slug>    # git-lfs uploads the object first
+```
+
+Never hand-write a pointer, and never push one whose object mf doesn't hold: the server refuses
+it, naming the file and saying `run git lfs push --all origin <branch>`. Run that, then push the
+branch again. Never put an LFS object in a commit directly, or in an artifact or package.
+
+A CI job that reads LFS files says `lfs: true` in its workflow. mf replaces the checkout's
+pointers with the real files before the job starts, so the job needs no git-lfs and no network:
+
+```yaml
+jobs:
+  test:
+    lfs: true
+    steps:
+      - run: cargo test
+```
+
+Never use `git lfs lock` (mf has no locking) or an SSH remote (mf's LFS transfer is basic, over
+its http(s) remote).
 
 ## Start of a session
 

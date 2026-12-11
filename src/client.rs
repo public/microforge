@@ -1195,6 +1195,14 @@ pub fn url_from_origin() -> Option<String> {
     server_of(&origin_url()?)
 }
 
+/// The server and repo an mf remote names, when it is one: `mf setup` asks that repo's LFS
+/// endpoint at the server the clone's origin names.
+pub(crate) fn mf_remote(remote: &str) -> Option<(String, String)> {
+    let server = server_of(remote)?;
+    let repo = remote.trim().trim_end_matches('/').rsplit_once("/git/")?.1.strip_suffix(".git")?;
+    Some((server, repo.to_string()))
+}
+
 /// The server part of an mf git URL, without any user or token in it.
 fn server_of(remote: &str) -> Option<String> {
     let (scheme, rest) = remote.split_once("://")?;
@@ -1627,7 +1635,7 @@ fn tunnel(proxy: String, target: String) -> std::io::Result<std::net::SocketAddr
     Ok(local)
 }
 
-fn agent(url: &str) -> &'static ureq::Agent {
+pub(crate) fn agent(url: &str) -> &'static ureq::Agent {
     static PROXIED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     static DIRECT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     // Through the proxy the environment names (HTTPS_PROXY, HTTP_PROXY), as a wicket box reaches

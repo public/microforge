@@ -5,8 +5,9 @@
 #
 # - clippy and rustfmt (wicket's rust-toolchain.toml); gcc comes with the image;
 # - Node 26.13.1 and npm, from the pinned Node image wicket's agent image starts from (wicket's web
-#   tests); git, curl, jq, python3, iproute2 and procps; wicket's box helpers (wicket-entry,
-#   wicket-fwd) from the agent image, and nothing else of it (not Claude Code, which no job runs);
+#   tests); git, git-lfs (mf's own LFS e2e test drives the real client), curl, jq, python3,
+#   iproute2 and procps; wicket's box helpers (wicket-entry, wicket-fwd) from the agent image, and
+#   nothing else of it (not Claude Code, which no job runs);
 # - cargo-deny 0.22.2 and cargo-nextest 0.9.152, built --locked;
 # - a crate cache filled from each staged repo's Cargo.lock files (cargo fetch --locked), the RustSec
 #   advisory database (cargo deny fetch), and an npm cache from web/session's lockfile.
@@ -49,7 +50,7 @@ FROM ${BASE} AS agent
 FROM rust
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates git curl jq python3 iproute2 procps make pkg-config \
+      ca-certificates git git-lfs curl jq python3 iproute2 procps make pkg-config \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system core.hooksPath /dev/null && git config --system advice.detachedHead false
 # Node and npm (wicket's web tests), as the Node image has them.
@@ -69,4 +70,4 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
 WORKDIR /workspace
 ENTRYPOINT []
 RUN rustc --version && cargo clippy --version && cargo deny --version && cargo nextest --version && node --version && npm --version \
- && git --version && jq --version && python3 --version && test -x /usr/local/bin/wicket-entry && test -x /usr/local/bin/wicket-fwd
+ && git --version && git lfs version && jq --version && python3 --version && test -x /usr/local/bin/wicket-entry && test -x /usr/local/bin/wicket-fwd

@@ -447,9 +447,19 @@ the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` w
 
 ## Git LFS
 
-With `[lfs]` in mf.toml, a repo can hold files tracked by Git LFS (mf-1l2.1), and plain
-`git lfs` pushes and clones them through mf with an mf token (a credential helper set up by
-`mf setup` answers it, as it does git):
+Git LFS keeps big files out of git: the commit holds a small pointer, and the bytes travel
+through LFS. With `[lfs]` in mf.toml, a repo can hold files tracked by Git LFS (mf-1l2.1), and
+plain `git lfs` pushes and clones them through mf with an mf token. mf's credential helper, set
+by `mf setup`, answers git and git-lfs both, so the token never enters a URL:
+
+```sh
+git lfs track big.bin                 # writes .gitattributes; commit it with the file
+git add .gitattributes big.bin
+git commit -m "add the big file"
+git push origin agent/mf-1-fix-thing  # git-lfs uploads the object before the branch
+```
+
+The server's side is configured in mf.toml:
 
 ```toml
 [lfs]
@@ -474,6 +484,36 @@ it, so the cache can be emptied at any time. Which repo holds which oid is in `m
 serves only its own. A read-only token downloads LFS objects and never uploads them. Without
 `[lfs]`, LFS is off and the batch API says so.
 
+On the client, `mf setup` checks git-lfs is installed and that the clone has its filters
+(`git lfs install --local`; Apply sets them, `--remove` takes them out). It also sends the
+repo's LFS endpoint a batch for no objects with the clone's token: a server with LFS on must
+answer, and one without is a note ("LFS files stay pointers"), not a failure. `mf setup --check`
+says what is missing.
+
+A push carries a pointer only when this repo holds its object (mf-1l2.2). The update hook reads
+each added pointer and refuses the push when the oid isn't recorded for the repo, naming the file
+and saying to run `git lfs push --all origin <branch>`; do that, then push the branch again.
+(Ordinary `git push` already uploads the objects first through git-lfs's pre-push hook.)
+
+CI doesn't need git-lfs for this. A job that needs the real files says `lfs: true` and mf
+replaces its checkout's pointers with the store's objects before the job starts (mf-1l2.3), with
+no network and no git-lfs inside the job; without it the job sees pointers. A missing object
+fails the job before it runs, naming the file, and a server without `[lfs]` fails it saying LFS
+is not enabled:
+
+```yaml
+jobs:
+  test:
+    lfs: true
+    steps:
+      - run: cargo test
+```
+
+A review shows a changed LFS file as what it is (mf-1l2.4): "LFS object", the old and new size
+and short oid, and a link that downloads the new object (the page's session cookie reads it as a
+token reads any of the repo's objects), never the pointer's lines. A review thread on it is on the
+file.
+
 `mf lfs gc` removes an object whose manifest no ref of any repo holding it reaches, once
 `gc_grace_days` has passed since it was uploaded or a pass last saw a ref reach it; `--dry-run`
 lists what would go and why. Every repo's refs count (`refs/heads`, tags, `refs/mf/*` such as
@@ -492,10 +532,10 @@ objects are not in a backup tarball: the store is canonical, the cache refills o
 backup carries `mf.db`'s record of which repo holds which oid (deploy/RESTORE.md says how a
 restore brings them back).
 
-A review shows a changed LFS file as what it is (mf-1l2.4): "LFS object", the old and new size
-and short oid, and a link that downloads the new object (the page's session cookie reads it as a
-token reads any of the repo's objects), never the pointer's lines. A review thread on it is on the
-file.
+Not supported: locking (`git lfs lock`; mf answers 404 so pushes don't warn), SSH remotes (use
+mf's http(s) remote; LFS transfers are basic, straight through mf, never to B2), and custom
+transfer agents. `git lfs env` should name `<your mf URL>/git/<repo>.git/info/lfs` as the
+endpoint.
 
 ## Not yet
 

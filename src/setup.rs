@@ -4,6 +4,9 @@
 //!
 //! - points git's credential helper for the forge at `mf git-credential`, so no token goes in a
 //!   URL (and git trusts `MF_CA_FILE` when that's set);
+//! - on a clone whose origin is an mf forge, checks git-lfs is installed, sets its filters in the
+//!   clone (`git lfs install --local`) and asks the repo's LFS endpoint a batch for no objects
+//!   with the clone's token (mf-1l2.7);
 //! - checks the repo's Beads config is there (`.beads/metadata.json`, from main) and that Beads'
 //!   own files are ignored by git;
 //! - writes Claude Code's `.claude/settings.local.json`: SessionStart and PreCompact hooks that
@@ -61,6 +64,9 @@ pub struct Want {
     pub mf: String,
     pub token_file: Option<PathBuf>,
     pub ca_file: Option<PathBuf>,
+    /// This clone's token, for the LFS endpoint check: MF_TOKEN, MF_TOKEN_FILE, or None when the
+    /// box's egress adds it (MF_TOKEN_INJECTED).
+    pub token: Option<String>,
     pub agent: Option<String>,
 }
 
@@ -173,6 +179,76 @@ fn beads_http(top: &Path) -> Result<Option<(bool, String)>> {
     Ok(Some((good, format!("Beads server named for this clone (.beads/http_target.json in {}; else run bd connect <url> there once, deploy/wicket/beads/README.md)", main.display()))))
 }
 
+/// Whether git-lfs is there to run (`git lfs version`).
+fn git_lfs_installed(top: &Path) -> bool {
+    Command::new("git").arg("-C").arg(top).args(["lfs", "version"]).output().is_ok_and(|o| o.status.success())
+}
+
+/// Whether this clone's own git config has git-lfs's filters: what `git lfs install --local`
+/// sets, and what a global install doesn't (setup adds the clone's own so the clone is ready by
+/// itself).
+fn lfs_filters(top: &Path) -> bool {
+    ["filter.lfs.clean", "filter.lfs.smudge", "filter.lfs.process", "filter.lfs.required"]
+        .iter()
+        .all(|k| git(top, &["config", "--local", "--get", k]).is_ok_and(|v| v.is_some()))
+}
+
+fn run_git_lfs(top: &Path, args: &[&str]) -> Result<()> {
+    let o = Command::new("git").arg("-C").arg(top).args(["lfs"]).args(args).output().context("running git lfs")?;
+    if !o.status.success() {
+        bail!("git lfs {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(())
+}
+
+/// The mf server and repo this clone's origin names, when the origin is an mf forge. A clone
+/// with another remote has no mf LFS endpoint to check.
+fn mf_origin(top: &Path) -> Result<Option<(String, String)>> {
+    Ok(git(top, &["remote", "get-url", "origin"])?.and_then(|u| crate::client::mf_remote(&u)))
+}
+
+/// What the remote's LFS endpoint said to a batch for no objects.
+enum LfsEndpoint {
+    Ready,
+    Off(String),
+    Missing(String),
+}
+
+/// Ask the repo's LFS endpoint a batch for no objects, with this clone's token: an mf server with
+/// [lfs] answers it, one without says LFS is off, and any other answer is what the clone lacks.
+fn lfs_endpoint(w: &Want, repo: &str) -> LfsEndpoint {
+    let url = format!("{}/git/{repo}.git/info/lfs/objects/batch", w.server.trim_end_matches('/'));
+    // The same agent client commands use, so MF_CA_FILE and a box's egress proxy work here too.
+    let req = crate::client::agent(&w.server)
+        .post(&url)
+        .set("Accept", "application/vnd.git-lfs+json")
+        .set("Content-Type", "application/vnd.git-lfs+json")
+        .timeout(std::time::Duration::from_secs(20));
+    let req = match &w.token {
+        Some(t) => req.set("Authorization", &format!("Bearer {t}")),
+        None => req,
+    };
+    let json_of = |r: ureq::Response| r.into_json::<Value>().unwrap_or(Value::Null);
+    // The batch's own content type, not send_json's application/json: it is what git-lfs sends.
+    let body = json!({ "operation": "download", "objects": [] }).to_string();
+    match req.send_string(&body) {
+        Ok(r) => {
+            let v = json_of(r);
+            if v["objects"].is_array() { LfsEndpoint::Ready } else { LfsEndpoint::Missing(format!("it answered without a batch: {v}")) }
+        }
+        Err(ureq::Error::Status(501, r)) => {
+            let v = json_of(r);
+            LfsEndpoint::Off(v["message"].as_str().unwrap_or("LFS is not enabled on this server").to_string())
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let v = json_of(r);
+            let why = v["message"].as_str().or_else(|| v["error"].as_str()).unwrap_or("");
+            LfsEndpoint::Missing(format!("{url}: HTTP {code}{}", if why.is_empty() { String::new() } else { format!(": {why}") }))
+        }
+        Err(e) => LfsEndpoint::Missing(format!("{url}: {e}")),
+    }
+}
+
 pub fn run(w: &Want, mode: Mode) -> Result<Report> {
     let mut r = Report { lines: vec![], ok: true };
     let top = &w.top;
@@ -208,6 +284,40 @@ pub fn run(w: &Want, mode: Mode) -> Result<Report> {
                 r.did(format!("set      git's credential helper for {} (mf git-credential)", w.server));
             } else {
                 r.note(good, format!("git's credential helper for {} is mf git-credential{}", w.server, if want_ca.is_some() { ", trusting MF_CA_FILE" } else { "" }));
+            }
+        }
+    }
+
+    // Git LFS (mf-1l2.7): on a clone of an mf forge, git-lfs with its filters in this clone, and
+    // the repo's LFS endpoint answering this clone's token. An mf server with no [lfs] is a note:
+    // the clone is ready to push pointers, which stay pointers because LFS is off there.
+    if let Some((_, repo)) = mf_origin(top)? {
+        if mode == Mode::Remove {
+            if git_lfs_installed(top) && lfs_filters(top) {
+                run_git_lfs(top, &["uninstall", "--local"])?;
+                r.did("removed  git-lfs's filters for this clone (git lfs uninstall --local)".into());
+            }
+        } else if !git_lfs_installed(top) {
+            r.note(false, "git-lfs (install it, e.g. apt install git-lfs; without it LFS files stay pointers)".into());
+        } else {
+            r.note(true, "git-lfs is installed (git lfs version)".into());
+            if mode == Mode::Apply && !lfs_filters(top) {
+                // A clone whose hooks path isn't a directory (CI's image sets core.hooksPath to
+                // /dev/null) makes git lfs install report the hook it couldn't write after it has
+                // set the filters. The filters are what setup needs, so that failure isn't one.
+                if let Err(e) = run_git_lfs(top, &["install", "--local"]) {
+                    if !lfs_filters(top) {
+                        return Err(e);
+                    }
+                }
+                r.did("set      git-lfs's filters for this clone (git lfs install --local)".into());
+            } else {
+                r.note(lfs_filters(top), "this clone has git-lfs's filters (git lfs install --local)".into());
+            }
+            match lfs_endpoint(w, &repo) {
+                LfsEndpoint::Ready => r.note(true, format!("LFS endpoint access at {} with this clone's token", w.server)),
+                LfsEndpoint::Off(why) => r.note(true, format!("Git LFS is off on this server ({why}); LFS files stay pointers")),
+                LfsEndpoint::Missing(why) => r.note(false, format!("LFS endpoint access at {} with this clone's token ({why})", w.server)),
             }
         }
     }
@@ -311,6 +421,8 @@ pub fn want(agent: Option<String>) -> Result<Want> {
         mf: exe.display().to_string(),
         token_file: std::env::var_os("MF_TOKEN_FILE").map(PathBuf::from),
         ca_file: std::env::var_os("MF_CA_FILE").map(PathBuf::from),
+        // A box whose egress adds the token has no token of its own; the request goes without one.
+        token: crate::client::token_from_env().ok().flatten(),
         agent,
     })
 }
@@ -318,6 +430,8 @@ pub fn want(agent: Option<String>) -> Result<Want> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     fn clone_with_beads() -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -330,7 +444,7 @@ mod tests {
     }
 
     fn want(top: &Path, agent: Option<&str>) -> Want {
-        Want { top: top.into(), server: "https://forge.example:8443".into(), mf: "/opt/mf/mf".into(), token_file: Some("/home/a/.config/microforge/token".into()), ca_file: Some("/home/a/ca.pem".into()), agent: agent.map(str::to_string) }
+        Want { top: top.into(), server: "https://forge.example:8443".into(), mf: "/opt/mf/mf".into(), token_file: Some("/home/a/.config/microforge/token".into()), ca_file: Some("/home/a/ca.pem".into()), token: None, agent: agent.map(str::to_string) }
     }
 
     #[test]
@@ -393,6 +507,109 @@ mod tests {
         assert!(!t.join(SKILL_PATH).exists() && !t.join(".claude/skills").exists());
         assert!(git(t, &["config", "--local", "--get", "credential.https://forge.example:8443.helper"]).unwrap().is_none());
         assert!(git(t, &["check-ignore", "-q", SETTINGS_PATH]).unwrap().is_none());
+    }
+
+    /// A clone whose origin is an mf forge at `server`: what the LFS checks need.
+    fn clone_with_origin(server: &str) -> tempfile::TempDir {
+        let d = clone_with_beads();
+        let o = Command::new("git").arg("-C").arg(d.path()).args(["remote", "add", "origin", &format!("{server}/git/r.git")]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        d
+    }
+
+    /// A stand-in LFS endpoint: `status` is what it answers every batch with, and `seen` records
+    /// each request's path, Authorization and body.
+    fn lfs_server(status: Arc<AtomicUsize>, seen: Arc<Mutex<Vec<(String, String, String)>>>) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let auth = req.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                seen.lock().unwrap().push((req.url().to_string(), auth, body));
+                let code = status.load(Ordering::SeqCst) as u16;
+                let body = match code {
+                    200 => json!({ "transfer": "basic", "objects": [] }),
+                    501 => json!({ "message": "Git LFS is not enabled on this server" }),
+                    _ => json!({ "message": "this token may not use the repo" }),
+                };
+                let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/vnd.git-lfs+json"[..]).unwrap();
+                let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(code).with_header(header));
+            }
+        });
+        url
+    }
+
+    fn lfs_want(top: &Path, server: &str, token: Option<&str>) -> Want {
+        Want { server: server.into(), ca_file: None, token: token.map(str::to_string), ..want(top, None) }
+    }
+
+    #[test]
+    fn setup_installs_git_lfs_and_checks_the_endpoint_with_the_clone_token() {
+        // They drive the real git-lfs; CI's image gets it with this branch's Dockerfile change,
+        // and until that image is built they say so and stop.
+        if !git_lfs_installed(Path::new(".")) {
+            eprintln!("SKIP: git-lfs is not installed here");
+            return;
+        }
+        let status = Arc::new(AtomicUsize::new(200));
+        let seen = Arc::new(Mutex::new(vec![]));
+        let server = lfs_server(status, seen.clone());
+        let d = clone_with_origin(&server);
+        let t = d.path();
+        // CI's image points hooks at /dev/null: git lfs install still writes the filters, and
+        // setup must set them up there too.
+        git(t, &["config", "--local", "core.hooksPath", "/dev/null"]).unwrap();
+        let w = lfs_want(t, &server, Some("the-clone-token"));
+        // Before Apply the clone has no git-lfs filters of its own: Check says so.
+        let before = run(&w, Mode::Check).unwrap();
+        assert!(!before.ok, "{:?}", before.lines);
+        assert!(before.lines.iter().any(|l| l.starts_with("missing") && l.contains("git-lfs's filters")), "{:?}", before.lines);
+        // Apply sets them, and asks the endpoint with this clone's token.
+        let applied = run(&w, Mode::Apply).unwrap();
+        assert!(applied.ok, "{:?}", applied.lines);
+        assert_eq!(git(t, &["config", "--local", "--get", "filter.lfs.process"]).unwrap().as_deref(), Some("git-lfs filter-process"));
+        let r = run(&w, Mode::Check).unwrap();
+        assert!(r.ok, "{:?}", r.lines);
+        assert!(r.lines.iter().any(|l| l.starts_with("ok") && l.contains("git-lfs is installed")), "{:?}", r.lines);
+        assert!(r.lines.iter().any(|l| l.starts_with("ok") && l.contains("LFS endpoint access") && l.contains("this clone's token")), "{:?}", r.lines);
+        let seen = seen.lock().unwrap();
+        let (url, auth, body) = seen.last().unwrap_or_else(|| panic!("no batch POST"));
+        assert_eq!(url, "/git/r.git/info/lfs/objects/batch");
+        assert_eq!(auth, "Bearer the-clone-token");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["operation"], "download");
+        assert_eq!(v["objects"].as_array().map(Vec::len), Some(0));
+        drop(seen);
+        // Remove takes the filters back out, as it undoes the rest of what setup set.
+        run(&w, Mode::Remove).unwrap();
+        assert!(git(t, &["config", "--local", "--get", "filter.lfs.process"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn lfs_off_is_a_note_not_a_failure_and_a_refused_endpoint_is_missing() {
+        // They drive the real git-lfs; CI's image gets it with this branch's Dockerfile change,
+        // and until that image is built they say so and stop.
+        if !git_lfs_installed(Path::new(".")) {
+            eprintln!("SKIP: git-lfs is not installed here");
+            return;
+        }
+        let status = Arc::new(AtomicUsize::new(501));
+        let seen = Arc::new(Mutex::new(vec![]));
+        let server = lfs_server(status.clone(), seen);
+        let d = clone_with_origin(&server);
+        let t = d.path();
+        let w = lfs_want(t, &server, Some("tok"));
+        run(&w, Mode::Apply).unwrap();
+        let off = run(&w, Mode::Check).unwrap();
+        assert!(off.ok, "{:?}", off.lines);
+        assert!(off.lines.iter().any(|l| l.starts_with("ok") && l.contains("LFS is off") && l.contains("stay pointers")), "{:?}", off.lines);
+        // A server that refuses the token: setup says what the endpoint said, and Check fails.
+        status.store(403, Ordering::SeqCst);
+        let refused = run(&w, Mode::Check).unwrap();
+        assert!(!refused.ok, "{:?}", refused.lines);
+        assert!(refused.lines.iter().any(|l| l.starts_with("missing") && l.contains("this token may not use the repo")), "{:?}", refused.lines);
     }
 
     #[test]
