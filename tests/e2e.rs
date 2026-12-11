@@ -5033,3 +5033,61 @@ fn lfs_objects_push_and_clone_through_mf_with_the_store_canonical() {
     assert_eq!(code, 501, "{v}");
     assert!(v["message"].as_str().unwrap_or_default().contains("not enabled"), "{v}");
 }
+
+/// mf-1l2.3: a job that says `lfs: true` gets the store's objects in place of its pointer files
+/// before it starts, with no git-lfs in its image and none beside mf. The pointer is written by
+/// hand and its object goes in through the batch API, so this runs wherever CI runs.
+#[test]
+fn a_ci_job_with_lfs_true_reads_the_real_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "lc"]));
+    let (s3url, _store) = fake_s3();
+    let secret = tmp.path().join("lfs.secret");
+    std::fs::write(&secret, "the-lfs-secret\n").unwrap();
+    let plain = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    let lfs_toml = format!(
+        "\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"lf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
+        secret.display()
+    );
+    std::fs::write(root.join("mf.toml"), format!("{plain}{lfs_toml}")).unwrap();
+
+    use sha2::Digest;
+    let body = b"plain git, no git-lfs needed\n".repeat(20);
+    let oid = hex::encode(sha2::Sha256::digest(&body));
+    // The object goes in through the batch API, as git-lfs would put it there.
+    let r = ureq::post(&format!("{}/git/lc.git/info/lfs/objects/batch", s.url))
+        .set("Authorization", &format!("Bearer {owner}"))
+        .set("Content-Type", "application/vnd.git-lfs+json")
+        .send_json(serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid, "size": body.len() }] }));
+    let batch: serde_json::Value = match r {
+        Ok(r) => r.into_json().unwrap(),
+        Err(ureq::Error::Status(code, r)) => panic!("the batch failed {code}: {}", r.into_string().unwrap_or_default()),
+        Err(e) => panic!("{e}"),
+    };
+    let href = batch["objects"][0]["actions"]["upload"]["href"].as_str().unwrap_or_else(|| panic!("an upload action: {batch}")).to_string();
+    if let Err(e) = ureq::put(&href).set("Authorization", &format!("Bearer {owner}")).send_bytes(&body) {
+        panic!("the object upload failed: {e}");
+    }
+    // The cache can be wiped at any time: CI must get the bytes from the store, not a local copy.
+    std::fs::remove_dir_all(root.join("lfs/cache")).unwrap();
+
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/lc.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1l2.3-ci"]));
+    std::fs::write(work.join("big.bin"), format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n", body.len())).unwrap();
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(
+        work.join(".mf/workflows/ci.yml"),
+        format!("jobs:\n  test:\n    lfs: true\n    steps:\n      - run: |\n          sha256sum big.bin | grep -q '^{oid} '\n          test \"$(wc -c < big.bin)\" = '{}'\n", body.len()),
+    )
+    .unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "an LFS pointer and the job that needs its object"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1l2.3-ci"]));
+    let ci = json(&mf(&s, &owner, &["-R", "lc", "ci", "wait", "agent/mf-1l2.3-ci", "--timeout", "120", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+}

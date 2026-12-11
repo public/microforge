@@ -154,6 +154,9 @@ pub struct Job {
     pub name: Option<String>,
     #[serde(rename = "runs-on", default = "default_profile")]
     pub runs_on: String,
+    /// Replace the job checkout's LFS pointer files with their objects (mf-1l2.3).
+    #[serde(default)]
+    pub lfs: bool,
     #[serde(default)]
     pub needs: Needs,
     #[serde(default)]
@@ -237,6 +240,8 @@ pub struct PlannedJob {
     /// `<workflow file stem>/<job id>`, unique within the commit.
     pub id: String,
     pub runs_on: String,
+    /// See Job::lfs.
+    pub lfs: bool,
     pub needs: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub timeout_minutes: Option<u64>,
@@ -358,6 +363,7 @@ pub fn plan_for(files: &[(String, String)], branch: &str, trigger: Trigger) -> R
             jobs.push(PlannedJob {
                 id: format!("{stem}/{id}"),
                 runs_on: j.runs_on.clone(),
+                lfs: j.lfs,
                 needs: needs.iter().map(|n| format!("{stem}/{n}")).collect(),
                 env,
                 timeout_minutes: j.timeout_minutes,
@@ -547,6 +553,16 @@ jobs:
         assert_eq!(p[1].env["A"], "1");
         assert_eq!(p[0].steps[0].name, "fmt");
         assert_eq!(p[1].steps[0].name, "step 1");
+    }
+
+    #[test]
+    fn a_job_asks_for_lfs_with_a_boolean() {
+        let wf = |lfs: &str| format!("jobs:\n  t:\n    steps:\n      - run: 'true'\n{lfs}");
+        assert!(!plan(&[("ci".into(), wf(""))], "main").unwrap()[0].lfs, "off by default");
+        assert!(plan(&[("ci".into(), wf("    lfs: true\n"))], "main").unwrap()[0].lfs);
+        assert!(!plan(&[("ci".into(), wf("    lfs: false\n"))], "main").unwrap()[0].lfs);
+        let e = format!("{:#}", plan(&[("ci".into(), wf("    lfs: 'yes'\n"))], "main").unwrap_err());
+        assert!(e.contains("lfs") && e.contains("boolean"), "a non-boolean is refused: {e}");
     }
 
     #[test]

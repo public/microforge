@@ -438,6 +438,29 @@ fn chunk_key(hash: &str) -> String {
     format!("lfs/chunks/{}/{}/{hash}", &hash[..2], &hash[2..4])
 }
 
+/// A pointer file's object and size, when `text` is one in git-lfs's format. Extensions are
+/// allowed and ignored: only the version, oid and size lines make it a pointer.
+pub fn pointer(text: &str) -> Option<(String, u64)> {
+    let mut version = false;
+    let mut oid = None;
+    let mut size = None;
+    for line in text.lines() {
+        if line == "version https://git-lfs.github.com/spec/v1" {
+            version = true;
+        } else if let Some(v) = line.strip_prefix("oid sha256:") {
+            if valid_oid(v) {
+                oid = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("size ") {
+            size = v.parse::<u64>().ok();
+        }
+    }
+    if !version {
+        return None;
+    }
+    Some((oid?, size?))
+}
+
 /// An LFS oid: the sha256 of the object, in lowercase hex.
 pub fn valid_oid(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

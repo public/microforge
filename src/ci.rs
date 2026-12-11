@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -3088,6 +3089,103 @@ struct JobCtx<'a> {
     scheduled: bool,
 }
 
+/// LFS pointers are short text files; a blob larger than this can't be one, so it is never read.
+const LFS_POINTER_MAX: u64 = 1024;
+
+
+/// The checkout's tracked regular files that are LFS pointers, as (path in the checkout, oid).
+///
+/// `git ls-files` names the blobs and `git cat-file --batch-check` their sizes, so a file too big
+/// to be a pointer is never opened; only the small blobs' contents are read and parsed.
+fn lfs_pointers(work: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let out = Command::new("git").arg("-C").arg(work).args(["ls-files", "-s", "-z"]).output().context("listing the checkout for LFS pointers")?;
+    if !out.status.success() {
+        bail!("listing the checkout for LFS pointers: git ls-files: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut files: Vec<(PathBuf, String)> = vec![];
+    for rec in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = rec.iter().position(|b| *b == b'\t') else { continue };
+        let mut meta = rec[..tab].split(|b| *b == b' ');
+        let mode = meta.next().unwrap_or_default();
+        let oid = meta.next().unwrap_or_default();
+        // A symlink or submodule isn't a file whose contents are the pointer.
+        if !matches!(mode, b"100644" | b"100755") {
+            continue;
+        }
+        let Ok(oid) = std::str::from_utf8(oid) else { continue };
+        files.push((PathBuf::from(std::ffi::OsStr::from_bytes(&rec[tab + 1..])), oid.to_string()));
+    }
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(work)
+        .args(["cat-file", "--batch-check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("asking git for the checkout's object sizes")?;
+    {
+        let stdin = child.stdin.as_mut().expect("the child's stdin");
+        for (_, oid) in &files {
+            writeln!(stdin, "{oid}")?;
+        }
+    }
+    let sized = child.wait_with_output().context("asking git for the checkout's object sizes")?;
+    if !sized.status.success() {
+        bail!("asking git for the checkout's object sizes: {}", String::from_utf8_lossy(&sized.stderr).trim());
+    }
+    let mut small = std::collections::HashSet::new();
+    for line in String::from_utf8_lossy(&sized.stdout).lines() {
+        // `<oid> blob <size>`: anything else (a missing object, another type) can't be a pointer.
+        let mut it = line.split(' ');
+        let (Some(oid), Some("blob"), Some(size)) = (it.next(), it.next(), it.next().and_then(|s| s.parse::<u64>().ok())) else { continue };
+        if size <= LFS_POINTER_MAX {
+            small.insert(oid.to_string());
+        }
+    }
+    let mut pointers = vec![];
+    for (path, oid) in files {
+        if !small.contains(&oid) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(work.join(&path)) else { continue };
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        if let Some((oid, _)) = crate::lfs::pointer(text) {
+            pointers.push((path, oid));
+        }
+    }
+    Ok(pointers)
+}
+
+/// A forge error's words, for a job's log and summary (the enum itself has no Display).
+fn forge_error_text(e: crate::forge::Error) -> String {
+    use crate::forge::Error::*;
+    match e {
+        BadRequest(m) | Forbidden(m) | NotFound(m) | TooLarge(m) | TooMany(m) => m,
+        Refused(v) => v.get("error").and_then(serde_json::Value::as_str).unwrap_or("refused").to_string(),
+        Internal(e) => format!("{e:#}"),
+    }
+}
+
+/// Replace the checkout's LFS pointer files with their objects, for a job that asked (`lfs: true`).
+/// This runs after the checkout and before the job's box or process starts, so every sandbox sees
+/// the real files as ordinary checkout contents and neither it nor mf needs git-lfs.
+fn materialize_lfs(ctx: &JobCtx, job: &PlannedJob, work: &Path) -> Result<()> {
+    let lfs = crate::lfs::Lfs::for_forge(ctx.forge).map_err(|e| anyhow::anyhow!("reading [lfs]: {e:?}"))?;
+    let Some(lfs) = lfs else {
+        bail!("job {}: lfs: true, but LFS isn't enabled on this server (mf.toml has no [lfs])", job.id);
+    };
+    for (path, oid) in lfs_pointers(work)? {
+        let (mut src, _) = lfs.download(ctx.repo_name, &oid).map_err(|e| anyhow::anyhow!("LFS: {}: {}", path.display(), forge_error_text(e)))?;
+        let dest = work.join(&path);
+        let mut out = std::fs::File::create(&dest).with_context(|| format!("writing the LFS object for {}", path.display()))?;
+        std::io::copy(&mut src, &mut out).with_context(|| format!("writing the LFS object for {}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// One job: a fresh checkout, the job's steps as a script outside it, run in
 /// the sandbox with the profile's paths and env.
 fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
@@ -3119,6 +3217,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         run_git(&["fetch", "--quiet", "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true upload-pack", "origin", ctx.sha], Some(&work))?;
     }
     run_git(&["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", ctx.sha], Some(&work))?;
+    if job.lfs {
+        materialize_lfs(ctx, job, &work)?;
+    }
     run_git(&["remote", "remove", "origin"], Some(&work))?;
     // A local main, so jobs can compare against it (e.g. "what changed").
     if let Some(m) = ctx.main {
@@ -4196,7 +4297,7 @@ mod tests {
     }
 
     fn job(id: &str) -> PlannedJob {
-        PlannedJob { id: id.into(), runs_on: "default".into(), needs: vec![], env: BTreeMap::new(), timeout_minutes: None, continue_on_error: false, publish: None, steps: vec![], notice: None }
+        PlannedJob { id: id.into(), runs_on: "default".into(), lfs: false, needs: vec![], env: BTreeMap::new(), timeout_minutes: None, continue_on_error: false, publish: None, steps: vec![], notice: None }
     }
 
     #[test]
@@ -4636,6 +4737,87 @@ mod tests {
         assert!(in_flight_waits("r", "gc2-same-commit", 7), "the newer take is still a run coming");
         flight_done(2);
         assert!(!in_flight_waits("r", "gc2-same-commit", 7), "both flights are done");
+    }
+
+    /// The fixture's mf.toml with CI that runs on this host, plus [lfs] when `lfs` is given.
+    fn ci_config(f: &crate::testfx::Fx, lfs: Option<&crate::testfx::FakeS3>) {
+        let mut cfg = "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n".to_string();
+        if let Some(s3) = lfs {
+            let secret = f.d.path().join("lfs.secret");
+            std::fs::write(&secret, "s").unwrap();
+            cfg.push_str(&format!("[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"mf/\"\naccess_key_id = \"k\"\nsecret_file = \"{}\"\n", s3.url, secret.display()));
+        }
+        std::fs::write(&f.forge.root.config, cfg).unwrap();
+    }
+
+    fn upload_lfs(f: &crate::testfx::Fx, body: &[u8]) -> String {
+        use sha2::Digest;
+        let oid = hex::encode(sha2::Sha256::digest(body));
+        let lfs = crate::lfs::Lfs::for_forge(&f.forge).unwrap().unwrap();
+        lfs.upload("r", &oid, body.len() as u64, &mut std::io::Cursor::new(body)).unwrap();
+        oid
+    }
+
+    fn pointer(body: &[u8]) -> String {
+        use sha2::Digest;
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n", hex::encode(sha2::Sha256::digest(body)), body.len())
+    }
+
+    /// Run one job on `branch` with `workflow`, the commit also holding `pointer` as big.bin.
+    fn run_ci_job(f: &crate::testfx::Fx, branch: &str, pointer: &str, workflow: &str) -> crate::forge::CiNote {
+        let _sha = f.commit_file(branch, Some("main"), "big.bin", pointer);
+        let sha = f.commit_file(branch, None, ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        f.forge.ci_note(&f.bare, &sha).unwrap().unwrap()
+    }
+
+    #[test]
+    fn ci_with_lfs_true_gets_the_objects_and_without_it_gets_the_pointers() {
+        drop(crate::ci::test_permit());
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        ci_config(&f, Some(&s3));
+        let body = b"the real LFS object, offline\n";
+        let _oid = upload_lfs(&f, body);
+        // No cached copy: the job's object is rebuilt from the store (its S3 here) as CI would.
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs/cache")).unwrap();
+        let ptr = pointer(body);
+        let with_lfs = "jobs:\n  test:\n    lfs: true\n    steps:\n      - run: test \"$(cat big.bin)\" = 'the real LFS object, offline'\n";
+        let note = run_ci_job(&f, "agent/mf-1l2.3-real", &ptr, with_lfs);
+        assert_eq!(note.status, "pass", "lfs: true reads the object's bytes: {note:?}");
+        // Without lfs: true the job sees the pointer file the commit holds, as it always has.
+        let without = "jobs:\n  test:\n    steps:\n      - run: grep -q '^oid sha256:' big.bin\n";
+        let note = run_ci_job(&f, "agent/mf-1l2.3-pointer", &ptr, without);
+        assert_eq!(note.status, "pass", "without it the pointer stays: {note:?}");
+    }
+
+    #[test]
+    fn a_job_with_lfs_true_whose_object_is_missing_fails_before_it_runs_naming_the_file() {
+        drop(crate::ci::test_permit());
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        ci_config(&f, Some(&s3));
+        let ptr = pointer(b"never uploaded\n");
+        let ran = f.d.path().join("ran");
+        let workflow = format!("jobs:\n  test:\n    lfs: true\n    steps:\n      - run: touch '{}'\n", ran.display());
+        let note = run_ci_job(&f, "agent/mf-1l2.3-missing", &ptr, &workflow);
+        assert_eq!(note.status, "error", "{note:?}");
+        let summary = note.jobs[0].summary.as_deref().unwrap_or_default();
+        assert!(summary.contains("big.bin"), "the summary names the file: {summary}");
+        assert!(!ran.exists(), "the job's step never ran");
+    }
+
+    #[test]
+    fn a_job_with_lfs_true_on_a_server_without_lfs_says_lfs_is_not_enabled() {
+        drop(crate::ci::test_permit());
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let workflow = "jobs:\n  test:\n    lfs: true\n    steps:\n      - run: 'true'\n";
+        let note = run_ci_job(&f, "agent/mf-1l2.3-no-store", "version https://git-lfs.github.com/spec/v1\n", workflow);
+        assert_eq!(note.status, "error", "{note:?}");
+        let summary = note.jobs[0].summary.as_deref().unwrap_or_default();
+        assert!(summary.contains("LFS isn't enabled on this server"), "{summary}");
     }
 
     #[test]
