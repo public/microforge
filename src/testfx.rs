@@ -57,7 +57,7 @@ pub fn fake_s3() -> FakeS3 {
             let resp = match req.method() {
                 tiny_http::Method::Get if query.contains("list-type=2") => {
                     let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
-                    let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len())).collect();
+                    let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>", v.len(), chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))).collect();
                     tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
                 }
                 tiny_http::Method::Get => match m.get(&key) {

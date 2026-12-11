@@ -1260,6 +1260,11 @@ pub fn lfs_record(c: &Connection, repo: &str, oid: &str, size: u64, added: &str)
 }
 
 /// The size of the LFS object `repo` holds under `oid`, or None when it holds none.
+/// How many repos hold `oid`: none means the LFS store doesn't have it (mf-1l2.6).
+pub fn lfs_holders(c: &Connection, oid: &str) -> Result<u64> {
+    Ok(c.query_row("SELECT COUNT(*) FROM lfs_objects WHERE oid = ?1", [oid], |r| r.get::<_, i64>(0))? as u64)
+}
+
 pub fn lfs_held(c: &Connection, repo: &str, oid: &str) -> Result<Option<u64>> {
     let n: Option<i64> = c.query_row("SELECT size FROM lfs_objects WHERE repo = ?1 AND oid = ?2", params![repo, oid], |r| r.get(0)).optional()?;
     Ok(n.map(|n| n as u64))

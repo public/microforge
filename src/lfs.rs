@@ -78,6 +78,10 @@ pub struct Chunk {
     pub zstd: bool,
 }
 
+/// A chunk no manifest names is swept only once it's this old: an upload puts its chunk, then its
+/// manifest, outside the GC lock, and a pass between the two mustn't take the chunk.
+const CHUNK_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 pub struct Lfs {
     cfg: LfsConfig,
     s3: Client,
@@ -241,19 +245,31 @@ impl Lfs {
             return Err(Error::BadRequest(format!("the upload's sha256 is {sum}, not the oid {oid}: nothing kept")));
         }
         tmp.as_file().sync_all()?;
-        // Already held here: the store has it, so a second upload of the same bytes sends nothing.
-        // The check, the store's writes and the record are under the GC lock: a pass must never
-        // delete a chunk that an upload is about to name in its manifest, or an object just as a
-        // second upload of it says it is held (mf-1l2.6).
+        // The store's writes happen outside the GC lock, so uploads run side by side (under it,
+        // they went one at a time: 0.9 MB/s for pen's 54 GB of references). An object some repo
+        // already holds is in the store, so its bytes aren't sent again. A pass can't take what this
+        // puts: it sweeps no chunk younger than CHUNK_SWEEP_AGE, and deletes manifests only of
+        // objects it has records for, which this one gets only below (mf-1l2.6).
+        let stored = {
+            let c = crate::store::open(&self.root).map_err(Error::Internal)?;
+            crate::store::lfs_holders(&c, oid).map_err(Error::Internal)? > 0
+        };
+        if !stored {
+            self.put_object(oid, got, tmp.path()).map_err(Error::Internal)?;
+        }
+        // The record, under the lock, with a last look: if the object was skipped as stored but a
+        // pass has since removed its last holder (and so its manifest), it's put again here.
         crate::store::with_file_lock(&self.gc_lock(), || -> anyhow::Result<()> {
             let c = crate::store::open(&self.root)?;
-            if crate::store::lfs_held(&c, repo, oid)?.is_none() {
-                self.put_object(oid, got, tmp.path())?;
-                crate::store::lfs_record(&c, repo, oid, got, &crate::forge::now())?;
-            } else {
+            if crate::store::lfs_held(&c, repo, oid)?.is_some() {
                 // Held already: uploaded again because a push is coming, so it is seen now.
                 crate::store::lfs_touch(&c, oid, &crate::forge::now())?;
+                return Ok(());
             }
+            if stored && crate::store::lfs_holders(&c, oid)? == 0 {
+                self.put_object(oid, got, tmp.path())?;
+            }
+            crate::store::lfs_record(&c, repo, oid, got, &crate::forge::now())?;
             Ok(())
         })
         .map_err(Error::Internal)?;
@@ -603,10 +619,18 @@ impl Lfs {
                 *named.entry(chunk.hash.clone()).or_default() += 1;
             }
         }
-        for key in self.s3.list(&self.s3.key("lfs/chunks/"))? {
+        for obj in self.s3.objects(&self.s3.key("lfs/chunks/"))? {
+            let key = obj.key;
             let hash = key.rsplit('/').next().unwrap_or(&key).to_string();
             if named.contains_key(&hash) {
                 continue;
+            }
+            // An upload puts its chunk before its manifest, outside this lock: a young chunk may
+            // be one whose manifest is on its way. A store that gives no time (a test's) is old.
+            if let Ok(at) = parse_time(&obj.modified) {
+                if now_at.signed_duration_since(at) < chrono::Duration::from_std(CHUNK_SWEEP_AGE).unwrap() {
+                    continue;
+                }
             }
             report.chunks.push(GcChunk { hash: hash.clone(), why: "no remaining manifest names it".into() });
             if !dry_run {
@@ -1169,6 +1193,59 @@ mod tests {
     }
 
     #[test]
+    fn uploads_write_the_store_outside_the_gc_lock() {
+        // Under the lock they went one at a time (0.9 MB/s for pen's references, 2026-12-11): an
+        // upload's chunk and manifest reach the store while another holds the lock, and only its
+        // record waits for it.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"written while the lock is held\n".repeat(30);
+        let oid = sha(&body);
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let lock = l.gc_lock();
+        std::thread::scope(|sc| {
+            sc.spawn(move || {
+                crate::store::with_file_lock(&lock, || -> anyhow::Result<()> {
+                    held_tx.send(()).unwrap();
+                    let _ = go_rx.recv_timeout(std::time::Duration::from_secs(30));
+                    Ok(())
+                })
+                .unwrap();
+            });
+            held_rx.recv().unwrap();
+            let up = sc.spawn(|| l.upload("r", &oid, body.len() as u64, &mut Cursor::new(&body)).unwrap());
+            let t = std::time::Instant::now();
+            while !has_manifest(&s3, &oid) {
+                assert!(t.elapsed() < std::time::Duration::from_secs(10), "the store was written while the lock was held");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(has_chunk(&s3, &oid));
+            assert_eq!(l.held("r", &oid).unwrap(), None, "the record waits for the lock");
+            go_tx.send(()).unwrap();
+            up.join().unwrap();
+        });
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64));
+    }
+
+    #[test]
+    fn a_chunk_no_manifest_names_yet_survives_a_pass_while_it_is_young() {
+        // An upload puts its chunk, then its manifest, outside the lock: a pass between them must
+        // not take the chunk.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let key = "mf/lfs/chunks/ab/cd/abcdef-a-chunk-on-its-way";
+        s3.objects.lock().unwrap().insert(key.into(), b"bytes".to_vec());
+        let r = l.gc_at(chrono::Utc::now(), false).unwrap();
+        assert!(r.chunks.is_empty() && s3.objects.lock().unwrap().contains_key(key), "young: kept ({})", r.text());
+        let r = l.gc_at(later(2), false).unwrap();
+        assert_eq!(r.chunks.len(), 1, "a day on, still named by nothing: swept");
+        assert!(!s3.objects.lock().unwrap().contains_key(key));
+    }
+
+    #[test]
     fn an_unreferenced_object_past_the_grace_goes_completely() {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
@@ -1384,7 +1461,8 @@ mod tests {
         set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
         let said = crate::maintenance::run_once(&f.forge.root, &crate::maintenance::MaintenanceConfig { every_hours: 24, prune_days: 0 }).unwrap();
         assert!(said.contains("lfs: removed 1 object(s)"), "{said}");
-        assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid) && !l.cache_path(&oid).exists());
+        // Its chunk is younger than CHUNK_SWEEP_AGE: it goes with the first pass after that.
+        assert!(!has_manifest(&s3, &oid) && has_chunk(&s3, &oid) && !l.cache_path(&oid).exists());
         assert_eq!(l.held("r", &oid).unwrap(), None);
     }
 
