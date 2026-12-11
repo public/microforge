@@ -27,7 +27,7 @@ tls_key = "/volumes/mf/tls/key.pem"
 sandbox = "spawn"
 jobs = 8
 timeout_s = 1800
-image = "microforge/ci@sha256:e1d1443b557725ddefec92ddf2d11223cbe0ba1c66d9ab1e68e62b02757d8df3"
+image = "microforge/ci@sha256:2df039ffb3ffdb684a76c87389b41fba450efe28897818ad793a6a0a83a3409f"
 memory = "2g"
 cpus = 2
 
