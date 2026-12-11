@@ -523,6 +523,31 @@ pub struct BoxEnd {
 /// How long past the job's timeout mf waits for its box to start, fetch and stop.
 pub const GRACE: Duration = Duration::from_secs(120);
 
+/// An error that is mf's own setup, before a job's box starts: packing the box's payload, writing
+/// its files, taking the fetched archive's copy (mf-cgr). It is mf's, not the job's, so a run is
+/// retried once, and a second one is reported as mf's: a CI note's summary starts "mf:", and the
+/// job's result says `mf_setup`.
+#[derive(Debug)]
+struct SetupFailed(String);
+
+impl std::fmt::Display for SetupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SetupFailed {}
+
+/// `why`, as an error that is mf's own setup failing, not the job's (mf-cgr).
+pub fn setup_failed(why: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(SetupFailed(why.into()))
+}
+
+/// Whether `e` is mf's own setup failing, not the job's (mf-cgr).
+pub fn is_setup_failure(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<SetupFailed>())
+}
+
 /// Runs one job in a child box: `boxdir` (its checkout, job.sh and run.sh) is
 /// its payload, `log` gets its output. The child's zone has no reach and its
 /// timeout is the job's plus time to fetch its payload.
@@ -539,11 +564,8 @@ pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Pat
 fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, room_wait: Duration) -> Result<BoxEnd> {
     // Beside the box directory, not in it, so the tarball doesn't pack itself.
     let tarball = boxdir.with_extension("tar");
-    let out = Command::new("tar").arg("-C").arg(boxdir).arg("-cf").arg(&tarball).arg(".").output().context("packing the job")?;
-    if !out.status.success() {
-        bail!("packing the job: {}", String::from_utf8_lossy(&out.stderr));
-    }
-    let f = std::fs::OpenOptions::new().create(true).append(true).open(log).with_context(|| format!("opening {}", log.display()))?;
+    pack(boxdir, &tarball)?;
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
     feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default() });
@@ -554,11 +576,28 @@ fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: 
     ended.map(|ended| BoxEnd { ended, node })
 }
 
+/// Packs a box directory as its box's payload: the checkout, the job's script and the prelude.
+/// A failure here is mf's own setup, not the job's (mf-cgr: a sibling linking a fetched archive
+/// while tar read it made "file changed as we read it" fail every wicket job one night).
+fn pack(boxdir: &Path, tarball: &Path) -> Result<()> {
+    // No test can make tar say "file changed as we read it" on purpose; this stands in for it.
+    #[cfg(test)]
+    if let Some(why) = tests::pack_refused(boxdir) {
+        return Err(setup_failed(format!("packing the job: {why}")));
+    }
+    let out = Command::new("tar").arg("-C").arg(boxdir).arg("-cf").arg(tarball).arg(".").output().map_err(|e| setup_failed(format!("packing the job: {e}")))?;
+    if !out.status.success() {
+        return Err(setup_failed(format!("packing the job: {}", String::from_utf8_lossy(&out.stderr))));
+    }
+    Ok(())
+}
+
 /// Runs a box, and a box that ends for an infrastructure reason (not the job's own) once more,
 /// with the node it failed on avoided (mf-30k). `infra` says why an end is the infrastructure's
 /// (None: the job's own). Both ends are counted against the node they ran on, and the job's log
 /// says "retried on <node>: <why>", or "retried: <why>" when its wicket names no node. A second
-/// infrastructure failure is reported as any box's is.
+/// infrastructure failure is reported as any box's is. mf's own setup failing before the box starts
+/// gets the same one retry, saying "retried: mf's own setup failed: <why>" (mf-cgr).
 #[allow(clippy::too_many_arguments)]
 pub fn run_retrying<F>(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, root: &Path, infra: F) -> Result<BoxEnd>
 where
@@ -572,10 +611,30 @@ where
     }
     let asked = Nodes { avoid: &avoid, prefer: child.nodes.prefer, only: child.nodes.only };
     let from = log_len(log);
-    let first = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
+    // mf's own setup failing (packing the payload, say) never started the box, so it isn't the
+    // job's: it gets the one retry an infrastructure end gets, and says so in the log (mf-cgr).
+    let mut retried_setup = false;
+    let first = loop {
+        match run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out) {
+            Ok(end) => break end,
+            Err(e) if is_setup_failure(&e) && !retried_setup => {
+                retried_setup = true;
+                let line = format!("microforge: retried: mf's own setup failed: {e:#}\n");
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                    let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let Some(why) = infra(&first.ended, &log_since(log, from)) else { return Ok(first) };
     let node = first.node.clone();
     record_failure(root, node.as_deref(), &why);
+    // Its one retry went on mf's setup: this retried box's end is the job's result, as a second
+    // infrastructure failure is.
+    if retried_setup {
+        return Ok(first);
+    }
     let line = match &node {
         Some(n) => format!("microforge: retried on {n}: {why}\n"),
         None => format!("microforge: retried: {why}\n"),
@@ -1923,6 +1982,46 @@ mod tests {
     }
 
     #[test]
+    fn a_packing_failure_is_mfs_own_setup_so_the_job_is_retried_once_and_then_runs() {
+        // mf-cgr: "packing the job: tar: ./.mf-fetched.tar: file changed as we read it" ended the
+        // job as its own failure, and the merge queue dropped 69 wicket candidates on it. Packing
+        // is mf's setup, before the box starts: it is tried once more, and the log says so.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        fail_packing(dir.path(), 1, "tar: ./.mf-fetched.tar: file changed as we read it");
+        let log = root.path().join("job.log");
+        let end = run_job(gw, &feed, root.path(), dir.path(), &log);
+        assert_eq!(end.ended, Ended::Exited(0), "the job ran on the retry, and passed");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("microforge: retried: mf's own setup failed: packing the job: tar: ./.mf-fetched.tar: file changed as we read it"), "{text}");
+        assert_eq!(text.matches("microforge: retried").count(), 1, "retried once: {text}");
+        assert_eq!(asks.lock().unwrap().len(), 1, "the one box that started was the retry's");
+    }
+
+    #[test]
+    fn a_second_setup_failure_is_mfs_and_no_box_ever_starts() {
+        // Its one retry went on mf's setup: a second failure is still mf's (mf-cgr), not the job's,
+        // and is reported as it is. No box ever started, so there is no job to have failed.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        fail_packing(dir.path(), 2, "tar: ./.mf-fetched.tar: file changed as we read it");
+        let log = root.path().join("job.log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default() };
+        let e = run_retrying(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None, root.path(), |e, _| job_infrastructure(e)).unwrap_err();
+        assert!(is_setup_failure(&e), "mf's own, not the job's: {e:#}");
+        assert!(format!("{e:#}").starts_with("packing the job: tar: "), "{e:#}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {text}");
+        assert!(asks.lock().unwrap().is_empty(), "no box was ever spawned");
+    }
+
+    #[test]
     fn a_retry_with_no_node_to_avoid_says_so_and_a_second_failure_is_reported_as_any() {
         // An older wicket names no node: the retry can't avoid one, and says just why.
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -2127,8 +2226,25 @@ mod tests {
         (format!("http://127.0.0.1:{port}/mcp"), spawns)
     }
 
+    /// Box directories whose packing a test makes fail, with how many times and why (mf-cgr): no
+    /// test can make tar say "file changed as we read it" on purpose, so this stands in for it.
+    static PACK_FAILS: Mutex<Vec<(std::path::PathBuf, usize, String)>> = Mutex::new(Vec::new());
+
+    /// Makes packing fail the next `times` times for a box directory under `under` (a test's box,
+    /// or the data root's work directory a job's box is made under).
+    pub(crate) fn fail_packing(under: &std::path::Path, times: usize, why: &str) {
+        PACK_FAILS.lock().unwrap().push((under.to_path_buf(), times, why.to_string()));
+    }
+
+    /// Whether a test made this box directory's packing fail, and why (mf-cgr).
+    pub(crate) fn pack_refused(boxdir: &std::path::Path) -> Option<String> {
+        let mut g = PACK_FAILS.lock().unwrap();
+        let i = g.iter().position(|(under, n, _)| *n > 0 && boxdir.starts_with(under))?;
+        g[i].1 -= 1;
+        Some(g[i].2.clone())
+    }
 }
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).
 #[cfg(test)]
-pub(crate) use tests::{BoxPlan, box_gateway, passing_gateway, SpawnGate};
+pub(crate) use tests::{BoxPlan, box_gateway, fail_packing, passing_gateway, SpawnGate};

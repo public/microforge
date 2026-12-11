@@ -1336,6 +1336,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, after_
                 ),
                 steps: vec![],
                 box_started: None,
+                mf_setup: None,
             },
         })
         .collect();
@@ -1415,6 +1416,9 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, after_
                             let at = v.iter().position(|(r, n, j, _)| r == &job.repo && *n == run && j == &pj.id).map(|k| v.remove(k).3);
                             at
                         };
+                        // mf's own setup failing is mf's, never the job's (mf-cgr): its summary says
+                        // so, and the note keeps it for the queue to test the candidate again.
+                        let mf_setup = matches!(&outcome, Err(e) if ci_spawn::is_setup_failure(e));
                         let (status, summary) = match outcome {
                             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
                             Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
@@ -1430,9 +1434,13 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, after_
                                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
                                     let _ = std::io::Write::write_all(&mut f, format!("microforge: {e:#}\n").as_bytes());
                                 }
+                                let summary = match mf_setup {
+                                    true => format!("mf: {e:#}"),
+                                    false => format!("{e:#}"),
+                                };
                                 // A runner job a newer main commit took over (mf-chb.9) is skipped, not failed.
                                 // mf-3mx: it waits on the newer run, and takes its outcome.
-                                if format!("{e:#}").starts_with(SUPERSEDED) { ("pending", format!("{e:#}")) } else { ("error", format!("{e:#}")) }
+                                if format!("{e:#}").starts_with(SUPERSEDED) { ("pending", summary) } else { ("error", summary) }
                             }
                         };
                         // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
@@ -1470,6 +1478,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, after_
                         n.jobs[i].status = status.into();
                         n.jobs[i].summary = Some(summary);
                         n.jobs[i].steps = steps;
+                        n.jobs[i].mf_setup = mf_setup.then_some(true);
                         let total = jt.elapsed().as_secs();
                         let (waited_s, ran_s) = split_seconds(total, n.jobs[i].started.as_deref(), box_started.as_deref());
                         n.jobs[i].duration_s = Some(total);
@@ -2935,7 +2944,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
         match (kept_fetch(root, &key), map.get(&id).cloned()) {
             (Some((tar, from_run)), _) => {
                 // Taken under the lock the prune takes, so it can't go between the lookup and this.
-                take_fetch(&tar, &dest)?;
+                setup_retrying(log_path, || take_fetch(&tar, &dest))?;
                 Claim::Kept(from_run)
             }
             (None, Some(s)) => Claim::Wait(s),
@@ -2967,7 +2976,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
                     // there to link, not taken by another key's keep before this job has it.
                     let linked = {
                         let _g = FETCHING.lock().unwrap();
-                        tar.is_file().then(|| take_fetch(tar, &dest)).transpose()?
+                        tar.is_file().then(|| setup_retrying(log_path, || take_fetch(tar, &dest))).transpose()?
                     };
                     match linked {
                         Some(()) => {
@@ -3190,6 +3199,23 @@ fn materialize_lfs(ctx: &JobCtx, job: &PlannedJob, work: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Runs one of mf's own setup steps for a job's box, and once more if it fails: that failure is
+/// mf's, not the job's (mf-cgr: packing a box, writing its files, taking a fetched archive's copy),
+/// so it is retried as a box that ended for the infrastructure's sake is, and the log says so in
+/// the same words. A second failure is still mf's: the job ends as mf's, its summary starting
+/// "mf:" and its result saying `mf_setup`, never as the job's own failure.
+fn setup_retrying<T>(log: &Path, mut step: impl FnMut() -> Result<T>) -> Result<T> {
+    match step() {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                let _ = std::io::Write::write_all(&mut f, format!("microforge: retried: mf's own setup failed: {e:#}\n").as_bytes());
+            }
+            step().map_err(|e| ci_spawn::setup_failed(format!("{e:#}")))
+        }
+    }
+}
+
 /// One job: a fresh checkout, the job's steps as a script outside it, run in
 /// the sandbox with the profile's paths and env.
 fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
@@ -3230,7 +3256,6 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         run_git(&["branch", "--force", "main", m], Some(&work))?;
     }
     let script = boxdir.join("job.sh");
-    std::fs::write(&script, workflow::script(job))?;
 
     let mut env = profile.env.clone();
     env.insert("MF_SHA".into(), ctx.sha.into());
@@ -3240,13 +3265,20 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         env.insert("MF_BASE".into(), m.into());
     }
 
-    let log = std::fs::File::create(log_path)?;
-    if let Some(n) = &job.notice {
-        std::io::Write::write_all(&mut &log, format!("{n}\n").as_bytes())?;
-    }
+    // mf's own setup, before the job's box: its log and its files in the box. A failure here is
+    // mf's, not the job's, so each is tried once more and a second failure is reported as mf's
+    // (mf-cgr); the log says so in the same words a retried box's does.
+    let log = setup_retrying(log_path, || {
+        let log = std::fs::File::create(log_path)?;
+        if let Some(n) = &job.notice {
+            std::io::Write::write_all(&mut &log, format!("{n}\n").as_bytes())?;
+        }
+        Ok(log)
+    })?;
+    setup_retrying(log_path, || Ok(std::fs::write(&script, workflow::script(job))?))?;
     let publish = job.publish.as_ref().filter(|_| ctx.may_publish);
     if job.publish.is_some() && !ctx.may_publish {
-        std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(log_path)?, b"microforge: this job publishes only in a run on main; it publishes nothing here\n")?;
+        setup_retrying(log_path, || Ok(std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(log_path)?, b"microforge: this job publishes only in a run on main; it publishes nothing here\n")?))?;
     }
     if let Sandbox::Spawn(r) = sandbox {
         let mut prelude = box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays);
@@ -3254,7 +3286,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             prelude = with_publish_upload(&prelude, "\"$MF_BOX\"", &p.files);
         }
         prelude = with_out_upload(&prelude, "\"$MF_BOX\"");
-        std::fs::write(boxdir.join("run.sh"), prelude)?;
+        setup_retrying(log_path, || Ok(std::fs::write(boxdir.join("run.sh"), &prelude)?))?;
         let feed = ci_spawn::Feed::shared(r.feed_port)?;
         feed.offer_to_children(&r.gateway)?;
         let name = box_name(job);
@@ -3326,7 +3358,8 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             c
         }
         Sandbox::Wicket(w) => {
-            std::fs::write(boxdir.join("run.sh"), box_prelude_in(&env, "/workspace", &profile.ro_binds, &profile.overlays))?;
+            let prelude = box_prelude_in(&env, "/workspace", &profile.ro_binds, &profile.overlays);
+            setup_retrying(log_path, || Ok(std::fs::write(boxdir.join("run.sh"), &prelude)?))?;
             let manifest = tmp.path().join("job.yaml");
             std::fs::write(&manifest, box_manifest(job, &profile.boxed, timeout)?)?;
             let mut c = Command::new(&w.bin);
@@ -3883,6 +3916,43 @@ mod tests {
         let a = asks.lock().unwrap();
         assert_eq!(a.len(), 2, "one retry, not more: {:?}", *a);
         assert!(a[1].0.iter().any(|n| n == "n1"), "the retry avoids the node that failed: {:?}", a[1]);
+    }
+
+    #[test]
+    fn a_job_whose_setup_fails_twice_ends_as_mfs_own_error_in_its_summary_and_its_result() {
+        // mf-cgr: mf's own setup failing twice is still mf's, never the job's. The summary says so
+        // and the job's result says `mf_setup`, which the merge queue reads to test a candidate
+        // again rather than drop it (2026-12-11: one packing failure dropped 69 wicket candidates).
+        drop(crate::ci::test_permit());
+        let f = crate::testfx::fx();
+        // The process has one job feed, on one port; it's this test's [ci.spawn] feed_port.
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false },
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false },
+        ]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        crate::ci_spawn::fail_packing(&f.forge.root.work_dir(), 2, "tar: ./.mf-fetched.tar: file changed as we read it");
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        let sha = f.commit_file("agent/mf-cgr-setup", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-cgr-setup".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "error", "{note:?}");
+        let j = &note.jobs[0];
+        let summary = j.summary.as_deref().unwrap_or_default();
+        assert!(summary.starts_with("mf: packing the job: tar: "), "the summary says it is mf's: {summary}");
+        assert_eq!(j.mf_setup, Some(true), "the result records that it is mf's: {j:?}");
+        assert!(asks.lock().unwrap().is_empty(), "no box was ever spawned: the failure was mf's setup, before it");
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
+        assert_eq!(log.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {log}");
     }
 
     /// A profile with `fetch = true`, as `[ci]` and `[ci.profile.*]` give one.
@@ -4795,6 +4865,29 @@ mod tests {
         assert!(in_flight_waits("r", "gc2-same-commit", 7), "the newer take is still a run coming");
         flight_done(2);
         assert!(!in_flight_waits("r", "gc2-same-commit", 7), "both flights are done");
+    }
+
+    #[test]
+    fn one_of_mfs_own_setup_steps_is_tried_once_more_and_a_second_failure_is_still_mfs() {
+        // mf-cgr: a failure in mf's own setup before the box starts (writing the box's files, its
+        // log, taking a fetched archive's copy) is mf's, not the job's. It is tried once more,
+        // saying so, and a second failure is still mf's (the note's summary then starts "mf:").
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("job.log");
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let v = setup_retrying(&log, || {
+            if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(anyhow::anyhow!("writing the box's run.sh: no space left on device"));
+            }
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!(v, 7, "the second try's answer");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("microforge: retried: mf's own setup failed: writing the box's run.sh: no space left on device"), "{text}");
+        let err = setup_retrying(&log, || Err::<(), _>(anyhow::anyhow!("copying the fetched archive into the box: input/output error"))).unwrap_err();
+        assert!(ci_spawn::is_setup_failure(&err), "a second failure is still mf's: {err:#}");
+        assert!(format!("{err:#}").starts_with("copying the fetched archive into the box"), "{err:#}");
     }
 
     /// The fixture's mf.toml with CI that runs on this host, plus [lfs] when `lfs` is given.

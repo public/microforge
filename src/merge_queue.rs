@@ -52,9 +52,17 @@ pub struct Entry {
     /// The branch's head its candidate was built from: a push since means a rebuild.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// How many times mf has tested the candidate again after a run that failed only on mf's own
+    /// setup (mf-cgr): at most once, then a failure like it is the candidate's drop.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retests: u32,
     /// Its row in mf.db (0 before it has one).
     #[serde(skip)]
     pub id: i64,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Entry {
@@ -75,6 +83,7 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
     crate::store::add_column(&c, "merge_queue", "first_at", "INTEGER")?;
     crate::store::add_column(&c, "merge_queue", "base", "TEXT")?;
     crate::store::add_column(&c, "merge_queue", "head", "TEXT")?;
+    crate::store::add_column(&c, "merge_queue", "retests", "INTEGER")?;
     // The file an older mf kept, once.
     let old = forge.root.dir.join("merge-queue.json");
     if old.exists() {
@@ -92,19 +101,19 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
 
 fn insert(c: &rusqlite::Connection, e: &Entry) -> Result<i64> {
     c.execute(
-        "INSERT INTO merge_queue (repo, git_ref, by, on_behalf_of, added, state, why, sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        rusqlite::params![e.repo, e.git_ref, e.by, e.on_behalf_of, e.added, e.state, e.why, e.sha],
+        "INSERT INTO merge_queue (repo, git_ref, by, on_behalf_of, added, state, why, sha, retests) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![e.repo, e.git_ref, e.by, e.on_behalf_of, e.added, e.state, e.why, e.sha, e.retests],
     )?;
     Ok(c.last_insert_rowid())
 }
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
     let c = db(forge)?;
-    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head FROM merge_queue
+    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head, retests FROM merge_queue
          ORDER BY CASE WHEN state = 'rebased' THEN 0 WHEN first_at IS NOT NULL THEN 1 ELSE 2 END, first_at DESC, id")?;
     let v = st
         .query_map([], |r| {
-            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)? })
+            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)?, retests: r.get::<_, Option<u32>>(11)?.unwrap_or(0) })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
@@ -119,7 +128,7 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
     let c = db(forge)?;
     let tx = c.unchecked_transaction()?;
     for e in changed {
-        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3, base = ?4, head = ?5 WHERE id = ?6", rusqlite::params![e.state, e.why, e.sha, e.base, e.head, e.id])?;
+        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3, base = ?4, head = ?5, retests = ?6 WHERE id = ?7", rusqlite::params![e.state, e.why, e.sha, e.base, e.head, e.retests, e.id])?;
     }
     tx.execute(
         "DELETE FROM merge_queue WHERE state NOT IN ('queued', 'rebased') AND id NOT IN
@@ -166,6 +175,7 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<
             sha: Some(sha),
             base: None,
             head: None,
+            retests: 0,
             id: 0,
         };
         e.id = insert(&tx, &e)?;
@@ -431,6 +441,26 @@ fn failed_run(cand: &str, n: Option<&crate::forge::CiNote>) -> (String, serde_js
     (why, serde_json::json!({ "run": n.run, "candidate": cand, "jobs": jobs, "log": format!("mf ci log {}", n.run) }))
 }
 
+/// Whether a run's every failing job failed on mf's own setup, not on the job (mf-cgr): a candidate
+/// whose run failed only that way says nothing about the candidate, so the queue tests it again
+/// rather than dropping it.
+fn mf_setup_only(n: &crate::forge::CiNote) -> bool {
+    let bad: Vec<&crate::forge::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
+    !bad.is_empty() && bad.iter().all(|j| j.mf_setup == Some(true))
+}
+
+/// Queues a run of `e`'s candidate for CI, once: a candidate already in the spool isn't spooled
+/// again (the queue steps every few seconds).
+fn spool_candidate(forge: &Forge, e: &Entry) -> Result<()> {
+    let cand = e.sha.clone().unwrap_or_default();
+    let c = crate::store::open(&forge.root.dir)?;
+    if crate::store::spool_holds(&c, &e.repo, &cand)? {
+        return Ok(());
+    }
+    let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand, pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![] };
+    crate::hooks::spool_job(&forge.root.dir, &job)
+}
+
 /// Whether a run that started at `started` began before `added` (both RFC 3339); unknown is no.
 fn started_before(started: &str, added: &str) -> bool {
     match (chrono::DateTime::parse_from_rfc3339(started), chrono::DateTime::parse_from_rfc3339(added)) {
@@ -515,14 +545,35 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         }
     }
     // 3. A failure directly on a pass (or on main) is that branch's own: drop it alone. The ones
-    //    above it are rebuilt without it below.
+    //    above it are rebuilt without it below. A run that failed only on mf's own setup (mf-cgr) is
+    //    no verdict on the candidate: it is tested once more before it is dropped, saying why.
+    let mut retesting: Option<usize> = None;
     let rest = &chain[merged.min(chain.len())..];
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error"))) {
         if f == 0 {
             let (i, cand, _) = &rest[0];
             let note = forge.ci_note(&repo, cand).map_err(|x| anyhow::anyhow!("{x:?}"))?.filter(|n| &n.sha == cand);
             let (why, more) = failed_run(cand, note.as_ref());
-            drop_with(forge, name, &repo, &mut q[*i], why, more);
+            let e = &mut q[*i];
+            let mf_only = note.as_ref().is_some_and(mf_setup_only);
+            if mf_only && e.retests == 0 {
+                e.retests = 1;
+                e.why = format!("{why}; that is mf's own setup, so its candidate is tested again once");
+                spool_candidate(forge, e)?;
+                retesting = Some(*i);
+            } else if mf_only {
+                // Its retest hasn't run yet (its row is still in the spool, or a worker has it):
+                // wait for that run's verdict, not the old failure's.
+                let c = crate::store::open(&forge.root.dir)?;
+                if crate::store::spool_holds(&c, &e.repo, cand)? {
+                    e.why = format!("{why}; that is mf's own setup, and its retest waits for a worker");
+                    retesting = Some(*i);
+                } else {
+                    drop_with(forge, name, &repo, e, format!("{why}; mf's own setup again after a retest"), more);
+                }
+            } else {
+                drop_with(forge, name, &repo, e, why, more);
+            }
         }
     }
     // 4. The open entries' candidates, stacked on main and each other: kept while they still
@@ -594,17 +645,14 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         };
         e.why = match st[k].as_deref() {
             Some("pass") => format!("{} passed; merging with the batch", &cand[..12]),
+            Some("fail") | Some("error") if retesting == Some(i) => e.why.clone(),
             Some("fail") | Some("error") => format!("{} didn't pass, with the {k} branch(es) ahead of it: finding which one", &cand[..12]),
             Some(_) => format!("testing {}{on}", &cand[..12]),
             None if Some(k) == run => {
                 // Once: it has no CI note until a worker starts it, and the queue steps every few
                 // seconds (2026-12-06: 459 copies of two candidates piled up, and every page that
                 // lists the spool took a minute).
-                let c = crate::store::open(&forge.root.dir)?;
-                if !crate::store::spool_holds(&c, &e.repo, &cand)? {
-                    let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![] };
-                    crate::hooks::spool_job(&forge.root.dir, &job)?;
-                }
+                spool_candidate(forge, e)?;
                 if k + 1 == n { format!("testing {}{on}, for the batch of {n}", &cand[..12]) } else { format!("testing {}{on}, to find which branch failed the batch", &cand[..12]) }
             }
             None if run.is_some_and(|r| k < r) => format!("{} waits for the test of the batch above it", &cand[..12]),
@@ -874,7 +922,7 @@ mod tests {
         forge.repo_create(&owner, "r").unwrap();
         let c = db(&forge).unwrap();
         for (b, state) in [("a", "rebased"), ("b", "queued"), ("c", "queued"), ("d", "merged")] {
-            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, base: None, head: None, id: 0 };
+            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, base: None, head: None, retests: 0, id: 0 };
             insert(&c, &e).unwrap();
         }
         let moved = first(&forge, &owner, "r", &["agent/c".into(), "agent/a".into(), "agent/d".into()]).unwrap();
@@ -904,5 +952,99 @@ mod tests {
         save_changed(&forge, &[&e]).unwrap();
         let q = load(&forge).unwrap();
         assert_eq!((q[0].state.as_str(), q[1].state.as_str()), ("dropped", "merged"));
+    }
+
+    /// A failed CI run's note for `sha`: one job with `status`, its summary, and whether its failure
+    /// was mf's own setup (mf-cgr).
+    fn failed_note(f: &crate::testfx::Fx, sha: &str, run: u64, started: &str, jobs: serde_json::Value) {
+        let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "error", "run": run, "sha": sha, "ref": "refs/heads/agent/b", "started": started, "log": format!("mf ci log {run}"), "jobs": jobs,
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+    }
+
+    /// A job that didn't pass, and whether mf's own setup was its failure.
+    fn job(status: &str, summary: &str, mf_setup: bool) -> serde_json::Value {
+        let mut j = serde_json::json!({ "job": "ci/test", "runs_on": "rust", "status": status, "summary": summary });
+        if mf_setup {
+            j["mf_setup"] = serde_json::json!(true);
+        }
+        j
+    }
+
+    /// The worker takes the candidate's spooled row and ends, as a run does before its verdict.
+    fn worker_takes_the_row(f: &crate::testfx::Fx) {
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let (id, _) = crate::store::spool_claim(&c, "w", i64::MAX).unwrap().unwrap();
+        crate::store::spool_done(&c, id).unwrap();
+    }
+
+    #[test]
+    fn a_candidate_that_failed_only_on_mfs_own_setup_is_tested_again_once_then_dropped() {
+        // mf-cgr: "packing the job" is mf's setup, not the job's, yet the queue dropped 69 wicket
+        // candidates on it in one night. Such a run is no verdict on the candidate: it is tested
+        // once more, and only a second failure like it drops it, saying why.
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&head), 1, "its candidate is tested");
+        worker_takes_the_row(&f);
+        failed_note(&f, &head, 1, "2999-01-01T00:00:00Z", serde_json::json!([job("error", "mf: packing the job: tar: ./.mf-fetched.tar: file changed as we read it", true)]));
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "rebased", "not dropped on mf's own setup: {e:?}");
+        assert_eq!(e.retests, 1, "counted once: {e:?}");
+        assert!(e.why.contains("mf's own setup") && e.why.contains("tested again once"), "{}", e.why);
+        assert_eq!(f.spooled(&head), 1, "its candidate runs again");
+        // While that retest waits in the spool it must not be dropped on the old run's failure.
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "rebased", "not dropped while its retest waits: {e:?}");
+        assert!(e.why.contains("retest waits for a worker"), "{}", e.why);
+        assert_eq!(f.spooled(&head), 1, "one row, not a second");
+        worker_takes_the_row(&f);
+        failed_note(&f, &head, 2, "2999-01-02T00:00:00Z", serde_json::json!([job("error", "mf: packing the job: tar: ./.mf-fetched.tar: file changed as we read it", true)]));
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "dropped", "a second one drops it: {e:?}");
+        assert!(e.why.contains("run 2") && e.why.contains("mf's own setup again after a retest"), "{}", e.why);
+        assert_eq!(f.spooled(&head), 0, "no third test");
+    }
+
+    #[test]
+    fn a_candidates_own_failure_drops_it_at_once_with_no_retest() {
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        worker_takes_the_row(&f);
+        failed_note(&f, &head, 3, "2999-01-01T00:00:00Z", serde_json::json!([job("fail", "step 3 (tests) failed: exit 101", false)]));
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert_eq!(e.retests, 0);
+        assert!(e.why.contains("run 3") && !e.why.contains("mf's own setup"), "{}", e.why);
+        assert_eq!(f.spooled(&head), 0, "no retest");
+    }
+
+    #[test]
+    fn a_failure_that_is_not_all_mfs_drops_the_candidate_at_once() {
+        // One job of mf's and one of the candidate's is the candidate's: as today.
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        worker_takes_the_row(&f);
+        failed_note(&f, &head, 4, "2999-01-01T00:00:00Z", serde_json::json!([
+            job("error", "mf: packing the job: tar: file changed as we read it", true),
+            job("fail", "step 3 (tests) failed: exit 101", false),
+        ]));
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert_eq!(e.retests, 0);
+        assert_eq!(f.spooled(&head), 0, "no retest");
     }
 }

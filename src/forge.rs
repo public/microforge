@@ -83,6 +83,11 @@ pub struct JobResult {
     /// waiting, this to its end is running (Alex, 2026-12-06: never one total).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_started: Option<String>,
+    /// Set when this job failed on mf's own setup, not on anything of the job's: packing its
+    /// payload, writing its files or taking a fetched archive's copy (mf-cgr). Its summary starts
+    /// "mf:", and the merge queue reads this to test a candidate again rather than drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mf_setup: Option<bool>,
 }
 
 /// One step of a job: its name, pass | fail | skipped, and how long it took.

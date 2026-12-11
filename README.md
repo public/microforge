@@ -165,7 +165,9 @@ the one ahead to merge and then run again. When the front candidate passes, its 
 next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
 branch, saying why; a failure counts against a branch only when everything ahead of it passed
 (otherwise the failure may be the one ahead's, which is dropped first), and the candidates
-behind a dropped branch are rebuilt without it. A push to a queued branch rebuilds its candidate.
+behind a dropped branch are rebuilt without it. A run that failed only on mf's own setup (never on
+any job of the branch: its jobs' results say so) is no verdict on the branch: the queue tests the
+candidate once more before dropping it (mf-cgr). A push to a queued branch rebuilds its candidate.
 
 ## Credentials
 
@@ -299,7 +301,11 @@ git config --global credential.https://home1.local:20000.helper \
   `"wicket"`. Each box records the node it ran on (spawn's answer, else its `run_finished`); a
   box that ends for the infrastructure's sake, not the job's (no status, its payload never
   fetched, or a fetch box with no output or network errors), runs once more with that node
-  avoided, saying `retried on <node>: <why>` in the job log. A node with three such failures in
+  avoided, saying `retried on <node>: <why>` in the job log. A failure of mf's own setup before
+  the box starts (packing its payload, writing its files, taking a fetched archive's copy) is
+  mf's too: it is tried once more, saying `retried: mf's own setup failed: <why>`, and a second
+  one ends the job as an error whose summary starts `mf:` (its result records `mf_setup`, so the
+  merge queue tests the candidate again; mf-cgr). A node with three such failures in
   an hour is suspect: every spawn avoids it, and every ten minutes a canary box (the CI image
   running `true`, `only: [node]`) tests it, taking it back into CI when one passes. `mf ci drain
   --json` and the queue page name the suspect nodes.
