@@ -138,6 +138,9 @@ pub struct Request {
     url: String,
     headers: hyper::HeaderMap,
     remote: Option<SocketAddr>,
+    /// Whether this connection is TLS: an href mf hands back has to say the scheme the client
+    /// reached it by (git-lfs's batch actions are absolute URLs, mf-1l2.1).
+    secure: bool,
     len: Option<u64>,
     body: BodyReader,
     reply: Option<oneshot::Sender<Response>>,
@@ -165,6 +168,11 @@ impl Request {
 
     pub fn remote_addr(&self) -> Option<SocketAddr> {
         self.remote
+    }
+
+    /// Whether the client reached mf over TLS on this connection.
+    pub fn secure(&self) -> bool {
+        self.secure
     }
 
     pub fn as_reader(&mut self) -> &mut BodyReader {
@@ -359,7 +367,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TimedIo<T> {
 
 pub type Handler = Arc<dyn Fn(Request) + Send + Sync>;
 
-async fn serve_conn<S>(stream: S, remote: Option<SocketAddr>, t: Timeouts, h: Handler)
+async fn serve_conn<S>(stream: S, remote: Option<SocketAddr>, secure: bool, t: Timeouts, h: Handler)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -377,6 +385,7 @@ where
                 url,
                 headers: parts.headers,
                 remote,
+                secure,
                 len,
                 body: BodyReader { rx: brx, cur: Bytes::new(), done: false },
                 reply: Some(rtx),
@@ -425,10 +434,10 @@ pub fn serve(listen: &str, tls: Option<Arc<rustls::ServerConfig>>, t: Timeouts, 
             tokio::spawn(async move {
                 let _permit = permit;
                 match acceptor {
-                    None => serve_conn(s, Some(remote), t, h).await,
+                    None => serve_conn(s, Some(remote), false, t, h).await,
                     Some(a) => {
                         if let Ok(Ok(tls)) = tokio::time::timeout(t.header, a.accept(s)).await {
-                            serve_conn(tls, Some(remote), t, h).await;
+                            serve_conn(tls, Some(remote), true, t, h).await;
                         }
                     }
                 }

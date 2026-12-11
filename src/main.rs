@@ -11,6 +11,7 @@ mod git;
 mod hooks;
 mod identity_api;
 mod http;
+mod lfs;
 mod issues;
 mod logstream;
 mod wake;
@@ -859,6 +860,7 @@ fn run(cli: Cli) -> Result<i32> {
             root.config = config.clone();
             ci::Settings::load(&root)?;
             backup::BackupConfig::load(&root)?;
+            lfs::LfsConfig::load(&root)?;
             maintenance::MaintenanceConfig::load(&root)?;
             retention::RetentionConfig::load(&root)?;
             passkeys::WebConfig::load(&root)?;

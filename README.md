@@ -444,6 +444,34 @@ filled in with the store's endpoint, bucket and prefix: a guide an agent can fol
 the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its
 `tools/mf.sha256` (uploaded when it changes).
 
+## Git LFS
+
+With `[lfs]` in mf.toml, a repo can hold files tracked by Git LFS (mf-1l2.1), and plain
+`git lfs` pushes and clones them through mf with an mf token (a credential helper set up by
+`mf setup` answers it, as it does git):
+
+```toml
+[lfs]
+cache_gb = 20         # whole objects kept on the data root's volume; the least recently used go first
+max_object_mb = 500   # one object's cap
+[lfs.s3]
+endpoint = "https://s3.us-west-004.backblazeb2.com"
+bucket = "microforge-lfs"
+region = "us-west-004"
+prefix = "lfs/"
+access_key_id = "..."
+secret_file = "/run/secrets/mf-lfs-s3"   # the LFS bucket's own key, never the backups'
+```
+
+The store is the canonical copy: each object is a manifest, `lfs/manifests/<oid>`, naming its
+chunks under `lfs/chunks/<aa>/<bb>/<hash>`, each zstd-compressed when that is smaller and raw
+otherwise (every object is one chunk for now; FastCDC later). Clients only ever talk to mf. mf
+answers an upload only once the store has it, checks every upload's size and sha256 as it streams
+and keeps nothing on a mismatch, and rebuilds an object from the store when the cache has lost
+it, so the cache can be emptied at any time. Which repo holds which oid is in `mf.db`, and a repo
+serves only its own. A read-only token downloads LFS objects and never uploads them. Without
+`[lfs]`, LFS is off and the batch API says so.
+
 ## Not yet
 
 The bubblewrap CI sandbox runs as your own user and still sees `/etc`, so it isn't

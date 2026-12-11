@@ -223,12 +223,15 @@ fn handle(forge: &Forge, mut req: Request) {
     // nothing that writes.
     if principal.read_only {
         let fetch = *req.method() == Method::Post && path.starts_with("/git/") && path.ends_with("/git-upload-pack");
+        // LFS's batch API is a POST, and a read token downloads its objects through it; the batch
+        // itself refuses the token's uploads (mf-1l2.1).
+        let lfs = *req.method() == Method::Post && path.starts_with("/git/") && path.ends_with("/info/lfs/objects/batch");
         let get = matches!(req.method(), Method::Get | Method::Head) && !path.ends_with("/git-receive-pack") && !query.contains("service=git-receive-pack");
         // A signed-in page may rerun CI (mf-ys9.4): it changes no code. The header is one a
         // cross-site form can't send, and the cookie is SameSite=Strict besides.
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
         let rerun = via_session && *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"]) && req.header("X-MF-Page") == Some("1");
-        let reads = fetch || get || rerun;
+        let reads = fetch || get || rerun || lfs;
         if !reads {
             let why = format!("this token is read-only: {} {path} writes", req.method());
             let _ = req.respond(error_resp(Error::Forbidden(why)));
@@ -265,6 +268,11 @@ fn handle(forge: &Forge, mut req: Request) {
     }
 
     if let Some(rest) = path.strip_prefix("/git/") {
+        // Git LFS's own paths (mf-1l2.1), before git's.
+        if let Some(resp) = lfs_route(forge, &principal, &mut req, &path, &query) {
+            let _ = req.respond(resp);
+            return;
+        }
         // A reader fetches; it never pushes.
         match git_cgi(forge, &principal, &mut req, rest, &query) {
             Ok(resp) => {
@@ -611,6 +619,103 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
     })
 }
 
+/// git-lfs reads its answers only as this type.
+fn lfs_json(code: u16, v: &Value) -> Resp {
+    let body = serde_json::to_vec(v).unwrap();
+    let len = body.len() as u64;
+    Response::new(code, vec![header("Content-Type", "application/vnd.git-lfs+json")], Box::new(std::io::Cursor::new(body)), Some(len))
+}
+
+/// An error as git-lfs reads it: its content type, and the message under `message`, not mf's `error`.
+fn lfs_error(e: Error) -> Resp {
+    let (code, m) = match e {
+        Error::BadRequest(m) => (400, m),
+        Error::Forbidden(m) => (403, m),
+        Error::NotFound(m) => (404, m),
+        Error::TooLarge(m) => (413, m),
+        Error::TooMany(m) => (429, m),
+        Error::Refused(v) => (409, v.get("error").and_then(Value::as_str).unwrap_or("refused").to_string()),
+        Error::Internal(e) => {
+            eprintln!("mf lfs: {e:#}");
+            (500, "internal error".to_string())
+        }
+    };
+    lfs_json(code, &json!({ "message": m }))
+}
+
+/// The body of an LFS request, as JSON (the batch's and verify's are small).
+fn read_json(req: &mut Request, max: usize) -> Value {
+    let mut b = String::new();
+    let _ = req.as_reader().take(max as u64).read_to_string(&mut b);
+    serde_json::from_str(&b).unwrap_or(Value::Null)
+}
+
+/// An href's origin: `http://host` or `https://host`.
+fn lfs_origin(https: bool, host: &str) -> String {
+    format!("{}://{host}", if https { "https" } else { "http" })
+}
+
+/// The origin the client reached mf by, for the hrefs a batch hands back: the Host it sent, over
+/// https when this connection is TLS or an edge in front says it terminated TLS.
+fn lfs_base(req: &Request) -> Result<String, Error> {
+    let host = req.header("Host").unwrap_or_default().trim();
+    if host.is_empty() {
+        return Err(Error::BadRequest("Host: the host the client reached mf by, for the hrefs it gets back".into()));
+    }
+    let https = req.secure() || req.header("X-Forwarded-Proto").is_some_and(|v| v.trim().eq_ignore_ascii_case("https"));
+    Ok(lfs_origin(https, host))
+}
+
+/// Git LFS (mf-1l2.1) under `/git/<repo>.git/info/lfs/`: the batch API git-lfs speaks, the object
+/// uploads and downloads it hands out, the verify answer, and the locks answer that keeps pushes
+/// quiet. None when the path isn't LFS's, so git's own paths go on to `git http-backend`.
+fn lfs_route(forge: &Forge, p: &Principal, req: &mut Request, path: &str, query: &str) -> Option<Resp> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let ["git", repo_seg, "info", "lfs", rest @ ..] = segs.as_slice() else { return None };
+    let repo = repo_seg.strip_suffix(".git")?;
+    let method = req.method().clone();
+    // LFS objects belong to a repo that exists: a batch for a made-up name would record objects
+    // no one can fetch.
+    if let Err(e) = forge.repo(repo) {
+        return Some(lfs_error(e));
+    }
+    let lfs = match crate::lfs::Lfs::for_forge(forge) {
+        Ok(Some(l)) => l,
+        // No [lfs] in mf.toml: LFS is off, and the batch API says so.
+        Ok(None) => return Some(lfs_json(501, &json!({ "message": "Git LFS is not enabled on this server" }))),
+        Err(e) => return Some(lfs_error(e)),
+    };
+    let r = (|| -> Result<Resp, Error> {
+        match (&method, rest) {
+            (Method::Post, ["objects", "batch"]) => {
+                let base = lfs_base(req)?;
+                let body = read_json(req, 1 << 20);
+                lfs.batch(p, repo, &base, &body).map(|v| lfs_json(200, &v))
+            }
+            // The href a batch handed out carries the size it named: an upload is checked against
+            // it as it streams in.
+            (Method::Put, ["objects", oid]) => match query_param(query, "size").and_then(|v| v.parse::<u64>().ok()) {
+                None => Err(Error::BadRequest("size: the object's size, as the batch named it".into())),
+                Some(size) => lfs.upload(repo, &percent_decode(oid), size, req.as_reader()).map(|_| lfs_json(200, &json!({}))),
+            },
+            (Method::Get, ["objects", oid]) => {
+                let (f, size) = lfs.download(repo, &percent_decode(oid))?;
+                Ok(Response::new(200, vec![header("Content-Type", "application/octet-stream")], Box::new(f), Some(size)))
+            }
+            (Method::Post, ["objects", oid, "verify"]) => {
+                let body = read_json(req, 1 << 16);
+                let size = body.get("size").and_then(Value::as_u64).unwrap_or_default();
+                lfs.verify(repo, &percent_decode(oid), size).map(|v| lfs_json(200, &v))
+            }
+            // Locking isn't supported here, and a 404 is how a client is told so: it then pushes
+            // without asking again, and without a warning on every push.
+            (Method::Get | Method::Post, ["locks", ..]) => Ok(lfs_json(404, &json!({ "message": "locking is not supported on this server" }))),
+            _ => Err(Error::NotFound(format!("no route {method} {path}"))),
+        }
+    })();
+    Some(r.unwrap_or_else(lfs_error))
+}
+
 /// Hand the request to `git http-backend` as CGI. The body is spooled to a
 /// temp file first, so the backend can never block us writing its stdin
 /// while we wait on its stdout.
@@ -727,6 +832,14 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_lfs_batchs_hrefs_say_how_the_client_reached_mf() {
+        // git-lfs's actions are absolute URLs: https where the client is on TLS (or an edge says
+        // it terminated it), and the Host it asked for, never mf's listen address behind a proxy.
+        assert_eq!(lfs_origin(false, "mf.local:8470"), "http://mf.local:8470");
+        assert_eq!(lfs_origin(true, "home1.local"), "https://home1.local");
+    }
 
     #[test]
     fn decodes_query() {

@@ -235,13 +235,13 @@ pub fn section(path: &Path, name: &str) -> Result<toml::Value> {
     optional_section(path, name_)?.with_context(|| format!("{}: no [{name}] table", path.display()))
 }
 
-/// One table of the config file, or None if it has none (for optional ones, like [backup]).
+/// One table of the config file, or None if it has none (for optional ones, like [backup], [lfs]).
 pub fn optional_section(path: &Path, name: &str) -> Result<Option<toml::Value>> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {} (mf config example prints one to start from)", path.display()))?;
     let mut doc: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     for key in doc.keys() {
-        if !["serve", "ci", "backup", "release", "import", "maintenance", "retention", "web", "beads", "wake"].contains(&key.as_str()) {
-            bail!("{}: unknown table [{key}] (only [serve], [ci], [backup], [release], [import], [maintenance], [retention], [web], [beads] and [wake])", path.display());
+        if !["serve", "ci", "backup", "lfs", "release", "import", "maintenance", "retention", "web", "beads", "wake"].contains(&key.as_str()) {
+            bail!("{}: unknown table [{key}] (only [serve], [ci], [backup], [lfs], [release], [import], [maintenance], [retention], [web], [beads] and [wake])", path.display());
         }
     }
     Ok(doc.remove(name))

@@ -4916,3 +4916,120 @@ fn the_drain_json_names_the_nodes_ci_avoids() {
     assert_eq!(d["nodes"][0]["failures"], 3, "{d}");
     assert!(d["nodes_text"].as_str().unwrap().starts_with("node n2 avoided: 3 box failures, last "), "{d}");
 }
+
+/// [lfs]: plain git-lfs pushes a tracked file to mf and clones it back with an mf token, mf's
+/// store (S3 here) canonical, the local cache in front rebuildable at any time, and a read-only
+/// token downloading but never uploading.
+#[test]
+fn lfs_objects_push_and_clone_through_mf_with_the_store_canonical() {
+    // The real client drives it. CI's image has no git-lfs yet (mf-1l2.7 adds it), so there it
+    // says so and stops rather than fail for want of the tool.
+    if !Command::new("git").args(["lfs", "version"]).output().is_ok_and(|o| o.status.success()) {
+        eprintln!("SKIP: git-lfs is not installed here");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "lf"]));
+    // mf reads [lfs] on each LFS request, so pointing it at this store now takes effect at once.
+    let (s3url, store) = fake_s3();
+    let secret = tmp.path().join("lfs.secret");
+    std::fs::write(&secret, "the-lfs-secret\n").unwrap();
+    let plain = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    let lfs_toml = format!(
+        "\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"lf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
+        secret.display()
+    );
+    std::fs::write(root.join("mf.toml"), format!("{plain}{lfs_toml}")).unwrap();
+
+    // The push: mf's credential helper answers git and git-lfs both; the token never enters a URL.
+    let token_file = tmp.path().join("token");
+    std::fs::write(&token_file, format!("{owner}\n")).unwrap();
+    let helper = format!("{MF} git-credential --token-file {}", token_file.display());
+    let remote = format!("{}/git/lf.git", s.url);
+    // git() clears the helper list (`credential.helper=`), which would drop the repo's, so these
+    // calls name mf's helper themselves: the push's pre-push hook asks it for the LFS endpoint too.
+    let lgit = |dir: &Path, helper: &str, args: &[&str]| -> Output {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", &format!("credential.helper={helper}")])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap()
+    };
+    let work = tmp.path().join("work");
+    ok(&Command::new("git").args(["-c", &format!("credential.helper={helper}"), "clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&lgit(&work, &helper, &["lfs", "install", "--local"]));
+    ok(&lgit(&work, &helper, &["lfs", "track", "big.bin"]));
+    let body = b"microforge lfs test\n".repeat(5000);
+    std::fs::write(work.join("big.bin"), &body).unwrap();
+    ok(&lgit(&work, &helper, &["add", "-A"]));
+    ok(&lgit(&work, &helper, &["commit", "-q", "-m", "an lfs file"]));
+    ok(&lgit(&work, &helper, &["checkout", "-q", "-b", "agent/mf-1-lfs"]));
+    let pushed = lgit(&work, &helper, &["push", "-q", "origin", "agent/mf-1-lfs"]);
+    ok(&pushed);
+    let said = String::from_utf8_lossy(&pushed.stderr).to_string();
+    assert!(!said.contains("does not support locking"), "a push doesn't warn about locking: {said}");
+
+    // git holds the pointer; the bytes are in the store (and in mf's cache), and the oid is mf.db's.
+    use sha2::Digest;
+    let oid = hex::encode(sha2::Sha256::digest(&body));
+    let pointer = ok(&lgit(&work, &helper, &["show", "HEAD:big.bin"]));
+    assert!(pointer.contains(&format!("oid sha256:{oid}")) && pointer.contains(&format!("size {}", body.len())), "{pointer}");
+    {
+        let o = store.lock().unwrap();
+        assert!(o.contains_key(&format!("lf/lfs/manifests/{oid}")), "the store has the manifest: {:?}", o.keys().collect::<Vec<_>>());
+        assert!(o.contains_key(&format!("lf/lfs/chunks/{}/{}/{oid}", &oid[..2], &oid[2..4])), "and its chunk");
+    }
+    assert!(root.join("lfs/cache").join(&oid[..2]).join(&oid[2..4]).join(&oid).is_file(), "the upload was cached too");
+
+    // With the cache emptied, a clone still gets the object: it is rebuilt from the store, checked,
+    // and kept. The token is read-only, so the batch API must work for it, downloads only.
+    std::fs::remove_dir_all(root.join("lfs/cache")).unwrap();
+    let ro = ok(&mf(&s, &owner, &["token", "add", "--agent", "follower", "--repos", "lf", "--expires", "2d", "--read-only"])).trim().to_string();
+    let ro_file = tmp.path().join("ro.token");
+    std::fs::write(&ro_file, format!("{ro}\n")).unwrap();
+    let ro_helper = format!("{MF} git-credential --token-file {}", ro_file.display());
+    let back = tmp.path().join("back");
+    ok(&Command::new("git").args(["-c", &format!("credential.helper={ro_helper}"), "clone", "-q", &remote]).arg(&back).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&lgit(&back, &ro_helper, &["lfs", "install", "--local"]));
+    ok(&lgit(&back, &ro_helper, &["checkout", "-q", "agent/mf-1-lfs"]));
+    assert_eq!(std::fs::read(back.join("big.bin")).unwrap(), body, "the clone got every byte, through mf, from the store");
+    assert!(root.join("lfs/cache").join(&oid[..2]).join(&oid[2..4]).join(&oid).is_file(), "a miss is kept once rebuilt");
+
+    // A read-only token may not upload: not by the batch, and not by the object's own PUT.
+    let batch = |tok: &str, repo: &str, body: serde_json::Value| -> (u16, serde_json::Value) {
+        let r = ureq::post(&format!("{}/git/{repo}.git/info/lfs/objects/batch", s.url))
+            .set("Authorization", &format!("Bearer {tok}"))
+            .set("Content-Type", "application/vnd.git-lfs+json")
+            .send_json(body);
+        match r {
+            Ok(r) => (200, r.into_json().unwrap()),
+            Err(ureq::Error::Status(code, r)) => (code, r.into_json().unwrap_or(serde_json::Value::Null)),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let up = serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid, "size": body.len() }] });
+    assert_eq!(batch(&ro, "lf", up).0, 403, "a read-only token's upload is refused");
+    let put = ureq::put(&format!("{}/git/lf.git/info/lfs/objects/{oid}?size={}", s.url, body.len())).set("Authorization", &format!("Bearer {ro}")).send_bytes(&body);
+    assert_eq!(match put { Ok(_) => 200, Err(ureq::Error::Status(c, _)) => c, Err(e) => panic!("{e}") }, 403, "and its PUT is");
+
+    // A repo downloads only oids recorded for it, not another repo's, even for an owner.
+    ok(&mf(&s, &owner, &["repo", "create", "other"]));
+    let down = serde_json::json!({ "operation": "download", "objects": [{ "oid": oid, "size": body.len() }] });
+    let (code, v) = batch(&owner, "other", down);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["objects"][0]["error"]["code"], 404, "{v}");
+    let got = ureq::get(&format!("{}/git/other.git/info/lfs/objects/{oid}", s.url)).set("Authorization", &format!("Bearer {owner}")).call();
+    assert!(matches!(got, Err(ureq::Error::Status(404, _))), "no GET of another repo's object");
+
+    // And a server with no [lfs] says LFS isn't enabled, rather than failing obscurely.
+    std::fs::write(root.join("mf.toml"), &plain).unwrap();
+    let (code, v) = batch(&owner, "lf", serde_json::json!({ "operation": "download", "objects": [{ "oid": oid, "size": body.len() }] }));
+    assert_eq!(code, 501, "{v}");
+    assert!(v["message"].as_str().unwrap_or_default().contains("not enabled"), "{v}");
+}

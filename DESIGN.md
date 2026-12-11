@@ -88,7 +88,8 @@ is still process-local, and why it's safe while there is one process:
 | `forge.rs` `Forge::write` | read-check-write sequences on refs | one server writes; main moves by compare-and-swap | compare-and-swap everywhere (notes already are, mf-chb.2) |
 
 Also local to the data root's disk: CI logs and `$MF_OUT` (`logs/`), packages (`packages/`),
-fetched crates (`fetch/`, the newest few, mf-3i7), the backup stamp. A second process would need
+fetched crates (`fetch/`, the newest few, mf-3i7), the backup stamp, and LFS whole objects
+(`lfs/cache/`, a cache of the store's canonical copies that can be emptied at any time, mf-1l2.1). A second process would need
 them on shared storage (object storage, mf-chb.8's store interface for the rest).
 
 A test (`serve_lock::tests::every_process_wide_static_is_listed_in_design`) fails on any new

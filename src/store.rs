@@ -163,6 +163,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS issue_ci (repo TEXT NOT NULL, git_ref TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
+    // The LFS objects each repo holds (mf-1l2.1): the store has them all, its own copies are
+    // canonical, and a repo serves only the oids recorded for it.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_objects (repo TEXT NOT NULL, oid TEXT NOT NULL, size INTEGER NOT NULL, added TEXT NOT NULL, PRIMARY KEY (repo, oid))")).with_context(|| format!("setting up {}", path.display()))?;
     // Identities (mf-7b2.4): a principal (an actor: an agent's name or a person) as known to another
     // provider, e.g. ("dev1", "wicket", "spiffe://…/a/dev1"); and who last pushed each branch.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS identities (actor TEXT NOT NULL, provider TEXT NOT NULL, subject TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (actor, provider))")).with_context(|| format!("setting up {}", path.display()))?;
@@ -1241,6 +1244,19 @@ pub fn gone(c: &Connection) -> Result<Vec<String>> {
 pub fn gone_done(c: &Connection, rel: &str) -> Result<()> {
     c.execute("DELETE FROM package_gone WHERE rel = ?1", [rel])?;
     Ok(())
+}
+
+/// Record that `repo` holds an LFS object (mf-1l2.1): the store has it, and the repo serves it.
+/// An object two repos hold is one row each, and one object in the store.
+pub fn lfs_record(c: &Connection, repo: &str, oid: &str, size: u64, added: &str) -> Result<()> {
+    c.execute("INSERT INTO lfs_objects (repo, oid, size, added) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(repo, oid) DO NOTHING", params![repo, oid, size as i64, added])?;
+    Ok(())
+}
+
+/// The size of the LFS object `repo` holds under `oid`, or None when it holds none.
+pub fn lfs_held(c: &Connection, repo: &str, oid: &str) -> Result<Option<u64>> {
+    let n: Option<i64> = c.query_row("SELECT size FROM lfs_objects WHERE repo = ?1 AND oid = ?2", params![repo, oid], |r| r.get(0)).optional()?;
+    Ok(n.map(|n| n as u64))
 }
 
 /// Record a token minted over the API for `user` at `now` (unix seconds), if they've minted fewer

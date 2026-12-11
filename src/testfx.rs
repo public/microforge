@@ -2,6 +2,8 @@
 
 use crate::config::Principal;
 use crate::forge::Forge;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// A forge on a temporary directory with repo "r", and a work tree whose branches are fetched
 /// into it directly (no server, no hooks).
@@ -24,6 +26,63 @@ pub fn fx() -> Fx {
     f.git(&["init", "-q", "-b", "main"]);
     f.commit("main", None, "base");
     f
+}
+
+/// A fake S3 store (path style) for tests of what mf puts in one: list, get, put and delete,
+/// signatures unchecked. `puts` counts what was sent there, and with `fail_puts` a PUT fails as
+/// a store that is down or refuses would.
+pub struct FakeS3 {
+    pub url: String,
+    pub objects: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+    pub puts: Arc<AtomicUsize>,
+    pub fail_puts: Arc<AtomicBool>,
+}
+
+pub fn fake_s3() -> FakeS3 {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+    let objects: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>> = Arc::default();
+    let puts = Arc::new(AtomicUsize::new(0));
+    let fail_puts = Arc::new(AtomicBool::new(false));
+    let (o, n, fail) = (objects.clone(), puts.clone(), fail_puts.clone());
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let url = req.url().to_string();
+            let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+            let key = path.trim_start_matches('/').split_once('/').map(|(_, k)| crate::server::percent_decode(k)).unwrap_or_default();
+            let mut m = o.lock().unwrap();
+            let resp = match req.method() {
+                tiny_http::Method::Get if query.contains("list-type=2") => {
+                    let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
+                    let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len())).collect();
+                    tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
+                }
+                tiny_http::Method::Get => match m.get(&key) {
+                    Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
+                    None => tiny_http::Response::from_string("").with_status_code(404),
+                },
+                tiny_http::Method::Put => {
+                    let mut b = vec![];
+                    req.as_reader().read_to_end(&mut b).unwrap();
+                    if fail.load(Ordering::SeqCst) {
+                        tiny_http::Response::from_string("the store refused it").with_status_code(500)
+                    } else {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        m.insert(key, b);
+                        tiny_http::Response::from_string("")
+                    }
+                }
+                tiny_http::Method::Delete => {
+                    m.remove(&key);
+                    tiny_http::Response::from_string("").with_status_code(204)
+                }
+                _ => tiny_http::Response::from_string("").with_status_code(400),
+            };
+            drop(m);
+            let _ = req.respond(resp);
+        }
+    });
+    FakeS3 { url, objects, puts, fail_puts }
 }
 
 impl Fx {

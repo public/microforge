@@ -17,6 +17,8 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 tempfile = "3"
+# LFS chunks in the store (src/lfs.rs, mf-1l2.1): compressed when that is smaller.
+zstd = "0.13"
 # mf's HTTP server (src/http.rs, mf-gah.9): the same stack, at the same versions, as wicket's,
 # so the CI image's crate cache has them.
 bytes = "1"

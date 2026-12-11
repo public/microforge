@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// Where backups go: `[backup.s3]` in mf.toml. Nothing has a default.
+/// An object store: `[backup.s3]` or `[lfs.s3]` in mf.toml. Nothing has a default.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3Config {
@@ -38,7 +38,7 @@ pub struct Client {
 impl Client {
     pub fn new(cfg: S3Config) -> Result<Client> {
         if !(cfg.endpoint.starts_with("https://") || cfg.endpoint.starts_with("http://")) || cfg.endpoint.contains('@') {
-            bail!("[backup.s3] endpoint must be http(s)://host[:port], with no user info");
+            bail!("an s3 endpoint must be http(s)://host[:port], with no user info");
         }
         // Through the environment's proxy (a wicket box's egress), but never for a store on this
         // machine's loopback, which the proxy can't reach.
