@@ -537,7 +537,7 @@ pub fn running_since(repo: &str, run: u64) -> Option<String> {
 }
 
 /// How far a worker has got with a commit it took from the spool (mf-gc2).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Stage {
     /// Taken, and it will run: until it writes its running note, the commit's note is its run before's.
     Planning,
@@ -1071,7 +1071,9 @@ fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
     // which usually adds nothing) changes no note, so it isn't a run waiting while it's planned.
     // It reads git, so it runs after the lock is let go.
     if !would_run(forge, &job) {
-        if let Some(f) = IN_FLIGHT.lock().unwrap().iter_mut().find(|f| f.spool == Some(id)) {
+        // Its own flight: the spool's id with its commit, as tests run many data roots in one
+        // process, each counting its spool from 1.
+        if let Some(f) = IN_FLIGHT.lock().unwrap().iter_mut().find(|f| f.spool == Some(id) && f.repo == job.repo && f.sha == job.sha) {
             f.stage = Stage::Nothing;
         }
     }
@@ -4420,6 +4422,27 @@ mod tests {
         let st = ci();
         assert_eq!(st["status"], "pass", "a flight that will run nothing isn't waiting: {st}");
         unflight();
+    }
+
+    #[test]
+    fn a_job_that_runs_nothing_sets_its_own_flight_not_another_roots_with_the_same_id() {
+        // Tests run many data roots in one process, each counting its spool from 1: take() must
+        // settle its own flight's stage, not the first flight with the same spool id (this made
+        // a_workers_flight_says_whether_it_will_change_the_note fail now and then).
+        let f = crate::testfx::fx();
+        let sha = f.commit("main", None, "flight-of-its-own");
+        f.note(&sha, "pass", 3, "2026-12-11T00:00:00Z");
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
+        let id = crate::store::spool_waiting(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap().len() as i64;
+        let decoy = "another-roots-commit-with-the-same-spool-id";
+        IN_FLIGHT.lock().unwrap().insert(0, InFlight { repo: "elsewhere".into(), sha: decoy.into(), stage: Stage::Planning, spool: Some(id) });
+        let (got, _) = take(&f.forge).unwrap().unwrap();
+        assert_eq!(got, id, "the decoy shares the taken job's spool id");
+        let stage = |repo: &str, sha: &str| IN_FLIGHT.lock().unwrap().iter().find(|x| x.repo == repo && x.sha == sha).map(|x| format!("{:?}", x.stage));
+        assert_eq!(stage("r", &sha).as_deref(), Some("Nothing"), "its own flight: a job that runs nothing");
+        assert_eq!(stage("elsewhere", decoy).as_deref(), Some("Planning"), "the other root's flight is left alone");
+        IN_FLIGHT.lock().unwrap().retain(|x| !((x.repo == "r" && x.sha == sha) || x.sha == decoy));
     }
 
     #[test]
