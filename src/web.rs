@@ -124,14 +124,17 @@ async function run() {{
     )
 }
 
-/// `GET /ui/queue`: what each repo's queues hold, in order, live. The merge queue (place, branch,
-/// issue, what it's testing on which main), branches whose CI is running or waiting, green branches
-/// not queued, and whether CI is paused for a deploy, from `/api/queue` and `/api/ci/drain`.
+/// `GET /ui/queue`: what each repo's queues hold, in order, live. The merge queue as blocks: the
+/// batch under test (its branches in order, each candidate and run, each job's state and time), a
+/// failed batch's bisection, then the branches waiting for the next batch (mf-jvr); branches whose
+/// CI is running or waiting, green branches not queued, and whether CI is paused for a deploy, from
+/// `/api/queue` and `/api/ci/drain`: the queue as soon as its own answer arrives, the drain line
+/// filled in when that slower one does.
 /// Branches waiting on their agent are only counted.
 pub fn queue_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<nav><a href="/ui/needs">What needs you</a><a href="/ui/queue" aria-current="page">Queue</a><a href="/ui/ci">CI</a></nav><h1>Queue</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
+<nav><a href="/ui/needs">What needs you</a><a href="/ui/queue" aria-current="page">Queue</a><a href="/ui/ci">CI</a></nav><h1>Queue</h1><p id="sub"></p><div id="drain"></div><div id="body"></div><div id="out"></div>
 <script>
 const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
 const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
@@ -180,19 +183,85 @@ function section(title, rows, head, keys) {{
   box.append(t); return box;
 }}
 const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '') + ' ' + (b.threads_open || 0)];
+// Each job of a candidate's run: its own state (a running job whose box hasn't started is queued
+// for room), and how long it ran or has waited, never one total (mf-og6, mf-jvr).
+const jobLine = j => {{
+  const secs = iso => Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  let t = '';
+  if (j.state === 'running' && j.box_started) t = 'ran ' + took(secs(j.box_started));
+  else if (j.state === 'queued for room' && j.started) t = 'waited ' + took(secs(j.started));
+  else if (j.ran_s != null) t = 'ran ' + took(j.ran_s) + (j.waited_s != null ? ' after waiting ' + took(j.waited_s) : '');
+  else if (j.duration_s != null) t = 'took ' + took(j.duration_s);
+  const w = el('span', j.job + ' ' + j.state + (t ? ' ' + t : ''), 'when');
+  if (j.summary) w.title = j.summary;
+  return w;
+}};
+const jobsOf = e => {{
+  const w = el('span');
+  (e.jobs || []).forEach((j, k) => {{ if (k) w.append(' · '); w.append(jobLine(j)); }});
+  return w;
+}};
+// The batch's one line (Alex, 2026-12-12: words about the batch, never commits or "candidates",
+// and short for a batch of any size): what is tested, by which run, and while a failed batch is
+// searched, how far the search has got.
+const batchLine = bl => {{
+  const n = bl.batch.length;
+  const at = r => r ? bl.batch.findIndex(e => e.ref === r.ref) + 1 : 0;
+  const runOf = r => {{ const e = r && bl.batch.find(x => x.ref === r.ref); return e && e.run != null ? ': run ' + e.run : ''; }};
+  if (bl.bisect) {{
+    const k = at(bl.testing);
+    return 'The batch failed. ' + (k ? 'Retesting the first ' + k + ' of ' + n + ' to find which branch broke it' + runOf(bl.testing) + '.' : 'Finding which branch broke it.')
+      + (bl.suspect ? ' Suspect so far: ' + short(bl.suspect.ref) + '.' : '');
+  }}
+  if (bl.suspect) return short(bl.suspect.ref) + ' broke the batch: it is dropped, and the others are retested without it.';
+  return 'Testing these ' + n + ' branches together' + runOf(bl.testing) + '. If it passes, all ' + n + ' merge.';
+}};
+// The drain line fills in after the queue is drawn (mf-jvr): /api/queue?known=1 answers in 0.04 s,
+// /api/ci/drain took 0.9-4 s while it read a note per running run, and the page waited for both.
+let drawn = 0;
+function drainLine(drain, id) {{
+  const box = document.getElementById('drain');
+  if (id !== drawn || !box) return; // a newer draw already replaced it
+  const said = [];
+  if (drain && (drain.draining || drain.turn != null)) {{
+    const n = (drain.running || []).length;
+    said.push(el('p', drain.draining ? 'CI is drained: no new runs start until mf restarts (' + n + ' still going).'
+      : 'CI is paused for a deploy: runs queued before it go on (' + (drain.before_turn || 0) + ' not started), later ones wait until it is done. Waiting for ' + n + ' run(s) still going.', 'paused'));
+  }}
+  if (drain && drain.nodes_text) document.getElementById('sub').textContent += ' ' + drain.nodes_text + '.';
+  box.replaceChildren(...said);
+}}
 async function draw() {{
-  const [queue, drain] = await Promise.all([get('/api/queue?known=1'), get('/api/ci/drain').catch(() => null)]);
+  const queue = await get('/api/queue?known=1');
+  const id = ++drawn;
   const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref));
   const repos = [...new Set(live.map(b => b.repo))].sort();
   const out = [];
-  if (drain && (drain.draining || drain.turn != null)) {{
-    const n = (drain.running || []).length;
-    out.push(el('p', drain.draining ? 'CI is drained: no new runs start until mf restarts (' + n + ' still going).'
-      : 'CI is paused for a deploy: runs queued before it go on (' + (drain.before_turn || 0) + ' not started), later ones wait until it is done. Waiting for ' + n + ' run(s) still going.', 'paused'));
-  }}
   for (const repo of repos) {{
     const mq = live.filter(b => b.repo === repo && b.merge_queue).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
-    if (mq.length) out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', ciOf(b), b.candidate && b.ci === 'pass' ? '' : timing(b), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'for', 'doing'], mq.map(keyOf)));
+    if (!mq.length) continue;
+    const byRef = new Map(mq.map(b => [b.ref, b]));
+    // The merge queue as blocks (mf-jvr): the batch under test, its candidates' runs and each
+    // job's state and time, a failed batch's bisection, then what waits for the next batch.
+    const block = mq.map(b => b.batch).find(x => x && x.batch);
+    if (!block) {{
+      out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', ciOf(b), timing(b), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'for', 'doing'], mq.map(keyOf)));
+      continue;
+    }}
+    const rows = block.batch.filter(e => byRef.has(e.ref)).map(e => {{
+      const b = byRef.get(e.ref);
+      return [String(e.place), branchLink(b), b.issue || '', ciOf(b), jobsOf(e), e.state === 'testing' || e.state === 'running' ? timing(b) : '', b.merge_queue.why || e.state];
+    }});
+    const box = section('Batch under test: ' + repo + ' (' + block.batch.length + ')', rows, ['#', 'branch', 'issue', 'CI', 'jobs', 'for', 'state'], block.batch.filter(e => byRef.has(e.ref)).map(e => keyOf(byRef.get(e.ref))));
+    const line = el('p', batchLine(block), 'when');
+    const head = box.querySelector('h2, h3');
+    if (head) head.after(line); else box.prepend(line);
+    // Just queued, before the first step built a candidate: only the next batch is there yet.
+    if (block.batch.length) out.push(box);
+    if (block.next.length) {{
+      const next = block.next.filter(e => byRef.has(e.ref)).map(e => {{ const b = byRef.get(e.ref); return [String(e.place), branchLink(b), b.issue || '', b.merge_queue.why || 'waiting for the next batch']; }});
+      out.push(section('Next batch: ' + repo, next, ['#', 'branch', 'issue', 'state'], block.next.filter(e => byRef.has(e.ref)).map(e => keyOf(byRef.get(e.ref)))));
+    }}
   }}
   if (!live.some(b => b.merge_queue)) out.push(section('Merge queue', []));
   const ci = live.filter(b => !b.merge_queue && b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
@@ -206,9 +275,11 @@ async function draw() {{
   // Branches mf hasn't yet worked out against main (just pushed, or main just moved): shown by the next refresh.
   const pending = live.filter(b => b.waiting_on === 'pending').length;
   const queued = live.filter(b => b.merge_queue).length;
-  document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.') + (drain && drain.nodes_text ? ' ' + drain.nodes_text + '.' : '');
+  document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.');
   document.getElementById('body').replaceChildren(...out);
   settle(document.getElementById('body'));
+  // The drain line is the slow answer: asked for beside the queue, filled in when it comes.
+  get('/api/ci/drain').then(d => drainLine(d, id)).catch(() => {{}});
 }}
 // Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
 let timer = null;
@@ -475,5 +546,30 @@ mod tests {
         assert!(queue.contains("ci_running_since"), "the queue's timing starts with the job box");
         // mf-30k: the sub line says which nodes CI is kept off, from the drain's own words.
         assert!(queue.contains("drain.nodes_text"), "the queue's sub line shows the avoided nodes");
+    }
+
+    #[test]
+    fn the_queue_page_draws_the_batch_its_jobs_and_bisection_and_each_branchs_own_state() {
+        // mf-jvr: the batch under test as one block with each candidate and its jobs, a failed
+        // batch's bisection, the next batch, and per branch only its own state.
+        let page = super::queue_page();
+        assert!(page.contains("block.batch"), "the batch under test is one block, in order");
+        assert!(page.contains("jobsOf(e)") && page.contains("j.state"), "each job's state and time");
+        assert!(page.contains("batchLine(block)"), "the batch's one line: what is tested, and a failed batch's search");
+        assert!(page.contains("block.next"), "the branches waiting for the next batch");
+        assert!(page.contains("e.state"), "each branch's own state, not another's");
+        assert!(!page.contains("'s candidate") && !page.contains("Bisecting") && !page.contains("'candidate'"), "words about the batch, not commits or candidates");
+        assert!(page.contains("?sha="), "its run linked");
+    }
+
+    #[test]
+    fn the_queue_page_draws_the_queue_before_the_drain_line_answers() {
+        // mf-jvr: /api/queue?known=1 answers in 0.04 s, /api/ci/drain took 0.9-4 s, and the page
+        // waited for both before drawing anything.
+        let page = super::queue_page();
+        assert!(!page.contains("Promise.all([get('/api/queue"), "the queue waits for nothing else");
+        assert!(page.contains("const queue = await get('/api/queue?known=1');"), "drawn from its own answer");
+        assert!(page.contains("get('/api/ci/drain').then(d => drainLine(d, id))"), "the drain line fills in when its answer comes");
+        assert!(page.contains("id !== drawn"), "a late drain answer doesn't draw into a newer page");
     }
 }

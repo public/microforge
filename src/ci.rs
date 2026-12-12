@@ -554,6 +554,12 @@ pub fn running_since(repo: &str, run: u64) -> Option<String> {
     BOX_STARTED.lock().unwrap().iter().filter(|(r, n, _, _)| r == repo && *n == run).map(|(_, _, _, at)| at.clone()).min()
 }
 
+/// When one job's box started running, while it runs (the queue page's per-job time; the note
+/// keeps it once the job has ended).
+pub fn job_box_started(repo: &str, run: u64, job: &str) -> Option<String> {
+    BOX_STARTED.lock().unwrap().iter().find(|(r, n, j, _)| r == repo && *n == run && j == job).map(|(_, _, _, at)| at.clone())
+}
+
 /// How far a worker has got with a commit it took from the spool (mf-gc2).
 #[derive(Clone, Copy, Debug)]
 enum Stage {
@@ -1150,24 +1156,51 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
 /// server: a restart takes a minute or two; the runner beats again once mf answers.
 const ADOPT_WINDOW: i64 = 600;
 
-/// Whether every unfinished job of `note`'s run is a runner job: waiting for a runner, done, or
-/// claimed by one that beat lately.
-/// Whether a restart now would cut nothing of this run off (mf-7b2.27): everything it has left
-/// is runner jobs, which the restarted server takes over. A drain needn't wait for it.
-pub fn restart_safe(forge: &Forge, repo: &str, sha: &str) -> bool {
-    let Ok(r) = forge.repo(repo) else { return false };
-    match forge.ci_note(&r, sha) {
-        Ok(Some(note)) if note.sha == sha => adoptable(forge, repo, &note),
-        _ => false,
+/// Which of `running` a restart now would cut nothing of (mf-7b2.27), read in one pass: each
+/// repo's notes read once for all of its runs and mf.db opened once, not a `git notes show` and a
+/// database open per run. The queue page's drain line waits on this, and a process per run made it
+/// take 0.9-4 s on a busy forge (mf-jvr, 2026-12-12). The same commit can be in flight twice (a
+/// second take of it): one read serves both.
+pub fn restart_safe_many(forge: &Forge, running: &[(String, String)]) -> Vec<bool> {
+    let mut out = vec![false; running.len()];
+    let mut by_repo: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, (repo, _)) in running.iter().enumerate() {
+        by_repo.entry(repo.as_str()).or_default().push(i);
     }
+    for (name, idx) in by_repo {
+        let Ok(repo) = forge.repo(name) else { continue };
+        let shas: Vec<String> = {
+            let mut v: Vec<String> = idx.iter().map(|&i| running[i].1.clone()).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let Ok(notes) = git::notes_for(&repo, crate::forge::CI_NOTES, &shas) else { continue };
+        let Ok(c) = crate::store::open(&forge.root.dir) else { continue };
+        let now = chrono::Utc::now().timestamp();
+        for i in idx {
+            let Some(note) = notes.get(&running[i].1).and_then(|n| serde_json::from_str::<CiNote>(n).ok()) else { continue };
+            if note.sha != running[i].1 {
+                continue;
+            }
+            out[i] = adoptable_in(&c, name, &note, now);
+        }
+    }
+    out
 }
 
+/// Whether a restart now would cut nothing of this run off (mf-7b2.27): everything it has left is
+/// runner jobs, which the restarted server takes over. The recovery sweep asks it of one note;
+/// the drain asks `restart_safe_many` of every running run at once.
 fn adoptable(forge: &Forge, repo: &str, note: &CiNote) -> bool {
     let Ok(c) = crate::store::open(&forge.root.dir) else { return false };
-    let now = chrono::Utc::now().timestamp();
+    adoptable_in(&c, repo, note, chrono::Utc::now().timestamp())
+}
+
+fn adoptable_in(c: &rusqlite::Connection, repo: &str, note: &CiNote, now: i64) -> bool {
     let open: Vec<&JobResult> = note.jobs.iter().filter(|j| j.status == "queued" || j.status == "running").collect();
     !open.is_empty()
-        && open.iter().all(|j| match crate::store::remote_for(&c, repo, &note.sha, note.run as i64, &j.job) {
+        && open.iter().all(|j| match crate::store::remote_for(c, repo, &note.sha, note.run as i64, &j.job) {
             Ok(Some(r)) => r.state != "claimed" || now - r.beat.or(r.claimed_at).unwrap_or(0) <= ADOPT_WINDOW,
             _ => false,
         })

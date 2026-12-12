@@ -448,6 +448,27 @@ fn need<'a>(body: &'a Value, query: &str, key: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::BadRequest(format!("missing {key:?}")))
 }
 
+/// `GET /api/ci/drain`'s answer, and `mf ci drain --status --json`: the runs still going, the
+/// runner-only ones a restart wouldn't cut off apart (mf-7b2.27), the drain's turn and the nodes
+/// CI avoids (mf-30k). One read of each repo's notes for every running run, not one per run
+/// (mf-jvr): the queue page and every deploy wait on this answer.
+fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> Result<Value, Error> {
+    let safe = crate::ci::restart_safe_many(forge, &running);
+    let (mut on_runners, mut still_running) = (vec![], vec![]);
+    for (run, safe) in running.into_iter().zip(safe) {
+        if safe {
+            on_runners.push(run);
+        } else {
+            still_running.push(run);
+        }
+    }
+    let running = still_running;
+    let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
+    let turn = crate::ci::turn(forge)?;
+    let nodes = crate::ci_nodes::suspects_json(&forge.root.dir);
+    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"] }))
+}
+
 /// The longest a CI status request waits for a final result (`wait=`), and how often it looks.
 const CI_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 const CI_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -547,13 +568,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 crate::ci::drain_in_turn(forge)?;
             }
             let (draining, running) = crate::ci::drain(if in_turn { None } else { on });
-            // Runs with only runner jobs left go on through a restart (mf-7b2.27): not waited for.
-            let (on_runners, running): (Vec<_>, Vec<_>) = running.into_iter().partition(|(r, s)| crate::ci::restart_safe(forge, r, s));
-            let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
-            let turn = crate::ci::turn(forge)?;
-            // The nodes CI avoids, and why, for an operator and the queue page (mf-30k).
-            let nodes = crate::ci_nodes::suspects_json(&forge.root.dir);
-            json_resp(200, &json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"] }))
+            json_resp(200, &drain_view(forge, draining, running)?)
         }
         (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),
         (Get, ["api", "repos", r, "ci", "artifact", run]) => {
@@ -874,6 +889,32 @@ mod tests {
         assert!(!session_may_read("/git/r.git/info/lfs/objects/abc", &Method::Get), "only a sha256 oid");
         assert!(!session_may_read("/git/r.git/info/refs", &Method::Get), "never git");
         assert!(!session_may_read("/git/r.git/git-upload-pack", &Method::Post), "never git");
+    }
+
+    #[test]
+    fn the_drains_answer_reads_each_repos_notes_once_not_a_git_process_per_run() {
+        // mf-jvr, 2026-12-12: /api/ci/drain took 0.9-4 s because it ran `git notes show` for every
+        // running run (229 ms for 40 of them on a fixture), and the queue page and every deploy
+        // wait on its answer. One read of the repo's notes now serves every run.
+        let f = crate::testfx::fx();
+        let mut running = vec![];
+        for i in 0..80 {
+            let b = format!("agent/mf-jvr-{i:02}");
+            let sha = f.commit_file(&b, Some("main"), &format!("f{i}"), "x");
+            f.note_on(&sha, &format!("refs/heads/{b}"), "running", 1, "2026-12-12T00:00:00Z");
+            running.push(("r".to_string(), sha));
+        }
+        // The fastest of three: one run of this can be held up by the machine, not by mf.
+        let mut took = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let v = drain_view(&f.forge, false, running.clone()).unwrap();
+            took = took.min(start.elapsed());
+            // The answer is the same: every run is still going, none is a runner-only one.
+            assert_eq!(v["running"].as_array().unwrap().len(), 80, "{v}");
+            assert!(v["on_runners"].as_array().unwrap().is_empty(), "{v}");
+        }
+        assert!(took < std::time::Duration::from_millis(150), "80 running runs took {took:?}");
     }
 
     #[test]

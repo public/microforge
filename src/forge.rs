@@ -1137,6 +1137,18 @@ impl Forge {
         for name in repos {
             let repo = self.repo(&name)?;
             let main = git::resolve(&repo, MAIN)?;
+            // The queue page's batch view (mf-jvr): its candidates' notes read once for all of
+            // them, not one git process per queued branch.
+            let repo_places: Vec<(String, String, usize, crate::merge_queue::Entry)> = places.iter().filter(|(r, ..)| r == &name).cloned().collect();
+            let cand_shas: Vec<String> = repo_places.iter().filter(|(_, _, _, e)| e.state == "rebased").filter_map(|(_, _, _, e)| e.sha.clone()).collect();
+            let cand_ci: std::collections::HashMap<String, CiNote> = match cand_shas.is_empty() {
+                true => Default::default(),
+                false => git::notes_for(&repo, CI_NOTES, &cand_shas)?
+                    .into_iter()
+                    .filter_map(|(s, n)| serde_json::from_str::<CiNote>(&n).ok().filter(|n| n.sha == s).map(|n| (s, n)))
+                    .collect(),
+            };
+            let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci);
             let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
             // Merged branches drop out in one git process; the rest's notes are read in a batch,
             // and what each head is against main is worked out once per (main, head).
@@ -1275,7 +1287,7 @@ impl Forge {
                 let cand = entry.and_then(|(_, e)| e.sha.clone().filter(|_| e.state == "rebased"));
                 let (run_sha, run_note, run_status, kind) = match &cand {
                     Some(c) => {
-                        let n = self.ci_note(&repo, c)?.filter(|n| &n.sha == c);
+                        let n = cand_ci.get(c).cloned();
                         let mut st = n.as_ref().map(|n| n.status.clone());
                         if spooled.contains(&(name.clone(), c.clone())) && !matches!(st.as_deref(), Some("queued") | Some("running")) {
                             st = Some("queued".into());
@@ -1285,7 +1297,7 @@ impl Forge {
                     None => (sha.clone(), ci.clone().filter(|n| n.sha == sha), ci_status.clone(), if full == MAIN { crate::store::RUN_MAIN } else { crate::store::RUN_BRANCH }),
                 };
                 let running = run_note.as_ref().filter(|n| n.status == "running");
-                items.push(json!({
+                let mut row = json!({
                     "repo": name,
                     "ref": full,
                     "merge_queue": queued,
@@ -1328,7 +1340,12 @@ impl Forge {
                     "threads_open": threads_open.get(&full).copied().unwrap_or(0),
                     "waiting_on": waiting_on,
                     "why": why,
-                }));
+                });
+                // Only a queued branch carries the block: the page draws its repo's queue from it.
+                if entry.is_some() {
+                    row["batch"] = batch.clone();
+                }
+                items.push(row);
             }
         }
         Ok(json!(items))

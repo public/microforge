@@ -19,11 +19,12 @@
 //! an older `<root>/merge-queue.json` is imported once.
 
 use crate::config::{Principal, Role};
-use crate::forge::{Forge, MAIN};
+use crate::forge::{CiNote, Forge, MAIN};
 use crate::git;
 use anyhow::{Context, Result, bail};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -372,6 +373,99 @@ fn set_ref(repo: &Path, name: &str, sha: Option<&str>) {
         None => c.args(["update-ref", "-d", name]),
     };
     let _ = c.output();
+}
+
+/// One repo's queue as the queue page draws it (mf-jvr): the batch under test as one block (its
+/// branches in order, each candidate, its run, and each job's state and time), a failed batch's
+/// bisection (which half is tested, which branch is suspected), and the branches waiting for the
+/// next batch. `entries` are the repo's open places rows in order; `notes` gives each candidate's
+/// CI note, which the queue's answer reads once for all of them. Every branch says only its own
+/// state (Alex, 2026-12-12: places 1-7 said they waited for "the test of the batch above it",
+/// place 1 too, while place 8 was testing).
+pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes: &std::collections::HashMap<String, CiNote>) -> Value {
+    // A candidate is an entry step 4 rebuilt (`rebased`); one still holding its head waits on.
+    let mut cands: Vec<(&str, usize, &str, Option<&CiNote>)> = vec![];
+    let mut next = vec![];
+    for (_, full, place, e) in entries {
+        match e.sha.as_deref().filter(|_| e.state == "rebased") {
+            Some(cand) => cands.push((full, *place, cand, notes.get(cand).filter(|n| n.sha == cand))),
+            None => next.push(json!({ "place": place, "ref": full })),
+        }
+    }
+    let st = |k: usize| cands[k].3.map(|n| n.status.as_str());
+    // The bisection step 5 runs, read back from what the candidates' notes say: everything up to
+    // the highest pass is known, the first failure above it brackets the rest, and the middle of
+    // that is being tested. A failure directly on a pass (or main) is step 3's to drop.
+    let lo = (0..cands.len()).rev().find(|&k| st(k) == Some("pass")).map_or(0, |p| p + 1);
+    let fail = (lo..cands.len()).find(|&k| matches!(st(k), Some("fail") | Some("error")));
+    let run = match fail {
+        Some(f) if f > lo => Some(lo + (f - lo - 1) / 2),
+        Some(_) => None,
+        None => cands.len().checked_sub(1),
+    };
+    let mut branches = vec![];
+    for (k, (full, place, cand, note)) in cands.iter().enumerate() {
+        let jobs: Vec<Value> = note.map(|n| n.jobs.iter().map(|j| job_json(repo, n, j)).collect()).unwrap_or_default();
+        let state = match st(k) {
+            Some("pass") => "passed",
+            Some("fail") | Some("error") => "failed",
+            Some(s) => s,
+            None if Some(k) == run => "testing",
+            None => "in the batch",
+        };
+        branches.push(json!({
+            "place": place,
+            "ref": full,
+            "candidate": cand,
+            "ci": st(k),
+            "run": note.map(|n| n.run),
+            "state": state,
+            "jobs": jobs,
+        }));
+    }
+    let testing = run.map(|k| {
+        // Which part of what is unproven (lo..=fail) it is: the lower half, the upper, or the middle.
+        let half = fail.filter(|f| *f > lo).map(|f| match (2 * k).cmp(&(lo + f)) {
+            std::cmp::Ordering::Less => "lower",
+            std::cmp::Ordering::Greater => "upper",
+            std::cmp::Ordering::Equal => "middle",
+        });
+        json!({ "place": cands[k].1, "ref": cands[k].0, "candidate": cands[k].2, "half": half, "state": branches[k]["state"] })
+    });
+    // A failure directly on a pass (or main) needs no bisection: step 3 drops that branch.
+    let bisect = fail.filter(|f| *f > lo).map(|f| {
+        let from = if lo == 0 { json!({ "ref": MAIN }) } else { json!({ "place": cands[lo - 1].1, "ref": cands[lo - 1].0 }) };
+        json!({ "from": from, "to": { "place": cands[f].1, "ref": cands[f].0 } })
+    });
+    let suspect = fail.map(|_| json!({ "place": cands[lo].1, "ref": cands[lo].0, "candidate": cands[lo].2 }));
+    json!({ "batch": branches, "testing": testing, "bisect": bisect, "suspect": suspect, "next": next })
+}
+
+/// One job of a candidate's run for the queue page: its own state (a running job whose box hasn't
+/// started is queued for room) and its times, waiting and running apart (mf-og6). The live box
+/// start comes from the worker while the job runs; the note keeps it once it has ended.
+fn job_json(repo: &str, note: &CiNote, j: &crate::forge::JobResult) -> Value {
+    let box_started = j.box_started.clone().or_else(|| crate::ci::job_box_started(repo, note.run, &j.job));
+    let state = match j.status.as_str() {
+        "pass" => "passed",
+        "fail" | "error" => "failed",
+        "running" if box_started.is_none() => "queued for room",
+        "running" => "running",
+        "queued" => "queued",
+        other => other,
+    };
+    json!({
+        "job": j.job,
+        "status": j.status,
+        "state": state,
+        "summary": j.summary,
+        "started": j.started,
+        "box_started": box_started,
+        "waited_s": j.waited_s,
+        "ran_s": j.ran_s,
+        "duration_s": j.duration_s,
+        "run": j.run,
+    })
 }
 
 /// One step of each repo's queue.
@@ -899,26 +993,26 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     for (k, &i) in stack.iter().enumerate() {
         let n = stack.len();
         let e = &mut q[i];
-        let cand = e.sha.clone().unwrap_or_default();
-        let on = match (&e.base, k) {
-            (Some(b), k) if k > 0 => format!(" on main and the {k} branch(es) ahead of it ({})", &b[..12]),
-            (Some(b), _) => format!(" on main {}", &b[..12]),
-            _ => String::new(),
-        };
+        // In words about the branch and its batch, never commits or "candidates" (Alex,
+        // 2026-12-12: "this copy is just total nonsense"), and short for any size of batch: the
+        // batch block on the page lists its branches once.
+        let bisecting = fail.is_some();
         e.why = match st[k].as_deref() {
-            Some("pass") => format!("{} passed; merging with the batch", &cand[..12]),
+            Some("pass") => "passed with its batch; merging".to_string(),
             Some("fail") | Some("error") if retesting == Some(i) => e.why.clone(),
-            Some("fail") | Some("error") => format!("{} didn't pass, with the {k} branch(es) ahead of it: finding which one", &cand[..12]),
-            Some(_) => format!("testing {}{on}", &cand[..12]),
+            Some("fail") | Some("error") => format!("the batch of {n} failed; finding which branch broke it"),
+            Some(_) if bisecting => format!("retesting the first {} of {n} to find which branch broke the batch", k + 1),
+            Some(_) => format!("testing the batch of {n}"),
             None if Some(k) == run => {
                 // Once: it has no CI note until a worker starts it, and the queue steps every few
                 // seconds (2026-12-06: 459 copies of two candidates piled up, and every page that
                 // lists the spool took a minute).
                 spool_candidate(forge, e)?;
-                if k + 1 == n { format!("testing {}{on}, for the batch of {n}", &cand[..12]) } else { format!("testing {}{on}, to find which branch failed the batch", &cand[..12]) }
+                if bisecting { format!("retesting the first {} of {n}: waiting for a CI slot", k + 1) } else { format!("the batch of {n}: its test is waiting for a CI slot") }
             }
-            None if run.is_some_and(|r| k < r) => format!("{} waits for the test of the batch above it", &cand[..12]),
-            None => format!("{} is in the batch; its test runs for all of them", &cand[..12]),
+            None if run.is_some_and(|r| k < r) => format!("in the batch of {n} under test"),
+            None if bisecting => "waiting while the batch is searched for the branch that broke it".to_string(),
+            None => format!("in the batch of {n} under test"),
         };
     }
     Ok(())
@@ -1386,6 +1480,86 @@ mod tests {
         let q = f.forge.queue(Some("r")).unwrap();
         let row = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/b").unwrap();
         assert_eq!((row["candidate"].as_str(), row["ci"].as_str()), (Some(cand.as_str()), Some("running")), "{row}");
+    }
+
+    /// A candidate's CI note, with the jobs the queue page reads.
+    fn candidate_note(f: &crate::testfx::Fx, sha: &str, status: &str, run: u64, jobs: serde_json::Value) {
+        let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+            "status": status, "run": run, "sha": sha, "ref": "refs/heads/agent/x", "started": "2999-01-01T00:00:00Z",
+            "log": format!("mf ci log {run}"), "jobs": jobs,
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+    }
+
+    #[test]
+    fn the_queues_answer_carries_the_batch_its_bisection_and_the_next_batch() {
+        // mf-jvr (Alex, 2026-12-12): the page couldn't show which branches are tested together,
+        // their candidate's commit and run, each job's state and time, what a failed batch is
+        // bisecting, or what waits for the next batch.
+        let f = fx();
+        for b in ["agent/a", "agent/b", "agent/c"] {
+            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let (a, b, c) = (f.entry("agent/a"), f.entry("agent/b"), f.entry("agent/c"));
+        let (ca, cb, cc) = (a.sha.unwrap(), b.sha.unwrap(), c.sha.unwrap());
+        // a's candidate passed, c's failed and b's is untested: the bisection tests b's candidate,
+        // the lower half of a..c, and b is suspected.
+        candidate_note(&f, &ca, "pass", 7, serde_json::json!([{ "job": "ci/test", "runs_on": "rust", "status": "pass", "summary": "exit 0", "waited_s": 574, "ran_s": 71, "duration_s": 645 }]));
+        candidate_note(&f, &cc, "fail", 8, serde_json::json!([{ "job": "ci/test", "runs_on": "rust", "status": "fail", "summary": "exit 101" }]));
+        // A branch queued after the step has no candidate yet: it waits for the next batch.
+        f.commit("agent/d", Some("main"), "d");
+        f.queue("agent/d");
+        let q = f.forge.queue(Some("r")).unwrap();
+        let row = |r: &str| q.as_array().unwrap().iter().find(|b| b["ref"] == format!("refs/heads/{r}")).cloned().unwrap_or_else(|| panic!("no row for {r}"));
+        assert!(!row("agent/a")["batch"].is_null(), "the queue's answer carries the batch under test: {}", row("agent/a"));
+        let block = row("agent/a")["batch"].clone();
+        let br = block["batch"].as_array().unwrap();
+        assert_eq!(br.iter().map(|e| e["place"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3], "{block}");
+        assert_eq!(br.iter().map(|e| e["ref"].as_str().unwrap()).collect::<Vec<_>>(), ["refs/heads/agent/a", "refs/heads/agent/b", "refs/heads/agent/c"], "its branches in order: {block}");
+        assert_eq!(br.iter().map(|e| e["candidate"].as_str().unwrap()).collect::<Vec<_>>(), [ca.as_str(), cb.as_str(), cc.as_str()], "their candidates: {block}");
+        // Each job's state and time, waiting and running apart (mf-og6).
+        assert_eq!(br[0]["state"], "passed", "{block}");
+        let job = &br[0]["jobs"][0];
+        assert_eq!((job["job"].as_str(), job["state"].as_str()), (Some("ci/test"), Some("passed")), "{block}");
+        assert_eq!((job["waited_s"].as_u64(), job["ran_s"].as_u64()), (Some(574), Some(71)), "{block}");
+        assert_eq!(br[2]["state"], "failed", "{block}");
+        // The bisection: which half is tested and which branch is suspected.
+        assert_eq!((block["testing"]["ref"].as_str(), block["testing"]["half"].as_str(), block["testing"]["state"].as_str()), (Some("refs/heads/agent/b"), Some("lower"), Some("testing")), "{block}");
+        assert_eq!((block["bisect"]["from"]["ref"].as_str(), block["bisect"]["from"]["place"].as_u64()), (Some("refs/heads/agent/a"), Some(1)), "{block}");
+        assert_eq!((block["bisect"]["to"]["ref"].as_str(), block["bisect"]["to"]["place"].as_u64()), (Some("refs/heads/agent/c"), Some(3)), "{block}");
+        assert_eq!((block["suspect"]["ref"].as_str(), block["suspect"]["place"].as_u64()), (Some("refs/heads/agent/b"), Some(2)), "{block}");
+        // What waits for the next batch, in order; every queued row carries its repo's block.
+        assert_eq!(block["next"], serde_json::json!([{ "place": 4, "ref": "refs/heads/agent/d" }]), "{block}");
+        assert_eq!(row("agent/d")["batch"]["next"], block["next"], "the queued branch's row has the block");
+        assert_eq!(row("agent/d")["merge_queue"]["state"], "queued", "its own state, waiting its turn");
+    }
+
+    #[test]
+    fn a_branch_in_the_batch_says_its_own_state_not_that_it_waits_on_the_batch_above() {
+        // Alex, 2026-12-12: places 1-7 said "waits for the test of the batch above it" (place 1
+        // too) while place 8 said it was testing. Each branch says only its own state now.
+        let f = fx();
+        for b in ["agent/a", "agent/b", "agent/c", "agent/d"] {
+            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let q = f.forge.queue(Some("r")).unwrap();
+        for row in q.as_array().unwrap().iter().filter(|b| !b["merge_queue"].is_null()) {
+            let why = row["merge_queue"]["why"].as_str().unwrap();
+            assert!(!why.contains("above it"), "{} says {why}", row["ref"]);
+        }
+        let at = |place: u64| q.as_array().unwrap().iter().find(|b| b["merge_queue"]["place"] == place).cloned().unwrap();
+        assert_eq!(at(1)["merge_queue"]["why"].as_str(), Some("in the batch of 4 under test"), "{}", at(1));
+        assert!(at(4)["merge_queue"]["why"].as_str().unwrap().starts_with("the batch of 4"), "the batch's own test is the top's: {}", at(4));
+        for row in q.as_array().unwrap().iter().filter(|b| !b["merge_queue"].is_null()) {
+            let why = row["merge_queue"]["why"].as_str().unwrap();
+            let hash = why.split_whitespace().any(|w| w.len() >= 12 && w.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(!why.contains("candidate") && !hash, "words, not commits: {why}");
+        }
     }
 
     #[test]
