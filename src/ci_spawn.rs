@@ -900,10 +900,11 @@ fn no_room(s: &str) -> bool {
 /// oldest of a size asks for room, so a later job of the same size can't take the room an earlier
 /// one waits for (each asking every 30 s on its own let wicket's merge-queue head be overtaken
 /// for hours). Sizes don't hold each other up: a small job still starts while a big one waits.
-static ROOM_QUEUE: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+static ROOM_QUEUE: Mutex<Vec<(String, u64, bool)>> = Mutex::new(Vec::new());
 static ROOM_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A place in [`ROOM_QUEUE`], given up when dropped.
+/// A place in [`ROOM_QUEUE`], given up when dropped. `priority`: a job of main or of a merge-queue
+/// candidate (mf-126), which no branch job overtakes for room.
 struct RoomTicket {
     size: String,
     n: u64,
@@ -913,25 +914,30 @@ impl RoomTicket {
     fn new(child: &Child) -> RoomTicket {
         let size = format!("{}/{}", child.memory, child.cpus);
         let n = ROOM_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ROOM_QUEUE.lock().unwrap().push((size.clone(), n));
+        ROOM_QUEUE.lock().unwrap().push((size.clone(), n, crate::ci::job_priority()));
         RoomTicket { size, n }
     }
 
     /// Whether a job of this child's size waits for room now.
     fn anyone_waiting(child: &Child) -> bool {
         let size = format!("{}/{}", child.memory, child.cpus);
-        ROOM_QUEUE.lock().unwrap().iter().any(|(s, _)| *s == size)
+        ROOM_QUEUE.lock().unwrap().iter().any(|(s, ..)| *s == size)
     }
 
     /// Whether no older job of the same size is waiting.
     fn first(&self) -> bool {
-        !ROOM_QUEUE.lock().unwrap().iter().any(|(s, n)| *s == self.size && *n < self.n)
+        !ROOM_QUEUE.lock().unwrap().iter().any(|(s, n, _)| *s == self.size && *n < self.n)
+    }
+
+    /// Whether a job of main or a merge-queue candidate, of any size, waits for room (mf-126).
+    fn priority_waiting() -> bool {
+        ROOM_QUEUE.lock().unwrap().iter().any(|(.., p)| *p)
     }
 }
 
 impl Drop for RoomTicket {
     fn drop(&mut self) {
-        ROOM_QUEUE.lock().unwrap().retain(|(_, n)| *n != self.n);
+        ROOM_QUEUE.lock().unwrap().retain(|(_, n, _)| *n != self.n);
     }
 }
 
@@ -953,7 +959,19 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         let mut f = log.lock().unwrap();
         let _ = writeln!(f, "microforge: {kind} box waiting for room since {}", crate::forge::now());
     }
+    let priority = crate::ci::job_priority();
     loop {
+        // A job of main or a merge-queue candidate waits for room (mf-126): a branch job doesn't ask
+        // meanwhile, so the room that frees goes to it. Sizes otherwise don't hold each other up, and
+        // on 2026-12-12 wicket main's 4-CPU build (the n2 fix's deploy waited on it) waited 40 min
+        // while smaller branch jobs took each freed slot.
+        if !priority && RoomTicket::priority_waiting() {
+            if since.elapsed() >= room_wait {
+                return Err(not_run("it waited for main's and the merge queue's jobs to get room"));
+            }
+            crate::ci::wait_for_room(ROOM_TURN_POLL);
+            continue;
+        }
         // Behind an older job of the same size: wait for it to get its room (or give up) first.
         if let Some(t) = &waiting {
             if !t.first() {
@@ -1958,6 +1976,29 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(took < Duration::from_secs(10), "waited {took:?}, not the start deadline");
+    }
+
+    #[test]
+    fn a_branch_job_asks_for_no_room_while_a_main_or_queue_job_waits_for_it() {
+        // mf-126, 2026-12-12: wicket main's 4-CPU build waited 40 min while smaller branch jobs took
+        // each freed slot. While a job of main or a merge-queue candidate waits for room, any size,
+        // a branch job doesn't ask; once it has its room, the branch job goes on.
+        let held = std::thread::spawn(|| {
+            crate::ci::set_job_priority(true);
+            let main_job = Child { name: "m", image: None, memory: "888m", cpus: 8, reach: &[], job_box: true, nodes: Nodes::default() };
+            let t = RoomTicket::new(&main_job);
+            std::thread::sleep(Duration::from_millis(800));
+            drop(t);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(RoomTicket::priority_waiting());
+        let (gw, spawns, _) = idle_gateway(None, |_, _| None);
+        let branch = std::thread::spawn(move || go_idle(gw, Duration::from_secs(1), Duration::from_secs(600)));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 0, "the branch job asked for a box while main's waited for room");
+        held.join().unwrap();
+        let _ = branch.join().unwrap();
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 1, "once main's job had its room, the branch job asked");
     }
 
     #[test]

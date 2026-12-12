@@ -451,6 +451,22 @@ impl Drop for PermitGuard<'_> {
 }
 
 thread_local! {
+    /// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126): its boxes
+    /// get room before any branch job's.
+    static JOB_PRIORITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126).
+pub fn job_priority() -> bool {
+    JOB_PRIORITY.get()
+}
+
+/// Marks this thread's job as main's or a merge-queue candidate's, or not (mf-126).
+pub fn set_job_priority(on: bool) {
+    JOB_PRIORITY.set(on);
+}
+
+thread_local! {
     /// Whether this thread (a job's) holds one of the job permits.
     static HOLDS_PERMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1652,6 +1668,8 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         let profile = &settings.profiles[&pj.runs_on];
                         // A runner's job (mf-chb.9) runs elsewhere: it takes none of this server's slots.
                         let _permit = profile.runner.is_none().then(|| permits().take());
+                        // Main's and the merge queue's jobs get room first (mf-126).
+                        set_job_priority(job.git_ref == MAIN || job.pushed_by == "mf-queue");
                         let timeout = match &adopted {
                             Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),
                             None => match pj.timeout_minutes {
