@@ -8,7 +8,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const CI_NOTES: &str = "refs/notes/ci";
 pub const REVIEW_NOTES: &str = "refs/notes/review";
@@ -219,6 +219,58 @@ pub fn mark_queue_dirty(root: &Path, repo: &str) {
 /// Takes the flag, so a write that happens during the build marks the repo again.
 fn take_queue_dirty(root: &Path, repo: &str) -> bool {
     std::fs::remove_file(queue_dirty_marker(root, repo)).is_ok()
+}
+
+/// A repo's queue build in progress (mf-jvr, 2026-12-12): every request for a repo marked dirty
+/// started its own 7-12 s build at 8 threads, so under CI's constant marks a few dozen ran at once,
+/// starved mf of CPU and filled all 64 request slots (the API answered 503 from 15:03). One build
+/// per repo at a time; a request that finds one running waits for it and reads its copy.
+/// A build in progress: done, and the waiters' wake-up.
+type BuildSlot = Arc<(Mutex<bool>, std::sync::Condvar)>;
+static QUEUE_BUILDING: Mutex<Option<std::collections::HashMap<PathBuf, BuildSlot>>> = Mutex::new(None);
+
+/// How many queue builds each repo has had (a test's, to see concurrent reads share one).
+#[cfg(test)]
+static QUEUE_BUILDS: Mutex<Option<std::collections::HashMap<PathBuf, usize>>> = Mutex::new(None);
+
+/// Runs `build` for `repo` unless a build for it is already running, in which case it waits for
+/// that one (up to `wait`) and returns None: the caller reads the copy it left.
+fn queue_build_once<T>(repo: &Path, wait: std::time::Duration, build: impl FnOnce() -> T) -> Option<T> {
+    let (mine, slot) = {
+        let mut g = QUEUE_BUILDING.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        match m.get(repo) {
+            Some(s) => (false, s.clone()),
+            None => {
+                let s = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                m.insert(repo.to_path_buf(), s.clone());
+                (true, s)
+            }
+        }
+    };
+    if !mine {
+        let (done, cv) = &*slot;
+        let g = done.lock().unwrap();
+        let _ = cv.wait_timeout_while(g, wait, |d| !*d).unwrap();
+        return None;
+    }
+    // Ends the build for waiters however `build` ends.
+    struct Finish<'a>(&'a Path, BuildSlot);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            if let Some(m) = QUEUE_BUILDING.lock().unwrap().as_mut() {
+                m.remove(self.0);
+            }
+            *self.1 .0.lock().unwrap() = true;
+            self.1 .1.notify_all();
+        }
+    }
+    let _finish = Finish(repo, slot);
+    #[cfg(test)]
+    {
+        *QUEUE_BUILDS.lock().unwrap().get_or_insert_with(Default::default).entry(repo.to_path_buf()).or_default() += 1;
+    }
+    Some(build())
 }
 
 fn queue_cached(repo: &Path) -> Option<CachedQueue> {
@@ -976,12 +1028,22 @@ impl Forge {
             let built = match warm {
                 Some(c) => c.items,
                 None => {
-                    // Taken before the build, as the warmer does: a write during it marks it again.
-                    let _ = take_queue_dirty(&self.root.dir, &name);
-                    let started = chrono::Utc::now();
-                    let v = self.queue_with(Some(&name), false, 8)?.as_array().cloned().unwrap_or_default();
-                    queue_cache_put(&path, v.clone(), started, chrono::Utc::now());
-                    v
+                    let built = queue_build_once(&path, std::time::Duration::from_secs(30), || -> Result<Vec<Value>> {
+                        // Taken before the build, as the warmer does: a write during it marks it again.
+                        let _ = take_queue_dirty(&self.root.dir, &name);
+                        let started = chrono::Utc::now();
+                        let v = self.queue_with(Some(&name), false, 8)?.as_array().cloned().unwrap_or_default();
+                        queue_cache_put(&path, v.clone(), started, chrono::Utc::now());
+                        Ok(v)
+                    });
+                    match built {
+                        Some(v) => v?,
+                        // Another request's build: its copy (or, if it failed, the one before).
+                        None => match queue_cached(&path) {
+                            Some(c) => c.items,
+                            None => self.queue_with(Some(&name), true, 0)?.as_array().cloned().unwrap_or_default(),
+                        },
+                    }
                 }
             };
             items.extend(built);
@@ -1002,13 +1064,15 @@ impl Forge {
         }
         // Two at a time: this is never waited on, and leaves the box's CPUs to requests and CI.
         // Full, not known-only: the copy must have no `pending` rows, or no later pass would fix them.
-        let started = chrono::Utc::now();
-        match self.queue_with(Some(name), false, 2) {
-            Ok(v) => {
-                queue_cache_put(&path, v.as_array().cloned().unwrap_or_default(), started, chrono::Utc::now());
-                Ok(true)
-            }
-            Err(e) => {
+        // One build per repo at a time (mf-jvr): a request's build already running leaves a copy.
+        let built = queue_build_once(&path, std::time::Duration::ZERO, || {
+            let started = chrono::Utc::now();
+            self.queue_with(Some(name), false, 2).map(|v| queue_cache_put(&path, v.as_array().cloned().unwrap_or_default(), started, chrono::Utc::now()))
+        });
+        match built {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err(e)) => {
                 // Taking the flag before the build lost nothing: a write during it sets it again.
                 // This build failed, though, so keep it dirty for the next pass.
                 mark_queue_dirty(&self.root.dir, name);
@@ -1857,6 +1921,28 @@ fn gate_reasons(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_reads_of_a_marked_repo_share_one_build() {
+        // mf-jvr, 2026-12-12: every read of a repo CI had just marked started its own build, a few
+        // dozen ran at once, and mf's 64 request slots filled (503 from 15:03). Reads that arrive
+        // during a build wait for it and read its copy.
+        let f = crate::testfx::fx();
+        for i in 0..20 {
+            f.commit(&format!("agent/b{i}"), Some("main"), &format!("b{i}"));
+        }
+        mark_queue_dirty(&f.forge.root.dir, "r");
+        let path = f.forge.root.repo_path("r").unwrap();
+        let count = || QUEUE_BUILDS.lock().unwrap().as_ref().and_then(|m| m.get(&path).copied()).unwrap_or(0);
+        let before = count();
+        let rows: Vec<usize> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..8).map(|_| sc.spawn(|| f.forge.queue_fresh(Some("r")).unwrap().as_array().unwrap().len())).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let builds = count() - before;
+        assert!(rows.iter().all(|&n| n == rows[0] && n >= 20), "every read got the whole queue: {rows:?}");
+        assert!(builds <= 2, "8 concurrent reads of a marked repo ran {builds} builds");
+    }
+
     #[test]
     fn an_api_queue_read_serves_the_warm_copy_until_a_write_marks_the_repo() {
         // mf-jvr: `mf queue` and agents polling it rebuilt every branch's state per request (9-12 s
