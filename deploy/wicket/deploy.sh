@@ -4,8 +4,8 @@
 # mf-wicket.service, and switch back if mf doesn't come back healthy over HTTPS.
 # Needs MF_TOKEN or MF_TOKEN_FILE, MF_URL (mf's HTTPS address, e.g. https://home1.local) and
 # MF_CA_FILE (its certificate). Deploys only a commit whose CI passed, nothing when that commit
-# is already running, and drains mf's CI before the restart so it cuts no run off, so
-# mf-wicket-deploy.timer can run it every few minutes.
+# is already running, and restarts at once: the restarted mf adopts the CI job boxes still
+# running, so it cuts no job off. mf-wicket-deploy.timer can run it every few minutes.
 # MF_DEPLOY_PREPARE_ONLY=1: build and pin into $SHARE/<commit>, and switch nothing (the cutover's
 # first step, and a check of a new commit).
 set -eu
@@ -89,36 +89,15 @@ if [ -n "${MF_DEPLOY_PREPARE_ONLY:-}" ]; then
   exit 0
 fi
 
-# A restart ends every CI job running in mf's children (theirs included: the Wicket session's
-# runs). So a deploy waits its turn like a job (Alex, 2026-12-02): it drains in turn (mf-ils), so
-# the commits queued before it still run, in their order, and those queued after it wait for the
-# restarted mf, which takes them; then it waits for every run before its turn to end, up to
-# MF_DEPLOY_DRAIN_S (100 min). One that times out gives its turn back and isn't tried again for
-# MF_DEPLOY_REDRAIN_S (1 h), so CI isn't held back to back. A server that can't drain in turn
-# drains whole (no new run starts) and waits the same way. MF_DEPLOY_FORCE=1 restarts at once.
-age_of() { [ -f "$1" ] && echo $(( $(date +%s) - $(stat -c %Y "$1") )) || echo ""; }
-if [ -z "${MF_DEPLOY_FORCE:-}" ]; then
-  last=$(age_of "$SHARE/drain-gave-up")
-  if [ -n "$last" ] && [ "$last" -lt "${MF_DEPLOY_REDRAIN_S:-3600}" ]; then
-    echo "deploy: the last drain gave up ${last}s ago; not draining again yet (MF_DEPLOY_REDRAIN_S)" >&2
+# No drain (Alex, 2026-12-12): a restarted mf adopts the job boxes still running (mf-vgm), so a deploy
+# restarts at once; only a fetch box cut off mid-download is queued again. `mf ci drain` stays for
+# maintenance by hand. A deploy job whose main has moved on leaves the restart to the newer one, so a
+# restart never goes backwards.
+if [ -n "${MF_JOB:-}" ]; then
+  now_main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
+  if [ "$now_main" != "$sha" ] || { [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" != "$sha" ] && git -C "$new.src" merge-base --is-ancestor "$sha" "$(cat "$SHARE/deployed")" 2>/dev/null; }; then
+    echo "deploy: main or the deployed commit moved past $sha; not restarting" >&2
     exit 0
-  fi
-  echo "deploy: $sha takes its turn in CI's queue: $("$new/program/mf" ci drain --in-turn 2>&1)" >&2
-  if ! "$new/program/mf" ci drain --in-turn --wait "${MF_DEPLOY_DRAIN_S:-6000}" ${MF_JOB:+--except "$REPO@$MF_SHA"} >&2; then
-    "$new/program/mf" ci drain --off >/dev/null 2>&1 || true
-    : > "$SHARE/drain-gave-up"
-    echo "deploy: CI before its turn still running after ${MF_DEPLOY_DRAIN_S:-6000}s; trying $sha again later" >&2
-    exit 0
-  fi
-  # A deploy job may have waited a long while: if main or what runs moved past it meanwhile, a
-  # restart now would go backwards. Give the turn back and leave it to the newer one.
-  if [ -n "${MF_JOB:-}" ]; then
-    now_main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
-    if [ "$now_main" != "$sha" ] || { [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" != "$sha" ] && git -C "$new.src" merge-base --is-ancestor "$sha" "$(cat "$SHARE/deployed")" 2>/dev/null; }; then
-      "$new/program/mf" ci drain --off >/dev/null 2>&1 || true
-      echo "deploy: main or the deployed commit moved past $sha while it waited; not restarting" >&2
-      exit 0
-    fi
   fi
 fi
 
