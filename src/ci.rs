@@ -76,6 +76,12 @@ struct SpawnConfig {
     feed_port: Option<u16>,
     start_timeout_s: Option<u64>,
     fetch: Option<FetchConfig>,
+    /// The URLs that name this forge's git (mf-zpy), e.g. "https://home1.local:20000/git/".
+    #[serde(default)]
+    git_urls: Vec<String>,
+    /// `[ci.spawn.git_reads]`: repo = [the repos its CI boxes may fetch], read-only (mf-zpy).
+    #[serde(default)]
+    git_reads: BTreeMap<String, Vec<String>>,
 }
 
 /// `[ci.spawn.fetch]`: the box that downloads a job's crates before it (mf-wgx.10).
@@ -279,7 +285,14 @@ impl Settings {
                         })
                     }
                 };
-                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port, start_timeout: Duration::from_secs(start_timeout_s), fetch })
+                if !sp.git_reads.is_empty() && sp.git_urls.is_empty() {
+                    bail!("mf.toml: [ci.spawn.git_reads] needs [ci.spawn] git_urls, the URLs that name this forge's git");
+                }
+                if let Some(u) = sp.git_urls.iter().find(|u| !(u.starts_with("https://") || u.starts_with("http://")) || !u.ends_with("/git/")) {
+                    bail!("mf.toml: [ci.spawn] git_urls are like \"https://host:port/git/\", not {u:?}");
+                }
+                let git = ci_spawn::GitConfig { urls: sp.git_urls, reads: sp.git_reads };
+                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port, start_timeout: Duration::from_secs(start_timeout_s), fetch, git })
             }
             "none" => Sandbox::None,
             "off" => Sandbox::Off,
@@ -3044,6 +3057,22 @@ curl -sSf --noproxy '*' -H 'Expect:' -T "$MF_BOX/fetched.tar" "$MF_FEED/result"
     Ok(FetchPayload { locks, digest: digest.finalize().to_vec() })
 }
 
+thread_local! {
+    /// What the job this thread runs may fetch of this forge's git (mf-zpy), for its fetch box.
+    static GIT_READS: std::cell::RefCell<Option<ci_spawn::GitReads>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `lines` put after a run.sh's `#!` line, before the rest (mf-zpy's git setup); as is when empty.
+fn git_lines_first(script: &str, lines: &str) -> String {
+    if lines.is_empty() {
+        return script.to_string();
+    }
+    match script.split_once('\n') {
+        Some((first, rest)) if first.starts_with("#!") => format!("{first}\n{lines}{rest}"),
+        _ => format!("{lines}{script}"),
+    }
+}
+
 /// The archives of passed fetches, beside the work dirs in the data root (mf-3i7).
 fn fetch_dir(root: &Path) -> PathBuf {
     root.join("fetch")
@@ -3194,7 +3223,14 @@ fn run_fetch_box(
     let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
     std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::forge::now()).as_bytes())?;
     let fname = format!("{name}-fetch");
-    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default() };
+    let git = GIT_READS.with(|g| g.borrow().clone());
+    let lines = r.git.box_lines(git.as_ref());
+    if !lines.is_empty() {
+        let run_sh = dir.join("run.sh");
+        let script = std::fs::read_to_string(&run_sh)?;
+        std::fs::write(&run_sh, git_lines_first(&script, &lines))?;
+    }
+    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default(), git: git.as_ref() };
     // A box that failed for the network's sake, not the checkout's, runs again once elsewhere
     // (mf-30k): what is in the log says which, and whether its crates came back at all.
     let infra = |e: &ci_spawn::Ended, out: &str| ci_spawn::fetch_infrastructure(e, out, dest.is_file());
@@ -3633,7 +3669,12 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         setup_retrying(log_path, || Ok(std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(log_path)?, b"microforge: this job publishes only in a run on main; it publishes nothing here\n")?))?;
     }
     if let Sandbox::Spawn(r) = sandbox {
+        // What this repo's boxes may fetch of this forge's git (mf-zpy): the job's box, and its
+        // fetch box (through GIT_READS, set for this thread while the job runs).
+        let git_reads = r.git.for_repo(ctx.repo_name, &ctx.forge.root.repos_dir());
+        GIT_READS.with(|g| *g.borrow_mut() = git_reads.clone());
         let mut prelude = box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays);
+        prelude = git_lines_first(&prelude, &r.git.box_lines(git_reads.as_ref()));
         if let Some(p) = publish {
             prelude = with_publish_upload(&prelude, "\"$MF_BOX\"", &p.files);
         }
@@ -3647,7 +3688,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 return Ok(failed);
             }
         }
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() } };
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref() };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
@@ -4233,7 +4274,7 @@ mod tests {
         let f = fetch_cfg(&t.path().join("seed"));
         let feed = ci_spawn::Feed::start(0).unwrap();
         let (gw, asks) = box_gateway(&feed, t.path().join("boxes"), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()) };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default() };
         feed.offer_to_children(&r.gateway).unwrap();
         let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, prefer: vec![], only: vec![] };
         let out = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", 7, &log, root.path()).unwrap();
@@ -4288,8 +4329,8 @@ mod tests {
         let _ = childdir;
         ci_spawn::crash_next_spawn(&sha);
         let h = std::thread::spawn(move || {
-            let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None };
-            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default() };
+            let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default() };
+            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None };
             ci_spawn::with_box_job(&root, "r", "refs/heads/agent/mf-vgm", &sha, run, "ci/test", || {
                 let _ = ci_spawn::run(&r, feed, &c, &boxdir, &log, Duration::from_secs(60), None, None);
             });
@@ -4455,7 +4496,7 @@ mod tests {
     fn a_fetch(gw: &str, feed: &ci_spawn::Feed, f: &ci_spawn::Fetch, work: &Path, boxdir: &Path, log: &Path, root: &Path, run: u64) -> Result<Option<Outcome>> {
         std::fs::create_dir_all(boxdir).unwrap();
         std::fs::write(log, "").unwrap();
-        let r = SpawnRunner { gateway: gw.to_string(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()) };
+        let r = SpawnRunner { gateway: gw.to_string(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default() };
         feed.offer_to_children(&r.gateway).unwrap();
         fetch_crates(&r, f, feed, work, boxdir, &fetch_profile(), "wf/job", run, log, root)
     }
@@ -5017,11 +5058,11 @@ mod tests {
     #[test]
     fn spawn_settings() {
         let s = parse("sandbox = \"spawn\"\nmemory = \"2g\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 8471\nstart_timeout_s = 300\n[profile.rust]\nimage = \"ci-rust@sha256:00\"\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471, start_timeout: Duration::from_secs(300), fetch: None }));
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471, start_timeout: Duration::from_secs(300), fetch: None, git: Default::default() }));
         assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("ci-rust@sha256:00"));
         assert_eq!(s.profiles["rust"].boxed.memory, "2g");
         let s = parse("sandbox = \"spawn\"\n[spawn]\ngateway = \"http://gw:1/mcp\"\nfeed_port = 9000\nstart_timeout_s = 60\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000, start_timeout: Duration::from_secs(60), fetch: None }));
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default() }));
         for bad in [
             "sandbox = \"spawn\"\n[spawn]\nfeed_port = 0\n",
             "sandbox = \"bwrap\"\n[spawn]\n",

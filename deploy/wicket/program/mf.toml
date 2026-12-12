@@ -46,6 +46,13 @@ overlays = [
 gateway = "http://wicket.internal:8081/mcp"
 feed_port = 8471
 start_timeout_s = 300
+# This forge's git as CI boxes name it, sent to the job feed instead (mf-zpy).
+git_urls = ["https://home1.local:20000/git/", "https://forge.prol.etari.at/git/"]
+
+# What each repo's CI boxes may fetch of this forge's git, read-only (mf-zpy). ma's lockfile
+# installs Wet Ink from pen (Alex, 2026-12-12).
+[ci.spawn.git_reads]
+ma = ["pen"]
 
 # Before each job of a profile with fetch = true, a box that downloads the crates its lockfiles
 # name and the image lacks (mf-wgx.10), so a lockfile change needs no new image. It reaches only
