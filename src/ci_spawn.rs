@@ -924,9 +924,13 @@ impl RoomTicket {
         ROOM_QUEUE.lock().unwrap().iter().any(|(s, ..)| *s == size)
     }
 
-    /// Whether no older job of the same size is waiting.
+    /// Whether no older job of the same size is waiting. A job of main or a merge-queue candidate
+    /// doesn't wait behind an older branch job: that one waits for it (mf-126), and each waiting on
+    /// the other started no box at all for 50 min on 2026-12-12.
     fn first(&self) -> bool {
-        !ROOM_QUEUE.lock().unwrap().iter().any(|(s, n, _)| *s == self.size && *n < self.n)
+        let q = ROOM_QUEUE.lock().unwrap();
+        let mine = q.iter().find(|(_, n, _)| *n == self.n).is_some_and(|(.., p)| *p);
+        !q.iter().any(|(s, n, p)| *s == self.size && *n < self.n && (*p || !mine))
     }
 
     /// Whether a job of main or a merge-queue candidate, of any size, waits for room (mf-126).
@@ -1999,6 +2003,29 @@ mod tests {
         held.join().unwrap();
         let _ = branch.join().unwrap();
         assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 1, "once main's job had its room, the branch job asked");
+    }
+
+    #[test]
+    fn a_main_or_queue_job_doesnt_wait_behind_an_older_branch_job_of_its_size() {
+        // 2026-12-12: the branch job waited for the queue's job (mf-126), the queue's job waited
+        // behind the older branch job, and mf started no box for 50 min, every node idle.
+        let c = Child { name: "d", image: None, memory: "777m", cpus: 7, reach: &[], job_box: true, nodes: Nodes::default() };
+        let branch = RoomTicket::new(&c);
+        let queue_job = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                crate::ci::set_job_priority(true);
+                let t = RoomTicket::new(&c);
+                let first = t.first();
+                crate::ci::set_job_priority(false);
+                first
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(queue_job, "the queue's job waited behind an older branch job of its size");
+        let older_branch = branch.first();
+        assert!(older_branch);
+        drop(branch);
     }
 
     #[test]
