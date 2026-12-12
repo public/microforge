@@ -21,7 +21,8 @@ body { margin: 0; background: var(--ma-bg); color: var(--ma-fg); font: 400 1rem 
 /* The corridor: where you are, the same on every page. */
 body > nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--ma-r3); min-height: calc(var(--ma-lh) * 2);
   padding: 0 var(--mf-margin); box-shadow: inset 0 -1px var(--ma-rule); font-size: .8125rem; color: var(--ma-fg-2); }
-body > nav::before { content: "microforge"; margin-right: auto; font-weight: 600; font-size: 1rem; color: var(--ma-fg); }
+body > nav .mf-logo { display: inline-flex; align-items: center; margin-right: auto; color: var(--ma-fg); }
+body > nav .mf-logo svg { display: block; }
 body > nav a { color: inherit; text-decoration: none; padding: var(--ma-h) 0; }
 body > nav a:hover, body > nav a[aria-current] { color: var(--ma-fg); }
 body > nav a[aria-current] { box-shadow: inset 0 -2px var(--ma-fg); }
@@ -56,6 +57,8 @@ tr.job:hover, tr.job.on { background: var(--ma-raised); }
 .s.pass { color: var(--ma-b-text); } .s.pass::before { background: currentColor; }
 .s.fail, .s.error { color: var(--ma-a-text); } .s.fail::before, .s.error::before { border: 0; border-radius: 0; background: currentColor; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
 .s.running { color: var(--mf-live); } .s.running::before { border-width: .14em; border-right-color: transparent; animation: mf-spin var(--ma-spin) linear infinite; }
+/* A queue row's batch state (mf-gs3): a dashed ring for what waits its turn. */
+.s.batch::before { border-style: dashed; }
 /* Motion only on events (Alex, 2026-12-06): a running arc turns while the run runs (--ma-spin is 0s,
    so still, under reduced motion); a row whose state changed since the last refresh settles in
    once; pages move as rooms (ma's rooms.css), the nav their corridor. */

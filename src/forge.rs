@@ -1257,6 +1257,8 @@ impl Forge {
                     (w, said.to_string())
                 };
                 let issue = issue_of(&full);
+                // Where the repo's .mf/config.toml says its issues live, when it names a template (mf-gs3).
+                let issue_url = issue.as_deref().and_then(|i| conf.issue_link(i));
                 // A branch no one has run CI on (an import's, say) can be one of many: skip the merge check.
                 let merge = match (&known, waiting_on) {
                     (_, "run") => json!({}),
@@ -1321,6 +1323,7 @@ impl Forge {
                     "behind": merge["behind"],
                     "conflicts": merge["conflicts"],
                     "issue": issue,
+                    "issue_url": issue_url,
                     "sha": sha,
                     // The open branch whose head this one holds, for a stack's review order (mf-nqs).
                     "stacked_on": stacked_on,
@@ -2066,6 +2069,27 @@ mod tests {
     fn row(f: &crate::testfx::Fx, branch: &str) -> serde_json::Value {
         let full = format!("refs/heads/{branch}");
         f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == full.as_str()).cloned().unwrap_or_else(|| panic!("no row for {branch}: {}", f.forge.queue(Some("r")).unwrap()))
+    }
+
+    #[test]
+    fn the_queue_links_an_issue_when_the_repos_config_names_where_its_issues_live() {
+        // mf-gs3: the issue id stays parsed from the branch name; .mf/config.toml's issue_url (on
+        // main) says where it links, and mf knows nothing more of the tracker.
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/config.toml", "issue_url = \"https://beads.example/microforge/{issue}\"\n");
+        let sha = f.commit("agent/mf-7b2-x", Some("main"), "x");
+        f.note_on(&sha, "refs/heads/agent/mf-7b2-x", "pass", 1, "2026-12-09T20:00:00Z");
+        let b = row(&f, "agent/mf-7b2-x");
+        assert_eq!((b["issue"].as_str(), b["issue_url"].as_str()), (Some("mf-7b2"), Some("https://beads.example/microforge/mf-7b2")), "{b}");
+        // A branch with no issue in its name has nothing to link, and no template means no link.
+        let plain = f.commit("agent/plain", Some("main"), "plain");
+        f.note_on(&plain, "refs/heads/agent/plain", "pass", 2, "2026-12-09T20:00:00Z");
+        let b = row(&f, "agent/plain");
+        assert!(b["issue"].is_null() && b["issue_url"].is_null(), "{b}");
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = []\n");
+        mark_queue_dirty(&f.forge.root.dir, "r");
+        let b = row(&f, "agent/mf-7b2-x");
+        assert!(b["issue_url"].is_null(), "no template, no link: {b}");
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //! main_watchers = ["reviewer"]
 //! # Who hears of every review request (actors with a linked identity, as main_watchers).
 //! reviewers = ["reviewer"]
+//! # Where an issue id in a branch name links: a template with {issue} (mf-gs3).
+//! issue_url = "https://beads.example/microforge/{issue}"
 //! # What a red main asks of the suspect commits' authors and of the watchers; mf's own wording
 //! # when left out ({issue}, {deadline} and {suspects} are filled in).
 //! # red_main_author_actions = "If it's yours: claim {issue} and fix or revert it by {deadline}."
@@ -41,6 +43,10 @@ pub struct RepoConfig {
     /// polling the queue. Each hears at their linked wicket identity, as main_watchers do.
     #[serde(default)]
     pub reviewers: Vec<String>,
+    /// Where an issue id parsed from a branch name links (mf-gs3): a template with `{issue}`,
+    /// e.g. `https://beads.example/microforge/{issue}`. mf knows nothing more of the tracker.
+    #[serde(default)]
+    pub issue_url: Option<String>,
     /// What a red main's message asks of each commit's author and of the watchers (Alex,
     /// 2026-12-06: the owner fixes or reverts at the front of the queue, no review first). mf's
     /// own wording when unset; {issue}, {deadline} and {suspects} are filled in.
@@ -66,6 +72,11 @@ impl RepoConfig {
     /// Whether mf leaves this branch alone: `branch` is the name under refs/heads/.
     pub fn ignores(&self, branch: &str) -> bool {
         self.ignore_branches.iter().any(|p| glob(p, branch))
+    }
+
+    /// The issue's page, when the repo names where its issues live (mf-gs3).
+    pub fn issue_link(&self, issue: &str) -> Option<String> {
+        self.issue_url.as_ref().map(|t| t.replace("{issue}", issue))
     }
 }
 
@@ -112,5 +123,8 @@ mod tests {
         assert!(c.ignores("__dolt_remote_info__") && !c.ignores("agent/mf-1-x"));
         assert!(!RepoConfig::default().ignores("anything"));
         assert!(RepoConfig::parse("ignore = []").is_err(), "a misspelt key is an error");
+        let c = RepoConfig::parse("issue_url = \"https://beads.example/microforge/{issue}\"\n").unwrap();
+        assert_eq!(c.issue_link("mf-7b2").as_deref(), Some("https://beads.example/microforge/mf-7b2"));
+        assert_eq!(RepoConfig::default().issue_link("mf-7b2"), None);
     }
 }

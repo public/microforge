@@ -1210,6 +1210,13 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert!(page.contains("/api/needs") && !page.contains("/api/queue") && page.contains("textContent"), "drawn from /api/needs alone, as text");
     let queue = agent.get(&format!("{}/ui/queue", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(queue.contains("/api/queue") && queue.contains("/api/ci/drain") && queue.contains("textContent"), "the queue page, from the API, as text");
+    // mf-gs3: one queue page per repo, a branches page for what isn't queued, and the logo's home.
+    let repoq = agent.get(&format!("{}/ui/queue/pg", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(repoq.contains("/api/queue?known=1&repo=") && repoq.contains("'/ui/branches/' + encodeURIComponent(repo)") && repoq.contains("class=\"mf-logo\" href=\"/ui/needs\""), "{repoq}");
+    assert!(!repoq.contains("Waiting for CI") && !repoq.contains("Green, not queued"), "the queue page is only the queue: {repoq}");
+    let branches = agent.get(&format!("{}/ui/branches/pg", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
+    assert!(branches.contains("CI passed, not queued") && branches.contains("mf merge --queue <branch>, or deletes them."), "{branches}");
+    assert!(branches.contains("/api/queue?known=1&repo=") && branches.contains("ready to merge"), "{branches}");
     let action = approve(&id, 10);
     assert!(!needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == id.as_str()), "approved, it no longer waits");
     assert!(action.contains("into main of pg") && action.contains(".mf/policy.toml"), "{action}");

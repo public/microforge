@@ -3,6 +3,9 @@
 
 use crate::passkeys::PAGE_HEAD;
 
+/// The nav's start (mf-gs3): a small inline wordmark, home to what needs the person.
+const NAV_LOGO: &str = r#"<a class="mf-logo" href="/ui/needs" aria-label="microforge"><svg viewBox="0 0 30 16" width="30" height="16" aria-hidden="true" focusable="false"><text x="0" y="13" font-size="16" font-weight="700" fill="currentColor">mf</text></svg></a>"#;
+
 /// `GET /ui/static/<path>` (mf-v5v): the pages' stylesheets and fonts, compiled in: ma's (Alex's
 /// design system, vendored unchanged in `assets/ma`, see its VENDOR.md) and mf's own look,
 /// `assets/mf.css`. Served without a token: the sign-in page needs them too, and nothing in them is
@@ -32,7 +35,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
 pub fn ci_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<nav id="nav"></nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><pre id="log" class="ma-dark" hidden></pre><div id="out"></div>
+<nav id="nav">{NAV_LOGO}</nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><pre id="log" class="ma-dark" hidden></pre><div id="out"></div>
 <script>
 const parts = location.pathname.replace(/^\/ui\/ci\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0], branch = parts.slice(1).join('/');
@@ -46,7 +49,7 @@ const live = s => s === 'running' || s === 'queued';
 const short = r => r.replace(/^refs\/heads\//, '');
 const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub'), logEl = document.getElementById('log');
 const here = link('/ui/ci', 'CI'); here.setAttribute('aria-current', 'page');
-nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), here);
+nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), here);
 if (repo) nav.append(link('/ui/ci/' + encodeURIComponent(repo), repo));
 function row(cells) {{ const tr = el('tr'); for (const c of cells) {{ const td = el('td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 function status(s) {{ return el('span', s || 'none', 's ' + (s || '')); }}
@@ -124,68 +127,54 @@ async function run() {{
     )
 }
 
-/// `GET /ui/queue`: what each repo's queues hold, in order, live. The merge queue as blocks: the
-/// batch under test (its branches in order, each candidate and run, each job's state and time), a
-/// failed batch's bisection, then the branches waiting for the next batch (mf-jvr); branches whose
-/// CI is running or waiting, green branches not queued, and whether CI is paused for a deploy, from
-/// `/api/queue` and `/api/ci/drain`: the queue as soon as its own answer arrives, the drain line
-/// filled in when that slower one does.
-/// Branches waiting on their agent are only counted.
+/// `GET /ui/queue` and `/ui/queue/<repo>` (mf-gs3): the repos and the size of each one's merge
+/// queue, then one repo's queue. The queue page is only the queue: branches waiting for CI, asked
+/// for review, or with CI passed and no one queued them are on `/ui/branches/<repo>`. A repo's
+/// queue is the batch under test (its branches in order, each candidate and run, each job's state
+/// and time), a failed batch's bisection, then the branches waiting for the next batch; the batch
+/// line is once above its table, and each row's state is short so the table fits the page.
 pub fn queue_page() -> String {
-    format!(
-        r#"{PAGE_HEAD}
-<nav><a href="/ui/needs">What needs you</a><a href="/ui/queue" aria-current="page">Queue</a><a href="/ui/ci">CI</a></nav><h1>Queue</h1><p id="sub"></p><div id="drain"></div><div id="body"></div><div id="out"></div>
+    let page = PAGE_HEAD.to_string() + r#"<nav id="nav"><!--mf-logo--></nav><h1 id="h">Queue</h1><p id="sub"></p><div id="drain"></div><div id="body"></div><div id="out"></div>
 <script>
-const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
-const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
+const parts = location.pathname.replace(/^\/ui\/queue\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+const repo = parts[0] || '';
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
 const enc = s => s.split('/').map(encodeURIComponent).join('/');
 const short = r => r.replace(/^refs\/heads\//, '');
-async function get(path) {{ const r = await fetch(path); if (r.status === 401) {{ location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }} if (!r.ok) {{ let m = r.status; try {{ m = (await r.json()).error || m; }} catch (_) {{}} throw new Error(m); }} return r.json(); }}
-function row(cells, tag) {{ const tr = el('tr'); for (const c of cells) {{ const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
-const status = s => el('span', s || 'waiting', 's ' + (s || 'queued'));
+async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
+function row(cells, tag) { const tr = el('tr'); for (const c of cells) { const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); } return tr; }
+const status = s => el('span', s || 'waiting', 's ' + (s || 'waiting'));
+// The queue's short states, each with its shape as the page's other states have one (mf-gs3).
+const stateWord = s => s === 'testing' || s === 'running' ? 'testing' : s === 'passed' || s === 'pass' ? 'passed' : s === 'failed' || s === 'fail' || s === 'error' ? 'failed' : s === 'in the batch' || s === 'rebased' ? 'in the batch' : 'waiting';
+const stateClass = s => { const w = stateWord(s); return w === 'testing' ? 'running' : w === 'passed' ? 'pass' : w === 'failed' ? 'fail' : w === 'in the batch' ? 'batch' : 'waiting'; };
+const state = s => el('span', stateWord(s), 's ' + stateClass(s));
+// An issue links to the repo's tracker when its .mf/config.toml names issue_url (mf-gs3).
+// Only an http(s) address is linked: the template is the repo's config, never a script.
+const issueCell = b => { if (!b.issue) return ''; const c = b.issue_url && /^https?:\/\//i.test(b.issue_url) ? link(b.issue_url, b.issue) : el('span', b.issue); c.style.whiteSpace = 'nowrap'; return c; };
 // A branch, and its review threads still to act on, when it has any (mf-t50.6).
-const branchLink = b => {{
+const branchLink = b => {
   const a = link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), short(b.ref));
   if (!b.threads_open) return a;
   const c = el('span', null, 'branch'); c.append(a, link('/ui/review/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), b.threads_open + (b.threads_open === 1 ? ' open thread' : ' open threads'))); return c;
-}};
+};
 // A queue entry's CI is its candidate's run: linked there, and merging once it has passed.
-const ciOf = b => {{
+const ciOf = b => {
   if (!b.candidate) return status(b.ci);
   const a = link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)) + '?sha=' + b.candidate, '');
   a.append(b.ci === 'pass' ? el('span', 'merging', 's running') : status(b.ci)); a.title = 'the merge queue\'s run of ' + b.candidate.slice(0, 12); return a;
-}};
-// How long it's been at it: running since its run started, or waiting since it was queued.
-// How long it has waited and run, never as one total (Alex, 2026-12-06), and the estimates for
-// each from the repo's recent passed runs: waiting is in the queue, room for its fetch box, the
-// fetch box itself and room for its job box; running is from its job box's own start (mf-og6).
-// Exact times on hover.
-const timing = b => {{
-  const secs = iso => (Date.now() - Date.parse(iso)) / 1000, apart = (a, z) => (Date.parse(z) - Date.parse(a)) / 1000;
-  const from = b.queued_at || b.ci_started, tw = b.ci_typical_wait_s, tr = b.ci_typical_run_s;
-  let said;
-  if (b.ci === 'running' && b.ci_running_since) {{
-    const ran = secs(b.ci_running_since);
-    said = 'running ' + took(ran) + (from ? ' · waited ' + took(Math.max(0, apart(from, b.ci_running_since))) : '');
-    if (tr) said += ' · ' + (tr - ran > 60 ? 'about ' + took(tr - ran) + ' left' : 'due now');
-  }} else if (from) {{
-    said = 'waiting ' + took(secs(from));
-    const est = [b.ci === 'running' || !tw ? '' : 'usually waits about ' + took(tw), tr ? 'runs about ' + took(tr) : ''].filter(x => x);
-    if (est.length) said += ' · ' + est.join(', then ');
-  }} else return '';
-  const w = el('span', said, 'when'); w.title = [b.queued_at && 'queued ' + b.queued_at, b.ci_started && 'run started ' + b.ci_started, b.ci_running_since && 'box running since ' + b.ci_running_since].filter(x => x).join('\n'); return w;
-}};
-function section(title, rows, head, keys) {{
+};
+function section(title, rows, head, keys) {
   const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
-  if (!rows.length) {{ box.append(el('p', 'Empty.', 'none')); return box; }}
+  if (!rows.length) { box.append(el('p', 'Empty.', 'none')); return box; }
   const t = el('table'); if (head) t.append(row(head, 'th'));
-  rows.forEach((r, k) => {{ const tr = row(r); if (keys && keys[k]) {{ tr.dataset.key = keys[k][0]; tr.dataset.state = keys[k][1]; }} t.append(tr); }});
+  rows.forEach((r, k) => { const tr = row(r); if (keys && keys[k]) { tr.dataset.key = keys[k][0]; tr.dataset.state = keys[k][1]; } t.append(tr); });
   box.append(t); return box;
-}}
+}
 const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '') + ' ' + (b.threads_open || 0)];
 // Each job of a candidate's run: its own state (a running job whose box hasn't started is queued
 // for room), and how long it ran or has waited, never one total (mf-og6, mf-jvr).
-const jobLine = j => {{
+const jobLine = j => {
   const secs = iso => Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
   let t = '';
   if (j.state === 'running' && j.box_started) t = 'ran ' + took(secs(j.box_started));
@@ -195,99 +184,216 @@ const jobLine = j => {{
   const w = el('span', j.job + ' ' + j.state + (t ? ' ' + t : ''), 'when');
   if (j.summary) w.title = j.summary;
   return w;
-}};
-const jobsOf = e => {{
+};
+const jobsOf = e => {
   const w = el('span');
-  (e.jobs || []).forEach((j, k) => {{ if (k) w.append(' · '); w.append(jobLine(j)); }});
+  (e.jobs || []).forEach((j, k) => { if (k) w.append(' · '); w.append(jobLine(j)); });
   return w;
-}};
+};
 // The batch's one line (Alex, 2026-12-12: words about the batch, never commits or "candidates",
 // and short for a batch of any size): what is tested, by which run, and while a failed batch is
-// searched, how far the search has got.
-const batchLine = bl => {{
+// searched, how far the search has got. It is above the batch's table, never in a row.
+const batchLine = bl => {
   const n = bl.batch.length;
   const at = r => r ? bl.batch.findIndex(e => e.ref === r.ref) + 1 : 0;
-  const runOf = r => {{ const e = r && bl.batch.find(x => x.ref === r.ref); return e && e.run != null ? ': run ' + e.run : ''; }};
-  if (bl.bisect) {{
-    const k = at(bl.testing);
-    return 'The batch failed. ' + (k ? 'Retesting the first ' + k + ' of ' + n + ' to find which branch broke it' + runOf(bl.testing) + '.' : 'Finding which branch broke it.')
-      + (bl.suspect ? ' Suspect so far: ' + short(bl.suspect.ref) + '.' : '');
-  }}
+  const runOf = r => { const e = r && bl.batch.find(x => x.ref === r.ref); return e && e.run != null ? ': run ' + e.run : ''; };
+  if (bl.bisect) {
+    // The search so far, by the table's place numbers (Alex, 2026-12-12: "why retest just A and not
+    // ABCD?" read "the first 1 of 8" as the first step): each failed stretch, then what is tested now.
+    const span = e => e.place === bl.batch[0].place ? '#' + e.place + ' alone' : '#' + bl.batch[0].place + '-#' + e.place;
+    const failed = bl.batch.filter(e => /^(failed|fail|error)$/.test(e.state || '')).sort((a, b) => b.place - a.place);
+    const now = bl.testing && bl.batch.find(e => e.ref === bl.testing.ref);
+    return 'The batch failed. ' + (failed.length ? failed.map(e => span(e) + ' failed').join(', ') + '; ' : '')
+      + (now ? 'now testing ' + span(now) + runOf(bl.testing) + ', to find which branch broke it.' : 'finding which branch broke it.');
+  }
   if (bl.suspect) return short(bl.suspect.ref) + ' broke the batch: it is dropped, and the others are retested without it.';
   return 'Testing these ' + n + ' branches together' + runOf(bl.testing) + '. If it passes, all ' + n + ' merge.';
-}};
+};
 // The drain line fills in after the queue is drawn (mf-jvr): /api/queue?known=1 answers in 0.04 s,
 // /api/ci/drain took 0.9-4 s while it read a note per running run, and the page waited for both.
 let drawn = 0;
-function drainLine(drain, id) {{
+function drainLine(drain, id) {
   const box = document.getElementById('drain');
   if (id !== drawn || !box) return; // a newer draw already replaced it
   const said = [];
-  if (drain && (drain.draining || drain.turn != null)) {{
+  if (drain && (drain.draining || drain.turn != null)) {
     const n = (drain.running || []).length;
     said.push(el('p', drain.draining ? 'CI is drained: no new runs start until mf restarts (' + n + ' still going).'
       : 'CI is paused for a deploy: runs queued before it go on (' + (drain.before_turn || 0) + ' not started), later ones wait until it is done. Waiting for ' + n + ' run(s) still going.', 'paused'));
-  }}
+  }
   if (drain && drain.nodes_text) document.getElementById('sub').textContent += ' ' + drain.nodes_text + '.';
   box.replaceChildren(...said);
-}}
-async function draw() {{
-  const queue = await get('/api/queue?known=1');
+}
+const nav = document.getElementById('nav');
+const here = link('/ui/queue', 'Queue'); here.setAttribute('aria-current', 'page');
+nav.append(link('/ui/needs', 'What needs you'), here, link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/ci', 'CI'));
+if (repo) nav.append(link('/ui/queue/' + encodeURIComponent(repo), repo));
+async function drawRepos() {
+  const [repos, queue] = await Promise.all([get('/api/repos'), get('/api/queue?known=1')]);
+  const t = el('table'); t.append(row(['repo', 'in the queue'], 'th'));
+  for (const r of repos) {
+    const n = queue.filter(b => b.repo === r && b.merge_queue).length;
+    t.append(row([link('/ui/queue/' + encodeURIComponent(r), r), n + (n === 1 ? ' branch' : ' branches')]));
+  }
+  document.getElementById('sub').textContent = repos.length + (repos.length === 1 ? ' repo.' : ' repos.');
+  document.getElementById('body').replaceChildren(t);
+}
+async function drawQueue() {
+  document.getElementById('h').textContent = 'Queue: ' + repo;
+  const queue = await get('/api/queue?known=1&repo=' + encodeURIComponent(repo));
   const id = ++drawn;
-  const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref));
-  const repos = [...new Set(live.map(b => b.repo))].sort();
+  const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref) && b.merge_queue).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
   const out = [];
-  for (const repo of repos) {{
-    const mq = live.filter(b => b.repo === repo && b.merge_queue).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
-    if (!mq.length) continue;
-    const byRef = new Map(mq.map(b => [b.ref, b]));
-    // The merge queue as blocks (mf-jvr): the batch under test, its candidates' runs and each
-    // job's state and time, a failed batch's bisection, then what waits for the next batch.
-    const block = mq.map(b => b.batch).find(x => x && x.batch);
-    if (!block) {{
-      out.push(section('Merge queue: ' + repo, mq.map(b => [String(b.merge_queue.place), branchLink(b), b.issue || '', ciOf(b), timing(b), b.merge_queue.why || b.merge_queue.state]), ['#', 'branch', 'issue', 'CI', 'for', 'doing'], mq.map(keyOf)));
-      continue;
-    }}
-    const rows = block.batch.filter(e => byRef.has(e.ref)).map(e => {{
+  // The merge queue as blocks (mf-jvr): the batch under test, its candidates' runs and each
+  // job's state and time, a failed batch's bisection, then what waits for the next batch.
+  const block = live.map(b => b.batch).find(x => x && x.batch);
+  if (!live.length) {
+    out.push(section('Merge queue: ' + repo, []));
+  } else if (!block) {
+    out.push(section('Merge queue: ' + repo, live.map(b => [String(b.merge_queue.place), branchLink(b), issueCell(b), ciOf(b), state(b.merge_queue.state)]), ['#', 'branch', 'issue', 'CI', 'state'], live.map(keyOf)));
+  } else {
+    const byRef = new Map(live.map(b => [b.ref, b]));
+    // Which branches the run going now includes (Alex, 2026-12-12: the state column didn't make
+    // clear what was actually being run): one run at a time tests the batch's first k branches, so
+    // each row says whether it is in that run, cleared by an earlier passing one, or not in it.
+    const first = block.batch.length ? block.batch[0].place : 1;
+    const span = e => e.place === first ? '#' + e.place + ' alone' : '#' + first + '-#' + e.place;
+    const nowAt = block.testing ? block.batch.findIndex(e => e.ref === block.testing.ref) : -1;
+    const now = nowAt >= 0 ? block.batch[nowAt] : null;
+    const cleared = block.batch.reduce((k, e, i) => /^(passed|pass)$/.test(e.state || '') ? i : k, -1);
+    const inRun = i => now && i <= nowAt;
+    const rowState = (e, i) => {
+      if (inRun(i)) return el('span', now.run != null ? 'in run ' + now.run + ', running now' : 'in the next run, waiting for a CI slot', 's running');
+      if (i <= cleared) return el('span', 'cleared: passed in run ' + block.batch[cleared].run, 's pass');
+      return el('span', 'not in the current run', 's waiting');
+    };
+    const rows = block.batch.filter(e => byRef.has(e.ref)).map((e, i) => {
       const b = byRef.get(e.ref);
-      return [String(e.place), branchLink(b), b.issue || '', ciOf(b), jobsOf(e), e.state === 'testing' || e.state === 'running' ? timing(b) : '', b.merge_queue.why || e.state];
-    }});
-    const box = section('Batch under test: ' + repo + ' (' + block.batch.length + ')', rows, ['#', 'branch', 'issue', 'CI', 'jobs', 'for', 'state'], block.batch.filter(e => byRef.has(e.ref)).map(e => keyOf(byRef.get(e.ref))));
+      return [String(e.place), branchLink(b), issueCell(b), rowState(e, i)];
+    });
+    const box = section('Batch under test: ' + repo, rows, ['#', 'branch', 'issue', 'status'], block.batch.filter(e => byRef.has(e.ref)).map(e => keyOf(byRef.get(e.ref))));
+    // The batch's runs, newest first: what each tested and how it ended; the one going now with its jobs.
+    const runs = block.batch.filter(e => e.run != null).sort((a, b) => b.run - a.run).map(e => {
+      const r = link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(e.ref)) + (e.candidate ? '?sha=' + e.candidate : ''), 'run ' + e.run);
+      return [r, span(e), state(e.state), now && e.ref === now.ref ? jobsOf(e) : ''];
+    });
+    if (runs.length) {
+      const t = el('table'); t.append(row(['run', 'tested', 'result', 'jobs'], 'th')); runs.forEach(r => t.append(row(r)));
+      box.append(el('h3', 'Runs of this batch'), t);
+    }
     const line = el('p', batchLine(block), 'when');
     const head = box.querySelector('h2, h3');
     if (head) head.after(line); else box.prepend(line);
     // Just queued, before the first step built a candidate: only the next batch is there yet.
     if (block.batch.length) out.push(box);
-    if (block.next.length) {{
-      const next = block.next.filter(e => byRef.has(e.ref)).map(e => {{ const b = byRef.get(e.ref); return [String(e.place), branchLink(b), b.issue || '', b.merge_queue.why || 'waiting for the next batch']; }});
-      out.push(section('Next batch: ' + repo, next, ['#', 'branch', 'issue', 'state'], block.next.filter(e => byRef.has(e.ref)).map(e => keyOf(byRef.get(e.ref)))));
-    }}
-  }}
-  if (!live.some(b => b.merge_queue)) out.push(section('Merge queue', []));
-  const ci = live.filter(b => !b.merge_queue && b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
-  out.push(section('Waiting for CI', ci.map(b => [b.repo, branchLink(b), b.issue || '', status(b.ci), timing(b)]), ['repo', 'branch', 'issue', 'CI', 'for'], ci.map(keyOf)));
-  // A request stands for the branch until a verdict answers it (mf-a2w), oldest request first.
-  const review = live.filter(b => b.waiting_on === 'review' || b.requested).sort((a, b) => (a.requested_at || '').localeCompare(b.requested_at || ''));
-  out.push(section('Review requested', review.map(b => [b.repo, branchLink(b), b.issue || '', b.why || '']), ['repo', 'branch', 'issue', 'state']));
-  const green = live.filter(b => !b.merge_queue && b.waiting_on === 'merge');
-  out.push(section('Green, not queued', green.map(b => [b.repo, branchLink(b), b.issue || '', b.why || '']), ['repo', 'branch', 'issue', 'state']));
-  const agent = live.filter(b => b.waiting_on === 'agent').length;
-  // Branches mf hasn't yet worked out against main (just pushed, or main just moved): shown by the next refresh.
-  const pending = live.filter(b => b.waiting_on === 'pending').length;
-  const queued = live.filter(b => b.merge_queue).length;
-  document.getElementById('sub').textContent = queued + ' in merge queues, ' + ci.length + ' waiting for CI, ' + green.length + ' green and not queued; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.');
+    if (block.next.length) {
+      const next = block.next.filter(e => byRef.has(e.ref)).map(e => {
+        const b = byRef.get(e.ref);
+        return [String(e.place), branchLink(b), issueCell(b), state('waiting')];
+      });
+      out.push(section('Waiting for the next batch: ' + repo, next, ['#', 'branch', 'issue', 'state'], block.next.filter(e => byRef.has(e.ref)).map(e => keyOf(byRef.get(e.ref)))));
+    }
+  }
+  document.getElementById('sub').textContent = live.length + (live.length === 1 ? ' branch in the merge queue.' : ' branches in the merge queue.');
   document.getElementById('body').replaceChildren(...out);
   settle(document.getElementById('body'));
   // The drain line is the slow answer: asked for beside the queue, filled in when it comes.
-  get('/api/ci/drain').then(d => drainLine(d, id)).catch(() => {{}});
-}}
+  get('/api/ci/drain').then(d => drainLine(d, id)).catch(() => {});
+}
 // Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
 let timer = null;
-const tick = () => {{ clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => {{ clearTimeout(timer); timer = setTimeout(tick, 10000); }}); }};
-document.addEventListener('visibilitychange', () => {{ if (document.visibilityState === 'visible') tick(); }});
+const draw = () => repo ? drawQueue() : drawRepos();
+const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
 tick();
-</script>"#
-    )
+</script>"#;
+    page.replace("<!--mf-logo-->", NAV_LOGO)
+}
+
+/// `GET /ui/branches` and `/ui/branches/<repo>` (mf-gs3): the branches not in a merge queue. A
+/// branch waiting for CI, one whose review was asked for, and one whose CI passed that nobody has
+/// queued (their agent runs `mf merge --queue <branch>`, or deletes them). Each state has its shape.
+pub fn branches_page() -> String {
+    let page = PAGE_HEAD.to_string() + r#"<nav id="nav"><!--mf-logo--></nav><h1 id="h">Branches</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
+<script>
+const parts = location.pathname.replace(/^\/ui\/branches\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+const repo = parts[0] || '';
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
+const enc = s => s.split('/').map(encodeURIComponent).join('/');
+const short = r => r.replace(/^refs\/heads\//, '');
+async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
+function row(cells, tag) { const tr = el('tr'); for (const c of cells) { const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); } return tr; }
+const status = s => el('span', s || 'waiting', 's ' + (s || 'waiting'));
+const issueCell = b => b.issue ? (b.issue_url ? link(b.issue_url, b.issue) : b.issue) : '';
+const branchLink = b => {
+  const a = link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), short(b.ref));
+  if (!b.threads_open) return a;
+  const c = el('span', null, 'branch'); c.append(a, link('/ui/review/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), b.threads_open + (b.threads_open === 1 ? ' open thread' : ' open threads'))); return c;
+};
+function section(title, rows, head, keys) {
+  const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
+  if (!rows.length) { box.append(el('p', 'Empty.', 'none')); return box; }
+  const t = el('table'); if (head) t.append(row(head, 'th'));
+  rows.forEach((r, k) => { const tr = row(r); if (keys && keys[k]) { tr.dataset.key = keys[k][0]; tr.dataset.state = keys[k][1]; } t.append(tr); });
+  box.append(t); return box;
+}
+// How long a branch has waited for CI, and how long its runs usually take (mf-og6).
+const timing = b => {
+  const secs = iso => (Date.now() - Date.parse(iso)) / 1000, apart = (a, z) => (Date.parse(z) - Date.parse(a)) / 1000;
+  const from = b.queued_at || b.ci_started, tw = b.ci_typical_wait_s, tr = b.ci_typical_run_s;
+  let said;
+  if (b.ci === 'running' && b.ci_running_since) {
+    const ran = secs(b.ci_running_since);
+    said = 'running ' + took(ran) + (from ? ' · waited ' + took(Math.max(0, apart(from, b.ci_running_since))) : '');
+    if (tr) said += ' · ' + (tr - ran > 60 ? 'about ' + took(tr - ran) + ' left' : 'due now');
+  } else if (from) {
+    said = 'waiting ' + took(secs(from));
+    const est = [b.ci === 'running' || !tw ? '' : 'usually waits about ' + took(tw), tr ? 'runs about ' + took(tr) : ''].filter(x => x);
+    if (est.length) said += ' · ' + est.join(', then ');
+  } else return '';
+  const w = el('span', said, 'when'); w.title = [b.queued_at && 'queued ' + b.queued_at, b.ci_started && 'run started ' + b.ci_started, b.ci_running_since && 'box running since ' + b.ci_running_since].filter(x => x).join('\n'); return w;
+};
+const nav = document.getElementById('nav');
+const here = link('/ui/branches', 'Branches'); here.setAttribute('aria-current', 'page');
+nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), here, link('/ui/ci', 'CI'));
+if (repo) nav.append(link('/ui/branches/' + encodeURIComponent(repo), repo));
+async function drawRepos() {
+  const repos = await get('/api/repos');
+  const t = el('table'); t.append(row(['repo'], 'th'));
+  for (const r of repos) t.append(row([link('/ui/branches/' + encodeURIComponent(r), r)]));
+  document.getElementById('sub').textContent = repos.length + (repos.length === 1 ? ' repo.' : ' repos.');
+  document.getElementById('body').replaceChildren(t);
+}
+async function drawBranches() {
+  document.getElementById('h').textContent = 'Branches: ' + repo;
+  const queue = await get('/api/queue?known=1&repo=' + encodeURIComponent(repo));
+  const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref) && !b.merge_queue);
+  const ci = live.filter(b => b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
+  // A request stands for the branch until a verdict answers it (mf-a2w), oldest request first.
+  const review = live.filter(b => b.waiting_on === 'review' || b.requested).sort((a, b) => (a.requested_at || '').localeCompare(b.requested_at || ''));
+  const green = live.filter(b => b.waiting_on === 'merge');
+  const agent = live.filter(b => b.waiting_on === 'agent').length;
+  const pending = live.filter(b => b.waiting_on === 'pending').length;
+  const out = [];
+  out.push(section('Waiting for CI', ci.map(b => [branchLink(b), issueCell(b), status(b.ci), timing(b)]), ['branch', 'issue', 'CI', 'waiting'], ci.map(b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.threads_open || 0)])));
+  out.push(section('Review requested', review.map(b => [branchLink(b), issueCell(b), el('span', b.why || 'review requested', 's open')]), ['branch', 'issue', 'state'], review.map(b => [b.repo + ' ' + b.ref, (b.why || '') + ' ' + (b.threads_open || 0)])));
+  const greenBox = section('CI passed, not queued', green.map(b => [branchLink(b), issueCell(b), el('span', 'ready to merge', 's pass')]), ['branch', 'issue', 'state'], green.map(b => [b.repo + ' ' + b.ref, 'ready to merge ' + (b.threads_open || 0)]));
+  const note = el('p', 'Branches whose CI passed that nobody has queued. Their agent runs mf merge --queue <branch>, or deletes them.', 'dim');
+  const gh = greenBox.querySelector('h2'); if (gh) gh.after(note); else greenBox.prepend(note);
+  out.push(greenBox);
+  document.getElementById('sub').textContent = live.length + (live.length === 1 ? ' branch' : ' branches') + ' not in a merge queue: ' + ci.length + ' waiting for CI, ' + review.length + ' with review requested, ' + green.length + ' with CI passed; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.');
+  document.getElementById('body').replaceChildren(...out);
+  settle(document.getElementById('body'));
+}
+// Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
+let timer = null;
+const draw = () => repo ? drawBranches() : drawRepos();
+const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
+tick();
+</script>"#;
+    page.replace("<!--mf-logo-->", NAV_LOGO)
 }
 
 /// `GET /ui/needs` (mf-ys9.2), the front door: what only the signed-in person can do, live.
@@ -297,7 +403,7 @@ tick();
 pub fn needs_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<nav><a href="/ui/needs" aria-current="page">What needs you</a><a href="/ui/queue">Queue</a><a href="/ui/ci">CI</a></nav><h1>What needs you</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
+<nav id="nav">{NAV_LOGO}<a href="/ui/needs" aria-current="page">What needs you</a><a href="/ui/queue">Queue</a><a href="/ui/branches">Branches</a><a href="/ui/ci">CI</a></nav><h1>What needs you</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
 <script>
 const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
 const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
@@ -337,8 +443,7 @@ tick();
 pub fn review_page() -> String {
     // Not format!: nothing here is filled in, so the script's braces stay as written.
     PAGE_HEAD.to_string()
-        + r#"
-<nav id="nav"></nav><h1 id="h"></h1><p id="sub"></p><p id="reason" class="ma-reason" hidden></p><div id="body"></div><div id="out"></div>
+        + r#"<nav id="nav">"# + NAV_LOGO + r#"</nav><h1 id="h"></h1><p id="sub"></p><p id="reason" class="ma-reason" hidden></p><div id="body"></div><div id="out"></div>
 <script>
 const parts = location.pathname.replace(/^\/ui\/review\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0] || '', branch = parts.slice(1).join('/');
@@ -348,7 +453,7 @@ const link = (href, text) => { const a = el('a', text); a.href = href; return a;
 async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
 const api = '/api/repos/' + encodeURIComponent(repo), q = '?ref=' + encodeURIComponent(branch);
 const nav = document.getElementById('nav'), body = document.getElementById('body');
-nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link('/ui/ci', 'CI'), link('/ui/ci/' + encodeURIComponent(repo), repo));
+nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link('/ui/branches/' + encodeURIComponent(repo), 'Branches'), link('/ui/ci', 'CI'), link('/ui/ci/' + encodeURIComponent(repo), repo));
 document.getElementById('h').textContent = branch;
 
 // The page's parts, made once: the thread list with its filters, the threads on the whole branch,
@@ -542,9 +647,10 @@ mod tests {
         assert!(page.contains("j.waited_s") && page.contains("j.ran_s"), "the job table reads the split");
         assert!(page.contains("jobTiming(j)"), "the job table uses the split");
         assert!(!page.contains("el('span', took(j.duration_s), 'when')"), "the job table never shows one combined total");
-        let queue = super::queue_page();
-        assert!(queue.contains("ci_running_since"), "the queue's timing starts with the job box");
+        let branches = super::branches_page();
+        assert!(branches.contains("ci_running_since"), "a waiting branch's timing starts with the job box");
         // mf-30k: the sub line says which nodes CI is kept off, from the drain's own words.
+        let queue = super::queue_page();
         assert!(queue.contains("drain.nodes_text"), "the queue's sub line shows the avoided nodes");
     }
 
@@ -553,13 +659,91 @@ mod tests {
         // mf-jvr: the batch under test as one block with each candidate and its jobs, a failed
         // batch's bisection, the next batch, and per branch only its own state.
         let page = super::queue_page();
+        // A failed batch's search reads as its steps (Alex, 2026-12-12), and an issue links only
+        // to an http(s) address.
+        assert!(page.contains("' failed').join(', ')") && page.contains("'now testing '"), "the search's steps");
+        assert!(page.contains("/^https?:\\/\\//i.test(b.issue_url)"), "only http(s) issue links");
         assert!(page.contains("block.batch"), "the batch under test is one block, in order");
         assert!(page.contains("jobsOf(e)") && page.contains("j.state"), "each job's state and time");
         assert!(page.contains("batchLine(block)"), "the batch's one line: what is tested, and a failed batch's search");
         assert!(page.contains("block.next"), "the branches waiting for the next batch");
-        assert!(page.contains("e.state"), "each branch's own state, not another's");
+        assert!(page.contains("state(e.state)") && page.contains("stateWord"), "each branch's own state, short and with a shape");
         assert!(!page.contains("'s candidate") && !page.contains("Bisecting") && !page.contains("'candidate'"), "words about the batch, not commits or candidates");
         assert!(page.contains("?sha="), "its run linked");
+    }
+
+    #[test]
+    fn the_queue_page_shows_only_the_queue_and_the_batch_line_is_once_above_its_table() {
+        // mf-gs3 (a, c, d, e): waiting for CI, review requested and green-not-queued left the
+        // queue page; the batch line is above the table, never a row; its count is added once; and
+        // the "for" and "doing" columns are gone.
+        let page = super::queue_page();
+        for gone in ["Waiting for CI", "Review requested", "Green, not queued", "'for'", "'doing'"] {
+            assert!(!page.contains(gone), "{gone} left the queue page: {page}");
+        }
+        assert_eq!(page.matches("batchLine(block)").count(), 1, "the batch line is drawn once, above the table");
+        assert!(page.contains("head.after(line)"), "above the table, not in a row");
+        assert!(page.contains("section('Batch under test: ' + repo, rows,"), "the section adds the count, once");
+        assert!(!page.contains("block.batch.length + ')'"), "the title doesn't add the count a second time");
+        assert!(page.contains("['#', 'branch', 'issue', 'status']"), "short columns only");
+        // Alex, 2026-12-12: what is actually being run. Each row says whether the run going now
+        // includes it; the batch's runs are listed apart, each with what it tested and its result.
+        assert!(page.contains("', running now'") && page.contains("'not in the current run'") && page.contains("'cleared: passed in run '"), "each row: in the run now, cleared, or not in it");
+        assert!(page.contains("'Runs of this batch'") && page.contains("['run', 'tested', 'result', 'jobs']"), "the batch's runs, apart");
+    }
+
+    #[test]
+    fn the_queue_page_lists_repos_and_one_repo_asks_for_its_own_queue() {
+        // mf-gs3 (b): /ui/queue lists the repos with their queue's size, each linking to its page;
+        // /ui/queue/<repo> asks the API for that repo.
+        let page = super::queue_page();
+        assert!(page.contains("'/ui/queue/' + encodeURIComponent(r)"), "each repo links to its own queue page");
+        assert!(page.contains("in the queue"), "with its queue's size");
+        assert!(page.contains("await get('/api/queue?known=1&repo=' + encodeURIComponent(repo))"), "one repo asks for one repo");
+        assert!(page.contains("get('/api/queue?known=1')"), "the list reads the whole queue for the sizes");
+    }
+
+    #[test]
+    fn the_queue_page_heads_what_waits_behind_the_batch_waiting_for_the_next_batch() {
+        // mf-gs3 (f): the next batch is everything queued behind the batch under test.
+        let page = super::queue_page();
+        assert!(page.contains("section('Waiting for the next batch: ' + repo, next,"), "{page}");
+        assert!(!page.contains("section('Next batch:"), "not just 'Next batch'");
+    }
+
+    #[test]
+    fn the_branches_page_moves_what_left_the_queue_page_and_says_what_to_do() {
+        // mf-gs3 (a, g): the branches page is per repo, headed as the review asked, says what
+        // green-not-queued is and what to do about it, and gives each state a common shape and
+        // plain words ("ready to merge", never "green: ready to merge").
+        let page = super::branches_page();
+        assert!(page.contains("'/ui/branches/' + encodeURIComponent(r)"), "repos link to their branches page");
+        assert!(page.contains("await get('/api/queue?known=1&repo=' + encodeURIComponent(repo))"), "one repo asks for its branches");
+        assert!(page.contains("section('Waiting for CI'") && page.contains("section('Review requested'"));
+        assert!(page.contains("section('CI passed, not queued'"), "green, not queued is headed as asked");
+        assert!(page.contains("Branches whose CI passed that nobody has queued."), "what it is");
+        assert!(page.contains("mf merge --queue <branch>, or deletes them."), "what to do");
+        assert!(page.contains("el('span', 'ready to merge', 's pass')"), "plain words, with the passed shape");
+        assert!(!page.contains("green: ready to merge"), "not the queue answer's internal words");
+        assert!(page.contains("const stateWord") || page.contains("el('span', b.why || 'review requested', 's open')"), "states have the page's shapes");
+    }
+
+    #[test]
+    fn the_queue_and_branches_pages_link_an_issue_when_the_repo_says_where_it_lives() {
+        // mf-gs3 (h): the API's issue_url (from .mf/config.toml) is what the issue column links to.
+        for page in [super::queue_page(), super::branches_page()] {
+            assert!(page.contains("b.issue_url"), "the answer's link is read");
+            assert!(page.contains("link(b.issue_url, b.issue)"), "the issue, when the repo names a template");
+        }
+    }
+
+    #[test]
+    fn every_nav_starts_with_the_mf_logo_home() {
+        // mf-gs3 (i): a small wordmark at the nav's start, linking to what needs the person.
+        for page in [super::queue_page(), super::branches_page(), super::needs_page(), super::ci_page(), super::review_page()] {
+            assert!(page.contains("class=\"mf-logo\" href=\"/ui/needs\""), "the logo links home");
+            assert!(page.contains("<svg"), "an inline SVG wordmark");
+        }
     }
 
     #[test]
@@ -568,7 +752,7 @@ mod tests {
         // waited for both before drawing anything.
         let page = super::queue_page();
         assert!(!page.contains("Promise.all([get('/api/queue"), "the queue waits for nothing else");
-        assert!(page.contains("const queue = await get('/api/queue?known=1');"), "drawn from its own answer");
+        assert!(page.contains("const queue = await get('/api/queue?known=1&repo=' + encodeURIComponent(repo));"), "drawn from its own answer");
         assert!(page.contains("get('/api/ci/drain').then(d => drainLine(d, id))"), "the drain line fills in when its answer comes");
         assert!(page.contains("id !== drawn"), "a late drain answer doesn't draw into a newer page");
     }

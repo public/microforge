@@ -582,7 +582,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Get, ["api", "repos", r, "ci", "branches"]) => json_resp(200, &forge.ci_branches(r)?),
         (Get, ["ui", "ci", ..]) => html_resp(crate::web::ci_page()),
         (Get, ["ui", "needs"]) => html_resp(crate::web::needs_page()),
-        (Get, ["ui", "queue"]) => html_resp(crate::web::queue_page()),
+        (Get, ["ui", "queue"]) | (Get, ["ui", "queue", ..]) => html_resp(crate::web::queue_page()),
+        (Get, ["ui", "branches"]) | (Get, ["ui", "branches", ..]) => html_resp(crate::web::branches_page()),
         (Get, ["api", "repos", r, "ci", "annotations"]) => json_resp(200, &forge.ci_annotations(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "ci", "summary", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;

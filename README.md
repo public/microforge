@@ -268,8 +268,9 @@ git config --global credential.https://home1.local:20000.helper \
 - A repo's own settings are `.mf/config.toml` on `main` (never a branch's copy):
   `ignore_branches = ["__dolt_*"]` gives the branches it matches no CI and leaves them out of the
   queue; `reviewers = ["..."]` names who hears of every review request (as `main_watchers` do of a
-  red main). The queue also leaves out a branch whose every change is already on `main`, such as one
-  whose squashed copy was merged.
+  red main); `issue_url = "https://beads.example/microforge/{issue}"` says where an issue id in a
+  branch name links, the template's `{issue}` filled in. The queue also leaves out a branch whose
+  every change is already on `main`, such as one whose squashed copy was merged.
 - `mf merge` moves `main` only to a commit with a `pass` CI note, as a fast-forward. Reviews
   (approve, changes, request) are notes for whoever reads them; they don't hold `main`.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an
