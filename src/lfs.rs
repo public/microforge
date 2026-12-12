@@ -225,6 +225,27 @@ impl UploadWindow {
 }
 
 /// The process's upload windows: what the stderr line and `mf lfs status` summarise (mf-1l2.10).
+/// Each cache directory's size in bytes (its objects, not `.part` files), measured once by a walk
+/// and then kept up to date by `cache_put` (2026-12-12: every upload walked and statted the whole
+/// cache under its lock, and 12 uploads at once waited up to 140 s each, holding mf's request
+/// slots until it refused every request). Forgotten when something else removes cached files (GC),
+/// so the next put measures it again.
+static CACHE_BYTES: std::sync::Mutex<Option<HashMap<PathBuf, u64>>> = std::sync::Mutex::new(None);
+
+/// A `.part` older than this is a crashed put's leftover; a younger one may be a put still copying.
+const PART_STALE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[cfg(test)]
+thread_local! {
+    // How often this thread walked a cache directory (a test's, to see a put doesn't).
+    static CACHE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a cache file is a put's copy in progress (or a crashed one's leftover).
+fn is_part(p: &Path) -> bool {
+    p.extension().is_some_and(|x| x == "part")
+}
+
 static UPLOADS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, UploadWindow>>> = std::sync::OnceLock::new();
 
 /// The windows, without a poisoned lock keeping every later upload from being measured.
@@ -611,62 +632,82 @@ impl Lfs {
     }
 
     /// Put a whole object in the cache, evicting the least recently used to stay under the cap. An
-    /// object larger than the whole cap is not cached: it is served from its temporary file.
+    /// object larger than the whole cap is not cached: it is served from its temporary file. The
+    /// copy is made outside the cache's lock, and under it only the kept size is updated: the cache
+    /// is walked only when it is over its cap, and then evicted to 90% of it, so walks are rare.
     fn cache_put(&self, oid: &str, plain: &Path) -> Result<(), Error> {
         let size = std::fs::metadata(plain)?.len();
         if size > self.cache {
             return Ok(());
         }
         let dest = self.cache_path(oid);
-        crate::store::with_file_lock(&self.root.join("lfs/cache.lock"), || {
-            self.make_room(size, &dest)?;
-            if let Some(d) = dest.parent() {
-                std::fs::create_dir_all(d)?;
+        if let Some(d) = dest.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        // A unique name per put beside its destination, removed if anything below fails.
+        let parent = dest.parent().map(Path::to_path_buf).unwrap_or_else(|| self.cache_dir());
+        let tmp = tempfile::Builder::new().prefix(&format!("{oid}.")).suffix(".part").tempfile_in(&parent)?.into_temp_path();
+        std::fs::copy(plain, &tmp)?;
+        let dir = self.cache_dir();
+        let done = crate::store::with_file_lock(&self.root.join("lfs/cache.lock"), || {
+            let known = CACHE_BYTES.lock().unwrap().as_ref().and_then(|m| m.get(&dir).copied());
+            let mut total = match known {
+                Some(t) => t,
+                None => self.cache_files()?.iter().filter(|(p, ..)| !is_part(p)).map(|(_, n, _)| n).sum(),
+            };
+            let old = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+            if total.saturating_sub(old) + size > self.cache {
+                total = self.make_room(size, &dest)?;
             }
-            let tmp = dest.with_extension("part");
-            std::fs::copy(plain, &tmp)?;
             std::fs::rename(&tmp, &dest)?;
+            total = total.saturating_sub(old) + size;
+            CACHE_BYTES.lock().unwrap().get_or_insert_with(Default::default).insert(dir.clone(), total);
             Ok(())
-        })?;
+        });
+        // Renamed away on success; dropped (and so removed) on failure.
+        drop(tmp);
+        done?;
         Ok(())
     }
 
-    /// Remove the least recently used cached objects until `need` more bytes fit, `keep` aside (it
-    /// is the file being written: its own room is made by replacing it).
-    fn make_room(&self, need: u64, keep: &Path) -> anyhow::Result<()> {
-        // A `.part` is one cache_put's file, written under this same lock: one here is a crash's
-        // leftover, so it goes rather than counting against the cap.
+    /// Remove the least recently used cached objects until `need` more bytes fit under 90% of the
+    /// cap, `keep` aside (it is the file being replaced). Returns the cache's size after, `keep`
+    /// left out. A `.part` older than an hour is a crashed put's leftover and goes; a younger one
+    /// may be a put still copying, and stays.
+    fn make_room(&self, need: u64, keep: &Path) -> anyhow::Result<u64> {
+        let now = std::time::SystemTime::now();
         let all = self.cache_files()?;
-        for (p, _, _) in &all {
-            if p.extension().is_some_and(|x| x == "part") {
+        for (p, _, t) in &all {
+            if is_part(p) && now.duration_since(*t).is_ok_and(|age| age > PART_STALE) {
                 std::fs::remove_file(p).ok();
             }
         }
-        let mut files: Vec<_> = all.into_iter().filter(|(p, _, _)| p.extension().is_none_or(|x| x != "part")).collect();
+        let mut files: Vec<_> = all.into_iter().filter(|(p, _, _)| !is_part(p) && p != keep).collect();
         let mut total: u64 = files.iter().map(|(_, n, _)| n).sum();
-        if keep.exists() {
-            total = total.saturating_sub(files.iter().filter(|(p, _, _)| p == keep).map(|(_, n, _)| n).sum::<u64>());
-            files.retain(|(p, _, _)| p != keep);
-        }
-        if total + need <= self.cache {
-            return Ok(());
+        // To 90% of a real cache, so a full one isn't walked again on the very next put; a tiny
+        // one (a test's, bytes) is kept exactly to its cap.
+        let target = if self.cache >= 1 << 20 { self.cache / 10 * 9 } else { self.cache };
+        if total + need <= target {
+            return Ok(total);
         }
         // Oldest first; a file made in the same moment as another goes by its path, so two
         // objects added in one breath (as a test does) still have a fixed order.
         files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
         for (p, n, _) in files {
-            if total + need <= self.cache {
+            if total + need <= target {
                 break;
             }
             if std::fs::remove_file(&p).is_ok() {
                 total = total.saturating_sub(n);
             }
         }
-        Ok(())
+        Ok(total)
     }
 
     /// Every file in the cache with its size and when it was last used.
     fn cache_files(&self) -> anyhow::Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+        #[cfg(test)]
+        CACHE_WALKS.with(|n| n.set(n.get() + 1));
         let mut out = vec![];
         let mut stack = vec![self.cache_dir()];
         while let Some(d) = stack.pop() {
@@ -874,7 +915,12 @@ impl Lfs {
                 continue;
             }
             match std::fs::remove_file(self.cache_path(&o.oid)) {
-                Ok(()) => {}
+                Ok(()) => {
+                    // The kept size no longer holds: the next put measures the cache again.
+                    if let Some(m) = CACHE_BYTES.lock().unwrap().as_mut() {
+                        m.remove(&self.cache_dir());
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("removing {} from the cache", o.oid)),
             }
@@ -2148,6 +2194,29 @@ mod tests {
         std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
         assert!(l.download("r", &oid).is_err());
         assert!(!l.cache_path(&oid).exists());
+    }
+
+    #[test]
+    fn a_put_into_the_cache_doesnt_walk_it_unless_it_is_full() {
+        // 2026-12-12: every upload walked and statted the whole cache under its lock, and 12 at
+        // once waited up to 140 s each, until mf refused every request. Now the size is kept: a put
+        // walks only to measure the cache once, or when it's over its cap (then to 90% of it).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 2 << 20);
+        let walks = || CACHE_WALKS.with(|n| n.get());
+        let before = walks();
+        for i in 0..30 {
+            let mut body = format!("object {i} ").into_bytes();
+            body.resize(100 << 10, b'x');
+            upload(&l, "r", &body);
+        }
+        let used = walks() - before;
+        let total: u64 = l.cache_files().unwrap().iter().filter(|(p, ..)| !is_part(p)).map(|(_, n, _)| n).sum();
+        assert!(total <= l.cache, "the cache holds {total} of {}", l.cache);
+        // 30 puts of 100 KiB into 2 MiB: one walk to measure, then one each time it fills (to 90%,
+        // so a few), never one per put.
+        assert!(used <= 6, "30 puts walked the cache {used} times");
     }
 
     #[test]
