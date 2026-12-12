@@ -372,6 +372,25 @@ mod tests {
     }
 
     #[test]
+    fn main_and_merge_queue_runs_leave_the_spool_before_branch_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let job = |git_ref: &str, sha: &str, by: &str| Job { repo: "wicket".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: by.into(), on_behalf_of: None, scheduled: vec![] };
+        spool_add(&c, &job("refs/heads/agent/a", "branch1", "alex")).unwrap();
+        spool_add(&c, &job("refs/mf/queue/7", "queue1", "mf-queue")).unwrap();
+        spool_add(&c, &job("refs/heads/agent/b", "branch2", "alex")).unwrap();
+        spool_add(&c, &job("refs/heads/main", "main1", "alex")).unwrap();
+        spool_add(&c, &job("refs/heads/agent/c", "moved", "alex")).unwrap();
+        assert_eq!(spool_first(&c, "wicket", "moved", 1).unwrap(), 1);
+        let order: Vec<String> = spool_waiting(&c).unwrap().into_iter().map(|j| j.sha).collect();
+        assert_eq!(order, ["moved", "queue1", "main1", "branch1", "branch2"], "moved first, then main and the queue, then branches, each oldest first");
+        let (_, next) = spool_claim(&c, "me", i64::MAX).unwrap().unwrap();
+        assert_eq!(next.sha, "moved");
+        let (_, next) = spool_claim(&c, "me", i64::MAX).unwrap().unwrap();
+        assert_eq!(next.sha, "queue1", "a merge-queue run before the older branch run");
+    }
+
+    #[test]
     fn users_toml_is_imported_once_and_set_aside() {
         let d = tempfile::tempdir().unwrap();
         let h = crate::config::hash_token("mf_old");
@@ -771,16 +790,22 @@ fn job_row(r: &rusqlite::Row) -> rusqlite::Result<(i64, Job)> {
     Ok((r.get(0)?, Job { repo: r.get(1)?, git_ref: r.get(2)?, sha: r.get(3)?, pushed_by: r.get(4)?, on_behalf_of: r.get(5)?, scheduled }))
 }
 
-/// The oldest waiting job whose commit no one is running, claimed for `me` in one transaction.
+/// The order runs leave the spool: those moved first (`--first`, newest move first), then main's
+/// and merge-queue candidates' runs, then branches', each oldest first (Alex 2026-12-12: the merge
+/// queue's batch waited 48 min for a run slot behind branch runs).
+const SPOOL_ORDER: &str = "first_at IS NULL, first_at DESC, NOT (git_ref = 'refs/heads/main' OR pushed_by = 'mf-queue'), id";
+
+/// The first waiting job in [`SPOOL_ORDER`] whose commit no one is running, claimed for `me` in one
+/// transaction.
 pub fn spool_claim(c: &Connection, me: &str, upto: i64) -> Result<Option<(i64, Job)>> {
     c.execute_batch("BEGIN IMMEDIATE")?;
     let r = (|| -> Result<Option<(i64, Job)>> {
         let next = c
             .query_row(
-                "SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool s
+                &format!("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool s
                  WHERE claimed_by IS NULL AND s.id <= ?1
                    AND NOT EXISTS (SELECT 1 FROM spool t WHERE t.claimed_by IS NOT NULL AND t.repo = s.repo AND t.sha = s.sha)
-                 ORDER BY first_at IS NULL, first_at DESC, id LIMIT 1",
+                 ORDER BY {SPOOL_ORDER} LIMIT 1"),
                 [upto],
                 job_row,
             )
@@ -886,7 +911,7 @@ pub fn spool_repos(c: &Connection) -> Result<Vec<String>> {
 }
 
 pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
-    let mut st = c.prepare("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool WHERE claimed_by IS NULL ORDER BY first_at IS NULL, first_at DESC, id")?;
+    let mut st = c.prepare(&format!("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool WHERE claimed_by IS NULL ORDER BY {SPOOL_ORDER}"))?;
     let v = st.query_map([], job_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v.into_iter().map(|(_, j)| j).collect())
 }
