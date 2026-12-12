@@ -53,6 +53,25 @@ One `mf` binary, one data root (`MF_ROOT`), no web UI:
 Not in the micro version: web UI, passkeys, policy files, Beads integration
 inside `mf` beyond `mf prime`.
 
+## A restart adopts running CI boxes (mf-vgm)
+
+With `sandbox = "spawn"` a deploy used to lose every CI job in a child box: the old mf's job feed
+and its in-memory state went, and the new mf queued the run again. A job's box now spawns with
+wicket's `survive_parent` (an hour's grace), and mf records it in `mf.db` (`spawn_boxes`) when
+spawn answers: wicket's run id, the feed slot's secret, repo, ref, run, job, log, timeout, start,
+box directory and the upload paths. The record goes when mf sees the box end.
+
+At start, before `interrupted` marks runs and before a stopped worker's claims are dropped, the
+new mf listens on the same `[ci.spawn] feed_port` and asks wicket (`children`) which recorded runs
+still run. A run whose every unfinished job has a running job box is taken over rather than queued:
+its note names this worker, its spool row stays claimed, and a resume thread continues the same
+run from the old note (`run_commit` with an adopted box per job), waiting on each box's log and
+exit through a feed slot with the secret the box already knows, then writing the job result and
+the run's verdict as it would have. The sweep keeps an adopted box's working directory. A box
+wicket says has ended was never adopted: its record goes, and the run is queued again as any
+restart's was. Fetch boxes don't outlive mf (no job thread would come back for their result), so
+their runs are queued again. Runner jobs keep their own takeover (mf-7b2.27).
+
 ## What one process may still assume (mf-chb.7)
 
 mf runs as one `mf serve` per data root: `serve.lock` (a heartbeat file) refuses a second, and

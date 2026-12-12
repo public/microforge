@@ -75,7 +75,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now mf-wicket mf-wicket-deploy.timer
 ```
 
-A restart stops a CI run in flight; mf marks it interrupted when it comes back (`mf ci run` reruns it).
+A restart no longer stops a CI job's box: a job's box survives mf's run (wicket `survive_parent`), mf records it in `mf.db`, and the restarted mf adopts the boxes wicket still runs (mf-vgm; runner jobs keep their own takeover, mf-7b2.27). A box that ended while mf was down, without posting a status, leaves its run queued again as before (`mf ci run` reruns it).
 
 ## What it can't do yet
 

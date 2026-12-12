@@ -423,8 +423,11 @@ undrained, and picks the queue up. deploy/wicket/deploy.sh drains in turn before
 
 A runner's job outlives a restart of mf (mf-7b2.24): the restarted server takes over a run whose
 unfinished jobs are all runners' jobs (waiting, or claimed by a runner that beat in the last ten
-minutes), waits for them, and gives the run its verdict ("… (finished after a restart)"). So mf's
-own deploy can be a job of main's CI, after the build, though it restarts the server running it:
+minutes), waits for them, and gives the run its verdict ("… (finished after a restart)"). With
+`sandbox = "spawn"` a job's child box outlives a restart too (mf-vgm): mf records it in `mf.db`, and
+the new mf adopts the boxes wicket still runs, serving their feed slots again; only a box that
+ended meanwhile leaves its run to be queued again. So mf's own deploy can be a job of main's CI,
+after the build, though it restarts the server running it:
 `deploy.sh` run as a job (`MF_JOB` set) deploys exactly its own commit, never one older than what
 runs, and drains in turn without waiting for its own run (`mf ci drain --wait S --except
 <repo>@<commit>`).

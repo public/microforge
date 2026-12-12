@@ -154,6 +154,27 @@ pub fn open(root: &Path) -> Result<Connection> {
             timed_out  INTEGER,
             why        TEXT,
             created    INTEGER NOT NULL
+         );
+         -- The boxes mf spawned and has not seen end (mf-vgm): a restart adopts the ones wicket
+         -- still runs, so a deploy needn't cut CI off. `secret` is the feed's slot, and `run_id`
+         -- is wicket's run of the child.
+         CREATE TABLE IF NOT EXISTS spawn_boxes (
+            secret     TEXT PRIMARY KEY,
+            worker     TEXT NOT NULL,
+            run_id     TEXT NOT NULL,
+            repo       TEXT NOT NULL,
+            git_ref    TEXT NOT NULL,
+            sha        TEXT NOT NULL,
+            run        INTEGER NOT NULL,
+            job        TEXT NOT NULL,
+            log        TEXT NOT NULL,
+            timeout_s  INTEGER NOT NULL,
+            started    INTEGER NOT NULL,
+            dir        TEXT NOT NULL,
+            tarball    TEXT,
+            result     TEXT,
+            out        TEXT,
+            job_box    INTEGER NOT NULL
          );",
         )
     };
@@ -667,6 +688,29 @@ mod tests {
         assert!(snapshot(d.path(), &o.path().join(FILE)).is_err(), "never overwrites");
         assert!(Root::new(o.path()).users().unwrap().lookup(&t).is_some());
     }
+
+    #[test]
+    fn spawned_boxes_are_recorded_until_they_end_and_a_taken_over_run_stays_claimed() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let b = SpawnBox {
+            secret: "s3cret".into(), worker: "old:gone".into(), run_id: "run_01x".into(), repo: "r".into(), git_ref: "refs/heads/agent/x".into(),
+            sha: "a".repeat(40), run: 7, job: "ci/test".into(), log: "/logs/7.log".into(), timeout_s: 60, started: 10,
+            dir: "/work/box".into(), tarball: Some("/work/box.tar".into()), result: None, out: Some("/work/out.tar".into()), job_box: true,
+        };
+        spawn_box_add(&c, &b).unwrap();
+        assert_eq!(spawn_boxes(&c).unwrap(), vec![b.clone()]);
+        // A spawn retried for room keeps the secret and replaces the run id wicket last named.
+        spawn_box_add(&c, &SpawnBox { run_id: "run_01y".into(), started: 11, ..b.clone() }).unwrap();
+        assert_eq!(spawn_boxes(&c).unwrap()[0].run_id, "run_01y");
+        // A run taken over keeps its spool row, now this worker's.
+        spool_add(&c, &Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: b.sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] }).unwrap();
+        let (id, _) = spool_claim(&c, "old:gone", i64::MAX).unwrap().unwrap();
+        assert_eq!(spool_reassign(&c, "r", &b.sha, "new:here").unwrap(), Some(id));
+        assert_eq!(spool_drop_claims_but(&c, &["new:here".into()]).unwrap(), 0, "the taken-over run's claim stays");
+        spawn_box_remove(&c, &b.secret).unwrap();
+        assert!(spawn_boxes(&c).unwrap().is_empty());
+    }
 }
 
 // ---- CI's spool and run numbers (mf-chb.1, step 2) ----
@@ -861,6 +905,89 @@ pub fn spool_drop_claims_but(c: &Connection, alive: &[String]) -> Result<usize> 
         n += c.execute("DELETE FROM spool WHERE claimed_by = ?1", [w])?;
     }
     Ok(n)
+}
+
+/// A child box mf started and has not seen end (mf-vgm): what a restarted mf needs to adopt it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnBox {
+    /// The job feed's secret for its slot.
+    pub secret: String,
+    /// The worker that started it, so recovery knows what it belonged to.
+    pub worker: String,
+    /// wicket's run id of the child, as spawn's answer named it.
+    pub run_id: String,
+    pub repo: String,
+    pub git_ref: String,
+    pub sha: String,
+    pub run: i64,
+    pub job: String,
+    pub log: String,
+    pub timeout_s: i64,
+    /// When its spawn was answered, unix seconds.
+    pub started: i64,
+    /// The box directory (the checkout and scripts it was packed from).
+    pub dir: String,
+    /// Its payload tarball, while the box may still fetch it.
+    pub tarball: Option<String>,
+    /// Where its `result` upload goes (a publish's files), if it may send one.
+    pub result: Option<String>,
+    /// Where its `out` upload ($MF_OUT) goes, if it may send one.
+    pub out: Option<String>,
+    /// Whether this is the job's own box rather than a fetch box before it.
+    pub job_box: bool,
+}
+
+/// Record a spawned box, replacing what an earlier spawn of the same secret left (a no-room retry
+/// uses the same secret, and the run id it ends with is the one wicket will know).
+pub fn spawn_box_add(c: &Connection, b: &SpawnBox) -> Result<()> {
+    c.execute(
+        "INSERT INTO spawn_boxes (secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(secret) DO UPDATE SET worker = excluded.worker, run_id = excluded.run_id, repo = excluded.repo, git_ref = excluded.git_ref, sha = excluded.sha, run = excluded.run, job = excluded.job, log = excluded.log, timeout_s = excluded.timeout_s, started = excluded.started, dir = excluded.dir, tarball = excluded.tarball, result = excluded.result, out = excluded.out, job_box = excluded.job_box",
+        params![b.secret, b.worker, b.run_id, b.repo, b.git_ref, b.sha, b.run, b.job, b.log, b.timeout_s, b.started, b.dir, b.tarball, b.result, b.out, b.job_box],
+    )?;
+    Ok(())
+}
+
+/// Forget a box mf has seen end (or has given up on).
+pub fn spawn_box_remove(c: &Connection, secret: &str) -> Result<()> {
+    c.execute("DELETE FROM spawn_boxes WHERE secret = ?1", [secret])?;
+    Ok(())
+}
+
+fn spawn_box_row(r: &rusqlite::Row) -> rusqlite::Result<SpawnBox> {
+    Ok(SpawnBox {
+        secret: r.get(0)?,
+        worker: r.get(1)?,
+        run_id: r.get(2)?,
+        repo: r.get(3)?,
+        git_ref: r.get(4)?,
+        sha: r.get(5)?,
+        run: r.get(6)?,
+        job: r.get(7)?,
+        log: r.get(8)?,
+        timeout_s: r.get(9)?,
+        started: r.get(10)?,
+        dir: r.get(11)?,
+        tarball: r.get(12)?,
+        result: r.get(13)?,
+        out: r.get(14)?,
+        job_box: r.get(15)?,
+    })
+}
+
+/// Every box on record, oldest first.
+pub fn spawn_boxes(c: &Connection) -> Result<Vec<SpawnBox>> {
+    let mut st = c.prepare("SELECT secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box FROM spawn_boxes ORDER BY started, secret")?;
+    let v = st.query_map([], spawn_box_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(v)
+}
+
+/// The spool row of a run mf is taking over after a restart, now claimed by `me` (so recovery's
+/// drop of a gone worker's claims leaves it be). None when no row waits or runs.
+pub fn spool_reassign(c: &Connection, repo: &str, sha: &str, me: &str) -> Result<Option<i64>> {
+    c.execute("UPDATE spool SET claimed_by = ?3 WHERE repo = ?1 AND sha = ?2 AND claimed_by IS NOT NULL", params![repo, sha, me])?;
+    Ok(c.query_row("SELECT id FROM spool WHERE repo = ?1 AND sha = ?2 AND claimed_by = ?3 ORDER BY id DESC LIMIT 1", params![repo, sha, me], |r| r.get(0)).optional()?)
 }
 
 /// A CI worker's heartbeat (mf-chb.3): `now` in unix seconds, and the serve.lock holder it runs

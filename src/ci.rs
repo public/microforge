@@ -780,6 +780,154 @@ fn workers_now(forge: &Forge) -> Result<(Vec<String>, Vec<String>)> {
     Ok((alive, gone))
 }
 
+/// A run whose boxes a restart can adopt: the note the old server left, and the boxes to wait for.
+struct BoxAdoption {
+    repo: String,
+    sha: String,
+    resume: Resume,
+}
+
+/// Takes over the boxes wicket still runs for jobs the old mf started (mf-vgm): each gets its
+/// feed slot again with the secret it knows, its job stays claimed, and a run whose every
+/// unfinished job is one of them is resumed rather than queued again. Returns those runs, and the
+/// working directories a sweep must leave alone.
+fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::path::PathBuf>) {
+    let (mut adoptions, mut keep) = (vec![], vec![]);
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return (adoptions, keep) };
+    let records: Vec<crate::store::SpawnBox> = match crate::store::spawn_boxes(&c) {
+        // Only a gone worker's boxes: this server's own are running with their threads.
+        Ok(r) => r.into_iter().filter(|b| !alive.contains(&b.worker)).collect(),
+        Err(e) => {
+            eprintln!("mf ci: reading the boxes a stopped server started: {e:#}");
+            return (adoptions, keep);
+        }
+    };
+    if records.is_empty() {
+        return (adoptions, keep);
+    }
+    let settings = match Settings::load(&forge.root) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("mf ci: adopting boxes: server CI config: {e:#}");
+            return (adoptions, keep);
+        }
+    };
+    let r = match &settings.sandbox {
+        Sandbox::Spawn(r) => r,
+        _ => {
+            // A config change away from spawn leaves no feed to adopt on: the runs are queued
+            // again as any restart's were.
+            for b in &records {
+                crate::store::spawn_box_remove(&c, &b.secret).ok();
+            }
+            return (adoptions, keep);
+        }
+    };
+    let feed = match ci_spawn::Feed::shared(r.feed_port) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("mf ci: adopting boxes: {e:#}");
+            for b in &records {
+                crate::store::spawn_box_remove(&c, &b.secret).ok();
+            }
+            return (adoptions, keep);
+        }
+    };
+    if let Err(e) = feed.offer_to_children(&r.gateway) {
+        eprintln!("mf ci: offering the job feed to the boxes a stopped server started: {e:#}");
+    }
+    let running = match ci_spawn::children_running(r) {
+        Ok(m) => m,
+        Err(e) => {
+            // Wicket didn't say: no box is safe to adopt, and the runs are queued again.
+            eprintln!("mf ci: asking wicket for the boxes a stopped server started: {e:#}");
+            for b in &records {
+                crate::store::spawn_box_remove(&c, &b.secret).ok();
+            }
+            return (adoptions, keep);
+        }
+    };
+    let mut groups: HashMap<(String, String), Vec<crate::store::SpawnBox>> = HashMap::new();
+    for b in records {
+        groups.entry((b.repo.clone(), b.sha.clone())).or_default().push(b);
+    }
+    for ((name, sha), boxes) in groups {
+        let repo = match forge.repo(&name) {
+            Ok(r) => r,
+            Err(_) => {
+                for b in &boxes {
+                    crate::store::spawn_box_remove(&c, &b.secret).ok();
+                }
+                continue;
+            }
+        };
+        let note = match forge.ci_note(&repo, &sha) {
+            Ok(Some(n)) if n.status == "running" => n,
+            _ => {
+                for b in &boxes {
+                    crate::store::spawn_box_remove(&c, &b.secret).ok();
+                }
+                continue;
+            }
+        };
+        // A record of another run of this commit (a rerun after a crash) is not this run's.
+        let mut this_run = vec![];
+        for b in boxes {
+            if b.run == note.run as i64 {
+                this_run.push(b);
+            } else {
+                crate::store::spawn_box_remove(&c, &b.secret).ok();
+            }
+        }
+        let boxes = this_run;
+        if boxes.is_empty() {
+            continue;
+        }
+        let open: Vec<String> = note.jobs.iter().filter(|j| matches!(j.status.as_str(), "queued" | "running")).map(|j| j.job.clone()).collect();
+        let adoptable = !open.is_empty()
+            && open.iter().all(|job| {
+                boxes.iter().any(|b| b.job_box && &b.job == job && !b.run_id.is_empty() && running.get(&b.run_id).copied() == Some(true))
+            });
+        if !adoptable {
+            // A box that ended meanwhile (or a run with a job no box is running) is queued
+            // again as any restart's run was.
+            for b in &boxes {
+                crate::store::spawn_box_remove(&c, &b.secret).ok();
+            }
+            continue;
+        }
+        let mut resume_note = note;
+        resume_note.worker = Some(me().to_string());
+        if let Err(e) = forge.write_ci_note(&repo, &resume_note) {
+            eprintln!("mf ci: {name}@{sha}: taking over its boxes: {e:?}");
+            for b in &boxes {
+                crate::store::spawn_box_remove(&c, &b.secret).ok();
+            }
+            continue;
+        }
+        let spool = match crate::store::spool_reassign(&c, &name, &sha, me()) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("mf ci: {name}@{sha}: keeping its job claimed while its box runs: {e:#}");
+                None
+            }
+        };
+        let mut adopted = HashMap::new();
+        for b in &boxes {
+            if b.job_box && running.get(&b.run_id).copied() == Some(true) {
+                keep.push(std::path::PathBuf::from(&b.dir));
+                adopted.insert(b.job.clone(), b.clone());
+            } else {
+                // A fetch box, or one that ended: no job comes back to it.
+                crate::store::spawn_box_remove(&c, &b.secret).ok();
+            }
+        }
+        eprintln!("mf ci: {name}@{}: run {} goes on with the box of {}; taken over", &sha[..12.min(sha.len())], resume_note.run, open.join(", "));
+        adoptions.push(BoxAdoption { repo: name, sha, resume: Resume { note: resume_note, boxes: adopted, spool } });
+    }
+    (adoptions, keep)
+}
+
 /// What gone workers left: their runs marked interrupted, their claims dropped, their jobs'
 /// working directories removed; then they're forgotten. Leftovers naming no worker (from an
 /// older mf) count as gone when they're older than this server.
@@ -788,6 +936,19 @@ fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) {
         Ok(w) => w,
         Err(e) => return eprintln!("mf ci: recovery: reading the workers: {e:#}"),
     };
+    // The boxes wicket still runs are taken over first, so their runs' notes name this worker
+    // before `interrupted` looks: it leaves them running, and their claims aren't dropped.
+    let (box_adoptions, keep) = adopt_boxes(forge, &alive);
+    // The adopted boxes' slots are up before the sweep and before any other recovery work: a box
+    // that ends meanwhile posts its status to a feed that knows it (mf-vgm).
+    for a in box_adoptions {
+        let f = forge.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = resume_run(&f, &a.repo, &a.sha, a.resume) {
+                eprintln!("mf ci: {}@{}: finishing a run whose box the restart adopted: {e:#}", a.repo, &a.sha[..12.min(a.sha.len())]);
+            }
+        });
+    }
     match interrupted(forge, since, &alive) {
         Ok((_, adopted)) => {
             for (name, sha) in adopted {
@@ -807,7 +968,7 @@ fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) {
         Ok(n) => eprintln!("mf ci: dropped {n} job(s) a stopped worker had claimed"),
         Err(e) => eprintln!("mf ci: dropping a stopped worker's claims: {e:#}"),
     }
-    match sweep_work(&forge.root.work_dir(), since, &alive) {
+    match sweep_work(&forge.root.work_dir(), since, &alive, &keep) {
         Ok(0) => {}
         Ok(n) => eprintln!("mf ci: removed {n} working director(ies) a stopped worker left"),
         Err(e) => eprintln!("mf ci: sweeping old working directories: {e:#}"),
@@ -830,7 +991,7 @@ fn owner_gone(owner: Option<&str>, before_since: bool, alive: &[String]) -> bool
 
 /// Remove the jobs' working directories made before `since` (this server's
 /// start): their jobs died with the server that made them. Returns how many.
-pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[String]) -> Result<usize> {
+pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[String], keep: &[std::path::PathBuf]) -> Result<usize> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Ok(0) };
     let since = std::time::SystemTime::from(since);
     let prefixes: Vec<String> = alive.iter().map(|a| work_prefix(a)).collect();
@@ -838,6 +999,11 @@ pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[Str
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !name.starts_with("mf-ci-") || prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+            continue;
+        }
+        // An adopted box's directory is still its job's (mf-vgm), though the worker that made it
+        // is gone.
+        if keep.iter().any(|k| k.starts_with(e.path())) {
             continue;
         }
         // A worker-named directory whose worker isn't alive goes; an unnamed one (an older
@@ -1061,7 +1227,7 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
 }
 
 /// This server's name in the spool's claims: one per process.
-fn me() -> &'static str {
+pub(crate) fn me() -> &'static str {
     static ME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ME.get_or_init(|| format!("{}:{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())))
 }
@@ -1182,60 +1348,103 @@ fn split_seconds(total: u64, started: Option<&str>, box_started: Option<&str>) -
     (waited, total - waited)
 }
 
+/// A run a restarted server takes over because wicket still runs its jobs' boxes (mf-vgm): its
+/// note as the old server left it, and the boxes to wait for, by job id.
+struct Resume {
+    note: CiNote,
+    boxes: HashMap<String, crate::store::SpawnBox>,
+    spool: Option<i64>,
+}
+
 /// Run every job a push of this commit triggers, and record one verdict. `spool` is the worker's
 /// spool row, released as soon as the verdict is written.
 fn run_commit(forge: &Forge, job: &Job, spool: Option<i64>) -> Result<()> {
-    run_commit_after_verdict(forge, job, spool, || {})
+    run_commit_after_verdict(forge, job, spool, None, || {})
+}
+
+/// Finishes a run whose job boxes a restarted mf adopted (mf-vgm): the same path as a run of its
+/// own, from the note the old server was writing, waiting for each adopted box instead of spawning.
+fn resume_run(forge: &Forge, repo_name: &str, sha: &str, resume: Resume) -> Result<()> {
+    let spool = resume.spool;
+    let note = &resume.note;
+    let job = Job { repo: repo_name.into(), git_ref: note.git_ref.clone(), sha: sha.into(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
+    // In flight while it finishes, as a run of this process would be: a drain waits for it, and
+    // a status read sees the run it is writing.
+    IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.into(), sha: sha.into(), stage: Stage::Run(note.run), spool });
+    struct Out<'a>(&'a str, &'a str, Option<i64>);
+    impl Drop for Out<'_> {
+        fn drop(&mut self) {
+            IN_FLIGHT.lock().unwrap().retain(|f| !(f.repo == self.0 && f.sha == self.1 && f.spool == self.2));
+        }
+    }
+    let _out = Out(repo_name, sha, spool);
+    run_commit_after_verdict(forge, &job, spool, Some(resume), || {})
 }
 
 /// As run_commit, with `after_verdict` run once the verdict is written and the spool row released,
 /// before the bookkeeping that follows: a test holds it there to see the rerun claimable in that
-/// window.
-fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, after_verdict: impl FnOnce()) -> Result<()> {
+/// window. `resume` continues a run a restart took over instead of starting one.
+fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume: Option<Resume>, after_verdict: impl FnOnce()) -> Result<()> {
     let repo = forge.repo(&job.repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let branch = job.git_ref.trim_start_matches("refs/heads/");
-    // A job that passed for this commit is never run again. A commit that
-    // passed runs only the jobs this ref adds (main's own jobs, after a merge);
-    // with none, its verdict stays as it is.
-    let prior = forge.ci_note(&repo, &job.sha).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    // A scheduled run joins the commit's own run's verdict, so it waits for that one to conclude:
-    // a run still pending on a newer commit's (mf-3mx) would never settle under another run.
-    if !job.scheduled.is_empty() && prior.as_ref().is_some_and(|n| matches!(n.status.as_str(), "queued" | "running" | "pending")) {
-        eprintln!("mf ci: {}@{}: scheduled {} skipped: the commit's own run hasn't concluded", job.repo, &job.sha[..12.min(job.sha.len())], job.scheduled.join(", "));
-        in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
-        return Ok(());
-    }
-    let kept = kept_jobs(&repo, job, prior.as_ref());
-    if !runs_anything(&repo, job, prior.as_ref(), &kept) {
-        // It writes no note, so its flight ends here: a status read isn't a run waiting for it.
-        in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
-        return Ok(());
-    }
-    let run = next_run(forge)?;
-    // From here this run's note is due: until it's written, a read sees the run before's, so the
-    // flight must name the run that is coming.
-    in_flight_stage(&job.repo, &job.sha, Stage::Run(run));
     let logs = forge.root.logs_dir().join(&job.repo);
     std::fs::create_dir_all(&logs)?;
-    let mut note = CiNote {
-        status: "running".into(),
-        run,
-        sha: job.sha.clone(),
-        git_ref: job.git_ref.clone(),
-        started: now(),
-        duration_s: None,
-        waited_s: None,
-        ran_s: None,
-        summary: None,
-        log: format!("mf ci log {run}"),
-        pushed_by: Some(job.pushed_by.clone()).filter(|s| !s.is_empty()),
-        on_behalf_of: job.on_behalf_of.clone(),
-        jobs: vec![],
-        worker: Some(me().to_string()),
-    };
     let write = |n: &CiNote| forge.write_ci_note(&repo, n).map_err(|e| anyhow::anyhow!("{e:?}"));
-    write(&note)?;
-    let t0 = Instant::now();
+    // The commit's note before this run's (read once, before this run writes its own over it):
+    // what passed is kept and each job's attempt counts on from it. None when resuming.
+    let mut before: Option<(Option<CiNote>, Vec<JobResult>)> = None;
+    let (run, mut note, resume_boxes, t0) = match resume {
+        Some(r) => {
+            let note = r.note;
+            // The run's time began with the old server: its duration is the whole run's, not this
+            // process's part of it.
+            let started = chrono::DateTime::parse_from_rfc3339(&note.started).ok().map(|t| t.timestamp()).unwrap_or_else(|| chrono::Utc::now().timestamp());
+            let age = (chrono::Utc::now().timestamp() - started).max(0) as u64;
+            (note.run, note, r.boxes, Instant::now() - Duration::from_secs(age))
+        }
+        None => {
+            // A job that passed for this commit is never run again. A commit that
+            // passed runs only the jobs this ref adds (main's own jobs, after a merge);
+            // with none, its verdict stays as it is.
+            let prior = forge.ci_note(&repo, &job.sha).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            // A scheduled run joins the commit's own run's verdict, so it waits for that one to conclude:
+            // a run still pending on a newer commit's (mf-3mx) would never settle under another run.
+            if !job.scheduled.is_empty() && prior.as_ref().is_some_and(|n| matches!(n.status.as_str(), "queued" | "running" | "pending")) {
+                eprintln!("mf ci: {}@{}: scheduled {} skipped: the commit's own run hasn't concluded", job.repo, &job.sha[..12.min(job.sha.len())], job.scheduled.join(", "));
+                in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
+                return Ok(());
+            }
+            let kept = kept_jobs(&repo, job, prior.as_ref());
+            if !runs_anything(&repo, job, prior.as_ref(), &kept) {
+                // It writes no note, so its flight ends here: a status read isn't a run waiting for it.
+                in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
+                return Ok(());
+            }
+            let run = next_run(forge)?;
+            // From here this run's note is due: until it's written, a read sees the run before's, so the
+            // flight must name the run that is coming.
+            in_flight_stage(&job.repo, &job.sha, Stage::Run(run));
+            let note = CiNote {
+                status: "running".into(),
+                run,
+                sha: job.sha.clone(),
+                git_ref: job.git_ref.clone(),
+                started: now(),
+                duration_s: None,
+                waited_s: None,
+                ran_s: None,
+                summary: None,
+                log: format!("mf ci log {run}"),
+                pushed_by: Some(job.pushed_by.clone()).filter(|s| !s.is_empty()),
+                on_behalf_of: job.on_behalf_of.clone(),
+                jobs: vec![],
+                worker: Some(me().to_string()),
+            };
+            write(&note)?;
+            before = Some((prior, kept));
+            (run, note, HashMap::new(), Instant::now())
+        }
+    };
 
     let finish = |note: &mut CiNote, status: &str, summary: String| -> Result<()> {
         note.status = status.into();
@@ -1327,38 +1536,41 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, after_
         }
     }
 
-    // The planned jobs in order, those that passed before kept as they were;
-    // then any other job that passed before (one a branch ran, main doesn't).
-    note.jobs = plan
-        .iter()
-        .map(|j| match kept.iter().find(|k| k.job == j.id) {
-            Some(k) => k.clone(),
-            None => JobResult {
-                job: j.id.clone(),
-                runs_on: j.runs_on.clone(),
-                status: "queued".into(),
-                started: None,
-                duration_s: None,
-                waited_s: None,
-                ran_s: None,
-                summary: None,
-                run: None,
-                // One more than the last run of this commit on this ref had for it, if it had it.
-                attempt: Some(
-                    prior
-                        .as_ref()
-                        .filter(|n| n.git_ref == job.git_ref)
-                        .and_then(|n| n.jobs.iter().find(|r| r.job == j.id))
-                        .map_or(1, |r| r.attempt.unwrap_or(1) + 1),
-                ),
-                steps: vec![],
-                box_started: None,
-                mf_setup: None,
-            },
-        })
-        .collect();
-    note.jobs.extend(kept.iter().filter(|k| !plan.iter().any(|j| j.id == k.job)).cloned());
-    write(&note)?;
+    if let Some((prior, kept)) = before {
+        // The planned jobs in order, those that passed before kept as they were;
+        // then any other job that passed before (one a branch ran, main doesn't).
+        note.jobs = plan
+            .iter()
+            .map(|j| match kept.iter().find(|k| k.job == j.id) {
+                Some(k) => k.clone(),
+                None => JobResult {
+                    job: j.id.clone(),
+                    runs_on: j.runs_on.clone(),
+                    status: "queued".into(),
+                    started: None,
+                    duration_s: None,
+                    waited_s: None,
+                    ran_s: None,
+                    summary: None,
+                    run: None,
+                    // One more than the last run of this commit on this ref had for it, if it had it.
+                    attempt: Some(
+                        prior
+                            .as_ref()
+                            .filter(|n| n.git_ref == job.git_ref)
+                            .and_then(|n| n.jobs.iter().find(|r| r.job == j.id))
+                            .map_or(1, |r| r.attempt.unwrap_or(1) + 1),
+                    ),
+                    steps: vec![],
+                    box_started: None,
+                    mf_setup: None,
+                },
+            })
+            .collect();
+        note.jobs.extend(kept.iter().filter(|k| !plan.iter().any(|j| j.id == k.job)).cloned());
+        // A resumed run's note is already the old server's: its jobs keep their statuses.
+        write(&note)?;
+    }
 
     // Each job runs once everything it needs has passed, in a thread of its
     // own, holding one of the server's job permits; one whose needs failed is
@@ -1400,38 +1612,73 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, after_
                     started[i] = true;
                     running += 1;
                     let done_tx = done_tx.clone();
+                    let adopted = resume_boxes.get(&pj.id).cloned();
                     let (note_m, settings, logs, repo, main, work_dir) = (&note_m, &settings, &logs, &repo, &main, &work_dir);
                     let write_m = &write_m;
                     sc.spawn(move || {
                         let profile = &settings.profiles[&pj.runs_on];
                         // A runner's job (mf-chb.9) runs elsewhere: it takes none of this server's slots.
                         let _permit = profile.runner.is_none().then(|| permits().take());
-                        let timeout = match pj.timeout_minutes {
-                            Some(m) => profile.timeout.min(Duration::from_secs(m * 60)),
-                            None => profile.timeout,
+                        let timeout = match &adopted {
+                            Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),
+                            None => match pj.timeout_minutes {
+                                Some(m) => profile.timeout.min(Duration::from_secs(m * 60)),
+                                None => profile.timeout,
+                            },
                         };
-                        {
+                        let old_started = note_m.lock().unwrap().jobs[i].started.clone();
+                        if adopted.is_none() {
                             let mut n = note_m.lock().unwrap();
                             n.jobs[i].status = "running".into();
                             n.jobs[i].started = Some(now());
                             write_m(&n).ok();
                         }
-                        let jt = Instant::now();
-                        let log = log_file(logs, run, Some(&pj.id));
+                        // An adopted job's time began with its box in the old server.
+                        let jt = match &old_started {
+                            Some(s) if adopted.is_some() => {
+                                let age = chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| (chrono::Utc::now().timestamp() - t.timestamp()).max(0) as u64).unwrap_or(0);
+                                Instant::now() - Duration::from_secs(age)
+                            }
+                            _ => Instant::now(),
+                        };
+                        let log = match &adopted {
+                            Some(b) => std::path::PathBuf::from(&b.log),
+                            None => log_file(logs, run, Some(&pj.id)),
+                        };
                         let attempt = note_m.lock().unwrap().jobs[i].attempt.unwrap_or(1);
                         let may_publish = job.git_ref == MAIN && main.as_deref().is_some_and(|m| m == job.sha || git::is_ancestor(repo, &job.sha, m).unwrap_or(false));
                         CURRENT_JOB.with(|c| *c.borrow_mut() = Some((job.repo.clone(), run, pj.id.clone())));
                         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
-                        let outcome = match &profile.runner {
-                            Some(_) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
-                            None => execute(&ctx, pj, &log, &settings.sandbox, profile, timeout),
+                        let publish = pj.publish.as_ref().filter(|_| may_publish);
+                        let outcome = match (&adopted, &profile.runner) {
+                            (Some(b), _) => match &settings.sandbox {
+                                Sandbox::Spawn(r) => match ci_spawn::Feed::shared(r.feed_port).and_then(|feed| ci_spawn::adopt_child(r, feed, b, &forge.root.dir)) {
+                                    Ok(end) => spawn_box_result(&ctx, pj, &log, timeout, publish, b.result.as_ref().map(std::path::PathBuf::from).as_deref(), b.out.as_ref().map(std::path::PathBuf::from).as_deref(), end),
+                                    Err(e) => Err(e),
+                                },
+                                _ => Err(anyhow::anyhow!("a spawned box was recorded for a server no longer using sandbox = \"spawn\"")),
+                            },
+                            (None, Some(_)) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
+                            (None, None) => ci_spawn::with_box_job(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, run, &pj.id, || execute(&ctx, pj, &log, &settings.sandbox, profile, timeout)),
                         };
+                        // An adopted box's working directory was the old server's tempdir; its files
+                        // are read now, so it can go as a finished job's does.
+                        if let Some(b) = &adopted {
+                            let boxdir = std::path::PathBuf::from(&b.dir);
+                            if let Some(tmp) = boxdir.parent() {
+                                if tmp.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mf-ci-")) {
+                                    std::fs::remove_dir_all(tmp).ok();
+                                }
+                            }
+                        }
                         // When its box started running: kept on the job, no longer live.
                         CURRENT_JOB.with(|c| *c.borrow_mut() = None);
-                        let box_started = {
-                            let mut v = BOX_STARTED.lock().unwrap();
-                            let at = v.iter().position(|(r, n, j, _)| r == &job.repo && *n == run && j == &pj.id).map(|k| v.remove(k).3);
-                            at
+                        let box_started = match &adopted {
+                            Some(b) => chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339()),
+                            None => {
+                                let mut v = BOX_STARTED.lock().unwrap();
+                                v.iter().position(|(r, n, j, _)| r == &job.repo && *n == run && j == &pj.id).map(|k| v.remove(k).3)
+                            }
                         };
                         // mf's own setup failing is mf's, never the job's (mf-cgr): its summary says
                         // so, and the note keeps it for the queue to test the candidate again.
@@ -3234,6 +3481,42 @@ fn setup_retrying<T>(log: &Path, mut step: impl FnMut() -> Result<T>) -> Result<
     }
 }
 
+/// What a job's spawned box came to, from its end and what it sent back: its $MF_OUT kept, its
+/// published files signed and stored. `sent` and `out_tar` are the feed's upload paths (None when
+/// the box may send none), and are used by a run a restart took over as by its first server.
+#[allow(clippy::too_many_arguments)]
+fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: Duration, publish: Option<&workflow::Publish>, sent: Option<&Path>, out_tar: Option<&Path>, end: ci_spawn::BoxEnd) -> Result<Outcome> {
+    if let Some(out_tar) = out_tar {
+        if out_tar.with_extension("toobig").exists() {
+            log_out(log_path, Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20))));
+        } else if out_tar.exists() {
+            let scratch = out_tar.with_extension("unpacked");
+            log_out(log_path, unpack_out(out_tar, &scratch, &out_dir(log_path)));
+        }
+    }
+    Ok(match end.ended {
+        ci_spawn::Ended::Exited(0) if publish.is_some() => {
+            let sent = sent.context("publishing job's files: its box sent none")?;
+            let files = sent.with_extension("unpacked");
+            std::fs::create_dir_all(&files)?;
+            let out = Command::new("tar").arg("-xf").arg(sent).arg("-C").arg(&files).arg("--no-same-owner").output().context("unpacking the files to publish")?;
+            if !out.status.success() {
+                bail!("unpacking the files to publish: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            publish_or_hold(ctx, job, publish.unwrap(), &files, log_path)?;
+            Outcome::Exited(0)
+        }
+        ci_spawn::Ended::Exited(c) => Outcome::Exited(c),
+        ci_spawn::Ended::Box(why) => {
+            let mut f = std::fs::OpenOptions::new().append(true).open(log_path)?;
+            let why: String = explain_box_end(&why).chars().take(1700).collect();
+            std::io::Write::write_all(&mut f, format!("\nmicroforge: the job's box ended without a status: {why}\n").as_bytes())?;
+            Outcome::BoxFailed(-1)
+        }
+        ci_spawn::Ended::TimedOut => Outcome::TimedOut,
+    })
+}
+
 /// One job: a fresh checkout, the job's steps as a script outside it, run in
 /// the sandbox with the profile's paths and env.
 fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
@@ -3319,31 +3602,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
         // a real exit code is the job's own failure, and is reported as it is.
         let end = ci_spawn::run_retrying(r, feed, &child, &boxdir, log_path, timeout, publish.map(|_| sent.as_path()), Some(&out_tar), &ctx.forge.root.dir, |e, _| ci_spawn::job_infrastructure(e))?;
-        if out_tar.with_extension("toobig").exists() {
-            log_out(log_path, Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20))));
-        } else if out_tar.exists() {
-            log_out(log_path, unpack_out(&out_tar, &tmp.path().join("out"), &out_dir(log_path)));
-        }
-        return Ok(match end.ended {
-            ci_spawn::Ended::Exited(0) if publish.is_some() => {
-                let files = tmp.path().join("published");
-                std::fs::create_dir_all(&files)?;
-                let out = Command::new("tar").arg("-xf").arg(&sent).arg("-C").arg(&files).arg("--no-same-owner").output().context("unpacking the files to publish")?;
-                if !out.status.success() {
-                    bail!("unpacking the files to publish: {}", String::from_utf8_lossy(&out.stderr).trim());
-                }
-                publish_or_hold(ctx, job, publish.unwrap(), &files, log_path)?;
-                Outcome::Exited(0)
-            }
-            ci_spawn::Ended::Exited(c) => Outcome::Exited(c),
-            ci_spawn::Ended::Box(why) => {
-                let mut f = std::fs::OpenOptions::new().append(true).open(log_path)?;
-                let why: String = explain_box_end(&why).chars().take(1700).collect();
-                std::io::Write::write_all(&mut f, format!("\nmicroforge: the job's box ended without a status: {why}\n").as_bytes())?;
-                Outcome::BoxFailed(-1)
-            }
-            ci_spawn::Ended::TimedOut => Outcome::TimedOut,
-        });
+        return spawn_box_result(ctx, job, log_path, timeout, publish, publish.map(|_| sent.as_path()), Some(&out_tar), end);
     }
     // $MF_OUT (mf-pvx.1): beside the checkout, not in it. A wicket run's files stay in its box,
     // so that sandbox gets none.
@@ -3464,7 +3723,7 @@ mod tests {
         std::fs::File::open(work.join("mf-ci-XyZ123")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
         mk("mf-ci-Fresh9");
         let alive = vec![me().to_string(), "77:aaaaaaaaaaaa".to_string()];
-        assert_eq!(sweep_work(&work, since, &alive).unwrap(), 2);
+        assert_eq!(sweep_work(&work, since, &alive, &[]).unwrap(), 2);
         let mut left: Vec<String> = std::fs::read_dir(&work).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         left.sort();
         let mut want = vec![format!("{}abc", work_prefix(me())), format!("{}abc", work_prefix("77:aaaaaaaaaaaa")), "mf-ci-Fresh9".to_string()];
@@ -3934,6 +4193,155 @@ mod tests {
         let a = asks.lock().unwrap();
         assert_eq!(a.len(), 2, "one retry, not more: {:?}", *a);
         assert!(a[1].0.iter().any(|n| n == "n1"), "the retry avoids the node that failed: {:?}", a[1]);
+    }
+
+    /// Waits for a test's event, with a generous bound: no sleep decides that it happened.
+    fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A run in flight at a stopped mf whose box wicket still runs (mf-vgm): a running note, a
+    /// claim by the old worker, and a box started through the real feed with its record in store.
+    /// Its thread stops just after the record is written, as the old process did.
+    fn old_box(f: &crate::testfx::Fx, feed: &'static ci_spawn::Feed, gateway: &str, sha: &str, run: u64, childdir: &Path, script: &str) -> (tempfile::TempDir, std::thread::JoinHandle<()>) {
+        let git_ref = "refs/heads/agent/mf-vgm";
+        let started = chrono::Utc::now().to_rfc3339();
+        f.note_on(sha, git_ref, "running", run, &started);
+        let mut note = f.forge.ci_note(&f.bare, sha).unwrap().unwrap();
+        note.jobs[0].status = "running".into();
+        note.jobs[0].started = Some(started.clone());
+        note.worker = Some("old:gone".into());
+        f.forge.write_ci_note(&f.bare, &note).unwrap();
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::spool_claim(&c, "old:gone", i64::MAX).unwrap().is_some(), "the old worker claimed the run");
+
+        std::fs::create_dir_all(f.forge.root.work_dir()).unwrap();
+        let holder = tempfile::Builder::new().prefix("mf-ci-old-").tempdir_in(f.forge.root.work_dir()).unwrap();
+        let boxdir = holder.path().join("box");
+        std::fs::create_dir_all(boxdir.join("work")).unwrap();
+        std::fs::write(boxdir.join("work/file.txt"), "from the checkout\n").unwrap();
+        std::fs::write(boxdir.join("job.sh"), script).unwrap();
+        std::fs::write(boxdir.join("run.sh"), "cd \"$MF_BOX/work\"\nexec bash \"$MF_BOX/job.sh\"\n").unwrap();
+        let log = log_file(&f.forge.root.logs_dir().join("r"), run, Some("ci/test"));
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let (root, gw, feed_port, sha) = (f.forge.root.dir.clone(), gateway.to_string(), feed.port, sha.to_string());
+        let _ = childdir;
+        ci_spawn::crash_next_spawn(&sha);
+        let h = std::thread::spawn(move || {
+            let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None };
+            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default() };
+            ci_spawn::with_box_job(&root, "r", "refs/heads/agent/mf-vgm", &sha, run, "ci/test", || {
+                let _ = ci_spawn::run(&r, feed, &c, &boxdir, &log, Duration::from_secs(60), None, None);
+            });
+        });
+        (holder, h)
+    }
+
+    fn wait_for_record(root: &Path, sha: &str) -> crate::store::SpawnBox {
+        wait_for("the old box's record", || {
+            let c = crate::store::open(root).ok()?;
+            crate::store::spawn_boxes(&c).ok()?.into_iter().find(|b| b.sha == sha)
+        })
+    }
+
+    #[test]
+    fn a_box_still_running_after_a_restart_is_adopted_and_its_job_ends_passed() {
+        // mf-vgm: a deploy restarts mf; wicket still runs the job's box, and the new mf serves its
+        // feed slot again instead of queuing the run. The box posts its output and exit after the
+        // restart, and the job passes on them.
+        drop(test_permit());
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, _run, _done) = crate::ci_spawn::restart_gateway(feed, children.path().to_path_buf());
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit_file("agent/mf-vgm", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        let go = children.path().join("go");
+        let script = format!("echo before-the-restart > \"$MF_BOX/started\"\nwhile [ ! -e {go} ]; do sleep 0.05; done\necho after-the-restart\nexit 0\n", go = go.display());
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), &script);
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        // The record is the old process's, as a real restart finds it.
+        record.worker = "old:gone".into();
+        crate::store::spawn_box_add(&crate::store::open(&f.forge.root.dir).unwrap(), &record).unwrap();
+        wait_for("the old box to fetch its payload and run", || children.path().join("started").exists().then_some(()));
+        // The old process's feed state is gone; its port (and wicket's box) is not.
+        feed.drop_slot(&record.secret);
+
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        // The new mf has its slot now: what the box sends from here reaches it.
+        std::fs::write(&go, "").unwrap();
+        let note = wait_for("the adopted job's verdict", || {
+            let n = f.forge.ci_note(&f.bare, &sha).ok().flatten()?;
+            (n.status != "running" && n.status != "queued").then_some(n)
+        });
+        assert_eq!(note.status, "pass", "{note:?}");
+        assert_eq!(note.jobs[0].status, "pass", "{note:?}");
+        assert_eq!(note.jobs[0].summary.as_deref(), Some("exit 0"), "{note:?}");
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
+        assert!(log.contains("after-the-restart"), "the output the box sent after the restart is kept: {log}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::spawn_boxes(&c).unwrap().is_empty(), "the box's record goes when its job ends");
+        assert_eq!(crate::store::spool_waiting(&c).unwrap().len(), 0, "the run's spool row goes, not queued again");
+        drop(holder);
+    }
+
+    #[test]
+    fn a_box_that_ended_before_the_restart_is_queued_again() {
+        // mf-vgm: wicket says the box ended while mf was down and it never posted a status. The
+        // restarted mf requeues the run as it did before adoption existed.
+        drop(test_permit());
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, _run, done) = crate::ci_spawn::restart_gateway(feed, children.path().to_path_buf());
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit_file("agent/mf-vgm-ended", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 43, children.path(), "echo ended-before-the-restart\nexit 0\n");
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        record.worker = "old:gone".into();
+        crate::store::spawn_box_add(&crate::store::open(&f.forge.root.dir).unwrap(), &record).unwrap();
+        wait_for("the old box's process to end", || done.load(std::sync::atomic::Ordering::SeqCst).then_some(()));
+        feed.drop_slot(&record.secret);
+
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "queued", "a run whose box ended meanwhile is queued again: {note:?}");
+        assert_eq!(note.jobs[0].status, "queued", "{note:?}");
+        assert_eq!(note.summary.as_deref(), Some(REQUEUED), "{note:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::spawn_boxes(&c).unwrap().is_empty(), "the ended box's record goes");
+        let waiting = crate::store::spool_waiting(&c).unwrap();
+        assert!(waiting.iter().any(|j| j.repo == "r" && j.sha == sha), "the run waits in the spool again: {waiting:?}");
+        drop(holder);
     }
 
     #[test]
@@ -4851,7 +5259,7 @@ mod tests {
         std::thread::scope(|sc| {
             let forge = &f.forge;
             let run = sc.spawn(move || {
-                run_commit_after_verdict(forge, &taken, Some(id), move || {
+                run_commit_after_verdict(forge, &taken, Some(id), None, move || {
                     let _ = verdict_tx.send(());
                     let _ = go_rx.recv();
                 })

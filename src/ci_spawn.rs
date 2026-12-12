@@ -177,6 +177,76 @@ struct Slot {
     received: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// What a spawned box is a job of (mf-vgm): the record a restarted mf finds it by. Set by the
+/// job's own thread, so a box a test starts by hand records nothing.
+#[derive(Debug, Clone)]
+pub struct BoxJob {
+    pub root: std::path::PathBuf,
+    pub repo: String,
+    pub git_ref: String,
+    pub sha: String,
+    pub run: u64,
+    pub job: String,
+}
+
+thread_local! {
+    static BOX_JOB: std::cell::RefCell<Option<BoxJob>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with a spawned box's record saying whose job it is.
+pub fn with_box_job<T>(root: &Path, repo: &str, git_ref: &str, sha: &str, run: u64, job: &str, f: impl FnOnce() -> T) -> T {
+    BOX_JOB.with(|c| *c.borrow_mut() = Some(BoxJob { root: root.to_path_buf(), repo: repo.into(), git_ref: git_ref.into(), sha: sha.into(), run, job: job.into() }));
+    let out = f();
+    BOX_JOB.with(|c| *c.borrow_mut() = None);
+    out
+}
+
+/// A spawned box, as `run_bounded` records it.
+struct BoxRecord {
+    job: BoxJob,
+    job_box: bool,
+    boxdir: std::path::PathBuf,
+    log: std::path::PathBuf,
+    timeout: Duration,
+    result: Option<std::path::PathBuf>,
+    out: Option<std::path::PathBuf>,
+}
+
+impl BoxRecord {
+    fn spawned(&self, secret: &str, run_id: &str) {
+        let Ok(c) = crate::store::open(&self.job.root) else { return };
+        let b = crate::store::SpawnBox {
+            secret: secret.into(),
+            worker: crate::ci::me().to_string(),
+            run_id: run_id.into(),
+            repo: self.job.repo.clone(),
+            git_ref: self.job.git_ref.clone(),
+            sha: self.job.sha.clone(),
+            run: self.job.run as i64,
+            job: self.job.job.clone(),
+            log: self.log.display().to_string(),
+            timeout_s: self.timeout.as_secs() as i64,
+            started: chrono::Utc::now().timestamp(),
+            dir: self.boxdir.display().to_string(),
+            tarball: Some(self.boxdir.with_extension("tar").display().to_string()),
+            result: self.result.as_ref().map(|p| p.display().to_string()),
+            out: self.out.as_ref().map(|p| p.display().to_string()),
+            job_box: self.job_box,
+        };
+        if let Err(e) = crate::store::spawn_box_add(&c, &b) {
+            eprintln!("mf ci: recording the box of run {} {}: {e:#}", b.run, b.job);
+        }
+    }
+
+    fn ended(&self, secret: &str) {
+        if let Ok(c) = crate::store::open(&self.job.root) {
+            if let Err(e) = crate::store::spawn_box_remove(&c, secret) {
+                eprintln!("mf ci: forgetting the box of run {} {}: {e:#}", self.job.run, self.job.job);
+            }
+        }
+    }
+}
+
 /// The job feed: every job running now, by its secret (mf runs several at once).
 pub struct Feed {
     pub port: u16,
@@ -256,6 +326,13 @@ impl Feed {
 
     fn node(&self, secret: &str) -> Option<String> {
         self.slots.lock().unwrap().get(secret).and_then(|s| s.node.clone())
+    }
+
+    /// A test's stand-in for a restart dropping this process's in-memory feed: its port stays (a
+    /// restarted mf listens on the same one), but the slot goes.
+    #[cfg(test)]
+    pub(crate) fn drop_slot(&self, secret: &str) {
+        self.slots.lock().unwrap().remove(secret);
     }
 }
 
@@ -565,11 +642,25 @@ fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: 
     // Beside the box directory, not in it, so the tarball doesn't pack itself.
     let tarball = boxdir.with_extension("tar");
     pack(boxdir, &tarball)?;
+    let log_path = log.to_path_buf();
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
     feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default() });
-    let ended = run_child(r, feed, child, &secret, &log, timeout, room_wait);
+    // What a restart needs to adopt it (mf-vgm): only a box a job's own thread started is recorded.
+    let record = BOX_JOB.with(|c| c.borrow().clone()).map(|job| BoxRecord {
+        job,
+        job_box: child.job_box,
+        boxdir: boxdir.to_path_buf(),
+        log: log_path.to_path_buf(),
+        timeout,
+        result: result.map(|p| p.to_path_buf()),
+        out: mf_out.map(|p| p.to_path_buf()),
+    });
+    let ended = run_child(r, feed, child, &secret, &log, timeout, room_wait, record.as_ref());
+    if let Some(rec) = &record {
+        rec.ended(&secret);
+    }
     let node = feed.node(&secret);
     feed.slots.lock().unwrap().remove(&secret);
     std::fs::remove_file(&tarball).ok();
@@ -851,7 +942,7 @@ const ROOM_TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } els
 /// error, rerun with `mf ci run`), never as a test failure. Long, so in practice it waits.
 pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(12 * 3600) };
 
-fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, room_wait: Duration) -> Result<Ended> {
+fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, room_wait: Duration, record: Option<&BoxRecord>) -> Result<Ended> {
     let since = Instant::now();
     let not_run = |why: &str| anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60);
     let kind = if child.job_box { "job" } else { "fetch" };
@@ -876,7 +967,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
         // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
         let deadline = Instant::now() + timeout + GRACE;
-        match try_child(r, feed, child, secret, log, timeout, deadline, &mut waiting)? {
+        match try_child(r, feed, child, secret, log, timeout, deadline, &mut waiting, record)? {
             Try::Ended(e) => return Ok(e),
             Try::NoRoom(why) => {
                 if since.elapsed() + NO_ROOM_RETRY >= room_wait {
@@ -901,7 +992,7 @@ const CHILD_FILES_RETENTION: &str = "1h";
 /// `waiting`: the job's place in the room queue, given up once its box has fetched its job: the
 /// room is its then, and the next job of its size may ask (held to the job's end, it let one job
 /// of a size run at a time, 2026-12-05).
-fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>) -> Result<Try> {
+fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>, record: Option<&BoxRecord>) -> Result<Try> {
     let kind = if child.job_box { "job" } else { "fetch" };
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
@@ -917,6 +1008,12 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         // ovh's disk: Wicket, 2026-12-05). wicket raises it to its floor if that is longer.
         "files_retention": CHILD_FILES_RETENTION,
     });
+    // A job's box outlives mf's run when mf restarts (mf-vgm): wicket keeps it, and the next run
+    // adopts it, so a deploy doesn't cut a job off. A fetch box has no job to go back to without
+    // the thread that started it, so it ends with its parent and the run is queued again.
+    if child.job_box {
+        args["survive_parent"] = json!({ "grace": "1h" });
+    }
     if !child.reach.is_empty() {
         args["zone"]["reach"] = child.reach.iter().map(|h| json!({ "host": h, "methods": ["GET", "HEAD"] })).collect();
     }
@@ -940,6 +1037,13 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         Err(e) => return Err(e).context("starting the job's box"),
     };
     let run = first_run_id(&said);
+    if let (Some(rec), Some(id)) = (record, run.as_deref()) {
+        rec.spawned(secret, id);
+        #[cfg(test)]
+        if tests::crash_after_spawn(&rec.job.sha) {
+            panic!("test: the server stops after its box's spawn");
+        }
+    }
     // The node it ran on: spawn's answer names it, or its run_finished does later (mf-30k).
     feed.set_node(secret, node_of_answer(&said));
     {
@@ -1011,6 +1115,115 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     }
 }
 
+/// The children wicket says this run still has, by run id: true while a box runs, false once it
+/// has ended (with its exit). A run wicket doesn't name has ended (or was never its child).
+pub fn children_running(r: &SpawnRunner) -> Result<HashMap<String, bool>> {
+    let said = call(&r.gateway, "children", json!({}), Duration::from_secs(30))?;
+    Ok(parse_children(&said))
+}
+
+fn parse_children(said: &str) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    let Ok(v) = serde_json::from_str::<Value>(said.trim()) else {
+        // An older wicket (or a person's summary) in lines: "run_...: running", "run_...: ended".
+        for line in said.lines() {
+            if let Some(i) = line.find("run_") {
+                let id: String = line[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if id.len() > 4 {
+                    let rest = line[i + id.len()..].to_ascii_lowercase();
+                    out.insert(id, rest.contains("running") && !rest.contains("ended"));
+                }
+            }
+        }
+        return out;
+    };
+    let list = v.as_array().cloned().or_else(|| v.get("children").and_then(Value::as_array).cloned()).unwrap_or_default();
+    for c in list {
+        let Some(id) = ["run", "id", "run_id"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)).filter(|s| !s.is_empty()) else { continue };
+        let state = c.get("state").or_else(|| c.get("status"));
+        let running = match state {
+            Some(Value::String(s)) => s.eq_ignore_ascii_case("running") || s.eq_ignore_ascii_case("working"),
+            Some(Value::Object(o)) => o.get("running").and_then(Value::as_bool).unwrap_or(false),
+            _ => false,
+        };
+        // A record that names its end has ended, whatever its state says (a box can be "running"
+        // for a moment after its run ended).
+        let ended = ["ended_at", "ended_ms", "exit_status"].iter().any(|k| c.get(*k).is_some_and(|x| !x.is_null()));
+        out.insert(id.to_string(), running && !ended);
+    }
+    out
+}
+
+/// Adopts a box a restarted mf found still running (mf-vgm): re-creates its slot in the feed with
+/// the secret it already knows, waits for its exit as `run_child` does, then forgets its record.
+pub fn adopt_child(r: &SpawnRunner, feed: &Feed, b: &crate::store::SpawnBox, root: &Path) -> Result<BoxEnd> {
+    let log_path = std::path::PathBuf::from(&b.log);
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| anyhow::anyhow!("opening {}: {e}", log_path.display()))?;
+    let payload = b.tarball.clone().map(std::path::PathBuf::from).unwrap_or_default();
+    // Its log may have been partly streamed before the restart: it is asked what mf has, and
+    // starts from zero here so a broken stream sends the whole job log again rather than losing
+    // its tail. A little duplication is better than a log with a hole in it.
+    feed.slots.lock().unwrap().insert(b.secret.clone(), Slot {
+        payload: Arc::new(payload),
+        log: Arc::new(Mutex::new(f)),
+        exit: None,
+        fetched: true,
+        result: b.result.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
+        out: b.out.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
+        node: None,
+        received: Default::default(),
+    });
+    {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+            let _ = writeln!(f, "microforge: adopted its job's box {} after a restart at {}: it is still running", b.run_id, crate::forge::now());
+        }
+    }
+    let ended = wait_adopted(r, feed, &b.secret, &b.run_id, Duration::from_secs(b.timeout_s.max(0) as u64));
+    let node = feed.node(&b.secret);
+    feed.slots.lock().unwrap().remove(&b.secret);
+    if let Ok(c) = crate::store::open(root) {
+        if let Err(e) = crate::store::spawn_box_remove(&c, &b.secret) {
+            eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
+        }
+    }
+    ended.map(|ended| BoxEnd { ended, node })
+}
+
+/// Waits for an adopted box's status or end, as `run_child` does, without spawning it again.
+fn wait_adopted(r: &SpawnRunner, feed: &Feed, secret: &str, run: &str, timeout: Duration) -> Result<Ended> {
+    let deadline = Instant::now() + timeout + GRACE;
+    let mut ended_at: Option<(Instant, String)> = None;
+    loop {
+        if let Some(c) = feed.exit(secret) {
+            return Ok(Ended::Exited(c));
+        }
+        if let Some((at, why)) = &ended_at {
+            // Its status may still be on its way after the box's end is known.
+            if at.elapsed() > Duration::from_secs(5) {
+                return Ok(Ended::Box(why.clone()));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return Ok(Ended::TimedOut);
+        }
+        if let Some(m) = ended_message(run) {
+            feed.note_node(secret, node_of_end(&m));
+            ended_at = Some((Instant::now(), m));
+            continue;
+        }
+        match call(&r.gateway, "await_message", json!({ "timeout_seconds": 2 }), Duration::from_secs(15)) {
+            Ok(m) if m.contains("run_finished") => file_ended(&m),
+            Ok(m) if m.contains("message_id") => {
+                eprintln!("mf ci: a message while waiting for adopted box {run}, not its end: {}", m.chars().take(300).collect::<String>());
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_secs(2)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,6 +1235,81 @@ mod tests {
     fn test_run_id() -> String {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         format!("run_01testchild{}", N.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Makes the next spawned box of commit `sha` stop its mf as a restart does, right after its
+    /// record is in the store (mf-vgm's test): the box is already wicket's, and goes on without
+    /// its parent. By commit, so another test spawning at the same time isn't stopped.
+    static CRASH_AFTER_SPAWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn crash_next_spawn(sha: &str) {
+        CRASH_AFTER_SPAWN.lock().unwrap().push(sha.to_string());
+    }
+
+    pub(crate) fn crash_after_spawn(sha: &str) -> bool {
+        let mut g = CRASH_AFTER_SPAWN.lock().unwrap();
+        match g.iter().position(|s| s == sha) {
+            Some(i) => {
+                g.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A gateway for a box that outlives its mf (mf-vgm): it runs the real bootstrap here, and
+    /// `children` says whether that box still runs. `done` is set when its process exits.
+    pub(crate) fn restart_gateway(feed: &Feed, dir: std::path::PathBuf) -> (String, String, Arc<AtomicBool>) {
+        let feed_port = feed.port;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let run = test_run_id();
+        let done = Arc::new(AtomicBool::new(false));
+        let (r, d) = (run.clone(), done.clone());
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        assert_eq!(&cmd[..3], ["bash", "-c", BOOT]);
+                        assert_eq!(v["params"]["arguments"]["survive_parent"], json!({ "grace": "1h" }), "a job's box outlives mf's run, so its next run can adopt it (mf-vgm)");
+                        let mut args = cmd[3..].to_vec();
+                        args[4] = dir.display().to_string();
+                        let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let d = d.clone();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                            d.store(true, Ordering::SeqCst);
+                        });
+                        format!("started {r} on node local")
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "children" => {
+                        if d.load(Ordering::SeqCst) {
+                            format!(r#"[{{"run":"{r}","name":"mf-ci-test","kind":"program","state":"ended","detail":"exit status: 0","adopted_from":null}}]"#)
+                        } else {
+                            format!(r#"[{{"run":"{r}","name":"mf-ci-test","kind":"program","state":"running","adopted_from":null}}]"#)
+                        }
+                    }
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if d.load(Ordering::SeqCst) {
+                            format!(r#"{{"kind":"run_finished","run":"{r}","node":"local","status":"failed","cause":"oom"}}"#)
+                        } else {
+                            "no message".into()
+                        }
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), run, done)
     }
 
     /// A stand-in gateway: `spawn` runs the bootstrap here as a process,
@@ -1591,6 +1879,18 @@ mod tests {
         let text = std::fs::read_to_string(&job_log).unwrap();
         assert!(text.contains("job box waiting for room since") && text.contains("got room for its job box at") && text.contains("job box fetched its payload at"), "{text}");
         crate::ci::box_started_forget_for_test(repo, run_no, job);
+    }
+
+    #[test]
+    fn children_says_which_boxes_still_run() {
+        // wicket's answer as JSON, in either the list or the `children` member, and the older
+        // line form: only a run that is running and not ended is one mf can adopt.
+        let m = parse_children(r#"[{"run":"run_01a","state":"running"},{"run":"run_01b","state":"ended","detail":"exit status: 0"},{"run":"run_01c","state":"running","ended_at":5}]"#);
+        assert_eq!((m.get("run_01a"), m.get("run_01b"), m.get("run_01c")), (Some(&true), Some(&false), Some(&false)));
+        let m = parse_children(r#"{"children":[{"run_id":"run_02a","status":"running"}]}"#);
+        assert_eq!(m.get("run_02a"), Some(&true));
+        let m = parse_children("run_03a: running\nrun_03b: ended with exit 0");
+        assert_eq!((m.get("run_03a"), m.get("run_03b")), (Some(&true), Some(&false)));
     }
 
     #[test]
@@ -2247,4 +2547,4 @@ mod tests {
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).
 #[cfg(test)]
-pub(crate) use tests::{BoxPlan, box_gateway, fail_packing, passing_gateway, SpawnGate};
+pub(crate) use tests::{BoxPlan, box_gateway, crash_next_spawn, fail_packing, passing_gateway, restart_gateway, SpawnGate};
