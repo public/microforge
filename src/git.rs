@@ -209,9 +209,17 @@ pub fn note_list(repo: &Path, notes_ref: &str) -> Result<Vec<String>> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().nth(1)).map(str::to_string).collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    // How many times this thread has read a repo's notes (a test's, to see a read per repo, not per run).
+    pub static NOTES_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The notes under `notes_ref` of those of `shas` that have one, read in two git processes
 /// however many there are (a page of 265 branches read one at a time took seconds).
 pub fn notes_for(repo: &Path, notes_ref: &str, shas: &[String]) -> Result<std::collections::HashMap<String, String>> {
+    #[cfg(test)]
+    NOTES_READS.with(|n| n.set(n.get() + 1));
     use std::io::{BufRead, Read, Write};
     let want: std::collections::HashSet<&str> = shas.iter().map(String::as_str).collect();
     let out = git(repo).args(["notes", "--ref", notes_ref, "list"]).stderr(Stdio::null()).output()?;

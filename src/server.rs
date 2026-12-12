@@ -904,17 +904,15 @@ mod tests {
             f.note_on(&sha, &format!("refs/heads/{b}"), "running", 1, "2026-12-12T00:00:00Z");
             running.push(("r".to_string(), sha));
         }
-        // The fastest of three: one run of this can be held up by the machine, not by mf.
-        let mut took = std::time::Duration::MAX;
-        for _ in 0..3 {
-            let start = std::time::Instant::now();
-            let v = drain_view(&f.forge, false, running.clone()).unwrap();
-            took = took.min(start.elapsed());
-            // The answer is the same: every run is still going, none is a runner-only one.
-            assert_eq!(v["running"].as_array().unwrap().len(), 80, "{v}");
-            assert!(v["on_runners"].as_array().unwrap().is_empty(), "{v}");
-        }
-        assert!(took < std::time::Duration::from_millis(150), "80 running runs took {took:?}");
+        // Counted, not timed: a time limit failed on loaded CI boxes twice (193 ms against 150, run
+        // 3803; 5x for 80 runs against 8, run 3814). One read of the repo's notes serves every run.
+        let before = crate::git::NOTES_READS.with(|n| n.get());
+        let v = drain_view(&f.forge, false, running.clone()).unwrap();
+        let reads = crate::git::NOTES_READS.with(|n| n.get()) - before;
+        // The answer is the same: every run is still going, none is a runner-only one.
+        assert_eq!(v["running"].as_array().unwrap().len(), 80, "{v}");
+        assert!(v["on_runners"].as_array().unwrap().is_empty(), "{v}");
+        assert_eq!(reads, 1, "80 running runs of one repo read its notes {reads} times");
     }
 
     #[test]
