@@ -6,7 +6,7 @@
 //! through `mf serve` has no MF_ROLE and is refused.
 
 use crate::config::Role;
-use crate::git::ZERO;
+use crate::git::is_null;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::BufRead;
@@ -93,9 +93,9 @@ fn check_tag(role: Option<Role>, refname: &str, old: &str, new: &str) -> std::re
     if forge.tag_locked(&repo, name) {
         return Err(format!("{name} is a release's tag: never moved, deleted or reused"));
     }
-    if old != ZERO {
+    if !is_null(old) {
         if protected {
-            return Err(format!("{name} is a protected tag ({}): never {}", crate::policy::PATH, if new == ZERO { "deleted" } else { "moved" }));
+            return Err(format!("{name} is a protected tag ({}): never {}", crate::policy::PATH, if is_null(new) { "deleted" } else { "moved" }));
         }
         return Ok(());
     }
@@ -131,7 +131,7 @@ fn repo_name() -> Result<String> {
 fn added_objects(repo: &Path, old: &str, new: &str) -> std::result::Result<Vec<(String, Option<String>)>, String> {
     let mut c = std::process::Command::new("git");
     c.arg("--git-dir").arg(repo).args(["rev-list", "--objects"]);
-    if old == ZERO {
+    if is_null(old) {
         c.arg(new).args(["--not", "--all"]);
     } else {
         c.arg(format!("{old}..{new}"));
@@ -181,7 +181,7 @@ fn git_with_input(repo: &Path, args: &[&str], input: &str) -> std::result::Resul
 /// a large push costs one rev-list and two batch processes, however many blobs it adds.
 pub fn check_lfs(root: &crate::config::Root, repo: &Path, repo_name: &str, refname: &str, old: &str, new: &str) -> std::result::Result<(), String> {
     // LFS lives on branches; a tag only names a commit whose branch was checked when it arrived.
-    if new == ZERO || !refname.starts_with("refs/heads/") {
+    if is_null(new) || !refname.starts_with("refs/heads/") {
         return Ok(());
     }
     let cfg = crate::lfs::LfsConfig::load(root).map_err(|e| format!("{e:#}"))?;
@@ -350,7 +350,7 @@ pub fn run_post_receive() -> Result<()> {
         // A protected tag, made by push and checked by the update hook (mf-wgx.13): its builds
         // released now. Any other tag is plain git.
         if let Some(name) = refname.strip_prefix("refs/tags/") {
-            if old == ZERO && new != ZERO && crate::policy::tag_protected(&cwd, name) {
+            if is_null(old) && !is_null(new) && crate::policy::tag_protected(&cwd, name) {
                 release_pushed_tag(&root, &repo, name, new, &user, on_behalf_of.as_deref());
             }
             continue;
@@ -361,7 +361,7 @@ pub fn run_post_receive() -> Result<()> {
         // Any branch move or deletion changes the queue, whether or not it queues CI: the page's
         // copy is rebuilt next pass (mf-g5o).
         crate::forge::mark_queue_dirty(&root, &repo);
-        if new == ZERO {
+        if is_null(new) {
             continue;
         }
         if conf.ignores(refname.trim_start_matches("refs/heads/")) {
@@ -403,7 +403,31 @@ fn release_pushed_tag(root: &Path, repo: &str, name: &str, new: &str, user: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::ZERO;
     use sha2::Digest;
+
+    /// A SHA-256 repo's null id is 64 zeros: a new branch there lists from its tip (not a range
+    /// from the null id, which git refuses), and a ref that must not exist yet is created.
+    #[test]
+    fn a_sha256_repos_null_id_is_a_new_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r.git");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("--git-dir").arg(&repo).args(args).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert!(std::process::Command::new("git").args(["init", "-q", "--bare", "--object-format=sha256"]).arg(&repo).status().unwrap().success());
+        let tree = git(&["mktree"]);
+        let head = git(&["commit-tree", &tree, "-m", "a"]);
+        let null = "0".repeat(64);
+        let added = added_objects(&repo, &null, &head).unwrap();
+        assert!(added.iter().any(|(oid, _)| *oid == head));
+        crate::git::update_ref(&repo, "refs/heads/a", &head, ZERO, "t").unwrap();
+        crate::git::update_ref(&repo, "refs/heads/b", &head, &null, "t").unwrap();
+        assert!(crate::git::update_ref(&repo, "refs/heads/b", &head, &null, "t").is_err(), "an existing ref is not created again");
+        assert!(crate::git::is_null(&null) && crate::git::is_null(ZERO) && !crate::git::is_null(&head) && !crate::git::is_null(""));
+    }
 
     #[test]
     fn any_token_pushes_any_branch_but_main() {

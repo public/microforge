@@ -7,6 +7,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const ZERO: &str = "0000000000000000000000000000000000000000";
+
+/// Git's null object id in either object format (40 zeros for SHA-1, 64 for SHA-256): what a
+/// hook is given for a ref that is being created or deleted.
+pub fn is_null(oid: &str) -> bool {
+    !oid.is_empty() && oid.bytes().all(|b| b == b'0')
+}
 /// The empty tree, to diff a first commit against.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -172,8 +178,11 @@ pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool
     }
 }
 
-/// Move a ref, but only if it still has the value we checked (`ZERO` = must not exist).
+/// Move a ref, but only if it still has the value we checked (`ZERO` = must not exist). A null id
+/// goes to git as the empty string, which means "must not exist" in a SHA-1 and a SHA-256 repo
+/// alike (a SHA-256 repo refuses 40 zeros as an id).
 pub fn update_ref(repo: &Path, full_ref: &str, new: &str, old: &str, msg: &str) -> Result<()> {
+    let old = if is_null(old) { "" } else { old };
     let mut c = git(repo);
     c.args(["update-ref", "-m", msg, full_ref, new, old]);
     run(c).map(|_| ())
