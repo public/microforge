@@ -1,0 +1,81 @@
+#!/bin/bash
+# mf health watcher (Alex 2026-12-12), run every minute by mf-health.timer as the agent user.
+# Checks:
+#  - mf answers, and answers fast (the queue page's API call under 5 s);
+#  - CI moves: when some run has no box running, a new CI box has started in the last 10 minutes
+#    (box *starts*, by id: one long job kept a count-based check quiet for 40 min);
+#  - each merge queue: its batch hasn't waited for a CI slot for 15 minutes.
+# After 3 failed checks in a row it wakes the mf-oncall wicket agent once with what it saw, and once
+# more when everything passes again. State: ~/.local/state/mf-health/.
+set -u
+export MF_URL=https://home1.local:20000 MF_TOKEN_FILE=$HOME/.config/microforge/agent-token MF_CA_FILE=$HOME/.config/microforge/mf-cert.pem TMPDIR=$HOME/.cache/tmp
+REPOS=${MF_HEALTH_REPOS:-microforge wicket}
+st=$HOME/.local/state/mf-health; mkdir -p "$st"
+now=$(date +%s)
+log() { echo "$(date -u +%FT%TZ) $*" >> "$st/log"; }
+
+# The wicket call to wake the on-call agent; MF_HEALTH_SEND overrides it in tests.
+send() {
+  if [ -n "${MF_HEALTH_SEND:-}" ]; then "$MF_HEALTH_SEND" "$1"; return; fi
+  timeout 600 sg wicket-operators -c "wicket session agt_01m9p4a84c3fqr0n8vy5t93e3a $(printf '%q' "$1")" >> "$st/session.log" 2>&1
+}
+# What the checks read; MF_HEALTH_FAKE=<dir> reads canned answers in tests.
+fake=${MF_HEALTH_FAKE:-}
+drain_status() { if [ -n "$fake" ]; then cat "$fake/drain"; else timeout 15 mf -R microforge ci drain --status 2>&1; fi; }
+# The ids of the CI boxes running now, one a line.
+ci_box_ids() { if [ -n "$fake" ]; then cat "$fake/boxes"; else timeout 20 sg wicket-operators -c 'wicket top --once' 2>/dev/null | awk '/ mf-ci/{print $1}'; fi; }
+queue_text() { if [ -n "$fake" ]; then cat "$fake/queue_$1" 2>/dev/null; else timeout 20 mf -R "$1" queue 2>/dev/null; fi; }
+# Seconds one API read takes (the queue page's own call).
+page_seconds() {
+  if [ -n "$fake" ]; then cat "$fake/page"; return; fi
+  curl -s -o /dev/null -w '%{time_total}' --max-time 20 --cacert "$MF_CA_FILE" -H "Authorization: Bearer $(cat "$MF_TOKEN_FILE")" \
+    "$MF_URL/api/queue?known=1&repo=microforge" || echo 20
+}
+
+problems=()
+if ! out=$(drain_status) || ! grep -q 'run(s) still going' <<<"$out"; then
+  problems+=("mf is not answering: ${out:0:200}")
+else
+  # Fast enough.
+  secs=$(page_seconds); slow=$(awk -v s="$secs" 'BEGIN{print (s>5)?1:0}')
+  [ "$slow" = 1 ] && problems+=("mf is slow: the queue API took ${secs}s")
+
+  # CI moves: a box id not seen last check is a start.
+  going=$(grep -oE '[0-9]+ run\(s\) still going' <<<"$out" | grep -oE '^[0-9]+')
+  ids=$(ci_box_ids | sort -u); running=$(grep -c . <<<"$ids")
+  touch "$st/box_ids"
+  if [ -n "$(comm -13 "$st/box_ids" <(echo "$ids") | grep .)" ] || [ ! -f "$st/last_start" ]; then echo "$now" > "$st/last_start"; fi
+  echo "$ids" > "$st/box_ids"
+  idle=$(( (now - $(cat "$st/last_start")) / 60 ))
+  if [ "$going" -gt "$running" ] && [ "$idle" -ge 10 ]; then
+    problems+=("CI stalled: $going run(s) going, $running CI box(es) running, no new CI box started for $idle min")
+  fi
+
+  # Each merge queue's batch waiting for a CI slot.
+  for r in $REPOS; do
+    f="$st/queue_wait_$r"
+    if queue_text "$r" | grep -q 'waiting for a CI slot'; then
+      [ -f "$f" ] || echo "$now" > "$f"
+      w=$(( (now - $(cat "$f")) / 60 ))
+      [ "$w" -ge 15 ] && problems+=("$r's merge queue: its batch has waited for a CI slot for $w min")
+    else
+      rm -f "$f"
+    fi
+  done
+fi
+
+fails=$(cat "$st/fails" 2>/dev/null || echo 0)
+alerted=$(cat "$st/alerted" 2>/dev/null || echo 0)
+if [ ${#problems[@]} -gt 0 ]; then
+  problem=$(printf '%s; ' "${problems[@]}"); problem=${problem%; }
+  fails=$((fails + 1)); echo "$fails" > "$st/fails"; log "fail $fails: $problem"
+  if [ "$fails" -ge 3 ] && [ "$alerted" = 0 ]; then
+    echo 1 > "$st/alerted"; log "alert sent"
+    send "ALERT from mf-health at $(date -u +%FT%TZ): $problem (failing for $fails checks, one a minute)."
+  fi
+else
+  if [ "$alerted" = 1 ]; then
+    log "recovered"; send "recovered: mf-health checks pass again at $(date -u +%FT%TZ)."
+  fi
+  echo 0 > "$st/fails"; echo 0 > "$st/alerted"
+fi

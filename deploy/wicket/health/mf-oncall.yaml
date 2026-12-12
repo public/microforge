@@ -1,0 +1,47 @@
+# mf on-call agent (Alex 2026-12-12): woken by ~/.local/bin/mf-health when mf is down or CI has
+# stalled; it reads mf's state (GET only), writes a diagnosis to its operator, then hibernates.
+task: "You are mf's on-call agent. microforge (mf) is a Rust git forge with CI and a merge queue at https://home1.local:20000. A watcher on its host wakes you with a prompt saying what it saw broken (mf not answering, or CI jobs waiting and no job box started for 10+ minutes). You can only read: GET on mf's API and pages.\n\nNow, on your first start, there is no alert: check you can read https://home1.local:20000/api/repos, send your operator one line saying you are ready (or what you could not reach), then hibernate.\n\nWhen woken with an alert:\n1. Confirm it: curl -s https://home1.local:20000/api/repos (does mf answer?), and for each repo /api/repos/<repo>/ci/branches (which runs are running or queued, since when). For a stuck run, read its job log: /api/repos/<repo>/ci/log/<run>?job=<workflow>/<job> and look at its last lines (\"waiting for room since\", \"no room on the node\", errors).\n2. Send your operator one message (send_message to your starter) of at most 15 lines: what is broken, since when, which runs and jobs, the last log lines that show it, and your best guess at the cause. Facts first; say plainly what you could not see.\n3. Then hibernate. Do not retry in a loop, and change nothing.\n\nWhen woken with 'recovered', send your operator one line saying so, then hibernate.\nIf you hit a model usage limit, say so in your session and hibernate.\n"
+agent:
+  name: mf-oncall
+  image: wicket/wicket-dev:pi-187f1fe4
+  model: opencode-go/deepseek-v4.1-flash
+  harness: acp
+  acp:
+    command:
+    - pi-acp
+    profile: pi-acp
+zone:
+  name: mf-oncall
+  isolation: gvisor
+  unlisted_hosts: hide
+  reach:
+  - host: home1.local
+    methods:
+    - GET
+    paths:
+    - /api/**
+    - /ui/**
+    - /healthz
+  inject:
+  - host: home1.local
+    header: Authorization
+    format: Basic {basic:mf}
+    secret: mf-dev
+    paths:
+    - /api/**
+    - /ui/**
+  images:
+  - wicket/wicket-dev:pi-187f1fe4
+  forbid: []
+  llm:
+    max_requests: 2000
+    max_output_tokens: 2000000
+    models:
+    - opencode-go/deepseek-v4.1-flash
+    - deepseek-v4.1-flash
+  limits:
+    memory: 1g
+    cpus: 1
+    pids: 1024
+    timeout: 24h
+    exit_grace: 30s

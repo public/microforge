@@ -1,0 +1,6 @@
+[Unit]
+Description=mf health check: wakes the mf-oncall wicket agent when mf is down or CI stalls
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/mf-health
