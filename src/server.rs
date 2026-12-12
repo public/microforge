@@ -486,7 +486,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
             }
             // ?known=1 (the queue page): only what is known already, so it answers within a second.
-            let mut q = if query_param(query, "known").is_some_and(|v| v == "1") { forge.queue_known(only.as_deref())? } else { forge.queue(only.as_deref())? };
+            // Otherwise the warm copy unless a write changed the repo (mf-jvr): never a rebuild per poll.
+            let mut q = if query_param(query, "known").is_some_and(|v| v == "1") { forge.queue_known(only.as_deref())? } else { forge.queue_fresh(only.as_deref())? };
             if let Value::Array(items) = &mut q {
                 items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_use(r)));
             }

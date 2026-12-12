@@ -950,8 +950,43 @@ impl Forge {
         head.as_deref() == Some(sha) && !on_main
     }
 
+    /// The whole queue, built now (the tests' view; the API reads `queue_fresh`).
+    #[cfg(test)]
     pub fn queue(&self, only: Option<&str>) -> Result<Value> {
         self.queue_with(only, false, 8)
+    }
+
+    /// The queue for an API caller (`mf queue`, agents, a reviewer on every wake): each repo's warm
+    /// copy while it is under 30 s old and no write has marked the repo since, else built now and
+    /// kept as the copy (mf-jvr). Building every branch's state on every request took 9-12 s for
+    /// wicket and made mf home1's biggest CPU user (2026-12-12); answers stay as current as before.
+    pub fn queue_fresh(&self, only: Option<&str>) -> Result<Value> {
+        let repos = match only {
+            Some(r) => {
+                self.repo(r)?;
+                vec![r.to_string()]
+            }
+            None => self.repo_list()?,
+        };
+        let mut items = vec![];
+        for name in repos {
+            let path = self.root.repo_path(&name).map_err(|e| Error::BadRequest(e.to_string()))?;
+            let dirty = queue_dirty_marker(&self.root.dir, &name).exists();
+            let warm = queue_cached(&path).filter(|c| !dirty && (chrono::Utc::now() - c.built).num_seconds() < 30);
+            let built = match warm {
+                Some(c) => c.items,
+                None => {
+                    // Taken before the build, as the warmer does: a write during it marks it again.
+                    let _ = take_queue_dirty(&self.root.dir, &name);
+                    let started = chrono::Utc::now();
+                    let v = self.queue_with(Some(&name), false, 8)?.as_array().cloned().unwrap_or_default();
+                    queue_cache_put(&path, v.clone(), started, chrono::Utc::now());
+                    v
+                }
+            };
+            items.extend(built);
+        }
+        Ok(json!(items))
     }
 
     /// Builds a repo's whole queue answer in the background, replacing the copy the page serves
@@ -1822,6 +1857,23 @@ fn gate_reasons(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_api_queue_read_serves_the_warm_copy_until_a_write_marks_the_repo() {
+        // mf-jvr: `mf queue` and agents polling it rebuilt every branch's state per request (9-12 s
+        // for wicket, mf home1's biggest CPU user, 2026-12-12). Now a read is the copy while it is
+        // fresh and no write marked the repo since; a write's mark makes the next read rebuild.
+        let f = crate::testfx::fx();
+        f.commit("agent/a", Some("main"), "a");
+        let has = |q: serde_json::Value, r: &str| q.as_array().unwrap().iter().any(|b| b["ref"] == r);
+        assert!(has(f.forge.queue_fresh(Some("r")).unwrap(), "refs/heads/agent/a"), "the first read builds");
+        // A branch made behind mf's back (no write path, so no mark): the copy is served, unchanged.
+        f.commit("agent/b", Some("main"), "b");
+        assert!(!has(f.forge.queue_fresh(Some("r")).unwrap(), "refs/heads/agent/b"), "a fresh, unmarked copy is served, not rebuilt");
+        // A write path marks it: the next read rebuilds and sees the branch.
+        mark_queue_dirty(&f.forge.root.dir, "r");
+        assert!(has(f.forge.queue_fresh(Some("r")).unwrap(), "refs/heads/agent/b"), "a marked repo is rebuilt on read");
+    }
+
     #[test]
     fn the_queue_page_answers_from_a_copy_built_in_the_background_without_touching_git() {
         // mf-g5o: after the warmer has built a repo's answer, a known-only read is a copy: no git
