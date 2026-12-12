@@ -455,25 +455,42 @@ thread_local! {
     static HOLDS_PERMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Waits `d` for room for a job's box (mf-c4s) without holding a job permit meanwhile: another job
-/// can run in its slot, and this one takes a permit back before it asks again. All 8 permits
-/// held by jobs waiting for room for wicket's big test boxes once kept every small job out.
-pub fn wait_for_room(d: Duration) {
+/// Runs `f` without this thread's job permit, if it holds one, and takes a permit back after
+/// (mf-d9x): for a job that waits on something only another job can finish. A job that held its
+/// permit while waiting could leave every permit held by waiters, and the jobs they wait for could
+/// never take one back: CI stopped for hours twice on 2026-12-11, jobs waiting on a shared fetch
+/// box (mf-3i7) holding all 8 while the fetch box and the head of the room queue waited for one.
+pub fn without_permit<T>(f: impl FnOnce() -> T) -> T {
     if !HOLDS_PERMIT.get() {
-        std::thread::sleep(d);
-        return;
+        return f();
+    }
+    /// Takes the permit back however `f` ends, so the job's own guard gives back exactly one.
+    struct Retake(&'static Permits);
+    impl Drop for Retake {
+        fn drop(&mut self) {
+            let mut f = self.0.free.lock().unwrap();
+            while *f == 0 {
+                f = self.0.freed.wait(f).unwrap();
+            }
+            *f -= 1;
+            HOLDS_PERMIT.set(true);
+        }
     }
     let p = permits();
     {
         *p.free.lock().unwrap() += 1;
         p.freed.notify_one();
     }
-    std::thread::sleep(d);
-    let mut f = p.free.lock().unwrap();
-    while *f == 0 {
-        f = p.freed.wait(f).unwrap();
-    }
-    *f -= 1;
+    HOLDS_PERMIT.set(false);
+    let _retake = Retake(p);
+    f()
+}
+
+/// Waits `d` for room for a job's box (mf-c4s) without holding a job permit meanwhile: another job
+/// can run in its slot, and this one takes a permit back before it asks again. All 8 permits
+/// held by jobs waiting for room for wicket's big test boxes once kept every small job out.
+pub fn wait_for_room(d: Duration) {
+    without_permit(|| std::thread::sleep(d));
 }
 
 static PERMITS: OnceLock<Permits> = OnceLock::new();
@@ -2963,13 +2980,14 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
         Claim::Wait(shared) => {
             #[cfg(test)]
             shared.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let end = {
+            // Without its job permit (mf-d9x): the job running the fetch box may need one back.
+            let end = without_permit(|| {
                 let mut e = shared.end.lock().unwrap();
                 while e.is_none() {
                     e = shared.done.wait(e).unwrap();
                 }
                 e.clone().unwrap()
-            };
+            });
             match &end.kept {
                 Some(tar) => {
                     // Under the fetch lock, as the prune takes it: the archive it was told of is
@@ -4167,6 +4185,47 @@ mod tests {
         assert!(first.is_file(), "the job's own link to the archive stays");
         let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&first).output().unwrap().stdout).unwrap();
         assert!(listed.contains(".npm-cache/_cacache/lit"), "{listed}");
+    }
+
+    /// mf-d9x: a job waiting on another job's work (a shared fetch box) gives its permit back
+    /// meanwhile, so the job it waits for can take one. Held, the last permit stayed with the
+    /// waiter and the other job never went on: with all 8 held that way, CI stopped for hours.
+    #[test]
+    fn a_job_waiting_on_another_gives_its_permit_back() {
+        use std::sync::mpsc;
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let g = gate.clone();
+        let waiter = std::thread::spawn(move || {
+            let _permit = test_permit();
+            without_permit(|| {
+                waiting_tx.send(()).unwrap();
+                let (m, c) = &*g;
+                let mut done = m.lock().unwrap();
+                while !*done {
+                    done = c.wait(done).unwrap();
+                }
+            });
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(10)).expect("the waiter took a permit and began waiting");
+        // The job it waits for needs a permit (the test pool's only one) to go on and finish.
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let g = gate.clone();
+        std::thread::spawn(move || {
+            let _permit = test_permit();
+            ran_tx.send(()).unwrap();
+            let (m, c) = &*g;
+            *m.lock().unwrap() = true;
+            c.notify_all();
+        });
+        let ran = ran_rx.recv_timeout(Duration::from_secs(10));
+        if ran.is_err() {
+            let (m, c) = &*gate;
+            *m.lock().unwrap() = true;
+            c.notify_all();
+        }
+        ran.expect("deadlock: the waiter kept the only permit, so the job it waits for never ran");
+        waiter.join().unwrap();
     }
 
     #[test]
