@@ -25,6 +25,21 @@ drain_status() { if [ -n "$fake" ]; then cat "$fake/drain"; else timeout 15 mf -
 # The ids of the CI boxes running now, one a line.
 ci_box_ids() { if [ -n "$fake" ]; then cat "$fake/boxes"; else timeout 20 sg wicket-operators -c 'wicket top --once' 2>/dev/null | awk '/ mf-ci/{print $1}'; fi; }
 queue_text() { if [ -n "$fake" ]; then cat "$fake/queue_$1" 2>/dev/null; else timeout 20 mf -R "$1" queue 2>/dev/null; fi; }
+# How many of a repo's runs errored at box start in the last 15 minutes (wicket refused or failed to
+# start the job's box): CI that fails at once looks busy to the stall check (2026-12-13: every job
+# with three recorded means was refused for two hours, unseen).
+box_errors() {
+  if [ -n "$fake" ]; then cat "$fake/box_errors_$1" 2>/dev/null || echo 0; return; fi
+  local since; since=$(date -u -d '-15 min' +%FT%TZ)
+  curl -s --max-time 15 --cacert "$MF_CA_FILE" -H "Authorization: Bearer $(cat "$MF_TOKEN_FILE")" "$MF_URL/api/repos/$1/ci/branches" 2>/dev/null \
+    | python3 -c 'import json,sys
+since=sys.argv[1]
+try: d=json.load(sys.stdin)
+except Exception: d=[]
+for b in d if isinstance(d,list) else []:
+    if b.get("status")=="error" and (b.get("started") or "")>=since: print(b["ref"][11:])' "$since" \
+    | head -10 | while read -r b; do timeout 15 mf -R "$1" ci status "$b" 2>/dev/null | grep -q "starting the job's box" && echo x; done | grep -c x
+}
 # Seconds one API read takes (the queue page's own call).
 page_seconds() {
   if [ -n "$fake" ]; then cat "$fake/page"; return; fi
@@ -50,6 +65,12 @@ else
   if [ "$going" -gt "$running" ] && [ "$idle" -ge 10 ]; then
     problems+=("CI stalled: $going run(s) going, $running CI box(es) running, no new CI box started for $idle min")
   fi
+
+  # CI failing at once: runs errored at box start.
+  for r in $REPOS; do
+    n=$(box_errors "$r"); n=${n:-0}
+    [ "$n" -ge 3 ] && problems+=("$r: $n CI run(s) errored at box start in the last 15 min (wicket refused or failed to start the job's box)")
+  done
 
   # Each merge queue's batch waiting for a CI slot.
   for r in $REPOS; do

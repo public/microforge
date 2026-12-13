@@ -11,7 +11,7 @@ st=$T/home/.local/state/mf-health
 sent() { cat "$T/sent" 2>/dev/null | wc -l; }
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected $3, got $2"; fail=1; fi; }
 age() { echo $(( $(date +%s) - $1 * 60 )) > "$2"; }
-reset() { rm -rf "$st" "$T/sent"; echo "not draining; 5 run(s) still going" > $F/drain; printf 'a\nb\n' > $F/boxes; echo 0.4 > $F/page; : > $F/queue_microforge; : > $F/queue_wicket; }
+reset() { rm -rf "$st" "$T/sent"; echo "not draining; 5 run(s) still going" > $F/drain; printf 'a\nb\n' > $F/boxes; echo 0.4 > $F/page; : > $F/queue_microforge; : > $F/queue_wicket; echo 0 > $F/box_errors_microforge; echo 0 > $F/box_errors_wicket; }
 
 # 1. Busy but moving: fewer boxes than runs, but new boxes keep starting.
 reset; for i in 1 2 3 4; do printf "a\nb$i\n" > $F/boxes; run; done
@@ -34,6 +34,12 @@ for i in 1 2 3 4; do printf "a\nq$i\n" > $F/boxes; run; done; check "a queue bat
 age 16 $st/queue_wait_microforge; run; run; run
 check "a queue batch waiting 15+ min for a slot alerts" "$(sent)" 1
 grep -q "microforge's merge queue" "$T/sent" && echo "ok   the alert names the repo" || { echo "FAIL alert text: $(cat $T/sent)"; fail=1; }
+# 7. 2026-12-13 18:00-19:36: every job with three recorded means refused at box start, boxes busy.
+reset; echo 2 > $F/box_errors_microforge; for i in 1 2 3; do printf "a\nr$i\n" > $F/boxes; run; done
+check "two box-start errors stay quiet" "$(sent)" 0
+reset; echo 4 > $F/box_errors_microforge; for i in 1 2 3; do printf "a\nr$i\n" > $F/boxes; run; done
+check "runs failing at box start alert" "$(sent)" 1
+grep -q "errored at box start" "$T/sent" && echo "ok   the alert says so" || { echo "FAIL alert text: $(cat $T/sent)"; fail=1; }
 # 6. mf down, and mf slow.
 reset; echo "Connection refused" > $F/drain; run; run; run
 check "mf not answering alerts" "$(sent)" 1
