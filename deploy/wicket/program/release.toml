@@ -1,0 +1,7 @@
+# CI-signed releases (mf-22u), read by mf beside mf.toml (Alex, 2026-12-12: its own file, the one
+# .mf/policy.toml keeps human-only). A job on main with `publish: sign:` has its files signed with
+# this key (the vault secret mf.yaml mounts) in wicket's release format; wicket trusts its public
+# half, key id f61351c279efc4b6, as a CI key for environment mf-ci and repo wicket.
+[release]
+key_file = "/run/secrets/mf-release-key"
+environment = "mf-ci"

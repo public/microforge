@@ -156,12 +156,8 @@ timeout_s = 7200
 PATH = "/home/ci/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 HOME = "/home/ci"
 
-# CI-signed releases (mf-22u): a job on main with `publish: sign:` has its files signed with this
-# key (the vault secret mf.yaml mounts) in wicket's release format; wicket trusts its public half,
-# key id f61351c279efc4b6, as a CI key for environment mf-ci and repo wicket.
-[release]
-key_file = "/run/secrets/mf-release-key"
-environment = "mf-ci"
+# CI-signed releases (mf-22u): [release] is in release.toml beside this file, the one file the
+# merge policy keeps human-only (Alex, 2026-12-12), so the rest of this file merges on green CI.
 
 # Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day, plus the package files
 # the store lacks; the newest 14 tarballs kept there. The key is the vault secret mf.yaml mounts

@@ -9,8 +9,11 @@
 //! with the Ed25519 signature over `wicket-ci-release-v1\0` ++ the claims bytes,
 //! the claims saying which repo, commit, workflow and run built the file.
 //!
-//! `[release]` in mf.toml names the key (a PKCS#8 PEM file, e.g. a wicket vault
-//! secret mounted into mf's box) and the environment the claims name.
+//! `[release]` names the key (a PKCS#8 PEM file, e.g. a wicket vault secret mounted into mf's box)
+//! and the environment the claims name. It lives in `release.toml` beside mf.toml (Alex,
+//! 2026-12-12), so a repo's merge policy can make that one small file human-only and leave the rest
+//! of mf.toml to merge on green CI. A `[release]` in mf.toml itself is still read, for older
+//! installations; both at once is refused.
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -22,7 +25,10 @@ use std::path::{Path, PathBuf};
 /// What the signature is over, before the claims (wicket's CI_DOMAIN).
 pub const DOMAIN: &[u8] = b"wicket-ci-release-v1\0";
 
-/// `[release]` in mf.toml. Every field is required.
+/// The file beside mf.toml that holds `[release]`.
+pub const FILE: &str = "release.toml";
+
+/// `[release]` in release.toml (or, for older installations, in mf.toml). Every field is required.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseConfig {
@@ -34,16 +40,29 @@ pub struct ReleaseConfig {
 
 impl ReleaseConfig {
     pub fn load(root: &crate::config::Root) -> Result<Option<ReleaseConfig>> {
-        match crate::config::optional_section(&root.config, "release")? {
-            None => Ok(None),
-            Some(v) => {
-                let c: ReleaseConfig = v.try_into().with_context(|| format!("{}: [release]", root.config.display()))?;
-                if c.environment.is_empty() {
-                    bail!("{}: [release] environment is empty", root.config.display());
-                }
-                Ok(Some(c))
+        let in_config = crate::config::optional_section(&root.config, "release")?;
+        let file = root.config.with_file_name(FILE);
+        let in_file = if file.exists() {
+            let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+            let mut doc: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", file.display()))?;
+            if let Some(k) = doc.keys().find(|k| *k != "release") {
+                bail!("{}: unknown table [{k}] (only [release])", file.display());
             }
+            Some((doc.remove("release").with_context(|| format!("{}: no [release]", file.display()))?, file))
+        } else {
+            None
+        };
+        let (v, from) = match (in_config, in_file) {
+            (None, None) => return Ok(None),
+            (Some(_), Some((_, f))) => bail!("[release] is in both {} and {}: keep it in {} only", root.config.display(), f.display(), FILE),
+            (Some(v), None) => (v, root.config.clone()),
+            (None, Some((v, f))) => (v, f),
+        };
+        let c: ReleaseConfig = v.try_into().with_context(|| format!("{}: [release]", from.display()))?;
+        if c.environment.is_empty() {
+            bail!("{}: [release] environment is empty", from.display());
         }
+        Ok(Some(c))
     }
 }
 
@@ -208,5 +227,36 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         keygen(&d.path().join("k.pem")).unwrap();
         assert!(keygen(&d.path().join("k.pem")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    fn root(dir: &Path, config: &str) -> crate::config::Root {
+        std::fs::write(dir.join("mf.toml"), config).unwrap();
+        let mut r = crate::config::Root::new(dir);
+        r.config = dir.join("mf.toml");
+        r
+    }
+
+    /// Alex, 2026-12-12: [release] lives in release.toml beside mf.toml, the one file a merge policy
+    /// keeps human-only; mf.toml's own [release] still works, and both at once is refused.
+    #[test]
+    fn release_is_read_from_release_toml_beside_mf_toml() {
+        let d = tempfile::tempdir().unwrap();
+        let r = root(d.path(), "");
+        assert!(ReleaseConfig::load(&r).unwrap().is_none());
+        std::fs::write(d.path().join(FILE), "[release]\nkey_file = \"/k\"\nenvironment = \"mf-ci\"\n").unwrap();
+        let c = ReleaseConfig::load(&r).unwrap().unwrap();
+        assert_eq!((c.key_file, c.environment), (PathBuf::from("/k"), "mf-ci".to_string()));
+        let both = root(d.path(), "[release]\nkey_file = \"/k\"\nenvironment = \"mf-ci\"\n");
+        assert!(format!("{:#}", ReleaseConfig::load(&both).unwrap_err()).contains("in both"));
+        std::fs::remove_file(d.path().join(FILE)).unwrap();
+        assert_eq!(ReleaseConfig::load(&both).unwrap().unwrap().environment, "mf-ci", "mf.toml's own [release] still works");
+        std::fs::write(d.path().join(FILE), "[release]\nkey_file = \"/k\"\nenvironment = \"mf-ci\"\n[ci]\n").unwrap();
+        let r = root(d.path(), "");
+        assert!(format!("{:#}", ReleaseConfig::load(&r).unwrap_err()).contains("only [release]"));
     }
 }

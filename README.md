@@ -316,7 +316,7 @@ git config --global credential.https://home1.local:20000.helper \
   running `true`, `only: [node]`) tests it, taking it back into CI when one passes. `mf ci drain
   --json` and the queue page name the suspect nodes.
 - **Signed releases (mf-22u).** A job may say what it publishes, and mf signs it with a CI
-  release key no job holds (`[release]` in mf.toml; `mf release keygen` makes one):
+  release key no job holds (`[release]` in `release.toml` beside mf.toml, or in mf.toml; `mf release keygen` makes one):
 
   ```yaml
   jobs:

@@ -157,7 +157,8 @@ works once mf serves with that config, as it did before the restore.
 - **mf on wicket (home1's forge):** follow `deploy/wicket/README.md` in the restored `microforge`
   repository ("Its data"): restore into the program's kept volume (`/volumes/mf`) before its first
   serving run, in a one-off box with the volume or on the node's volume path, then `wicket run`
-  `deploy/wicket/mf.yaml`. The config is `deploy/wicket/program/mf.toml` from that repository. Its
+  `deploy/wicket/mf.yaml`. The config is `deploy/wicket/program/mf.toml` from that repository, with `release.toml`
+  (`[release]`, the signing key's path) beside it. Its
   secrets (`/run/secrets/...`) come from wicket's vault.
 - **mf on a host:** point `mf serve --root <the restored root>` at a config copied from that file,
   with its paths changed to the host's.

@@ -940,6 +940,8 @@ fn run(cli: Cli) -> Result<i32> {
             maintenance::MaintenanceConfig::load(&root)?;
             retention::RetentionConfig::load(&root)?;
             passkeys::WebConfig::load(&root)?;
+            // [release], in release.toml beside it or in it (both is refused).
+            release::ReleaseConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
         Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, read_only, push, no_merge, root: None, .. } } => {

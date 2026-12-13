@@ -4,7 +4,7 @@
 //! Everything else merges on green CI as before.
 //!
 //! ```toml
-//! human_only = [".mf/workflows/**", "deploy/wicket/program/mf.toml"]
+//! human_only = [".mf/workflows/**", "deploy/wicket/program/release.toml"]
 //! ```
 //!
 //! The policy file is always human-only itself, so a branch can't loosen the rule it merges under.
