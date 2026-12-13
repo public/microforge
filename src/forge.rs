@@ -1197,6 +1197,9 @@ impl Forge {
             };
             let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci);
             let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
+            // With reviewers, a green branch waits for an approve on its head (mf-5k5): being
+            // green and clean no longer means ready to merge, as the reviewer is the gate.
+            let needs_review = !conf.reviewers.is_empty();
             // Merged branches drop out in one git process; the rest's notes are read in a batch,
             // and what each head is against main is worked out once per (main, head).
             let branches = match &main {
@@ -1296,8 +1299,9 @@ impl Forge {
                         Some("queued") | Some("running") => ("ci", "CI has not finished"),
                         Some("fail") | Some("error") => ("agent", "fix CI"),
                         // Reviews hold nothing (mf-8n4), but a request for changes is still news.
-                        _ if verdict.as_deref() == Some("changes") => ("agent", "address requested changes"),
+                        _ if verdict.as_deref() == Some("changes") => ("agent", if needs_review { "changes requested" } else { "address requested changes" }),
                         _ if pending => ("pending", "working out where it stands against main"),
+                        _ if reasons.is_empty() && needs_review && !approved(&reviews, &sha) => ("review", "green, needs review"),
                         _ if reasons.is_empty() => ("merge", "green: ready to merge"),
                         _ => ("agent", "rebase onto main"),
                     };
@@ -2211,6 +2215,35 @@ mod tests {
         let r = row(&f, "agent/req");
         assert_ne!(r["waiting_on"], "review", "{r}");
         assert!(r["requested_at"].is_null(), "{r}");
+    }
+
+    #[test]
+    fn a_green_branch_with_reviewers_needs_an_approve_on_its_head() {
+        // mf-5k5: with reviewers, green and clean is not "ready to merge": someone must approve
+        // the head. A request says when it was asked for, a request for changes is the author's,
+        // and only an approve makes it ready.
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"mf-reviewer\"]\n");
+        let sha = f.commit("agent/rv", Some("main"), "rv");
+        f.note_on(&sha, "refs/heads/agent/rv", "pass", 1, "2026-12-13T20:00:00Z");
+        let b = row(&f, "agent/rv");
+        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("review"), Some("green, needs review")), "{b}");
+        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        assert!(text.contains("Needs your review:") && text.contains("green, needs review"), "the text queue says it too: {text}");
+        f.forge.request_review(&f.owner, "r", "agent/rv", None, None).unwrap();
+        let b = row(&f, "agent/rv");
+        assert!(b["why"].as_str().is_some_and(|w| w.starts_with("review requested ")), "{b}");
+        f.forge.review(&f.owner, "r", "agent/rv", "changes", Some("1. no".to_string())).unwrap();
+        let b = row(&f, "agent/rv");
+        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("agent"), Some("changes requested")), "{b}");
+        f.forge.review(&f.owner, "r", "agent/rv", "approve", None).unwrap();
+        let b = row(&f, "agent/rv");
+        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("merge"), Some("green: ready to merge")), "approved on its head: {b}");
+        // The approve is of that head, not of the branch: a new head needs a new one.
+        let next = f.commit("agent/rv", None, "rv again");
+        f.note_on(&next, "refs/heads/agent/rv", "pass", 2, "2026-12-13T20:10:00Z");
+        let b = row(&f, "agent/rv");
+        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("review"), Some("green, needs review")), "a new head without an approve: {b}");
     }
 
     #[test]
