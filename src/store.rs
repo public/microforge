@@ -60,6 +60,8 @@ pub fn open(root: &Path) -> Result<Connection> {
          -- How long each passed run waited and then ran, apart (Alex, 2026-12-06): the queue page's
          -- estimates, from the repo's recent runs. main's runs (main = 1) are kept apart.
          CREATE TABLE IF NOT EXISTS run_times (repo TEXT NOT NULL, main INTEGER NOT NULL, wait_s INTEGER NOT NULL, run_s INTEGER NOT NULL, at INTEGER NOT NULL);
+         -- Each job box's mean memory, MiB (mf-a0a): what the next box of the job reserves.
+         CREATE TABLE IF NOT EXISTS job_memory (repo TEXT NOT NULL, job TEXT NOT NULL, mean_mb INTEGER NOT NULL, at INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS spool (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             repo         TEXT NOT NULL,
@@ -345,6 +347,28 @@ pub fn snapshot(root: &Path, out: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::{NewToken, Root};
+
+    #[test]
+    fn a_jobs_reserve_is_its_recent_mean_with_a_margin_once_it_has_three() {
+        // mf-a0a: wicket's tests job peaked 4.1-5.3 GB while reserving 7.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        assert_eq!(job_memory_reserve(&c, "w", "tests/tests").unwrap(), None);
+        for (i, mb) in [3000u64, 3400, 3200].iter().enumerate() {
+            job_memory_add(&c, "w", "tests/tests", *mb, i as i64).unwrap();
+        }
+        // mean 3200, a quarter more 4000, up to 256s: 4096.
+        assert_eq!(job_memory_reserve(&c, "w", "tests/tests").unwrap(), Some(4096));
+        assert_eq!(job_memory_reserve(&c, "w", "ci/checks").unwrap(), None, "per job");
+        for i in 0..3 {
+            job_memory_add(&c, "w", "tiny", 10, i).unwrap();
+        }
+        assert_eq!(job_memory_reserve(&c, "w", "tiny").unwrap(), Some(512), "at least 512 MiB");
+        for i in 3..30 {
+            job_memory_add(&c, "w", "tests/tests", 3200, i).unwrap();
+        }
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM job_memory WHERE job = 'tests/tests'", [], |r| r.get::<_, i64>(0)).unwrap(), 20, "the newest 20 kept");
+    }
 
     #[test]
     fn a_commit_moved_first_is_claimed_next_then_the_rest_oldest_first() {
@@ -857,6 +881,29 @@ pub fn run_time_add(c: &Connection, repo: &str, kind: i64, wait_s: u64, run_s: u
         rusqlite::params![repo, kind],
     )?;
     Ok(())
+}
+
+/// A job box's mean memory in MiB (mf-a0a). Only a job's newest 20 are kept.
+pub fn job_memory_add(c: &Connection, repo: &str, job: &str, mean_mb: u64, at: i64) -> Result<()> {
+    c.execute("INSERT INTO job_memory (repo, job, mean_mb, at) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![repo, job, mean_mb as i64, at])?;
+    c.execute(
+        "DELETE FROM job_memory WHERE repo = ?1 AND job = ?2 AND rowid NOT IN (SELECT rowid FROM job_memory WHERE repo = ?1 AND job = ?2 ORDER BY at DESC LIMIT 20)",
+        rusqlite::params![repo, job],
+    )?;
+    Ok(())
+}
+
+/// What a job's next box reserves, MiB (mf-a0a, Alex 2026-12-13: "reserve mean, limit to worst
+/// case"): the mean of its newest 5 means, a quarter more, rounded up to 256 MiB, at least 512; None
+/// until it has 3, so a new job reserves its whole limit as before.
+pub fn job_memory_reserve(c: &Connection, repo: &str, job: &str) -> Result<Option<u64>> {
+    let mut st = c.prepare("SELECT mean_mb FROM job_memory WHERE repo = ?1 AND job = ?2 ORDER BY at DESC LIMIT 5")?;
+    let v: Vec<u64> = st.query_map(rusqlite::params![repo, job], |r| Ok(r.get::<_, i64>(0)? as u64))?.collect::<rusqlite::Result<_>>()?;
+    if v.len() < 3 {
+        return Ok(None);
+    }
+    let mean = v.iter().sum::<u64>() / v.len() as u64;
+    Ok(Some((mean * 5 / 4).div_ceil(256).max(2) * 256))
 }
 
 /// A branch's own run, as pushed.

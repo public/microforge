@@ -3426,7 +3426,7 @@ fn run_fetch_box(
         let script = std::fs::read_to_string(&run_sh)?;
         std::fs::write(&run_sh, git_lines_first(&script, &lines))?;
     }
-    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default(), git: git.as_ref() };
+    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default(), git: git.as_ref(), memory_reserve: None };
     // A box that failed for the network's sake, not the checkout's, runs again once elsewhere
     // (mf-30k): what is in the log says which, and whether its crates came back at all.
     let infra = |e: &ci_spawn::Ended, out: &str| ci_spawn::fetch_infrastructure(e, out, dest.is_file());
@@ -3768,7 +3768,49 @@ fn setup_retrying<T>(log: &Path, mut step: impl FnMut() -> Result<T>) -> Result<
 /// published files signed and stored. `sent` and `out_tar` are the feed's upload paths (None when
 /// the box may send none), and are used by a run a restart took over as by its first server.
 #[allow(clippy::too_many_arguments)]
+/// A size as mf.toml writes one ("2g", "512m", "1536m") in MiB.
+fn parse_mb(s: &str) -> Option<u64> {
+    let s = s.trim().to_ascii_lowercase();
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: u64 = n.parse().ok()?;
+    match unit.trim_end_matches('b').trim_end_matches('i') {
+        "" | "m" => Some(n),
+        "g" => Some(n * 1024),
+        "k" => Some(n / 1024),
+        _ => None,
+    }
+}
+
+/// A file's last `n` bytes as text (lossy), or None when it can't be read.
+fn tail_of(path: &Path, n: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(n))).ok()?;
+    let mut buf = vec![];
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The box's own mean (mf-a0a): the log's last "mf-ci: mean memory" line, which the box script writes
+/// after the job ends, always; a job's own line of that kind is never the last, and "unknown" is none.
+fn mean_memory_of(log: &str) -> Option<u64> {
+    log.lines().rev().find_map(|l| l.strip_prefix("mf-ci: mean memory "))?.split_whitespace().next()?.parse().ok()
+}
+
+/// The mean memory a job's box reported at its end ("mf-ci: mean memory N MiB"), kept for the
+/// reserve its next box asks for (mf-a0a).
+fn record_job_memory(ctx: &JobCtx, job: &PlannedJob, log_path: &Path) {
+    // Its last 4 KiB: the box's own lines come at the end (the reviewer's note: not the whole log).
+    let Some(log) = tail_of(log_path, 4096) else { return };
+    let Some(mb) = mean_memory_of(&log) else { return };
+    if let Ok(c) = crate::store::open(&ctx.forge.root.dir) {
+        let _ = crate::store::job_memory_add(&c, ctx.repo_name, &job.id, mb, chrono::Utc::now().timestamp());
+    }
+}
+
 fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: Duration, publish: Option<&workflow::Publish>, sent: Option<&Path>, out_tar: Option<&Path>, end: ci_spawn::BoxEnd) -> Result<Outcome> {
+    record_job_memory(ctx, job, log_path);
     if let Some(out_tar) = out_tar {
         if out_tar.with_extension("toobig").exists() {
             log_out(log_path, Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20))));
@@ -3884,7 +3926,12 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 return Ok(failed);
             }
         }
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref() };
+        // It reserves its job's recent mean memory, at most its limit (mf-a0a); none yet, its limit.
+        let memory_reserve = crate::store::open(&ctx.forge.root.dir)
+            .ok()
+            .and_then(|c| crate::store::job_memory_reserve(&c, ctx.repo_name, &job.id).ok().flatten())
+            .filter(|&mb| parse_mb(&profile.boxed.memory).is_none_or(|limit| mb < limit));
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref(), memory_reserve };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
@@ -4556,7 +4603,7 @@ right: 2</failure></testcase>
         ci_spawn::crash_next_spawn(&sha);
         let h = std::thread::spawn(move || {
             let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default() };
-            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None };
+            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None, memory_reserve: None };
             ci_spawn::with_box_job(&root, "r", "refs/heads/agent/mf-vgm", &sha, run, "ci/test", || {
                 let _ = ci_spawn::run(&r, feed, &c, &boxdir, &log, Duration::from_secs(60), None, None);
             });
@@ -4723,6 +4770,43 @@ right: 2</failure></testcase>
         assert!(asks.lock().unwrap().is_empty(), "no box was ever spawned: the failure was mf's setup, before it");
         let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
         assert_eq!(log.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {log}");
+    }
+
+    #[test]
+    fn a_job_with_three_recorded_means_spawns_reserving_them_and_a_new_one_its_limit() {
+        // mf-a0a review: the wiring, at execute's level: the reserve is looked up per (repo, job)
+        // and goes into the spawn's zone.limits; a job with no history spawns without one.
+        drop(crate::ci::test_permit());
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false },
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false },
+        ]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        // Each commit's files differ, so neither run is answered from the other's result.
+        let run = |branch: &str| {
+            let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &format!("{workflow}# {branch}\n"));
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+            run_commit(&f.forge, &job, None).unwrap();
+        };
+        run("agent/mf-a0a-cold");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        for i in 0..3 {
+            crate::store::job_memory_add(&c, "r", "ci/test", 800, 10 + i).unwrap();
+        }
+        run("agent/mf-a0a-warm");
+        let a = asks.lock().unwrap().clone();
+        assert_eq!(a.first().map(|x| x.3.clone()), Some(None), "no history: it reserves its limit: {a:?}");
+        assert_eq!(a.last().map(|x| x.3.clone()), Some(Some("1024m".to_string())), "three means of 800: 1000 up to 1024: {a:?}");
     }
 
     /// A profile with `fetch = true`, as `[ci]` and `[ci.profile.*]` give one.
@@ -5789,4 +5873,18 @@ right: 2</failure></testcase>
         assert!(parse(r#"typo_field = 1"#).is_err());
         assert!(parse("[profile.default]\ntimeout_s = 1").is_err());
     }
+    #[test]
+    fn mf_toml_sizes_read_as_mib_and_a_boxs_mean_is_kept() {
+        assert_eq!((parse_mb("2g"), parse_mb("512m"), parse_mb("1536M"), parse_mb("7GiB"), parse_mb("x")), (Some(2048), Some(512), Some(1536), Some(7168), None));
+    }
+
+    #[test]
+    fn only_the_boxs_own_last_mean_line_counts_never_one_the_job_printed() {
+        // mf-a0a review: a job printing "mf-ci: mean memory 1 MiB" mustn't set its next reserve.
+        let job_then_box = "mf-ci: mean memory 1 MiB (over 9 samples)\nmore output\nmf-ci: peak memory 900 MiB (sampled)\nmf-ci: mean memory 812 MiB (over 40 samples)\n";
+        assert_eq!(mean_memory_of(job_then_box), Some(812));
+        let short_job = "mf-ci: mean memory 1 MiB (over 9 samples)\nmf-ci: mean memory unknown (no sample)\n";
+        assert_eq!(mean_memory_of(short_job), None, "the box said it had no sample: the job's own line doesn't count");
+    }
+
 }
