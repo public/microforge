@@ -116,9 +116,27 @@ pre.snippet { margin: var(--ma-h) 0; padding: var(--ma-h) var(--ma-r3); }
 .fhead code { font: 600 .8125rem / var(--ma-lh) var(--ma-mono); overflow-wrap: anywhere; }
 .fhead code.dim { font-weight: 400; }
 .hunk { margin-top: var(--ma-h); font: 400 .764rem / var(--ma-lh) var(--ma-mono); color: var(--ma-fg-2); overflow-wrap: anywhere; }
-.dl { display: grid; grid-template-columns: var(--ma-r5) var(--ma-r5) minmax(0, 1fr); column-gap: var(--ma-r2); font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
+.dl { display: grid; grid-template-columns: var(--ma-r5) var(--ma-r5) minmax(0, 1fr) auto; column-gap: var(--ma-r2); font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
 .dl .lo, .dl .ln { align-self: start; text-align: right; color: var(--ma-fg-2); font-variant-numeric: tabular-nums; }
+.dl .lo a, .dl .ln a { color: inherit; text-decoration: none; }
 .dl .tx { white-space: pre-wrap; overflow-wrap: anywhere; }
+.fhead .fpath { color: inherit; text-decoration: none; }
+.dl:target, .file .fhead:target { background: color-mix(in srgb, var(--ma-b) 16%, transparent); }
+
+/* The review page's mono is ma's machine voice at the line's size, never a smaller ad-hoc code
+   size (mf-mn8). A line's comment control is visible, quiet until pointed at. */
+body.review code, body.review #sub code, body.review .th-head code, body.review .meta code { font-size: 1em; }
+.line-comment { opacity: .35; height: auto; padding: 0 var(--ma-r2); background: transparent; color: var(--ma-fg-2); font: 500 .764rem / var(--ma-lh) var(--ma-sans); }
+.line-comment:hover, .line-comment:focus-visible, .dl:hover .line-comment { opacity: 1; background: var(--ma-raised); color: var(--ma-fg); }
+.comment-form { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--ma-h) var(--ma-r2); padding: var(--ma-h) 0 var(--ma-lh); }
+.comment-form textarea { flex: 1 1 28rem; }
+.comment-form .dim { flex-basis: 100%; font-size: .8125rem; }
+/* A vendored highlighter's tokens (mf-mn8): colours from ma's roles, text always text. */
+.hl-k { color: var(--ma-b-text); font-weight: 600; }
+.hl-s { color: var(--ma-a-text); }
+.hl-c { color: var(--ma-fg-2); font-style: italic; }
+.hl-n { color: var(--mf-live); }
+.hl-t { color: var(--ma-b-text); }
 .dl.add { background: color-mix(in srgb, var(--ma-b) 10%, transparent); }
 .dl.del { background: color-mix(in srgb, var(--ma-fg) 6%, transparent); }
 

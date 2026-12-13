@@ -232,7 +232,10 @@ fn handle(forge: &Forge, mut req: Request) {
         // cross-site form can't send, and the cookie is SameSite=Strict besides.
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
         let rerun = via_session && *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"]) && req.header("X-MF-Page") == Some("1");
-        let reads = fetch || get || rerun || lfs;
+        // A signed-in owner opens a review thread from the review page (mf-mn8): a note, never a
+        // verdict or a merge, and only with the page's own header.
+        let thread = via_session && *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "review", "threads"]) && req.header("X-MF-Page") == Some("1");
+        let reads = fetch || get || rerun || thread || lfs;
         if !reads {
             let why = format!("this token is read-only: {} {path} writes", req.method());
             let _ = req.respond(error_resp(Error::Forbidden(why)));
@@ -371,7 +374,7 @@ fn html_resp(s: String) -> Resp {
         200,
         vec![
             header("Content-Type", "text/html; charset=utf-8"),
-            header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'"),
+            header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'"),
             header("Referrer-Policy", "no-referrer"),
         ],
         Box::new(std::io::Cursor::new(s.into_bytes())),
@@ -419,7 +422,14 @@ fn public_passkey_route(forge: &Forge, req: &mut Request, path: &str) -> Option<
 /// diff gives a browser (a plain GET a read-only token may make too, mf-1l2.4). Never git's own
 /// paths.
 fn session_may_read(path: &str, method: &Method) -> bool {
-    path.starts_with("/api/") || path.starts_with("/ui/") || (*method == Method::Get && lfs_object_path(path))
+    if path.starts_with("/api/") || path.starts_with("/ui/") {
+        return true;
+    }
+    // A review thread is the page's one write (mf-mn8); the read-only check below needs the
+    // page's header for it, and everything else a session writes is still refused.
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    (*method == Method::Get && lfs_object_path(path))
+        || (*method == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "review", "threads"]))
 }
 
 /// `/git/<repo>.git/info/lfs/objects/<oid>`: one LFS object's bytes, as a GET.
@@ -897,6 +907,7 @@ mod tests {
         assert!(session_may_read(&format!("/git/r.git/info/lfs/objects/{oid}"), &Method::Get));
         assert!(session_may_read("/api/repos/r/diff", &Method::Get));
         assert!(session_may_read("/ui/review/r/b", &Method::Get));
+        assert!(session_may_read("/api/repos/r/review/threads", &Method::Post), "the review page's comment (mf-mn8)");
         assert!(!session_may_read(&format!("/git/r.git/info/lfs/objects/{oid}"), &Method::Put), "never a write");
         assert!(!session_may_read(&format!("/git/r.git/info/lfs/objects/{oid}/verify"), &Method::Get), "only an object's bytes");
         assert!(!session_may_read("/git/r.git/info/lfs/objects/batch", &Method::Get), "not the batch's paths");

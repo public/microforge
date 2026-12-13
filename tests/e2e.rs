@@ -1125,14 +1125,17 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
         }
         q.send_json(serde_json::json!({ "ref": "agent/mf-14-page", "act": "open", "path": wf, "from": 1, "body": "From the page." }))
     };
-    assert!(matches!(thread(false), Err(ureq::Error::Status(403, _))));
-    assert!(matches!(thread(true), Err(ureq::Error::Status(403, _))), "threads are the CLI's");
+    assert!(matches!(thread(false), Err(ureq::Error::Status(403, _))), "without the page's header, a session writes nothing");
+    let made: serde_json::Value = thread(true).unwrap().into_json().unwrap();
+    assert_eq!((made["thread"]["id"].as_str(), made["thread"]["state"].as_str()), (Some("r1"), Some("open")), "{made}");
+    let posted: serde_json::Value = ureq::get(&format!("{}/api/repos/pg/review/threads?ref=agent/mf-14-page&open=1", s.url)).set("Cookie", &cookie).call().unwrap().into_json().unwrap();
+    assert!(posted["threads"].as_array().unwrap().iter().any(|t| t["id"] == "r1"), "{posted}");
     let verdict = ureq::post(&format!("{}/api/repos/pg/review", s.url)).set("Cookie", &cookie).set("X-MF-Page", "1").send_json(serde_json::json!({ "ref": "agent/mf-14-page", "verdict": "approve" }));
     assert!(matches!(verdict, Err(ureq::Error::Status(403, _))), "a verdict is not the page's");
     let d: serde_json::Value = ureq::get(&format!("{}/api/repos/pg/diff?ref=agent/mf-14-page", s.url)).set("Cookie", &cookie).call().unwrap().into_json().unwrap();
     assert!(d["files"].as_array().unwrap().iter().any(|f| f["path"] == wf), "{d}");
     let page = agent.get(&format!("{}/ui/review/pg/agent/mf-14-page", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(page.contains("/review/threads") && !page.contains("X-MF-Page"), "the page only reads");
+    assert!(page.contains("/review/threads") && page.contains("X-MF-Page") && page.contains("lineId(f.path, n)") && page.contains("/ui/static/highlight.js"), "the review page opens a thread from a line, with anchors and a vendored highlighter");
     // Never for git.
     assert!(matches!(ureq::get(&format!("{}/git/rr.git/info/refs?service=git-upload-pack", s.url)).set("Cookie", &cookie).call(), Err(ureq::Error::Status(401, _))));
     // Signed out, the cookie is nothing.

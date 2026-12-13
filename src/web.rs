@@ -13,8 +13,10 @@ const NAV_LOGO: &str = r#"<a class="mf-logo" href="/ui/needs" aria-label="microf
 pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     const CSS: &str = "text/css; charset=utf-8";
     const FONT: &str = "font/woff2";
+    const JS: &str = "text/javascript; charset=utf-8";
     Some(match path {
         "mf.css" => (include_bytes!("../assets/mf.css"), CSS),
+        "highlight.js" => (include_bytes!("../assets/highlight.js"), JS),
         "ma/ma.css" => (include_bytes!("../assets/ma/ma.css"), CSS),
         "ma/styles/fonts.css" => (include_bytes!("../assets/ma/styles/fonts.css"), CSS),
         "ma/styles/tokens.css" => (include_bytes!("../assets/ma/styles/tokens.css"), CSS),
@@ -463,13 +465,14 @@ tick();
 
 /// `GET /ui/review/<repo>/<branch>` (mf-t50.6): a branch's review. Its verdict and whether review
 /// is asked for; its threads, filtered by state, each with what everyone said; and its changes
-/// against main with each thread at the lines it is on now. Read-only (Alex, 2026-12-09): threads
-/// are opened and answered with `mf review`. From `/api/repos/<r>/review`,
+/// against main with each thread at the lines it is on now. A signed-in owner opens a thread from
+/// a line (mf-mn8); answering and verdicts stay with `mf review`. From `/api/repos/<r>/review`,
 /// `.../review/threads` and `.../diff`; the diff is fetched again only when the branch moves.
 pub fn review_page() -> String {
     // Not format!: nothing here is filled in, so the script's braces stay as written.
     PAGE_HEAD.to_string()
         + r#"<nav id="nav">"# + NAV_LOGO + r#"</nav><h1 id="h"></h1><p id="sub"></p><p id="reason" class="ma-reason" hidden></p><div id="body"></div><div id="out"></div>
+<script src="/ui/static/highlight.js"></script>
 <script>
 const parts = location.pathname.replace(/^\/ui\/review\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0] || '', branch = parts.slice(1).join('/');
@@ -477,7 +480,11 @@ const enc = s => s.split('/').map(encodeURIComponent).join('/');
 const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
 const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
 async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
+// The page's own acts (mf-mn8): a signed-in owner opens a review thread here. The header is one a
+// cross-site form cannot send, and the session cookie is SameSite=Strict besides.
+async function post(path, body) { const r = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json', 'X-MF-Page': '1' }, body: JSON.stringify(body) }); let v = null; try { v = await r.json(); } catch (_) {} if (!r.ok) throw new Error((v && v.error) || r.status); return v; }
 const api = '/api/repos/' + encodeURIComponent(repo), q = '?ref=' + encodeURIComponent(branch);
+document.body.classList.add('review');
 const nav = document.getElementById('nav'), body = document.getElementById('body');
 nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link('/ui/branches/' + encodeURIComponent(repo), 'Branches'), link('/ui/ci', 'CI'), link('/ui/ci/' + encodeURIComponent(repo), repo));
 document.getElementById('h').textContent = branch;
@@ -545,16 +552,59 @@ function lfsEl(f) {
   box.append(line);
   return box;
 }
+// Syntax by file type, in the vendored highlighter (mf-mn8): tokens are spans of text, never HTML.
+const langOf = path => window.mfLanguage ? window.mfLanguage(path) : '';
+function highlighted(text, path) {
+  const box = el('span', null, 'tx');
+  const parts = window.mfHighlightLine ? window.mfHighlightLine(text, langOf(path)) : [[text, '']];
+  for (const [t, c] of parts) { if (c) box.append(el('span', t, c)); else box.append(t); }
+  return box;
+}
+const lineId = (path, n) => path + ':L' + n;
+const oldLineId = (path, n) => path + ':old:L' + n;
+// A thread is opened right where the line is (mf-mn8): one form, under that line.
+function openComment(path, n, row) {
+  const old = changes.querySelector('.comment-form'); if (old) old.remove();
+  const form = el('form', null, 'comment-form'), said = el('span', null, 'dim');
+  const text = el('textarea'); text.required = true; text.placeholder = 'Comment on ' + path + ':' + n;
+  const send = el('button', 'Comment'); send.type = 'submit';
+  const cancel = el('button', 'Cancel', 'ma-quiet'); cancel.type = 'button';
+  said.textContent = 'A comment opens a thread on this line; it does not change the code.';
+  form.append(text, send, cancel, said);
+  cancel.onclick = () => form.remove();
+  form.onsubmit = async e => {
+    e.preventDefault(); send.disabled = true;
+    try { const r = await post(api + '/review/threads' + q, { act: 'open', path, from: n, to: n, body: text.value }); said.textContent = 'Posted ' + (r && r.thread ? r.thread.id : 'the thread') + '.'; await load(); }
+    catch (err) { said.textContent = 'Not posted: ' + err.message; send.disabled = false; }
+  };
+  row.after(form); text.focus();
+}
+// #path and #path:L12 in the URL scroll to the file or line (mf-mn8).
+function jumpToHash() {
+  const hash = location.hash.slice(1);
+  if (!hash) return '';
+  let id = hash;
+  try { id = decodeURIComponent(hash); } catch (_) {}
+  const at = document.getElementById(id);
+  if (at) at.scrollIntoView({ block: 'center' });
+  return id;
+}
 function drawDiff() {
   const files = diff.files || [], add = files.reduce((n, f) => n + (f.added || 0), 0), rem = files.reduce((n, f) => n + (f.removed || 0), 0);
   const h = el('h2', 'Changes against main'), sum = el('p', null, 'dim');
-  sum.append(files.length + (files.length === 1 ? ' file, ' : ' files, '), el('code', '+' + add + ' -' + rem), ', from ', el('code', (diff.base || '').slice(0, 12)), ' to ', el('code', diff.head.slice(0, 12)));
+  const commit = (sha, label) => {
+    const a = link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(branch) + '?sha=' + encodeURIComponent(sha), (sha || '').slice(0, 12));
+    a.title = label + ' commit ' + sha + ', with its CI run'; return a;
+  };
+  sum.append(files.length + (files.length === 1 ? ' file, ' : ' files, '), el('code', '+' + add + ' -' + rem), ', base ', commit(diff.base, 'base'), ' → head ', commit(diff.head, 'head'));
   const out = [h, sum];
   if (diff.truncated) out.push(el('p', 'Only the first ' + diff.limit_lines + ' lines are shown; files after them are named, without their lines. git diff main...' + branch + ' has it all.', 'ma-callout'));
   if (!files.length) out.push(el('p', 'No changes against main.', 'none'));
   for (const f of files) {
     const box = el('section', null, 'file'); box.dataset.path = f.path;
-    const head = el('h3', null, 'fhead'); head.append(el('code', f.old_path && f.old_path !== f.path ? f.old_path + ' → ' + f.path : f.path), el('span', f.status, 'dim'));
+    const head = el('h3', null, 'fhead'); head.id = f.path;
+    const path = el('a', null, 'fpath'); path.href = '#' + f.path; path.append(el('code', f.old_path && f.old_path !== f.path ? f.old_path + ' → ' + f.path : f.path));
+    head.append(path, el('span', f.status, 'dim'));
     if (!f.omitted && !f.binary && !f.lfs) head.append(el('code', '+' + f.added + ' -' + f.removed, 'dim'));
     box.append(head);
     if (f.omitted) box.append(el('p', 'Not shown: past the limit.', 'none'));
@@ -565,10 +615,18 @@ function drawDiff() {
       box.append(el('div', hk.header, 'hunk'));
       for (const [k, o, n, text] of hk.lines) {
         const r = el('div', null, 'dl' + (k === '+' ? ' add' : k === '-' ? ' del' : ''));
-        r.append(el('span', o == null ? '' : String(o), 'lo'));
-        r.append(el('span', n == null ? '' : String(n), 'ln'));
+        const num = n != null ? n : o;
+        r.id = n != null ? lineId(f.path, n) : (o != null ? oldLineId(f.path, o) : '');
+        const lo = o == null ? el('span', '', 'lo') : link('#' + (n != null ? lineId(f.path, n) : oldLineId(f.path, o)), String(o)); lo.className = 'lo';
+        const ln = n == null ? el('span', '', 'ln') : link('#' + lineId(f.path, n), String(n)); ln.className = 'ln';
+        r.append(lo, ln);
         if (n != null) r.dataset.n = n;
-        r.append(el('span', k + text, 'tx'));
+        r.append(highlighted(k + text, f.path));
+        if (num != null) {
+          const c = el('button', 'comment', 'line-comment'); c.type = 'button';
+          c.title = 'Comment on ' + f.path + ':' + num; c.setAttribute('aria-label', 'Comment on ' + f.path + ' line ' + num);
+          c.onclick = () => openComment(f.path, num, r); r.append(c);
+        }
         box.append(r);
       }
     }
@@ -576,6 +634,7 @@ function drawDiff() {
     out.push(box);
   }
   changes.replaceChildren(...out);
+  jumpToHash();
 }
 
 function drawThreads() {
@@ -616,6 +675,7 @@ function filter() {
   settle(table);
   for (const t of threads) { const e = document.getElementById('t-' + t.id); if (e) e.hidden = !visible(t); }
   elseBox.hidden = ![...elseList.children].some(e => !e.hidden);
+  jumpToHash();
 }
 
 function drawTop() {
@@ -646,6 +706,7 @@ async function load() {
 let timer = null;
 const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; load().catch(e => say(e.message)).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
+window.addEventListener('hashchange', jumpToHash);
 tick();
 </script>"#
 }
@@ -663,6 +724,23 @@ mod tests {
         assert!(page.contains(".git/info/lfs/objects/' + l.new.oid"), "the new object's own download");
         assert!(page.contains("else if (f.lfs) box.append(lfsEl(f))"), "an LFS file draws its object, not hunks");
         assert!(page.contains("fileHead(t.now.path)"), "a thread on the file sits at the file");
+    }
+
+    #[test]
+    fn the_review_page_highlights_links_its_lines_and_opens_a_thread_from_a_line() {
+        // mf-mn8: a vendored highlighter, base/head commit links, a comment control on every line
+        // that posts a thread with the page's own header, and anchors for files and lines.
+        let page = super::review_page();
+        assert!(page.contains("<script src=\"/ui/static/highlight.js\"></script>"), "a vendored highlighter, not a CDN");
+        assert!(page.contains("mfHighlightLine") && page.contains("mfLanguage"), "the page highlights by file type");
+        assert!(page.contains("highlighted(k + text, f.path)"), "each diff line is highlighted");
+        assert!(page.contains("head.id = f.path") && page.contains("lineId(f.path, n)") && page.contains("jumpToHash"), "files and lines have anchors that scroll");
+        assert!(page.contains("commit(diff.base, 'base')") && page.contains("commit(diff.head, 'head')"), "the ids say base and head, and link to their CI runs");
+        assert!(page.contains("openComment(path, n, row)") && page.contains("'X-MF-Page': '1'"), "a line opens a thread from the page");
+        assert!(page.contains("document.body.classList.add('review')"), "the page's mono is set at the line's size");
+        let (js, kind) = super::asset("highlight.js").expect("the highlighter is served");
+        assert_eq!(kind, "text/javascript; charset=utf-8");
+        assert!(String::from_utf8_lossy(js).contains("mfHighlightLine"));
     }
 
     #[test]
