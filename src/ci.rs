@@ -1146,7 +1146,10 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             // its passed jobs are kept, the rest run. Not a scheduled run (a push's rerun would plan
             // other workflows), nor a job cut off REQUEUE_MAX times.
             let cut: Vec<&JobResult> = note.jobs.iter().filter(|j| j.status == "queued" || j.status == "running").collect();
-            let again = note.pushed_by.as_deref() != Some("schedule") && cut.iter().all(|j| j.attempt.unwrap_or(1) < REQUEUE_MAX);
+            // Only a job whose box had started counts against the cap: one cut off while it waited
+            // for room ran nothing that could have brought the server down (2026-12-13: a night of
+            // restarts ended 15 waiting runs as errors no one reran).
+            let again = note.pushed_by.as_deref() != Some("schedule") && cut.iter().all(|j| j.box_started.is_none() || j.attempt.unwrap_or(1) < REQUEUE_MAX);
             if again {
                 for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
                     j.status = "queued".into();
@@ -4434,6 +4437,32 @@ mod tests {
         let waiting = crate::store::spool_waiting(&c).unwrap();
         assert!(waiting.iter().any(|j| j.repo == "r" && j.sha == sha), "the run waits in the spool again: {waiting:?}");
         drop(holder);
+    }
+
+    #[test]
+    fn a_restart_cuts_off_a_job_waiting_for_room_however_often_and_it_still_runs_again() {
+        // 2026-12-13: jobs waiting for room were cut off by each of a night's restarts; past
+        // REQUEUE_MAX they ended as errors, though no box of theirs had run. Only a job whose box
+        // started counts toward the cap.
+        let f = crate::testfx::fx();
+        let write = |branch: &str, box_started: Option<&str>| {
+            let sha = f.commit(branch, Some("main"), branch.trim_start_matches("agent/"));
+            let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+                "status": "running", "run": 7, "sha": sha, "ref": format!("refs/heads/{branch}"), "started": "2000-01-01T00:00:00Z",
+                "log": "mf ci log 7", "pushed_by": "alex",
+                "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "running", "attempt": REQUEUE_MAX, "box_started": box_started }],
+            }))
+            .unwrap();
+            f.forge.write_ci_note(&f.bare, &n).unwrap();
+            sha
+        };
+        let waiting = write("agent/waiting", None);
+        let ran = write("agent/ran", Some("2000-01-01T00:01:00Z"));
+        interrupted(&f.forge, chrono::Utc::now(), &[]).unwrap();
+        let w = f.forge.ci_note(&f.bare, &waiting).unwrap().unwrap();
+        assert_eq!((w.status.as_str(), w.summary.as_deref()), ("queued", Some(REQUEUED)), "never had a box: queued again {w:?}");
+        let r = f.forge.ci_note(&f.bare, &ran).unwrap().unwrap();
+        assert_eq!(r.status, "error", "its box ran, cut off REQUEUE_MAX times: it ends {r:?}");
     }
 
     #[test]
