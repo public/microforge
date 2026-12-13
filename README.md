@@ -162,7 +162,10 @@ lists the oldest first. The entry carries what the reviewer needs (mf-nqs): the 
 this branch, or on the predecessor a request named with `--replaces`, so the reviewer diffs from
 the last reviewed sha. `stacked_on` names the nearest open branch whose head this one holds.
 Up to four candidates per repo run CI at once, so a branch doesn't wait for
-the one ahead to merge and then run again. When the front candidate passes, its branch moves to it and main fast-forwards; the
+the one ahead to merge and then run again. A batch's size is per repo and adaptive (mf-dd7): starting
+from the repo's recent batch pass rate, a passing batch grows the next by half (up to 32) and a
+failing one halves it (down to 2), while the batch a failure is searched in keeps its size; the
+queue page says "batch of N". When the front candidate passes, its branch moves to it and main fast-forwards; the
 next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
 branch, saying why; a failure counts against a branch only when everything ahead of it passed
 (otherwise the failure may be the one ahead's, which is dropped first), and the candidates

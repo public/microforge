@@ -329,6 +329,7 @@ const jobsOf = e => {
 // searched, how far the search has got. It is above the batch's table, never in a row.
 const batchLine = bl => {
   const n = bl.batch.length;
+  const size = bl.batch_size || n;
   const at = r => r ? bl.batch.findIndex(e => e.ref === r.ref) + 1 : 0;
   const runOf = r => { const e = r && bl.batch.find(x => x.ref === r.ref); return e && e.run != null ? ': run ' + e.run : ''; };
   if (bl.bisect) {
@@ -337,11 +338,11 @@ const batchLine = bl => {
     const span = e => e.place === bl.batch[0].place ? '#' + e.place + ' alone' : '#' + bl.batch[0].place + '-#' + e.place;
     const failed = bl.batch.filter(e => /^(failed|fail|error)$/.test(e.state || '')).sort((a, b) => b.place - a.place);
     const now = bl.testing && bl.batch.find(e => e.ref === bl.testing.ref);
-    return 'The batch failed. ' + (failed.length ? failed.map(e => span(e) + ' failed').join(', ') + '; ' : '')
+    return 'The batch of ' + size + ' failed. ' + (failed.length ? failed.map(e => span(e) + ' failed').join(', ') + '; ' : '')
       + (now ? 'now testing ' + span(now) + runOf(bl.testing) + ', to find which branch broke it.' : 'finding which branch broke it.');
   }
   if (bl.suspect) return short(bl.suspect.ref) + ' broke the batch: it is dropped, and the others are retested without it.';
-  return 'Testing these ' + n + ' branches together' + runOf(bl.testing) + '. If it passes, all ' + n + ' merge.';
+  return 'Batch of ' + size + ': testing these ' + n + ' branches together' + runOf(bl.testing) + '. If it passes, all ' + n + ' merge.';
 };
 // The drain line fills in after the queue is drawn (mf-jvr): /api/queue?known=1 answers in 0.04 s,
 // /api/ci/drain took 0.9-4 s while it read a note per running run, and the page waited for both.
@@ -917,6 +918,7 @@ mod tests {
         assert!(page.contains("block.batch"), "the batch under test is one block, in order");
         assert!(page.contains("jobsOf(e)") && page.contains("j.state"), "each job's state and time");
         assert!(page.contains("batchLine(block)"), "the batch's one line: what is tested, and a failed batch's search");
+        assert!(page.contains("bl.batch_size") && page.contains("'Batch of ' + size"), "the line shows the repo's adaptive batch size (mf-dd7)");
         assert!(page.contains("block.next"), "the branches waiting for the next batch");
         assert!(page.contains("state(e.state)") && page.contains("stateWord"), "each branch's own state, short and with a shape");
         assert!(!page.contains("'s candidate") && !page.contains("Bisecting") && !page.contains("'candidate'"), "words about the batch, not commits or candidates");

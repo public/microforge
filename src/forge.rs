@@ -1195,7 +1195,7 @@ impl Forge {
                     .filter_map(|(s, n)| serde_json::from_str::<CiNote>(&n).ok().filter(|n| n.sha == s).map(|n| (s, n)))
                     .collect(),
             };
-            let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci);
+            let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci, crate::merge_queue::batch_size(self, &name));
             let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
             // With reviewers, a green branch waits for an approve on its head (mf-5k5): being
             // green and clean no longer means ready to merge, as the reviewer is the gate.

@@ -4,8 +4,8 @@
 //! on the server into one commit (mf-ab8, Alex 2026-12-05: developers merge main into their
 //! branches, which a rebase undid): its net change, its first author (others as Co-authored-by),
 //! every commit's title and body in order but merges, microforge the committer. A branch that is
-//! already one commit on its base is its own candidate. Kept under refs/mf/queue/<id>, up to
-//! BATCH entries per repo.
+//! already one commit on its base is its own candidate. Kept under refs/mf/queue/<id>, up to an
+//! adaptive batch size per repo (mf-dd7): a pass grows the next, a failure halves it.
 //!
 //! Batched (mf-myo.1, Alex 2026-12-05: one CI run for N branches): only the top candidate of the
 //! stack runs CI, since it holds main and every branch below it. When it passes, so do they all:
@@ -96,6 +96,17 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
     crate::store::add_column(&c, "merge_queue", "base", "TEXT")?;
     crate::store::add_column(&c, "merge_queue", "head", "TEXT")?;
     crate::store::add_column(&c, "merge_queue", "retests", "INTEGER")?;
+    // Each repo's adaptive batch size (mf-dd7): the size the next batch starts at, the size of
+    // the batch now being searched (kept until that search ends), and whether it has failed yet.
+    // The history is the recent pass rate a new repo's first size comes from.
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS queue_batch_size (
+            repo TEXT PRIMARY KEY, size INTEGER NOT NULL, current INTEGER, failed INTEGER NOT NULL DEFAULT 0)",
+    )?;
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS queue_batch_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, at TEXT NOT NULL, size INTEGER NOT NULL, passed INTEGER NOT NULL)",
+    )?;
     // The file an older mf kept, once.
     let old = forge.root.dir.join("merge-queue.json");
     if old.exists() {
@@ -423,9 +434,100 @@ pub fn drops(forge: &Forge) -> Vec<(String, String, String, String)> {
     latest.into_values().filter(|e| e.state == "dropped").map(|e| (e.repo.clone(), e.git_ref.clone(), e.why.clone(), e.head.clone().or(e.sha.clone()).unwrap_or_default())).collect()
 }
 
-/// Candidates per repo whose CI runs at once (mf-grr.6).
-/// Entries per repo stacked into one batch (mf-myo.1).
-const BATCH: usize = 8;
+/// Entries per repo stacked into one batch (mf-myo.1), adaptive per repo (mf-dd7): between
+/// two and 32, 8 for a repo with no batch history.
+const BATCH_MIN: usize = 2;
+const BATCH_MAX: usize = 32;
+const BATCH_DEFAULT: usize = 8;
+
+#[derive(Debug, Clone)]
+struct BatchSize {
+    /// The size the next batch starts at.
+    size: usize,
+    /// The size of the batch now being searched, kept while a failure is searched.
+    current: Option<usize>,
+    /// Whether a branch of that batch has been dropped.
+    failed: bool,
+}
+
+/// AIMD: a pass grows the next batch by half, a failure halves it, within the bounds.
+fn next_batch_size(size: usize, passed: bool) -> usize {
+    if passed { (size + size / 2).min(BATCH_MAX) } else { (size / 2).max(BATCH_MIN) }
+}
+
+/// A new repo's first batch size, from the recent pass rate of its batches: a repo whose batches
+/// usually pass can test more at once, one whose batches often fail starts smaller because each
+/// failure costs a bisection. With no history, 8, the size mf used before this was adaptive.
+fn starting_batch_size(forge: &Forge, repo: &str) -> Result<usize> {
+    let c = db(forge)?;
+    let mut st = c.prepare("SELECT passed FROM queue_batch_history WHERE repo = ?1 ORDER BY id DESC LIMIT 20")?;
+    let outcomes: Vec<bool> = st.query_map([repo], |r| Ok(r.get::<_, i64>(0)? != 0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if outcomes.is_empty() {
+        return Ok(BATCH_DEFAULT);
+    }
+    let passed = outcomes.iter().filter(|p| **p).count();
+    let size = ((passed as f64 / outcomes.len() as f64) * BATCH_MAX as f64).round() as usize;
+    Ok(size.clamp(BATCH_MIN, BATCH_MAX))
+}
+
+fn load_batch_size(forge: &Forge, repo: &str) -> Result<BatchSize> {
+    let c = db(forge)?;
+    let row: Option<(i64, Option<i64>, i64)> = c
+        .query_row("SELECT size, current, failed FROM queue_batch_size WHERE repo = ?1", [repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    if let Some((size, current, failed)) = row {
+        return Ok(BatchSize {
+            size: (size as usize).clamp(BATCH_MIN, BATCH_MAX),
+            current: current.map(|n| (n as usize).clamp(BATCH_MIN, BATCH_MAX)),
+            failed: failed != 0,
+        });
+    }
+    let size = starting_batch_size(forge, repo)?;
+    // The queue page and the step can both be the first to ask; whichever wins, both read one row.
+    c.execute("INSERT OR IGNORE INTO queue_batch_size (repo, size, current, failed) VALUES (?1, ?2, NULL, 0)", rusqlite::params![repo, size as i64])?;
+    Ok(BatchSize { size, current: None, failed: false })
+}
+
+fn save_batch_size(forge: &Forge, repo: &str, s: &BatchSize) -> Result<()> {
+    let c = db(forge)?;
+    c.execute(
+        "INSERT INTO queue_batch_size (repo, size, current, failed) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(repo) DO UPDATE SET size = excluded.size, current = excluded.current, failed = excluded.failed",
+        rusqlite::params![repo, s.size as i64, s.current.map(|n| n as i64), s.failed as i64],
+    )?;
+    Ok(())
+}
+
+fn record_batch_size(forge: &Forge, repo: &str, size: usize, passed: bool) -> Result<()> {
+    let c = db(forge)?;
+    c.execute(
+        "INSERT INTO queue_batch_history (repo, at, size, passed) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![repo, chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), size as i64, passed as i64],
+    )?;
+    c.execute(
+        "DELETE FROM queue_batch_history WHERE repo = ?1 AND id NOT IN
+           (SELECT id FROM queue_batch_history WHERE repo = ?1 ORDER BY id DESC LIMIT 20)",
+        [repo],
+    )?;
+    Ok(())
+}
+
+/// The size a repo's batch is (or would be): what `mf queue` and the page show.
+pub fn batch_size(forge: &Forge, repo: &str) -> usize {
+    load_batch_size(forge, repo).map(|s| s.current.unwrap_or(s.size)).unwrap_or(BATCH_DEFAULT)
+}
+
+/// Record a finished batch: the size it ran at, and whether it passed. The next batch grows or
+/// halves as AIMD says.
+fn finish_batch_size(forge: &Forge, repo: &str, s: &mut BatchSize, failed: bool) -> Result<()> {
+    let Some(cur) = s.current else { return Ok(()) };
+    record_batch_size(forge, repo, cur, !failed)?;
+    s.size = next_batch_size(cur, !failed);
+    s.current = None;
+    s.failed = false;
+    save_batch_size(forge, repo, s)?;
+    Ok(())
+}
 
 /// Where an entry's candidate is kept, so its commit lives while it's tested.
 fn cand_ref(e: &Entry) -> String {
@@ -449,7 +551,7 @@ fn set_ref(repo: &Path, name: &str, sha: Option<&str>) {
 /// CI note, which the queue's answer reads once for all of them. Every branch says only its own
 /// state (Alex, 2026-12-12: places 1-7 said they waited for "the test of the batch above it",
 /// place 1 too, while place 8 was testing).
-pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes: &std::collections::HashMap<String, CiNote>) -> Value {
+pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes: &std::collections::HashMap<String, CiNote>, size: usize) -> Value {
     // A candidate is an entry step 4 rebuilt (`rebased`); one still holding its head waits on.
     let mut cands: Vec<(&str, usize, &str, Option<&CiNote>)> = vec![];
     let mut next = vec![];
@@ -505,7 +607,7 @@ pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes
         json!({ "from": from, "to": { "place": cands[f].1, "ref": cands[f].0 } })
     });
     let suspect = fail.map(|_| json!({ "place": cands[lo].1, "ref": cands[lo].0, "candidate": cands[lo].2 }));
-    json!({ "batch": branches, "testing": testing, "bisect": bisect, "suspect": suspect, "next": next })
+    json!({ "batch": branches, "batch_size": size, "testing": testing, "bisect": bisect, "suspect": suspect, "next": next })
 }
 
 /// One job of a candidate's run for the queue page: its own state (a running job whose box hasn't
@@ -918,6 +1020,13 @@ fn started_before(started: &str, added: &str) -> bool {
 
 fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Result<()> {
     let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    let mut batch = load_batch_size(forge, name)?;
+    // Candidates left from a step before a restart are still that batch's: keep its size.
+    if batch.current.is_none() && idx.iter().any(|&i| q[i].open() && q[i].state == "rebased") {
+        batch.current = Some(batch.size);
+        batch.failed = false;
+        save_batch_size(forge, name, &batch)?;
+    }
     // A candidate's CI as the queue counts it. A failure from a run that started before the entry
     // was queued is no verdict on it (mf-hss, 2026-12-06: a branch requeued after its run died of an
     // infrastructure fault, on a main that hadn't moved, got the same candidate and was dropped
@@ -992,6 +1101,11 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             }
         }
     }
+    // A whole batch that passed: the next one grows by half (mf-dd7), and may start this step.
+    if !chain.is_empty() && passed == Some(chain.len() - 1) && merged == chain.len() {
+        let failed = batch.failed;
+        finish_batch_size(forge, name, &mut batch, failed)?;
+    }
     // 3. A failure directly on a pass (or on main) is that branch's own: drop it alone. The ones
     //    above it are rebuilt without it below. A run that failed only on mf's own setup (mf-cgr) is
     //    no verdict on the candidate: it is tested once more before it is dropped, saying why.
@@ -1034,7 +1148,12 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     let mut heads: Vec<String> = vec![];
     let mut ahead = 0usize;
     let mut stack: Vec<usize> = vec![];
-    let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(BATCH).collect();
+    let cap = batch.current.unwrap_or(batch.size);
+    let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(cap).collect();
+    if !open.is_empty() && batch.current.is_none() {
+        batch.current = Some(batch.size);
+        batch.failed = false;
+    }
     // A batch whose run has started doesn't grow (mf-49m, Alex 2026-12-13): a branch queued since
     // waits for the next batch, so no second run starts beside the first for one more branch. A
     // branch queued with --first still joins at once.
@@ -1166,6 +1285,29 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             None if bisecting => "waiting while the batch is searched for the branch that broke it".to_string(),
             None => format!("in the batch of {n} under test"),
         };
+    }
+    // The batch is over once none of its candidates is left and no run of it is queued or
+    // running: record its pass or failure, and set the next batch's size. While a failure is
+    // searched its current size stays.
+    let failed = batch.failed || idx.iter().any(|&i| q[i].state == "dropped");
+    let spool = crate::store::open(&forge.root.dir)?;
+    let mut in_flight = false;
+    for &i in idx {
+        if !q[i].open() {
+            continue;
+        }
+        let Some(cand) = q[i].sha.as_deref() else { continue };
+        if matches!(ci_of(cand, &q[i].added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, cand)? {
+            in_flight = true;
+            break;
+        }
+    }
+    let rebased_open = idx.iter().any(|&i| q[i].open() && q[i].state == "rebased");
+    if batch.current.is_some() && !rebased_open && !in_flight {
+        finish_batch_size(forge, name, &mut batch, failed)?;
+    } else {
+        batch.failed = failed;
+        save_batch_size(forge, name, &batch)?;
     }
     Ok(())
 }
@@ -1858,6 +2000,66 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_grows_by_half_after_a_pass_and_halves_after_a_failure() {
+        // mf-dd7: AIMD, per repo. A failing batch is searched at its own size; only the next one
+        // halves. Here: 2 branches pass (8 -> 12), then a batch of 2 starts at 12, one fails and
+        // the search keeps 12, and when the other passes the next is 6.
+        let f = fx();
+        for b in ["agent/a", "agent/b"] {
+            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current), (8, Some(8)), "a repo with no history starts at 8: {s:?}");
+        for b in ["agent/a", "agent/b"] {
+            let cand = f.entry(b).sha.unwrap();
+            f.note(&cand, "pass", 1, "2999-01-01T00:00:00Z");
+        }
+        step(&f.forge).unwrap();
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current), (12, None), "a passing batch grows the next by half: {s:?}");
+        assert_eq!(batch_size(&f.forge, "r"), 12);
+        for b in ["agent/d", "agent/e"] {
+            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current), (12, Some(12)), "the next batch starts at 12: {s:?}");
+        let d = f.entry("agent/d").sha.unwrap();
+        f.note(&d, "fail", 100, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/d").state, "dropped");
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current, s.failed), (12, Some(12), true), "the search keeps its size: {s:?}");
+        // e was rebuilt on main when d dropped; its pass ends the batch, and the next is halved.
+        let e = f.entry("agent/e").sha.unwrap();
+        f.note(&e, "pass", 101, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current), (6, None), "a failing batch halves the next: {s:?}");
+    }
+
+    #[test]
+    fn a_new_repos_batch_size_comes_from_its_recent_batch_pass_rate() {
+        let f = fx();
+        {
+            let c = db(&f.forge).unwrap();
+            for i in 0..10 {
+                c.execute(
+                    "INSERT INTO queue_batch_history (repo, at, size, passed) VALUES ('r', '2026-12-12T00:00:00Z', 8, ?1)",
+                    [if i < 5 { 1 } else { 0 }],
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(starting_batch_size(&f.forge, "r").unwrap(), 16, "half its batches passed: half of 32");
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current), (16, None), "kept in mf.db: {s:?}");
+    }
+
+    #[test]
     fn the_queues_answer_carries_the_batch_its_bisection_and_the_next_batch() {
         // mf-jvr (Alex, 2026-12-12): the page couldn't show which branches are tested together,
         // their candidate's commit and run, each job's state and time, what a failed batch is
@@ -1881,6 +2083,7 @@ mod tests {
         let row = |r: &str| q.as_array().unwrap().iter().find(|b| b["ref"] == format!("refs/heads/{r}")).cloned().unwrap_or_else(|| panic!("no row for {r}"));
         assert!(!row("agent/a")["batch"].is_null(), "the queue's answer carries the batch under test: {}", row("agent/a"));
         let block = row("agent/a")["batch"].clone();
+        assert_eq!(block["batch_size"], 8, "the page shows the repo's batch size (mf-dd7): {block}");
         let br = block["batch"].as_array().unwrap();
         assert_eq!(br.iter().map(|e| e["place"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3], "{block}");
         assert_eq!(br.iter().map(|e| e["ref"].as_str().unwrap()).collect::<Vec<_>>(), ["refs/heads/agent/a", "refs/heads/agent/b", "refs/heads/agent/c"], "its branches in order: {block}");
