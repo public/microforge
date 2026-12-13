@@ -42,6 +42,11 @@ install -m 755 "$tmp/src/target/release/mf" "$BIN.new" && mv "$BIN.new" "$BIN"
 # Scripts the timers run, from the same commit as the binary.
 mkdir -p "$SHARE"
 install -m 755 "$tmp/src/deploy/backup.sh" "$tmp/src/deploy/restore.sh" "$tmp/src/deploy/deploy.sh" "$SHARE/"
+# Tell the running mf this restart is a deploy's (mf-zow), so its successor doesn't report a crash.
+# An mf from before that route answers 404, and that is only a line.
+curl -fsS -X POST -H "Authorization: Bearer $MF_TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"commit\":\"$sha\"}" "$FORGE/api/serve/retiring" >/dev/null \
+  || echo "deploy: the running mf wasn't told this restart is a deploy" >&2
 systemctl --user restart mf
 
 healthy() {

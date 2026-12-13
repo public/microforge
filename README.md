@@ -422,6 +422,15 @@ doesn't cut those off, so two deploys can't wait on each other (mf-7b2.28). And 
 most 90 minutes however its holder renews it: then it's dropped and none is taken for 10 minutes. A restarted server starts
 undrained, and picks the queue up. deploy/wicket/deploy.sh drains in turn before each restart.
 
+A restart that was no deploy is told (mf-zow; 2026-12-09: ten SIGBUS crashes were taken for deploys
+for three days). A deploy tells the running mf it is one, `POST /api/serve/retiring` (deploy.sh and
+deploy/wicket/deploy.sh do it just before they restart it); mf serve records when its run began
+(`serve-start` in mf.db, with wicket's `WICKET_RUN` in a box), so a start after a run that ended
+without that announcement tells the owner (mf.toml's `[wake] owners`, as a failed backup is told,
+mf-5y9), naming the run that ended and how long it had served, so a crash loop reads as one.
+Wicket's `run.exit_cause` for that run says whether it crashed. An mf too old for the route reports
+the first deploy after it is updated as a restart without a deploy, once.
+
 A runner's job outlives a restart of mf (mf-7b2.24): the restarted server takes over a run whose
 unfinished jobs are all runners' jobs (waiting, or claimed by a runner that beat in the last ten
 minutes), waits for them, and gives the run its verdict ("… (finished after a restart)"). With

@@ -20,6 +20,7 @@ mod notify;
 mod outcome;
 mod packages;
 mod release;
+mod restart;
 mod retention;
 mod runner;
 mod runner_api;
@@ -814,6 +815,9 @@ fn run(cli: Cli) -> Result<i32> {
             // One server per data root (mf-74s), before anything touches it.
             let timing = serve_lock::timing();
             serve_lock::acquire(&root.dir, timing)?.keep(timing);
+            // A start after a run that ended for no deploy tells the owner (mf-zow), once the root
+            // is ours: two servers starting at once would tell of each other.
+            restart::on_start(&root);
             if let Some(b) = backup::BackupConfig::load(&root)? {
                 eprintln!("mf serve: backing up every {}h to {} (bucket {})", b.every_hours, b.s3.endpoint, b.s3.bucket);
                 backup::spawn(root.clone(), b);

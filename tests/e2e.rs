@@ -2635,6 +2635,71 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
     assert_eq!(green, ["spiffe://t/z/wicket-dev/a/dev1", "spiffe://t/z/wicket-review/a/reviewer"], "{m:?}");
 }
 
+/// A start on a root whose mf.toml is written already, on a fresh port: the second run of a
+/// server, as a deploy's restart or a crash's leaves one (mf-zow).
+fn restart(root: &Path) -> Server {
+    let port = free_port();
+    let listen = format!("127.0.0.1:{port}");
+    let p = root.join("mf.toml");
+    let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    doc["serve"]["listen"] = listen.clone().into();
+    std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
+    let child = Command::new(MF).args(["serve", "--root"]).arg(root).spawn().unwrap();
+    let url = format!("http://{listen}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while ureq::get(&format!("{url}/healthz")).call().is_err() {
+        assert!(Instant::now() < deadline, "the restarted server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Server { child, url, sandboxed: false }
+}
+
+#[test]
+fn a_restart_with_no_deploy_behind_it_tells_the_owner() {
+    // mf-zow (2026-12-09): ten SIGBUS crashes were taken for deploys for three days. A start after
+    // a run that ended without a deploy says so; one a deploy announced beforehand does not.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let (url, got) = fake_gateway();
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["identity", "add", "alex", "wicket", "spiffe://t/z/mf/a/alex"]));
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[wake]\ngateway = \"{url}\"\nowners = [\"alex\"]\n"));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    let restarts = |n: usize| -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while got.lock().unwrap().len() < n {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        got.lock().unwrap().iter().map(|(_, a)| a.clone()).collect()
+    };
+    drop(s);
+    let s = restart(&root);
+    let sent = restarts(1);
+    assert_eq!(sent.len(), 1, "the restart is told: {sent:?}");
+    assert_eq!((sent[0]["body"]["kind"].as_str(), sent[0]["to"].as_str()), (Some("serve_restarted"), Some("spiffe://t/z/mf/a/alex")), "{sent:?}");
+    assert!(sent[0]["body"]["ran"].as_str().is_some_and(|r| r.ends_with('s') || r.contains('m')), "it says how long the run that ended had served: {sent:?}");
+    assert!(sent[0]["body"]["said"].as_str().unwrap_or_default().contains("without a deploy"), "{sent:?}");
+    // A deploy says it is one before it restarts mf: that start is quiet.
+    let said: serde_json::Value = ureq::post(&format!("{}/api/serve/retiring", s.url))
+        .set("Authorization", &format!("Bearer {owner}"))
+        .send_json(serde_json::json!({ "commit": "a".repeat(40) }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(said["retiring"], true, "{said}");
+    drop(s);
+    let _s = restart(&root);
+    // on_start runs before the new server answers, so the health check has already waited for it.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(got.lock().unwrap().len(), 1, "a deploy's restart is no crash: {:?}", got.lock().unwrap());
+}
+
 #[test]
 fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
     // mf-7b2.4: CI results, review verdicts and merges go to whoever pushed the branch, as a

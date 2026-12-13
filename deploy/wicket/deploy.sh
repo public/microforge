@@ -101,6 +101,13 @@ if [ -n "${MF_JOB:-}" ]; then
   fi
 fi
 
+# Tell the running mf this restart is a deploy's (mf-zow), so its successor doesn't report a crash:
+# a crash and a deploy look the same in mf-wicket's restart count. An mf from before that route
+# answers 404, and that is only a line: the restarted mf then says the restart was no deploy's.
+curl -fsS ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} -X POST -H "Authorization: Bearer $MF_TOKEN" \
+  -H 'Content-Type: application/json' -d "{\"commit\":\"$sha\"}" "$MF_URL/api/serve/retiring" >/dev/null \
+  || echo "deploy: the running mf wasn't told this restart is a deploy" >&2
+
 # The run serving mf now: the holder of its zone's live public name. Stopping mf-wicket's
 # `wicket run` doesn't end the box (wicket's reconciler keeps a program's run going without its
 # supervisor), and a second mf can't start while it runs (zone anti-affinity): so stop the run

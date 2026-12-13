@@ -497,6 +497,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
     use Method::*;
     Ok(match (method, segs.as_slice()) {
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
+        // A deploy says it restarts this run, so its successor isn't reported as a crash (mf-zow).
+        (Post, ["api", "serve", "retiring"]) => json_resp(200, &crate::restart::retiring(&forge.root, p, body)?),
         (Post, ["api", "passkeys", "enrol"]) => json_resp(201, &crate::passkeys::enrol_code(forge, p)?),
         (Get, ["api", "passkeys"]) => json_resp(200, &crate::passkeys::list(forge, p)?),
         (Delete, ["api", "passkeys", id]) => json_resp(200, &crate::passkeys::revoke(forge, p, id)?),
