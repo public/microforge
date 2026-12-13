@@ -4177,6 +4177,15 @@ fn packages_and_commits_for_installations() {
     let v = json(&mf(&s, &reader, &["-R", "pk", "--json", "package", "show", "builds", &first]));
     assert_eq!(v["files"].as_array().unwrap().len(), 2);
     assert_eq!(v["created_by"], "alex");
+    // The packages UI (mf-2wg): the page for the repo, and each version's pin, signature and
+    // provenance in the API it reads.
+    let page = ureq::get(&format!("{}/ui/packages/pk", s.url)).set("Authorization", &format!("Bearer {reader}")).call().unwrap().into_string().unwrap();
+    assert!(page.contains("row(['package', 'newest', 'versions', 'pinned']") && page.contains("/api/repos/' + encodeURIComponent(repo) + '/packages"), "{page}");
+    let pv: serde_json::Value = ureq::get(&format!("{}/api/repos/pk/packages/builds", s.url)).set("Authorization", &format!("Bearer {reader}")).call().unwrap().into_json().unwrap();
+    let first_v = pv.as_array().unwrap().iter().find(|v| v["version"] == first.as_str()).unwrap();
+    assert_eq!((first_v["pinned"].as_bool(), first_v["signed"].as_bool(), first_v["commit"].as_str()), (Some(false), Some(true), Some(first.as_str())), "{pv}");
+    let list: serde_json::Value = ureq::get(&format!("{}/api/repos/pk/packages", s.url)).set("Authorization", &format!("Bearer {reader}")).call().unwrap().into_json().unwrap();
+    assert_eq!((list[0]["newest"].as_str(), list[0]["versions"].as_u64(), list[0]["pinned"].as_u64()), (Some(second.as_str()), Some(2), Some(0)), "{list}");
     let got = tmp.path().join("got.tar.gz");
     ok(&mf(&s, &reader, &["-R", "pk", "package", "download", "builds", &first, "app.tar.gz", "-o", got.to_str().unwrap()]));
     assert_eq!(std::fs::read(&got).unwrap(), std::fs::read(&a).unwrap());

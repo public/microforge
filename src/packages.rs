@@ -34,6 +34,11 @@ pub struct VersionInfo {
     pub created_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<String>,
+    /// The CI run and commit that published it, when CI did (mf-2wg). A token's upload has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub files: Vec<FileInfo>,
 }
 
@@ -85,9 +90,11 @@ impl Forge {
         Ok(self.packages_dir(repo)?.join(package).join(version))
     }
 
-    /// The repo's packages and how many versions each has.
+    /// The repo's packages: how many versions each has, its newest, and how many are pinned
+    /// (mf-2wg's package page).
     pub fn package_list(&self, repo: &str) -> Result<serde_json::Value> {
         let dir = self.packages_dir(repo)?;
+        let pins = self.package_pins(repo).unwrap_or_default();
         let mut out = vec![];
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
@@ -95,8 +102,23 @@ impl Forge {
                 if !valid_name(&name) {
                     continue;
                 }
-                let n = std::fs::read_dir(e.path()).map(|r| r.flatten().filter(|v| v.path().join("version.json").is_file()).count()).unwrap_or(0);
-                out.push(serde_json::json!({ "package": name, "versions": n }));
+                let mut versions = vec![];
+                if let Ok(vd) = std::fs::read_dir(e.path()) {
+                    for v in vd.flatten() {
+                        if let Ok(Some(info)) = read_version(&v.path()) {
+                            versions.push(info);
+                        }
+                    }
+                }
+                versions.sort_by(|a, b| b.id.cmp(&a.id));
+                let pinned = pins.iter().filter(|p| p.package == name).count();
+                out.push(serde_json::json!({
+                    "package": name,
+                    "versions": versions.len(),
+                    "newest": versions.first().map(|v| v.version.clone()),
+                    "newest_created": versions.first().map(|v| v.created.clone()),
+                    "pinned": pinned,
+                }));
             }
         }
         out.sort_by(|a, b| a["package"].as_str().cmp(&b["package"].as_str()));
@@ -124,6 +146,32 @@ impl Forge {
             .ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))
     }
 
+    /// A version as the packages page reads it (mf-2wg): its own record, whether it is pinned,
+    /// and whether it carries a signature. Old CI versions get their commit from a 40-hex version.
+    pub fn package_version_view(&self, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        let v = self.package_version(repo, package, version)?;
+        self.version_view(repo, v)
+    }
+
+    /// A package's versions, newest first, each as the page reads it (mf-2wg).
+    pub fn package_versions_view(&self, repo: &str, package: &str) -> Result<serde_json::Value> {
+        let versions = self.package_versions(repo, package)?;
+        versions.into_iter().map(|v| self.version_view(repo, v)).collect::<Result<Vec<_>>>().map(serde_json::Value::Array)
+    }
+
+    fn version_view(&self, repo: &str, v: VersionInfo) -> Result<serde_json::Value> {
+        let pinned = self.pin_of(repo, &v.package, &v.version)?.is_some();
+        let signed = v.files.iter().any(|f| f.name.ends_with(".sig"));
+        let commit = v.commit.clone().or_else(|| {
+            (v.version.len() == 40 && v.version.bytes().all(|b| b.is_ascii_hexdigit())).then(|| v.version.clone())
+        });
+        let mut j = serde_json::to_value(&v).map_err(|e| Error::Internal(e.into()))?;
+        j["pinned"] = serde_json::json!(pinned);
+        j["signed"] = serde_json::json!(signed);
+        j["commit"] = serde_json::json!(commit);
+        Ok(j)
+    }
+
     /// A file to download: its path and size.
     pub fn package_file(&self, repo: &str, package: &str, version: &str, file: &str) -> Result<(PathBuf, u64)> {
         check("file", file)?;
@@ -135,6 +183,13 @@ impl Forge {
     /// Store an uploaded file. The body goes to a temporary file first, so the
     /// forge's lock is held only to check and rename, not while it arrives.
     pub fn package_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read) -> Result<FileInfo> {
+        self.package_upload_meta(p, repo, package, version, file, body, None, None)
+    }
+
+    /// An upload that records the CI run and commit that published it (mf-2wg), for the packages
+    /// page's "by which run and commit". A token's upload names neither.
+    #[allow(clippy::too_many_arguments)]
+    pub fn package_upload_meta(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read, run: Option<u64>, commit: Option<&str>) -> Result<FileInfo> {
         check("file", file)?;
         if file == "version.json" {
             return Err(Error::BadRequest("version.json is microforge's own".into()));
@@ -164,7 +219,7 @@ impl Forge {
         let _g = self.write.lock().unwrap();
         // Every process on the host shares version.json: hold its lock across the read and write.
         let lockf = self.packages_dir(repo)?.join(".lock");
-        let info = crate::store::with_file_lock(&lockf, || Ok(self.record_upload(p, repo, &dir, package, version, file, info, tmp)))
+        let info = crate::store::with_file_lock(&lockf, || Ok(self.record_upload(p, repo, &dir, package, version, file, info, tmp, run, commit)))
             .map_err(Error::Internal)??;
         let details = serde_json::json!({ "package": package, "version": version, "file": file, "size": info.size, "sha256": info.sha256 });
         self.audit(&self.repo(repo)?, p, "package_upload", details);
@@ -174,7 +229,7 @@ impl Forge {
     /// Add an uploaded file to its version's version.json, the file put in place: called with
     /// the packages' lock held.
     #[allow(clippy::too_many_arguments)]
-    fn record_upload(&self, p: &Principal, repo: &str, dir: &std::path::Path, package: &str, version: &str, file: &str, info: FileInfo, tmp: tempfile::NamedTempFile) -> Result<FileInfo> {
+    fn record_upload(&self, p: &Principal, repo: &str, dir: &std::path::Path, package: &str, version: &str, file: &str, info: FileInfo, tmp: tempfile::NamedTempFile, run: Option<u64>, commit: Option<&str>) -> Result<FileInfo> {
         let mut v = match read_version(dir)? {
             // A version is its creator's (mf-gah.2): no one else adds a file to it, a signed build included.
             Some(v) if v.created_by != p.actor() => {
@@ -201,6 +256,8 @@ impl Forge {
                 created: now(),
                 created_by: p.actor(),
                 on_behalf_of: p.on_behalf_of(),
+                run,
+                commit: commit.map(str::to_string),
                 files: vec![],
             },
         };
@@ -293,6 +350,33 @@ impl Forge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packages_views_say_newest_pinned_signed_and_which_ci_run_and_commit() {
+        // mf-2wg: what the package pages read: a package's newest and pinned count, a version's
+        // pin and signature, and the CI run and commit that published it.
+        let f = crate::testfx::fx();
+        let commit = "a".repeat(40);
+        let mut one = &b"one"[..];
+        f.forge.package_upload_meta(&f.owner, "r", "builds", "v1", "app.tar.gz", &mut one, Some(7), Some(&commit)).unwrap();
+        let mut sig = &b"sig"[..];
+        f.forge.package_upload_meta(&f.owner, "r", "builds", "v1", "app.tar.gz.sig", &mut sig, Some(7), Some(&commit)).unwrap();
+        let mut two = &b"two"[..];
+        f.forge.package_upload(&f.owner, "r", "builds", "v2", "app.tar.gz", &mut two).unwrap();
+        let list = f.forge.package_list("r").unwrap();
+        assert_eq!((list[0]["package"].as_str(), list[0]["versions"].as_u64(), list[0]["newest"].as_str(), list[0]["pinned"].as_u64()), (Some("builds"), Some(2), Some("v2"), Some(0)), "{list}");
+        let v = f.forge.package_version_view("r", "builds", "v1").unwrap();
+        assert_eq!((v["pinned"].as_bool(), v["signed"].as_bool(), v["run"].as_u64(), v["commit"].as_str()), (Some(false), Some(true), Some(7), Some(commit.as_str())), "{v}");
+        f.forge.package_pin(&f.owner, "r", "builds", "v1").unwrap();
+        let v = f.forge.package_version_view("r", "builds", "v1").unwrap();
+        assert_eq!(v["pinned"], true, "{v}");
+        let list = f.forge.package_list("r").unwrap();
+        assert_eq!(list[0]["pinned"].as_u64(), Some(1), "{list}");
+        // A token's upload names no CI run; a 40-hex version is still its commit.
+        let vs = f.forge.package_versions_view("r", "builds").unwrap();
+        assert_eq!(vs[0]["version"], "v2", "newest first: {vs}");
+        assert!(vs[0]["run"].is_null() && vs[0]["commit"].is_null(), "{vs}");
+    }
 
     #[test]
     fn names() {

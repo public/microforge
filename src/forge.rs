@@ -277,6 +277,11 @@ fn queue_cached(repo: &Path) -> Option<CachedQueue> {
     QUEUE_CACHE.lock().unwrap().as_ref().and_then(|m| m.get(repo)).cloned()
 }
 
+/// Whether a build for `repo` is running (the warmer's, or a request's).
+fn queue_is_building(repo: &Path) -> bool {
+    QUEUE_BUILDING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(repo))
+}
+
 fn queue_cache_put(repo: &Path, items: Vec<Value>, started: chrono::DateTime<chrono::Utc>, built: chrono::DateTime<chrono::Utc>) {
     let mut g = QUEUE_CACHE.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
@@ -1038,25 +1043,36 @@ impl Forge {
         for name in repos {
             let path = self.root.repo_path(&name).map_err(|e| Error::BadRequest(e.to_string()))?;
             let dirty = queue_dirty_marker(&self.root.dir, &name).exists();
-            let warm = queue_cached(&path).filter(|c| !dirty && (chrono::Utc::now() - c.built).num_seconds() < 30);
+            // A build in progress may have taken the dirty mark but not yet replaced the copy: a
+            // warm copy read now could predate the write that started it.
+            let warm = queue_cached(&path).filter(|c| !dirty && !queue_is_building(&path) && (chrono::Utc::now() - c.built).num_seconds() < 30);
+            let build = || -> Result<Vec<Value>> {
+                // Taken before the build, as the warmer does: a write during it marks it again.
+                let _ = take_queue_dirty(&self.root.dir, &name);
+                let started = chrono::Utc::now();
+                let v = self.queue_with(Some(&name), false, 8)?.as_array().cloned().unwrap_or_default();
+                queue_cache_put(&path, v.clone(), started, chrono::Utc::now());
+                Ok(v)
+            };
             let built = match warm {
                 Some(c) => c.items,
                 None => {
-                    let built = queue_build_once(&path, std::time::Duration::from_secs(30), || -> Result<Vec<Value>> {
-                        // Taken before the build, as the warmer does: a write during it marks it again.
-                        let _ = take_queue_dirty(&self.root.dir, &name);
-                        let started = chrono::Utc::now();
-                        let v = self.queue_with(Some(&name), false, 8)?.as_array().cloned().unwrap_or_default();
-                        queue_cache_put(&path, v.clone(), started, chrono::Utc::now());
-                        Ok(v)
-                    });
-                    match built {
-                        Some(v) => v?,
-                        // Another request's build: its copy (or, if it failed, the one before).
-                        None => match queue_cached(&path) {
-                            Some(c) => c.items,
-                            None => self.queue_with(Some(&name), true, 0)?.as_array().cloned().unwrap_or_default(),
-                        },
+                    // Another build (the warmer's) can end with a copy older than a write that
+                    // landed while it ran: its dirty mark is still there. Build once more rather
+                    // than answer the fresh read with the copy before the write (mf-2wg saw a
+                    // queue read after a merge still say the branch was not behind main).
+                    let mut retries = 0;
+                    loop {
+                        if let Some(v) = queue_build_once(&path, std::time::Duration::from_secs(30), &build) {
+                            break v?;
+                        }
+                        if (!queue_dirty_marker(&self.root.dir, &name).exists() && !queue_is_building(&path)) || retries >= 3 {
+                            break match queue_cached(&path) {
+                                Some(c) => c.items,
+                                None => self.queue_with(Some(&name), true, 0)?.as_array().cloned().unwrap_or_default(),
+                            };
+                        }
+                        retries += 1;
                     }
                 }
             };

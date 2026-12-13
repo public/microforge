@@ -604,6 +604,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         }
         (Get, ["api", "repos", r, "ci", "branches"]) => json_resp(200, &forge.ci_branches(r)?),
         (Get, ["ui", "ci", ..]) => html_resp(crate::web::ci_page()),
+        (Get, ["ui", "packages"]) | (Get, ["ui", "packages", ..]) => html_resp(crate::web::packages_page()),
         (Get, ["ui", "needs"]) => html_resp(crate::web::needs_page()),
         (Get, ["ui", "queue"]) | (Get, ["ui", "queue", ..]) => html_resp(crate::web::queue_page()),
         (Get, ["ui", "branches"]) | (Get, ["ui", "branches", ..]) => html_resp(crate::web::branches_page()),
@@ -665,8 +666,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         }
         (Get, ["api", "repos", r, "commits", rev]) => json_resp(200, &forge.commit(r, rev, query_param(query, "since").as_deref())?),
         (Get, ["api", "repos", r, "packages"]) => json_resp(200, &forge.package_list(r)?),
-        (Get, ["api", "repos", r, "packages", pkg]) => json_resp(200, &json!(forge.package_versions(r, pkg)?)),
-        (Get, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &json!(forge.package_version(r, pkg, ver)?)),
+        (Get, ["api", "repos", r, "packages", pkg]) => json_resp(200, &forge.package_versions_view(r, pkg)?),
+        (Get, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &forge.package_version_view(r, pkg, ver)?),
         (Delete, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &forge.package_delete(p, r, pkg, ver)?),
         (Get, ["api", "repos", r, "pins"]) => json_resp(200, &json!(forge.package_pins(r)?)),
         (Post, ["api", "repos", r, "pins"]) => json_resp(201, &forge.package_pin(p, r, &need(body, query, "package")?, &need(body, query, "version")?)?),

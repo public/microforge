@@ -51,7 +51,7 @@ const live = s => s === 'running' || s === 'queued';
 const short = r => r.replace(/^refs\/heads\//, '');
 const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub'), logEl = document.getElementById('log'), logBar = document.getElementById('logbar');
 const here = link('/ui/ci', 'CI'); here.setAttribute('aria-current', 'page');
-nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), here);
+nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/packages', 'Packages'), here);
 if (repo) nav.append(link('/ui/ci/' + encodeURIComponent(repo), repo));
 function row(cells) {{ const tr = el('tr'); for (const c of cells) {{ const td = el('td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 function status(s) {{ return el('span', s || 'none', 's ' + (s || '')); }}
@@ -132,7 +132,7 @@ async function run() {{
     const left = leftOf(ci.started, st.typical);
     parts.push(' · ', el('span', 'running ' + took(secsSince(ci.started)) + (left ? ' · ' + left : ''), 'when'));
   }}
-  parts.push(' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'));
+  parts.push(' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'), ' · ', link('/ui/packages/' + encodeURIComponent(repo), 'Packages'));
   sub.replaceChildren(...parts);
   const t = el('table'); t.append(head(['', 'job', 'summary', 'took']));
   for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, el('span', jobTiming(j, st.typical), 'when')]); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
@@ -153,6 +153,86 @@ async function run() {{
 (branch ? run() : repo ? branches() : repos()).catch(e => say(e.message));
 </script>"#
     )
+}
+
+/// `GET /ui/packages`, `/ui/packages/<repo>`, `/<package>` and `/<version>` (mf-2wg): the repos,
+/// a repo's packages and their newest versions, one package's versions (when, by whom, which CI
+/// run and commit, pinned, signed), and one version's files with their downloads. Read-only: mf
+/// package upload, delete and pin stay in the CLI.
+pub fn packages_page() -> String {
+    PAGE_HEAD.to_string()
+        + r#"<nav id="nav">"# + NAV_LOGO + r#"</nav><h1 id="h">Packages</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
+<script>
+const parts = location.pathname.replace(/^\/ui\/packages\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
+const repo = parts[0] || '', pkg = parts[1] || '', ver = parts.slice(2).join('/');
+const enc = s => s.split('/').map(encodeURIComponent).join('/');
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
+async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
+function row(cells, tag) { const tr = el('tr'); for (const c of cells) { const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); } return tr; }
+const when = iso => { const w = el('span', ago(iso), 'when'); w.title = iso; return w; };
+const short = s => (s || '').slice(0, 12);
+const bytes = n => n < 1000 ? n + ' B' : n < 1000000 ? (n / 1000).toFixed(1) + ' KB' : (n / 1000000).toFixed(1) + ' MB';
+const who = v => (v.created_by || '?') + (v.on_behalf_of ? ' for ' + v.on_behalf_of : '');
+const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub');
+const here = link('/ui/packages', 'Packages'); here.setAttribute('aria-current', 'page');
+nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link('/ui/branches', 'Branches'), link('/ui/ci', 'CI'), here);
+if (repo) nav.append(link('/ui/packages/' + encodeURIComponent(repo), repo));
+if (pkg) nav.append(link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(pkg), pkg));
+async function drawRepos() {
+  const rs = await get('/api/repos'); const t = el('table'); t.append(row(['repo'], 'th'));
+  for (const r of rs) t.append(row([link('/ui/packages/' + encodeURIComponent(r), r)]));
+  sub.textContent = rs.length + (rs.length === 1 ? ' repo.' : ' repos.');
+  body.replaceChildren(t);
+}
+async function drawPackages() {
+  document.getElementById('h').textContent = 'Packages: ' + repo;
+  const ps = await get('/api/repos/' + encodeURIComponent(repo) + '/packages');
+  const t = el('table'); t.append(row(['package', 'newest', 'versions', 'pinned'], 'th'));
+  for (const p of ps) t.append(row([
+    link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(p.package), p.package),
+    p.newest == null ? '' : link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(p.package) + '/' + encodeURIComponent(p.newest), p.newest),
+    String(p.versions || 0), p.pinned ? String(p.pinned) : '—'
+  ]));
+  if (!ps.length) t.append(row(['No packages.', '', '', '']));
+  sub.textContent = ps.length + (ps.length === 1 ? ' package.' : ' packages.');
+  body.replaceChildren(t);
+}
+async function drawVersions() {
+  document.getElementById('h').textContent = 'Package: ' + repo + '/' + pkg;
+  const vs = await get('/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg));
+  const t = el('table'); t.append(row(['version', 'when', 'by', 'run', 'commit', 'pinned', 'signed'], 'th'));
+  for (const v of vs) {
+    const commit = v.commit ? link('/ui/ci/' + encodeURIComponent(repo) + '/main?sha=' + encodeURIComponent(v.commit), short(v.commit)) : '—';
+    t.append(row([
+      link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(v.version), v.version),
+      when(v.created), who(v), v.run != null ? 'run ' + v.run : '—', commit, v.pinned ? 'pinned' : '—', v.signed ? 'signed' : '—'
+    ]));
+  }
+  if (!vs.length) t.append(row(['No versions.', '', '', '', '', '', '']));
+  sub.textContent = vs.length + (vs.length === 1 ? ' version, newest first.' : ' versions, newest first.');
+  body.replaceChildren(t);
+}
+async function drawVersion() {
+  document.getElementById('h').textContent = pkg + ' ' + ver;
+  const v = await get('/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver));
+  const facts = [el('code', ver), ' ', when(v.created), ' by ' + who(v), v.pinned ? ' · pinned' : '', v.signed ? ' · signed' : ''];
+  if (v.run != null) facts.push(' · run ' + v.run);
+  if (v.commit) facts.push(' · commit ', link('/ui/ci/' + encodeURIComponent(repo) + '/main?sha=' + encodeURIComponent(v.commit), short(v.commit)));
+  sub.replaceChildren(...facts);
+  const sigs = new Set((v.files || []).filter(f => f.name.endsWith('.sig')).map(f => f.name));
+  const t = el('table'); t.append(row(['file', 'size', 'sha256', 'signature'], 'th'));
+  for (const f of v.files || []) {
+    const base = '/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver) + '/' + encodeURIComponent(f.name);
+    const sig = (v.files || []).find(x => x.name === f.name + '.sig');
+    const sigLink = sig ? link('/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver) + '/' + encodeURIComponent(sig.name), sig.name) : (sigs.has(f.name) ? '—' : '—');
+    t.append(row([link(base, f.name), bytes(f.size), el('code', f.sha256), sigLink]));
+  }
+  if (!(v.files || []).length) t.append(row(['No files.', '', '', '']));
+  body.replaceChildren(t);
+}
+(repo ? (pkg ? (ver ? drawVersion() : drawVersions()) : drawPackages()) : drawRepos()).catch(e => say(e.message));
+</script>"#
 }
 
 /// `GET /ui/queue` and `/ui/queue/<repo>` (mf-gs3): the repos and the size of each one's merge
@@ -254,7 +334,7 @@ function drainLine(drain, id) {
 }
 const nav = document.getElementById('nav');
 const here = link('/ui/queue', 'Queue'); here.setAttribute('aria-current', 'page');
-nav.append(link('/ui/needs', 'What needs you'), here, link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/ci', 'CI'));
+nav.append(link('/ui/needs', 'What needs you'), here, link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/ci', 'CI'), link('/ui/packages', 'Packages'));
 if (repo) nav.append(link('/ui/queue/' + encodeURIComponent(repo), repo));
 async function drawRepos() {
   const [repos, queue] = await Promise.all([get('/api/repos'), get('/api/queue?known=1')]);
@@ -384,7 +464,7 @@ const timing = b => {
 };
 const nav = document.getElementById('nav');
 const here = link('/ui/branches', 'Branches'); here.setAttribute('aria-current', 'page');
-nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), here, link('/ui/ci', 'CI'));
+nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), here, link('/ui/ci', 'CI'), link('/ui/packages', 'Packages'));
 if (repo) nav.append(link('/ui/branches/' + encodeURIComponent(repo), repo));
 async function drawRepos() {
   const repos = await get('/api/repos');
@@ -431,7 +511,7 @@ tick();
 pub fn needs_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<nav id="nav">{NAV_LOGO}<a href="/ui/needs" aria-current="page">What needs you</a><a href="/ui/queue">Queue</a><a href="/ui/branches">Branches</a><a href="/ui/ci">CI</a></nav><h1>What needs you</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
+<nav id="nav">{NAV_LOGO}<a href="/ui/needs" aria-current="page">What needs you</a><a href="/ui/queue">Queue</a><a href="/ui/branches">Branches</a><a href="/ui/ci">CI</a><a href="/ui/packages">Packages</a></nav><h1>What needs you</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
 <script>
 const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
 const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
@@ -486,7 +566,7 @@ async function post(path, body) { const r = await fetch(path, { method: 'POST', 
 const api = '/api/repos/' + encodeURIComponent(repo), q = '?ref=' + encodeURIComponent(branch);
 document.body.classList.add('review');
 const nav = document.getElementById('nav'), body = document.getElementById('body');
-nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link('/ui/branches/' + encodeURIComponent(repo), 'Branches'), link('/ui/ci', 'CI'), link('/ui/ci/' + encodeURIComponent(repo), repo));
+nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link('/ui/branches/' + encodeURIComponent(repo), 'Branches'), link('/ui/ci', 'CI'), link('/ui/packages', 'Packages'), link('/ui/ci/' + encodeURIComponent(repo), repo));
 document.getElementById('h').textContent = branch;
 
 // The page's parts, made once: the thread list with its filters, the threads on the whole branch,
@@ -713,6 +793,23 @@ tick();
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_packages_pages_list_versions_files_and_their_downloads() {
+        // mf-2wg: a repo's packages with newest and pins, a package's versions newest first with
+        // when/by/run/commit/pin/signature, and a version's files with size, sha256 and download.
+        let page = super::packages_page();
+        assert!(page.contains("/ui/packages/") && page.contains("api/repos/' + encodeURIComponent(repo) + '/packages"), "the pages read the package API");
+        assert!(page.contains("row(['package', 'newest', 'versions', 'pinned']"), "a repo's packages");
+        assert!(page.contains("row(['version', 'when', 'by', 'run', 'commit', 'pinned', 'signed']"), "a package's versions, newest first");
+        assert!(page.contains("row(['file', 'size', 'sha256', 'signature']"), "a version's files");
+        assert!(page.contains("/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver) + '/' + encodeURIComponent(f.name)"), "each file downloads");
+        assert!(page.contains("v.pinned") && page.contains("v.signed") && page.contains("v.run") && page.contains("v.commit"), "pinned, signed, run and commit show");
+        for page in [super::ci_page(), super::queue_page(), super::branches_page(), super::needs_page(), super::review_page()] {
+            assert!(page.contains("'/ui/packages'") || page.contains("\"/ui/packages\""), "the nav links packages");
+        }
+        assert!(super::ci_page().contains("link('/ui/packages/' + encodeURIComponent(repo), 'Packages')"), "a run links its repo's packages");
+    }
+
     #[test]
     fn the_review_page_shows_an_lfs_object_with_its_sizes_and_download_not_its_pointer_lines() {
         // mf-1l2.4: the file's lines are the object, not the pointer; a thread on the whole file

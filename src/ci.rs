@@ -2921,7 +2921,7 @@ fn publish_files(ctx: &JobCtx, job_id: &str, p: &workflow::Publish, dir: &Path, 
         bail!("publish: {} {version} exists already (versions never change: delete it to publish again)", p.package);
     }
     let ci = Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
-    let up = |name: &str, body: &mut dyn std::io::Read| ctx.forge.package_upload(&ci, ctx.repo_name, &p.package, &version, name, body).map_err(|e| anyhow::anyhow!("publish: {name}: {e:?}"));
+    let up = |name: &str, body: &mut dyn std::io::Read| ctx.forge.package_upload_meta(&ci, ctx.repo_name, &p.package, &version, name, body, Some(ctx.run), Some(ctx.sha)).map_err(|e| anyhow::anyhow!("publish: {name}: {e:?}"));
     let mut sums = vec![];
     for (rel, path) in &files {
         let name = rel.rsplit('/').next().unwrap_or(rel);
