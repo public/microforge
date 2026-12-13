@@ -1133,6 +1133,9 @@ fn no_room(s: &str) -> bool {
         // wicket's ledger was held by another of its processes and the spawn gave up waiting for
         // its lock: wicket says to try again (2026-12-13: run 4047 errored after waiting 1h45m).
         || (s.contains("the ledger is busy") && s.contains("try again"))
+        // wicket's control host was briefly out of reach, and wicket says to retry in a minute
+        // (2026-12-13: pen's run 4384 errored before its box started).
+        || (s.contains("the control host is unreachable") && s.contains("Retry"))
 }
 
 /// Jobs waiting for room, per box size, in the order they started waiting (mf-c4s): only the
@@ -2511,6 +2514,7 @@ mod tests {
         assert!(no_room("starting the job's box: gateway spawn: not started: no node of this tenant may take this box now: local (5.0 vCPU, 6477 MiB free), ovh (no label ci (wanted ci=true))"));
         assert!(!no_room("starting the job's box: gateway spawn: not started: image not allowed"));
         assert!(no_room("starting the job's box: gateway spawn: not started: the ledger is busy: another wicket process (wicketd, the console, the reconciler or a run) held its write lock for longer than this one waits (5 s); try again (sqlite: database is locked)"), "wicket's busy ledger is asked again, not a failure");
+        assert!(no_room("starting the job's box: gateway spawn: the control host is unreachable (the control host is unreachable): this needs it. Retry this call in a minute; if it was a wait (await_grant, await_message), call it again."), "wicket's unreachable control host is asked again, not a failure (run 4384)");
     }
 
     #[test]
