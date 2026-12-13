@@ -2,13 +2,17 @@
 //! store (B2, or any S3 store) canonical and a size-capped local cache in front of it.
 //!
 //!   MF_ROOT/lfs/cache/<aa>/<bb>/<oid>    whole objects; the least recently used go first
-//!   lfs/manifests/<oid>                  an object's size and the hashes of its chunks
+//!   lfs/manifests/<oid>                  an object's size and the hashes of its chunks, or a small
+//!                                        object's bytes themselves (mf-1l2.13)
 //!   lfs/chunks/<aa>/<bb>/<hash>          each zstd-compressed when that is smaller, raw otherwise
 //!
 //! Clients never talk to the store: they upload to, and download from, mf itself (basic transfer),
 //! and mf answers an upload only once the store has it. A manifest lists its chunks, so FastCDC's
 //! many arrive later without a format change; every object is one chunk now, content-addressed by
-//! its plain sha256 like the rest, so two versions that share a chunk in the store share it.
+//! its plain sha256 like the rest, so two versions that share a chunk in the store share it. An
+//! object of at most `[lfs] inline_max_kb` carries its bytes in the manifest itself instead (when
+//! the operator turns that on), so it is one PUT rather than a chunk PUT and a manifest PUT; every
+//! object stored before that keeps its chunk.
 //!
 //! Which repo holds which object is in mf.db (store.rs, `lfs_objects`): the store has objects, not
 //! repos, and a repo serves only the oids recorded for it.
@@ -17,6 +21,7 @@ use crate::config::Principal;
 use crate::forge::{Error, Forge};
 use crate::s3::{Client, S3Config};
 use anyhow::Context;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -38,6 +43,13 @@ pub struct LfsConfig {
     /// How long an unreferenced object stays before a GC pass removes it (mf-1l2.6).
     #[serde(default = "default_gc_grace_days")]
     pub gc_grace_days: u64,
+    /// How large an object may be and still be carried in its manifest, in KiB (mf-1l2.13): one
+    /// PUT instead of a chunk PUT and a manifest PUT. 0, the default, keeps every object's chunk,
+    /// so deploying a build that reads both forms writes nothing new; turn it on (64 is a sensible
+    /// cap) once that build has been deployed and stayed, so a rollback can never meet a manifest
+    /// it cannot read.
+    #[serde(default)]
+    pub inline_max_kb: u64,
     /// Where the canonical copies live, under its own key (never the backups').
     pub s3: S3Config,
 }
@@ -59,12 +71,26 @@ impl LfsConfig {
     }
 }
 
-/// An object's manifest in the store: its size, and the chunks that make it up in order.
+/// An object's manifest in the store: its size, and the chunks that make it up in order -- or its
+/// own bytes when it is small enough to carry them inline (mf-1l2.13).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     pub oid: String,
     pub size: u64,
     pub chunks: Vec<Chunk>,
+    /// The object's bytes in the manifest, base64, for one at most `[lfs] inline_max_kb` when that
+    /// is on: then it is one PUT to the store, not a chunk's and a manifest's. Absent for every
+    /// other object, and for every manifest written before this (which keeps its chunk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<Inline>,
+}
+
+/// A small object's bytes carried in its manifest (mf-1l2.13).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Inline {
+    /// base64 of the stored bytes: zstd when that is smaller, raw otherwise.
+    pub bytes: String,
+    pub zstd: bool,
 }
 
 /// One chunk of an object. One per object now; FastCDC's many later.
@@ -81,6 +107,15 @@ pub struct Chunk {
 /// A chunk no manifest names is swept only once it's this old: an upload puts its chunk, then its
 /// manifest, outside the GC lock, and a pass between the two mustn't take the chunk.
 const CHUNK_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// An object at most this large carries its bytes in its manifest itself (mf-1l2.13), so it is one
+/// PUT to the store instead of a chunk PUT and a manifest PUT. For the many small files of a
+/// reference archive (JSON, XML, thumbnails) that second request doubled the cost, and neither
+/// payload is large enough for its bytes to matter. A bigger object keeps the chunk form.
+///
+/// Off by default: `[lfs]`'s `inline_max_kb` is 0 until an operator turns it on, once a build that
+/// reads both forms has been deployed and stayed (a rollback can't meet a manifest it can't read).
+const INLINE_MAX_KB: u64 = 64;
 
 /// How many uploads the rolling summary keeps: the "last N" its line and `mf lfs status` report.
 const UPLOAD_WINDOW: usize = 100;
@@ -109,8 +144,9 @@ pub struct UploadTimes {
     /// mf.db's lookups and the record, under that lock.
     pub record_ms: u64,
     pub cache_ms: u64,
-    /// How many PUTs the upload sent: a shared object sends none, and a store that lost an object's
-    /// last holder sends its chunk and manifest again inside the lock.
+    /// How many PUTs the upload sent: a shared object sends none, a small one inlined in its
+    /// manifest (mf-1l2.13) sends no chunk PUT, and a store that lost an object's last holder sends
+    /// its chunk and manifest again inside the lock.
     pub chunk_puts: u64,
     pub manifest_puts: u64,
 }
@@ -334,6 +370,12 @@ impl Lfs {
         self.cfg.max_object_mb << 20
     }
 
+    /// How large an object may be and still be carried in its manifest (mf-1l2.13), in bytes; 0 is
+    /// off, and keeps every object's chunk.
+    fn inline_max(&self) -> u64 {
+        self.cfg.inline_max_kb << 10
+    }
+
     pub fn cache_path(&self, oid: &str) -> PathBuf {
         self.root.join("lfs/cache").join(&oid[..2]).join(&oid[2..4]).join(oid)
     }
@@ -513,11 +555,30 @@ impl Lfs {
         Ok(())
     }
 
-    /// Put an object in the store: its chunk(s), then the manifest that names them, last, so a
-    /// manifest in the store never lists a chunk that isn't there yet.
+    /// Put an object in the store. A small one (at most `[lfs] inline_max_kb`, when that is on)
+    /// carries its bytes in its manifest, so it is one PUT (mf-1l2.13); any other puts its
+    /// chunk(s), then the manifest that names them, last, so a manifest in the store never lists a
+    /// chunk that isn't there yet.
     fn put_object(&self, oid: &str, size: u64, plain: &Path, times: &mut UploadTimes) -> anyhow::Result<()> {
-        let chunk = self.put_chunk(plain, times)?;
-        let manifest = Manifest { oid: oid.to_string(), size, chunks: vec![chunk] };
+        let inline_max = self.inline_max();
+        let manifest = if inline_max > 0 && size <= inline_max {
+            // One PUT: the bytes, zstd-compressed when that makes them smaller, base64 in the
+            // manifest. At this size the whole object fits in memory as a chunk's would.
+            let started = std::time::Instant::now();
+            let data = std::fs::read(plain)?;
+            let mut packed = Vec::new();
+            {
+                let mut enc = zstd::stream::write::Encoder::new(&mut packed, 3)?;
+                enc.write_all(&data)?;
+                enc.finish()?;
+            }
+            let (bytes, zstd) = if packed.len() < data.len() { (packed, true) } else { (data, false) };
+            times.compress_ms += millis(started.elapsed());
+            Manifest { oid: oid.to_string(), size, chunks: vec![], inline: Some(Inline { bytes: base64::engine::general_purpose::STANDARD.encode(bytes), zstd }) }
+        } else {
+            let chunk = self.put_chunk(plain, times)?;
+            Manifest { oid: oid.to_string(), size, chunks: vec![chunk], inline: None }
+        };
         let mut f = self.tmp()?;
         let body = serde_json::to_vec(&manifest)?;
         f.write_all(&body)?;
@@ -658,28 +719,51 @@ impl Lfs {
         let mut out = self.tmp()?;
         let mut whole = Sha256::new();
         let mut total = 0u64;
-        for c in &manifest.chunks {
-            if !valid_oid(&c.hash) {
-                return Err(Error::Internal(anyhow::anyhow!("the store's manifest of {oid} names a bad chunk hash {:?}", c.hash)));
+        if let Some(inline) = &manifest.inline {
+            // A small object's bytes are in its manifest (mf-1l2.13): one GET, no chunk.
+            if !manifest.chunks.is_empty() {
+                return Err(Error::Internal(anyhow::anyhow!("the store's manifest of {oid} carries its bytes inline and names chunks too")));
             }
-            let stored = self.tmp()?;
-            self.s3
-                .get_file(&self.s3.key(&chunk_key(&c.hash)), stored.path())
-                .map_err(|e| Error::Internal(e.context(format!("getting chunk {} of {oid} from the store", c.hash))))?;
-            let mut f = std::fs::File::open(stored.path())?;
+            let stored = base64::engine::general_purpose::STANDARD
+                .decode(&inline.bytes)
+                .map_err(|e| Error::Internal(anyhow::anyhow!("the store's manifest of {oid}: its bytes are not base64: {e}")))?;
             let mut chunk = Sha256::new();
-            let n = if c.zstd {
-                let mut dec = zstd::stream::read::Decoder::new(f)
-                    .map_err(|e: std::io::Error| Error::Internal(anyhow::Error::from(e).context(format!("chunk {} of {oid} is not zstd", c.hash))))?;
+            let n = if inline.zstd {
+                let mut dec = zstd::stream::read::Decoder::new(&stored[..])
+                    .map_err(|e: std::io::Error| Error::Internal(anyhow::Error::from(e).context(format!("the bytes in the store's manifest of {oid} are not zstd"))))?;
                 copy_both(&mut dec, out.as_file_mut(), &mut chunk, &mut whole)?
             } else {
-                copy_both(&mut f, out.as_file_mut(), &mut chunk, &mut whole)?
+                copy_both(&mut &stored[..], out.as_file_mut(), &mut chunk, &mut whole)?
             };
             let got = hex::encode(chunk.finalize());
-            if n != c.size || got != c.hash {
-                return Err(Error::Internal(anyhow::anyhow!("chunk {} of {oid} in the store is {n} bytes with sha256 {got}, not {} at {}", c.hash, c.hash, c.size)));
+            if n != size || got != oid {
+                return Err(Error::Internal(anyhow::anyhow!("the object in the store's manifest of {oid} is {n} bytes with sha256 {got}, not {size} at {oid}")));
             }
-            total += n;
+            total = n;
+        } else {
+            for c in &manifest.chunks {
+                if !valid_oid(&c.hash) {
+                    return Err(Error::Internal(anyhow::anyhow!("the store's manifest of {oid} names a bad chunk hash {:?}", c.hash)));
+                }
+                let stored = self.tmp()?;
+                self.s3
+                    .get_file(&self.s3.key(&chunk_key(&c.hash)), stored.path())
+                    .map_err(|e| Error::Internal(e.context(format!("getting chunk {} of {oid} from the store", c.hash))))?;
+                let mut f = std::fs::File::open(stored.path())?;
+                let mut chunk = Sha256::new();
+                let n = if c.zstd {
+                    let mut dec = zstd::stream::read::Decoder::new(f)
+                        .map_err(|e: std::io::Error| Error::Internal(anyhow::Error::from(e).context(format!("chunk {} of {oid} is not zstd", c.hash))))?;
+                    copy_both(&mut dec, out.as_file_mut(), &mut chunk, &mut whole)?
+                } else {
+                    copy_both(&mut f, out.as_file_mut(), &mut chunk, &mut whole)?
+                };
+                let got = hex::encode(chunk.finalize());
+                if n != c.size || got != c.hash {
+                    return Err(Error::Internal(anyhow::anyhow!("chunk {} of {oid} in the store is {n} bytes with sha256 {got}, not {} at {}", c.hash, c.hash, c.size)));
+                }
+                total += n;
+            }
         }
         let got = hex::encode(whole.finalize());
         if total != size || got != oid {
@@ -1230,7 +1314,6 @@ fn source_lfs(from: &str) -> (String, Option<String>) {
         None => (None, authority),
     };
     let scheme = if scheme.is_empty() { String::new() } else { format!("{scheme}://") };
-    use base64::Engine;
     let auth = info.map(|i| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(i)));
     (format!("{scheme}{host}{path}/info/lfs/objects/batch"), auth)
 }
@@ -1534,7 +1617,8 @@ mod tests {
         l
     }
 
-    /// The `[lfs]` this fixture's store would have in mf.toml: its cache cap from `cache_gb`.
+    /// The `[lfs]` this fixture's store would have in mf.toml: its cache cap from `cache_gb`,
+    /// and the inline cap on (mf-1l2.13's tests, except the one that tests it is off by default).
     fn lfs_cfg(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3) -> LfsConfig {
         let secret = f.d.path().join("lfs.secret");
         std::fs::write(&secret, "s").unwrap();
@@ -1542,6 +1626,7 @@ mod tests {
             cache_gb: 1,
             max_object_mb: 8,
             gc_grace_days: 14,
+            inline_max_kb: INLINE_MAX_KB,
             s3: S3Config { endpoint: s3.url.clone(), bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
         }
     }
@@ -1551,10 +1636,11 @@ mod tests {
         std::fs::write(
             &f.forge.root.config,
             format!(
-                "[lfs]\ncache_gb = {}\nmax_object_mb = {}\ngc_grace_days = {}\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"{}\"\nregion = \"{}\"\nprefix = \"{}\"\naccess_key_id = \"{}\"\nsecret_file = \"{}\"\n",
+                "[lfs]\ncache_gb = {}\nmax_object_mb = {}\ngc_grace_days = {}\ninline_max_kb = {}\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"{}\"\nregion = \"{}\"\nprefix = \"{}\"\naccess_key_id = \"{}\"\nsecret_file = \"{}\"\n",
                 cfg.cache_gb,
                 cfg.max_object_mb,
                 cfg.gc_grace_days,
+                cfg.inline_max_kb,
                 cfg.s3.endpoint,
                 cfg.s3.bucket,
                 cfg.s3.region,
@@ -1570,6 +1656,16 @@ mod tests {
         let oid = sha(body);
         l.upload(repo, &oid, body.len() as u64, &mut Cursor::new(body)).unwrap();
         oid
+    }
+
+    /// A body just over the inline cap, for the tests that need the chunk-and-manifest form now
+    /// that a small object may be carried in its manifest instead (mf-1l2.13).
+    fn large(seed: &str) -> Vec<u8> {
+        let mut body = seed.as_bytes().to_vec();
+        while body.len() <= (INLINE_MAX_KB << 10) as usize {
+            body.extend_from_slice(seed.as_bytes());
+        }
+        body
     }
 
     fn later(days: i64) -> chrono::DateTime<chrono::Utc> {
@@ -1953,7 +2049,7 @@ mod tests {
         for body in [b"the first object".as_slice(), b"the second object".as_slice()] {
             upload(&routed(&f), "r", body);
         }
-        assert_eq!(s3.puts.load(Ordering::SeqCst), 4, "each upload is two PUTs: its chunk, then its manifest");
+        assert_eq!(s3.puts.load(Ordering::SeqCst), 2, "each small object is one PUT, its manifest carrying it (mf-1l2.13)");
         assert_eq!(s3.connections.load(Ordering::SeqCst), 1, "one connection carried every PUT; a client per request would have opened one for each");
     }
 
@@ -2017,7 +2113,7 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let body = b"brought back by a push\n".repeat(40);
+        let body = large("brought back by a push\n");
         let oid = upload(&l, "r", &body);
         let mine = f.forge.root.dir.clone();
         let (oid2, size) = (oid.clone(), body.len());
@@ -2077,7 +2173,7 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let body = b"written while the lock is held\n".repeat(30);
+        let body = large("written while the lock is held\n");
         let oid = sha(&body);
         let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
@@ -2127,7 +2223,7 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let body = b"nobody refers to these bytes\n".repeat(50);
+        let body = large("nobody refers to these bytes\n");
         let oid = upload(&l, "r", &body);
         assert!(l.cache_path(&oid).exists());
         let r = l.gc_at(later(15), false).unwrap();
@@ -2144,10 +2240,10 @@ mod tests {
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
         let kinds = ["refs/heads/live", "refs/tags/v1", "refs/mf/reviews/1", "refs/notes/ci"];
-        let oids: Vec<String> = kinds.iter().copied().map(|kind| {
-            let body = format!("on {kind}\n").into_bytes();
-            let oid = upload(&l, "r", &body);
-            let sha = pointer_commit(&f, &body);
+        let bodies: Vec<Vec<u8>> = kinds.iter().map(|kind| large(&format!("on {kind}\n"))).collect();
+        let oids: Vec<String> = kinds.iter().copied().zip(&bodies).map(|(kind, body)| {
+            let oid = upload(&l, "r", body);
+            let sha = pointer_commit(&f, body);
             put_ref(&f, "r", kind, &sha);
             if kind != "refs/heads/live" {
                 // The commit is reachable only from the ref under test, not also a branch.
@@ -2162,7 +2258,7 @@ mod tests {
             assert!(has_manifest(&s3, oid), "{oid} stayed");
             assert!(has_chunk(&s3, oid), "{oid}'s chunk stayed");
             assert!(l.cache_path(oid).exists(), "{oid} stayed cached");
-            assert_eq!(l.held("r", oid).unwrap(), Some(format!("on {}\n", kinds[oids.iter().position(|x| x == oid).unwrap()]).len() as u64));
+            assert_eq!(l.held("r", oid).unwrap(), Some(bodies[oids.iter().position(|x| x == oid).unwrap()].len() as u64));
         }
         // Each pass that found a ref records it, so the grace runs from then.
         let seen = crate::store::lfs_objects(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap();
@@ -2174,7 +2270,7 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let body = b"too new to delete\n".repeat(20);
+        let body = large("too new to delete\n");
         let oid = upload(&l, "r", &body);
         let r = l.gc_at(chrono::Utc::now(), false).unwrap();
         assert!(r.objects.is_empty() && r.chunks.is_empty(), "{}", r.text());
@@ -2193,7 +2289,7 @@ mod tests {
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
         f.forge.repo_create(&f.owner, "other").unwrap();
-        let body = b"shared by two repos\n".repeat(30);
+        let body = large("shared by two repos\n");
         let oid = upload(&l, "r", &body);
         upload(&l, "other", &body);
         // Old enough that the grace would allow it, but one repo's ref is enough to keep it.
@@ -2237,14 +2333,14 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let kept = b"the object that stays\n".repeat(30);
+        let kept = large("the object that stays\n");
         let kept_oid = upload(&l, "r", &kept);
         let commit = pointer_commit(&f, &kept);
         put_ref(&f, "r", "refs/heads/live", &commit);
         // A second manifest naming the first object's chunk, as FastCDC's later shared chunks will.
         let gone_oid = sha(b"the object that goes");
         let m: Manifest = serde_json::from_slice(&s3.objects.lock().unwrap()[&format!("mf/lfs/manifests/{kept_oid}")]).unwrap();
-        let other = Manifest { oid: gone_oid.clone(), size: m.size, chunks: m.chunks.clone() };
+        let other = Manifest { oid: gone_oid.clone(), size: m.size, chunks: m.chunks.clone(), inline: None };
         s3.objects.lock().unwrap().insert(format!("mf/lfs/manifests/{gone_oid}"), serde_json::to_vec(&other).unwrap());
         set_added(&f, &gone_oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
         crate::store::lfs_record(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &gone_oid, m.size, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339()).unwrap();
@@ -2263,11 +2359,11 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let kept = b"still on a branch\n".repeat(20);
+        let kept = large("still on a branch\n");
         let kept_oid = upload(&l, "r", &kept);
         let sha = pointer_commit(&f, &kept);
         put_ref(&f, "r", "refs/heads/live", &sha);
-        let gone = b"nothing reaches this\n".repeat(20);
+        let gone = large("nothing reaches this\n");
         let gone_oid = upload(&l, "r", &gone);
         let at = later(15);
         let would = l.gc_at(at, true).unwrap();
@@ -2291,11 +2387,11 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let kept = b"the object that stays\n".repeat(20);
+        let kept = large("the object that stays\n");
         let kept_oid = upload(&l, "r", &kept);
         let sha = pointer_commit(&f, &kept);
         put_ref(&f, "r", "refs/heads/live", &sha);
-        let gone = b"the object whose chunks cannot go\n".repeat(20);
+        let gone = large("the object whose chunks cannot go\n");
         let gone_oid = upload(&l, "r", &gone);
         let at = later(15);
         *s3.fail_delete.lock().unwrap() = Some("mf/lfs/chunks/".into());
@@ -2333,7 +2429,7 @@ mod tests {
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
         write_config(&f, &lfs_cfg(&f, &s3));
-        let body = b"old and unreferenced\n".repeat(20);
+        let body = large("old and unreferenced\n");
         let oid = upload(&l, "r", &body);
         set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
         let said = crate::maintenance::run_once(&f.forge.root, &crate::maintenance::MaintenanceConfig { every_hours: 24, prune_days: 0 }).unwrap();
@@ -2352,8 +2448,8 @@ mod tests {
         let cfg = lfs_cfg(&f, &s3);
         write_config(&f, &cfg);
         let l = lfs(&f, &s3, 1 << 20);
-        let one = b"one object, held by one repo\n".repeat(50);
-        let shared = b"the object both repos hold\n".repeat(50);
+        let one = large("one object, held by one repo\n");
+        let shared = large("the object both repos hold\n");
         let one_oid = upload(&l, "r", &one);
         upload(&l, "r", &shared);
         f.forge.repo_create(&f.owner, "other").unwrap();
@@ -2400,10 +2496,13 @@ mod tests {
         write_config(&f, &lfs_cfg(&f, &s3));
         let l = lfs(&f, &s3, 1 << 20);
         for i in 0..3 {
-            upload(&l, "r", format!("object {i} for the summary\n").repeat(20).as_bytes());
+            // One large object (a chunk PUT and a manifest PUT) and two small ones (inlined in
+            // their manifests): the summary counts both forms' PUTs (mf-1l2.13).
+            let body = if i == 0 { large("object for the summary\n") } else { format!("object {i} for the summary\n").repeat(20).into_bytes() };
+            upload(&l, "r", &body);
         }
         let u = status_pass(&f.forge.root).unwrap().unwrap().uploads.expect("three uploads were measured");
-        assert_eq!((u.uploads, u.chunk_puts, u.manifest_puts), (3, 3, 3), "each upload is counted, with its chunk and manifest PUT");
+        assert_eq!((u.uploads, u.chunk_puts, u.manifest_puts), (3, 1, 3), "each upload is counted, with its chunk PUTs and its manifest PUT: the large one has both, the small ones only a manifest");
         // Every step has a median and a p90 over the window, and each reads as a time a local store
         // and tiny bodies could take: not a missing value, and not a minute for one small object.
         for (name, s) in [
@@ -2455,7 +2554,7 @@ mod tests {
         upload(&l, "r", b"a second upload for status\n");
         let st = status_pass(&f.forge.root).unwrap().unwrap();
         let text = st.text();
-        assert!(text.contains("uploads: last 2 upload(s), 2 chunk PUT(s), 2 manifest PUT(s)"), "{text}");
+        assert!(text.contains("uploads: last 2 upload(s), 0 chunk PUT(s), 2 manifest PUT(s)"), "both small objects are one manifest PUT each: {text}");
         for step in ["read+hash", "compress", "chunk PUT", "manifest PUT", "lock", "record", "cache"] {
             assert!(text.contains(&format!("  {step}: ")) && text.contains(" ms median, ") && text.contains(" ms p90"), "{step} in status: {text}");
         }
@@ -2569,13 +2668,13 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let body = b"hello lfs\n".repeat(1000);
+        let body = large("hello lfs\n");
         let oid = upload(&l, "r", &body);
         // The store holds the object's chunk and manifest, and mf.db records it for the repo.
         let o = s3.objects.lock().unwrap();
         assert!(o.contains_key(&format!("mf/{}", chunk_key(&oid))), "{:?}", o.keys().collect::<Vec<_>>());
         let m: Manifest = serde_json::from_slice(&o[&format!("mf/lfs/manifests/{oid}")]).unwrap();
-        assert_eq!(m, Manifest { oid: oid.clone(), size: body.len() as u64, chunks: vec![Chunk { hash: oid.clone(), size: body.len() as u64, zstd: true }] });
+        assert_eq!(m, Manifest { oid: oid.clone(), size: body.len() as u64, chunks: vec![Chunk { hash: oid.clone(), size: body.len() as u64, zstd: true }], inline: None });
         drop(o);
         assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64));
         assert_eq!(std::fs::read(l.cache_path(&oid)).unwrap(), body, "cached too");
@@ -2583,6 +2682,105 @@ mod tests {
         let puts = s3.puts.load(Ordering::SeqCst);
         upload(&l, "r", &body);
         assert_eq!(s3.puts.load(Ordering::SeqCst), puts, "no further PUT to the store");
+    }
+
+    #[test]
+    fn a_small_object_is_one_put_carried_in_its_manifest() {
+        // mf-1l2.13: a chunk PUT and a manifest PUT for every object doubled the store's requests
+        // for the many small files of a reference archive (JSON, XML, thumbnails). An object at or
+        // under the `[lfs] inline_max_kb` cap carries its bytes in its manifest, so it is one PUT;
+        // a reader and a GC pass take either form.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"a small file of a reference archive\n".repeat(30);
+        assert!(body.len() as u64 <= (INLINE_MAX_KB << 10));
+        let oid = upload(&l, "r", &body);
+        assert_eq!(s3.puts.load(Ordering::SeqCst), 1, "one PUT: its manifest, carrying the object");
+        let o = s3.objects.lock().unwrap();
+        assert!(!o.contains_key(&format!("mf/{}", chunk_key(&oid))), "no chunk: {:?}", o.keys().collect::<Vec<_>>());
+        let m: Manifest = serde_json::from_slice(&o[&format!("mf/lfs/manifests/{oid}")]).unwrap();
+        assert!(m.chunks.is_empty(), "no chunk named: {m:?}");
+        assert_eq!(m.inline.as_ref().map(|i| i.zstd), Some(true), "its bytes are zstd in the manifest: {m:?}");
+        drop(o);
+        // A reader rebuilds it from the store alone: the cache emptied first.
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        let (mut file, size) = l.download("r", &oid).unwrap();
+        let mut got = vec![];
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!((size, got), (body.len() as u64, body.clone()), "the object rebuilt from its manifest");
+        // A GC pass on an object no ref reaches removes the manifest, and there is no chunk to sweep.
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [oid.as_str()], "{}", r.text());
+        assert!(r.chunks.is_empty(), "no chunk to remove: {}", r.text());
+        assert!(!has_manifest(&s3, &oid), "the manifest went");
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn the_inline_cap_is_off_unless_the_config_turns_it_on_and_a_reader_takes_both_forms() {
+        // mf-1l2.13's review: a build that reads inline manifests must be safe to deploy before any
+        // is written, since a rollback to a build without the reader would find every small object
+        // held but unservable. So the writer is off unless mf.toml's [lfs] says otherwise (0, the
+        // default); a build with it off writes the chunk form as before, and a reader here takes
+        // both forms from one store.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let mut cfg = lfs_cfg(&f, &s3);
+        cfg.inline_max_kb = 0;
+        // mf.toml with no inline_max_kb at all: the field is absent, and the default is off.
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"mf/\"\naccess_key_id = \"k\"\nsecret_file = \"{}\"\n",
+                s3.url,
+                cfg.s3.secret_file.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(LfsConfig::load(&f.forge.root).unwrap().unwrap().inline_max_kb, 0, "no [lfs] inline_max_kb: off");
+        let off = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let small = b"a small object while the switch is off\n".repeat(20);
+        let chunked = upload(&off, "r", &small);
+        assert!(has_chunk(&s3, &chunked), "off: the chunk form, as any build before this wrote");
+        // On, the same size of object is one PUT in its manifest; both forms read back.
+        cfg.inline_max_kb = INLINE_MAX_KB;
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let small2 = b"a small object once the switch is on\n".repeat(20);
+        let inlined = upload(&l, "r", &small2);
+        let m: Manifest = serde_json::from_slice(&s3.objects.lock().unwrap()[&format!("mf/lfs/manifests/{inlined}")]).unwrap();
+        assert!(m.inline.is_some() && m.chunks.is_empty(), "on: one PUT, its manifest carrying it: {m:?}");
+        for (oid, body) in [(&chunked, &small), (&inlined, &small2)] {
+            std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+            let (mut file, size) = l.download("r", oid).unwrap();
+            let mut got = vec![];
+            file.read_to_end(&mut got).unwrap();
+            assert_eq!((size as usize, &got), (body.len(), body), "the reader takes a chunk manifest and an inline one");
+        }
+    }
+
+    #[test]
+    fn a_manifests_inline_bytes_are_checked_against_the_oid() {
+        // The inline form is verified as the chunk form is: a manifest whose bytes don't hash to
+        // its oid serves nothing (a store that lost or corrupted it).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"checked inline bytes\n".repeat(20);
+        let oid = upload(&l, "r", &body);
+        {
+            let mut o = s3.objects.lock().unwrap();
+            let key = format!("mf/lfs/manifests/{oid}");
+            let mut m: Manifest = serde_json::from_slice(&o[&key]).unwrap();
+            let mut wrong = body.clone();
+            wrong[0] = b'X';
+            m.inline = Some(Inline { bytes: base64::engine::general_purpose::STANDARD.encode(zstd::stream::encode_all(&wrong[..], 3).unwrap()), zstd: true });
+            o.insert(key, serde_json::to_vec(&m).unwrap());
+        }
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        let e = l.download("r", &oid).unwrap_err();
+        assert!(format!("{e:?}").contains("store's manifest") && format!("{e:?}").contains("with sha256"), "the oid check refuses it: {e:?}");
+        assert!(!l.cache_path(&oid).exists(), "nothing cached from a body that isn't the object");
     }
 
     #[test]
@@ -2687,7 +2885,7 @@ mod tests {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        let body = b"rebuild me\n".repeat(500);
+        let body = large("rebuild me\n");
         let oid = upload(&l, "r", &body);
         // The whole cache gone: the object comes back from the store, checked, and is kept.
         std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
@@ -2763,31 +2961,50 @@ mod tests {
     }
 
     #[test]
-    fn a_zstd_chunk_and_a_raw_chunk_both_read_back() {
+    fn zstd_and_raw_bytes_both_read_back_in_a_chunk_and_in_a_manifest() {
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
-        // Compressible (zstd wins) and incompressible (stored raw).
-        let repeats = vec![b'a'; 40_000];
-        let mut noise = vec![0u8; 40_000];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut noise);
-        for (body, want_zstd) in [(&repeats, true), (&noise, false)] {
-            let oid = upload(&l, "r", body);
-            let stored = s3.objects.lock().unwrap()[&format!("mf/{}", chunk_key(&oid))].clone();
-            if want_zstd {
-                assert_eq!(&stored[..4], &[0x28, 0xb5, 0x2f, 0xfd], "zstd's magic, and smaller than its object ({} of {})", stored.len(), body.len());
-                assert!(stored.len() < body.len());
-            } else {
-                assert_eq!(stored, *body, "stored raw, as zstd made it no smaller");
+        // Compressible (zstd wins) and incompressible (stored raw), in both forms: a large object's
+        // chunk, and a small one's bytes in its manifest (mf-1l2.13).
+        let mut noise = vec![];
+        for inline in [false, true] {
+            let n = if inline { 40_000 } else { 80_000 };
+            let repeats = vec![b'a'; n];
+            noise.resize(n, 0);
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut noise);
+            for (body, want_zstd) in [(&repeats, true), (&noise, false)] {
+                let oid = upload(&l, "r", body);
+                let m: Manifest = serde_json::from_slice(&s3.objects.lock().unwrap()[&format!("mf/lfs/manifests/{oid}")]).unwrap();
+                if inline {
+                    let i = m.inline.as_ref().unwrap_or_else(|| panic!("a small object is carried in its manifest: {m:?}"));
+                    assert!(m.chunks.is_empty(), "and names no chunk: {m:?}");
+                    assert_eq!(i.zstd, want_zstd);
+                    let stored = base64::engine::general_purpose::STANDARD.decode(&i.bytes).unwrap();
+                    if want_zstd {
+                        assert_eq!(&stored[..4], &[0x28, 0xb5, 0x2f, 0xfd], "zstd's magic, and smaller than its object ({} of {})", stored.len(), body.len());
+                        assert!(stored.len() < body.len());
+                    } else {
+                        assert_eq!(&stored, body, "stored raw, as zstd made it no smaller");
+                    }
+                } else {
+                    let chunk = &m.chunks[0];
+                    assert_eq!(chunk.zstd, want_zstd);
+                    let stored = s3.objects.lock().unwrap()[&format!("mf/{}", chunk_key(&oid))].clone();
+                    if want_zstd {
+                        assert_eq!(&stored[..4], &[0x28, 0xb5, 0x2f, 0xfd], "zstd's magic, and smaller than its object ({} of {})", stored.len(), body.len());
+                        assert!(stored.len() < body.len());
+                    } else {
+                        assert_eq!(stored, *body, "stored raw, as zstd made it no smaller");
+                    }
+                }
+                // Each reads back to its bytes, from the store (the cache emptied first).
+                std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+                let (mut file, size) = l.download("r", &oid).unwrap();
+                let mut got = Vec::new();
+                file.read_to_end(&mut got).unwrap();
+                assert_eq!((size as usize, got), (body.len(), body.clone()));
             }
-            let m: Manifest = serde_json::from_slice(&s3.objects.lock().unwrap()[&format!("mf/lfs/manifests/{oid}")]).unwrap();
-            assert_eq!(m.chunks[0].zstd, want_zstd);
-            // Each reads back to its bytes, from the store (the cache emptied first).
-            std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
-            let (mut file, size) = l.download("r", &oid).unwrap();
-            let mut got = Vec::new();
-            file.read_to_end(&mut got).unwrap();
-            assert_eq!((size as usize, got), (body.len(), body.clone()));
         }
     }
 

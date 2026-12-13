@@ -501,6 +501,7 @@ The server's side is configured in mf.toml:
 cache_gb = 20         # whole objects kept on the data root's volume; the least recently used go first
 max_object_mb = 500   # one object's cap
 gc_grace_days = 14    # how long an object no ref reaches stays before mf lfs gc removes it
+inline_max_kb = 64    # off by default (0): an object up to this many KiB is one PUT, in its manifest
 [lfs.s3]
 endpoint = "https://s3.us-west-004.backblazeb2.com"
 bucket = "microforge-lfs"
@@ -512,7 +513,17 @@ secret_file = "/run/secrets/mf-lfs-s3"   # the LFS bucket's own key, never the b
 
 The store is the canonical copy: each object is a manifest, `lfs/manifests/<oid>`, naming its
 chunks under `lfs/chunks/<aa>/<bb>/<hash>`, each zstd-compressed when that is smaller and raw
-otherwise (every object is one chunk for now; FastCDC later). Clients only ever talk to mf. mf
+otherwise (every object is one chunk for now; FastCDC later). With `inline_max_kb` set, an object
+up to that size (64 KiB is a sensible cap) carries its bytes in the manifest itself instead
+(zstd-compressed when that is smaller, base64), so a small file -- the many JSON, XML and
+thumbnail files of a reference archive -- costs one PUT rather than a chunk PUT and a manifest
+PUT; a reader and a GC pass take either form, and every object already stored keeps its chunk. It
+is off by default (0), in two steps (mf-1l2.13): the build that reads both forms is deployed with
+it off, so nothing new is written and a rollback can still read the store; only once that build
+has stayed is it turned on, and then it is cheap to turn off again. The upload summary `mf lfs
+status` shows counts each form's PUTs (`chunk_puts`, `manifest_puts`); turn the switch on once
+someone has looked at that summary and seen the second request dominate for small objects, and
+leave it off while the evidence is only the per-object counts. Clients only ever talk to mf. mf
 answers an upload only once the store has it, checks every upload's size and sha256 as it streams
 and keeps nothing on a mismatch, and rebuilds an object from the store when the cache has lost
 it, so the cache can be emptied at any time. Which repo holds which oid is in `mf.db`, and a repo
