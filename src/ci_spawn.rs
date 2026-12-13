@@ -1052,7 +1052,12 @@ fn no_room(s: &str) -> bool {
 /// oldest of a size asks for room, so a later job of the same size can't take the room an earlier
 /// one waits for (each asking every 30 s on its own let wicket's merge-queue head be overtaken
 /// for hours). Sizes don't hold each other up: a small job still starts while a big one waits.
-static ROOM_QUEUE: Mutex<Vec<(String, u64, bool)>> = Mutex::new(Vec::new());
+static ROOM_QUEUE: Mutex<Vec<(String, u64, bool, Instant)>> = Mutex::new(Vec::new());
+
+/// How long a waiting main or merge-queue job holds branch jobs back (mf-126). Past it, branch jobs
+/// ask again: a queue job no node can take (2026-12-13: wicket's 7 GB test box with n2 down) held
+/// every branch job of every size for as long as it waited.
+const PRIORITY_HOLD: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(600) };
 static ROOM_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A place in [`ROOM_QUEUE`], given up when dropped. `priority`: a job of main or of a merge-queue
@@ -1066,7 +1071,7 @@ impl RoomTicket {
     fn new(child: &Child) -> RoomTicket {
         let size = format!("{}/{}", child.memory, child.cpus);
         let n = ROOM_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ROOM_QUEUE.lock().unwrap().push((size.clone(), n, crate::ci::job_priority()));
+        ROOM_QUEUE.lock().unwrap().push((size.clone(), n, crate::ci::job_priority(), Instant::now()));
         RoomTicket { size, n }
     }
 
@@ -1081,19 +1086,20 @@ impl RoomTicket {
     /// the other started no box at all for 50 min on 2026-12-12.
     fn first(&self) -> bool {
         let q = ROOM_QUEUE.lock().unwrap();
-        let mine = q.iter().find(|(_, n, _)| *n == self.n).is_some_and(|(.., p)| *p);
-        !q.iter().any(|(s, n, p)| *s == self.size && *n < self.n && (*p || !mine))
+        let mine = q.iter().find(|(_, n, ..)| *n == self.n).is_some_and(|(_, _, p, _)| *p);
+        !q.iter().any(|(s, n, p, _)| *s == self.size && *n < self.n && (*p || !mine))
     }
 
-    /// Whether a job of main or a merge-queue candidate, of any size, waits for room (mf-126).
+    /// Whether a job of main or a merge-queue candidate, of any size, has waited for room for less
+    /// than PRIORITY_HOLD (mf-126): it holds branch jobs back that long, no longer.
     fn priority_waiting() -> bool {
-        ROOM_QUEUE.lock().unwrap().iter().any(|(.., p)| *p)
+        ROOM_QUEUE.lock().unwrap().iter().any(|(_, _, p, since)| *p && since.elapsed() < PRIORITY_HOLD)
     }
 }
 
 impl Drop for RoomTicket {
     fn drop(&mut self) {
-        ROOM_QUEUE.lock().unwrap().retain(|(_, n, _)| *n != self.n);
+        ROOM_QUEUE.lock().unwrap().retain(|(_, n, ..)| *n != self.n);
     }
 }
 
@@ -2240,6 +2246,24 @@ mod tests {
         let older_branch = branch.first();
         assert!(older_branch);
         drop(branch);
+    }
+
+    #[test]
+    fn a_main_or_queue_job_holds_branch_jobs_back_only_so_long() {
+        // 2026-12-13: wicket's queue test box (7 GB) fit no node while n2 was down, and as it waited
+        // no branch job of any size asked for room: CI started nothing for 15 min with room on home1.
+        let held = std::thread::spawn(|| {
+            crate::ci::set_job_priority(true);
+            let big = Child { name: "q", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true, nodes: Nodes::default(), git: None };
+            let t = RoomTicket::new(&big);
+            std::thread::sleep(PRIORITY_HOLD * 3);
+            drop(t);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(RoomTicket::priority_waiting(), "a queue job that just began waiting holds branch jobs back");
+        std::thread::sleep(PRIORITY_HOLD);
+        assert!(!RoomTicket::priority_waiting(), "past PRIORITY_HOLD it no longer does");
+        held.join().unwrap();
     }
 
     #[test]
