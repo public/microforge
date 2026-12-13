@@ -35,7 +35,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
 pub fn ci_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<nav id="nav">{NAV_LOGO}</nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><pre id="log" class="ma-dark" hidden></pre><div id="out"></div>
+<nav id="nav">{NAV_LOGO}</nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><p id="logbar" hidden></p><pre id="log" class="ma-dark" hidden></pre><div id="out"></div>
 <script>
 const parts = location.pathname.replace(/^\/ui\/ci\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0], branch = parts.slice(1).join('/');
@@ -47,14 +47,28 @@ const link = (href, text) => {{ const a = el('a', text); a.href = href; return a
 async function get(path, asText) {{ const r = await fetch(path); if (r.status === 401) {{ location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }} if (!r.ok) {{ let m = r.status; try {{ m = (await r.json()).error || m; }} catch (_) {{}} throw new Error(m); }} return asText ? r.text() : r.json(); }}
 const live = s => s === 'running' || s === 'queued';
 const short = r => r.replace(/^refs\/heads\//, '');
-const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub'), logEl = document.getElementById('log');
+const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub'), logEl = document.getElementById('log'), logBar = document.getElementById('logbar');
 const here = link('/ui/ci', 'CI'); here.setAttribute('aria-current', 'page');
 nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), here);
 if (repo) nav.append(link('/ui/ci/' + encodeURIComponent(repo), repo));
 function row(cells) {{ const tr = el('tr'); for (const c of cells) {{ const td = el('td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 function status(s) {{ return el('span', s || 'none', 's ' + (s || '')); }}
 // A job's waiting and running apart, never one total (mf-og6); an old note has only its duration.
-const jobTiming = j => j.waited_s != null && j.ran_s != null ? 'ran ' + took(j.ran_s) + ' after waiting ' + took(j.waited_s) : took(j.duration_s);
+// A running job and the run say what is left from the run's own medians (mf-lhk), as the queue page does.
+const secsSince = iso => Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+const leftOf = (start, typical) => {{
+  if (!start || !typical || typical.run_s == null) return '';
+  const left = typical.run_s - secsSince(start);
+  return left > 60 ? 'about ' + took(left) + ' left' : 'due now';
+}};
+const jobTiming = (j, typical) => {{
+  if (j.status === 'running' && (j.box_started || j.started)) {{
+    const start = j.box_started || j.started, left = leftOf(start, typical);
+    return 'running ' + took(secsSince(start)) + (left ? ' · ' + left : '');
+  }}
+  if (j.status === 'queued' && j.started) return 'waiting ' + took(secsSince(j.started));
+  return j.waited_s != null && j.ran_s != null ? 'ran ' + took(j.ran_s) + ' after waiting ' + took(j.waited_s) : took(j.duration_s);
+}};
 const head = cells => {{ const tr = row(cells); tr.className = 'head'; return tr; }};
 async function repos() {{
   const rs = await get('/api/repos'); const t = el('table');
@@ -110,10 +124,22 @@ async function run() {{
   clearTimeout(runTimer);
   document.getElementById('h').textContent = branch + (only ? ': merge queue candidate' : '');
   const st = await get('/api/repos/' + encodeURIComponent(repo) + '/ci?ref=' + encodeURIComponent(branch) + (only ? '&sha=' + encodeURIComponent(only) : ''));
-  ci = st.ci; sha = st.sha || ''; sub.replaceChildren(el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit', ' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'));
+  ci = st.ci; sha = st.sha || '';
+  const parts = [el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
+  if (ci && ci.status === 'running' && ci.started) {{
+    const left = leftOf(ci.started, st.typical);
+    parts.push(' · ', el('span', 'running ' + took(secsSince(ci.started)) + (left ? ' · ' + left : ''), 'when'));
+  }}
+  parts.push(' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'));
+  sub.replaceChildren(...parts);
   const t = el('table'); t.append(head(['', 'job', 'summary', 'took']));
-  const all = row(['', 'every job', '', '']); all.className = 'job' + (job ? '' : ' on'); all.onclick = () => {{ job = null; stopStream(); run(); }}; t.append(all);
-  for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, el('span', jobTiming(j), 'when')]); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
+  for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, el('span', jobTiming(j, st.typical), 'when')]); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
+  // The whole log is a link by the log, not a table row pretending to be a job (mf-lhk).
+  if (ci && ci.run != null) {{
+    const whole = link('#', 'whole log'); whole.onclick = e => {{ e.preventDefault(); job = null; stopStream(); run(); }};
+    if (!job) whole.setAttribute('aria-current', 'page');
+    logBar.hidden = false; logBar.replaceChildren(whole, el('span', job ? ' · showing ' + job : ' · every job\'s log', 'dim'));
+  }} else {{ logBar.hidden = true; logBar.replaceChildren(); }}
   const again = el('button', 'Run CI again'); again.disabled = !!(ci && live(ci.status));
   again.onclick = async () => {{ try {{ const r = await fetch('/api/repos/' + encodeURIComponent(repo) + '/ci/run', {{method: 'POST', headers: {{'content-type': 'application/json', 'X-MF-Page': '1'}}, body: JSON.stringify({{ref: branch}})}}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); say(j.queued ? 'Queued.' : 'It is already queued or running.'); runTimer = setTimeout(run, 1500); }} catch (e) {{ say('Not queued: ' + e.message); }} }};
   // The queue starts its candidate's runs itself.
@@ -645,13 +671,26 @@ mod tests {
         // and an older note's single duration still reads.
         let page = super::ci_page();
         assert!(page.contains("j.waited_s") && page.contains("j.ran_s"), "the job table reads the split");
-        assert!(page.contains("jobTiming(j)"), "the job table uses the split");
+        assert!(page.contains("jobTiming(j, st.typical)"), "the job table uses the split, and the run's medians");
         assert!(!page.contains("el('span', took(j.duration_s), 'when')"), "the job table never shows one combined total");
         let branches = super::branches_page();
         assert!(branches.contains("ci_running_since"), "a waiting branch's timing starts with the job box");
         // mf-30k: the sub line says which nodes CI is kept off, from the drain's own words.
         let queue = super::queue_page();
         assert!(queue.contains("drain.nodes_text"), "the queue's sub line shows the avoided nodes");
+    }
+
+    #[test]
+    fn the_ci_run_page_says_time_left_per_job_and_run_and_links_the_whole_log() {
+        // mf-lhk: the queue page's medians estimate a running job and the run; the "every job" row
+        // that looked like a job is gone, and a link by the log shows all jobs' logs.
+        let page = super::ci_page();
+        assert!(page.contains("st.typical"), "the run page reads the medians the queue page uses");
+        assert!(page.contains("leftOf(") && page.contains("'about ' + took(left) + ' left'"), "a running job and run say what is left");
+        assert!(page.contains("jobTiming(j, st.typical)"), "each job's timing includes its estimate");
+        assert!(page.contains("'running ' + took(secsSince(ci.started))"), "the run line says how long it has run");
+        assert!(page.contains("id=\"logbar\"") && page.contains("link('#', 'whole log')"), "the whole log is a link by the log");
+        assert!(!page.contains("'every job', '', ''") && !page.contains("all.className = 'job'"), "no row pretending to be a job");
     }
 
     #[test]

@@ -440,6 +440,15 @@ fn repo_in_path(path: &str) -> Option<String> {
     }
 }
 
+/// How long a run of this kind usually waits for its first box, and then runs (mf-lhk), or null
+/// while there are too few passed runs to say.
+fn typical_json(typical: Option<(u64, u64)>) -> Value {
+    match typical {
+        Some((wait, run)) => json!({ "wait_s": wait, "run_s": run }),
+        None => Value::Null,
+    }
+}
+
 fn need<'a>(body: &'a Value, query: &str, key: &str) -> Result<String, Error> {
     body.get(key)
         .and_then(Value::as_str)
@@ -544,7 +553,10 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(Error::BadRequest("sha: a full commit id".into()));
                 }
-                return Ok(json_resp(200, &json!({ "sha": sha, "ref": git_ref, "ci": forge.ci_of(r, &sha)? })));
+                // A run linked with ?sha= is a merge queue candidate's (mf-lhk): its estimate is
+                // the queue's, not a branch run's.
+                let typical = forge.run_typical(r, &git_ref, true);
+                return Ok(json_resp(200, &json!({ "sha": sha, "ref": git_ref, "ci": forge.ci_of(r, &sha)?, "typical": typical_json(typical) })));
             }
             // A long poll (mf-8sr.5): with wait=<s>, answer once the head's CI result is final, or
             // after up to CI_WAIT_MAX, so a waiting client hears within ~100 ms, not its next poll.
@@ -558,7 +570,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 }
                 std::thread::sleep(CI_WAIT_POLL);
             };
-            json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"] }))
+            let typical = forge.run_typical(r, st["ref"].as_str().unwrap_or(""), false);
+            json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"], "typical": typical_json(typical) }))
         }
         (Get, ["api", "ci", "drain"]) | (Post, ["api", "ci", "drain"]) => {
             let on = if *method == Post { Some(body.get("drain").and_then(Value::as_bool).ok_or_else(|| Error::BadRequest("drain: true or false".into()))?) } else { None };

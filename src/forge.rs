@@ -551,6 +551,20 @@ impl Forge {
         Ok(self.ci_seen(repo_name, self.ci_note(&repo, sha)?, sha, &self.spooled()?))
     }
 
+    /// How long a run of this kind usually waits for its first box, and then runs itself
+    /// (mf-lhk): the CI run page says what is left from the same medians the queue page uses.
+    pub fn run_typical(&self, repo_name: &str, git_ref: &str, candidate: bool) -> Option<(u64, u64)> {
+        let kind = if git_ref == MAIN {
+            crate::store::RUN_MAIN
+        } else if candidate {
+            crate::store::RUN_QUEUE
+        } else {
+            crate::store::RUN_BRANCH
+        };
+        let c = crate::store::open(&self.root.dir).ok()?;
+        crate::store::run_time_typical(&c).ok()?.get(&(repo_name.to_string(), kind)).copied()
+    }
+
     pub fn ci_note(&self, repo: &std::path::Path, sha: &str) -> Result<Option<CiNote>> {
         match git::note_show(repo, CI_NOTES, sha)? {
             None => Ok(None),
@@ -2069,6 +2083,23 @@ mod tests {
     fn row(f: &crate::testfx::Fx, branch: &str) -> serde_json::Value {
         let full = format!("refs/heads/{branch}");
         f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == full.as_str()).cloned().unwrap_or_else(|| panic!("no row for {branch}: {}", f.forge.queue(Some("r")).unwrap()))
+    }
+
+    #[test]
+    fn a_runs_typical_times_are_the_medians_of_its_own_kind_for_the_run_page() {
+        // mf-lhk: the CI run page says what is left from the same medians the queue page uses,
+        // keeping a branch's run, main's and a merge queue candidate's apart.
+        let f = crate::testfx::fx();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        for (w, r, at) in [(10, 100, 1), (900, 300, 2), (30, 200, 3)] {
+            crate::store::run_time_add(&c, "r", crate::store::RUN_BRANCH, w, r, at).unwrap();
+        }
+        for (w, r, at) in [(20, 400, 4), (40, 500, 5), (60, 600, 6)] {
+            crate::store::run_time_add(&c, "r", crate::store::RUN_QUEUE, w, r, at).unwrap();
+        }
+        assert_eq!(f.forge.run_typical("r", "refs/heads/agent/x", false), Some((30, 200)));
+        assert_eq!(f.forge.run_typical("r", "refs/heads/agent/x", true), Some((40, 500)), "a candidate is a queue run");
+        assert_eq!(f.forge.run_typical("r", "refs/heads/main", false), None, "main's are counted apart");
     }
 
     #[test]
