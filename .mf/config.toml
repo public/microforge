@@ -1,3 +1,8 @@
 # microforge's settings for this repo (repoconf.rs): read from main.
 # Beads keeps Dolt's bookkeeping branches here; they aren't code.
 ignore_branches = ["__dolt_*"]
+# Every branch is reviewed by reading before it joins the merge queue (Alex, 2026-12-13): a review
+# request (`mf review request`) messages mf-reviewer, which approves and queues it, or answers with
+# findings. It also hears first when a run on main fails (main_failed) and when main is green.
+reviewers = ["mf-reviewer"]
+main_watchers = ["mf-reviewer"]
