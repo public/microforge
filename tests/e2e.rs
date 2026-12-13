@@ -691,7 +691,7 @@ fn a_developer_token_pushes_its_branches_and_never_merges_and_a_reviewer_merges(
     ok(&mf(&s, &dev, &["-R", "sc", "review", "request", "agent/mf-18-dev"]));
     ok(&mf(&s, &dev, &["-R", "sc", "ci", "run", "agent/mf-18-dev"]));
     refused_says(&mf(&s, &dev, &["-R", "sc", "merge", "agent/mf-18-dev"]), "--no-merge");
-    refused_says(&mf(&s, &dev, &["-R", "sc", "merge", "--queue", "agent/mf-18-dev"]), "--no-merge");
+    refused_says(&mf(&s, &dev, &["-R", "sc", "merge", "--queue", "--force", "agent/mf-18-dev"]), "--no-merge");
     refused_says(&mf(&s, &dev, &["-R", "sc", "approve", "agent/mf-18-dev"]), "--no-merge");
     refused_says(&mf(&s, &dev, &["token", "add", "--agent", "sub", "--expires", "1h"]), "--no-merge");
     // The reviewer merges, and can't mint a token that pushes more than it does.
@@ -1337,7 +1337,7 @@ fn a_merge_queue_workflow_runs_on_the_candidate_and_not_on_a_branch_push() {
     let jobs: Vec<&str> = ci["ci"]["jobs"].as_array().unwrap().iter().map(|j| j["job"].as_str().unwrap()).collect();
     assert_eq!(jobs, ["ci/checks"], "a branch push doesn't run the queue's tests: {ci}");
     // Queued, its candidate runs the full tests too, though the branch is already one commit on main.
-    ok(&a(&["merge", "--queue", "agent/mf-51-change"]));
+    ok(&a(&["merge", "--queue", "--force", "agent/mf-51-change"]));
     let bare = root.join("repos/mq.git");
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -2211,7 +2211,9 @@ fn merge_by_issue_or_epic_merges_a_stack_in_order_and_stops_where_one_cant() {
         ok(&git(&work, &["add", "-A"]));
         ok(&git(&work, &["commit", "-q", "-m", branch]));
     };
-    // The branches pushed at once, then each one's CI waited for.
+    // The branches pushed at once, then each one's CI waited for. The queue tests queue with
+    // --force: they test the queue, not its gate on a branch's own CI (mf-983, a unit test), which on
+    // a loaded CI box made them wait on CI timing.
     let push = |branches: &[&str]| {
         ok(&git(&work, &[&["push", "-q", "origin"], branches].concat()));
         for b in branches {
@@ -2563,7 +2565,7 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
         ok(&git(&work, &["commit", "-q", "-m", branch]));
         ok(&git(&work, &["push", "-q", "origin", branch]));
         let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
-        ok(&a(&["merge", "--queue", branch]));
+        ok(&a(&["merge", "--queue", "--force", branch]));
         let bare = root.join("repos/red.git");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -2773,7 +2775,7 @@ fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
     let _ = mf(&s, &owner, &["-R", "wk", "ci", "wait", "agent/mf-11-clash", "--timeout", "180"]);
     let e = messages(5);
     assert_eq!(e[4]["kind"].as_str(), Some("ci"), "{e:?}");
-    ok(&mf(&s, &owner, &["-R", "wk", "merge", "--queue", "agent/mf-11-clash"]));
+    ok(&mf(&s, &owner, &["-R", "wk", "merge", "--queue", "--force", "agent/mf-11-clash"]));
     let e = messages(6);
     assert_eq!((e[5]["kind"].as_str(), e[5]["work"].as_str()), (Some("queue_dropped"), Some("wk#mf-11")), "{e:?}");
     assert!(e[5]["why"].as_str().unwrap_or("").contains("conflicts with main: two"), "{e:?}");
@@ -3272,7 +3274,7 @@ fn the_merge_queue_rebases_siblings_onto_main_in_turn_and_drops_a_conflict() {
     commit("agent/mf-81-c", Some("agent/mf-80-base"), "shared", "c's change\n");
     commit("agent/mf-81-d", Some("agent/mf-80-base"), "shared", "d's change\n");
     push(&["agent/mf-81-a", "agent/mf-81-b", "agent/mf-81-c", "agent/mf-81-d"]);
-    let o = a(&["merge", "--queue", "mf-81"]);
+    let o = a(&["merge", "--queue", "--force", "mf-81"]);
     let said = ok(&o);
     assert!(said.contains("#1 agent/mf-81-a") && said.contains("#4 agent/mf-81-d"), "{said}");
     // The queue works them in turn: a fast-forwards, b and c are rebased and run CI again, d conflicts with c.
@@ -3365,7 +3367,7 @@ fn the_merge_queue_squashes_a_branch_that_merged_main_and_says_why_it_dropped_on
     commit_as("Ada", "Merge main into agent/mf-61-feature");
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-61-feature"]));
     wait("agent/mf-61-feature");
-    ok(&a(&["merge", "--queue", "agent/mf-61-feature"]));
+    ok(&a(&["merge", "--queue", "--force", "agent/mf-61-feature"]));
     let bare = root.join("repos/sqm.git");
     let g = |args: &[&str]| ok(&Command::new("git").arg("--git-dir").arg(&bare).args(args).output().unwrap());
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -3393,7 +3395,7 @@ fn the_merge_queue_squashes_a_branch_that_merged_main_and_says_why_it_dropped_on
     commit_as("Ada", "clash (mf-63)");
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-63-clash"]));
     wait("agent/mf-63-clash");
-    ok(&a(&["merge", "--queue", "agent/mf-63-clash"]));
+    ok(&a(&["merge", "--queue", "--force", "agent/mf-63-clash"]));
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let q = ok(&a(&["queue"]));
@@ -3443,7 +3445,7 @@ fn the_merge_queue_tests_stacked_candidates_at_once_and_drops_only_the_failing_o
     commit("agent/mf-91-b", Some("agent/mf-90-base"), "bad");
     commit("agent/mf-91-c", Some("agent/mf-90-base"), "c");
     push(&["agent/mf-91-a", "agent/mf-91-b", "agent/mf-91-c"]);
-    ok(&a(&["merge", "--queue", "agent/mf-91-a", "agent/mf-91-b", "agent/mf-91-c"]));
+    ok(&a(&["merge", "--queue", "--force", "agent/mf-91-a", "agent/mf-91-b", "agent/mf-91-c"]));
     let rows = || -> Vec<(String, String, String)> {
         let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
         db.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -3519,7 +3521,7 @@ fn a_merge_queue_run_stops_at_its_first_failed_job_and_a_branch_run_finishes_eve
         let jobs: Vec<String> = v["ci"]["jobs"].as_array().unwrap().iter().map(|j| format!("{}={}", j["job"].as_str().unwrap(), j["status"].as_str().unwrap())).collect();
         assert_eq!(jobs, ["ci/early=pass", "ci/slow=pass", "ci/late=pass"], "{v}");
     }
-    ok(&a(&["merge", "--queue", "agent/mf-96-a", "agent/mf-96-b"]));
+    ok(&a(&["merge", "--queue", "--force", "agent/mf-96-a", "agent/mf-96-b"]));
     // b's candidate (main, a and b): early fails, slow is already running and finishes, late
     // never starts.
     let deadline = Instant::now() + Duration::from_secs(150);
@@ -4624,7 +4626,7 @@ fn a_restart_during_a_queued_branchs_test_doesnt_drop_it_from_the_queue() {
     edit_ci(&root, |ci| {
         ci["env"].as_table_mut().unwrap().insert("SLOW".into(), "1".into());
     });
-    ok(&mf(&s, &tok, &["-R", "rq", "merge", "--queue", "agent/mf-91-b"]));
+    ok(&mf(&s, &tok, &["-R", "rq", "merge", "--queue", "--force", "agent/mf-91-b"]));
     let bare = root.join("repos/rq.git");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {

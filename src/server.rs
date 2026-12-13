@@ -512,7 +512,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             if refs.is_empty() {
                 return Err(Error::BadRequest("refs: the branches to queue".into()));
             }
-            let added = crate::merge_queue::add(forge, p, r, &refs).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+            let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let added = crate::merge_queue::add(forge, p, r, &refs, force).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             let first = if body.get("first").and_then(Value::as_bool).unwrap_or(false) { crate::merge_queue::first(forge, p, r, &refs)? } else { vec![] };
             json_resp(200, &json!({ "added": added, "first": first, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
         }

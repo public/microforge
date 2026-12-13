@@ -1126,11 +1126,11 @@ impl Client {
         self.get("/api/ci/drain")
     }
 
-    pub fn merge_queue(&self, repo: &str, branches: &[String], first: bool) -> Result<()> {
+    pub fn merge_queue(&self, repo: &str, branches: &[String], first: bool, force: bool) -> Result<()> {
         for b in branches {
             heartbeat_branch(b);
         }
-        let v = self.post(&format!("/api/repos/{}/merge-queue", enc(repo)), json!({ "refs": branches, "first": first }))?;
+        let v = self.post(&format!("/api/repos/{}/merge-queue", enc(repo)), json!({ "refs": branches, "first": first, "force": force }))?;
         self.print(&v, |v| {
             v["queue"].as_array().into_iter().flatten().map(|q| {
                 let e = &q["entry"];

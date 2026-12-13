@@ -582,7 +582,7 @@ mod tests {
     fn a_queue_drop_is_still_there_after_the_newest_fifty_rows_forget_it() {
         let f = fx();
         let head = f.commit("agent/mf-em5-q", Some("main"), "q");
-        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/mf-em5-q".to_string()]).unwrap();
+        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/mf-em5-q".to_string()], true).unwrap();
         crate::merge_queue::step(&f.forge).unwrap();
         let e = crate::merge_queue::load(&f.forge).unwrap().into_iter().find(|e| e.git_ref == "refs/heads/agent/mf-em5-q").unwrap();
         let cand = e.sha.unwrap();

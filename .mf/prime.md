@@ -7,7 +7,8 @@ Read by `mf prime` from main (never a branch's copy). The full guide is skills/m
   at once.
 - **CI decides.** Push, then `mf ci wait <branch>`. Don't weaken tests or edit `.mf/workflows/` to
   get a pass unless the issue asks for exactly that. Run the tests locally first.
-- **Merge your own work.** Review your own diff, then `mf merge --queue <branch>`. The queue
+- **Merge your own work.** Review your own diff, wait for your branch's own CI to pass (`mf ci wait
+  <branch>`; the queue refuses it before), then `mf merge --queue <branch>`. The queue
   rebases onto main if it moved, reruns CI and fast-forwards. Then close the issue with
   `bd close <id> --reason "<what landed, which commit>"`.
 - **Never force-push a branch the queue has.** It may have rebased it on the server: fetch first.

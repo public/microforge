@@ -2167,7 +2167,7 @@ mod tests {
         }
         // The first is also asked for review: the queue still comes first.
         f.forge.request_review(&f.owner, "r", "agent/one", None, None).unwrap();
-        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/one".to_string(), "agent/two".to_string()]).unwrap();
+        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/one".to_string(), "agent/two".to_string()], true).unwrap();
         let b = row(&f, "agent/one");
         assert_eq!((b["waiting_on"].as_str(), b["why"].as_str(), b["merge_queue"]["place"].as_u64()), (Some("queue"), Some("in the merge queue, place 1"), Some(1)), "{b}");
         let b = row(&f, "agent/two");

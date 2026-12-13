@@ -121,7 +121,8 @@ A review is a note, not a lock: it never holds a merge. CI is the gate.
 5. **Review your own diff.** `git diff origin/main...HEAD`: read it as a
    reviewer would, against the issue's acceptance criteria, and fix what you
    find in new commits (push, `mf ci wait` again).
-6. **Merge.** `mf merge <branch>` once CI is green, or `mf merge --queue <branch>` to have mf
+6. **Merge.** `mf merge <branch>` once CI is green, or `mf merge --queue <branch>` (also once your
+   branch's own CI is green: the queue refuses it before, so a batch fails only on a clash) to have mf
    squash it onto main (one commit keeping every commit's message; merging main into your
    branch is fine), rerun its CI and fast-forward when green. Never force-push a queued branch:
    the queue sets it to its squashed commit on the server when it merges (`git fetch` first).

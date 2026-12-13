@@ -154,7 +154,24 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
 }
 
 /// Put branches in their repo's queue, in this order. One already queued keeps its place.
-pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<Vec<Entry>> {
+/// Why a branch's own CI doesn't let it join the queue (Alex 2026-12-12): branches pass CI alone
+/// before a batch tests them together, so a batch fails only on a clash. None: its head passed.
+fn own_ci_refusal(forge: &Forge, r: &std::path::Path, branch: &str, sha: &str) -> Result<Option<String>> {
+    let short = &sha[..12.min(sha.len())];
+    Ok(match forge.ci_note(r, sha).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+        None => Some(format!("its own CI hasn't run on {short} yet")),
+        Some(n) if n.status == "pass" && n.sha == sha => None,
+        Some(n) if n.status == "fail" || n.status == "error" => {
+            let failed: Vec<&str> = n.jobs.iter().filter(|j| j.status == "fail" || j.status == "error").map(|j| j.job.as_str()).collect();
+            Some(format!("its own CI failed on {short} (run {}{})", n.run, if failed.is_empty() { String::new() } else { format!(": {}", failed.join(", ")) }))
+        }
+        Some(n) => Some(format!("its own CI is still {} on {short} (run {}): mf ci wait {branch}, then queue it", n.status, n.run)),
+    })
+}
+
+/// Queue branches. Each one's own CI must have passed on its head, unless `force` (mf merge
+/// --queue --force): a batch then fails only when its branches clash.
+pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String], force: bool) -> Result<Vec<Entry>> {
     let _g = FILE.lock().unwrap();
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let q = load(forge)?;
@@ -172,6 +189,11 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<
         }
         if added.iter().any(|e: &Entry| e.git_ref == full) {
             continue;
+        }
+        if !force {
+            if let Some(why) = own_ci_refusal(forge, &r, b, &sha)? {
+                bail!("{b} isn't queued: {why}. A branch joins the queue once its own CI passes (--force queues it anyway)");
+            }
         }
         let mut e = Entry {
             repo: repo.into(),
@@ -1127,7 +1149,7 @@ mod tests {
 
     impl Queue for crate::testfx::Fx {
         fn queue(&self, branch: &str) {
-            add(&self.forge, &self.owner, "r", &[branch.to_string()]).unwrap();
+            add(&self.forge, &self.owner, "r", &[branch.to_string()], true).unwrap();
         }
         fn entry(&self, branch: &str) -> Entry {
             load(&self.forge).unwrap().into_iter().filter(|e| e.git_ref == format!("refs/heads/{branch}")).max_by_key(|e| e.id).unwrap()
@@ -1289,7 +1311,7 @@ mod tests {
         let restarted = Forge::new(f.forge.root.clone());
         let branch = "agent/mf-7iv-restart";
         let head = f.commit(branch, Some("main"), "f-restart");
-        add(&restarted, &f.owner, "r", &[branch.to_string()]).unwrap();
+        add(&restarted, &f.owner, "r", &[branch.to_string()], true).unwrap();
         step(&restarted).unwrap();
         let run = 203;
         a_failed_note(&f, &head, &format!("refs/heads/{branch}"), run, &format!("packing the job: tar: /tmp/mf-{run}/.mf-fetched.tar: file changed as we read it (run {run}, sha {})", &head[..12]));
@@ -1580,6 +1602,31 @@ mod tests {
         }))
         .unwrap();
         f.forge.write_ci_note(&f.bare, &n).unwrap();
+    }
+
+    #[test]
+    fn a_branch_joins_the_queue_only_once_its_own_ci_passed_unless_forced() {
+        // Alex 2026-12-12: branches whose own CI hadn't run or had failed joined batches, so a batch
+        // failed on one branch's own fault and the queue bisected for it.
+        let f = fx();
+        let job = |s: &str| serde_json::json!([{ "job": "ci/test", "runs_on": "rust", "status": s }]);
+        let try_add = |b: &str, force: bool| add(&f.forge, &f.owner, "r", &[b.to_string()], force);
+        let none = f.commit("agent/none", Some("main"), "n");
+        let err = try_add("agent/none", false).unwrap_err().to_string();
+        assert!(err.contains("own CI hasn't run on") && err.contains(&none[..12]), "{err}");
+        let running = f.commit("agent/running", Some("main"), "r");
+        candidate_note(&f, &running, "running", 11, job("running"));
+        let err = try_add("agent/running", false).unwrap_err().to_string();
+        assert!(err.contains("still running") && err.contains("run 11") && err.contains("mf ci wait agent/running"), "{err}");
+        let failed = f.commit("agent/failed", Some("main"), "f");
+        candidate_note(&f, &failed, "fail", 12, job("fail"));
+        let err = try_add("agent/failed", false).unwrap_err().to_string();
+        assert!(err.contains("own CI failed") && err.contains("run 12: ci/test"), "{err}");
+        assert!(load(&f.forge).unwrap().iter().all(|e| !e.open()), "nothing refused was queued");
+        let passed = f.commit("agent/passed", Some("main"), "p");
+        candidate_note(&f, &passed, "pass", 13, job("pass"));
+        assert_eq!(try_add("agent/passed", false).unwrap().len(), 1, "a branch whose own CI passed joins");
+        assert_eq!(try_add("agent/failed", true).unwrap().len(), 1, "--force queues it anyway");
     }
 
     #[test]

@@ -368,6 +368,10 @@ enum Cmd {
         /// With --queue: to the front of the queue, behind only a branch already in its CI (mf-62g).
         #[arg(long, requires = "queue")]
         first: bool,
+        /// With --queue: queue it even though its own CI hasn't passed on its head. Without it, a
+        /// branch joins the queue only once its own CI passed, so a batch fails only on a clash.
+        #[arg(long, requires = "queue")]
+        force: bool,
     },
     /// Git credential helper: answers git's `get` with your token, so no
     /// token goes in a URL. Configure:
@@ -1096,11 +1100,11 @@ fn run(cli: Cli) -> Result<i32> {
             let r = repo()?;
             c.each(&r, targets, "approve", |b| c.approve(&r, b))?
         }
-        Cmd::Merge { targets, queue: true, first } => {
+        Cmd::Merge { targets, queue: true, first, force } => {
             let c = client()?;
             let r = repo()?;
             let branches = c.resolve(&r, targets)?;
-            c.merge_queue(&r, &branches, *first)?
+            c.merge_queue(&r, &branches, *first, *force)?
         }
         Cmd::Merge { targets, queue: false, .. } => {
             let c = client()?;
