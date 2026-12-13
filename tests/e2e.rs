@@ -2,6 +2,7 @@
 //! an agent pushes work, cannot land it, CI grades it from outside,
 //! the owner approves and merges.
 
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
@@ -87,10 +88,18 @@ fn start_with(root: &Path, ci_toml: &str, sandboxed: bool) -> Server {
 
 /// As start_with, with more `[serve]` keys (`max_requests = 1`...).
 fn start_serving(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: bool) -> Server {
+    start_serving_with_listen(root, ci_toml, serve_extra, sandboxed, "127.0.0.1:0")
+}
+
+/// Start the test's server, on `listen` (`127.0.0.1:0` unless a test needs a fixed port), and
+/// read the address it really bound from its own output. Waiting on `healthz` alone was not
+/// enough (mf-5n5): tests choose ports with `free_port()`, which closes the socket it probed, so
+/// another test's server starting on that port first answered this test's `healthz`; this test
+/// then talked to that server and its first command got its 401. If our child exits (the address
+/// was taken), that is this test's error, never another server's answer.
+fn start_serving_with_listen(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: bool, listen: &str) -> Server {
     std::fs::create_dir_all(root).unwrap();
-    let port = free_port();
-    let listen = format!("127.0.0.1:{port}");
-    write_config(root, &listen, ci_toml);
+    write_config(root, listen, ci_toml);
     if !serve_extra.is_empty() {
         let p = root.join("mf.toml");
         let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
@@ -98,18 +107,49 @@ fn start_serving(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: bool)
         doc.get_mut("serve").unwrap().as_table_mut().unwrap().extend(extra);
         std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
     }
-    let child = Command::new(MF)
+    let mut child = Command::new(MF)
         .args(["serve", "--root"])
         .arg(root)
+        .args(["--listen", listen])
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let url = format!("http://{listen}");
-    // Generous: CI runs the suite's servers side by side on a busy machine.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while ureq::get(&format!("{url}/healthz")).call().is_err() {
-        assert!(Instant::now() < deadline, "server did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    let mut seen = String::new();
+    let url = loop {
+        line.clear();
+        match err.read_line(&mut line) {
+            Ok(0) => {
+                let _ = child.wait();
+                panic!("server did not start on {listen}:\n{seen}");
+            }
+            Ok(_) => {
+                seen.push_str(&line);
+                if let Some((_, url)) = line.split_once("listening on ") {
+                    let url = url.trim().to_string();
+                    if url.starts_with("http://") {
+                        break url;
+                    }
+                }
+                eprint!("{line}");
+            }
+            Err(e) => panic!("reading the server's output: {e}"),
+        }
+    };
+    // Keep the rest of the log (and never let the pipe fill and stop the server).
+    std::thread::spawn(move || {
+        let mut rest = String::new();
+        let _ = err.read_to_string(&mut rest);
+        if !rest.is_empty() {
+            eprint!("{rest}");
+        }
+    });
+    // A restart of this root uses the address this server really holds, not the placeholder.
+    let p = root.join("mf.toml");
+    let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    doc["serve"].as_table_mut().unwrap().insert("listen".into(), url.trim_start_matches("http://").into());
+    std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
     Server { child, url, sandboxed }
 }
 
@@ -117,6 +157,25 @@ fn token(root: &Path, user: &str, role: &str) -> String {
     let out = Command::new(MF).args(["token", "add", "--user", user, "--role", role, "--root"]).arg(root).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_test_server_never_takes_another_servers_health_for_its_own() {
+    // mf-5n5: a test must fail on its own server not starting, never send its first command to
+    // another test's server (which would answer 401 for a token it has never seen).
+    let fake = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = fake.server_addr().to_ip().unwrap().port();
+    std::thread::spawn(move || {
+        for req in fake.incoming_requests() {
+            let _ = req.respond(tiny_http::Response::from_string("ok\n"));
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        start_serving_with_listen(&root, "sandbox = \"none\"\n", "", false, &format!("127.0.0.1:{port}"))
+    }));
+    assert!(got.is_err(), "the test server reported a foreign health check as its own");
 }
 
 fn mf(s: &Server, tok: &str, args: &[&str]) -> Output {
