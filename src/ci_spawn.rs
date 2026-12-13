@@ -1043,6 +1043,9 @@ fn no_room(s: &str) -> bool {
         // The scheduler's own refusal for a box placed with {"any": true}: no node of the tenant
         // has room (or the label) for it now.
         || s.contains("no node of this tenant may take this box now")
+        // wicket's ledger was held by another of its processes and the spawn gave up waiting for
+        // its lock: wicket says to try again (2026-12-13: run 4047 errored after waiting 1h45m).
+        || (s.contains("the ledger is busy") && s.contains("try again"))
 }
 
 /// Jobs waiting for room, per box size, in the order they started waiting (mf-c4s): only the
@@ -2334,6 +2337,7 @@ mod tests {
         // As wicket answers a spawn with {"any": true} when no node may take the box (run 1307).
         assert!(no_room("starting the job's box: gateway spawn: not started: no node of this tenant may take this box now: local (5.0 vCPU, 6477 MiB free), ovh (no label ci (wanted ci=true))"));
         assert!(!no_room("starting the job's box: gateway spawn: not started: image not allowed"));
+        assert!(no_room("starting the job's box: gateway spawn: not started: the ledger is busy: another wicket process (wicketd, the console, the reconciler or a run) held its write lock for longer than this one waits (5 s); try again (sqlite: database is locked)"), "wicket's busy ledger is asked again, not a failure");
     }
 
     #[test]
