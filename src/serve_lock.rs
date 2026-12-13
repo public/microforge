@@ -157,6 +157,9 @@ mod tests {
     use super::*;
 
     const FAST: Timing = Timing { beat: Duration::from_millis(100), stale: Duration::from_secs(1) };
+    /// The live-holder test's timing: a waiter that outlasts a holder renewal by a lot, with the
+    /// holder beating in step with the waiter rather than for a fixed 20 x 100 ms (mf-dhs).
+    const LIVE: Timing = Timing { beat: Duration::from_millis(10), stale: Duration::from_secs(3) };
 
     /// A process that never kept serve.lock (a second server, a worker-only process, this test)
     /// runs none of the once-per-root loops: each goes through as_leader (mf-chb.5).
@@ -229,17 +232,23 @@ mod tests {
     #[test]
     fn a_live_holder_keeps_the_root() {
         let d = tempfile::tempdir().unwrap();
-        let first = acquire(d.path(), FAST).unwrap();
+        let first = acquire(d.path(), LIVE).unwrap();
         let root = d.path().to_path_buf();
-        let second = std::thread::spawn(move || acquire(&root, FAST).map(|_| ()));
-        // The first keeps beating while the second waits.
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(100));
-            first.beat().unwrap();
-        }
+        // Keep the first beating until the second has finished waiting: the test waits on that
+        // event, not on a fixed sleep that has to outlast the stale window (mf-dhs, 2026-12-11:
+        // under load a renewal came late, the second took the root, and this failed once).
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            while stopped.try_recv().is_err() {
+                first.beat().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let second = std::thread::spawn(move || acquire(&root, LIVE).map(|_| ()));
         let e = second.join().unwrap().unwrap_err();
+        stop.send(()).unwrap();
+        holder.join().unwrap();
         assert!(format!("{e:#}").contains("another mf serve holds"), "{e:#}");
-        first.beat().unwrap();
     }
 
     #[test]
