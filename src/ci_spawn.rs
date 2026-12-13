@@ -165,10 +165,26 @@ echo 0 > "$peakf"
     [ -n "$m" ] && [ "$m" -gt "$(cat "$peakf")" ] && echo "$m" > "$peakf"
   done ) &
 sampler=$!
+# mf stops a job whose run is already decided (mf-b5a: a merge queue run stops at its first
+# failure). While the job runs the box asks every 10 s; 410 means stop: the job's own process group
+# ends (never anything else of the box's), and mf records the job as stopped, not failed. The
+# watchdog ends with the job: one left behind once killed every process of a CI box whose port
+# another server took (2026-12-13).
+jobpid="$dir/.mf-job.pid"
+( while sleep 10 && [ -s "$jobpid" ]; do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --noproxy '*' "$u/alive" 2>/dev/null)" = 410 ] || continue
+    j=$(cat "$jobpid" 2>/dev/null) && [ -n "$j" ] || exit 0
+    say "mf stopped this job: its run had already failed"
+    kill -TERM -- "-$j" 2>/dev/null; sleep 5; kill -KILL -- "-$j" 2>/dev/null; exit 0
+  done ) &
+watchdog=$!
 {
-  bash "$dir/run.sh"
+  setsid bash "$dir/run.sh" &
+  echo $! > "$jobpid"
+  wait $!
   c=$?
-  kill "$sampler" 2>/dev/null
+  : > "$jobpid"
+  kill "$sampler" "$watchdog" 2>/dev/null
   said=
   for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
     if [ -r "$f" ]; then echo "mf-ci: peak memory $(( $(cat "$f") / 1048576 )) MiB ($f)"; said=1; break; fi
@@ -203,6 +219,28 @@ done
 exit "$code"
 "#;
 
+thread_local! {
+    // The stop flag of the run this thread's job belongs to (mf-b5a): set once a merge queue run
+    // has failed, so its boxes stop and its jobs still waiting for room don't start.
+    static RUN_STOP: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What a job its run stopped says (mf-b5a); ci records such a job as stopped, not failed.
+pub const STOPPED: &str = "stopped: its merge queue run had already failed";
+
+/// Gives this thread's job its run's stop flag, or none (mf-b5a).
+pub fn set_run_stop(stop: Option<Arc<std::sync::atomic::AtomicBool>>) {
+    RUN_STOP.with(|s| *s.borrow_mut() = stop);
+}
+
+fn run_stop() -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    RUN_STOP.with(|s| s.borrow().clone())
+}
+
+fn run_stopped() -> bool {
+    run_stop().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 /// The current job, as the feed knows it.
 struct Slot {
     /// The job's tarball, streamed from disk: a checkout can be large, and mf's box small.
@@ -220,6 +258,8 @@ struct Slot {
     node: Option<String>,
     /// How many log bytes the box has sent (`logsize`), so a box whose stream broke sends the rest.
     received: Arc<std::sync::atomic::AtomicU64>,
+    /// Its run's stop flag (mf-b5a): set, its box's `alive` is answered 410 and the box stops.
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// What its box may fetch of this forge's git (mf-zpy).
     git: Option<Arc<GitReads>>,
 }
@@ -510,9 +550,9 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
     };
     let found = {
         let g = slots.lock().unwrap();
-        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone()))
+        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone(), s.stop.clone()))
     };
-    let Some((payload, log, result, received, out)) = found else {
+    let Some((payload, log, result, received, out, stop)) = found else {
         let _ = req.respond(not_found());
         return;
     };
@@ -545,6 +585,11 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
             let _ = req.respond(crate::http::Response::from_string("ok\n"));
         }
         // How much of its log the box has sent: after a broken stream it sends the rest.
+        // Whether its run still wants it (mf-b5a): 410 once a merge queue run has failed.
+        "alive" => {
+            let stopped = stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
+            let _ = req.respond(if stopped { crate::http::Response::from_string("its run is decided\n").with_status_code(410) } else { crate::http::Response::from_string("ok\n") });
+        }
         "logsize" => {
             let _ = req.respond(crate::http::Response::from_string(received.load(std::sync::atomic::Ordering::SeqCst).to_string()));
         }
@@ -795,7 +840,7 @@ fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: 
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())) });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop: run_stop() });
     // What a restart needs to adopt it (mf-vgm): only a box a job's own thread started is recorded.
     let record = BOX_JOB.with(|c| c.borrow().clone()).map(|job| BoxRecord {
         job,
@@ -1123,6 +1168,10 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     }
     let priority = crate::ci::job_priority();
     loop {
+        // Its run already failed (a merge queue run, mf-b5a): it doesn't ask for a box at all.
+        if run_stopped() {
+            return Err(anyhow::anyhow!("{STOPPED}"));
+        }
         // A job of main or a merge-queue candidate waits for room (mf-126): a branch job doesn't ask
         // meanwhile, so the room that frees goes to it. Sizes otherwise don't hold each other up, and
         // on 2026-12-12 wicket main's 4-CPU build (the n2 fix's deploy waited on it) waited 40 min
@@ -1352,6 +1401,7 @@ pub fn adopt_child(r: &SpawnRunner, feed: &Feed, b: &crate::store::SpawnBox, roo
         out: b.out.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
         node: None,
         received: Default::default(),
+        stop: None,
         // An adopted box's git reads (mf-zpy) aren't recorded: a job past its install rarely
         // fetches again, and if it does it is refused, not given more.
         git: None,
@@ -1998,6 +2048,7 @@ mod tests {
             node: None,
             received: Default::default(),
             git: Some(Arc::new(GitReads { repos_dir: repos.clone(), allowed: vec!["pen".into()] })),
+            stop: None,
         });
         // As a box's run.sh sets it up: the forge's own URL goes to the feed.
         let cfg = GitConfig { urls: vec!["https://home1.local:20000/git/".into()], reads: [("ma".to_string(), vec!["pen".to_string()])].into() };
@@ -2042,6 +2093,7 @@ mod tests {
             out: None,
             node: None,
             received: Default::default(),
+            stop: None,
             git: None,
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
@@ -2051,6 +2103,37 @@ mod tests {
         assert!(matches!(get("/"), Err(ureq::Error::Status(404, _))));
         feed.slots.lock().unwrap().clear();
         assert!(matches!(get("/job/s3cret/payload"), Err(ureq::Error::Status(404, _))));
+    }
+
+    #[test]
+    fn a_box_is_told_its_run_no_longer_wants_it_once_the_run_stops() {
+        // mf-b5a: a merge-queue run stops at its first failed job; the boxes of its other jobs ask
+        // `alive` every 10 s and stop themselves on a 410.
+        let feed = Feed::start(0).unwrap();
+        let logdir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            payload: Arc::new(logdir.path().join("p.tar")),
+            log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            exit: None,
+            fetched: false,
+            result: None,
+            out: None,
+            node: None,
+            received: Default::default(),
+            stop: Some(Arc::clone(&stop)),
+            git: None,
+        });
+        let alive = || ureq::get(&format!("http://127.0.0.1:{}/job/s3cret/alive", feed.port)).call();
+        assert_eq!(alive().unwrap().status(), 200, "a run that still wants its box");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(alive(), Err(ureq::Error::Status(410, _))), "a stopped run's box is told to stop");
+        // A run that isn't a merge queue's has no stop flag: always alive.
+        set_run_stop(None);
+        assert!(!run_stopped());
+        set_run_stop(Some(Arc::clone(&stop)));
+        assert!(run_stopped(), "a job of a stopped run asks for no box");
+        set_run_stop(None);
     }
 
     #[test]

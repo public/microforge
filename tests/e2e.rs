@@ -3406,6 +3406,72 @@ fn the_merge_queue_tests_stacked_candidates_at_once_and_drops_only_the_failing_o
 }
 
 #[test]
+fn a_merge_queue_run_stops_at_its_first_failed_job_and_a_branch_run_finishes_every_job() {
+    // mf-b5a (Alex, 2026-12-12): a merge queue's run is a verdict on the batch, so its first failed
+    // job decides it and the jobs not yet started are skipped, saying why; a branch's run goes on,
+    // so its agent sees every failure at once.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "ff"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/ff.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "ff"], args].concat());
+    let commit = |branch: &str, base: Option<&str>, file: &str| {
+        match base {
+            None => ok(&git(&work, &["checkout", "-q", "-b", branch])),
+            Some(b) => ok(&git(&work, &["checkout", "-q", "-B", branch, b])),
+        };
+        std::fs::write(work.join(file), "x\n").unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+    };
+    // `early` fails only where a's file and b's "bad" meet: each branch's own run passes. `late`
+    // waits for `slow`, so it hasn't started when `early` fails.
+    let wf = work.join(".mf/workflows/ci.yml");
+    std::fs::create_dir_all(wf.parent().unwrap()).unwrap();
+    std::fs::write(&wf, "jobs:\n  early:\n    steps:\n      - run: if [ -e a ] && [ -e bad ]; then exit 1; fi\n  slow:\n    steps:\n      - run: sleep 4\n  late:\n    needs: slow\n    steps:\n      - run: echo late-ran\n").unwrap();
+    commit("agent/mf-95-base", None, "base");
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-95-base"]));
+    let _ = a(&["ci", "wait", "agent/mf-95-base", "--timeout", "180"]);
+    ok(&a(&["merge", "agent/mf-95-base"]));
+    commit("agent/mf-96-a", Some("agent/mf-95-base"), "a");
+    commit("agent/mf-96-b", Some("agent/mf-95-base"), "bad");
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-96-a", "agent/mf-96-b"]));
+    // A branch's own run: every job runs and passes.
+    for b in ["agent/mf-96-a", "agent/mf-96-b"] {
+        let v = json(&a(&["ci", "wait", b, "--timeout", "180", "--json"]));
+        let jobs: Vec<String> = v["ci"]["jobs"].as_array().unwrap().iter().map(|j| format!("{}={}", j["job"].as_str().unwrap(), j["status"].as_str().unwrap())).collect();
+        assert_eq!(jobs, ["ci/early=pass", "ci/slow=pass", "ci/late=pass"], "{v}");
+    }
+    ok(&a(&["merge", "--queue", "agent/mf-96-a", "agent/mf-96-b"]));
+    // b's candidate (main, a and b): early fails, slow is already running and finishes, late
+    // never starts.
+    let deadline = Instant::now() + Duration::from_secs(150);
+    let why = loop {
+        let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        let r: (String, String) = db.query_row("SELECT state, why FROM merge_queue WHERE git_ref = 'refs/heads/agent/mf-96-b'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        if r.0 == "dropped" {
+            break r.1;
+        }
+        assert!(Instant::now() < deadline, "b's failing candidate never dropped it: {r:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(why.contains("CI didn't pass"), "{why}");
+    // The drop names the failing candidate: "CI didn't pass for its candidate <sha12>, run N".
+    let cand = why.split("candidate ").nth(1).and_then(|w| w.split(',').next()).unwrap_or_else(|| panic!("{why}")).to_string();
+    let note = ok(&Command::new("git").arg("--git-dir").arg(root.join("repos/ff.git")).args(["notes", "--ref", "refs/notes/ci", "show", &cand]).output().unwrap());
+    let n: serde_json::Value = serde_json::from_str(&note).unwrap();
+    let job = |name: &str| n["jobs"].as_array().unwrap().iter().find(|j| j["job"] == name).cloned().unwrap_or_else(|| panic!("no {name}: {n}"));
+    assert_eq!(job("ci/early")["status"], "fail", "{n}");
+    assert_eq!(job("ci/late")["status"], "skipped", "the job not started when the run failed didn't run: {n}");
+    assert!(job("ci/late")["summary"].as_str().is_some_and(|s| s.contains("merge queue run had already failed")), "{n}");
+}
+
+#[test]
 fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

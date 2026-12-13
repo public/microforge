@@ -1647,6 +1647,12 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     // continue-on-error job still running doesn't hold them.
     let not_gating: Vec<String> = plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.clone()).collect();
     let mut released = false;
+    // A merge queue run stops at its first failed job (Alex, 2026-12-12, mf-b5a): one failure
+    // decides the candidate, so its other jobs are stopped and those not started are skipped. A
+    // branch's run finishes every job: its agent wants the whole picture.
+    let queue_run = job.pushed_by == "mf-queue";
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = &stop_flag;
     std::thread::scope(|sc| -> Result<()> {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
         let mut started = vec![false; plan.len()];
@@ -1660,6 +1666,13 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     }
                     if n.jobs[i].run.is_some() {
                         started[i] = true; // passed in an earlier run
+                        continue;
+                    }
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        n.jobs[i].status = "skipped".into();
+                        n.jobs[i].summary = Some(crate::ci_spawn::STOPPED.into());
+                        started[i] = true;
+                        write_m(&n)?;
                         continue;
                     }
                     let need = |name: &String| n.jobs.iter().find(|r| &r.job == name).map(|r| r.status.clone());
@@ -1686,6 +1699,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         let _permit = profile.runner.is_none().then(|| permits().take());
                         // Main's and the merge queue's jobs get room first (mf-126).
                         set_job_priority(job.git_ref == MAIN || job.pushed_by == "mf-queue");
+                        ci_spawn::set_run_stop(queue_run.then(|| Arc::clone(stop)));
                         let timeout = match &adopted {
                             Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),
                             None => match pj.timeout_minutes {
@@ -1773,6 +1787,16 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                                 // mf-3mx: it waits on the newer run, and takes its outcome.
                                 if format!("{e:#}").starts_with(SUPERSEDED) { ("pending", summary) } else { ("error", summary) }
                             }
+                        };
+                        // A merge queue run (mf-b5a): a job that didn't pass once the run was stopped
+                        // was stopped, not failed; the first gating job to fail stops the rest.
+                        let (status, summary) = if queue_run && status != "pass" && stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            ("skipped", ci_spawn::STOPPED.to_string())
+                        } else {
+                            if queue_run && matches!(status, "fail" | "error") && !pj.continue_on_error {
+                                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            (status, summary)
                         };
                         // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
                         // words for a timeout, a box failure or an error win.
