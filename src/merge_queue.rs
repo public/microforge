@@ -341,6 +341,47 @@ fn one_commit_on(repo: &Path, head: &str, base: &str) -> bool {
     std::process::Command::new("git").arg("--git-dir").arg(repo).args(["rev-parse", &format!("{head}^")]).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == base)
 }
 
+/// Whether two commits hold the same files.
+fn same_tree(repo: &Path, a: &str, b: &str) -> bool {
+    let tree = |sha: &str| {
+        let o = std::process::Command::new("git").arg("--git-dir").arg(repo).args(["rev-parse", &format!("{sha}^{{tree}}")]).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    matches!((tree(a), tree(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Whether the branch's own run skipped jobs its candidate's would run: `on: merge_queue`
+/// workflows. Then only the candidate's own run can pass it, whatever its tree.
+fn has_queue_only_jobs(repo: &Path, head: &str) -> bool {
+    match crate::ci::workflow_files(repo, head) {
+        Ok(files) => crate::workflow::has_merge_queue(&files),
+        Err(_) => true,
+    }
+}
+
+/// A candidate whose tree is exactly its branch head's runs the same files the head's run did,
+/// so the head's passing note counts for it too (mf-cnx): written as the candidate's own note,
+/// naming the head, since the gate reads the commit that lands. A candidate that already has a
+/// note (its own run, or a pass reused before) is left as it is.
+fn reuse_head_ci(forge: &Forge, repo: &Path, e: &Entry, head: &str, cand: &str) -> Result<()> {
+    if cand == head || has_queue_only_jobs(repo, head) || !same_tree(repo, cand, head) {
+        return Ok(());
+    }
+    if forge.ci_note(repo, cand).map_err(|x| anyhow::anyhow!("{x:?}"))?.is_some() {
+        return Ok(());
+    }
+    let Some(note) = forge.ci_note(repo, head).map_err(|x| anyhow::anyhow!("{x:?}"))? else { return Ok(()) };
+    if note.sha != head || note.status != "pass" {
+        return Ok(());
+    }
+    let mut own = note;
+    own.sha = cand.to_string();
+    own.git_ref = e.git_ref.clone();
+    own.summary = Some(format!("passed as its branch head {}, the same tree", &head[..12.min(head.len())]));
+    forge.write_ci_note(repo, &own).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    Ok(())
+}
+
 /// The reason each branch's latest queue entry was dropped, while the branch is where it was then
 /// and isn't queued again: (repo, ref, why). mf queue shows it (mf-ab8): a branch dropped for a
 /// conflict otherwise just left the queue.
@@ -974,6 +1015,8 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             e.base = base.clone();
             e.sha = Some(cand);
         }
+        let cand = e.sha.clone().unwrap_or_default();
+        reuse_head_ci(forge, &repo, e, &head, &cand)?;
         base = e.sha.clone();
         heads.push(head);
         ahead += 1;
@@ -1428,6 +1471,53 @@ mod tests {
         // Its message is its own commits', not a's again through c's candidate.
         let msg = f.git(&["--git-dir", f.bare.to_str().unwrap(), "log", "-1", "--format=%B", &bc]);
         assert!(msg.starts_with("b1") && !msg.contains("a1") && !msg.contains("a2"), "{msg}");
+    }
+
+    #[test]
+    fn a_candidate_with_the_heads_tree_reuses_the_heads_pass() {
+        // mf-cnx: a branch that merged main in and added fix-ups is squashed to a candidate with
+        // the same files as its head. Its head's passing run tested exactly those files, so the
+        // candidate reuses it instead of spending another CI run.
+        let f = fx();
+        f.commit("agent/b", Some("main"), "b1");
+        let head = f.commit("agent/b", None, "b2");
+        f.note_on(&head, "refs/heads/agent/b", "pass", 11, "2999-01-01T00:00:00Z");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "rebased", "{e:?}");
+        let cand = e.sha.clone().unwrap();
+        assert_ne!(cand, head, "two commits are squashed into a candidate");
+        assert_eq!(
+            f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", &format!("{cand}^{{tree}}")]),
+            f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", &format!("{head}^{{tree}}")]),
+            "the candidate holds the head's files"
+        );
+        assert_eq!(f.spooled(&cand), 0, "its head's pass counts: no run of its own");
+        let n = f.forge.ci_note(&f.bare, &cand).unwrap().unwrap();
+        assert_eq!((n.status.as_str(), n.sha.as_str()), ("pass", cand.as_str()));
+        let summary = n.summary.unwrap_or_default();
+        assert!(summary.contains(&format!("passed as its branch head {}", &head[..12])) && summary.contains("the same tree"), "{summary}");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!((e.state.as_str(), e.sha.as_deref()), ("merged", Some(cand.as_str())), "{e:?}");
+        assert_eq!(f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", "main"]), cand);
+    }
+
+    #[test]
+    fn a_merge_queue_only_workflow_keeps_the_candidate_running_even_with_the_heads_tree() {
+        // The branch's push didn't run `on: merge_queue` jobs, so its pass says nothing about them.
+        let f = fx();
+        f.commit("agent/b", Some("main"), "b1");
+        let head = f.commit_file("agent/b", None, ".mf/workflows/full.yml", "on:\n  merge_queue: {}\njobs:\n  q:\n    steps:\n      - run: 'true'\n");
+        f.note_on(&head, "refs/heads/agent/b", "pass", 12, "2999-01-01T00:00:00Z");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        let cand = e.sha.clone().unwrap();
+        assert_eq!(e.state, "rebased", "{e:?}");
+        assert_eq!(f.spooled(&cand), 1, "the candidate runs the queue-only jobs its head's push skipped");
+        assert!(f.forge.ci_note(&f.bare, &cand).unwrap().is_none(), "no pass was borrowed");
     }
 
     #[test]
