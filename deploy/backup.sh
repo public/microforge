@@ -5,6 +5,14 @@
 # dated tarball. Keeps the newest $MF_BACKUP_KEEP locally and copies each new
 # one off the box with rsync when MF_BACKUP_DEST (user@host:dir) is set.
 #
+# The tarball is built in one tar pass and reads the CI logs, mf.toml and the
+# other unchanged files where they are: a symlink beside the tarball's own
+# entries, which tar follows (-h), so no copy of them is made at all (mf-2xh:
+# 426 MB of logs were copied beside every tarball, on the same disk, only to be
+# read back into it). What git and mf must make as the backup runs -- each
+# repo's bundle, and mf.db's consistent copy -- is written beside the tarball
+# and removed afterwards.
+#
 # Packages (MF_ROOT/packages: builds, releases) are not in the tarball: their
 # files never change, so they go to MF_BACKUP_DEST/packages/ with one
 # incremental rsync instead of a copy in every tarball. A deleted version stays
@@ -22,10 +30,11 @@ OUT=${MF_BACKUP_DIR:-$HOME/.microforge-backups}
 KEEP=${MF_BACKUP_KEEP:-14}
 name=mf-backup-$(date -u +%Y%m%dT%H%M%SZ)
 
-# The copy is made next to the tarballs, on the same disk, not in $TMPDIR: in mf's box /tmp is a
-# small tmpfs, which counts against the box's memory, and the repos plus the CI logs no longer fit
-# in it. Filling it crashed mf serve with SIGBUS, and since the backup is tried again every few
-# minutes until one succeeds, mf restarted every few minutes (2026-12-09; no backup since Dec 5).
+# The working directory is made beside the tarballs, on the same disk, not in $TMPDIR: in mf's box
+# /tmp is a small tmpfs, which counts against the box's memory, and the repos no longer fit in it.
+# Filling it crashed mf serve with SIGBUS, and since the backup is tried again every few minutes
+# until one succeeds, mf restarted every few minutes (2026-12-09; no backup since Dec 5). It holds
+# only what mf makes here (the bundles and mf.db's copy) and links to what tar reads in place.
 mkdir -p "$OUT"
 tmp=$(mktemp -d "$OUT/.backup-XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -40,17 +49,19 @@ for r in "$ROOT"/repos/*.git; do
     : > "$tmp/$name/repos/$repo.empty"
   fi
 done
-for f in users.toml mf.toml ci.toml audit.jsonl; do
-  [ -e "$ROOT/$f" ] && cp "$ROOT/$f" "$tmp/$name/"
+# Read in place, as they are (tar -h follows these): the CI logs, and the small files nobody writes
+# while a backup runs.
+for f in users.toml mf.toml ci.toml audit.jsonl logs; do
+  [ -e "$ROOT/$f" ] && ln -s "$ROOT/$f" "$tmp/$name/$f"
 done
 # mf.db carries the LFS records (which repo holds which oid), so a restore can
 # serve an object whose bytes the LFS store still holds (mf-1l2.5).
 # The server's database (tokens, mf-chb.1): a consistent copy, made by mf while it runs. MF is
-# the mf binary (mf serve sets it for its own backups).
+# the mf binary (mf serve sets it for its own backups). A copy, not a link: the live file is being
+# written.
 if [ -e "$ROOT/mf.db" ]; then
   "${MF:?set MF to the mf binary: mf.db needs mf db snapshot}" db snapshot --root "$ROOT" "$tmp/$name/mf.db"
 fi
-[ -d "$ROOT/logs" ] && cp -r "$ROOT/logs" "$tmp/$name/logs"
 
 # MF_BACKUP_FORMAT gzip or zstd; unset: zstd where it's installed, else gzip (a wicket box's image
 # has no zstd, so a tarball meant for one is gzip). restore.sh takes either.
@@ -60,7 +71,8 @@ case "${MF_BACKUP_FORMAT:-}" in
   "") if command -v zstd >/dev/null 2>&1; then z=--zstd ext=tar.zst; else z=--gzip ext=tar.gz; fi ;;
   *) echo "backup: MF_BACKUP_FORMAT must be gzip or zstd" >&2; exit 2 ;;
 esac
-tar $z -cf "$OUT/$name.$ext.part" -C "$tmp" "$name"
+# -h: the links above are read as what they point at, so the tarball holds the files themselves.
+tar -h $z -cf "$OUT/$name.$ext.part" -C "$tmp" "$name"
 mv "$OUT/$name.$ext.part" "$OUT/$name.$ext"
 ls -1 "$OUT"/mf-backup-*.tar.* | grep -v '\.part$' | sort | head -n -"$KEEP" | xargs -r rm -f
 echo "$OUT/$name.$ext"

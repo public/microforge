@@ -663,6 +663,51 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_reads_the_logs_and_the_small_files_where_they_are_instead_of_copying_them() {
+        // mf-2xh (2026-12-09): every bundle, and all 426 MB of CI logs, were copied beside the
+        // tarball before it was made, only to be read straight back into it. The logs and the small
+        // files go in by the path they have (tar follows a link to them), so a backup copies
+        // nothing but what mf has to make: the bundles, and mf.db's consistent copy.
+        let f = crate::testfx::fx();
+        std::fs::write(f.forge.root.dir.join("mf.toml"), "[serve]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        let log = f.forge.root.dir.join("logs/r/7-ci-test");
+        std::fs::create_dir_all(&log).unwrap();
+        std::fs::write(log.join("log"), "the job's log\n").unwrap();
+        let bin = stand_in_mf_exe(f.d.path());
+        // A `cp` that refuses: the backup before this one copied the logs and the small files with
+        // it, and must fail here.
+        let shim = f.d.path().join("shim");
+        std::fs::create_dir_all(&shim).unwrap();
+        std::fs::write(shim.join("cp"), "#!/bin/sh\necho \"backup.sh copied $*\" >&2\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(shim.join("cp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap_or_default());
+        let backups = f.d.path().join("backups");
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+            .env("PATH", path)
+            .env("MF_ROOT", &f.forge.root.dir)
+            .env("MF", &bin)
+            .env("MF_BACKUP_DIR", &backups)
+            .env("MF_BACKUP_FORMAT", "gzip")
+            .env_remove("MF_BACKUP_DEST")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "backup.sh: {}", String::from_utf8_lossy(&out.stderr));
+        let tarball = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).expect("a tarball");
+        let names = String::from_utf8(Command::new("tar").arg("tzf").arg(&tarball).output().unwrap().stdout).unwrap();
+        assert!(names.lines().any(|n| n.ends_with("/logs/r/7-ci-test/log")), "the logs are in it, by the path they have: {names}");
+        assert!(names.lines().any(|n| n.ends_with("/mf.toml")), "{names}");
+        assert!(names.lines().any(|n| n.ends_with("/repos/r.bundle")), "{names}");
+        // And nothing is left beside the tarball: the working directory goes, the links with it.
+        let left: Vec<String> = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left.len(), 1, "only the tarball stays: {left:?}");
+        // What it holds is the file itself, not a link to it (a restore has nothing to follow).
+        let types = String::from_utf8(Command::new("tar").arg("tzvf").arg(&tarball).output().unwrap().stdout).unwrap();
+        assert!(types.lines().any(|l| l.starts_with('-') && l.ends_with("/logs/r/7-ci-test/log")), "a plain file: {types}");
+    }
+
+    #[test]
     fn a_backup_takes_mf_db_with_its_lfs_records_and_not_the_lfs_store_or_cache() {
         // mf-1l2.5: the LFS store is canonical and the cache is a cache, so a tarball holds
         // neither; what it must hold is mf.db's record of which repo holds which oid. backup.sh

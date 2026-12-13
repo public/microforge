@@ -457,7 +457,10 @@ incrementally rather than in every tarball. LFS objects are not in a tarball eit
 store is canonical and its cache refills on demand (Git LFS below). `deploy/mf-backup.timer` runs it
 nightly; `deploy/restore.sh <tarball> <new-root> [<packages-dir>]` rebuilds a
 data root you can point `mf serve` at. The tarball is zstd where it's installed, else gzip;
-restore.sh takes either.
+restore.sh takes either. It is made in one pass over what it holds: the CI logs and the small files
+are read where they are (tar follows links to them), so nothing is copied beside it but each repo's
+bundle and mf.db's consistent copy, which go when it does (mf-2xh: the logs were copied too, 426 MB
+a day).
 
 Where mf can't reach another machine by ssh (mf in a wicket box), mf.toml's `[backup]` has mf
 serve make one every `every_hours` itself: it runs backup.sh, uploads the tarball and any package
