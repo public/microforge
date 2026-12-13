@@ -135,6 +135,38 @@ fn answer(req: &mut tiny_http::Request, o: &Arc<Mutex<std::collections::BTreeMap
     }
 }
 
+/// A stand-in wicket gateway: records each `send_message`'s arguments and answers as wicket does.
+pub fn fake_gateway() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let got = Arc::new(Mutex::new(vec![]));
+    let g = got.clone();
+    std::thread::spawn(move || {
+        for mut req in server.incoming_requests() {
+            let mut body = String::new();
+            std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["params"]["name"], "send_message", "{v}");
+            g.lock().unwrap().push(v["params"]["arguments"].clone());
+            let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "routed" }] } }).to_string();
+            req.respond(tiny_http::Response::from_string(answer)).unwrap();
+        }
+    });
+    (format!("http://127.0.0.1:{port}/mcp"), got)
+}
+
+/// Waits (up to 30 s) for `n` `send_message` calls at the fake gateway, then gives what it has.
+pub fn messages(got: &Arc<Mutex<Vec<serde_json::Value>>>, n: usize) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let sent = got.lock().unwrap().clone();
+        if sent.len() >= n || std::time::Instant::now() >= deadline {
+            return sent;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// A relay in front of the fake store, counting each connection accepted. It copies both ways, so
 /// the client's keep-alive connection stays open, and closing one side ends the other too.
 fn relay(backend: std::net::SocketAddr, connections: Arc<AtomicUsize>) -> String {

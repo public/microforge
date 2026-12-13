@@ -93,6 +93,16 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # [ci.profile.rust]
 # image = "microforge/ci-rust@sha256:..."
 
+# [wake]: who hears of mf's own trouble, where no branch is there to say who: a backup that
+# failed, or none that has worked for a day (mf-5y9). Actors, each reached at its linked wicket
+# identity (`mf identity add alex wicket spiffe://…/a/alex`).
+#
+# [wake]
+# owners = ["alex"]
+# gateway = "http://wicket.internal:8081/mcp"   # only when mf doesn't run in a wicket box: in one,
+#                                              # [ci.spawn]'s gateway sends them
+# follow_up_s = 3600                           # how long a red main waits for an owner before mf asks again
+
 # [retention]: without it nothing is ever removed. With it, every six hours (the first an hour
 # after start): CI logs older than log_days go, and every version of each package but the
 # newest `versions`, unless pinned (mf package pin). Each expiry is audited (package_expire), and

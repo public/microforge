@@ -460,6 +460,13 @@ filled in with the store's endpoint, bucket and prefix: a guide an agent can fol
 the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its
 `tools/mf.sha256` (uploaded when it changes).
 
+A backup that fails is told, not just logged (mf-5y9; 2026-12-09: every retry failed for four days
+with only a line on mf's stderr). mf tells its owner on the first failure of a streak, and once a
+day while none succeeds, naming the error and when a backup last worked; the backup that ends such a
+streak tells them it works again. The owner is mf.toml's `[wake] owners`, each an actor at its
+linked wicket identity (`mf identity add alex wicket spiffe://…/a/alex`), as a branch's owner is
+reached. With no `[wake] owners` (or no gateway) nobody is told and mf only logs.
+
 ## Git LFS
 
 Git LFS keeps big files out of git: the commit holds a small pointer, and the bytes travel

@@ -30,6 +30,9 @@
 //! `main_watchers` hear kind `queue_stuck`, with `repo`, the first `line`, `drops`, `runs` and
 //! `candidates`, as a red main's watchers do. The owner hears the same through notify.toml.
 //!
+//! mf's own trouble (a backup that failed, mf-5y9) has no repo to say who hears of it: `[wake]
+//! owners` in mf.toml names the actors (`tell_owner`).
+//!
 //! Best effort, off the request path: a message that fails is logged.
 //!
 //! A message is not history, though: mf.db keeps only the current red streak, and the conclusion
@@ -49,8 +52,48 @@ pub const WICKET: &str = "wicket";
 /// The gateway to send through: mf's own (it runs in a wicket box), or `[wake] gateway` in
 /// mf.toml (tests, and an mf beside a gateway it reaches some other way).
 fn gateway(forge: &Forge) -> Option<String> {
-    let configured = crate::config::optional_section(&forge.root.config, "wake").ok().flatten().and_then(|v| v.get("gateway").and_then(|g| g.as_str()).map(str::to_string));
-    configured.or_else(|| crate::ci::gateway(forge))
+    gateway_for_root(&forge.root)
+}
+
+fn gateway_for_root(root: &crate::config::Root) -> Option<String> {
+    let configured = crate::config::optional_section(&root.config, "wake").ok().flatten().and_then(|v| v.get("gateway").and_then(|g| g.as_str()).map(str::to_string));
+    configured.or_else(|| crate::ci::gateway(root))
+}
+
+/// `[wake]` in mf.toml: where mf's own messages come from (a repo's, such as a red main's, are its
+/// `.mf/config.toml`'s; mf's own trouble has no repo to name them).
+fn wake_config(root: &crate::config::Root) -> toml::Value {
+    crate::config::optional_section(&root.config, "wake").ok().flatten().unwrap_or(toml::Value::Table(Default::default()))
+}
+
+/// Who mf tells of its own trouble: `[wake] owners`, actors whose wicket identity is linked (mf
+/// identity add). With none mf only logs.
+fn owners(root: &crate::config::Root) -> Vec<String> {
+    let named: Vec<String> = wake_config(root).get("owners").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if named.is_empty() {
+        return vec![];
+    }
+    let Ok(c) = crate::store::open(&root.dir) else { return vec![] };
+    let mut to: Vec<String> = named.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
+    to.sort();
+    to.dedup();
+    to
+}
+
+/// Tells the owner (`[wake] owners`) what went wrong inside mf itself: a backup that failed, a
+/// restart that was no deploy. There is no repo, owner or branch to work them out from, so mf.toml
+/// names them; best effort, off the caller's thread, like a red main's messages. Says whether it
+/// had anyone to tell (no gateway, or no owner with a linked identity: nobody), so a caller that
+/// remembers when it last told its owner knows when that was.
+pub fn tell_owner(root: &crate::config::Root, kind: &str, body: serde_json::Value) -> bool {
+    let Some(gateway) = gateway_for_root(root) else { return false };
+    let to = owners(root);
+    if to.is_empty() {
+        eprintln!("mf: nobody to tell {kind}: mf.toml has no [wake] owners with a linked identity");
+        return false;
+    }
+    send_each(&gateway, kind, to.into_iter().map(|t| (t, body.clone())).collect());
+    true
 }
 
 pub fn event(forge: &Forge, kind: &str, repo: &str, full_ref: &str, sha: &str, fields: serde_json::Value) {
@@ -422,15 +465,31 @@ fn send_all(gateway: &str, repo: &str, to: Vec<String>, mut body: serde_json::Va
             body["issues"] = serde_json::Value::Array(found);
         }
         let issue = body["issues"].as_array().filter(|a| !a.is_empty()).map(|a| a.iter().filter_map(|i| i["issue"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| "the red main".to_string());
+        let what = format!("{} on {repo}'s {}", body["kind"].as_str().unwrap_or("?"), body["branch"].as_str().unwrap_or("main"));
+        let mut each = vec![];
         for t in to {
-            let what = format!("{} on {repo}'s {} for {t}", body["kind"].as_str().unwrap_or("?"), body["branch"].as_str().unwrap_or("main"));
             let mut b = body.clone();
             if let Some(said) = actions.as_ref().and_then(|a| a.for_whom(&t, &issue)) {
                 b["actions"] = said.into();
             }
+            each.push((t, b));
+        }
+        send_each(&gateway, &what, each);
+    });
+}
+
+/// Sends each recipient its own body off this thread, logging what it told and where it went.
+/// `what` names the message for the log, without a recipient.
+fn send_each(gateway: &str, what: &str, to: Vec<(String, serde_json::Value)>) {
+    if to.is_empty() {
+        return;
+    }
+    let (gateway, what) = (gateway.to_string(), what.to_string());
+    std::thread::spawn(move || {
+        for (t, b) in to {
             match crate::ci_spawn::call(&gateway, "send_message", serde_json::json!({ "to": t, "body": b }), Duration::from_secs(30)) {
-                Ok(said) => eprintln!("mf: told {what}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
-                Err(e) => eprintln!("mf: telling {what}: {e:#}"),
+                Ok(said) => eprintln!("mf: told {what} for {t}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
+                Err(e) => eprintln!("mf: telling {what} for {t}: {e:#}"),
             }
         }
     });
@@ -440,7 +499,7 @@ fn send_all(gateway: &str, repo: &str, to: Vec<String>, mut body: serde_json::Va
 mod tests {
     use super::*;
     use crate::forge::CiNote;
-    use crate::testfx::{fx, Fx};
+    use crate::testfx::{fake_gateway, fx, Fx};
 
     /// A main run's note, as a CI worker writes it: `fail` on the red commits, `pass` on a green.
     fn main_run(f: &Fx, sha: &str, status: &str, run: u64, at: &str) -> CiNote {
@@ -561,26 +620,6 @@ mod tests {
         let suspects: Vec<&str> = line["suspects"].as_array().unwrap().iter().map(|s| s["sha"].as_str().unwrap()).collect();
         assert_eq!(suspects, [a.as_str(), b.as_str()], "{line}");
         assert_eq!(line["range"].as_array().unwrap().len(), 2, "{line}");
-    }
-
-    /// A stand-in wicket gateway: records each `send_message`'s arguments and answers as wicket does.
-    fn fake_gateway() -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let port = server.server_addr().to_ip().unwrap().port();
-        let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-        let g = got.clone();
-        std::thread::spawn(move || {
-            for mut req in server.incoming_requests() {
-                let mut body = String::new();
-                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
-                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-                assert_eq!(v["params"]["name"], "send_message", "{v}");
-                g.lock().unwrap().push(v["params"]["arguments"].clone());
-                let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "routed" }] } }).to_string();
-                req.respond(tiny_http::Response::from_string(answer)).unwrap();
-            }
-        });
-        (format!("http://127.0.0.1:{port}/mcp"), got)
     }
 
     #[test]

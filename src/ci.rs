@@ -2511,8 +2511,8 @@ pub fn fire_schedules(forge: &Forge, t: chrono::DateTime<chrono::Utc>) -> Result
 }
 
 /// mf's wicket gateway (`[ci.spawn] gateway`), when it runs as a wicket program.
-pub fn gateway(forge: &Forge) -> Option<String> {
-    match Settings::load(&forge.root).ok()?.sandbox {
+pub fn gateway(root: &crate::config::Root) -> Option<String> {
+    match Settings::load(root).ok()?.sandbox {
         Sandbox::Spawn(r) => Some(r.gateway),
         _ => None,
     }

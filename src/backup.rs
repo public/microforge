@@ -4,6 +4,11 @@
 //! tarball and any package files the store lacks (their files never change),
 //! and keeps the newest `keep` tarballs there. No `[backup]`: mf backs nothing up
 //! itself (a host runs backup.sh from its own timer).
+//!
+//! A backup that fails tells mf's owner (mf-5y9, from 2026-12-09: backups failed every five minutes
+//! for four days with only a line on stderr): the first failure of a streak, then once a day while
+//! none succeeds, and the backup that ends one. `[wake] owners` in mf.toml names them; with none,
+//! a failure stays a line on stderr.
 
 use crate::config::Root;
 use crate::s3::{Client, S3Config};
@@ -250,23 +255,85 @@ fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
 /// that succeeded (`<dir>/last-uploaded`), checked every few minutes.
 pub fn spawn(root: Root, c: BackupConfig) {
     std::thread::spawn(move || {
-        let stamp = c.dir.join("last-uploaded");
         loop {
-            let due = std::fs::metadata(&stamp).and_then(|m| m.modified()).map_or(true, |t| {
+            let due = std::fs::metadata(c.dir.join(SUCCEEDED)).and_then(|m| m.modified()).map_or(true, |t| {
                 t.elapsed().unwrap_or_default() >= Duration::from_secs(c.every_hours * 3600)
             });
             if due {
-                crate::serve_lock::as_leader(|| match run_once(&root, &c) {
-                    Ok(done) => {
-                        eprintln!("mf backup: {done}");
-                        std::fs::write(&stamp, chrono::Utc::now().to_rfc3339()).ok();
-                    }
-                    Err(e) => eprintln!("mf backup: {e:#}"),
-                });
+                crate::serve_lock::as_leader(|| attempt(&root, &c));
             }
             std::thread::sleep(Duration::from_secs(300));
         }
     });
+}
+
+/// When one last succeeded: mf serve's schedule counts from it, and a failure tells the owner how
+/// long nothing has.
+const SUCCEEDED: &str = "last-uploaded";
+/// When mf last told the owner a backup had failed (mf-5y9): a failure streak tells once, then
+/// once a day.
+const ALERTED: &str = "last-failure-notice";
+/// How long a failure streak goes untold: a day, as a backup is meant to happen daily.
+const TELL_AGAIN: Duration = Duration::from_secs(24 * 3600);
+
+/// One due backup: makes it, stamps a success, and tells the owner when it fails (2026-12-09:
+/// backups failed every few minutes for four days with only a line on mf's stderr).
+///
+/// The owner hears the first failure of a streak (the last backup that succeeded is older than the
+/// last notice, or there is none), and then once a day while none succeeds; the run that ends a
+/// told streak says it works again, as a red main's green run does.
+pub fn attempt(root: &Root, c: &BackupConfig) {
+    let (stamp, alert) = (c.dir.join(SUCCEEDED), c.dir.join(ALERTED));
+    let last_success = stamp_time(&stamp);
+    let alerted = stamp_time(&alert);
+    match run_once(root, c) {
+        Ok(done) => {
+            eprintln!("mf backup: {done}");
+            std::fs::write(&stamp, stamp_now()).ok();
+            if alerted.is_some_and(|a| last_success.is_none_or(|s| s < a)) {
+                let body = serde_json::json!({
+                    "kind": "backup_ok", "backups": c.dir,
+                    "last_success": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "said": done,
+                });
+                crate::wake::tell_owner(root, "backup_ok", body);
+            }
+            std::fs::remove_file(&alert).ok();
+        }
+        Err(e) => {
+            eprintln!("mf backup: {e:#}");
+            std::fs::create_dir_all(&c.dir).ok();
+            if tell_failure(last_success, alerted, chrono::Utc::now()) {
+                let body = serde_json::json!({
+                    "kind": "backup_failed", "error": format!("{e:#}"), "backups": c.dir,
+                    "last_success": last_success.map(|s| s.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                    "every_hours": c.every_hours,
+                });
+                if crate::wake::tell_owner(root, "backup_failed", body) {
+                    std::fs::write(&alert, stamp_now()).ok();
+                }
+            }
+        }
+    }
+}
+
+/// Whether a failed attempt should tell the owner: the first failure since a backup last succeeded
+/// (nothing has been said about this streak), and then once a day while none does.
+fn tell_failure(last_success: Option<chrono::DateTime<chrono::Utc>>, alerted: Option<chrono::DateTime<chrono::Utc>>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(a) = alerted else { return true };
+    if last_success.is_some_and(|s| s > a) {
+        return true; // a backup worked after the last notice: this is a new streak's first failure
+    }
+    now - a >= chrono::Duration::from_std(TELL_AGAIN).unwrap_or_default()
+}
+
+/// A stamp's time (RFC 3339), if it has one.
+fn stamp_time(p: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(std::fs::read_to_string(p).ok()?.trim()).ok().map(|t| t.with_timezone(&chrono::Utc))
+}
+
+fn stamp_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 #[cfg(test)]
@@ -343,6 +410,106 @@ mod tests {
             keep: 2,
             s3: S3Config { endpoint, bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
         }
+    }
+
+    /// An mf.toml whose `[wake]` names the owner mf tells of its own trouble, linked to a wicket
+    /// principal: the gateway stand-in records what mf sends.
+    fn an_owner(root: &Root) -> std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> {
+        let (url, got) = crate::testfx::fake_gateway();
+        std::fs::write(&root.config, format!("[wake]\ngateway = \"{url}\"\nowners = [\"alex\"]\n")).unwrap();
+        let c = crate::store::open(&root.dir).unwrap();
+        crate::store::identity_set(&c, "alex", crate::wake::WICKET, "spiffe://t/z/mf/a/alex").unwrap();
+        got
+    }
+
+    /// Writes `hours_ago` into a stamp, as an attempt that long before would have.
+    fn backdate(p: &Path, hours_ago: i64) {
+        std::fs::write(p, (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+    }
+
+    #[test]
+    fn which_failures_are_told() {
+        // mf-5y9: the first failure after a backup that worked, and then once a day while none
+        // does; five minutes of retries are not five minutes of messages.
+        let now = chrono::Utc::now();
+        let at = |h: i64| Some(now - chrono::Duration::hours(h));
+        assert!(tell_failure(None, None, now), "the first failure of all");
+        assert!(tell_failure(at(2), None, now), "nothing said about this streak yet");
+        assert!(!tell_failure(at(2), at(1), now), "said five minutes or an hour ago");
+        assert!(tell_failure(at(2), at(25), now), "a day with none");
+        assert!(!tell_failure(at(5), at(1), now), "said an hour ago, and nothing has worked since");
+        assert!(tell_failure(at(1), at(3), now), "a backup worked after the last notice: a new streak's first failure");
+        assert!(tell_failure(None, at(25), now), "never one, and a day since the notice");
+    }
+
+    #[test]
+    fn a_backup_that_fails_tells_the_owner_and_then_once_a_day_until_one_works() {
+        // mf-5y9 (2026-12-09): backups failed every five minutes for four days with only a line on
+        // mf's stderr. The owner hears it where it can be woken, as a red main's watchers do.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let got = an_owner(&root);
+        stand_in_mf();
+        let (endpoint, _objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        std::fs::write(&c.script, "echo 'mf backup: No space left on device' >&2\nexit 1\n").unwrap();
+        let alert = c.dir.join(ALERTED);
+
+        attempt(&root, &c);
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "the first failure is told: {sent:?}");
+        assert_eq!(sent[0]["to"], "spiffe://t/z/mf/a/alex");
+        let body = &sent[0]["body"];
+        assert_eq!((body["kind"].as_str(), body["last_success"].as_str()), (Some("backup_failed"), None), "{body}");
+        assert!(body["error"].as_str().unwrap_or_default().contains("No space left on device"), "{body}");
+
+        // The retry five minutes later, and the one after that: nothing has succeeded, and mf has
+        // said so already.
+        attempt(&root, &c);
+        attempt(&root, &c);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(got.lock().unwrap().len(), 1, "no message a retry");
+
+        // A day on, none has succeeded still: it says so again, naming the last one that did.
+        let last = chrono::Utc::now() - chrono::Duration::days(2);
+        std::fs::write(c.dir.join(SUCCEEDED), last.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+        backdate(&alert, 25);
+        attempt(&root, &c);
+        let sent = crate::testfx::messages(&got, 2);
+        assert_eq!(sent.len(), 2, "a day with no backup is told again: {sent:?}");
+        assert_eq!(sent[1]["body"]["kind"], "backup_failed");
+        assert_eq!(sent[1]["body"]["last_success"], last.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+
+        // One works again (the incident's 19:15): the owner hears that once, then nothing.
+        std::fs::write(&c.script, "touch \"$MF_BACKUP_DIR/mf-backup-20261130T000000Z.tar.gz\"\n").unwrap();
+        attempt(&root, &c);
+        let sent = crate::testfx::messages(&got, 3);
+        assert_eq!(sent.len(), 3, "a backup that works again ends the streak it told of: {sent:?}");
+        assert_eq!(sent[2]["body"]["kind"], "backup_ok");
+        assert!(!alert.exists(), "the notice is spent");
+        attempt(&root, &c);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(got.lock().unwrap().len(), 3, "and a working backup tells nobody");
+    }
+
+    #[test]
+    fn a_backup_tells_nobody_when_mf_toml_names_no_owner() {
+        // The message needs someone to carry it: without [wake] owners (or a linked identity for
+        // them) mf only logs, as it did before mf-5y9.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (url, got) = crate::testfx::fake_gateway();
+        std::fs::write(&root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        stand_in_mf();
+        let (endpoint, _objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        std::fs::write(&c.script, "exit 1\n").unwrap();
+        attempt(&root, &c);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(got.lock().unwrap().is_empty(), "nobody to tell: nothing sent");
+        assert!(!c.dir.join(ALERTED).exists(), "and nothing to remember as told");
     }
 
     #[test]
