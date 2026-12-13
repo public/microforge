@@ -519,11 +519,14 @@ impl Lfs {
         let chunk = self.put_chunk(plain, times)?;
         let manifest = Manifest { oid: oid.to_string(), size, chunks: vec![chunk] };
         let mut f = self.tmp()?;
-        serde_json::to_writer(&mut f, &manifest)?;
+        let body = serde_json::to_vec(&manifest)?;
+        f.write_all(&body)?;
         f.as_file().sync_all()?;
         let started = std::time::Instant::now();
+        // Its sha256 is of the bytes just written, so the store's copy is signed without reading
+        // the file back (mf-1l2.12).
         self.s3
-            .put_file(&self.s3.key(&format!("lfs/manifests/{oid}")), f.path())
+            .put_file_hashed(&self.s3.key(&format!("lfs/manifests/{oid}")), f.path(), &hex::encode(Sha256::digest(&body)))
             .map_err(|e| e.context(format!("putting the manifest of {oid} in the store")))?;
         times.manifest_put_ms += millis(started.elapsed());
         times.manifest_puts += 1;
@@ -550,9 +553,12 @@ impl Lfs {
         times.compress_ms += millis(started.elapsed());
         let (path, stored) = if zstd { (packed.path().to_path_buf(), packed) } else { (plain.to_path_buf(), packed) };
         let started = std::time::Instant::now();
-        self.s3
-            .put_file(&self.s3.key(&chunk_key(&hash)), &path)
-            .map_err(|e| e.context(format!("putting chunk {hash} in the store")))?;
+        let key = self.s3.key(&chunk_key(&hash));
+        // Raw, the bytes put are the chunk's own, whose sha256 is its name: the PUT is signed with
+        // that instead of the file being read once more to find it (mf-1l2.12). Compressed, the
+        // store's copy is not the chunk's plain bytes, so its sha256 has to be read out of it.
+        let put = if zstd { self.s3.put_file(&key, &path) } else { self.s3.put_file_hashed(&key, &path, &hash) };
+        put.map_err(|e| e.context(format!("putting chunk {hash} in the store")))?;
         times.chunk_put_ms += millis(started.elapsed());
         times.chunk_puts += 1;
         drop(stored);

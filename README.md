@@ -516,7 +516,9 @@ answers an upload only once the store has it, checks every upload's size and sha
 and keeps nothing on a mismatch, and rebuilds an object from the store when the cache has lost
 it, so the cache can be emptied at any time. Which repo holds which oid is in `mf.db`, and a repo
 serves only its own. A read-only token downloads LFS objects and never uploads them. Without
-`[lfs]`, LFS is off and the batch API says so.
+`[lfs]`, LFS is off and the batch API says so. A chunk's PUT is signed with the sha256 that names
+it, so the bytes are read once to send them, not once more to hash them (mf-1l2.12); the store
+checks them against the oid on every read.
 
 On the client, `mf setup` checks git-lfs is installed and that the clone has its filters
 (`git lfs install --local`; Apply sets them, `--remove` takes them out). It also sends the

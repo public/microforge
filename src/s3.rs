@@ -154,10 +154,17 @@ impl Client {
             }
             h.update(&buf[..n]);
         }
-        let sha = hex::encode(h.finalize());
-        let len = std::fs::metadata(file)?.len();
-        let (r, url) = self.request("PUT", key, &[], &sha)?;
-        let body = std::fs::File::open(file)?;
+        self.put_file_hashed(key, file, &hex::encode(h.finalize()))
+    }
+
+    /// Upload a file to `key` whose sha256 the caller knows already (`sha`, the hex digest of
+    /// exactly these bytes, which SigV4 signs the request over): the file is read once, to send it,
+    /// where `put_file` reads it twice (mf-1l2.12). An LFS chunk is named by its own sha256, so an
+    /// upload of one reads nothing to find it again.
+    pub fn put_file_hashed(&self, key: &str, file: &Path, sha: &str) -> Result<()> {
+        let len = std::fs::metadata(file).with_context(|| format!("stat {}", file.display()))?.len();
+        let (r, url) = self.request("PUT", key, &[], sha)?;
+        let body = std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
         Self::check(r.set("content-length", &len.to_string()).send(body), &format!("PUT {url}"))?;
         Ok(())
     }
@@ -319,6 +326,86 @@ mod tests {
         );
         assert!(a.ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"), "{a}");
         assert!(a.contains("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date"));
+    }
+
+    /// A store that checks a PUT the way B2 does: the signature over the request, and the body
+    /// against the payload hash that signature names. Answers 200, or 400 and why.
+    fn verifying_store(secret: &str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let seen2 = seen.clone();
+        let secret = secret.to_string();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let h = |name: &str| req.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+                let (method, url) = (req.method().as_str().to_string(), req.url().to_string());
+                let payload = h("x-amz-content-sha256");
+                let (amz, host, auth) = (h("x-amz-date"), h("host"), h("authorization"));
+                let mut body = vec![];
+                std::io::Read::read_to_end(req.as_reader(), &mut body).unwrap();
+                let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+                let want = authorization("k", &secret, "r", &method, path, query, &[("host", &host), ("x-amz-content-sha256", &payload), ("x-amz-date", &amz)], &payload, &amz);
+                let sum = hex::encode(Sha256::digest(&body));
+                let why = if sum != payload {
+                    Some(format!("the body hashes to {sum}, not the {payload} signed"))
+                } else if auth != want {
+                    Some(format!("the signature is not over that payload: {auth}"))
+                } else {
+                    None
+                };
+                let (code, said) = match &why {
+                    Some(w) => {
+                        seen2.lock().unwrap().push(w.clone());
+                        (400, w.clone())
+                    }
+                    None => (200, String::new()),
+                };
+                let _ = req.respond(tiny_http::Response::from_string(said).with_status_code(code));
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), seen)
+    }
+
+    fn a_client(d: &std::path::Path, endpoint: String, secret: &str) -> Client {
+        let secret_file = d.join("secret");
+        std::fs::write(&secret_file, secret).unwrap();
+        Client::new(S3Config { endpoint, bucket: "b".into(), region: "r".into(), prefix: "p/".into(), access_key_id: "k".into(), secret_file, ca_file: None }).unwrap()
+    }
+
+    /// Bytes this process has read so far, from `/proc/self/io`.
+    fn rchar() -> Option<u64> {
+        std::fs::read_to_string("/proc/self/io").ok()?.lines().find_map(|l| l.strip_prefix("rchar: ").and_then(|v| v.trim().parse().ok()))
+    }
+
+    #[test]
+    fn a_put_whose_hash_the_caller_knows_is_signed_with_it_and_reads_the_file_once() {
+        // mf-1l2.12: put_file read a file once to find its sha256 and again to send it; a chunk of
+        // an LFS object is named by its own, so mf passes it. The store then sees a signature over
+        // exactly the bytes sent (a wrong hash is refused, so the test proves it is used), and the
+        // file is read to send only.
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, refused) = verifying_store("s3cret");
+        let c = a_client(d.path(), endpoint, "s3cret");
+        let file = d.path().join("chunk");
+        let body = vec![b'x'; 32 << 20]; // big enough that a second read would show in rchar
+        std::fs::write(&file, &body).unwrap();
+        let sum = hex::encode(Sha256::digest(&body));
+        let before = rchar();
+        c.put_file_hashed("p/chunk", &file, &sum).unwrap();
+        let read = rchar().zip(before).map(|(after, before)| after - before);
+        assert!(refused.lock().unwrap().is_empty(), "{:?}", refused.lock().unwrap());
+        if let Some(n) = read {
+            assert!(n < (body.len() as u64 * 3) / 2, "read once to send it: {n} bytes for {} (put_file would read it twice)", body.len());
+        }
+        // A hash that isn't the file's is what signs the PUT: the store refuses it, rather than mf
+        // working out the right one for itself.
+        let err = c.put_file_hashed("p/chunk", &file, &"0".repeat(64)).unwrap_err().to_string();
+        assert!(err.contains("400"), "{err}");
+        assert_eq!(refused.lock().unwrap().len(), 1, "the body didn't hash to the sha signed: {:?}", refused.lock().unwrap());
+        // put_file, for a caller with nothing known, finds it by reading first and is accepted.
+        c.put_file("p/chunk", &file).unwrap();
+        assert_eq!(refused.lock().unwrap().len(), 1);
     }
 
     #[test]
