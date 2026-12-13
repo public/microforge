@@ -277,42 +277,66 @@ pub fn cas_backoff() {
 /// only if it is still at that tip; otherwise `f` runs again on the newer note. Returns the
 /// body written, or None if `f` left it.
 pub fn note_update(repo: &Path, notes_ref: &str, sha: &str, mut f: impl FnMut(Option<String>) -> Option<String>) -> Result<Option<String>> {
-    let tmp = format!("refs/notes/mf-tmp/{}-{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>()));
-    let result = (|| {
-        for _ in 0..CAS_TRIES {
-            let old = resolve(repo, notes_ref)?;
-            match &old {
-                Some(o) => {
-                    run({
-                        let mut c = git(repo);
-                        c.args(["update-ref", &tmp, o]);
-                        c
-                    })?;
-                }
-                None => {
-                    let _ = run({
-                        let mut c = git(repo);
-                        c.args(["update-ref", "-d", &tmp]);
-                        c
-                    });
-                }
+    // A private ref for this write, removed on every way out, including a panic in `f` (a
+    // ref must never outlive its write: 2026-12-11, a stray refs/notes/mf-tmp ref under load).
+    let tmp = TempRef::new(repo, format!("refs/notes/mf-tmp/{}-{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())));
+    for _ in 0..CAS_TRIES {
+        let old = resolve(repo, notes_ref)?;
+        match &old {
+            Some(o) => {
+                run({
+                    let mut c = git(repo);
+                    c.args(["update-ref", &tmp.name, o]);
+                    c
+                })?;
             }
-            let Some(body) = f(note_show(repo, &tmp, sha)?) else { return Ok(None) };
-            note_add_on(repo, &tmp, sha, &body)?;
-            let new = resolve(repo, &tmp)?.context("the notes commit just made")?;
-            if update_ref(repo, notes_ref, &new, old.as_deref().unwrap_or(ZERO), "mf notes").is_ok() {
-                return Ok(Some(body));
+            None => {
+                let _ = run({
+                    let mut c = git(repo);
+                    c.args(["update-ref", "-d", &tmp.name]);
+                    c
+                });
             }
-            cas_backoff();
         }
-        bail!("{notes_ref}: another writer kept moving it ({CAS_TRIES} tries)")
-    })();
-    let _ = run({
-        let mut c = git(repo);
-        c.args(["update-ref", "-d", &tmp]);
-        c
-    });
-    result
+        let Some(body) = f(note_show(repo, &tmp.name, sha)?) else { return Ok(None) };
+        note_add_on(repo, &tmp.name, sha, &body)?;
+        let new = resolve(repo, &tmp.name)?.context("the notes commit just made")?;
+        if update_ref(repo, notes_ref, &new, old.as_deref().unwrap_or(ZERO), "mf notes").is_ok() {
+            return Ok(Some(body));
+        }
+        cas_backoff();
+    }
+    bail!("{notes_ref}: another writer kept moving it ({CAS_TRIES} tries)")
+}
+
+/// A notes writer's private ref, deleted however the write ends. A failed delete is retried:
+/// `update-ref -d` can lose a lock race with another git process, and ignoring that left a ref
+/// behind after a loaded test run (mf-5lm).
+struct TempRef<'a> {
+    repo: &'a Path,
+    name: String,
+}
+
+impl<'a> TempRef<'a> {
+    fn new(repo: &'a Path, name: String) -> Self {
+        Self { repo, name }
+    }
+}
+
+impl Drop for TempRef<'_> {
+    fn drop(&mut self) {
+        for attempt in 0..CAS_TRIES {
+            let o = git(self.repo).args(["update-ref", "-d", &self.name]).output();
+            if o.as_ref().is_ok_and(|o| o.status.success()) {
+                return;
+            }
+            // Another git process holds the ref's lock: wait a moment and try again.
+            if attempt + 1 < CAS_TRIES {
+                cas_backoff();
+            }
+        }
+        eprintln!("mf: could not remove the private notes ref {}", self.name);
+    }
 }
 
 fn note_add_on(repo: &Path, notes_ref: &str, sha: &str, body: &str) -> Result<()> {
@@ -650,5 +674,24 @@ mod cas_tests {
         assert_eq!(all.lines().filter(|l| !l.is_empty()).count(), 40, "{all}");
         // No private ref is left behind (git notes keeps its refs under refs/notes/).
         assert_eq!(sh(w, &["for-each-ref", "refs/notes/mf-tmp/"]), "");
+    }
+
+    #[test]
+    fn a_note_update_that_panics_still_removes_its_private_ref() {
+        // mf-5lm: the cleanup used to come after the closure, so a panic on the way out left the
+        // private ref for good. The guard removes it on every path.
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path();
+        sh(w, &["init", "-q", "-b", "main"]);
+        sh(w, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let sha = sh(w, &["rev-parse", "HEAD"]);
+        let repo = w.join(".git");
+        note_write(&repo, "refs/notes/t", &sha, "base").unwrap();
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = note_update(&repo, "refs/notes/t", &sha, |_| panic!("as a caller might"));
+        });
+        assert!(panicked.is_err(), "the closure panicked");
+        assert_eq!(sh(w, &["for-each-ref", "refs/notes/mf-tmp/"]), "", "the panic left no private ref");
+        assert_eq!(note_show(&repo, "refs/notes/t", &sha).unwrap().as_deref(), Some("base"), "and changed no note");
     }
 }
