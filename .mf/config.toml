@@ -6,3 +6,6 @@ ignore_branches = ["__dolt_*"]
 # findings. It also hears first when a run on main fails (main_failed) and when main is green.
 reviewers = ["mf-reviewer"]
 main_watchers = ["mf-reviewer"]
+# Before a batch's run starts, the merge queue waits this long for more branches to join it
+# (mf-49m, Alex 2026-12-13), so branches queued together share one run. --first never waits.
+batch_linger_s = 180

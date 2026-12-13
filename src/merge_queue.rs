@@ -61,6 +61,9 @@ pub struct Entry {
     /// Its row in mf.db (0 before it has one).
     #[serde(skip)]
     pub id: i64,
+    /// Queued with --first (mf-62g): a running batch doesn't keep it out (mf-49m).
+    #[serde(skip)]
+    pub first: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -118,11 +121,11 @@ fn insert(c: &rusqlite::Connection, e: &Entry) -> Result<i64> {
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
     let c = db(forge)?;
-    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head, retests FROM merge_queue
+    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head, retests, first_at IS NOT NULL FROM merge_queue
          ORDER BY CASE WHEN state = 'rebased' THEN 0 WHEN first_at IS NOT NULL THEN 1 ELSE 2 END, first_at DESC, id")?;
     let v = st
         .query_map([], |r| {
-            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)?, retests: r.get::<_, Option<u32>>(11)?.unwrap_or(0) })
+            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)?, retests: r.get::<_, Option<u32>>(11)?.unwrap_or(0), first: r.get(12)? })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
@@ -208,6 +211,7 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String], force: boo
             head: None,
             retests: 0,
             id: 0,
+            first: false,
         };
         e.id = insert(&tx, &e)?;
         added.push(e);
@@ -1006,8 +1010,17 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     let mut ahead = 0usize;
     let mut stack: Vec<usize> = vec![];
     let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(BATCH).collect();
+    // A batch whose run has started doesn't grow (mf-49m, Alex 2026-12-13): a branch queued since
+    // waits for the next batch, so no second run starts beside the first for one more branch. A
+    // branch queued with --first still joins at once.
+    let spool = crate::store::open(&forge.root.dir)?;
+    let mut in_flight = false;
     for i in open {
         let e = &mut q[i];
+        if in_flight && e.state == "queued" && !e.first {
+            e.why = "waiting for the next batch: the one ahead of it is under test".into();
+            continue;
+        }
         let Some(head) = git::resolve(&repo, &e.git_ref)? else {
             drop_entry(forge, name, &repo, e, "the branch is gone".into());
             continue;
@@ -1040,6 +1053,9 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         let cand = e.sha.clone().unwrap_or_default();
         reuse_head_ci(forge, &repo, e, &head, &cand)?;
         base = e.sha.clone();
+        if let Some(c) = e.sha.as_deref() {
+            in_flight |= matches!(ci_of(c, &e.added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, c)?;
+        }
         heads.push(head);
         ahead += 1;
         stack.push(i);
@@ -1048,13 +1064,25 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     //    highest known pass (or main) and the lowest known failure, until they meet (step 3).
     let st: Vec<Option<String>> = stack.iter().map(|&i| ci_of(q[i].sha.as_deref().unwrap_or_default(), &q[i].added)).collect::<Result<_>>()?;
     let lo = st.iter().rposition(|s| s.as_deref() == Some("pass")).map_or(0, |p| p + 1);
-    let fail = st.iter().enumerate().skip(lo).find(|(_, s)| matches!(s.as_deref(), Some("fail") | Some("error"))).map(|(k, _)| k);
+    // The top decides (mf-49m): a run below that fails while one above it is still going starts no
+    // search; the run above's verdict does. A run below that passes still merges (step 2).
+    let pending = |s: &Option<String>| matches!(s.as_deref(), Some("queued") | Some("running"));
+    let fail = st.iter().enumerate().skip(lo).find(|(k, s)| matches!(s.as_deref(), Some("fail") | Some("error")) && !st[k + 1..].iter().any(pending)).map(|(k, _)| k);
     let run = match fail {
         // The unproven ones are lo..f: test their middle.
         Some(f) if f > lo => Some(lo + (f - lo - 1) / 2),
         Some(_) => None, // the failure sits on a pass: step 3 drops it next time round
         None => stack.len().checked_sub(1),
     };
+    // The linger (mf-49m): a batch's first run waits batch_linger_s after its newest branch joined,
+    // so branches queued together share one run. --first skips it.
+    let linger = crate::repoconf::RepoConfig::load(&repo).map(|c| c.batch_linger_s).unwrap_or(0);
+    let lingering: Option<u64> = (linger > 0 && fail.is_none() && !stack.iter().any(|&i| q[i].first))
+        .then(|| stack.iter().filter_map(|&i| chrono::DateTime::parse_from_rfc3339(&q[i].added).ok()).max())
+        .flatten()
+        .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
+        .filter(|&age| age < linger)
+        .map(|age| linger - age);
     for (k, &i) in stack.iter().enumerate() {
         let n = stack.len();
         let e = &mut q[i];
@@ -1068,6 +1096,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             Some("fail") | Some("error") => format!("the batch of {n} failed; finding which branch broke it"),
             Some(_) if bisecting => format!("retesting the first {} of {n} to find which branch broke the batch", k + 1),
             Some(_) => format!("testing the batch of {n}"),
+            None if Some(k) == run && !bisecting && lingering.is_some() => format!("the batch of {n}: its test starts in {}s, once more branches have had a moment to join it", lingering.unwrap_or(0)),
             None if Some(k) == run => {
                 // Once: it has no CI note until a worker starts it, and the queue steps every few
                 // seconds (2026-12-06: 459 copies of two candidates piled up, and every page that
@@ -1605,6 +1634,74 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_whose_run_started_takes_no_new_branch_but_one_queued_first() {
+        // mf-49m (Alex 2026-12-13): a branch queued while a batch's run goes waits for the next
+        // batch instead of starting a second run of the batch beside the first; --first still joins.
+        let f = fx();
+        for b in ["agent/a", "agent/b"] {
+            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let b_cand = f.entry("agent/b").sha.unwrap();
+        assert_eq!(f.spooled(&b_cand), 1, "the batch's run is asked for");
+        f.commit("agent/c", Some("main"), "c");
+        f.queue("agent/c");
+        step(&f.forge).unwrap();
+        let c = f.entry("agent/c");
+        assert_eq!((c.state.as_str(), c.why.as_str()), ("queued", "waiting for the next batch: the one ahead of it is under test"), "{c:?}");
+        assert_eq!(f.entry("agent/b").sha.unwrap(), b_cand, "the running batch is left as it is");
+        f.commit("agent/d", Some("main"), "d");
+        f.queue("agent/d");
+        first(&f.forge, &f.owner, "r", &["agent/d".to_string()]).unwrap();
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/d").state, "rebased", "--first joins the stack at once");
+    }
+
+    #[test]
+    fn a_run_below_that_fails_while_the_top_runs_starts_no_search() {
+        // mf-49m: the top run decides; a lower run's failure starts no bisection while the top's
+        // run still goes. Its pass would still merge (step 2).
+        let f = fx();
+        for b in ["agent/a", "agent/b", "agent/c"] {
+            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let (a, b, c) = (f.entry("agent/a").sha.unwrap(), f.entry("agent/b").sha.unwrap(), f.entry("agent/c").sha.unwrap());
+        let job = |s: &str| serde_json::json!([{ "job": "ci/test", "runs_on": "rust", "status": s }]);
+        candidate_note(&f, &b, "fail", 7, job("fail"));
+        candidate_note(&f, &c, "running", 8, job("running"));
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&a), 0, "no search starts while the top's run goes");
+        assert!(["agent/a", "agent/b", "agent/c"].iter().all(|x| f.entry(x).state == "rebased"), "nothing dropped yet");
+        candidate_note(&f, &c, "fail", 8, job("fail"));
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&a), 1, "the top's failure starts the search");
+    }
+
+    #[test]
+    fn a_batch_waits_its_linger_for_more_branches_and_first_skips_it() {
+        // mf-49m: with batch_linger_s set, a new batch's run waits that long after its newest
+        // branch joined; --first doesn't wait.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "batch_linger_s = 300\n");
+        f.commit("agent/a", Some("main"), "a");
+        f.queue("agent/a");
+        step(&f.forge).unwrap();
+        let a = f.entry("agent/a");
+        assert_eq!(f.spooled(a.sha.as_deref().unwrap()), 0, "it waits");
+        assert!(a.why.contains("starts in") && a.why.contains("join"), "{}", a.why);
+        first(&f.forge, &f.owner, "r", &["agent/a".to_string()]).ok();
+        f.commit("agent/z", Some("main"), "z");
+        f.queue("agent/z");
+        first(&f.forge, &f.owner, "r", &["agent/z".to_string()]).unwrap();
+        step(&f.forge).unwrap();
+        let asked: i64 = load(&f.forge).unwrap().iter().filter(|e| e.state == "rebased").map(|e| f.spooled(e.sha.as_deref().unwrap())).sum();
+        assert_eq!(asked, 1, "a batch with a --first branch starts at once");
+    }
+
+    #[test]
     fn a_branch_joins_the_queue_only_once_its_own_ci_passed_unless_forced() {
         // Alex 2026-12-12: branches whose own CI hadn't run or had failed joined batches, so a batch
         // failed on one branch's own fault and the queue bisected for it.
@@ -1709,7 +1806,7 @@ mod tests {
         forge.repo_create(&owner, "r").unwrap();
         let c = db(&forge).unwrap();
         for (b, state) in [("a", "rebased"), ("b", "queued"), ("c", "queued"), ("d", "merged")] {
-            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, base: None, head: None, retests: 0, id: 0 };
+            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, base: None, head: None, retests: 0, id: 0, first: false };
             insert(&c, &e).unwrap();
         }
         let moved = first(&forge, &owner, "r", &["agent/c".into(), "agent/a".into(), "agent/d".into()]).unwrap();

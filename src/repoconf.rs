@@ -54,6 +54,11 @@ pub struct RepoConfig {
     pub red_main_author_actions: Option<String>,
     #[serde(default)]
     pub red_main_watcher_actions: Option<String>,
+    /// How long the merge queue waits, before a batch's run starts, for more branches to join it
+    /// (mf-49m, Alex 2026-12-13): one run for what arrives together instead of a run started and
+    /// then overtaken. 0 (the default) starts at once; --first never waits.
+    #[serde(default)]
+    pub batch_linger_s: u64,
 }
 
 impl RepoConfig {
