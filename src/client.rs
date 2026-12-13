@@ -414,11 +414,20 @@ impl Client {
         let v = self.post("/api/repos/import", json!({ "name": name, "from": from, "branches": branches }))?;
         self.print(&v, |v| {
             let main = v["main"].as_str().unwrap_or("");
+            let lfs = &v["lfs"];
             format!(
-                "imported {name}: main at {}, {} branch(es), {} tag(s)",
+                "imported {name}: main at {}, {} branch(es), {} tag(s), {} LFS object(s){}",
                 &main[..12.min(main.len())],
                 v["branches"].as_array().map_or(0, Vec::len),
-                v["tags"]
+                v["tags"],
+                lfs["objects"].as_u64().unwrap_or(0),
+                // What the import couldn't bring: the objects a source no longer has, and why it
+                // fetched none at all (mf-1l2.8).
+                match (lfs["missing"].as_array(), lfs["note"].as_str()) {
+                    (Some(m), _) if !m.is_empty() => format!(", {} not at the source ({})", m.len(), m.iter().filter_map(|o| o.as_str()).take(3).collect::<Vec<_>>().join(", ")),
+                    (_, Some(note)) => format!(" ({note})"),
+                    _ => String::new(),
+                }
             )
         });
         Ok(())

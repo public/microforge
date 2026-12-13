@@ -532,6 +532,17 @@ each added pointer and refuses the push when the oid isn't recorded for the repo
 and saying to run `git lfs push --all origin <branch>`; do that, then push the branch again.
 (Ordinary `git push` already uploads the objects first through git-lfs's pre-push hook.)
 
+`mf repo import` brings a source repository's LFS objects with it (mf-1l2.8): every pointer the
+imported refs hold is fetched from the source's own LFS endpoint (the git URL's `<url>/info/lfs`,
+with the `user:token@` credentials the URL carries, as basic auth, sent to that host only: a
+download href the source answers with on another host gets the action's own headers and never our
+credentials, as git-lfs sends them, and a href must be an http(s) URL) into the store, and
+recorded for the new repo once the import has moved it into place. The pointers decide what comes
+and how big it is: the batch answer only supplies each object's download href, and one it names
+that no pointer holds is ignored. So a clone of the import gets the files. One the source no
+longer has, or one past `max_object_mb`, stays a pointer, named in the import's answer; with no
+`[lfs]` here nothing is fetched and the answer says so.
+
 CI doesn't need git-lfs for this. A job that needs the real files says `lfs: true` and mf
 replaces its checkout's pointers with the store's objects before the job starts (mf-1l2.3), with
 no network and no git-lfs inside the job; without it the job sees pointers. A missing object

@@ -512,25 +512,42 @@ impl Forge {
         // half-done import never shows up as a repo.
         let tmp = self.root.repos_dir().join(format!(".import-{name}-{}.git", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
+        let mut lfs = crate::lfs::Imported::default();
+        let mut landed = false;
         let result = (|| -> anyhow::Result<()> {
             git::init_bare(&tmp)?;
             git::fetch_refs(&tmp, from, &refspecs, &allowed)?;
             if git::resolve(&tmp, MAIN)?.is_none() {
                 anyhow::bail!("the source has no main branch");
             }
+            // The source's LFS objects come with its refs (mf-1l2.8): fetched into the store here,
+            // while the repo is out of sight, and recorded for `name` once it is in place (a claim
+            // for a repo the data root doesn't list yet is one a GC pass drops as a gone repo's).
+            lfs = crate::lfs::import_objects(self, name, from, &tmp)?;
             crate::hooks::install(&tmp)?;
             // Marked as on review refs, with any review notes it brought copied in (mf-t50.2).
             crate::review::migrate(&tmp)?;
             std::fs::rename(&tmp, &path)?;
+            landed = true;
+            crate::lfs::record_imported(self, name, &lfs)?;
             Ok(())
         })();
         if let Err(e) = result {
             let _ = std::fs::remove_dir_all(&tmp);
+            if landed {
+                let _ = std::fs::remove_dir_all(&path);
+            }
             return Err(Error::BadRequest(format!("import failed: {e:#}")));
         }
         let main = git::resolve(&path, MAIN)?;
         let imported: Vec<String> = git::branches(&path)?.into_iter().map(|(r, _)| r).collect();
-        eprintln!("mf: {} imported {name} from {from} (main {})", p.user, main.as_deref().unwrap_or("?"));
+        let lfs_said = match (&lfs.note, lfs.objects, lfs.missing.len()) {
+            (Some(note), ..) => format!(": {note}"),
+            (None, 0, _) => String::new(),
+            (None, n, 0) => format!(", {n} LFS object(s)"),
+            (None, n, m) => format!(", {n} LFS object(s) ({m} the source no longer has)"),
+        };
+        eprintln!("mf: {} imported {name} from {from} (main {}){lfs_said}", p.user, main.as_deref().unwrap_or("?"));
         {
             let _g = self.write.lock().unwrap();
             let details = json!({ "repo": name, "from": from, "main": main, "branches": imported, "tags": git::tag_count(&path)? });
@@ -538,7 +555,7 @@ impl Forge {
         }
         Ok(json!({
             "name": name, "imported": true, "from": from, "by": p.user,
-            "main": main, "branches": imported, "tags": git::tag_count(&path)?,
+            "main": main, "branches": imported, "tags": git::tag_count(&path)?, "lfs": lfs,
         }))
     }
 

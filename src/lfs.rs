@@ -565,6 +565,58 @@ impl Lfs {
         Ok(Chunk { hash, size, zstd })
     }
 
+    /// One object from the source's LFS endpoint (mf-1l2.8): its href streamed to a temporary file
+    /// on the data root, checked as it arrives against the size and sha256 its pointer names, then
+    /// put in the store (its chunk, then the manifest) as an upload of it would be. Returns its size.
+    fn fetch_source_object(&self, batch: &str, href: &str, oid: &str, size: u64, auth: Option<&str>, header: &[(String, String)]) -> anyhow::Result<u64> {
+        let url = if href.starts_with("http") { href.to_string() } else { format!("{}{href}", origin_of(batch)) };
+        // http(s) only: a href is followed wherever it points, so its scheme can't be one that
+        // reaches something other than a web server (a file:// path, say).
+        let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+        if scheme != "http" && scheme != "https" {
+            anyhow::bail!("the source's download href is not an http(s) url: {}", url.chars().take(120).collect::<String>());
+        }
+        let mut req = crate::client::agent(&url).get(&url);
+        // The action's own headers, as the source gave them, always (git-lfs sends those).
+        for (k, v) in header {
+            req = req.set(k, v);
+        }
+        // The credentials the git url carries go to the source's own host and no other: an absolute
+        // href can name any host, and a source (or whoever answers for it) would then be handed the
+        // token. git-lfs does the same, sending only the action's header map elsewhere.
+        if let Some(a) = auth.filter(|_| origin_of(&url).eq_ignore_ascii_case(&origin_of(batch))) {
+            req = req.set("Authorization", a);
+        }
+        let answer = req.call().with_context(|| format!("GET {url}"))?;
+        let mut tmp = self.tmp()?;
+        let mut h = Sha256::new();
+        let mut n = 0u64;
+        let mut body = answer.into_reader();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let got = body.read(&mut buf)?;
+            if got == 0 {
+                break;
+            }
+            n += got as u64;
+            if n > size {
+                anyhow::bail!("the source sent more than the {size} bytes its pointer names");
+            }
+            h.update(&buf[..got]);
+            tmp.write_all(&buf[..got])?;
+        }
+        if n != size {
+            anyhow::bail!("the source sent {n} bytes, not the {size} its pointer names");
+        }
+        let sum = hex::encode(h.finalize());
+        if sum != oid {
+            anyhow::bail!("the bytes the source sent hash to {sum}, not {oid}");
+        }
+        tmp.as_file().sync_all()?;
+        self.put_object(oid, size, tmp.path(), &mut UploadTimes::default())?;
+        Ok(n)
+    }
+
     /// The lock an upload and a GC pass share, so the pass never sees an upload's chunk without
     /// the manifest that names it.
     fn gc_lock(&self) -> PathBuf {
@@ -789,9 +841,9 @@ impl Lfs {
         let rows = crate::store::lfs_objects(&c)?;
         let repos = self.repo_dirs()?;
         let names: HashSet<String> = repos.iter().map(|(n, _)| n.clone()).collect();
-        let mut reachable: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut reachable: HashMap<String, BTreeMap<String, u64>> = HashMap::new();
         for (name, path) in &repos {
-            reachable.insert(name.clone(), self.pointers(path)?);
+            reachable.insert(name.clone(), pointers(path)?);
         }
         let mut by_oid: BTreeMap<String, Vec<crate::store::LfsObject>> = BTreeMap::new();
         for r in rows {
@@ -809,7 +861,7 @@ impl Lfs {
                 anyhow::bail!("mf.db has an LFS object with a bad oid {oid:?}");
             }
             let live: Vec<&crate::store::LfsObject> = holders.iter().filter(|r| names.contains(&r.repo)).collect();
-            let referenced = live.iter().any(|r| reachable.get(&r.repo).is_some_and(|s| s.contains(&oid)));
+            let referenced = live.iter().any(|r| reachable.get(&r.repo).is_some_and(|s| s.contains_key(&oid)));
             if referenced {
                 if !dry_run {
                     crate::store::lfs_touch(&c, &oid, now)?;
@@ -969,66 +1021,225 @@ impl Lfs {
         Ok(out)
     }
 
-    /// The LFS oids any ref of `repo` reaches: every ref (`--all`, so branches, tags, refs/mf/*
-    /// and refs/notes/*), one rev-list of their objects, one batch-check for sizes, then only the
-    /// tiny blobs are read and parsed as pointers.
-    fn pointers(&self, repo: &Path) -> anyhow::Result<HashSet<String>> {
-        let out = std::process::Command::new("git").arg("--git-dir").arg(repo).args(["rev-list", "--objects", "--all"]).output().with_context(|| format!("listing the refs of {}", repo.display()))?;
-        if !out.status.success() {
-            anyhow::bail!("git rev-list --objects --all in {}: {}", repo.display(), String::from_utf8_lossy(&out.stderr).trim());
-        }
-        let mut ids = BTreeSet::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let id = line.split_once(' ').map(|(id, _)| id).unwrap_or(line);
-            if !id.is_empty() {
-                ids.insert(id.to_string());
-            }
-        }
-        let mut found = HashSet::new();
-        if ids.is_empty() {
-            return Ok(found);
-        }
-        let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
-        let checked = git_with_input(repo, &["cat-file", "--batch-check"], &input)?;
-        let mut read = String::new();
-        for line in String::from_utf8_lossy(&checked).lines() {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if let [oid, "blob", size] = f[..] {
-                if size.parse::<u64>().is_ok_and(|n| n < POINTER_MAX) {
-                    read.push_str(oid);
-                    read.push('\n');
-                }
-            }
-        }
-        if read.is_empty() {
-            return Ok(found);
-        }
-        let out = git_with_input(repo, &["cat-file", "--batch"], &read)?;
-        let mut r = std::io::BufReader::new(&out[..]);
-        for oid in read.lines() {
-            let mut head = String::new();
-            use std::io::BufRead;
-            r.read_line(&mut head)?;
-            let f: Vec<&str> = head.split_whitespace().collect();
-            let [got, "blob", size] = f[..] else { continue };
-            if got != oid {
-                anyhow::bail!("git cat-file answered for {got}, not {oid}");
-            }
-            let n: usize = size.parse()?;
-            let mut body = vec![0u8; n + 1]; // and the newline after a batch object
-            r.read_exact(&mut body)?;
-            body.truncate(n);
-            if let Some(p) = parse_pointer(&body) {
-                found.insert(p.oid);
-            }
-        }
-        Ok(found)
-    }
-
     fn read_manifest(&self, key: &str) -> anyhow::Result<Manifest> {
         let tmp = self.tmp()?;
         self.s3.get_file(key, tmp.path()).with_context(|| format!("reading {key} from the store"))?;
         serde_json::from_reader(std::fs::File::open(tmp.path())?).with_context(|| format!("parsing {key} from the store"))
+    }
+}
+
+/// The LFS oids any ref of `repo` reaches, with the size each pointer names: every ref (`--all`,
+/// so branches, tags, refs/mf/* and refs/notes/*), one rev-list of their objects, one batch-check
+/// for sizes, then only the tiny blobs are read and parsed as pointers.
+fn pointers(repo: &Path) -> anyhow::Result<BTreeMap<String, u64>> {
+    let out = std::process::Command::new("git").arg("--git-dir").arg(repo).args(["rev-list", "--objects", "--all"]).output().with_context(|| format!("listing the refs of {}", repo.display()))?;
+    if !out.status.success() {
+        anyhow::bail!("git rev-list --objects --all in {}: {}", repo.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut ids = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let id = line.split_once(' ').map(|(id, _)| id).unwrap_or(line);
+        if !id.is_empty() {
+            ids.insert(id.to_string());
+        }
+    }
+    let mut found = BTreeMap::new();
+    if ids.is_empty() {
+        return Ok(found);
+    }
+    let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let checked = git_with_input(repo, &["cat-file", "--batch-check"], &input)?;
+    let mut read = String::new();
+    for line in String::from_utf8_lossy(&checked).lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if let [oid, "blob", size] = f[..] {
+            if size.parse::<u64>().is_ok_and(|n| n < POINTER_MAX) {
+                read.push_str(oid);
+                read.push('\n');
+            }
+        }
+    }
+    if read.is_empty() {
+        return Ok(found);
+    }
+    let out = git_with_input(repo, &["cat-file", "--batch"], &read)?;
+    let mut r = std::io::BufReader::new(&out[..]);
+    for oid in read.lines() {
+        let mut head = String::new();
+        use std::io::BufRead;
+        r.read_line(&mut head)?;
+        let f: Vec<&str> = head.split_whitespace().collect();
+        let [got, "blob", size] = f[..] else { continue };
+        if got != oid {
+            anyhow::bail!("git cat-file answered for {got}, not {oid}");
+        }
+        let n: usize = size.parse()?;
+        let mut body = vec![0u8; n + 1]; // and the newline after a batch object
+        r.read_exact(&mut body)?;
+        body.truncate(n);
+        if let Some(p) = parse_pointer(&body) {
+            found.insert(p.oid, p.size);
+        }
+    }
+    Ok(found)
+}
+
+/// What `mf repo import` brought of a source's LFS objects (mf-1l2.8), for its answer.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct Imported {
+    /// Objects fetched into the store.
+    pub objects: u64,
+    pub bytes: u64,
+    /// Pointers the source gave no object for, or one past this server's cap: named, and left as
+    /// pointers (a `git lfs push --all` from the source brings them later).
+    pub missing: Vec<String>,
+    /// Why nothing was fetched, when it wasn't (no `[lfs]` here).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The objects now in the store, with the size their pointer names: the caller records them
+    /// for the new repo once it is really there (`record_imported`), never before.
+    #[serde(skip)]
+    pub fetched: Vec<(String, u64)>,
+}
+
+/// Bring a source repository's LFS objects with it (mf-1l2.8): every pointer the refs just fetched
+/// into `repo` hold is read out of that history, and each object fetched from the source's LFS
+/// endpoint -- `<git url>/info/lfs`, as git-lfs asks it, with the credentials the url carries --
+/// checked against the size and sha256 its pointer names and put in the store. Nothing is recorded
+/// for `name` here: the import is still building its repo out of sight, and a claim faced at a repo
+/// the data root doesn't list yet is one a GC pass drops as a gone repo's. `record_imported` does
+/// that once the repo is in place.
+///
+/// The pointers decide what comes: the oid and the size are theirs, and an answer that names an
+/// object no pointer holds is ignored (named on stderr), as is an answer's idea of a size. A
+/// source that gives no object for a pointer leaves it a pointer, named in the answer (a
+/// `git lfs push --all` from the source brings it later), as does one past `max_object_mb`. With
+/// no `[lfs]` here there is no store: nothing is fetched, the pointers stay pointers, and the
+/// answer says so.
+pub fn import_objects(forge: &Forge, name: &str, from: &str, repo: &Path) -> anyhow::Result<Imported> {
+    // What the refs hold first: a repo with no pointers needs no store and no note about one.
+    let pointers = pointers(repo)?;
+    if pointers.is_empty() {
+        return Ok(Imported::default());
+    }
+    let Some(lfs) = Lfs::for_forge(forge).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
+        return Ok(Imported { note: Some("LFS is not enabled here ([lfs] in mf.toml): this repo's LFS pointers stay pointers".into()), ..Default::default() });
+    };
+    let (batch, auth) = source_lfs(from);
+    let objects: Vec<serde_json::Value> = pointers.iter().map(|(oid, size)| serde_json::json!({ "oid": oid, "size": size })).collect();
+    let mut req = crate::client::agent(&batch)
+        .post(&batch)
+        .set("Accept", "application/vnd.git-lfs+json")
+        .set("Content-Type", "application/vnd.git-lfs+json");
+    if let Some(a) = &auth {
+        req = req.set("Authorization", a);
+    }
+    let answer = req.send_json(serde_json::json!({ "operation": "download", "transfers": ["basic"], "objects": objects }));
+    let answer = match answer {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => anyhow::bail!("{batch}: HTTP {code}: {}", r.into_string().unwrap_or_default().chars().take(300).collect::<String>()),
+        Err(e) => return Err(anyhow::Error::from(e).context(format!("asking {batch} for the source's LFS objects"))),
+    };
+    let body: serde_json::Value = answer.into_json().context("the source's LFS batch answer")?;
+    // What the source answered with, by oid: only a href and its headers are taken from it. The
+    // objects fetched are the pointers', at the size each pointer names (mf-1l2.8's review): an
+    // answer that names an object no pointer holds can't put it in the store, nor record it.
+    let answered: std::collections::HashMap<&str, &serde_json::Value> = body["objects"].as_array().into_iter().flatten().filter_map(|o| o["oid"].as_str().map(|oid| (oid, o))).collect();
+    let mut out = Imported::default();
+    for (oid, size) in &pointers {
+        let Some(o) = answered.get(oid.as_str()) else {
+            out.missing.push(oid.clone());
+            continue;
+        };
+        let Some(href) = o["actions"]["download"]["href"].as_str() else {
+            if o["error"].is_null() {
+                eprintln!("mf: import of {name}: the source gave no download for LFS object {oid}");
+            }
+            out.missing.push(oid.clone());
+            continue;
+        };
+        if *size > lfs.max_object() {
+            eprintln!("mf: import of {name}: LFS object {oid} is {size} bytes, past the {} MiB cap here ([lfs] max_object_mb): left a pointer", lfs.cfg.max_object_mb);
+            out.missing.push(oid.clone());
+            continue;
+        }
+        // The action's own headers (a signed link, say), and our credentials only on the source's
+        // own host: an href may name another one.
+        let header: Vec<(String, String)> = o["actions"]["download"]["header"].as_object().into_iter().flatten().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect();
+        match lfs.fetch_source_object(&batch, href, oid, *size, auth.as_deref(), &header) {
+            Ok(n) => {
+                out.objects += 1;
+                out.bytes += n;
+                out.fetched.push((oid.clone(), n));
+            }
+            Err(e) => {
+                eprintln!("mf: import of {name}: LFS object {oid} from {from}: {e:#}");
+                out.missing.push(oid.clone());
+            }
+        }
+    }
+    for oid in answered.keys().copied() {
+        if !pointers.contains_key(oid) {
+            eprintln!("mf: import of {name}: the source answered for LFS object {oid}, which no pointer here names: ignored");
+        }
+    }
+    out.missing.sort();
+    out.missing.dedup();
+    Ok(out)
+}
+
+/// Record the objects an import put in the store as the new repo's (mf-1l2.8): only once the repo
+/// is in place, under the lock an upload's record takes, so a GC pass sees the repo's refs and its
+/// claims together. A claim recorded while the repo is still `.import-<name>-<pid>.git` names a
+/// repo the data root doesn't list, and a pass in that window drops it as a gone repo's, leaving
+/// the import without it.
+pub fn record_imported(forge: &Forge, name: &str, imported: &Imported) -> anyhow::Result<()> {
+    if imported.fetched.is_empty() {
+        return Ok(());
+    }
+    let Some(lfs) = Lfs::for_forge(forge).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
+        anyhow::bail!("LFS is not enabled here any more ([lfs] in mf.toml): {name}'s LFS objects are in no store");
+    };
+    let now = crate::forge::now();
+    crate::store::with_file_lock(&lfs.gc_lock(), || -> anyhow::Result<()> {
+        let c = crate::store::open(&lfs.root)?;
+        for (oid, size) in &imported.fetched {
+            if crate::store::lfs_held(&c, name, oid)?.is_some() {
+                // Held already: recorded again because an import brought it once more.
+                crate::store::lfs_touch(&c, oid, &now)?;
+                continue;
+            }
+            crate::store::lfs_record(&c, name, oid, *size, &now)?;
+        }
+        Ok(())
+    })
+}
+
+/// The source's LFS batch URL and the credentials its git URL carries, as `mf repo import --from`
+/// takes it: `<git url>/info/lfs/objects/batch`, and `user:token@` there as Basic auth (git-lfs's
+/// own credentials: the token mf's own LFS endpoint wants is the basic password).
+fn source_lfs(from: &str) -> (String, Option<String>) {
+    let from = from.trim().trim_end_matches('/');
+    let (scheme, rest) = from.split_once("://").unwrap_or(("", from));
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let (info, host) = match authority.rsplit_once('@') {
+        Some((i, h)) => (Some(i), h),
+        None => (None, authority),
+    };
+    let scheme = if scheme.is_empty() { String::new() } else { format!("{scheme}://") };
+    use base64::Engine;
+    let auth = info.map(|i| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(i)));
+    (format!("{scheme}{host}{path}/info/lfs/objects/batch"), auth)
+}
+
+/// `u`'s scheme and host, for a href the source gave relative to it.
+fn origin_of(u: &str) -> String {
+    match u.split_once("://") {
+        Some((s, rest)) => format!("{s}://{}", rest.split('/').next().unwrap_or_default()),
+        None => String::new(),
     }
 }
 
@@ -1393,6 +1604,14 @@ mod tests {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     }
 
+    /// An import as `mf repo import` runs it: the objects fetched into the store, then, with the
+    /// repo in place (as the fixture's is), recorded for it.
+    fn import(f: &crate::testfx::Fx, name: &str, from: &str, repo: &Path) -> Imported {
+        let got = import_objects(&f.forge, name, from, repo).unwrap();
+        record_imported(&f.forge, name, &got).unwrap();
+        got
+    }
+
     fn has_manifest(s3: &crate::testfx::FakeS3, oid: &str) -> bool {
         s3.objects.lock().unwrap().contains_key(&format!("mf/lfs/manifests/{oid}"))
     }
@@ -1438,6 +1657,289 @@ mod tests {
     /// The Lfs an LFS request gets from mf.toml: what `lfs_route` builds for each request.
     fn routed(f: &crate::testfx::Fx) -> Lfs {
         Lfs::for_forge(&f.forge).unwrap().expect("the fixture's mf.toml has [lfs]")
+    }
+
+    /// A stand-in for a source repo's LFS endpoint: answers the batch with a download href for the
+    /// objects it has, and serves their bytes, recording what mf asked it for and how it came in.
+    fn a_source_lfs(has: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = asked.clone();
+        let base2 = base.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let auth = req.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+                let mut body = vec![];
+                std::io::Read::read_to_end(req.as_reader(), &mut body).unwrap();
+                if req.url().ends_with("/objects/batch") {
+                    let want: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    log.lock().unwrap().push(serde_json::json!({ "batch": want, "authorization": auth }));
+                    let objects: Vec<serde_json::Value> = want["objects"].as_array().unwrap().iter().map(|o| {
+                        let oid = o["oid"].as_str().unwrap_or_default();
+                        match has.iter().find(|(h, _)| h == oid) {
+                            Some((_, bytes)) => serde_json::json!({ "oid": oid, "size": bytes.len(), "actions": { "download": { "href": format!("{base2}/git/src.git/info/lfs/objects/{oid}") } } }),
+                            None => serde_json::json!({ "oid": oid, "size": o["size"], "error": { "code": 404, "message": "the source holds no such object" } }),
+                        }
+                    }).collect();
+                    let answer = serde_json::json!({ "transfer": "basic", "objects": objects }).to_string();
+                    let _ = req.respond(tiny_http::Response::from_string(answer));
+                } else {
+                    let oid = req.url().rsplit('/').next().unwrap_or_default().to_string();
+                    log.lock().unwrap().push(serde_json::json!({ "download": oid, "authorization": auth }));
+                    match has.iter().find(|(h, _)| *h == oid) {
+                        Some((_, bytes)) => {
+                            let _ = req.respond(tiny_http::Response::from_data(bytes.clone()));
+                        }
+                        None => {
+                            let _ = req.respond(tiny_http::Response::from_string("no").with_status_code(404));
+                        }
+                    }
+                }
+            }
+        });
+        (base, asked)
+    }
+
+    #[test]
+    fn an_import_brings_the_sources_lfs_objects_into_the_store_for_the_new_repo() {
+        // mf-1l2.8: an imported repo's LFS files came along as pointers, with the bytes left behind.
+        // The pointers the imported refs hold are fetched from the source's LFS endpoint (the git
+        // url's own /info/lfs, with the credentials it carries), checked, stored and recorded.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = b"the reference scan a pointer stands for\n".repeat(50);
+        let oid = sha(&body);
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        let (source, asked) = a_source_lfs(vec![(oid.clone(), body.clone())]);
+        let got = import(&f, "r", &format!("http://tok:the-token@{}", source.trim_start_matches("http://")), &f.bare);
+        assert_eq!(got, Imported { objects: 1, bytes: body.len() as u64, missing: vec![], note: None, fetched: vec![(oid.clone(), body.len() as u64)] }, "{got:?}");
+        // It asked the source's LFS for the oid the pointer names, with the url's credentials.
+        let said = asked.lock().unwrap().clone();
+        assert_eq!(said[0]["batch"]["operation"], "download", "{said:?}");
+        assert_eq!(said[0]["batch"]["objects"][0]["oid"], oid.as_str(), "{said:?}");
+        assert_eq!(said[0]["authorization"], format!("Basic {}", {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode("tok:the-token")
+        }));
+        // The repo holds it, and a clone of the import gets the bytes, not the pointer.
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "r", &oid).unwrap(), Some(body.len() as u64), "recorded for the new repo");
+        assert!(has_manifest(&s3, &oid), "in the store");
+        let l = routed(&f);
+        let (mut file, size) = l.download("r", &oid).unwrap();
+        let mut out = vec![];
+        file.read_to_end(&mut out).unwrap();
+        assert_eq!((size, out), (body.len() as u64, body.clone()), "the object rebuilt from the store");
+    }
+
+    #[test]
+    fn an_import_leaves_a_pointer_whose_object_the_source_lacks_a_pointer_and_names_it() {
+        // The source's history can outlive its objects: the import says which it could not get
+        // (a `git lfs push --all` from the source brings them later), rather than failing the code.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = b"an object the source has lost\n".to_vec();
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        let (source, _asked) = a_source_lfs(vec![]);
+        let got = import(&f, "r", &source, &f.bare);
+        assert_eq!((got.objects, got.missing.clone()), (0, vec![sha(&body)]), "{got:?}");
+        assert!(!has_manifest(&s3, &sha(&body)));
+    }
+
+    #[test]
+    fn an_import_hands_the_urls_credentials_to_the_sources_own_host_and_no_other() {
+        // The batch's download href can name any host, and the url's user:token is a credential:
+        // it goes only to the source's own host, and the action's own header map goes with the href
+        // wherever it points (git-lfs's rule). Otherwise a source, or whoever answers for it, is
+        // handed the token by naming its own host in the action.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = b"an object served from somewhere else\n".repeat(20);
+        let oid = sha(&body);
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        // The other host: it serves the bytes, and records how it was asked.
+        let other = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let other_url = format!("http://127.0.0.1:{}", other.server_addr().to_ip().unwrap().port());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = seen.clone();
+        let bytes = body.clone();
+        std::thread::spawn(move || {
+            for req in other.incoming_requests() {
+                let auth = req.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization")).map(|h| h.value.as_str().to_string());
+                let ticket = req.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("x-source-ticket")).map(|h| h.value.as_str().to_string());
+                log.lock().unwrap().push(serde_json::json!({ "url": req.url(), "authorization": auth, "ticket": ticket }));
+                let _ = req.respond(tiny_http::Response::from_data(bytes.clone()));
+            }
+        });
+        // The source: its batch answers with a href on the other host, with that host's own header.
+        let source = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let source_url = format!("http://127.0.0.1:{}", source.server_addr().to_ip().unwrap().port());
+        let href = format!("{other_url}/objects/{oid}");
+        std::thread::spawn(move || {
+            for mut req in source.incoming_requests() {
+                let mut b = vec![];
+                std::io::Read::read_to_end(req.as_reader(), &mut b).unwrap();
+                let want: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                let objects: Vec<serde_json::Value> = want["objects"].as_array().unwrap().iter().map(|o| serde_json::json!({
+                    "oid": o["oid"], "size": o["size"],
+                    "actions": { "download": { "href": href, "header": { "X-Source-Ticket": "tkt" } } },
+                })).collect();
+                let _ = req.respond(tiny_http::Response::from_string(serde_json::json!({ "transfer": "basic", "objects": objects }).to_string()));
+            }
+        });
+        let from = format!("http://tok:the-token@{}", source_url.trim_start_matches("http://"));
+        let got = import(&f, "r", &from, &f.bare);
+        assert_eq!((got.objects, got.missing.len()), (1, 0), "the object came even without our credentials: {got:?}");
+        let said = seen.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["authorization"], serde_json::Value::Null, "no Authorization to a host that isn't the source's: {said:?}");
+        assert_eq!(said[0]["ticket"], "tkt", "the action's own header goes: {said:?}");
+    }
+
+    #[test]
+    fn an_import_with_no_lfs_here_fetches_nothing_and_says_so() {
+        let f = crate::testfx::fx();
+        // mf.toml without [lfs]: there is no store to put an object in.
+        std::fs::write(&f.forge.root.config, "[serve]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        let body = b"nothing to store it in\n".to_vec();
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        let got = import(&f, "r", "http://127.0.0.1:9/git/src.git", &f.bare);
+        assert!(got.note.as_deref().unwrap_or_default().contains("LFS is not enabled"), "{got:?}");
+        assert_eq!((got.objects, got.missing.len()), (0, 0));
+    }
+
+    #[test]
+    fn an_import_takes_its_objects_from_the_pointers_not_from_the_sources_answer() {
+        // The batch's answer is the source's word about what it has: before, mf fetched every oid
+        // it named, at the size it named, so a source could put objects no pointer holds in the
+        // store and claim them for the new repo. The pointers decide now: which objects come, and
+        // what size they must be, so an answer's own sizes decide nothing.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        // Two pointers in one commit: one the source has, one it names but serves short.
+        let body = b"the object a pointer names\n".repeat(30);
+        let short = b"an object the source serves in part\n".repeat(10);
+        let (oid, short_oid) = (sha(&body), sha(&short));
+        let extra = b"an object no pointer here names\n".to_vec();
+        let extra_oid = sha(&extra);
+        f.git(&["checkout", "-q", "-B", "ptrwork", "main"]);
+        std::fs::write(f.d.path().join("w/a.bin"), pointer(&body)).unwrap();
+        std::fs::write(f.d.path().join("w/b.bin"), pointer(&short)).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "two pointers"]);
+        let sha_commit = f.git(&["rev-parse", "HEAD"]);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let served = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = served.clone();
+        let (b1, b2, x) = (body.clone(), short.clone(), extra.clone());
+        let (o2, x2) = (short_oid.clone(), extra_oid.clone());
+        let base2 = base.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut b = vec![];
+                std::io::Read::read_to_end(req.as_reader(), &mut b).unwrap();
+                let url = req.url().to_string();
+                log.lock().unwrap().push(url.clone());
+                if url.ends_with("/objects/batch") {
+                    let want: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                    // Every object it was asked for at a size of its own choosing, and one more.
+                    let mut objects: Vec<serde_json::Value> = want["objects"].as_array().unwrap().iter().map(|o| serde_json::json!({
+                        "oid": o["oid"], "size": 1,
+                        "actions": { "download": { "href": format!("{base2}/objects/{}", o["oid"].as_str().unwrap_or_default()) } },
+                    })).collect();
+                    objects.push(serde_json::json!({ "oid": x2, "size": x2.len(), "actions": { "download": { "href": format!("{base2}/objects/{x2}") } } }));
+                    let _ = req.respond(tiny_http::Response::from_string(serde_json::json!({ "transfer": "basic", "objects": objects }).to_string()));
+                } else {
+                    let want = url.rsplit('/').next().unwrap_or_default().to_string();
+                    // The one it has in full, the other one byte, the one nobody asked for in full.
+                    let bytes = if want == o2 { vec![b2[0]] } else if want == x2 { x.clone() } else { b1.clone() };
+                    let _ = req.respond(tiny_http::Response::from_data(bytes));
+                }
+            }
+        });
+        let got = import(&f, "r", &base, &f.bare);
+        assert_eq!((got.objects, got.bytes), (1, body.len() as u64), "only the pointer's object came: {got:?}");
+        assert_eq!(got.missing.clone(), vec![short_oid.clone()], "the one the source served short is named: {got:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "r", &oid).unwrap(), Some(body.len() as u64), "at the pointer's size, not the answer's 1");
+        assert_eq!(crate::store::lfs_held(&c, "r", &extra_oid).unwrap(), None, "an object no pointer names is not recorded");
+        assert!(!has_manifest(&s3, &extra_oid), "nor put in the store");
+        assert!(!has_manifest(&s3, &short_oid), "a short body is not stored for its pointer");
+        let asked = served.lock().unwrap().clone();
+        assert!(!asked.iter().any(|u| u.ends_with(&format!("/objects/{extra_oid}"))), "nor fetched: {asked:?}");
+    }
+
+    /// A repo as an import builds it, out of sight: a bare dir the data root doesn't list, holding
+    /// one commit's refs.
+    fn an_import_dir(f: &crate::testfx::Fx, name: &str, sha: &str) -> PathBuf {
+        let tmp = f.forge.root.repos_dir().join(format!(".import-{name}-{}.git", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let o = std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&tmp).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&tmp).args(["fetch", "-q", "-f"]).arg(f.d.path().join("w")).arg(sha).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&tmp).args(["update-ref", "refs/heads/main", sha]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        tmp
+    }
+
+    #[test]
+    fn a_gc_pass_between_an_imports_fetch_and_its_move_keeps_its_claims() {
+        // An import builds its repo out of sight (.import-<name>-<pid>.git), and the data root
+        // lists no repo `name` until it is moved into place. A claim recorded before that names a
+        // repo that isn't there: a GC pass takes it for a gone repo's and drops it, and the import
+        // lands without it. So the objects are fetched first and claimed once the repo is there.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = b"an object two repos hold\n".repeat(30);
+        let oid = sha(&body);
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        // A live repo already holds and reaches it, so a pass takes the oid as referenced and drops
+        // the claims of the repos it doesn't list.
+        let l = routed(&f);
+        assert_eq!(upload(&l, "r", &body), oid);
+        let tmp = an_import_dir(&f, "imp", &sha_commit);
+        let (source, _asked) = a_source_lfs(vec![(oid.clone(), body.clone())]);
+        let got = import_objects(&f.forge, "imp", &source, &tmp).unwrap();
+        assert_eq!(got.objects, 1, "fetched into the store: {got:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "imp", &oid).unwrap(), None, "nothing claimed for a repo that isn't there yet");
+        // The pass that would drop such a claim, in the window before the move.
+        assert!(l.gc(false).unwrap().claims.iter().all(|c| c.repo != "imp"));
+        // The move, then the claims, as `mf repo import` does it.
+        let path = f.forge.root.repo_path("imp").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        record_imported(&f.forge, "imp", &got).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "imp", &oid).unwrap(), Some(body.len() as u64), "recorded once the repo is in place");
+        // And a pass now keeps it: the repo is there and its main reaches the pointer.
+        let report = l.gc(false).unwrap();
+        assert!(report.claims.is_empty(), "no claim dropped: {report:?}");
+        assert_eq!(crate::store::lfs_held(&c, "imp", &oid).unwrap(), Some(body.len() as u64), "the claim is still there after a pass");
+    }
+
+    #[test]
+    fn the_sources_lfs_url_is_its_own_info_lfs_with_the_urls_credentials() {
+        assert_eq!(source_lfs("https://home1.local:20000/git/x.git"), ("https://home1.local:20000/git/x.git/info/lfs/objects/batch".into(), None));
+        assert_eq!(source_lfs("https://home1.local:20000/git/x.git/"), ("https://home1.local:20000/git/x.git/info/lfs/objects/batch".into(), None));
+        let (url, auth) = source_lfs("https://alex:abc@example.test/git/x.git");
+        assert_eq!(url, "https://example.test/git/x.git/info/lfs/objects/batch");
+        use base64::Engine;
+        assert_eq!(auth, Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("alex:abc"))), "the token is basic's password, as mf's own endpoint takes it");
+        assert_eq!(origin_of("https://h:1/git/x.git/info/lfs/objects/batch"), "https://h:1");
     }
 
     #[test]

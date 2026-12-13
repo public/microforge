@@ -5248,6 +5248,70 @@ fn a_pushed_lfs_pointer_without_its_object_is_refused_until_it_is_uploaded() {
     assert!(ls.starts_with(&sha), "the branch is at {sha}: {ls}");
 }
 
+/// `mf repo import` brings the source's LFS objects with it (mf-1l2.8): before, an imported repo's
+/// LFS files were pointers whose objects stayed behind, unservable here.
+#[test]
+fn an_import_brings_the_sources_lfs_objects_so_its_files_serve() {
+    use sha2::Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "src"]));
+    // [lfs] is read on each LFS request, so writing it now takes effect without a restart.
+    let (s3url, _store) = fake_s3();
+    let secret = tmp.path().join("lfs.secret");
+    std::fs::write(&secret, "s\n").unwrap();
+    let plain = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    std::fs::write(
+        root.join("mf.toml"),
+        format!("{plain}\n[import]\ntransports = [\"https\", \"http\"]\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"lf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n", secret.display()),
+    )
+    .unwrap();
+    // A branch of src holding a pointer, with its object uploaded through the batch API, merged to
+    // main so the import has one.
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/src.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "ci"]));
+    ok(&git(&work, &["push", "-q", "-f", "origin", "HEAD:refs/heads/agent/mf-1-base"]));
+    ok(&mf(&s, &owner, &["-R", "src", "ci", "wait", "agent/mf-1-base", "--timeout", "120"]));
+    let body = b"the reference archive a pointer stands for\n".repeat(100);
+    let oid = hex::encode(sha2::Sha256::digest(&body));
+    let batch = ureq::post(&format!("{}/git/src.git/info/lfs/objects/batch", s.url))
+        .set("Authorization", &format!("Bearer {owner}"))
+        .set("Content-Type", "application/vnd.git-lfs+json")
+        .send_json(serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid, "size": body.len() }] }))
+        .unwrap()
+        .into_json::<serde_json::Value>()
+        .unwrap();
+    let href = batch["objects"][0]["actions"]["upload"]["href"].as_str().unwrap_or_else(|| panic!("no upload action: {batch}")).to_string();
+    ureq::put(&href).set("Authorization", &format!("Bearer {owner}")).send_bytes(&body).unwrap();
+    std::fs::write(
+        work.join("ref.bin"),
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n", body.len()),
+    )
+    .unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "the object's pointer"]));
+    ok(&git(&work, &["push", "-q", "-f", "origin", "HEAD:refs/heads/agent/mf-1-pointer"]));
+    ok(&mf(&s, &owner, &["-R", "src", "ci", "wait", "agent/mf-1-pointer", "--timeout", "120"]));
+    ok(&mf(&s, &owner, &["-R", "src", "merge", "agent/mf-1-pointer"]));
+
+    // The import comes over http(s) only, with the token in the url as git's own would have it.
+    let from = format!("{}/git/src.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    let said = ok(&mf(&s, &owner, &["repo", "import", "dst", "--from", &from]));
+    assert!(said.contains("1 LFS object(s)"), "the import says it brought the object: {said}");
+    // And dst serves it: the bytes, not the pointer.
+    // mf lfs download reads the data root itself: it is the store's own check.
+    let out = tmp.path().join("out.bin");
+    let dl = Command::new(MF).args(["lfs", "download", "dst", &oid, "-o"]).arg(&out).arg("--root").arg(&root).output().unwrap();
+    ok(&dl);
+    assert_eq!(std::fs::read(&out).unwrap(), body);
+}
+
 /// The review page's LFS download (mf-1l2.4): its link is a GET of one object's bytes, and the
 /// page is signed in by its session cookie, so that route takes the session as any read does.
 /// Git's own paths still never do, and an upload is a write.
