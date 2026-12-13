@@ -7,6 +7,10 @@ Read by `mf prime` from main (never a branch's copy). The full guide is skills/m
   at once.
 - **CI decides.** Push, then `mf ci wait <branch>`. Don't weaken tests or edit `.mf/workflows/` to
   get a pass unless the issue asks for exactly that. Run the tests locally first.
+- **Own a failed batch.** A `batch_failed` message means a merge-queue batch with your branch
+  failed: read its failing jobs. If the failure is your branch's, say so at once:
+  `mf own <branch> -m "<why>"`. mf drops your branch and retests the rest, instead of searching for
+  the culprit for an hour. Then fix it on your branch and queue it again.
 - **Merge your own work.** Review your own diff, wait for your branch's own CI to pass (`mf ci wait
   <branch>`; the queue refuses it before), then `mf merge --queue <branch>`. The queue
   rebases onto main if it moved, reruns CI and fast-forwards. Then close the issue with

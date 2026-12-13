@@ -9,3 +9,6 @@ main_watchers = ["mf-reviewer"]
 # Before a batch's run starts, the merge queue waits this long for more branches to join it
 # (mf-49m, Alex 2026-12-13), so branches queued together share one run. --first never waits.
 batch_linger_s = 180
+# After a batch's run fails, the queue waits this long for one of its branches' authors to own the
+# failure (mf own <branch> -m <why>) before it searches for the branch that broke it (mf-26o).
+claim_wait_s = 300

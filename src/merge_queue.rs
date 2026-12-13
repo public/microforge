@@ -598,6 +598,31 @@ fn drop_with(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String,
     record_drop(forge, name, repo, e, &more);
 }
 
+
+/// A branch's author owns its batch's failure (mf-26o): mf drops the branch with the reason, and
+/// the rest of the batch is retested without it, with no search. Its queuer or an owner may.
+pub fn own(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) -> Result<Entry> {
+    let _g = FILE.lock().unwrap();
+    let full = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{branch}") };
+    let mut q = load(forge)?;
+    let Some(e) = q.iter_mut().find(|e| e.open() && e.repo == repo && e.git_ref == full) else { bail!("{branch} isn't in {repo}'s merge queue") };
+    // Its queuer (often the reviewer), the branch's author (who was told of the failure), or an owner.
+    let author = crate::store::branch_owner(&crate::store::open(&forge.root.dir)?, repo, &full)?;
+    if e.by != p.actor() && author.as_deref() != Some(p.actor().as_str()) && p.role != Role::Owner {
+        bail!("{branch} was queued by {} for {}: only they or an owner may own its failure", e.by, author.as_deref().unwrap_or("nobody known"));
+    }
+    let r = forge.repo(repo).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    let why = why.trim();
+    if why.is_empty() {
+        bail!("say why the failure is this branch's (-m)");
+    }
+    drop_entry(forge, repo, &r, e, format!("its author owned the batch's failure: {why}"));
+    let e = e.clone();
+    save_changed(forge, &[&e])?;
+    crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+    Ok(e)
+}
+
 /// One candidate a repo's queue dropped in its current streak, as the stuck alert names it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct DropRecord {
@@ -1074,6 +1099,38 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         Some(_) => None, // the failure sits on a pass: step 3 drops it next time round
         None => stack.len().checked_sub(1),
     };
+    // A failed batch is its authors' to own first (mf-26o, Alex 2026-12-12): each branch's owner
+    // hears once which run failed, on what, and how to own it (mf own); the search waits
+    // claim_wait_s for that before it starts. An owned branch is dropped and the rest retested.
+    let mut claiming: Option<u64> = None;
+    // Only the top run's failure: the search's own steps below it are no new failure to hear of
+    // or to wait on (review of mf-26o).
+    if let Some(f) = fail.filter(|&f| f > lo && f + 1 == stack.len()) {
+        let cand = q[stack[f]].sha.clone().unwrap_or_default();
+        // Kept in mf.db, so a restart neither tells again nor waits again.
+        let first = crate::store::queue_failure_seen(&crate::store::open(&forge.root.dir)?, name, &cand, chrono::Utc::now().timestamp())?;
+        if first.0 {
+            let note = forge.ci_note(&repo, &cand).map_err(|x| anyhow::anyhow!("{x:?}"))?.filter(|n| n.sha == cand);
+            let (said, more) = failed_run(&cand, note.as_ref());
+            let branches: Vec<String> = stack[lo..=f].iter().map(|&i| q[i].git_ref.trim_start_matches("refs/heads/").to_string()).collect();
+            for &i in &stack[lo..=f] {
+                let e = &q[i];
+                let branch = e.git_ref.trim_start_matches("refs/heads/");
+                let mut body = json!({ "why": said, "branches": branches, "own": format!("mf own {branch} -m \"<why it was yours>\"") });
+                if let (Some(b), Some(m)) = (body.as_object_mut(), more.as_object()) {
+                    b.extend(m.clone());
+                }
+                let head = git::resolve(&repo, &e.git_ref).ok().flatten().unwrap_or_default();
+                crate::wake::event(forge, "batch_failed", name, &e.git_ref, &head, body);
+            }
+        }
+        let wait = crate::repoconf::RepoConfig::load(&repo).map(|c| c.claim_wait_s).unwrap_or(0);
+        let age = (chrono::Utc::now().timestamp() - first.1).max(0) as u64;
+        if age < wait {
+            claiming = Some(wait - age);
+        }
+    }
+    let run = if claiming.is_some() { None } else { run };
     // The linger (mf-49m): a batch's first run waits batch_linger_s after its newest branch joined,
     // so branches queued together share one run. --first skips it.
     let linger = crate::repoconf::RepoConfig::load(&repo).map(|c| c.batch_linger_s).unwrap_or(0);
@@ -1091,6 +1148,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         // batch block on the page lists its branches once.
         let bisecting = fail.is_some();
         e.why = match st[k].as_deref() {
+            _ if claiming.is_some() && fail.is_some_and(|f| k >= lo && k <= f) => format!("the batch of {n} failed; its branches' authors have {}s to own the failure (mf own <branch> -m <why>) before the search for it starts", claiming.unwrap_or(0)),
             Some("pass") => "passed with its batch; merging".to_string(),
             Some("fail") | Some("error") if retesting == Some(i) => e.why.clone(),
             Some("fail") | Some("error") => format!("the batch of {n} failed; finding which branch broke it"),
@@ -1281,6 +1339,79 @@ mod tests {
             "a run number after a colon is no part of the failure either"
         );
         assert_ne!(a, deny, "different failures stay different");
+    }
+
+    #[test]
+    fn a_failed_batch_tells_its_authors_waits_for_one_to_own_it_and_then_retests_without_bisecting() {
+        // mf-26o (Alex 2026-12-12): a batch failed on "missing field git", which named mf-zpy, and
+        // the search spent about an hour finding it. Its authors hear first, and one owns it.
+        let (f, got) = stuck_fixture();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "claim_wait_s = 300\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", crate::wake::WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        let names = ["agent/mf-1-a", "agent/mf-2-b", "agent/mf-3-c"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{b}"), "dev1").unwrap();
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let (a, b, top) = (f.entry(names[0]).sha.unwrap(), f.entry(names[1]).sha.unwrap(), f.entry(names[2]).sha.unwrap());
+        a_failed_note(&f, &top, "refs/heads/agent/mf-3-c", 41, "missing field `git` in initializer of `Child`");
+        step(&f.forge).unwrap();
+        step(&f.forge).unwrap();
+        assert_eq!((f.spooled(&a), f.spooled(&b)), (0, 0), "no search while its authors may own it");
+        let e = f.entry(names[1]);
+        assert!(e.why.contains("own the failure") && e.why.contains("mf own"), "{}", e.why);
+        let told: Vec<serde_json::Value> = stuck_messages(&got, 3).into_iter().filter(|m| m["body"]["kind"] == "batch_failed").collect();
+        assert_eq!(told.len(), 3, "each branch's owner hears once, however many steps: {told:?}");
+        let body = &told[1]["body"];
+        assert_eq!(told[1]["to"], "spiffe://t/z/wicket-dev/a/dev1");
+        assert!(body["why"].as_str().unwrap_or("").contains("missing field"), "{body}");
+        assert_eq!(body["branches"], serde_json::json!(names), "{body}");
+        assert!(body["own"].as_str().unwrap_or("").starts_with("mf own agent/mf-"), "{body}");
+        // Owned: b goes with its author's reason, and the rest is retested without it, no search.
+        let stranger = Principal { user: "eve".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        assert!(own(&f.forge, &stranger, "r", names[1], "mine").is_err(), "only its queuer or an owner");
+        // Its author, told of the failure though the reviewer may have queued it, owns it.
+        let dev1 = Principal { user: "dev1".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let dropped = own(&f.forge, &dev1, "r", names[1], "my Child change broke the test").unwrap();
+        assert_eq!(dropped.state, "dropped");
+        assert!(dropped.why.contains("its author owned the batch's failure: my Child change"), "{}", dropped.why);
+        step(&f.forge).unwrap();
+        let rebuilt = f.entry(names[2]).sha.unwrap();
+        assert_ne!(rebuilt, top, "c is rebuilt without b");
+        assert_eq!((f.spooled(&a), f.spooled(&rebuilt)), (0, 1), "the rest is retested as a batch, not searched");
+    }
+
+    #[test]
+    fn a_search_steps_failures_are_no_new_failure_to_tell_or_wait_on() {
+        // mf-26o review: only the top run's failure tells the authors and waits; a failure the
+        // search finds below it neither tells again nor waits again.
+        let (f, got) = stuck_fixture();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", crate::wake::WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        let names = ["agent/mf-4-a", "agent/mf-5-b", "agent/mf-6-c", "agent/mf-7-d"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{b}"), "dev1").unwrap();
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let sha = |i: usize| f.entry(names[i]).sha.unwrap();
+        let (a, b, top) = (sha(0), sha(1), sha(3));
+        a_failed_note(&f, &top, "refs/heads/agent/mf-7-d", 51, "d's batch failed");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&b), 1, "no claim wait: the search starts at once, with the first half");
+        // The search's step fails too: the first half has the culprit. No new batch failure.
+        a_failed_note(&f, &b, "refs/heads/agent/mf-5-b", 52, "the first half failed too");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&a), 1, "the search goes on at once");
+        std::thread::sleep(Duration::from_millis(500));
+        let told = got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "batch_failed").count();
+        assert_eq!(told, 4, "only the top's failure told its four authors");
+        // Kept in mf.db: seen again (after a restart), it is no first sighting.
+        assert!(!crate::store::queue_failure_seen(&c, "r", &top, 9_999_999_999).unwrap().0, "not told again after a restart");
     }
 
     #[test]

@@ -57,6 +57,9 @@ pub fn open(root: &Path) -> Result<Connection> {
             read_only INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         -- When the merge queue first saw each failed batch run (mf-26o): its authors are told once,
+         -- and the search waits claim_wait_s from then, across restarts.
+         CREATE TABLE IF NOT EXISTS queue_failure_seen (repo TEXT NOT NULL, sha TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, sha));
          -- How long each passed run waited and then ran, apart (Alex, 2026-12-06): the queue page's
          -- estimates, from the repo's recent runs. main's runs (main = 1) are kept apart.
          CREATE TABLE IF NOT EXISTS run_times (repo TEXT NOT NULL, main INTEGER NOT NULL, wait_s INTEGER NOT NULL, run_s INTEGER NOT NULL, at INTEGER NOT NULL);
@@ -904,6 +907,15 @@ pub fn job_memory_reserve(c: &Connection, repo: &str, job: &str) -> Result<Optio
     }
     let mean = v.iter().sum::<u64>() / v.len() as u64;
     Ok(Some((mean * 5 / 4).div_ceil(256).max(2) * 256))
+}
+
+/// When the queue first saw a failed batch run (repo, candidate), and whether it is first seeing it
+/// now (mf-26o). Kept a week.
+pub fn queue_failure_seen(c: &Connection, repo: &str, sha: &str, now: i64) -> Result<(bool, i64)> {
+    let fresh = c.execute("INSERT OR IGNORE INTO queue_failure_seen (repo, sha, at) VALUES (?1, ?2, ?3)", rusqlite::params![repo, sha, now])? == 1;
+    let at: i64 = c.query_row("SELECT at FROM queue_failure_seen WHERE repo = ?1 AND sha = ?2", rusqlite::params![repo, sha], |r| r.get(0))?;
+    c.execute("DELETE FROM queue_failure_seen WHERE at < ?1", [now - 7 * 86400])?;
+    Ok((fresh, at))
 }
 
 /// A branch's own run, as pushed.

@@ -121,7 +121,11 @@ A review is a note, not a lock: it never holds a merge. CI is the gate.
 5. **Review your own diff.** `git diff origin/main...HEAD`: read it as a
    reviewer would, against the issue's acceptance criteria, and fix what you
    find in new commits (push, `mf ci wait` again).
-6. **Merge.** `mf merge <branch>` once CI is green, or `mf merge --queue <branch>` (also once your
+6. **Own a failed batch.** A `batch_failed` message (kind `batch_failed`) says a merge-queue batch
+   your branch was in failed, with the failing jobs. If it's your branch's failure, run
+   `mf own <branch> -m "<why>"` straight away: mf drops your branch and retests the rest, with no
+   search for the culprit. Then fix it and queue it again.
+7. **Merge.** `mf merge <branch>` once CI is green, or `mf merge --queue <branch>` (also once your
    branch's own CI is green: the queue refuses it before, so a batch fails only on a clash) to have mf
    squash it onto main (one commit keeping every commit's message; merging main into your
    branch is fine), rerun its CI and fast-forward when green. Never force-push a queued branch:

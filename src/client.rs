@@ -1126,6 +1126,13 @@ impl Client {
         self.get("/api/ci/drain")
     }
 
+    /// Owns a batch's failure for a branch (mf-26o): mf drops it with `why` and retests the rest.
+    pub fn own(&self, repo: &str, branch: &str, why: &str) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/merge-queue/own", enc(repo)), json!({ "ref": branch, "why": why }))?;
+        self.print(&v, |v| format!("{} left the merge queue: {}", v["dropped"]["ref"].as_str().unwrap_or(branch).trim_start_matches("refs/heads/"), v["dropped"]["why"].as_str().unwrap_or("")));
+        Ok(())
+    }
+
     pub fn merge_queue(&self, repo: &str, branches: &[String], first: bool, force: bool) -> Result<()> {
         for b in branches {
             heartbeat_branch(b);

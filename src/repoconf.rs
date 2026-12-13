@@ -59,6 +59,11 @@ pub struct RepoConfig {
     /// then overtaken. 0 (the default) starts at once; --first never waits.
     #[serde(default)]
     pub batch_linger_s: u64,
+    /// How long, after a batch's run fails, the merge queue waits for one of its branches' authors
+    /// to own the failure (mf own) before it searches for the branch that broke it (mf-26o). Each
+    /// author hears of the failure at once either way. 0 (the default) searches at once.
+    #[serde(default)]
+    pub claim_wait_s: u64,
 }
 
 impl RepoConfig {

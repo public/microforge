@@ -284,6 +284,15 @@ enum Cmd {
         #[arg(long, default_value_t = 5)]
         ready: usize,
     },
+    /// Own a failed merge-queue batch for your branch (mf-26o): when mf tells you a batch with your
+    /// branch failed and the failure is your branch's, say so. mf drops it with your reason and
+    /// retests the rest without it, instead of searching for the branch that broke the batch.
+    Own {
+        branch: String,
+        /// Why the failure is this branch's.
+        #[arg(short = 'm', long)]
+        message: String,
+    },
     /// Which person and role your token acts as.
     Whoami,
     /// Your passkeys (mf-ys9.1): what you approve human-only actions with.
@@ -1151,6 +1160,11 @@ fn run(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Prime { ready } => client()?.prime(&repo()?, *ready)?,
+        Cmd::Own { branch, message } => {
+            let c = client()?;
+            let r = repo()?;
+            c.own(&r, branch, message)?
+        }
         Cmd::Whoami => client()?.whoami()?,
         Cmd::Wait { branch, timeout } => {
             let happened = client()?.wait(&repo()?, branch, Duration::from_secs(*timeout))?;

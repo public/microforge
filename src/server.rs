@@ -507,6 +507,13 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Post, ["api", "ci", "runner", "claim"]) => json_resp(200, &crate::runner_api::claim(forge, p, body)?),
         (Post, ["api", "ci", "runner", "jobs", id, "beat"]) => json_resp(200, &crate::runner_api::beat(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?)?),
         (Post, ["api", "ci", "runner", "jobs", id, "done"]) => json_resp(200, &crate::runner_api::done(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?, body)?),
+        // A branch's author owns its batch's failure (mf-26o): it is dropped, the rest retested.
+        (Post, ["api", "repos", r, "merge-queue", "own"]) => {
+            let branch = body.get("ref").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("ref: the branch whose failure it is".into()))?;
+            let why = body.get("why").and_then(Value::as_str).unwrap_or_default();
+            let e = crate::merge_queue::own(forge, p, r, branch, why).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+            json_resp(200, &json!({ "dropped": e }))
+        }
         (Post, ["api", "repos", r, "merge-queue"]) => {
             let refs: Vec<String> = body.get("refs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             if refs.is_empty() {
