@@ -72,6 +72,28 @@ const jobTiming = (j, typical) => {{
   return j.waited_s != null && j.ran_s != null ? 'ran ' + took(j.ran_s) + ' after waiting ' + took(j.waited_s) : took(j.duration_s);
 }};
 const head = cells => {{ const tr = row(cells); tr.className = 'head'; return tr; }};
+// A failed run leads with its annotations (mf-i1t): failed test, where, why; the log is a click away.
+function annotationBox(ann) {{
+  const jobs = (ann && ann.jobs) || {{}}, rows = [];
+  for (const [job, j] of Object.entries(jobs)) for (const a of (j.annotations || [])) rows.push([job, a]);
+  if (!rows.length) return null;
+  const box = el('section'), list = el('ul', null, 'annotations');
+  box.append(el('h2', 'Annotations (' + rows.length + ')'));
+  for (const [job, a] of rows) {{
+    const li = el('li'), head = el('p', null, 'th-head');
+    head.append(el('span', a.level || 'error', 's ' + (a.level === 'error' ? 'fail' : 'waiting')), el('code', job));
+    if (a.file) {{
+      const place = el('a', a.file + (a.line ? ':' + a.line : ''));
+      place.href = '/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch) + '#' + encodeURIComponent(a.file) + (a.line ? ':L' + a.line : '');
+      head.append(place);
+    }}
+    li.append(head);
+    if (a.title) li.append(el('strong', a.title));
+    if (a.message) li.append(el('p', a.message, 'said'));
+    list.append(li);
+  }}
+  box.append(list); return box;
+}}
 async function repos() {{
   const rs = await get('/api/repos'); const t = el('table');
   for (const r of rs) t.append(row([link('/ui/ci/' + encodeURIComponent(r), r)]));
@@ -125,7 +147,10 @@ async function pollLog() {{
 async function run() {{
   clearTimeout(runTimer);
   document.getElementById('h').textContent = branch + (only ? ': merge queue candidate' : '');
-  const st = await get('/api/repos/' + encodeURIComponent(repo) + '/ci?ref=' + encodeURIComponent(branch) + (only ? '&sha=' + encodeURIComponent(only) : ''));
+  const [st, ann] = await Promise.all([
+    get('/api/repos/' + encodeURIComponent(repo) + '/ci?ref=' + encodeURIComponent(branch) + (only ? '&sha=' + encodeURIComponent(only) : '')),
+    get('/api/repos/' + encodeURIComponent(repo) + '/ci/annotations?ref=' + encodeURIComponent(only || branch))
+  ]);
   ci = st.ci; sha = st.sha || '';
   const parts = [el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
   if (ci && ci.status === 'running' && ci.started) {{
@@ -145,7 +170,8 @@ async function run() {{
   const again = el('button', 'Run CI again'); again.disabled = !!(ci && live(ci.status));
   again.onclick = async () => {{ try {{ const r = await fetch('/api/repos/' + encodeURIComponent(repo) + '/ci/run', {{method: 'POST', headers: {{'content-type': 'application/json', 'X-MF-Page': '1'}}, body: JSON.stringify({{ref: branch}})}}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); say(j.queued ? 'Queued.' : 'It is already queued or running.'); runTimer = setTimeout(run, 1500); }} catch (e) {{ say('Not queued: ' + e.message); }} }};
   // The queue starts its candidate's runs itself.
-  body.replaceChildren(...(only ? [t] : [t, el('p'), again]));
+  const notes = annotationBox(ann);
+  body.replaceChildren(...(only ? [notes, t] : [notes, t, el('p'), again]).filter(x => x));
   // An open stream carries on across the run's refreshes; anything else draws the log again.
   if (!es) await showLog();
   if (ci && live(ci.status)) runTimer = setTimeout(() => run().catch(e => say(e.message)), 5000);
@@ -866,6 +892,17 @@ mod tests {
         assert!(page.contains("'running ' + took(secsSince(ci.started))"), "the run line says how long it has run");
         assert!(page.contains("id=\"logbar\"") && page.contains("link('#', 'whole log')"), "the whole log is a link by the log");
         assert!(!page.contains("'every job', '', ''") && !page.contains("all.className = 'job'"), "no row pretending to be a job");
+    }
+
+    #[test]
+    fn the_ci_page_leads_with_a_failed_runs_annotations() {
+        // mf-i1t: the run page reads the commit's annotations and draws them above the jobs, with
+        // the failed test's place linking to its line in the review.
+        let page = super::ci_page();
+        assert!(page.contains("annotationBox(ann)") && page.contains("/ci/annotations?ref="), "the run page reads annotations");
+        assert!(page.contains("'Annotations ('") && page.contains("if (a.file)"), "each annotation says its test and place");
+        assert!(page.contains("'#' + encodeURIComponent(a.file) + (a.line ? ':L' + a.line : '')"), "its place deep-links to the review");
+        assert!(page.contains("[notes, t]") && page.contains(".filter(x => x)"), "the annotations lead the body, before the jobs");
     }
 
     #[test]

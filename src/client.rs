@@ -497,8 +497,18 @@ impl Client {
 
     pub fn ci_status(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.ci(repo, branch)?;
+        let ann = self.get(&format!("/api/repos/{}/ci/annotations?ref={}", enc(repo), enc(branch))).unwrap_or(serde_json::Value::Null);
         self.print(&v, |v| {
-            let mut s = Self::ci_line(v);
+            // A failed run's annotations come first (mf-i1t): the failed test, where, and why.
+            let mut s = String::new();
+            let notes = Self::annotation_lines(&ann);
+            if !notes.is_empty() {
+                s.push_str("annotations:\n");
+                for l in notes {
+                    s.push_str("  "); s.push_str(&l); s.push('\n');
+                }
+            }
+            s.push_str(&Self::ci_line(v));
             for j in v["ci"]["jobs"].as_array().into_iter().flatten() {
                 let timing = timed(j);
                 s.push_str(&format!(
@@ -589,28 +599,33 @@ impl Client {
         Ok(())
     }
 
-    /// A branch's CI annotations: one line each (level, gate, place, title), the message below
-    /// as the text it is.
+    /// The annotations of a CI answer, one line each (level, gate, place, title), the message
+    /// below as the text it is.
+    fn annotation_lines(v: &Value) -> Vec<String> {
+        let mut out = vec![];
+        for (job, j) in v["jobs"].as_object().into_iter().flatten() {
+            out.push(format!("===== {job} (run {})", j["run"]));
+            for a in j["annotations"].as_array().into_iter().flatten() {
+                let place = match (a["file"].as_str(), a["line"].as_u64()) {
+                    (Some(f), Some(l)) => format!(" {f}:{l}"),
+                    (Some(f), None) => format!(" {f}"),
+                    _ => String::new(),
+                };
+                let gate = a["gate"].as_str().map(|g| format!(" [{g}]")).unwrap_or_default();
+                let title = a["title"].as_str().map(|t| format!(": {t}")).unwrap_or_default();
+                out.push(format!("{}{gate}{place}{title}", a["level"].as_str().unwrap_or("?")));
+                for l in a["message"].as_str().unwrap_or("").lines() {
+                    out.push(format!("    {l}"));
+                }
+            }
+        }
+        out
+    }
+
     pub fn ci_annotations(&self, repo: &str, rev: &str) -> Result<()> {
         let v = self.get(&format!("/api/repos/{}/ci/annotations?ref={}", enc(repo), enc(rev)))?;
         self.print(&v, |v| {
-            let mut out = vec![];
-            for (job, j) in v["jobs"].as_object().into_iter().flatten() {
-                out.push(format!("===== {job} (run {})", j["run"]));
-                for a in j["annotations"].as_array().into_iter().flatten() {
-                    let place = match (a["file"].as_str(), a["line"].as_u64()) {
-                        (Some(f), Some(l)) => format!(" {f}:{l}"),
-                        (Some(f), None) => format!(" {f}"),
-                        _ => String::new(),
-                    };
-                    let gate = a["gate"].as_str().map(|g| format!(" [{g}]")).unwrap_or_default();
-                    let title = a["title"].as_str().map(|t| format!(": {t}")).unwrap_or_default();
-                    out.push(format!("{}{gate}{place}{title}", a["level"].as_str().unwrap_or("?")));
-                    for l in a["message"].as_str().unwrap_or("").lines() {
-                        out.push(format!("    {l}"));
-                    }
-                }
-            }
+            let out = Self::annotation_lines(v);
             if out.is_empty() { format!("no annotations on {}", &v["sha"].as_str().unwrap_or("")[..12.min(v["sha"].as_str().unwrap_or("").len())]) } else { out.join("\n") }
         });
         Ok(())
@@ -1717,6 +1732,17 @@ mod tests {
         let old = json!({"sha": "abcdef012345", "ci": {"status": "pass", "run": 3, "summary": "green", "duration_s": 645}});
         let s = super::Client::ci_line(&old);
         assert!(s.contains("took 10m45s") && !s.contains("after waiting"), "{s}");
+    }
+
+    #[test]
+    fn an_annotation_line_leads_with_the_failed_test_and_where() {
+        // mf-i1t: `mf ci status` puts a failed run's annotations first: failed test, where, why.
+        let v = json!({"sha": "abcdef012345", "jobs": {"ci/test": {"run": 9, "annotations": [
+            {"level": "error", "gate": "tests", "title": "test b::fails failed", "file": "src/b.rs", "line": 42, "message": "test b::fails failed at src/b.rs:42: left: 1\nright: 2"}
+        ]}}});
+        let lines = super::Client::annotation_lines(&v);
+        assert!(lines[0].contains("ci/test"), "{lines:?}");
+        assert!(lines[1].contains("error [tests] src/b.rs:42: test b::fails failed") && lines[2].contains("left: 1"), "{lines:?}");
     }
 
     #[test]

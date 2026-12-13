@@ -10,4 +10,8 @@ jobs:
       - name: build
         run: cargo build --offline --locked
       - name: tests
-        run: cargo test --offline --locked
+        run: |
+          status=0
+          cargo nextest run --offline --locked --profile ci || status=$?
+          cp target/nextest/ci/junit.xml "$MF_OUT/junit.xml" || true
+          exit "$status"

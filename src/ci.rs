@@ -2636,21 +2636,190 @@ const MESSAGE_MAX: usize = 8 << 10;
 /// the rest (for its log). One JSON object per line: `level` (error, warning or notice),
 /// `message` (Markdown), and optionally `gate`, `file`, `line` and `title` (plain text).
 pub fn job_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>) {
-    let Ok(text) = std::fs::read_to_string(out_dir(log_path).join("annotations.jsonl")) else { return (vec![], vec![]) };
     let mut kept = vec![];
     let mut wrong = vec![];
-    for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-        let n = i + 1;
+    if let Ok(text) = std::fs::read_to_string(out_dir(log_path).join("annotations.jsonl")) {
+        for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+            let n = i + 1;
+            if kept.len() == ANNOTATIONS_MAX {
+                wrong.push(format!("more than {ANNOTATIONS_MAX}: the rest from line {n} are dropped"));
+                break;
+            }
+            match check_annotation(line) {
+                Ok(a) => kept.push(a),
+                Err(e) => wrong.push(format!("line {n}: {e}")),
+            }
+        }
+    }
+    // A job's JUnit report becomes annotations itself (mf-i1t), so no per-repo script has to.
+    let (junit, mut junit_wrong) = junit_annotations(log_path);
+    wrong.append(&mut junit_wrong);
+    for a in junit {
         if kept.len() == ANNOTATIONS_MAX {
-            wrong.push(format!("more than {ANNOTATIONS_MAX}: the rest from line {n} are dropped"));
+            wrong.push(format!("more than {ANNOTATIONS_MAX}: the rest from junit.xml are dropped"));
             break;
         }
-        match check_annotation(line) {
-            Ok(a) => kept.push(a),
-            Err(e) => wrong.push(format!("line {n}: {e}")),
+        kept.push(a);
+    }
+    (kept, wrong)
+}
+
+/// A job's JUnit report(s), as failure annotations (mf-i1t): each failed test says its name, the
+/// file and line the report has, and the first lines of why. Reads `$MF_OUT/junit.xml` and any
+/// `junit.xml` under `$MF_OUT` (nextest, cargo2junit, any JUnit writer), and names what it can't.
+fn junit_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>) {
+    let mut kept = vec![];
+    let mut wrong = vec![];
+    let mut files = vec![];
+    junit_files(&out_dir(log_path), 0, &mut files);
+    for path in files.into_iter().take(8) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                wrong.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        match junit_report(&text) {
+            Ok(mut a) => kept.append(&mut a),
+            Err(e) => wrong.push(format!("{}: {e}", path.display())),
         }
     }
     (kept, wrong)
+}
+
+fn junit_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 || out.len() >= 8 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            junit_files(&p, depth + 1, out);
+        } else if p.file_name().and_then(|n| n.to_str()) == Some("junit.xml") {
+            out.push(p);
+        }
+    }
+}
+
+/// One JUnit document's failed testcases as annotations. A tiny XML reader: testcase/failure tags,
+/// attributes, and the text between them (reports are machine-written, not arbitrary HTML).
+fn junit_report(text: &str) -> std::result::Result<Vec<serde_json::Value>, String> {
+    let mut out = vec![];
+    let mut at = 0;
+    while let Some(open) = text[at..].find("<testcase") {
+        let start = at + open;
+        let Some(gt) = text[start..].find('>').map(|n| start + n) else { break };
+        let tag = &text[start..=gt];
+        let attrs = xml_attrs(tag);
+        if tag.ends_with("/>") {
+            at = gt + 1;
+            continue;
+        }
+        let Some(close) = text[gt..].find("</testcase>").map(|n| gt + n) else { break };
+        let body = &text[gt + 1..close];
+        {
+            if let Some((tag_start, kind)) = ["failure", "error"].iter().filter_map(|k| {
+                body.find(&format!("<{k}")).map(|n| (n, *k))
+            }).min_by_key(|(n, _)| *n) {
+                let fstart = gt + 1 + tag_start;
+                let fgt = text[fstart..].find('>').map(|n| fstart + n).unwrap_or(text.len() - 1);
+                let ftag = &text[fstart..=fgt];
+                let fattrs = xml_attrs(ftag);
+                let fbody = if ftag.ends_with("/>") { "" } else {
+                    text[fgt + 1..].find(&format!("</{kind}>")).map(|n| &text[fgt + 1..fgt + 1 + n]).unwrap_or("")
+                };
+                let cleaned = xml_text(fbody);
+                let name = attrs.get("name").cloned().unwrap_or_else(|| "a test".into());
+                let mut file = attrs.get("file").cloned().filter(|f| !f.starts_with('/') && !f.split('/').any(|p| p == ".."));
+                let mut line = attrs.get("line").and_then(|l| l.parse::<u64>().ok()).filter(|n| *n >= 1);
+                if file.is_none() || line.is_none() {
+                    if let Some((f, l)) = file_line(&cleaned) {
+                        file.get_or_insert(f);
+                        line.get_or_insert(l);
+                    }
+                }
+                let first = cleaned.lines().map(str::trim).filter(|l| !l.is_empty()).take(5).collect::<Vec<_>>().join("\n");
+                let why = if first.is_empty() { fattrs.get("message").cloned().unwrap_or_else(|| format!("the test {kind}")) } else { first };
+                let place = match (&file, line) {
+                    (Some(f), Some(l)) => format!(" at {f}:{l}"),
+                    (Some(f), None) => format!(" at {f}"),
+                    _ => String::new(),
+                };
+                let mut a = serde_json::json!({
+                    "level": "error",
+                    "gate": "tests",
+                    "title": format!("test {name} failed"),
+                    "message": format!("test {name} failed{place}: {}", why.chars().take(1000).collect::<String>()),
+                });
+                if let Some(f) = file { a["file"] = serde_json::json!(f); }
+                if let Some(l) = line { a["line"] = serde_json::json!(l); }
+                out.push(a);
+            }
+        }
+        at = close + "</testcase>".len();
+    }
+    Ok(out)
+}
+
+fn xml_attrs(tag: &str) -> std::collections::HashMap<String, String> {
+    let mut m = std::collections::HashMap::new();
+    let b = tag.as_bytes();
+    let mut i = tag.find(char::is_whitespace).unwrap_or(tag.len());
+    while i < b.len() {
+        while i < b.len() && (b[i] as char).is_whitespace() { i += 1; }
+        let ks = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-' || b[i] == b':') { i += 1; }
+        if i == ks { i += 1; continue; }
+        let key = tag[ks..i].to_string();
+        while i < b.len() && (b[i] as char).is_whitespace() { i += 1; }
+        if i >= b.len() || b[i] != b'=' { continue; }
+        i += 1;
+        while i < b.len() && (b[i] as char).is_whitespace() { i += 1; }
+        if i >= b.len() || (b[i] != b'"' && b[i] != b'\'') { continue; }
+        let quote = b[i]; i += 1;
+        let vs = i;
+        while i < b.len() && b[i] != quote { i += 1; }
+        m.insert(key, xml_unescape(&tag[vs..i]));
+        i += 1;
+    }
+    m
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// The text of an XML fragment with its tags removed, for a failure's first lines.
+fn xml_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < s.len() {
+        if s[i..].starts_with('<') {
+            if let Some(n) = s[i..].find('>') { i += n + 1; continue; }
+        }
+        let next = s[i..].find('<').map(|n| i + n).unwrap_or(s.len());
+        out.push_str(&s[i..next]);
+        i = next;
+    }
+    xml_unescape(&out)
+}
+
+/// `file.rs:42` in a failure's text, when the report has no file attributes.
+fn file_line(text: &str) -> Option<(String, u64)> {
+    for word in text.split(|c: char| c.is_whitespace() || "()[]{}\"',;`".contains(c)) {
+        for (i, _) in word.match_indices(':').rev() {
+            let f = &word[..i];
+            let digits: String = word[i + 1..].chars().take_while(char::is_ascii_digit).collect();
+            let Ok(n) = digits.parse::<u64>() else { continue };
+            let f = f.trim_start_matches("./");
+            if n >= 1 && f.contains('.') && !f.starts_with('/') && !f.split('/').any(|p| p == "..") {
+                return Some((f.to_string(), n));
+            }
+        }
+    }
+    None
 }
 
 fn check_annotation(line: &str) -> std::result::Result<serde_json::Value, String> {
@@ -3961,6 +4130,36 @@ mod tests {
         store_annotations(&repo, &sha, "ci/lint", 2, &[]).unwrap();
         let note: serde_json::Value = serde_json::from_str(&git::note_show(&repo, ANNOTATION_NOTES, &sha).unwrap().unwrap()).unwrap();
         assert_eq!(note.as_object().unwrap().keys().collect::<Vec<_>>(), ["ci/test"]);
+    }
+
+    #[test]
+    fn a_jobs_junit_report_becomes_failure_annotations() {
+        // mf-i1t: nextest/cargo2junit's failed testcases become annotations by themselves: name,
+        // file:line where the report has it (or finds it), and the failure's first lines.
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("1-ci.test.log");
+        std::fs::create_dir_all(out_dir(&log).join("nested")).unwrap();
+        std::fs::write(out_dir(&log).join("junit.xml"), r#"<?xml version="1.0"?>
+<testsuites><testsuite name="test"><testcase name="a::passes" classname="a" file="src/a.rs" line="3"/>
+<testcase name="b::fails" classname="b" file="src/b.rs" line="42"><failure message="assertion failed">thread 'b::fails' panicked at src/b.rs:42:
+left: 1
+right: 2</failure></testcase>
+<testcase name="c::errors"><error>src/c.rs:7: boom</error></testcase>
+</testsuite></testsuites>"#).unwrap();
+        let (kept, wrong) = job_annotations(&log);
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!((kept[0]["file"].as_str(), kept[0]["line"].as_u64()), (Some("src/b.rs"), Some(42)));
+        assert!(kept[0]["message"].as_str().unwrap().starts_with("test b::fails failed at src/b.rs:42:"), "{:?}", kept[0]);
+        assert!(kept[0]["message"].as_str().unwrap().contains("left: 1"), "{:?}", kept[0]);
+        // No file attribute: the text's `src/c.rs:7` is the place.
+        assert_eq!((kept[1]["file"].as_str(), kept[1]["line"].as_u64()), (Some("src/c.rs"), Some(7)));
+        assert_eq!(kept[1]["title"], "test c::errors failed");
+        // A report under a directory is read too.
+        let nested = t.path().join("2-ci.other.log");
+        std::fs::create_dir_all(out_dir(&nested).join("report")).unwrap();
+        std::fs::write(out_dir(&nested).join("report/junit.xml"), r#"<testsuite><testcase name="d" file="d.rs" line="9"><failure>nope</failure></testcase></testsuite>"#).unwrap();
+        assert_eq!(junit_annotations(&nested).0.len(), 1);
     }
 
     #[test]

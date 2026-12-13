@@ -1,0 +1,10 @@
+# microforge's CI profile (mf-i1t): failures only, and a JUnit report mf turns into annotations.
+[profile.ci]
+fail-fast = false
+failure-output = "final"
+status-level = "fail"
+final-status-level = "fail"
+
+[profile.ci.junit]
+path = "target/nextest/ci/junit.xml"
+store-failure-output = true

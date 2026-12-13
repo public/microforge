@@ -140,6 +140,10 @@ body.review code, body.review #sub code, body.review .th-head code, body.review 
 .dl.add { background: color-mix(in srgb, var(--ma-b) 10%, transparent); }
 .dl.del { background: color-mix(in srgb, var(--ma-fg) 6%, transparent); }
 
+/* A failed run's annotations, before its jobs (mf-i1t): failed test, where, why. */
+.annotations { list-style: none; padding: 0; margin: var(--ma-h) 0 0; }
+.annotations li { padding: var(--ma-h) 0; box-shadow: inset 0 -1px var(--ma-rule); }
+.annotations .said { font: 400 .8125rem / var(--ma-lh) var(--ma-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--ma-h) 0 0; }
 #out { margin-top: var(--ma-lh); color: var(--ma-fg-2); }
 #out:empty { display: none; }
 
