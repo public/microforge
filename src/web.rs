@@ -37,7 +37,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
 pub fn ci_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<nav id="nav">{NAV_LOGO}</nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><p id="logbar" hidden></p><pre id="log" class="ma-dark" hidden></pre><div id="out"></div>
+<nav id="nav">{NAV_LOGO}</nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><p id="logbar" hidden></p><div id="log" class="ma-dark log" hidden></div><div id="out"></div>
 <script>
 const parts = location.pathname.replace(/^\/ui\/ci\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0], branch = parts.slice(1).join('/');
@@ -110,6 +110,32 @@ async function branches() {{
 }}
 let job = null, logTimer = null, runTimer = null, ci = null, sha = '', es = null;
 const stopStream = () => {{ if (es) {{ es.close(); es = null; }} }};
+// A step folds into its summary line (mf-7n5): a passed step one line with its time, opened on
+// click; a failed one open, so its failure is on the first screen. The markers are the job's own.
+function renderLog(text) {{
+  const frag = document.createDocumentFragment(), lines = text.split('\n');
+  let plain = [];
+  const flush = () => {{ if (plain.length) {{ frag.append(el('div', plain.join('\n') + '\n', 'log-plain')); plain = []; }} }};
+  for (let i = 0; i < lines.length; i++) {{
+    const m = /^::: step (\d+): (.*)$/.exec(lines[i]);
+    if (!m) {{ plain.push(lines[i]); continue; }}
+    let end = -1, code = '', took = '';
+    for (let j = i + 1; j < lines.length; j++) {{
+      const e = /^::: step (\d+): exit (\d+) after (\d+)s$/.exec(lines[j]);
+      if (e && e[1] === m[1]) {{ end = j; code = e[2]; took = e[3]; break; }}
+    }}
+    if (end < 0) {{ plain.push(lines[i]); continue; }}
+    flush();
+    const passed = code === '0', d = el('details', null, 'step ' + (passed ? 'pass' : 'fail'));
+    if (!passed) d.open = true;
+    d.append(el('summary', 'step ' + m[1] + ': ' + m[2] + ' · ' + (passed ? 'passed' : 'failed') + ' in ' + took + 's'));
+    const body = lines.slice(i + 1, end).join('\n');
+    if (body) d.append(el('pre', body, 'step-log'));
+    frag.append(d); i = end;
+  }}
+  flush();
+  logEl.replaceChildren(frag); logEl.hidden = false;
+}}
 // A running job's log streams in (mf-huo): one EventSource while it runs, each chunk appended;
 // the whole log by polling otherwise (every job at once, a finished job, or no stream to be had).
 async function showLog() {{
@@ -117,13 +143,13 @@ async function showLog() {{
   const sj = job ? (ci.jobs || []).find(x => x.job === job) : null;
   if (sj && live(sj.status) && window.EventSource) {{
     let text = '';
-    logEl.hidden = false; logEl.textContent = '';
+    renderLog('');
     es = new EventSource('/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + ci.run + '/stream?job=' + encodeURIComponent(job) + '&sha=' + encodeURIComponent(sha));
     es.onmessage = ev => {{
       const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
       text += JSON.parse(ev.data);
       if (text.length > 400000) text = '… (the start is cut: mf ci log has it all)\n' + text.slice(-400000);
-      logEl.textContent = text;
+      renderLog(text);
       if (atEnd) logEl.scrollTop = logEl.scrollHeight;
     }};
     es.addEventListener('end', () => {{ stopStream(); run().catch(e => say(e.message)); }});
@@ -139,7 +165,7 @@ async function pollLog() {{
   const q = job ? '?job=' + encodeURIComponent(job) : '';
   let text; try {{ text = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + ci.run + q, true); }} catch (e) {{ text = e.message; }}
   const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
-  logEl.hidden = false; logEl.textContent = text.length > 400000 ? '… (the start is cut: mf ci log has it all)\n' + text.slice(-400000) : text;
+  renderLog(text.length > 400000 ? '… (the start is cut: mf ci log has it all)\n' + text.slice(-400000) : text);
   if (atEnd) logEl.scrollTop = logEl.scrollHeight;
   const j = job ? (ci.jobs || []).find(x => x.job === job) : null;
   if (live(j ? j.status : ci.status)) logTimer = setTimeout(pollLog, 2000);
@@ -893,6 +919,18 @@ mod tests {
         assert!(page.contains("'running ' + took(secsSince(ci.started))"), "the run line says how long it has run");
         assert!(page.contains("id=\"logbar\"") && page.contains("link('#', 'whole log')"), "the whole log is a link by the log");
         assert!(!page.contains("'every job', '', ''") && !page.contains("all.className = 'job'"), "no row pretending to be a job");
+    }
+
+    #[test]
+    fn the_ci_log_folds_a_passed_step_and_opens_a_failed_one() {
+        // mf-7n5: a passed step is one summary line with its time, expanded on click; a failed
+        // step is open, so its failure is on the first screen.
+        let page = super::ci_page();
+        assert!(page.contains("function renderLog(text)"), "the log is drawn from the step markers");
+        assert!(page.contains("const passed = code === '0'") && page.contains("if (!passed) d.open = true"), "passed folds, failed opens");
+        assert!(page.contains("' · ' + (passed ? 'passed' : 'failed') + ' in ' + took + 's'"), "the step line says pass or fail and its time");
+        assert!(page.contains("d.append(el('pre', body, 'step-log'))"), "the step's own lines are under it");
+        assert!(!page.contains("logEl.textContent = text"), "the log is no longer one undifferentiated block");
     }
 
     #[test]

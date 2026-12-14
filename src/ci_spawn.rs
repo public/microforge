@@ -1119,6 +1119,10 @@ enum Try {
 /// How long mf waits before asking again for a box its node had no room for.
 pub const NO_ROOM_RETRY: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
 
+/// While a job waits for room, its reason is said again this often even though the refusal hasn't
+/// changed (mf-7n5: a 2 h wait otherwise read as one line and no news).
+const NO_ROOM_DETAIL_EVERY: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(600) };
+
 /// Whether a box was refused for something that frees up: room on its node, one of this box's
 /// child slots (`max_children`; a child that ends gives its slot back), or its image reaching
 /// its node.
@@ -1212,6 +1216,8 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         let _ = writeln!(f, "microforge: {kind} box waiting for room since {}", crate::forge::now());
     }
     let priority = crate::ci::job_priority();
+    // The last refusal said, and when: say it again only when it changes or ten minutes pass.
+    let mut no_room_said: Option<(String, Instant)> = None;
     loop {
         // Its run already failed (a merge queue run, mf-b5a): it doesn't ask for a box at all.
         if run_stopped() {
@@ -1241,7 +1247,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
         // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
         let deadline = Instant::now() + timeout + GRACE;
-        match try_child(r, feed, child, secret, log, timeout, deadline, &mut waiting, record)? {
+        match try_child(r, feed, child, secret, log, timeout, deadline, &mut waiting, record, since)? {
             Try::Ended(e) => return Ok(e),
             Try::NoRoom(why) => {
                 if since.elapsed() + NO_ROOM_RETRY >= room_wait {
@@ -1250,9 +1256,14 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
                 if waiting.is_none() {
                     waiting = Some(RoomTicket::new(child));
                 }
-                {
+                // One line for the phase, not one per 30 s attempt (mf-7n5), but with the reason
+                // visible: the refusal's own text, again when it changes or every ten minutes.
+                let detail: String = why.chars().take(300).collect();
+                let say = no_room_said.as_ref().is_none_or(|(last, at)| last != &detail || at.elapsed() >= NO_ROOM_DETAIL_EVERY);
+                if say {
                     let mut f = log.lock().unwrap();
-                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet at {} (or no free child slot); asking again in {}s, first among jobs of its size, without holding a CI slot meanwhile; its timeout starts with its box ({})", crate::forge::now(), NO_ROOM_RETRY.as_secs(), why.chars().take(300).collect::<String>());
+                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet; asking again every {}s until one has room; its timeout starts with its box ({detail})", NO_ROOM_RETRY.as_secs());
+                    no_room_said = Some((detail, Instant::now()));
                 }
                 crate::ci::wait_for_room(NO_ROOM_RETRY);
             }
@@ -1266,7 +1277,7 @@ const CHILD_FILES_RETENTION: &str = "1h";
 /// `waiting`: the job's place in the room queue, given up once its box has fetched its job: the
 /// room is its then, and the next job of its size may ask (held to the job's end, it let one job
 /// of a size run at a time, 2026-12-05).
-fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>, record: Option<&BoxRecord>) -> Result<Try> {
+fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>, record: Option<&BoxRecord>, room_since: Instant) -> Result<Try> {
     let kind = if child.job_box { "job" } else { "fetch" };
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
@@ -1323,7 +1334,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     {
         let mut f = log.lock().unwrap();
         let on = feed.node(secret).map(|n| format!(" on node {n}")).unwrap_or_default();
-        let _ = writeln!(f, "microforge: got room for its {kind} box at {}: {kind} box {}{on}", crate::forge::now(), run.as_deref().unwrap_or("(no run id in the answer)"));
+        let _ = writeln!(f, "microforge: got room for its {kind} box at {} after waiting {}s: {kind} box {}{on}", crate::forge::now(), room_since.elapsed().as_secs(), run.as_deref().unwrap_or("(no run id in the answer)"));
     }
     let start_by = Instant::now() + r.start_timeout;
     let mut ended_at: Option<(Instant, String)> = None;
@@ -1700,7 +1711,7 @@ mod tests {
                     let (err, text) = match v["params"]["name"].as_str().unwrap() {
                         "spawn" => {
                             // Taken or refused in one step, as wicket's scheduler does.
-                            let took = st.running.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < cap).then_some(n + 1)).is_ok();
+                            let took = st.running.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < cap).then_some(n + 1)).is_ok();
                             if !took {
                                 st.refused.store(true, Ordering::SeqCst);
                                 (true, "not started: no room on this node for the box: memory".to_string())
@@ -2492,6 +2503,58 @@ mod tests {
         let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node"), "{log}");
         assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a full set of child slots is asked again");
+    }
+
+    #[test]
+    fn a_wait_for_room_is_one_line_per_reason_and_says_how_long_it_was() {
+        // mf-7n5: wicket refused the box for want of room every 30 s, and each refusal was a line
+        // in the job's log. Now the phase is one line carrying the reason, said again only when the
+        // reason changes (a node's free memory, a revoked node) or ten minutes pass; the line that
+        // says it got room says how long it waited.
+        let gateway = |run: String, refusals: Vec<&'static str>| {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+            let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let n = spawns.clone();
+            std::thread::spawn(move || {
+                for mut req in server.incoming_requests() {
+                    let mut body = String::new();
+                    std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    let (err, text) = match v["params"]["name"].as_str().unwrap() {
+                        "spawn" => {
+                            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            match refusals.get(i) {
+                                Some(why) => (true, format!("error: {why}")),
+                                None => (false, format!("started {run}i{i}")),
+                            }
+                        }
+                        "await_message" => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            (false, "no message".to_string())
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                    req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                }
+            });
+            (gw, spawns)
+        };
+        // The reason changing says a second line, with each refusal's own detail.
+        let (gw, spawns) = gateway(test_run_id(), vec!["no room on this node wicket-n2 for a 1g box: 2 GB free", "no room on this node wicket-n3 for a 1g box: the build nodes were revoked"]);
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 3, "the test needs two refusals before room");
+        assert_eq!(log.matches("no room on the node for the job's box yet").count(), 2, "one line per reason, not one per refusal: {log}");
+        assert!(log.contains("2 GB free") && log.contains("the build nodes were revoked"), "each refusal's detail is visible: {log}");
+        assert!(log.contains("got room for its job box at ") && log.contains("after waiting "), "the line that says it got room says how long it waited: {log}");
+        // The same refusal again is not a new line.
+        let same = "no room on this node wicket-n2 for a 1g box: 2 GB free";
+        let (gw, spawns) = gateway(test_run_id(), vec![same, same, same]);
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 4, "the test needs three refusals before room");
+        assert_eq!(log.matches("no room on the node for the job's box yet").count(), 1, "one line while the reason is unchanged: {log}");
+        assert!(log.contains("2 GB free"), "the unchanged reason is still visible: {log}");
     }
 
     #[test]

@@ -8,10 +8,10 @@ jobs:
       - name: scripts parse
         run: for f in deploy/*.sh; do sh -n "$f"; done
       - name: build
-        run: cargo build --offline --locked
+        run: cargo build --offline --locked --quiet
       - name: tests
         run: |
           status=0
-          cargo nextest run --offline --locked --profile ci || status=$?
+          cargo nextest run --offline --locked --profile ci --cargo-quiet || status=$?
           cp target/nextest/ci/junit.xml "$MF_OUT/junit.xml" || true
           exit "$status"

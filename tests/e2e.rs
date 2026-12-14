@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const MF: &str = env!("CARGO_BIN_EXE_mf");
@@ -15,6 +15,9 @@ struct Server {
     /// False where bwrap cannot run (inside microforge's own CI sandbox):
     /// jobs then run unsandboxed and the sandbox checks are skipped.
     sandboxed: bool,
+    /// The server's stderr, read in the background: printed only if the test fails (mf-7n5), so a
+    /// passing run's log isn't interleaved with "mf serve: listening on ...".
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 /// Can bwrap make a sandbox here? Not when we are already inside one.
@@ -29,9 +32,37 @@ fn bwrap_works() -> bool {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        let failed = std::thread::panicking();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A passing test never waits for the reader: a child of mf (a runner, a job with no
+        // sandbox) may still hold the pipe. A failing one waits only briefly for what it has,
+        // then lets the reader go (mf-7n5 review).
+        if !failed {
+            return;
+        }
+        let Some(h) = self.stderr.take() else { return };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !h.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if h.is_finished() {
+            if let Ok(b) = h.join() {
+                if !b.is_empty() {
+                    eprintln!("--- mf serve stderr (the test failed) ---\n{}", String::from_utf8_lossy(&b));
+                }
+            }
+        }
     }
+}
+
+/// Spawn a server with its stderr read in the background: a passing test prints none of it, a
+/// failing one prints all of it when its Server drops (mf-7n5).
+fn spawn_captured(cmd: &mut Command) -> (Child, Option<std::thread::JoinHandle<Vec<u8>>>) {
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let stderr = child.stderr.take().map(|mut e| std::thread::spawn(move || { let mut b = Vec::new(); let _ = e.read_to_end(&mut b); b }));
+    (child, stderr)
 }
 
 fn free_port() -> u16 {
@@ -111,7 +142,7 @@ fn start_serving_with_listen(root: &Path, ci_toml: &str, serve_extra: &str, sand
         .args(["serve", "--root"])
         .arg(root)
         .args(["--listen", listen])
-        .stderr(std::process::Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut err = BufReader::new(child.stderr.take().unwrap());
@@ -132,25 +163,24 @@ fn start_serving_with_listen(root: &Path, ci_toml: &str, serve_extra: &str, sand
                         break url;
                     }
                 }
-                eprint!("{line}");
             }
             Err(e) => panic!("reading the server's output: {e}"),
         }
     };
-    // Keep the rest of the log (and never let the pipe fill and stop the server).
-    std::thread::spawn(move || {
-        let mut rest = String::new();
-        let _ = err.read_to_string(&mut rest);
-        if !rest.is_empty() {
-            eprint!("{rest}");
-        }
+    // Keep the rest of the log, and never let the pipe fill and stop the server; hold it until the
+    // test ends, which prints it only if the test failed (mf-7n5), so a passing run's log isn't
+    // interleaved with "mf serve: listening on ...".
+    let stderr = std::thread::spawn(move || {
+        let mut b = seen.into_bytes();
+        let _ = err.read_to_end(&mut b);
+        b
     });
     // A restart of this root uses the address this server really holds, not the placeholder.
     let p = root.join("mf.toml");
     let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     doc["serve"].as_table_mut().unwrap().insert("listen".into(), url.trim_start_matches("http://").into());
     std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
-    Server { child, url, sandboxed }
+    Server { child, url, sandboxed, stderr: Some(stderr) }
 }
 
 fn token(root: &Path, user: &str, role: &str) -> String {
@@ -581,8 +611,8 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
     // The restart, as a deploy's: the same address, a new process.
     let url = s.url.clone();
     drop(s);
-    let child = Command::new(MF).args(["serve", "--root"]).arg(&root).spawn().unwrap();
-    let s = Server { child, url, sandboxed: false };
+    let (child, stderr) = spawn_captured(Command::new(MF).args(["serve", "--root"]).arg(&root));
+    let s = Server { child, url, sandboxed: false, stderr };
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "the server did not come back");
@@ -889,8 +919,8 @@ fn a_runner_job_skipped_after_a_restart_says_so_in_its_log() {
     // The restart: the same address, a new process, which takes the waiting run over.
     let url = s.url.clone();
     drop(s);
-    let child = Command::new(MF).args(["serve", "--root"]).arg(&root).spawn().unwrap();
-    let s = Server { child, url, sandboxed: false };
+    let (child, stderr) = spawn_captured(Command::new(MF).args(["serve", "--root"]).arg(&root));
+    let s = Server { child, url, sandboxed: false, stderr };
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "the server did not come back");
@@ -2710,14 +2740,14 @@ fn restart(root: &Path) -> Server {
     let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     doc["serve"]["listen"] = listen.clone().into();
     std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
-    let child = Command::new(MF).args(["serve", "--root"]).arg(root).spawn().unwrap();
+    let (child, stderr) = spawn_captured(Command::new(MF).args(["serve", "--root"]).arg(root));
     let url = format!("http://{listen}");
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{url}/healthz")).call().is_err() {
         assert!(Instant::now() < deadline, "the restarted server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    Server { child, url, sandboxed: false }
+    Server { child, url, sandboxed: false, stderr }
 }
 
 #[test]
@@ -4881,12 +4911,10 @@ fn https_in_front_of_the_plain_listener() {
     }
     let (plain, tls) = (free_port(), free_port());
     write_config(&root, &format!("127.0.0.1:{plain}"), "sandbox = \"none\"\n");
-    let child = Command::new(MF)
+    let (child, stderr) = spawn_captured(Command::new(MF)
         .args(["serve", "--tls-listen", &format!("127.0.0.1:{tls}"), "--tls-cert"])
-        .arg(&cert).arg("--tls-key").arg(&key).arg("--root").arg(&root)
-        .spawn()
-        .unwrap();
-    let s = Server { child, url: format!("https://localhost:{tls}"), sandboxed: false };
+        .arg(&cert).arg("--tls-key").arg(&key).arg("--root").arg(&root));
+    let s = Server { child, url: format!("https://localhost:{tls}"), sandboxed: false, stderr };
     let curl = |path: &str| Command::new("curl").args(["-sS", "--max-time", "10", "--cacert"]).arg(&cert).arg(format!("{}{path}", s.url)).output().unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
     while !curl("/healthz").status.success() {
@@ -4996,8 +5024,8 @@ fn an_old_data_root_gets_its_mf_toml_once() {
     let t = token(&root, "alex", "agent");
     std::fs::write(root.join("ci.toml"), "sandbox = \"none\"\n[profile.rust]\nenv = { X = \"1\" }\n").unwrap();
     let port = free_port();
-    let child = Command::new(MF).args(["serve", "--listen", &format!("127.0.0.1:{port}"), "--root"]).arg(&root).spawn().unwrap();
-    let s = Server { child, url: format!("http://127.0.0.1:{port}"), sandboxed: false };
+    let (child, stderr) = spawn_captured(Command::new(MF).args(["serve", "--listen", &format!("127.0.0.1:{port}"), "--root"]).arg(&root));
+    let s = Server { child, url: format!("http://127.0.0.1:{port}"), sandboxed: false, stderr };
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "server did not start");
@@ -5209,14 +5237,14 @@ fn the_lfs_push_check_reads_the_config_mf_serve_was_given_not_the_data_roots() {
     let plain = std::fs::read_to_string(root.join("mf.toml")).unwrap();
     std::fs::write(&conf, format!("{plain}\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"lf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n", secret.display())).unwrap();
     std::fs::remove_file(root.join("mf.toml")).unwrap();
-    let child = Command::new(MF).args(["serve", "--root"]).arg(&root).arg("--config").arg(&conf).spawn().unwrap();
+    let (child, stderr) = spawn_captured(Command::new(MF).args(["serve", "--root"]).arg(&root).arg("--config").arg(&conf));
     let url = format!("http://{listen}");
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{url}/healthz")).call().is_err() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let s = Server { child, url, sandboxed: false };
+    let s = Server { child, url, sandboxed: false, stderr };
     assert!(!root.join("mf.toml").exists(), "the data root has no mf.toml, as on wicket");
     ok(&mf(&s, &owner, &["repo", "create", "lc"]));
     let work = tmp.path().join("work");
