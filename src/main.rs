@@ -381,6 +381,10 @@ enum Cmd {
         /// branch joins the queue only once its own CI passed, so a batch fails only on a clash.
         #[arg(long, requires = "queue")]
         force: bool,
+        /// With --queue: record it now and queue it the moment its own CI passes on this head. mf
+        /// tells you (and the request lapses) if that CI fails or the head moves (mf-6ub).
+        #[arg(long, requires = "queue", conflicts_with = "force")]
+        when_green: bool,
     },
     /// Git credential helper: answers git's `get` with your token, so no
     /// token goes in a URL. Configure:
@@ -1109,11 +1113,15 @@ fn run(cli: Cli) -> Result<i32> {
             let r = repo()?;
             c.each(&r, targets, "approve", |b| c.approve(&r, b))?
         }
-        Cmd::Merge { targets, queue: true, first, force } => {
+        Cmd::Merge { targets, queue: true, first, force, when_green } => {
             let c = client()?;
             let r = repo()?;
             let branches = c.resolve(&r, targets)?;
-            c.merge_queue(&r, &branches, *first, *force)?
+            if *when_green {
+                c.merge_queue_when_green(&r, &branches)?
+            } else {
+                c.merge_queue(&r, &branches, *first, *force)?
+            }
         }
         Cmd::Merge { targets, queue: false, .. } => {
             let c = client()?;

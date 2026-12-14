@@ -56,6 +56,8 @@ mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
 mf merge mf-7b2                            # every open branch of an issue or epic, a stack ancestors first
 mf merge --queue agent/a agent/b           # the merge queue: each tested on main and the branches ahead of it, up to 4 at once, then fast-forwarded in order
                                           # a branch joins only once its own CI passed on its head (--force queues it anyway)
+mf merge --queue --when-green agent/a     # record it now: mf queues it the moment its own CI passes on that head,
+                                          # and tells you if that CI fails or the head moves (then the request lapses)
 mf merge --queue --first agent/urgent     # to the front, behind only a branch already in its CI (audited); mf ci run --first does the same for a CI slot
 mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
 

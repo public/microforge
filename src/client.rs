@@ -1156,6 +1156,26 @@ impl Client {
         Ok(())
     }
 
+    /// Record a `--when-green` request (mf-6ub): a branch whose own CI already passed joins the
+    /// queue now; one still running is queued when that head passes.
+    pub fn merge_queue_when_green(&self, repo: &str, branches: &[String]) -> Result<()> {
+        for b in branches {
+            heartbeat_branch(b);
+        }
+        let v = self.post(&format!("/api/repos/{}/merge-queue", enc(repo)), json!({ "refs": branches, "when_green": true }))?;
+        self.print(&v, |v| {
+            let mut said: Vec<String> = v["queue"].as_array().into_iter().flatten().map(|q| {
+                let e = &q["entry"];
+                format!("#{} {} — {}", q["place"], e["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/"), e["why"].as_str().unwrap_or(""))
+            }).collect();
+            said.extend(v["when_green"].as_array().into_iter().flatten().map(|w| {
+                format!("{} — queues when its CI passes (asked by {} at {})", w["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/"), w["by"].as_str().unwrap_or("?"), w["at"].as_str().unwrap_or("?"))
+            }));
+            said.join("\n")
+        });
+        Ok(())
+    }
+
     pub fn merge(&self, repo: &str, branch: &str) -> Result<()> {
         heartbeat_branch(branch);
         let v = self.post(&format!("/api/repos/{}/merge", enc(repo)), json!({ "ref": branch }))?;

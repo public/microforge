@@ -144,6 +144,20 @@ pub fn review_requested(forge: &Forge, repo: &str, full_ref: &str, sha: &str, ci
     send_all(&gateway, repo, to, body, None, None);
 }
 
+/// A `--when-green` request lapsed (mf-6ub): its head's CI failed, or the head moved, so mf did not
+/// queue the branch. Tell the requester, as it asked to be told; best effort, off this thread.
+pub fn when_green_lapsed(forge: &Forge, w: &crate::merge_queue::WhenGreen, why: &str) {
+    let Some(gateway) = gateway(forge) else { return };
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let Some(to) = crate::store::identity(&c, &w.by, WICKET).ok().flatten() else { return };
+    let body = serde_json::json!({
+        "kind": "when_green_lapsed", "repo": w.repo,
+        "branch": w.git_ref.trim_start_matches("refs/heads/"),
+        "issue": crate::forge::issue_of(&w.git_ref), "sha": w.sha, "asked": w.at, "why": why,
+    });
+    send_each(&gateway, &format!("when_green_lapsed on {}", w.git_ref.trim_start_matches("refs/heads/")), vec![(to, body)]);
+}
+
 /// One repo's merge queue has dropped several candidates in a row on the same failure line
 /// (mf-7iv): tell the repo's `main_watchers` (`.mf/config.toml`) at their linked identities, as a
 /// red main does. The queue repeats one line across different candidates when the cause is mf's or

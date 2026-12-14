@@ -520,9 +520,15 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 return Err(Error::BadRequest("refs: the branches to queue".into()));
             }
             let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let added = crate::merge_queue::add(forge, p, r, &refs, force).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+            let when_green = body.get("when_green").and_then(Value::as_bool).unwrap_or(false);
+            let (added, pending) = if when_green && !force {
+                let (added, pending) = crate::merge_queue::add_when_green(forge, p, r, &refs).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+                (added, pending)
+            } else {
+                (crate::merge_queue::add(forge, p, r, &refs, force).map_err(|e| Error::BadRequest(format!("{e:#}")))?, vec![])
+            };
             let first = if body.get("first").and_then(Value::as_bool).unwrap_or(false) { crate::merge_queue::first(forge, p, r, &refs)? } else { vec![] };
-            json_resp(200, &json!({ "added": added, "first": first, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
+            json_resp(200, &json!({ "added": added, "when_green": pending, "first": first, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
         }
         (Post, ["api", "identities"]) => json_resp(201, &crate::identity_api::add(&forge.root, p, body)?),
         (Get, ["api", "identities"]) => json_resp(200, &crate::identity_api::list(&forge.root, query_param(query, "actor").as_deref())?),

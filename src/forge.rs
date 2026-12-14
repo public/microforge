@@ -1207,6 +1207,19 @@ impl Forge {
                 None => git::branches(&repo)?,
             };
             let branches: Vec<(String, String)> = branches.into_iter().filter(|(full, _)| full != MAIN && !conf.ignores(full.trim_start_matches("refs/heads/"))).collect();
+            // A --when-green request whose head moved (or whose branch is gone) lapses, and one
+            // whose head's CI has already concluded is applied, before this answer reads the
+            // requests (mf-6ub).
+            let heads: std::collections::HashMap<String, String> = branches.iter().cloned().collect();
+            if let Err(e) = crate::merge_queue::sweep_when_green(self, &name, &heads) {
+                eprintln!("mf queue: {name}: a --when-green request: {e:#}");
+            }
+            let when_green: std::collections::HashMap<String, crate::merge_queue::WhenGreen> = crate::merge_queue::when_green_requests(self)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| w.repo == name)
+                .map(|w| (w.git_ref.clone(), w))
+                .collect();
             let shas: Vec<String> = branches.iter().map(|(_, s)| s.clone()).collect();
             let ci_notes = git::notes_for(&repo, CI_NOTES, &shas)?;
             // Every branch's reviews in one read: the review refs (mf-t50.2), else the notes.
@@ -1289,6 +1302,8 @@ impl Forge {
                 let entry = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| (n, e));
                 let (waiting_on, why) = if let Some((n, _)) = entry {
                     ("queue", format!("in the merge queue, place {n}"))
+                } else if let Some(w) = when_green.get(&full).filter(|w| w.sha == sha) {
+                    ("ci", format!("queues when its CI passes (asked by {} at {})", w.by, w.at))
                 } else if let Some(req) = requests.get(full.as_str()) {
                     ("review", format!("review requested {}", req.at))
                 } else {
@@ -1381,6 +1396,8 @@ impl Forge {
                     "ci": run_status,
                     "verdict": verdict,
                     "requested": requested,
+                    // A --when-green request still waiting on this head (mf-6ub).
+                    "when_green": when_green.get(&full).filter(|w| w.sha == sha).map(|w| json!({ "by": w.by, "sha": w.sha, "asked": w.at })),
                     // When the branch's unanswered request was made, for the reviewer's order (mf-a2w).
                     "requested_at": req.map(|r| r.at.clone()),
                     // Its note (the submission summary), and whether the branch moved since (mf-nqs).

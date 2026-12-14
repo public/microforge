@@ -1924,6 +1924,10 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
         crate::issues::ci_finished(forge, &job.repo, &job.git_ref, &note);
         // And the agent working on it is woken (mf-7b2.4), instead of polling mf wait.
         crate::wake::event(forge, "ci", &job.repo, &job.git_ref, &note.sha, serde_json::json!({ "status": note.status, "summary": note.summary, "run": note.run }));
+        // A reviewer's --when-green request queues the branch now, or lapses (mf-6ub).
+        if let Err(e) = crate::merge_queue::when_green_ci(forge, &job.repo, &job.git_ref, &note.sha, &note.status) {
+            eprintln!("mf ci: {}@{}: a --when-green request: {e:#}", job.repo, &note.sha[..12.min(note.sha.len())]);
+        }
     }
 
     // A failure on a branch already put up for review needs the owner to know

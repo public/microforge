@@ -76,6 +76,20 @@ impl Entry {
     }
 }
 
+/// A branch whose own CI was still running when its queueing was asked for (mf-6ub): mf queues it
+/// when that head passes, and lapses the request (telling `by`) if it fails or the head moves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WhenGreen {
+    pub repo: String,
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    pub sha: String,
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    pub at: String,
+}
+
 static FILE: Mutex<()> = Mutex::new(());
 
 fn db(forge: &Forge) -> Result<rusqlite::Connection> {
@@ -106,6 +120,14 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS queue_batch_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, at TEXT NOT NULL, size INTEGER NOT NULL, passed INTEGER NOT NULL)",
+    )?;
+    // Requests to queue a branch once its own CI passes (mf-6ub), one per branch: the head they
+    // were made on, who asked, and when.
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS when_green (
+            repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, by TEXT NOT NULL,
+            on_behalf_of TEXT, at TEXT NOT NULL, PRIMARY KEY (repo, git_ref)
+        )",
     )?;
     // The file an older mf kept, once.
     let old = forge.root.dir.join("merge-queue.json");
@@ -167,31 +189,51 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
     Ok(())
 }
 
-/// Put branches in their repo's queue, in this order. One already queued keeps its place.
-/// Why a branch's own CI doesn't let it join the queue (Alex 2026-12-12): branches pass CI alone
-/// before a batch tests them together, so a batch fails only on a clash. None: its head passed.
-fn own_ci_refusal(forge: &Forge, r: &std::path::Path, branch: &str, sha: &str) -> Result<Option<String>> {
+/// A branch's own CI, as the queue cares (Alex 2026-12-12): branches pass CI alone before a batch
+/// tests them together, so a batch fails only on a clash.
+enum OwnCi {
+    Pass,
+    /// No run yet, or one still going: a `--when-green` request waits for it.
+    Pending(String),
+    Failed(String),
+}
+
+fn own_ci(forge: &Forge, r: &std::path::Path, branch: &str, sha: &str) -> Result<OwnCi> {
     let short = &sha[..12.min(sha.len())];
     Ok(match forge.ci_note(r, sha).map_err(|e| anyhow::anyhow!("{e:?}"))? {
-        None => Some(format!("its own CI hasn't run on {short} yet")),
-        Some(n) if n.status == "pass" && n.sha == sha => None,
+        None => OwnCi::Pending(format!("its own CI hasn't run on {short} yet")),
+        Some(n) if n.status == "pass" && n.sha == sha => OwnCi::Pass,
         Some(n) if n.status == "fail" || n.status == "error" => {
             let failed: Vec<&str> = n.jobs.iter().filter(|j| j.status == "fail" || j.status == "error").map(|j| j.job.as_str()).collect();
-            Some(format!("its own CI failed on {short} (run {}{})", n.run, if failed.is_empty() { String::new() } else { format!(": {}", failed.join(", ")) }))
+            OwnCi::Failed(format!("its own CI failed on {short} (run {}{})", n.run, if failed.is_empty() { String::new() } else { format!(": {}", failed.join(", ")) }))
         }
-        Some(n) => Some(format!("its own CI is still {} on {short} (run {}): mf ci wait {branch}, then queue it", n.status, n.run)),
+        Some(n) => OwnCi::Pending(format!("its own CI is still {} on {short} (run {}): mf ci wait {branch}, then queue it", n.status, n.run)),
     })
 }
 
-/// Queue branches. Each one's own CI must have passed on its head, unless `force` (mf merge
-/// --queue --force): a batch then fails only when its branches clash.
+/// Put branches in their repo's queue, in this order. One already queued keeps its place.
+/// Each one's own CI must have passed on its head, unless `force` (mf merge --queue --force): a
+/// batch then fails only when its branches clash.
 pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String], force: bool) -> Result<Vec<Entry>> {
+    let on_behalf = p.on_behalf_of();
+    add_inner(forge, repo, refs, force, &p.actor(), on_behalf.as_deref(), false).map(|(e, _)| e)
+}
+
+/// `mf merge --queue --when-green` (mf-6ub): branches whose own CI already passed join the queue
+/// now; one still running or never run is recorded, and mf queues it the moment that head passes.
+pub fn add_when_green(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
+    let on_behalf = p.on_behalf_of();
+    add_inner(forge, repo, refs, false, &p.actor(), on_behalf.as_deref(), true)
+}
+
+fn add_inner(forge: &Forge, repo: &str, refs: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let _g = FILE.lock().unwrap();
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let q = load(forge)?;
     let c = db(forge)?;
     let tx = c.unchecked_transaction()?;
     let mut added = vec![];
+    let mut pending = vec![];
     for b in refs {
         let full = if b.starts_with("refs/") { b.clone() } else { format!("refs/heads/{b}") };
         if full == MAIN {
@@ -199,21 +241,43 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String], force: boo
         }
         let sha = git::resolve(&r, &full)?.with_context(|| format!("no branch {b}"))?;
         if q.iter().any(|e| e.open() && e.repo == repo && e.git_ref == full) {
+            // It is in the queue: a request to queue it when green has nothing left to do.
+            tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, full])?;
             continue;
         }
         if added.iter().any(|e: &Entry| e.git_ref == full) {
             continue;
         }
         if !force {
-            if let Some(why) = own_ci_refusal(forge, &r, b, &sha)? {
-                bail!("{b} isn't queued: {why}. A branch joins the queue once its own CI passes (--force queues it anyway)");
+            match own_ci(forge, &r, b, &sha)? {
+                OwnCi::Pass => {}
+                OwnCi::Pending(_why) if when_green => {
+                    let w = WhenGreen {
+                        repo: repo.into(),
+                        git_ref: full.clone(),
+                        sha: sha.clone(),
+                        by: by.into(),
+                        on_behalf_of: on_behalf_of.map(str::to_string),
+                        at: crate::forge::now(),
+                    };
+                    tx.execute(
+                        "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(repo, git_ref) DO UPDATE SET sha = excluded.sha, by = excluded.by, on_behalf_of = excluded.on_behalf_of, at = excluded.at",
+                        rusqlite::params![w.repo, w.git_ref, w.sha, w.by, w.on_behalf_of, w.at],
+                    )?;
+                    pending.push(w);
+                    continue;
+                }
+                OwnCi::Pending(why) | OwnCi::Failed(why) => {
+                    bail!("{b} isn't queued: {why}. A branch joins the queue once its own CI passes (--force queues it anyway; --when-green waits for it)");
+                }
             }
         }
         let mut e = Entry {
             repo: repo.into(),
-            git_ref: full,
-            by: p.actor(),
-            on_behalf_of: p.on_behalf_of(),
+            git_ref: full.clone(),
+            by: by.into(),
+            on_behalf_of: on_behalf_of.map(str::to_string),
             added: crate::forge::now(),
             state: "queued".into(),
             why: "waiting its turn".into(),
@@ -225,13 +289,126 @@ pub fn add(forge: &Forge, p: &Principal, repo: &str, refs: &[String], force: boo
             first: false,
         };
         e.id = insert(&tx, &e)?;
+        // Queued now, it needs no request when its CI passes later.
+        tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, full])?;
         added.push(e);
     }
     tx.commit()?;
-    if !added.is_empty() {
+    if !added.is_empty() || !pending.is_empty() {
         crate::forge::mark_queue_dirty(&forge.root.dir, repo);
     }
-    Ok(added)
+    Ok((added, pending))
+}
+
+/// Every branch's pending `--when-green` request.
+pub fn when_green_requests(forge: &Forge) -> Result<Vec<WhenGreen>> {
+    let c = db(forge)?;
+    let mut st = c.prepare("SELECT repo, git_ref, sha, by, on_behalf_of, at FROM when_green ORDER BY repo, git_ref")?;
+    let v = st
+        .query_map([], |r| Ok(WhenGreen { repo: r.get(0)?, git_ref: r.get(1)?, sha: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, at: r.get(5)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(v)
+}
+
+/// The request for one branch, if it is still waiting.
+pub fn when_green_for(forge: &Forge, repo: &str, git_ref: &str) -> Result<Option<WhenGreen>> {
+    let c = db(forge)?;
+    Ok(c.query_row(
+        "SELECT repo, git_ref, sha, by, on_behalf_of, at FROM when_green WHERE repo = ?1 AND git_ref = ?2",
+        rusqlite::params![repo, git_ref],
+        |r| Ok(WhenGreen { repo: r.get(0)?, git_ref: r.get(1)?, sha: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, at: r.get(5)? }),
+    )
+    .optional()?)
+}
+
+/// Take a request back, only if it is still the same head's.
+fn take_when_green(forge: &Forge, repo: &str, git_ref: &str, sha: &str) -> Result<Option<WhenGreen>> {
+    let c = db(forge)?;
+    let tx = c.unchecked_transaction()?;
+    let w = tx
+        .query_row(
+            "SELECT repo, git_ref, sha, by, on_behalf_of, at FROM when_green WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3",
+            rusqlite::params![repo, git_ref, sha],
+            |r| Ok(WhenGreen { repo: r.get(0)?, git_ref: r.get(1)?, sha: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, at: r.get(5)? }),
+        )
+        .optional()?;
+    if w.is_some() {
+        tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3", rusqlite::params![repo, git_ref, sha])?;
+    }
+    tx.commit()?;
+    Ok(w)
+}
+
+/// A run on a branch concluded (mf-6ub): queue a branch whose `--when-green` request named this
+/// head when it passed, or lapse the request and tell its requester when it failed.
+pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status: &str) -> Result<Option<Entry>> {
+    if !matches!(status, "pass" | "fail" | "error") {
+        return Ok(None);
+    }
+    let Some(w) = when_green_for(forge, repo, git_ref)? else { return Ok(None) };
+    if w.sha != sha {
+        return Ok(None);
+    }
+    let Some(w) = take_when_green(forge, repo, git_ref, sha)? else { return Ok(None) };
+    crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+    match status {
+        "pass" => {
+            let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let head = git::resolve(&r, git_ref)?;
+            if head.as_deref() != Some(sha) {
+                crate::wake::when_green_lapsed(forge, &w, "its head moved before its CI passed; ask again on the new head");
+                return Ok(None);
+            }
+            match add_inner(forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false) {
+                Ok((mut added, _)) => {
+                    crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+                    Ok(added.pop())
+                }
+                Err(e) => {
+                    crate::wake::when_green_lapsed(forge, &w, &format!("its CI passed, but mf could not queue it: {e:#}"));
+                    Ok(None)
+                }
+            }
+        }
+        _ => {
+            crate::wake::when_green_lapsed(forge, &w, &format!("its own CI {status} on {}; the request lapses, and mf ci run asks again", &sha[..12.min(sha.len())]));
+            Ok(None)
+        }
+    }
+}
+
+/// The queue read's sweep of `--when-green` requests (mf-6ub): apply one whose head already has a
+/// concluded CI note (the race with a run concluding, or a verdict a restart lost), and lapse one
+/// whose head moved or whose branch is gone, telling its requester. `heads` is the repo's branch
+/// ref to head, as the queue read it.
+pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::HashMap<String, String>) -> Result<()> {
+    let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo) {
+        let Some(head) = heads.get(&w.git_ref) else {
+            if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
+                crate::wake::when_green_lapsed(forge, &w, "its branch is gone; the request lapses");
+                crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+            }
+            continue;
+        };
+        if head != &w.sha {
+            if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
+                crate::wake::when_green_lapsed(forge, &w, &format!("its head moved to {}; ask again on the new head", &head[..12.min(head.len())]));
+                crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+            }
+            continue;
+        }
+        // Its CI concluded while the request was being recorded (or no run's verdict path reached
+        // it): apply that verdict now, rather than show "queues when its CI passes" under green.
+        if let Ok(Some(n)) = forge.ci_note(&r, &w.sha) {
+            if n.sha == w.sha && matches!(n.status.as_str(), "pass" | "fail" | "error") {
+                if let Err(e) = when_green_ci(forge, repo, &w.git_ref, &w.sha, &n.status) {
+                    eprintln!("mf queue: {repo}: applying a --when-green request: {e:#}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Move queued branches to the front of their repo's queue (mf-62g): behind only an entry
@@ -2264,5 +2441,85 @@ mod tests {
         assert_eq!(e.state, "dropped", "{e:?}");
         assert_eq!(e.retests, 0);
         assert_eq!(f.spooled(&head), 0, "no retest");
+    }
+
+    #[test]
+    fn a_when_green_request_queues_the_head_once_its_own_ci_passes() {
+        // mf-6ub: a reviewer who approves a branch whose CI is still running records the request;
+        // the branch joins the queue when that head passes, without their asking again.
+        let f = fx();
+        let sha = f.commit("agent/wg", Some("main"), "wg");
+        let (added, pending) = add_when_green(&f.forge, &f.owner, "r", &["agent/wg".to_string()]).unwrap();
+        assert!(added.is_empty(), "not queueable yet: {added:?}");
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!((pending[0].git_ref.as_str(), pending[0].sha.as_str(), pending[0].by.as_str()), ("refs/heads/agent/wg", sha.as_str(), "alex"), "{pending:?}");
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/wg").cloned().unwrap();
+        assert_eq!(row["waiting_on"].as_str(), Some("ci"), "the queue says it waits for green: {row}");
+        let why = row["why"].as_str().unwrap_or("");
+        assert!(why.starts_with("queues when its CI passes (asked by alex at ") && why.ends_with(')'), "{row}");
+        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        assert!(text.contains("queues when its CI passes"), "the text queue says it too: {text}");
+        f.note_on(&sha, "refs/heads/agent/wg", "pass", 21, "2026-12-13T20:00:00Z");
+        let queued = when_green_ci(&f.forge, "r", "refs/heads/agent/wg", &sha, "pass").unwrap().unwrap();
+        assert_eq!((queued.git_ref.as_str(), queued.state.as_str(), queued.sha.as_deref()), ("refs/heads/agent/wg", "queued", Some(sha.as_str())), "{queued:?}");
+        assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request is done");
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/wg").cloned().unwrap();
+        assert_eq!(row["waiting_on"], "queue", "{row}");
+    }
+
+    #[test]
+    fn a_when_green_request_lapses_and_tells_its_requester_when_ci_fails_or_the_head_moves() {
+        // mf-6ub: the requester hears when there is nothing to queue, so nobody waits on a request
+        // that can never fire. A run's failure lapses it; so does a push to a new head.
+        let f = fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "alex", crate::wake::WICKET, "spiffe://t/z/wicket-review/a/alex").unwrap();
+        let sha = f.commit("agent/wg", Some("main"), "wg");
+        add_when_green(&f.forge, &f.owner, "r", &["agent/wg".to_string()]).unwrap();
+        f.note_on(&sha, "refs/heads/agent/wg", "fail", 22, "2026-12-13T20:00:00Z");
+        assert!(when_green_ci(&f.forge, "r", "refs/heads/agent/wg", &sha, "fail").unwrap().is_none());
+        assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the failed request lapses");
+        let sent = crate::testfx::messages(&got, 1);
+        let body = &sent[0]["body"];
+        assert_eq!((sent[0]["to"].as_str(), body["kind"].as_str(), body["repo"].as_str(), body["branch"].as_str(), body["sha"].as_str()), (Some("spiffe://t/z/wicket-review/a/alex"), Some("when_green_lapsed"), Some("r"), Some("agent/wg"), Some(sha.as_str())), "{sent:?}");
+        assert!(body["why"].as_str().unwrap_or("").contains("CI fail"), "{body}");
+        // A second request on a fresh head, then another push: reading the queue lapses it and
+        // says why.
+        f.commit("agent/wg", None, "wg-fresh");
+        add_when_green(&f.forge, &f.owner, "r", &["agent/wg".to_string()]).unwrap();
+        f.commit("agent/wg", None, "wg-again");
+        let _ = f.forge.queue(Some("r")).unwrap();
+        assert!(when_green_requests(&f.forge).unwrap().is_empty(), "a moved head lapses the request");
+        let sent = crate::testfx::messages(&got, 2);
+        let body = &sent[1]["body"];
+        assert_eq!(body["kind"], "when_green_lapsed", "{sent:?}");
+        assert!(body["why"].as_str().unwrap_or("").contains("head moved"), "{body}");
+    }
+
+    #[test]
+    fn a_queue_read_applies_a_when_green_request_whose_ci_already_concluded() {
+        // mf-6ub review: a run can conclude while add_inner is between seeing "still running" and
+        // committing its request, so the request is written for a head whose CI has already passed
+        // and nothing fires it again. The queue read's sweep applies the note it finds, and lapses
+        // a failed one. Pass note first, then the request: exactly that order.
+        let f = fx();
+        let passed = f.commit("agent/wg", Some("main"), "wg");
+        f.note_on(&passed, "refs/heads/agent/wg", "pass", 31, "2026-12-13T21:00:00Z");
+        let failed = f.commit("agent/wg-fail", Some("main"), "wg-fail");
+        f.note_on(&failed, "refs/heads/agent/wg-fail", "fail", 32, "2026-12-13T21:00:00Z");
+        let c = db(&f.forge).unwrap();
+        for (branch, sha) in [("agent/wg", &passed), ("agent/wg-fail", &failed)] {
+            c.execute(
+                "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES ('r', ?1, ?2, 'alex', NULL, '2026-12-13T21:01:00Z')",
+                rusqlite::params![format!("refs/heads/{branch}"), sha],
+            ).unwrap();
+        }
+        let _ = f.forge.queue(Some("r")).unwrap();
+        assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the queue read applied both requests");
+        let e = f.entry("agent/wg");
+        assert_eq!((e.git_ref.as_str(), e.state.as_str()), ("refs/heads/agent/wg", "queued"), "the passed head was queued: {e:?}");
+        assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != "refs/heads/agent/wg-fail"), "the failed head was not queued");
     }
 }

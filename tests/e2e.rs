@@ -4745,6 +4745,56 @@ fn the_server_comes_from_origin_and_there_is_no_default() {
 }
 
 #[test]
+fn a_when_green_request_queues_the_branch_the_moment_its_own_ci_passes() {
+    // mf-6ub: a reviewer approves a branch whose CI is still running with --when-green; mf records
+    // the head and queues it when that head passes, so nobody has to notice and queue it by hand.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "wg"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/wg.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &agent, &[&["-R", "wg"], args].concat());
+    let release = tmp.path().join("release");
+    write_ci(&work, &format!("while [ ! -e {} ]; do sleep 0.1; done\necho released", release.display()));
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-6-wg"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "wg"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-6-wg"]));
+    // It is running (or waiting for its box) when the reviewer asks.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = ok(&a(&["ci", "status", "agent/mf-6-wg"]));
+        if st.contains("running") || st.contains("queued") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "its CI never started: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let said = ok(&mf(&s, &owner, &["-R", "wg", "merge", "--queue", "--when-green", "agent/mf-6-wg"]));
+    assert!(said.contains("queues when its CI passes"), "{said}");
+    let text = ok(&mf(&s, &owner, &["-R", "wg", "queue"]));
+    assert!(text.contains("queues when its CI passes"), "the queue says it waits for green: {text}");
+    // Let the job finish: its own CI passes, and mf queues the branch without another request.
+    std::fs::write(&release, "").unwrap();
+    ok(&a(&["ci", "wait", "agent/mf-6-wg", "--timeout", "120"]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let q = json(&a(&["queue", "--json"]));
+        let row = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/mf-6-wg").cloned().unwrap();
+        if !row["merge_queue"].is_null() {
+            assert!(row["when_green"].is_null(), "the request is done: {row}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "it was never queued: {row}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn the_queue_is_this_repos_and_leaves_out_ignored_and_landed_branches() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
