@@ -366,7 +366,7 @@ mod tests {
         for i in 0..3 {
             job_memory_add(&c, "w", "tiny", 10, i).unwrap();
         }
-        assert_eq!(job_memory_reserve(&c, "w", "tiny").unwrap(), Some(512), "at least 512 MiB");
+        assert_eq!(job_memory_reserve(&c, "w", "tiny").unwrap(), Some(1024), "at least 1 GiB: mf's zone's reserve, below which wicket refuses a child");
         for i in 3..30 {
             job_memory_add(&c, "w", "tests/tests", 3200, i).unwrap();
         }
@@ -897,7 +897,8 @@ pub fn job_memory_add(c: &Connection, repo: &str, job: &str, mean_mb: u64, at: i
 }
 
 /// What a job's next box reserves, MiB (mf-a0a, Alex 2026-12-13: "reserve mean, limit to worst
-/// case"): the mean of its newest 5 means, a quarter more, rounded up to 256 MiB, at least 512; None
+/// case"): the mean of its newest 5 means, a quarter more, rounded up to 256 MiB, at least 1 GiB
+/// (mf's zone reserves 1g, and wicket refuses a child reserving less than its parent zone); None
 /// until it has 3, so a new job reserves its whole limit as before.
 pub fn job_memory_reserve(c: &Connection, repo: &str, job: &str) -> Result<Option<u64>> {
     let mut st = c.prepare("SELECT mean_mb FROM job_memory WHERE repo = ?1 AND job = ?2 ORDER BY at DESC LIMIT 5")?;
@@ -906,7 +907,7 @@ pub fn job_memory_reserve(c: &Connection, repo: &str, job: &str) -> Result<Optio
         return Ok(None);
     }
     let mean = v.iter().sum::<u64>() / v.len() as u64;
-    Ok(Some((mean * 5 / 4).div_ceil(256).max(2) * 256))
+    Ok(Some((mean * 5 / 4).div_ceil(256).max(4) * 256))
 }
 
 /// When the queue first saw a failed batch run (repo, candidate), and whether it is first seeing it

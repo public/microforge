@@ -85,5 +85,8 @@ zone:
       path: /volumes/mf
       persist: node
       keep: true
-  # Each CI child's ceiling (mf.toml's profiles ask within it); mf's own are zone.own's.
-  limits: { memory: 8g, cpus: 4, timeout: 720h }
+  # Each CI child's ceiling (mf.toml's profiles ask within it); mf's own are zone.own's. A child
+  # reserves at least this zone's memory_reserve (wicket's subset rule), so it is low: each CI box
+  # reserves its own job's mean (mf-a0a), never less than 1g; without it a job box with
+  # survive_parent and a reserve under 8g was refused (run 4413, 2026-12-13).
+  limits: { memory: 8g, cpus: 4, timeout: 720h, memory_reserve: 1g }
