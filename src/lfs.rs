@@ -61,7 +61,7 @@ fn default_gc_grace_days() -> u64 {
 impl LfsConfig {
     /// `[lfs]`, or None when mf.toml has none.
     pub fn load(root: &crate::config::Root) -> anyhow::Result<Option<LfsConfig>> {
-        let Some(v) = crate::config::optional_section(&root.config, "lfs")? else { return Ok(None) };
+        let Some(v) = crate::config::serve::optional_section(&root.config, "lfs")? else { return Ok(None) };
         use anyhow::{Context, bail};
         let c: LfsConfig = v.try_into().with_context(|| format!("{}: [lfs]", root.config.display()))?;
         if c.cache_gb == 0 || c.max_object_mb == 0 {

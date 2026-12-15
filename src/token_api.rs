@@ -119,7 +119,7 @@ fn details(id: &str, user: &str, o: &NewToken, by: &Principal) -> Value {
 }
 
 /// `POST /api/tokens`: the new token, once, with its id and limits.
-pub fn mint(root: &Root, caps: &config::Limits, p: &Principal, body: &Value) -> Result<Value, Error> {
+pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, body: &Value) -> Result<Value, Error> {
     let now = chrono::Utc::now();
     let o = limits(p, body, now)?;
     // Caps (mf-gah.4): a leaked or looping agent token can't fill the store with tokens.

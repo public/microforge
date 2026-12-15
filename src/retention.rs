@@ -28,7 +28,7 @@ pub struct RetentionConfig {
 
 impl RetentionConfig {
     pub fn load(root: &crate::config::Root) -> Result<Option<RetentionConfig>> {
-        match crate::config::optional_section(&root.config, "retention")? {
+        match crate::config::serve::optional_section(&root.config, "retention")? {
             None => Ok(None),
             Some(v) => {
                 let c: RetentionConfig = v.try_into().with_context(|| format!("{}: [retention]", root.config.display()))?;

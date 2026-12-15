@@ -807,13 +807,13 @@ fn run(cli: Cli) -> Result<i32> {
             if !root.config.exists() {
                 match (config, listen) {
                     (None, Some(l)) => {
-                        config::migrate(&root, l)?;
+                        config::serve::migrate(&root, l)?;
                         eprintln!("mf serve: wrote {} from this data root's ci.toml and --listen", root.config.display());
                     }
                     _ => bail!("no {}: write one first (mf config example --for host, or --for box)", root.config.display()),
                 }
             }
-            let file = config::Serve::load(&root.config)?;
+            let file = config::serve::Serve::load(&root.config)?;
             let listen = listen.clone().unwrap_or_else(|| file.listen.clone());
             let tls = match (tls_listen, tls_cert, tls_key) {
                 (Some(l), Some(c), Some(k)) => Some((l.clone(), c.clone(), k.clone())),
@@ -952,7 +952,7 @@ fn run(cli: Cli) -> Result<i32> {
             );
         }
         Cmd::Config { cmd: ConfigCmd::Check { config } } => {
-            config::Serve::load(config)?;
+            config::serve::Serve::load(config)?;
             let mut root = config::Root::new(config.parent().unwrap_or(std::path::Path::new(".")));
             root.config = config.clone();
             ci::Settings::load(&root)?;

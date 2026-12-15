@@ -226,7 +226,7 @@ fn binds(list: &[String]) -> Result<Vec<(PathBuf, PathBuf)>> {
 impl Settings {
     /// The `[ci]` table of the server's config file (mf.toml), re-read for every run.
     pub fn load(root: &Root) -> Result<Settings> {
-        let ci = crate::config::section(&root.config, "ci")?;
+        let ci = crate::config::serve::section(&root.config, "ci")?;
         let cfg: CiConfig = ci.try_into().with_context(|| format!("{}: [ci]", root.config.display()))?;
         Settings::from_config(cfg)
     }

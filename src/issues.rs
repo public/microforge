@@ -26,7 +26,7 @@ static LINKS: Mutex<Option<HashMap<String, Result<String, Instant>>>> = Mutex::n
 
 /// `[beads]` in mf.toml: only `url`, a bd serve to use for every repo (tests).
 fn configured_url(forge: &Forge) -> Option<String> {
-    let v = crate::config::optional_section(&forge.root.config, "beads").ok().flatten()?;
+    let v = crate::config::serve::optional_section(&forge.root.config, "beads").ok().flatten()?;
     v.get("url").and_then(|u| u.as_str()).map(|u| u.trim_end_matches('/').to_string())
 }
 

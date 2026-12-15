@@ -37,7 +37,7 @@ pub struct BackupConfig {
 impl BackupConfig {
     /// `[backup]`, or None when the file has none.
     pub fn load(root: &Root) -> Result<Option<BackupConfig>> {
-        match crate::config::optional_section(&root.config, "backup")? {
+        match crate::config::serve::optional_section(&root.config, "backup")? {
             None => Ok(None),
             Some(v) => {
                 let c: BackupConfig = v.try_into().with_context(|| format!("{}: [backup]", root.config.display()))?;

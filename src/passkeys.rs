@@ -32,7 +32,7 @@ pub struct WebConfig {
 impl WebConfig {
     pub fn load(root: &crate::config::Root) -> anyhow::Result<Option<WebConfig>> {
         use anyhow::Context;
-        match crate::config::optional_section(&root.config, "web")? {
+        match crate::config::serve::optional_section(&root.config, "web")? {
             None => Ok(None),
             Some(v) => {
                 let c: WebConfig = v.try_into().with_context(|| format!("{}: [web]", root.config.display()))?;

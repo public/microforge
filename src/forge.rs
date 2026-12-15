@@ -392,7 +392,7 @@ pub struct Forge {
     /// by git's ref locking; this covers read-check-write sequences.
     pub(crate) write: Mutex<()>,
     /// `[serve]`'s limits; the defaults outside `mf serve`.
-    pub limits: crate::config::Limits,
+    pub limits: crate::config::serve::Limits,
     /// Requests being handled now, against `limits.max_requests`.
     pub(crate) busy: std::sync::atomic::AtomicUsize,
 }
@@ -2413,7 +2413,7 @@ mod tests {
 /// `[import] transports` lists (of http, git, ssh, file).
 fn import_transports(root: &crate::config::Root) -> anyhow::Result<Vec<String>> {
     let mut out = vec!["https".to_string()];
-    if let Some(v) = crate::config::optional_section(&root.config, "import")? {
+    if let Some(v) = crate::config::serve::optional_section(&root.config, "import")? {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Import {

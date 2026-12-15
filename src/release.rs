@@ -40,7 +40,7 @@ pub struct ReleaseConfig {
 
 impl ReleaseConfig {
     pub fn load(root: &crate::config::Root) -> Result<Option<ReleaseConfig>> {
-        let in_config = crate::config::optional_section(&root.config, "release")?;
+        let in_config = crate::config::serve::optional_section(&root.config, "release")?;
         let file = root.config.with_file_name(FILE);
         let in_file = if file.exists() {
             let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;

@@ -24,7 +24,7 @@ pub struct MaintenanceConfig {
 
 impl MaintenanceConfig {
     pub fn load(root: &Root) -> Result<Option<MaintenanceConfig>> {
-        match crate::config::optional_section(&root.config, "maintenance")? {
+        match crate::config::serve::optional_section(&root.config, "maintenance")? {
             None => Ok(None),
             Some(v) => {
                 let c: MaintenanceConfig = v.try_into().with_context(|| format!("{}: [maintenance]", root.config.display()))?;

@@ -56,14 +56,14 @@ fn gateway(forge: &Forge) -> Option<String> {
 }
 
 fn gateway_for_root(root: &crate::config::Root) -> Option<String> {
-    let configured = crate::config::optional_section(&root.config, "wake").ok().flatten().and_then(|v| v.get("gateway").and_then(|g| g.as_str()).map(str::to_string));
+    let configured = crate::config::serve::optional_section(&root.config, "wake").ok().flatten().and_then(|v| v.get("gateway").and_then(|g| g.as_str()).map(str::to_string));
     configured.or_else(|| crate::ci::gateway(root))
 }
 
 /// `[wake]` in mf.toml: where mf's own messages come from (a repo's, such as a red main's, are its
 /// `.mf/config.toml`'s; mf's own trouble has no repo to name them).
 fn wake_config(root: &crate::config::Root) -> toml::Value {
-    crate::config::optional_section(&root.config, "wake").ok().flatten().unwrap_or(toml::Value::Table(Default::default()))
+    crate::config::serve::optional_section(&root.config, "wake").ok().flatten().unwrap_or(toml::Value::Table(Default::default()))
 }
 
 /// Who mf tells of its own trouble: `[wake] owners`, actors whose wicket identity is linked (mf
@@ -387,7 +387,7 @@ fn merges_in(repo: &std::path::Path, commits: &[(String, String)]) -> std::colle
 /// How long after main goes red mf follows up if its Beads issue is still unclaimed: an hour, or
 /// mf.toml's `[wake] follow_up_s`.
 fn follow_up_s(forge: &Forge) -> i64 {
-    crate::config::optional_section(&forge.root.config, "wake").ok().flatten().and_then(|v| v.get("follow_up_s").and_then(|x| x.as_integer())).unwrap_or(3600)
+    crate::config::serve::optional_section(&forge.root.config, "wake").ok().flatten().and_then(|v| v.get("follow_up_s").and_then(|x| x.as_integer())).unwrap_or(3600)
 }
 
 /// The suspect commits, as a message names them: `<sha12> (<branch>, <owner>)`, newest last.
