@@ -122,6 +122,59 @@ pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fie
     });
 }
 
+/// A merge-queue notice (a drop, or a candidate tested again) goes to the agents that can act
+/// (mf-wbi.1), through wicket, not to the token's user (pi devs share tokens, so a user identity is
+/// not a live agent): (a) the agent that queued the branch, and (b) its owner: the agent in the
+/// branch's latest review request, else the issue's assignee in Beads, else whoever pushed it last.
+/// Each message says who all of them are and which one the receiver is, so nobody assumes another
+/// has it. Best effort, off the queue's thread (the assignee is a call to Beads).
+pub fn queue_notice(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, queued_by: &str, fields: serde_json::Value) {
+    let Some(gateway) = gateway(root) else { return };
+    let (root, kind, repo, full_ref, sha, queued_by) = (root.clone(), kind.to_string(), repo.to_string(), full_ref.to_string(), sha.to_string(), queued_by.to_string());
+    std::thread::spawn(move || {
+        let issue = crate::base::issue_of(&full_ref);
+        let from_review = crate::base::repo(&root, &repo).ok().and_then(|r| crate::review::of_branch(&r, &full_ref).ok().flatten()).and_then(|(_, _, d)| d.verdicts.iter().rev().find(|v| v.verdict == "request").map(|v| v.actor.clone()));
+        let owner = from_review
+            .or_else(|| {
+                let id = issue.as_deref()?;
+                let v = crate::issues::try_issue(&root, &repo, id).ok().flatten()?;
+                v["assignee"].as_str().filter(|a| !a.is_empty()).map(str::to_string)
+            })
+            .or_else(|| crate::store::open(&root.dir).ok().and_then(|c| crate::store::branch_owner(&c, &repo, &full_ref).ok().flatten()));
+        let Ok(c) = crate::store::open(&root.dir) else { return };
+        // (actor, role), the owner and the queuer, each at its wicket identity once.
+        let mut who: Vec<(String, &str)> = vec![(queued_by.clone(), "queuer")];
+        if let Some(o) = &owner {
+            who.push((o.clone(), "owner"));
+        }
+        let mut to: Vec<(String, Vec<&str>)> = vec![];
+        for (actor, role) in &who {
+            let Some(id) = crate::store::identity(&c, actor, WICKET).ok().flatten() else { continue };
+            match to.iter_mut().find(|(t, _)| *t == id) {
+                Some((_, roles)) => roles.push(role),
+                None => to.push((id, vec![role])),
+            }
+        }
+        let told: Vec<serde_json::Value> = who.iter().map(|(a, r)| serde_json::json!({ "actor": a, "as": r })).collect();
+        let mut body = serde_json::json!({
+            "kind": kind, "repo": repo, "branch": full_ref.trim_start_matches("refs/heads/"), "issue": issue,
+            "work": issue.as_ref().map(|i| format!("{repo}#{i}")), "sha": sha,
+            "queued_by": queued_by, "owner": owner, "told": told,
+        });
+        if let (Some(e), Some(f)) = (body.as_object_mut(), fields.as_object()) {
+            for (k, v) in f {
+                e.insert(k.clone(), v.clone());
+            }
+        }
+        let what = format!("{kind} on {}", full_ref.trim_start_matches("refs/heads/"));
+        send_each(&gateway, &what, to.into_iter().map(|(t, roles)| {
+            let mut b = body.clone();
+            b["you"] = serde_json::json!(roles.join(" and "));
+            (t, b)
+        }).collect());
+    });
+}
+
 /// A review was asked for on a branch (mf-a2w): tell the repo's `reviewers` (`.mf/config.toml`) at
 /// their linked wicket identities, as a red main tells its `main_watchers`, so a reviewer picks the
 /// work from what mf says is ready rather than polling the queue.

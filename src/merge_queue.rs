@@ -882,7 +882,8 @@ fn drop_with(forge: &Forge, name: &str, refs: &dyn Refs, repo: &Path, e: &mut En
     }
     let who = Principal { user: "mf-queue".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.audit(repo, &who, "merge_queue_drop", details);
-    crate::wake::event(&forge.root, "queue_dropped", name, &e.git_ref, &sha, body);
+    // The agent that queued it and its owner, not the token's user (mf-wbi.1).
+    crate::wake::queue_notice(&forge.root, "queue_dropped", name, &e.git_ref, &sha, &e.by, body);
     record_drop_with(forge, name, refs, e, &more);
 }
 
@@ -1201,9 +1202,13 @@ fn failed_run(cand: &str, n: Option<&crate::base::CiNote>) -> (String, serde_jso
 /// Whether a run's every failing job failed on mf's own setup, not on the job (mf-cgr): a candidate
 /// whose run failed only that way says nothing about the candidate, so the queue tests it again
 /// rather than dropping it.
+///
+/// Infrastructure is wider than mf's setup (mf-wbi.1): a job that errored rather than failed (its
+/// box couldn't start or get room, "gateway spawn: not started", a runner that died) says nothing
+/// about the candidate either. Only a job that ran and failed is the candidate's.
 fn mf_setup_only(n: &crate::base::CiNote) -> bool {
     let bad: Vec<&crate::base::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
-    !bad.is_empty() && bad.iter().all(|j| j.mf_setup == Some(true))
+    !bad.is_empty() && bad.iter().all(|j| j.mf_setup == Some(true) || j.status == "error")
 }
 
 /// Queues a run of `e`'s candidate for CI, once: a candidate already in the spool isn't spooled
@@ -1331,6 +1336,12 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
                 e.retests = 1;
                 e.why = format!("{why}; that is mf's own setup, so its candidate is tested again once");
                 spool_candidate(forge, e)?;
+                // Said once to the queuer and the owner: it is requeued by itself, nothing to do yet.
+                let sha = e.head.clone().or(e.sha.clone()).unwrap_or_default();
+                let mut body = more.clone();
+                body["why"] = serde_json::json!(e.why);
+                body["requeued"] = serde_json::json!(true);
+                crate::wake::queue_notice(&forge.root, "queue_requeued", name, &e.git_ref, &sha, &e.by, body);
                 retesting = Some(*i);
             } else if mf_only {
                 // Its retest hasn't run yet (its row is still in the spool, or a worker has it):
@@ -2546,6 +2557,77 @@ mod tests {
         assert_eq!(e.state, "dropped", "a second one drops it: {e:?}");
         assert!(e.why.contains("run 2") && e.why.contains("mf's own setup again after a retest"), "{}", e.why);
         assert_eq!(f.spooled(&head), 0, "no third test");
+    }
+
+    /// The fixture with a gateway, and "alex" (who queues in these tests) and "dev1" (the author)
+    /// linked as wicket identities. dev1 asked for review of `branch`.
+    fn notice_fixture(branch: &str) -> (crate::testfx::Fx, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let f = fx();
+        let (url, got) = stuck_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, &f.owner.actor(), crate::wake::WICKET, "spiffe://t/z/wicket-review/a/reviewer").unwrap();
+        crate::store::identity_set(&c, "dev1", crate::wake::WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        // Someone else pushed it last: the owner is who asked for review, not the last pusher.
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "someone-else").unwrap();
+        crate::store::identity_set(&c, "someone-else", crate::wake::WICKET, "spiffe://t/z/x/a/someone-else").unwrap();
+        (f, got)
+    }
+
+    fn dev1() -> Principal {
+        Principal { user: "alex".into(), role: Role::Agent, agent: Some("dev1".into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    }
+
+    #[test]
+    fn a_conflict_drop_tells_the_queuer_and_the_branchs_owner_through_wicket() {
+        // mf-wbi.1: five approved branches sat dropped and no developer heard: the notice went to the
+        // token's user. It goes to the agent that queued the branch and the one that asked for review.
+        let (f, got) = notice_fixture("agent/mf-9-c");
+        f.commit_file("agent/mf-9-c", Some("main"), "c.txt", "mine");
+        f.forge.request_review(&dev1(), "r", "agent/mf-9-c", None, None).unwrap();
+        f.commit_file("main", Some("main"), "c.txt", "main's");
+        f.queue("agent/mf-9-c");
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+        }
+        let e = f.entry("agent/mf-9-c");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("conflicts with main"), "{}", e.why);
+        stuck_messages(&got, 2);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut to: Vec<(String, String)> = got.lock().unwrap().iter().map(|m| (m["to"].as_str().unwrap().to_string(), m["body"]["you"].as_str().unwrap_or("").to_string())).collect();
+        to.sort();
+        assert_eq!(to, vec![("spiffe://t/z/wicket-dev/a/dev1".to_string(), "owner".to_string()), ("spiffe://t/z/wicket-review/a/reviewer".to_string(), "queuer".to_string())], "{:?}", got.lock().unwrap());
+        let b = &got.lock().unwrap()[0]["body"];
+        assert_eq!(b["kind"], "queue_dropped");
+        assert_eq!(b["owner"], "dev1");
+        assert_eq!(b["queued_by"], f.owner.actor());
+        assert!(b["why"].as_str().unwrap().contains("conflicts with main"), "{b}");
+        assert_eq!(b["told"].as_array().unwrap().len(), 2, "it says who it went to: {b}");
+    }
+
+    #[test]
+    fn an_infrastructure_drop_is_requeued_once_and_says_so_and_only_a_second_goes_to_the_people() {
+        // mf-wbi.1: a job that errored (its box didn't start) is no verdict on the candidate.
+        let (f, got) = notice_fixture("agent/mf-8-i");
+        let head = f.commit("agent/mf-8-i", Some("main"), "i");
+        f.forge.request_review(&dev1(), "r", "agent/mf-8-i", None, None).unwrap();
+        f.queue("agent/mf-8-i");
+        step(&f.forge).unwrap();
+        worker_takes_the_row(&f);
+        failed_note(&f, &head, 1, "2999-01-01T00:00:00Z", serde_json::json!([job("error", "gateway spawn: not started", false)]));
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/mf-8-i");
+        assert_eq!((e.state.as_str(), e.retests), ("rebased", 1), "requeued, not dropped: {e:?}");
+        assert_eq!(f.spooled(&head), 1, "its candidate runs again");
+        let seen = stuck_messages(&got, 2);
+        assert!(seen.iter().all(|m| m["body"]["kind"] == "queue_requeued" && m["body"]["requeued"] == true && m["body"]["why"].as_str().unwrap().contains("tested again once")), "{seen:?}");
+        worker_takes_the_row(&f);
+        failed_note(&f, &head, 2, "2999-01-02T00:00:00Z", serde_json::json!([job("error", "gateway spawn: not started", false)]));
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/mf-8-i").state, "dropped", "a second infra failure drops it");
+        let seen = stuck_messages(&got, 4);
+        assert_eq!(seen.iter().filter(|m| m["body"]["kind"] == "queue_dropped").count(), 2, "the drop tells the queuer and the owner: {seen:?}");
     }
 
     #[test]

@@ -178,7 +178,11 @@ branch, saying why; a failure counts against a branch only when everything ahead
 (otherwise the failure may be the one ahead's, which is dropped first), and the candidates
 behind a dropped branch are rebuilt without it. A run that failed only on mf's own setup (never on
 any job of the branch: its jobs' results say so) is no verdict on the branch: the queue tests the
-candidate once more before dropping it (mf-cgr). A push to a queued branch rebuilds its candidate.
+candidate once more before dropping it (mf-cgr); so is a job that errored rather than failed (its
+box couldn't start or get room), and the retest sends a `queue_requeued` notice saying so (mf-wbi.1).
+A drop sends `queue_dropped` through wicket to the agent that queued the branch and to its owner
+(the agent in its latest review request, else the issue's assignee in Beads, else its last pusher),
+not to the token's user; the message says who both are and which the receiver is. A push to a queued branch rebuilds its candidate.
 When a repo's queue drops three candidates in a row on the same failure line (no merge between,
 with runs, shas, times and ids in paths ignored), the cause is more likely mf's or main's than
 each candidate's own: mf tells the repo's `main_watchers` (kind `queue_stuck`) and the owner
