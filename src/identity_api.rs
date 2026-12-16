@@ -5,7 +5,7 @@
 //! whom mf tells of a branch. Any token may list them.
 
 use crate::config::{Principal, Role, Root};
-use crate::forge::Error;
+use crate::base::Error;
 use serde_json::{Value, json};
 
 fn may_link(p: &Principal) -> Result<(), Error> {

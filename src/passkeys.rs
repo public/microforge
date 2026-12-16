@@ -14,8 +14,8 @@
 //! approval a passkey of the person it names. `[web]` in mf.toml says the origin and RP ID; without
 //! it there are no passkeys.
 
-use crate::config::Principal;
-use crate::forge::{Error, Forge};
+use crate::config::{Principal, Root};
+use crate::base::Error;
 use crate::webauthn::{Credential, RelyingParty, b64u, decision_challenge, unb64u};
 use serde_json::{Value, json};
 
@@ -65,12 +65,12 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn db(forge: &Forge) -> Result<rusqlite::Connection, Error> {
-    crate::store::open(&forge.root.dir).map_err(Error::Internal)
+fn db(root: &Root) -> Result<rusqlite::Connection, Error> {
+    crate::store::open(&root.dir).map_err(Error::Internal)
 }
 
-fn web(forge: &Forge) -> Result<WebConfig, Error> {
-    WebConfig::load(&forge.root).map_err(Error::Internal)?.ok_or_else(|| Error::NotFound("no passkeys here: mf.toml has no [web]".into()))
+fn web(root: &Root) -> Result<WebConfig, Error> {
+    WebConfig::load(root).map_err(Error::Internal)?.ok_or_else(|| Error::NotFound("no passkeys here: mf.toml has no [web]".into()))
 }
 
 fn random_hex(n: usize) -> String {
@@ -113,13 +113,13 @@ fn principal_may(p: &Principal) -> Result<(), Error> {
 }
 
 /// `POST /api/passkeys/enrol`: a one-time code (10 minutes) for the token's person to enrol a passkey.
-pub fn enrol_code(forge: &Forge, p: &Principal) -> Result<Value, Error> {
+pub fn enrol_code(root: &Root, p: &Principal) -> Result<Value, Error> {
     principal_may(p)?;
-    let w = web(forge)?;
+    let w = web(root)?;
     let code = random_hex(24);
     let challenge: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
     let expires = now() + CODE_TTL;
-    db(forge)?
+    db(root)?
         .execute("INSERT INTO passkey_codes (code, user, challenge, expires) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![code, p.user, challenge, expires])
         .map_err(|e| Error::Internal(e.into()))?;
     Ok(json!({ "user": p.user, "url": format!("{}/ui/enrol?code={code}", w.origin), "expires": chrono::DateTime::from_timestamp(expires, 0).map(|t| t.to_rfc3339()) }))
@@ -138,10 +138,10 @@ fn live_code(c: &rusqlite::Connection, code: &str) -> Result<(String, Vec<u8>), 
 }
 
 /// `POST /api/passkeys/enrol/options` (public, with the code): what the browser's create() needs.
-pub fn enrol_options(forge: &Forge, body: &Value) -> Result<Value, Error> {
-    let w = web(forge)?;
+pub fn enrol_options(root: &Root, body: &Value) -> Result<Value, Error> {
+    let w = web(root)?;
     let code = body.get("code").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("code".into()))?;
-    let c = db(forge)?;
+    let c = db(root)?;
     let (user, challenge) = live_code(&c, code)?;
     let exclude: Vec<Value> = credentials(&c, &user)?.iter().map(|(k, _)| json!({ "type": "public-key", "id": b64u(&k.id) })).collect();
     Ok(json!({
@@ -156,11 +156,11 @@ pub fn enrol_options(forge: &Forge, body: &Value) -> Result<Value, Error> {
 }
 
 /// `POST /api/passkeys/enrol/finish` (public, with the code): the browser's create() answer.
-pub fn enrol_finish(forge: &Forge, body: &Value) -> Result<Value, Error> {
-    let w = web(forge)?;
+pub fn enrol_finish(root: &Root, body: &Value) -> Result<Value, Error> {
+    let w = web(root)?;
     let s = |k: &str| body.get(k).and_then(Value::as_str).ok_or_else(|| Error::BadRequest(format!("{k} is required")));
     let code = s("code")?;
-    let c = db(forge)?;
+    let c = db(root)?;
     let (user, challenge) = live_code(&c, code)?;
     let cdj = unb64u(s("clientDataJSON")?).map_err(|e| Error::BadRequest(e.to_string()))?;
     let att = unb64u(s("attestationObject")?).map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -174,17 +174,17 @@ pub fn enrol_finish(forge: &Forge, body: &Value) -> Result<Value, Error> {
     }
     tx.execute(
         "INSERT INTO passkeys (id, user, x, y, sign_count, name, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        rusqlite::params![id, user, cred.x.to_vec(), cred.y.to_vec(), cred.sign_count as i64, name, crate::forge::now()],
+        rusqlite::params![id, user, cred.x.to_vec(), cred.y.to_vec(), cred.sign_count as i64, name, crate::base::now()],
     )
     .map_err(|e| Error::BadRequest(format!("storing the passkey: {e}")))?;
     tx.commit().map_err(|e| Error::Internal(e.into()))?;
-    crate::audit::append_file(&forge.root.audit_path(), &user, "passkey_add", json!({ "user": user, "id": id, "name": name }))?;
+    crate::audit::append_file(&root.audit_path(), &user, "passkey_add", json!({ "user": user, "id": id, "name": name }))?;
     Ok(json!({ "user": user, "id": id, "name": name }))
 }
 
 /// `GET /api/passkeys`: the token's person's passkeys.
-pub fn list(forge: &Forge, p: &Principal) -> Result<Value, Error> {
-    let c = db(forge)?;
+pub fn list(root: &Root, p: &Principal) -> Result<Value, Error> {
+    let c = db(root)?;
     let mut st = c.prepare("SELECT id, name, created FROM passkeys WHERE user = ?1 ORDER BY created").map_err(|e| Error::Internal(e.into()))?;
     let rows: Vec<Value> = st
         .query_map([&p.user], |r| Ok(json!({ "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "created": r.get::<_, String>(2)? })))
@@ -195,23 +195,23 @@ pub fn list(forge: &Forge, p: &Principal) -> Result<Value, Error> {
 }
 
 /// `DELETE /api/passkeys/<id>`: one of the token's person's passkeys.
-pub fn revoke(forge: &Forge, p: &Principal, id: &str) -> Result<Value, Error> {
+pub fn revoke(root: &Root, p: &Principal, id: &str) -> Result<Value, Error> {
     principal_may(p)?;
-    let n = db(forge)?.execute("DELETE FROM passkeys WHERE id = ?1 AND user = ?2", rusqlite::params![id, p.user]).map_err(|e| Error::Internal(e.into()))?;
+    let n = db(root)?.execute("DELETE FROM passkeys WHERE id = ?1 AND user = ?2", rusqlite::params![id, p.user]).map_err(|e| Error::Internal(e.into()))?;
     if n == 0 {
         return Err(Error::NotFound(format!("{} has no passkey {id}", p.user)));
     }
-    crate::audit::append_file(&forge.root.audit_path(), &p.actor(), "passkey_revoke", json!({ "user": p.user, "id": id }))?;
+    crate::audit::append_file(&root.audit_path(), &p.actor(), "passkey_revoke", json!({ "user": p.user, "id": id }))?;
     Ok(json!({ "revoked": id }))
 }
 
 /// Ask `user` (the token's person) to approve `action` with a passkey: the approval's id and page.
-pub fn ask(forge: &Forge, user: &str, asked_by: &str, action: &str) -> Result<Value, Error> {
-    let w = web(forge)?;
+pub fn ask(root: &Root, user: &str, asked_by: &str, action: &str) -> Result<Value, Error> {
+    let w = web(root)?;
     if action.trim().is_empty() || action.len() > 2000 {
         return Err(Error::BadRequest("action: what is to be approved, at most 2000 characters".into()));
     }
-    let c = db(forge)?;
+    let c = db(root)?;
     if credentials(&c, user)?.is_empty() {
         return Err(Error::Refused(json!({ "error": format!("{user} has no passkey to approve with: enrol one first (mf passkey enrol)") })));
     }
@@ -229,8 +229,8 @@ pub fn ask(forge: &Forge, user: &str, asked_by: &str, action: &str) -> Result<Va
 /// For mf's own checks (mf-spl.1): `user`'s approval of exactly `action`. Ok(id) if they gave
 /// it; otherwise Err with the approval they're asked for, the waiting one if there is one, else
 /// a new one.
-pub fn approval_for(forge: &Forge, user: &str, asked_by: &str, action: &str) -> Result<Result<String, Value>, Error> {
-    let c = db(forge)?;
+pub fn approval_for(root: &Root, user: &str, asked_by: &str, action: &str) -> Result<Result<String, Value>, Error> {
+    let c = db(root)?;
     let rows: Vec<(String, String, i64)> = {
         let mut st = c.prepare("SELECT id, state, expires FROM approvals WHERE user = ?1 AND action = ?2 ORDER BY created DESC").map_err(|e| Error::Internal(e.into()))?;
         st.query_map(rusqlite::params![user, action], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| Error::Internal(e.into()))?.filter_map(|r| r.ok()).collect()
@@ -239,16 +239,16 @@ pub fn approval_for(forge: &Forge, user: &str, asked_by: &str, action: &str) -> 
         return Ok(Ok(id.clone()));
     }
     if let Some((id, _, _)) = rows.iter().find(|(_, s, e)| s == "waiting" && *e > now()) {
-        let w = web(forge)?;
+        let w = web(root)?;
         return Ok(Err(json!({ "id": id, "user": user, "action": action, "url": format!("{}/ui/approve/{id}", w.origin), "state": "waiting" })));
     }
-    ask(forge, user, asked_by, action).map(Err)
+    ask(root, user, asked_by, action).map(Err)
 }
 
 /// The person's approved actions that start with `prefix`, newest first (mf-1ta: an approved merge
 /// of an earlier commit of the same branch).
-pub fn approved_starting(forge: &Forge, user: &str, prefix: &str) -> Result<Vec<(String, String)>, Error> {
-    let c = db(forge)?;
+pub fn approved_starting(root: &Root, user: &str, prefix: &str) -> Result<Vec<(String, String)>, Error> {
+    let c = db(root)?;
     let mut st = c
         .prepare("SELECT id, action FROM approvals WHERE user = ?1 AND state = 'approved' AND substr(action, 1, length(?2)) = ?2 ORDER BY created DESC")
         .map_err(|e| Error::Internal(e.into()))?;
@@ -257,8 +257,8 @@ pub fn approved_starting(forge: &Forge, user: &str, prefix: &str) -> Result<Vec<
 }
 
 /// The approvals waiting for `user`'s passkey, newest first (mf-ys9.2's dashboard).
-pub fn waiting_for(forge: &Forge, user: &str) -> Result<Vec<Value>, Error> {
-    let c = db(forge)?;
+pub fn waiting_for(root: &Root, user: &str) -> Result<Vec<Value>, Error> {
+    let c = db(root)?;
     let mut st = c.prepare("SELECT id, action, asked_by, created FROM approvals WHERE user = ?1 AND state = 'waiting' AND expires > ?2 ORDER BY created DESC").map_err(|e| Error::Internal(e.into()))?;
     let rows: Vec<(String, String, String, i64)> = st
         .query_map(rusqlite::params![user, now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
@@ -269,10 +269,10 @@ pub fn waiting_for(forge: &Forge, user: &str) -> Result<Vec<Value>, Error> {
 }
 
 /// `POST /api/approvals {action}`: an approval the token's person is asked for.
-pub fn ask_api(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error> {
+pub fn ask_api(root: &Root, p: &Principal, body: &Value) -> Result<Value, Error> {
     principal_may(p)?;
     let action = body.get("action").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("action: what is to be approved".into()))?;
-    ask(forge, &p.user, &p.actor(), action)
+    ask(root, &p.user, &p.actor(), action)
 }
 
 struct Approval {
@@ -291,8 +291,8 @@ fn approval(c: &rusqlite::Connection, id: &str) -> Result<Approval, Error> {
 }
 
 /// `GET /api/approvals/<id>`: its state (the token's person's own approvals only).
-pub fn status(forge: &Forge, p: &Principal, id: &str) -> Result<Value, Error> {
-    let c = db(forge)?;
+pub fn status(root: &Root, p: &Principal, id: &str) -> Result<Value, Error> {
+    let c = db(root)?;
     let a = approval(&c, id)?;
     if a.user != p.user {
         return Err(Error::NotFound(format!("no approval {id}")));
@@ -303,15 +303,15 @@ pub fn status(forge: &Forge, p: &Principal, id: &str) -> Result<Value, Error> {
 
 /// Whether approval `id` was given by `user` for exactly `action` (for mf's own checks).
 #[allow(dead_code)]
-pub fn approved(forge: &Forge, id: &str, user: &str, action: &str) -> Result<bool, Error> {
-    let a = approval(&db(forge)?, id)?;
+pub fn approved(root: &Root, id: &str, user: &str, action: &str) -> Result<bool, Error> {
+    let a = approval(&db(root)?, id)?;
     Ok(a.state == "approved" && a.user == user && a.action == action)
 }
 
 /// `GET /api/approvals/<id>/options` (public): what the browser's get() needs, and the action.
-pub fn approve_options(forge: &Forge, id: &str) -> Result<Value, Error> {
-    let w = web(forge)?;
-    let c = db(forge)?;
+pub fn approve_options(root: &Root, id: &str) -> Result<Value, Error> {
+    let w = web(root)?;
+    let c = db(root)?;
     let a = approval(&c, id)?;
     if a.state != "waiting" || a.expires <= now() {
         return Err(Error::Refused(json!({ "error": format!("this approval is {}", if a.state == "waiting" { "expired" } else { a.state.as_str() }) })));
@@ -329,10 +329,10 @@ pub fn approve_options(forge: &Forge, id: &str) -> Result<Value, Error> {
 }
 
 /// `POST /api/approvals/<id>/finish` (public): the browser's get() answer; approves if it checks out.
-pub fn approve_finish(forge: &Forge, id: &str, body: &Value) -> Result<Value, Error> {
-    let w = web(forge)?;
+pub fn approve_finish(root: &Root, id: &str, body: &Value) -> Result<Value, Error> {
+    let w = web(root)?;
     let s = |k: &str| body.get(k).and_then(Value::as_str).ok_or_else(|| Error::BadRequest(format!("{k} is required")));
-    let c = db(forge)?;
+    let c = db(root)?;
     let a = approval(&c, id)?;
     if a.state != "waiting" || a.expires <= now() {
         return Err(Error::Refused(json!({ "error": "this approval isn't waiting" })));
@@ -361,26 +361,26 @@ pub fn approve_finish(forge: &Forge, id: &str, body: &Value) -> Result<Value, Er
     }
     tx.execute("UPDATE passkeys SET sign_count = ?1 WHERE id = ?2", rusqlite::params![count as i64, cred_id]).map_err(|e| Error::Internal(e.into()))?;
     tx.commit().map_err(|e| Error::Internal(e.into()))?;
-    crate::audit::append_file(&forge.root.audit_path(), &a.user, "approval", json!({ "id": id, "user": a.user, "action": a.action, "passkey": cred_id }))?;
+    crate::audit::append_file(&root.audit_path(), &a.user, "approval", json!({ "id": id, "user": a.user, "action": a.action, "passkey": cred_id }))?;
     Ok(json!({ "id": id, "state": "approved", "action": a.action }))
 }
 
 /// The role a person signs in with: the highest of their own (not an agent's) live tokens. None if
 /// they have none, which keeps a person whose tokens were all revoked from signing in.
-fn person_role(forge: &Forge, user: &str) -> Result<Option<crate::config::Role>, Error> {
+fn person_role(root: &Root, user: &str) -> Result<Option<crate::config::Role>, Error> {
     use crate::config::Role;
-    let users = forge.root.users().map_err(Error::Internal)?;
+    let users = root.users().map_err(Error::Internal)?;
     let t = chrono::Utc::now();
     let roles: Vec<Role> = users.tokens.iter().filter(|e| e.user == user && e.agent.is_none() && !e.expired_at(t)).map(|e| if e.read_only { Role::Reader } else { e.role }).collect();
     Ok([Role::Owner, Role::Agent, Role::Reader].into_iter().find(|r| roles.contains(r)))
 }
 
 /// `POST /api/signin/options` (public): a challenge to sign in with any enrolled passkey.
-pub fn signin_options(forge: &Forge) -> Result<Value, Error> {
-    let w = web(forge)?;
+pub fn signin_options(root: &Root) -> Result<Value, Error> {
+    let w = web(root)?;
     let id = random_hex(16);
     let challenge: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
-    let c = db(forge)?;
+    let c = db(root)?;
     c.execute("DELETE FROM signin_challenges WHERE expires < ?1", [now()]).map_err(|e| Error::Internal(e.into()))?;
     c.execute("INSERT INTO signin_challenges (id, challenge, expires) VALUES (?1, ?2, ?3)", rusqlite::params![id, challenge, now() + SIGNIN_TTL])
         .map_err(|e| Error::Internal(e.into()))?;
@@ -389,10 +389,10 @@ pub fn signin_options(forge: &Forge) -> Result<Value, Error> {
 
 /// `POST /api/signin/finish` (public): the browser's get() answer. If it checks out, a new
 /// session: what it says, and the cookie's secret (kept only hashed).
-pub fn signin_finish(forge: &Forge, body: &Value) -> Result<(Value, String), Error> {
-    let w = web(forge)?;
+pub fn signin_finish(root: &Root, body: &Value) -> Result<(Value, String), Error> {
+    let w = web(root)?;
     let s = |k: &str| body.get(k).and_then(Value::as_str).ok_or_else(|| Error::BadRequest(format!("{k} is required")));
-    let c = db(forge)?;
+    let c = db(root)?;
     let (ch_id, cred_id) = (s("challenge_id")?, s("id")?);
     let row: Option<(Vec<u8>, i64, i64)> = c
         .query_row("SELECT challenge, expires, used FROM signin_challenges WHERE id = ?1", [ch_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -408,7 +408,7 @@ pub fn signin_finish(forge: &Forge, body: &Value) -> Result<(Value, String), Err
     let b = |k: &str| -> Result<Vec<u8>, Error> { unb64u(s(k)?).map_err(|e| Error::BadRequest(e.to_string())) };
     let (cdj, ad, sig) = (b("clientDataJSON")?, b("authenticatorData")?, b("signature")?);
     let count = w.rp().verify_assertion(&challenge, &cred, &cdj, &ad, &sig).map_err(|e| Error::Forbidden(format!("the sign-in didn't check out: {e}")))?;
-    if person_role(forge, &user)?.is_none() {
+    if person_role(root, &user)?.is_none() {
         return Err(Error::Forbidden(format!("{user} has no live token of their own, so can't sign in")));
     }
     let secret = random_hex(32);
@@ -425,7 +425,7 @@ pub fn signin_finish(forge: &Forge, body: &Value) -> Result<(Value, String), Err
     )
     .map_err(|e| Error::Internal(e.into()))?;
     tx.commit().map_err(|e| Error::Internal(e.into()))?;
-    crate::audit::append_file(&forge.root.audit_path(), &user, "signin", json!({ "user": user, "passkey": cred_id }))?;
+    crate::audit::append_file(&root.audit_path(), &user, "signin", json!({ "user": user, "passkey": cred_id }))?;
     let expires = chrono::DateTime::from_timestamp(t + SESSION_TTL, 0).map(|x| x.to_rfc3339());
     Ok((json!({ "user": user, "expires": expires }), secret))
 }
@@ -433,8 +433,8 @@ pub fn signin_finish(forge: &Forge, body: &Value) -> Result<(Value, String), Err
 /// The principal a session cookie's secret signs in as: the person, read-only, for every repo.
 /// Reads only, so nothing a page does with it changes anything; changes (approve, merge, tokens)
 /// take a fresh passkey approval of their own.
-pub fn session_principal(forge: &Forge, secret: &str) -> Option<Principal> {
-    let c = db(forge).ok()?;
+pub fn session_principal(root: &Root, secret: &str) -> Option<Principal> {
+    let c = db(root).ok()?;
     let (user, expires): (String, i64) = c
         .query_row("SELECT user, expires FROM sessions WHERE sha256 = ?1", [crate::config::hash_token(secret)], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok()?;
@@ -442,14 +442,14 @@ pub fn session_principal(forge: &Forge, secret: &str) -> Option<Principal> {
         return None;
     }
     // Checked each time: revoking a person's tokens ends their sessions too.
-    let role = person_role(forge, &user).ok()??;
+    let role = person_role(root, &user).ok()??;
     Some(Principal { user, role, agent: None, repos: None, expires: chrono::DateTime::from_timestamp(expires, 0).map(|x| x.to_rfc3339()), read_only: true, push: None, no_merge: false })
 }
 
 /// `POST /api/signout` (public): ends the cookie's session, if any.
-pub fn signout(forge: &Forge, secret: Option<&str>) -> Result<Value, Error> {
+pub fn signout(root: &Root, secret: Option<&str>) -> Result<Value, Error> {
     if let Some(s) = secret {
-        db(forge)?.execute("DELETE FROM sessions WHERE sha256 = ?1", [crate::config::hash_token(s)]).map_err(|e| Error::Internal(e.into()))?;
+        db(root)?.execute("DELETE FROM sessions WHERE sha256 = ?1", [crate::config::hash_token(s)]).map_err(|e| Error::Internal(e.into()))?;
     }
     Ok(json!({ "signed_out": true }))
 }

@@ -3,7 +3,8 @@
 //! token: as the HTTP Basic password for git, or `Authorization: Bearer`.
 
 use crate::config::Principal;
-use crate::forge::{Error, Forge};
+use crate::base::Error;
+use crate::forge::Forge;
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -184,7 +185,7 @@ fn handle(forge: &Forge, mut req: Request) {
     let session = (token_from(&req).is_none() && session_may_read(&path, req.method()))
         .then(|| cookie_from(&req, crate::passkeys::SESSION_COOKIE))
         .flatten()
-        .and_then(|s| crate::passkeys::session_principal(forge, &s));
+        .and_then(|s| crate::passkeys::session_principal(&forge.root, &s));
     let via_session = session.is_some();
     let found = match (session, token_from(&req), forge.root.users()) {
         (Some(p), _, _) => crate::config::Lookup::Valid(p),
@@ -404,15 +405,15 @@ fn public_passkey_route(forge: &Forge, req: &mut Request, path: &str) -> Option<
             )),
             None => Ok(text_resp(404, "not found\n".into())),
         },
-        (Method::Post, ["api", "signin", "options"]) => crate::passkeys::signin_options(forge).map(|v| json_resp(200, &v)),
-        (Method::Post, ["api", "signin", "finish"]) => crate::passkeys::signin_finish(forge, &read_body(req))
+        (Method::Post, ["api", "signin", "options"]) => crate::passkeys::signin_options(&forge.root).map(|v| json_resp(200, &v)),
+        (Method::Post, ["api", "signin", "finish"]) => crate::passkeys::signin_finish(&forge.root, &read_body(req))
             .map(|(v, secret)| json_resp(200, &v).with_header("Set-Cookie", &session_cookie(&secret, crate::passkeys::SESSION_TTL))),
-        (Method::Post, ["api", "signout"]) => crate::passkeys::signout(forge, cookie_from(req, crate::passkeys::SESSION_COOKIE).as_deref())
+        (Method::Post, ["api", "signout"]) => crate::passkeys::signout(&forge.root, cookie_from(req, crate::passkeys::SESSION_COOKIE).as_deref())
             .map(|v| json_resp(200, &v).with_header("Set-Cookie", &session_cookie("", 0))),
-        (Method::Post, ["api", "passkeys", "enrol", "options"]) => crate::passkeys::enrol_options(forge, &read_body(req)).map(|v| json_resp(200, &v)),
-        (Method::Post, ["api", "passkeys", "enrol", "finish"]) => crate::passkeys::enrol_finish(forge, &read_body(req)).map(|v| json_resp(201, &v)),
-        (Method::Get, ["api", "approvals", id, "options"]) => crate::passkeys::approve_options(forge, id).map(|v| json_resp(200, &v)),
-        (Method::Post, ["api", "approvals", id, "finish"]) => crate::passkeys::approve_finish(forge, id, &read_body(req)).map(|v| json_resp(200, &v)),
+        (Method::Post, ["api", "passkeys", "enrol", "options"]) => crate::passkeys::enrol_options(&forge.root, &read_body(req)).map(|v| json_resp(200, &v)),
+        (Method::Post, ["api", "passkeys", "enrol", "finish"]) => crate::passkeys::enrol_finish(&forge.root, &read_body(req)).map(|v| json_resp(201, &v)),
+        (Method::Get, ["api", "approvals", id, "options"]) => crate::passkeys::approve_options(&forge.root, id).map(|v| json_resp(200, &v)),
+        (Method::Post, ["api", "approvals", id, "finish"]) => crate::passkeys::approve_finish(&forge.root, id, &read_body(req)).map(|v| json_resp(200, &v)),
         _ => return None,
     };
     Some(r.unwrap_or_else(error_resp))
@@ -499,11 +500,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
         // A deploy says it restarts this run, so its successor isn't reported as a crash (mf-zow).
         (Post, ["api", "serve", "retiring"]) => json_resp(200, &crate::restart::retiring(&forge.root, p, body)?),
-        (Post, ["api", "passkeys", "enrol"]) => json_resp(201, &crate::passkeys::enrol_code(forge, p)?),
-        (Get, ["api", "passkeys"]) => json_resp(200, &crate::passkeys::list(forge, p)?),
-        (Delete, ["api", "passkeys", id]) => json_resp(200, &crate::passkeys::revoke(forge, p, id)?),
-        (Post, ["api", "approvals"]) => json_resp(201, &crate::passkeys::ask_api(forge, p, body)?),
-        (Get, ["api", "approvals", id]) => json_resp(200, &crate::passkeys::status(forge, p, id)?),
+        (Post, ["api", "passkeys", "enrol"]) => json_resp(201, &crate::passkeys::enrol_code(&forge.root, p)?),
+        (Get, ["api", "passkeys"]) => json_resp(200, &crate::passkeys::list(&forge.root, p)?),
+        (Delete, ["api", "passkeys", id]) => json_resp(200, &crate::passkeys::revoke(&forge.root, p, id)?),
+        (Post, ["api", "approvals"]) => json_resp(201, &crate::passkeys::ask_api(&forge.root, p, body)?),
+        (Get, ["api", "approvals", id]) => json_resp(200, &crate::passkeys::status(&forge.root, p, id)?),
         (Post, ["api", "ci", "runner", "claim"]) => json_resp(200, &crate::runner_api::claim(forge, p, body)?),
         (Post, ["api", "ci", "runner", "jobs", id, "beat"]) => json_resp(200, &crate::runner_api::beat(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?)?),
         (Post, ["api", "ci", "runner", "jobs", id, "done"]) => json_resp(200, &crate::runner_api::done(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?, body)?),
@@ -563,7 +564,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         // The repo's session rules, from main only (mf-tj0.2): null without .mf/prime.md.
         (Get, ["api", "repos", r, "prime"]) => {
             let repo = forge.repo(r)?;
-            let text = crate::git::read_blob(&repo, &format!("{}:{}", crate::forge::MAIN, crate::client::PRIME_PATH))?;
+            let text = crate::git::read_blob(&repo, &format!("{}:{}", crate::base::MAIN, crate::client::PRIME_PATH))?;
             json_resp(200, &json!({ "repo": r, "path": crate::client::PRIME_PATH, "text": text }))
         }
         (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),

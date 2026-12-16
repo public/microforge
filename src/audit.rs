@@ -51,7 +51,7 @@ fn next_line(last: Option<&str>, event: &str, who: Map<String, Value>, details: 
     };
     let mut m = Map::new();
     m.insert("seq".into(), json!(seq));
-    m.insert("at".into(), json!(crate::forge::now()));
+    m.insert("at".into(), json!(crate::base::now()));
     m.insert("event".into(), json!(event));
     m.extend(who);
     if let Value::Object(d) = details {

@@ -16,7 +16,7 @@
 //! token log (`audit.jsonl`), naming the token that made it.
 
 use crate::config::{self, NewToken, Principal, Role, Root};
-use crate::forge::Error;
+use crate::base::Error;
 use serde_json::{Value, json};
 
 fn bad(s: impl Into<String>) -> Error {

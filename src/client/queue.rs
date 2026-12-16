@@ -599,7 +599,7 @@ pub fn heartbeat(issue: &str) {
 /// Renew the lease on the issue a branch works on (`agent/<issue>-…`), if it names one.
 pub fn heartbeat_branch(branch: &str) {
     let full = if branch.starts_with("refs/") { branch.to_string() } else { format!("refs/heads/{branch}") };
-    if let Some(issue) = crate::forge::issue_of(&full) {
+    if let Some(issue) = crate::base::issue_of(&full) {
         heartbeat(&issue);
     }
 }
@@ -703,7 +703,7 @@ pub fn queue_by_issue(v: &Value) -> String {
         }
         let issue = i["issue"].as_str().unwrap_or("").to_string();
         // The server says; an older one doesn't, and the id says the same (mf-7b2.13 is under mf-7b2).
-        let epic = i["epic"].as_str().map(str::to_string).or_else(|| crate::forge::epic_of(&issue)).unwrap_or_else(|| issue.clone());
+        let epic = i["epic"].as_str().map(str::to_string).or_else(|| crate::base::epic_of(&issue)).unwrap_or_else(|| issue.clone());
         tree.entry(repo).or_default().entry(epic).or_default().entry(issue).or_default().push(i);
     }
     let mut out = vec![];

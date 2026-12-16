@@ -149,7 +149,7 @@ pub fn box_started_now() {
         if let Some((repo, run, job)) = c.borrow().clone() {
             let mut v = BOX_STARTED.lock().unwrap();
             if !v.iter().any(|(r, n, j, _)| r == &repo && *n == run && j == &job) {
-                v.push((repo, run, job, crate::forge::now()));
+                v.push((repo, run, job, crate::base::now()));
             }
         }
     });
@@ -1461,7 +1461,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     // The job log says when it began waiting for room, so a long wait reads as one (mf-og6).
     {
         let mut f = log.lock().unwrap();
-        let _ = writeln!(f, "microforge: {kind} box waiting for room since {}", crate::forge::now());
+        let _ = writeln!(f, "microforge: {kind} box waiting for room since {}", crate::base::now());
     }
     let priority = job_priority();
     // The last refusal said, and when: say it again only when it changes or ten minutes pass.
@@ -1593,7 +1593,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
     {
         let mut f = log.lock().unwrap();
         let on = feed.node(secret).map(|n| format!(" on node {n}")).unwrap_or_default();
-        let _ = writeln!(f, "microforge: got room for its {kind} box at {} after waiting {}s: {kind} box {}{on}", crate::forge::now(), room_since.elapsed().as_secs(), run.as_deref().unwrap_or("(no run id in the answer)"));
+        let _ = writeln!(f, "microforge: got room for its {kind} box at {} after waiting {}s: {kind} box {}{on}", crate::base::now(), room_since.elapsed().as_secs(), run.as_deref().unwrap_or("(no run id in the answer)"));
     }
     let start_by = Instant::now() + r.start_timeout;
     let mut ended_at: Option<(Instant, String)> = None;
@@ -1608,7 +1608,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
             started = true;
             {
                 let mut f = log.lock().unwrap();
-                let _ = writeln!(f, "microforge: {kind} box fetched its payload at {}: it runs from here", crate::forge::now());
+                let _ = writeln!(f, "microforge: {kind} box fetched its payload at {}: it runs from here", crate::base::now());
             }
             if child.job_box {
                 box_started_now();
@@ -1723,7 +1723,7 @@ pub fn adopt_child(r: &SpawnRunner, feed: &Feed, b: &crate::store::SpawnBox, roo
     });
     {
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log_path) {
-            let _ = writeln!(f, "microforge: adopted its job's box {} after a restart at {}: it is still running", b.run_id, crate::forge::now());
+            let _ = writeln!(f, "microforge: adopted its job's box {} after a restart at {}: it is still running", b.run_id, crate::base::now());
         }
     }
     let ended = wait_adopted(r, feed, &b.secret, &b.run_id, Duration::from_secs(b.timeout_s.max(0) as u64));

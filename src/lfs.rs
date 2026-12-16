@@ -18,7 +18,8 @@
 //! repos, and a repo serves only the oids recorded for it.
 
 use crate::config::Principal;
-use crate::forge::{Error, Forge};
+use crate::base::Error;
+use crate::forge::Forge;
 use crate::s3::{Client, S3Config};
 use anyhow::Context;
 use base64::Engine;
@@ -430,7 +431,7 @@ impl Lfs {
                 // judged it unreferenced finds its record changed and leaves it (mf-1l2.6).
                 if self.held(repo, oid)?.is_some() {
                     let c = crate::store::open(&self.root).map_err(Error::Internal)?;
-                    crate::store::lfs_touch(&c, oid, &crate::forge::now()).map_err(Error::Internal)?;
+                    crate::store::lfs_touch(&c, oid, &crate::base::now()).map_err(Error::Internal)?;
                     out.push(json!({ "oid": oid, "size": size }));
                     continue;
                 }
@@ -534,7 +535,7 @@ impl Lfs {
             let c = crate::store::open(&self.root)?;
             if crate::store::lfs_held(&c, repo, oid)?.is_some() {
                 // Held already: uploaded again because a push is coming, so it is seen now.
-                crate::store::lfs_touch(&c, oid, &crate::forge::now())?;
+                crate::store::lfs_touch(&c, oid, &crate::base::now())?;
                 times.record_ms += millis(started.elapsed());
                 return Ok(());
             }
@@ -543,7 +544,7 @@ impl Lfs {
                 self.put_object(oid, got, tmp.path(), &mut times)?;
             }
             let started = std::time::Instant::now();
-            crate::store::lfs_record(&c, repo, oid, got, &crate::forge::now())?;
+            crate::store::lfs_record(&c, repo, oid, got, &crate::base::now())?;
             times.record_ms += millis(started.elapsed());
             Ok(())
         })
@@ -1284,7 +1285,7 @@ pub fn record_imported(forge: &Forge, name: &str, imported: &Imported) -> anyhow
     let Some(lfs) = Lfs::for_forge(forge).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
         anyhow::bail!("LFS is not enabled here any more ([lfs] in mf.toml): {name}'s LFS objects are in no store");
     };
-    let now = crate::forge::now();
+    let now = crate::base::now();
     crate::store::with_file_lock(&lfs.gc_lock(), || -> anyhow::Result<()> {
         let c = crate::store::open(&lfs.root)?;
         for (oid, size) in &imported.fetched {

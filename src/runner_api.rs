@@ -10,7 +10,8 @@
 //!   POST /api/ci/runner/jobs/<id>/done    {"exit", "timed_out"}
 
 use crate::config::Principal;
-use crate::forge::{Error, Forge};
+use crate::base::Error;
+use crate::forge::Forge;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;

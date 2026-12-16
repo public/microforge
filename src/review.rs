@@ -17,7 +17,8 @@
 //! refs, falling back to the notes in a repo not yet migrated; the notes stop being written once
 //! this has run for a while.
 
-use crate::forge::{Forge, MAIN, Review};
+use crate::base::{MAIN, Review};
+use crate::forge::Forge;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -301,7 +302,7 @@ pub struct Who<'a> {
 pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result<Thread> {
     let all = list(repo)?;
     let open = all.iter().rev().find(|(_, _, d)| d.closed.is_none() && d.branch.as_deref() == Some(branch)).cloned();
-    let at = crate::forge::now();
+    let at = crate::base::now();
     let (n, prev, doc) = match open {
         Some((n, sha, d)) => (n, Some(sha), d),
         None => (all.last().map_or(1, |(n, ..)| n + 1), None, Doc { branch: Some(branch.into()), commit: None, opened: at.clone(), closed: None, verdicts: vec![], threads_open: 0 }),
@@ -544,7 +545,7 @@ pub fn close(repo: &Path, branch: &str, landed: &str, actor: &str) -> Result<()>
     }
     let Some((n, prev, mut doc)) = list(repo)?.into_iter().rev().find(|(_, _, d)| d.closed.is_none() && d.branch.as_deref() == Some(branch)) else { return Ok(()) };
     doc.closed = Some(landed.into());
-    let at = crate::forge::now();
+    let at = crate::base::now();
     let new = commit(repo, Some(&prev), Some(landed), &doc, &format!("merged {}\n\n{{\"merged\":\"{landed}\"}}", &landed[..12.min(landed.len())]), actor, &at)?;
     crate::git::update_ref(repo, &format!("{REVIEWS}{n}"), &new, &prev, "mf review: merged")?;
     Ok(())
@@ -554,7 +555,7 @@ pub fn close(repo: &Path, branch: &str, landed: &str, actor: &str) -> Result<()>
 /// request needs green CI on the commit), or, where main's run has since replaced that note, the
 /// audit log's review event for the commit.
 fn branch_of(repo: &Path, sha: &str, audit: &std::collections::HashMap<String, String>) -> Option<String> {
-    let ci = crate::git::note_show(repo, crate::forge::CI_NOTES, sha).ok().flatten();
+    let ci = crate::git::note_show(repo, crate::base::CI_NOTES, sha).ok().flatten();
     let from_ci = ci.and_then(|n| serde_json::from_str::<serde_json::Value>(&n).ok()).and_then(|v| v["ref"].as_str().map(str::to_string)).filter(|r| r.starts_with("refs/heads/") && r != MAIN);
     from_ci.or_else(|| audit.get(sha).cloned())
 }
@@ -568,7 +569,7 @@ pub fn migrate(repo: &Path) -> Result<usize> {
         return Ok(0);
     }
     let mut c = git(repo);
-    c.args(["notes", &format!("--ref={}", crate::forge::REVIEW_NOTES), "list"]);
+    c.args(["notes", &format!("--ref={}", crate::base::REVIEW_NOTES), "list"]);
     let noted: Vec<String> = run(c).unwrap_or_default().lines().filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)).collect();
     // The audit log's review events: commit -> branch.
     let mut audit = std::collections::HashMap::new();
@@ -585,7 +586,7 @@ pub fn migrate(repo: &Path) -> Result<usize> {
     // Group each commit's verdicts by branch, keeping each note's own order.
     let mut groups: Vec<(Option<String>, Option<String>, Vec<Review>)> = vec![];
     for sha in &noted {
-        let Some(body) = crate::git::note_show(repo, crate::forge::REVIEW_NOTES, sha)? else { continue };
+        let Some(body) = crate::git::note_show(repo, crate::base::REVIEW_NOTES, sha)? else { continue };
         let rs: Vec<Review> = serde_json::from_str(&body).with_context(|| format!("review note on {sha}"))?;
         match branch_of(repo, sha, &audit) {
             Some(b) => match groups.iter_mut().find(|(gb, ..)| gb.as_deref() == Some(b.as_str())) {
@@ -630,7 +631,7 @@ pub fn migrate(repo: &Path) -> Result<usize> {
     let mut c = git(repo);
     c.arg("mktree");
     let empty = with_stdin(c, b"")?;
-    let mark = raw_commit(repo, &empty, &[], &format!("review notes copied into {n} review ref(s)"), "microforge", &crate::forge::now())?;
+    let mark = raw_commit(repo, &empty, &[], &format!("review notes copied into {n} review ref(s)"), "microforge", &crate::base::now())?;
     tx.push_str(&format!("create {MIGRATED} {mark}\n"));
     let mut c = git(repo);
     c.args(["update-ref", "--stdin"]);
@@ -670,7 +671,7 @@ mod tests {
 
     /// The notes as they are, whatever the store holds.
     fn notes(f: &Fx, sha: &str) -> Vec<Review> {
-        crate::git::note_show(&f.bare, crate::forge::REVIEW_NOTES, sha).unwrap().map(|n| serde_json::from_str(&n).unwrap()).unwrap_or_default()
+        crate::git::note_show(&f.bare, crate::base::REVIEW_NOTES, sha).unwrap().map(|n| serde_json::from_str(&n).unwrap()).unwrap_or_default()
     }
 
     /// A repo as it was before review refs: no marker, reviews only as notes.
@@ -692,7 +693,7 @@ mod tests {
         f.forge.review(&f.owner, "r", "agent/a", "approve", None).unwrap();
         f.forge.review(&f.owner, "r", "agent/b", "approve", None).unwrap();
         assert!(list(&f.bare).unwrap().is_empty(), "nothing is recorded on review refs before the migration");
-        let notes_before = crate::git::resolve(&f.bare, crate::forge::REVIEW_NOTES).unwrap();
+        let notes_before = crate::git::resolve(&f.bare, crate::base::REVIEW_NOTES).unwrap();
 
         assert_eq!(migrate(&f.bare).unwrap(), 2);
         let all = list(&f.bare).unwrap();
@@ -712,7 +713,7 @@ mod tests {
         // Once: a second run copies nothing and moves nothing; the notes are as they were.
         assert_eq!(migrate(&f.bare).unwrap(), 0);
         assert_eq!(list(&f.bare).unwrap(), all);
-        assert_eq!(crate::git::resolve(&f.bare, crate::forge::REVIEW_NOTES).unwrap(), notes_before);
+        assert_eq!(crate::git::resolve(&f.bare, crate::base::REVIEW_NOTES).unwrap(), notes_before);
     }
 
     #[test]
@@ -745,7 +746,7 @@ mod tests {
         let sha = crate::git::resolve(&f.bare, MAIN).unwrap().unwrap();
         f.note_on(&sha, MAIN, "pass", 1, "2026-11-27T23:12:05Z");
         let r = Review { verdict: "approve".into(), actor: "alex".into(), role: crate::config::Role::Owner, on_behalf_of: None, sha: sha.clone(), at: "2026-11-27T23:12:05Z".into(), comments: Some("Reviewed.".into()), replaces: None };
-        crate::git::note_write(&f.bare, crate::forge::REVIEW_NOTES, &sha, &serde_json::to_string(&vec![r.clone()]).unwrap()).unwrap();
+        crate::git::note_write(&f.bare, crate::base::REVIEW_NOTES, &sha, &serde_json::to_string(&vec![r.clone()]).unwrap()).unwrap();
         assert_eq!(migrate(&f.bare).unwrap(), 1);
         let d = list(&f.bare).unwrap().remove(0).2;
         assert_eq!((d.branch, d.commit.as_deref(), d.closed.as_deref(), d.verdicts), (None, Some(sha.as_str()), Some(sha.as_str()), vec![r]));
@@ -973,7 +974,7 @@ mod tests {
         // A review from before the count was kept reads as none, and is right after its next act.
         let (n, at, mut doc) = of_branch(&f.bare, "refs/heads/agent/c").unwrap().unwrap();
         doc.threads_open = 0;
-        let old = commit(&f.bare, Some(&at), None, &doc, "as before mf-t50.6", "alex", &crate::forge::now()).unwrap();
+        let old = commit(&f.bare, Some(&at), None, &doc, "as before mf-t50.6", "alex", &crate::base::now()).unwrap();
         crate::git::update_ref(&f.bare, &format!("{REVIEWS}{n}"), &old, &at, "test").unwrap();
         let mut c = git(&f.bare);
         c.args(["cat-file", "blob", &format!("{old}:{FILE}")]);
@@ -1015,11 +1016,11 @@ mod real {
         assert_eq!(migrate(repo).unwrap(), 0, "once");
         let all = list(repo).unwrap();
         let mut c = git(repo);
-        c.args(["notes", &format!("--ref={}", crate::forge::REVIEW_NOTES), "list"]);
+        c.args(["notes", &format!("--ref={}", crate::base::REVIEW_NOTES), "list"]);
         let mut checked = 0;
         for l in run(c).unwrap().lines() {
             let sha = l.split_whitespace().nth(1).unwrap();
-            let want: Vec<Review> = serde_json::from_str(&crate::git::note_show(repo, crate::forge::REVIEW_NOTES, sha).unwrap().unwrap()).unwrap();
+            let want: Vec<Review> = serde_json::from_str(&crate::git::note_show(repo, crate::base::REVIEW_NOTES, sha).unwrap().unwrap()).unwrap();
             let got: Vec<Review> = all.iter().flat_map(|(_, _, d)| d.verdicts.iter().filter(|r| r.sha == sha).cloned()).collect();
             assert_eq!(got, want, "{sha}");
             checked += 1;
@@ -1033,7 +1034,7 @@ mod real {
         let refs_took = t.elapsed();
         let shas: Vec<String> = m.keys().cloned().collect();
         let t = std::time::Instant::now();
-        let n = crate::git::notes_for(repo, crate::forge::REVIEW_NOTES, &shas).unwrap();
+        let n = crate::git::notes_for(repo, crate::base::REVIEW_NOTES, &shas).unwrap();
         println!("{dir}: all reviews from review refs {refs_took:?}, from notes {:?} ({} commits)", t.elapsed(), n.len());
     }
 }

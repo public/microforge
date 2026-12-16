@@ -9,7 +9,8 @@
 //! change once uploaded: a wrong version is deleted whole and published again.
 
 use crate::config::Principal;
-use crate::forge::{Error, Forge, Result, now};
+use crate::base::{Error, Result, now};
+use crate::forge::Forge;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};

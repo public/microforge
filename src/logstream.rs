@@ -9,7 +9,8 @@
 //! `end` event carries its status and the stream closes. At most 32 streams at once, each for at
 //! most two hours; past either the page falls back to polling.
 
-use crate::forge::{Error, Forge};
+use crate::base::Error;
+use crate::forge::Forge;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

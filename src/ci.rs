@@ -16,7 +16,8 @@ pub use crate::ci_spawn::box_started_for_test;
 #[cfg(test)]
 use crate::ci_spawn::test_permit;
 use crate::config::{Principal, Root};
-use crate::forge::{CiNote, Forge, JobResult, MAIN, now};
+use crate::base::{CiNote, JobResult, MAIN, now};
+use crate::forge::Forge;
 use crate::git;
 use crate::hooks::Job;
 use crate::workflow::{self, PlannedJob};
@@ -996,7 +997,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
     let waiting: std::collections::HashSet<(String, String)> = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_waiting(&c)).map(|v| v.into_iter().map(|j| (j.repo, j.sha)).collect()).unwrap_or_default();
     for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let repo = forge.repo(&name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        for sha in git::note_list(&repo, crate::forge::CI_NOTES)? {
+        for sha in git::note_list(&repo, crate::base::CI_NOTES)? {
             let Ok(Some(mut note)) = forge.ci_note(&repo, &sha) else { continue };
             if note.status != "queued" && note.status != "running" {
                 continue;
@@ -1081,7 +1082,7 @@ pub fn restart_safe_many(forge: &Forge, running: &[(String, String)]) -> Vec<boo
             v.dedup();
             v
         };
-        let Ok(notes) = git::notes_for(&repo, crate::forge::CI_NOTES, &shas) else { continue };
+        let Ok(notes) = git::notes_for(&repo, crate::base::CI_NOTES, &shas) else { continue };
         let Ok(c) = crate::store::open(&forge.root.dir) else { continue };
         let now = chrono::Utc::now().timestamp();
         for i in idx {
@@ -1815,14 +1816,14 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     // A branch's CI on its issue, when its state changed (mf-pvx.6).
     // Failures on main filed on the repo's Beads, when main's .mf/config.toml asks (mf-pvx.7).
     if job.git_ref == MAIN {
-        crate::issues::main_finished(forge, &job.repo, &note);
+        crate::issues::main_finished(&forge.root, &job.repo, &note);
         // And the merge's queuer, and the repo's main watchers, told (main has no branch owner).
-        crate::wake::main_finished(forge, &job.repo, &note);
+        crate::wake::main_finished(&forge.root, &job.repo, &note);
     }
     if job.git_ref != MAIN {
-        crate::issues::ci_finished(forge, &job.repo, &job.git_ref, &note);
+        crate::issues::ci_finished(&forge.root, &job.repo, &job.git_ref, &note);
         // And the agent working on it is woken (mf-7b2.4), instead of polling mf wait.
-        crate::wake::event(forge, "ci", &job.repo, &job.git_ref, &note.sha, serde_json::json!({ "status": note.status, "summary": note.summary, "run": note.run }));
+        crate::wake::event(&forge.root, "ci", &job.repo, &job.git_ref, &note.sha, serde_json::json!({ "status": note.status, "summary": note.summary, "run": note.run }));
         // A reviewer's --when-green request queues the branch now, or lapses (mf-6ub).
         if let Err(e) = crate::merge_queue::when_green_ci(forge, &job.repo, &job.git_ref, &note.sha, &note.status) {
             eprintln!("mf ci: {}@{}: a --when-green request: {e:#}", job.repo, &note.sha[..12.min(note.sha.len())]);
@@ -1832,7 +1833,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     // A failure on a branch already put up for review needs the owner to know
     // the request is stale; failures on unrequested work are the agent's.
     if status != "pass" && forge.ever_requested(&repo, &job.sha).unwrap_or(false) {
-        let issue = crate::forge::issue_of(&job.git_ref);
+        let issue = crate::base::issue_of(&job.git_ref);
         crate::notify::send(&forge.root, crate::notify::Event {
             kind: "ci_failed",
             repo: &job.repo,
@@ -2162,7 +2163,7 @@ pub fn one_line(md: &str) -> Option<String> {
 /// a step that ended says its exit; one that started and never ended failed (killed, timed
 /// out); one that never started was skipped. The markers come from the job's own output, so
 /// they inform; the job's status still comes from its exit.
-pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::forge::StepResult> {
+pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::base::StepResult> {
     let log = std::fs::read_to_string(log_path).unwrap_or_default();
     let mut started = vec![false; job.steps.len()];
     let mut ended: Vec<Option<(i32, u64)>> = vec![None; job.steps.len()];
@@ -2186,7 +2187,7 @@ pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::forge::Step
                 (None, true) => ("fail", None),
                 (None, false) => ("skipped", None),
             };
-            crate::forge::StepResult { name: s.name.clone(), status: status.into(), duration_s }
+            crate::base::StepResult { name: s.name.clone(), status: status.into(), duration_s }
         })
         .collect()
 }
@@ -2364,7 +2365,7 @@ pub fn spawn_scheduler(forge: Arc<Forge>) {
             eprintln!("mf ci: schedules: {e:#}");
         }
         // A red main's follow-up, an hour on, when no one has claimed it (Alex, 2026-12-06).
-        crate::wake::main_followups(&forge);
+        crate::wake::main_followups(&forge.root);
         // A canary on each node CI is avoiding, every ten minutes (mf-30k): one that passes there
         // takes the node back into CI, and no one has to put it back by hand. Its own thread: a
         // canary box can take a minute, and the schedules this loop fires must not wait for it.
@@ -3326,7 +3327,7 @@ fn run_fetch_box(
     // Made before anything that can fail: a waiting job must be told either way.
     let owner = FetchOwner { id, shared, run, done: false };
     let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
-    std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::forge::now()).as_bytes())?;
+    std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::base::now()).as_bytes())?;
     let fname = format!("{name}-fetch");
     let git = GIT_READS.with(|g| g.borrow().clone());
     let lines = r.git.box_lines(git.as_ref());
@@ -3348,7 +3349,7 @@ fn run_fetch_box(
             return Err(e);
         }
     };
-    let ended_at = crate::forge::now();
+    let ended_at = crate::base::now();
     let why = match end.ended {
         ci_spawn::Ended::Exited(0) if dest.is_file() => match keep_fetch(root, key, run, dest) {
             Ok(tar) => {
@@ -3632,8 +3633,8 @@ fn lfs_pointers(work: &Path) -> Result<Vec<(PathBuf, String)>> {
 }
 
 /// A forge error's words, for a job's log and summary (the enum itself has no Display).
-fn forge_error_text(e: crate::forge::Error) -> String {
-    use crate::forge::Error::*;
+fn forge_error_text(e: crate::base::Error) -> String {
+    use crate::base::Error::*;
     match e {
         BadRequest(m) | Forbidden(m) | NotFound(m) | TooLarge(m) | TooMany(m) => m,
         Refused(v) => v.get("error").and_then(serde_json::Value::as_str).unwrap_or("refused").to_string(),
@@ -4751,7 +4752,7 @@ right: 2</failure></testcase>
         feed.drop_slot(&record.secret);
         // The old note's second job was still waiting for room: running, with no box behind it.
         let started = chrono::Utc::now().to_rfc3339();
-        let note: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+        let note: crate::base::CiNote = serde_json::from_value(serde_json::json!({
             "status": "running", "run": 42, "sha": sha, "ref": "refs/heads/agent/mf-vgm", "started": started,
             "log": "mf ci log 42", "pushed_by": "alex", "worker": "old:gone",
             "jobs": [
@@ -4842,7 +4843,7 @@ right: 2</failure></testcase>
         .unwrap();
         let sha = f.commit("agent/mf-6ti", Some("main"), "f");
         let started = chrono::Utc::now().to_rfc3339();
-        let note: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+        let note: crate::base::CiNote = serde_json::from_value(serde_json::json!({
             "status": "running", "run": 42, "sha": sha, "ref": "refs/heads/agent/mf-6ti", "started": started,
             "log": "mf ci log 42", "pushed_by": "alex", "worker": "old:gone",
             "jobs": [
@@ -4908,7 +4909,7 @@ right: 2</failure></testcase>
         let f = crate::testfx::fx();
         let write = |branch: &str, box_started: Option<&str>| {
             let sha = f.commit(branch, Some("main"), branch.trim_start_matches("agent/"));
-            let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+            let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
                 "status": "running", "run": 7, "sha": sha, "ref": format!("refs/heads/{branch}"), "started": "2000-01-01T00:00:00Z",
                 "log": "mf ci log 7", "pushed_by": "alex",
                 "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "running", "attempt": REQUEUE_MAX, "box_started": box_started }],
@@ -6092,7 +6093,7 @@ right: 2</failure></testcase>
     }
 
     /// Run one job on `branch` with `workflow`, the commit also holding `pointer` as big.bin.
-    fn run_ci_job(f: &crate::testfx::Fx, branch: &str, pointer: &str, workflow: &str) -> crate::forge::CiNote {
+    fn run_ci_job(f: &crate::testfx::Fx, branch: &str, pointer: &str, workflow: &str) -> crate::base::CiNote {
         let _sha = f.commit_file(branch, Some("main"), "big.bin", pointer);
         let sha = f.commit_file(branch, None, ".mf/workflows/ci.yml", workflow);
         let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };

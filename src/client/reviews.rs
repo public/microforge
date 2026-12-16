@@ -12,7 +12,7 @@ impl Client {
         let mut out: Vec<String> = vec![];
         let mut queue: Option<Vec<Value>> = None;
         for t in targets {
-            let looks_like_id = !t.contains('/') && t.contains('-') && crate::forge::issue_of(&format!("refs/heads/agent/{t}-x")).as_deref() == Some(t.as_str());
+            let looks_like_id = !t.contains('/') && t.contains('-') && crate::base::issue_of(&format!("refs/heads/agent/{t}-x")).as_deref() == Some(t.as_str());
             if !looks_like_id {
                 out.push(t.clone());
                 continue;

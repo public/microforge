@@ -439,7 +439,7 @@ mod tests {
         f.commit("agent/same", Some("main"), "same");
         f.git(&["checkout", "-q", "main"]);
         let m = crate::git::resolve(&f.bare, "refs/heads/agent/same").unwrap().unwrap();
-        crate::git::update_ref(&f.bare, crate::forge::MAIN, &m, &crate::git::resolve(&f.bare, crate::forge::MAIN).unwrap().unwrap(), "test").unwrap();
+        crate::git::update_ref(&f.bare, crate::base::MAIN, &m, &crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap(), "test").unwrap();
         assert_eq!(f.forge.diff("r", "agent/same").unwrap()["files"], serde_json::json!([]));
     }
 

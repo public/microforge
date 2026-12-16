@@ -148,7 +148,7 @@ mod tests {
         }
         forge.package_pin(&owner(), "proj", "builds", "v1").unwrap();
         // A pinned version isn't deleted by hand either, until it's unpinned.
-        assert!(matches!(forge.package_delete(&owner(), "proj", "builds", "v1"), Err(crate::forge::Error::Refused(_))));
+        assert!(matches!(forge.package_delete(&owner(), "proj", "builds", "v1"), Err(crate::base::Error::Refused(_))));
         let logs = forge.root.logs_dir().join("proj");
         std::fs::create_dir_all(&logs).unwrap();
         for (n, age_days) in [("1-ci_test.log", 10), ("2-ci_test.log", 1)] {

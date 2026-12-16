@@ -41,7 +41,7 @@ pub fn check_push(role: Option<Role>, refname: &str, push: Option<&[String]>) ->
     if role.is_none() {
         return Err("no role: pushes must come through mf serve".into());
     }
-    if refname == crate::forge::MAIN {
+    if refname == crate::base::MAIN {
         return Err("main moves only through `mf merge`".into());
     }
     // A tag (mf-wgx.13): a token not scoped to some branches may push one, as git allows; the
@@ -114,7 +114,7 @@ fn check_tag(role: Option<Role>, refname: &str, old: &str, new: &str) -> std::re
         return Err("a tag names a commit".into());
     }
     forge.tag_plan(&repo, name, &sha).map(|_| ()).map_err(|e| match e {
-        crate::forge::Error::Refused(v) => v["error"].as_str().unwrap_or("refused").to_string(),
+        crate::base::Error::Refused(v) => v["error"].as_str().unwrap_or("refused").to_string(),
         e => format!("{e:?}"),
     })
 }

@@ -5,7 +5,6 @@
 //! mf.toml), not only when someone asks.
 
 use crate::config::Root;
-use crate::forge::Forge;
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
@@ -43,7 +42,6 @@ impl OrphansConfig {
 
 /// Posts the report on every repo now: what it did, for the log and `mf orphans`.
 pub fn run_once(root: &Root) -> Result<String> {
-    let forge = Forge::new(root.clone());
     let c = crate::store::open(&root.dir)?;
     let rd = std::fs::read_dir(root.repos_dir()).with_context(|| format!("reading {}", root.repos_dir().display()))?;
     let mut repos: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "git") && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
@@ -52,7 +50,7 @@ pub fn run_once(root: &Root) -> Result<String> {
     let mut failed = vec![];
     for r in repos {
         let name = r.file_stem().unwrap().to_string_lossy().to_string();
-        match report_repo(&forge, &c, &name, &r) {
+        match report_repo(root, &c, &name, &r) {
             Ok(n) => reported.push(format!("{name} ({n} open)")),
             Err(e) => failed.push(format!("{name} ({e:#})")),
         }
@@ -95,7 +93,7 @@ pub fn spawn(root: Root, c: OrphansConfig) {
 
 /// One repo: scan commits on main, keep the ids whose issue in this repo's Beads isn't closed,
 /// create the standing bead if it is missing, and comment the list on it.
-fn report_repo(forge: &Forge, db: &Connection, repo: &str, path: &Path) -> Result<usize> {
+fn report_repo(root: &Root, db: &Connection, repo: &str, path: &Path) -> Result<usize> {
     let commits = main_commits(path)?;
     // Newest first from git log, so the first commit naming an issue is its latest.
     let mut latest: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -106,7 +104,7 @@ fn report_repo(forge: &Forge, db: &Connection, repo: &str, path: &Path) -> Resul
     }
     let mut open = vec![];
     for (id, (sha, subject)) in latest {
-        let Some(v) = crate::issues::try_issue(forge, repo, &id)? else { continue };
+        let Some(v) = crate::issues::try_issue(root, repo, &id)? else { continue };
         let status = v["status"].as_str().unwrap_or("open");
         if status == "closed" {
             continue;
@@ -125,7 +123,7 @@ fn report_repo(forge: &Forge, db: &Connection, repo: &str, path: &Path) -> Resul
     }
     let key = format!("orphans_bead:{repo}");
     let standing = match crate::store::meta_get(db, &key)? {
-        Some(id) => match crate::issues::try_issue(forge, repo, &id)? {
+        Some(id) => match crate::issues::try_issue(root, repo, &id)? {
             Some(_) => Some(id),
             None => None,
         },
@@ -135,7 +133,7 @@ fn report_repo(forge: &Forge, db: &Connection, repo: &str, path: &Path) -> Resul
         Some(id) => id,
         None => {
             let id = crate::issues::create_issue(
-                forge,
+                root,
                 repo,
                 serde_json::json!({
                     "title": BEAD_TITLE,
@@ -150,7 +148,7 @@ fn report_repo(forge: &Forge, db: &Connection, repo: &str, path: &Path) -> Resul
             id
         }
     };
-    crate::issues::comment(forge, repo, &bead, text).with_context(|| format!("commenting on {repo}'s {bead}"))?;
+    crate::issues::comment(root, repo, &bead, text).with_context(|| format!("commenting on {repo}'s {bead}"))?;
     Ok(open.len())
 }
 

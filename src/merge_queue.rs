@@ -19,7 +19,8 @@
 //! an older `<root>/merge-queue.json` is imported once.
 
 use crate::config::{Principal, Role};
-use crate::forge::{CiNote, Forge, MAIN};
+use crate::base::{CiNote, MAIN};
+use crate::forge::Forge;
 use crate::git;
 use anyhow::{Context, Result, bail};
 use rusqlite::OptionalExtension;
@@ -258,7 +259,7 @@ fn add_inner(forge: &Forge, repo: &str, refs: &[String], force: bool, by: &str, 
                         sha: sha.clone(),
                         by: by.into(),
                         on_behalf_of: on_behalf_of.map(str::to_string),
-                        at: crate::forge::now(),
+                        at: crate::base::now(),
                     };
                     tx.execute(
                         "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -278,7 +279,7 @@ fn add_inner(forge: &Forge, repo: &str, refs: &[String], force: bool, by: &str, 
             git_ref: full.clone(),
             by: by.into(),
             on_behalf_of: on_behalf_of.map(str::to_string),
-            added: crate::forge::now(),
+            added: crate::base::now(),
             state: "queued".into(),
             why: "waiting its turn".into(),
             sha: Some(sha),
@@ -356,7 +357,7 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
             let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
             let head = git::resolve(&r, git_ref)?;
             if head.as_deref() != Some(sha) {
-                crate::wake::when_green_lapsed(forge, &w, "its head moved before its CI passed; ask again on the new head");
+                crate::wake::when_green_lapsed(&forge.root, &w, "its head moved before its CI passed; ask again on the new head");
                 return Ok(None);
             }
             match add_inner(forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false) {
@@ -365,13 +366,13 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
                     Ok(added.pop())
                 }
                 Err(e) => {
-                    crate::wake::when_green_lapsed(forge, &w, &format!("its CI passed, but mf could not queue it: {e:#}"));
+                    crate::wake::when_green_lapsed(&forge.root, &w, &format!("its CI passed, but mf could not queue it: {e:#}"));
                     Ok(None)
                 }
             }
         }
         _ => {
-            crate::wake::when_green_lapsed(forge, &w, &format!("its own CI {status} on {}; the request lapses, and mf ci run asks again", &sha[..12.min(sha.len())]));
+            crate::wake::when_green_lapsed(&forge.root, &w, &format!("its own CI {status} on {}; the request lapses, and mf ci run asks again", &sha[..12.min(sha.len())]));
             Ok(None)
         }
     }
@@ -386,14 +387,14 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
     for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo) {
         let Some(head) = heads.get(&w.git_ref) else {
             if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
-                crate::wake::when_green_lapsed(forge, &w, "its branch is gone; the request lapses");
+                crate::wake::when_green_lapsed(&forge.root, &w, "its branch is gone; the request lapses");
                 crate::forge::mark_queue_dirty(&forge.root.dir, repo);
             }
             continue;
         };
         if head != &w.sha {
             if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
-                crate::wake::when_green_lapsed(forge, &w, &format!("its head moved to {}; ask again on the new head", &head[..12.min(head.len())]));
+                crate::wake::when_green_lapsed(&forge.root, &w, &format!("its head moved to {}; ask again on the new head", &head[..12.min(head.len())]));
                 crate::forge::mark_queue_dirty(&forge.root.dir, repo);
             }
             continue;
@@ -790,7 +791,7 @@ pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes
 /// One job of a candidate's run for the queue page: its own state (a running job whose box hasn't
 /// started is queued for room) and its times, waiting and running apart (mf-og6). The live box
 /// start comes from the worker while the job runs; the note keeps it once it has ended.
-fn job_json(repo: &str, note: &CiNote, j: &crate::forge::JobResult) -> Value {
+fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
     let box_started = j.box_started.clone().or_else(|| crate::ci::job_box_started(repo, note.run, &j.job));
     let state = match j.status.as_str() {
         "pass" => "passed",
@@ -873,7 +874,7 @@ fn drop_with(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String,
     }
     let who = Principal { user: "mf-queue".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.audit(repo, &who, "merge_queue_drop", details);
-    crate::wake::event(forge, "queue_dropped", name, &e.git_ref, &sha, body);
+    crate::wake::event(&forge.root, "queue_dropped", name, &e.git_ref, &sha, body);
     record_drop(forge, name, repo, e, &more);
 }
 
@@ -1145,7 +1146,7 @@ fn tell_queue_stuck(forge: &Forge, name: &str, s: &Streak) {
     let candidates: Vec<serde_json::Value> = s.drops.iter().map(|d| serde_json::json!({ "ref": d.git_ref, "candidate": d.candidate })).collect();
     let drop = format!("{} candidates dropped in a row on the same failure line; the cause is probably not the candidates' own", s.count);
     let details = serde_json::json!({ "line": s.sample, "drops": s.count, "runs": runs, "candidates": candidates });
-    crate::wake::queue_stuck(forge, name, &drop, details);
+    crate::wake::queue_stuck(&forge.root, name, &drop, details);
     let listed = s
         .drops
         .iter()
@@ -1172,10 +1173,10 @@ dropped: {listed}
 /// Why a candidate's run didn't pass, so whoever gets the drop can read the log at once (Wicket,
 /// 2026-12-06: two drops whose runs no one could find): the run, each job that didn't pass with
 /// what it said, and the command for the log. Also the fields for the queue_dropped message.
-fn failed_run(cand: &str, n: Option<&crate::forge::CiNote>) -> (String, serde_json::Value) {
+fn failed_run(cand: &str, n: Option<&crate::base::CiNote>) -> (String, serde_json::Value) {
     let Some(n) = n else { return (format!("CI didn't pass for its candidate {}", &cand[..12]), serde_json::json!({})) };
     let cut = |s: &str| if s.chars().count() > 160 { format!("{}…", s.chars().take(160).collect::<String>()) } else { s.to_string() };
-    let bad: Vec<&crate::forge::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
+    let bad: Vec<&crate::base::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
     let said = bad.iter().map(|j| format!("{} {}: {}", j.job, j.status, cut(j.summary.as_deref().unwrap_or("")))).collect::<Vec<_>>().join("; ");
     let why = format!("CI didn't pass for its candidate {}, run {} ({said}); mf ci log {}", &cand[..12], n.run, n.run);
     let jobs: Vec<serde_json::Value> = bad.iter().map(|j| serde_json::json!({ "job": j.job, "status": j.status, "summary": j.summary })).collect();
@@ -1185,8 +1186,8 @@ fn failed_run(cand: &str, n: Option<&crate::forge::CiNote>) -> (String, serde_js
 /// Whether a run's every failing job failed on mf's own setup, not on the job (mf-cgr): a candidate
 /// whose run failed only that way says nothing about the candidate, so the queue tests it again
 /// rather than dropping it.
-fn mf_setup_only(n: &crate::forge::CiNote) -> bool {
-    let bad: Vec<&crate::forge::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
+fn mf_setup_only(n: &crate::base::CiNote) -> bool {
+    let bad: Vec<&crate::base::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
     !bad.is_empty() && bad.iter().all(|j| j.mf_setup == Some(true))
 }
 
@@ -1432,7 +1433,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                     b.extend(m.clone());
                 }
                 let head = git::resolve(&repo, &e.git_ref).ok().flatten().unwrap_or_default();
-                crate::wake::event(forge, "batch_failed", name, &e.git_ref, &head, body);
+                crate::wake::event(&forge.root, "batch_failed", name, &e.git_ref, &head, body);
             }
         }
         let wait = crate::repoconf::RepoConfig::load(&repo).map(|c| c.claim_wait_s).unwrap_or(0);
@@ -1612,7 +1613,7 @@ mod tests {
     }
 
     fn a_failed_note(f: &crate::testfx::Fx, sha: &str, git_ref: &str, run: u64, summary: &str) {
-        let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
             "status": "fail", "run": run, "sha": sha, "ref": git_ref, "started": "2999-01-01T00:00:00Z",
             "log": format!("mf ci log {run}"),
             "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "fail", "summary": summary }],
@@ -2137,7 +2138,7 @@ mod tests {
 
     /// A candidate's CI note, with the jobs the queue page reads.
     fn candidate_note(f: &crate::testfx::Fx, sha: &str, status: &str, run: u64, jobs: serde_json::Value) {
-        let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
             "status": status, "run": run, "sha": sha, "ref": "refs/heads/agent/x", "started": "2999-01-01T00:00:00Z",
             "log": format!("mf ci log {run}"), "jobs": jobs,
         }))
@@ -2414,7 +2415,7 @@ mod tests {
     /// A failed CI run's note for `sha`: one job with `status`, its summary, and whether its failure
     /// was mf's own setup (mf-cgr).
     fn failed_note(f: &crate::testfx::Fx, sha: &str, run: u64, started: &str, jobs: serde_json::Value) {
-        let n: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
             "status": "error", "run": run, "sha": sha, "ref": "refs/heads/agent/b", "started": started, "log": format!("mf ci log {run}"), "jobs": jobs,
         }))
         .unwrap();

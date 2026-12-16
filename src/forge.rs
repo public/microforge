@@ -2,180 +2,18 @@
 //! Business rules (who may do what, when main may move) live here and in
 //! the push hook, nowhere else.
 
+use crate::base::{CI_NOTES, CiNote, Error, MAIN, REVIEW_NOTES, Result, Review, epic_of, issue_of, now};
 use crate::config::{Principal, Role, Root};
 use crate::git;
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-pub const CI_NOTES: &str = "refs/notes/ci";
-pub const REVIEW_NOTES: &str = "refs/notes/review";
-pub const MAIN: &str = "refs/heads/main";
-
-/// The CI result for one commit. Written only by the CI worker.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CiNote {
-    /// queued | running | pass | fail | error
-    pub status: String,
-    pub run: u64,
-    pub sha: String,
-    #[serde(rename = "ref")]
-    pub git_ref: String,
-    pub started: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_s: Option<u64>,
-    /// Time before its first job box ran, and from then to its end (mf-og6): waiting is the
-    /// queue, room for a fetch box, the fetch box itself and room for the job box; running is
-    /// the job box's own time. `duration_s` stays for older readers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waited_s: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ran_s: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    pub log: String,
-    /// Who pushed the commit (or asked for the run), and for whom.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pushed_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_behalf_of: Option<String>,
-    /// One entry per workflow job, in the order they run.
-    #[serde(default)]
-    pub jobs: Vec<JobResult>,
-    /// The CI worker running it (mf-chb.3): only it, or recovery after it's gone, ends it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker: Option<String>,
-}
-
-/// One job of a commit's CI run.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct JobResult {
-    /// `<workflow>/<job>`
-    pub job: String,
-    pub runs_on: String,
-    /// queued | running | pass | fail | error | skipped
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_s: Option<u64>,
-    /// Waiting from its start to its job box fetching its payload, and running from there to its
-    /// end (mf-og6). Never one total: `duration_s` stays for older readers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waited_s: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ran_s: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    /// The run whose log this job's is in, when it isn't the note's run: a
-    /// job that passed in an earlier run of the commit and was kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<u64>,
-    /// This job's attempt at this commit, 1 the first time (mf-22u: a signed release's claims).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attempt: Option<u32>,
-    /// Each step's outcome, in order (mf-pvx.4): from the markers the job's script logs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub steps: Vec<StepResult>,
-    /// When its box (or process) started running, after any wait for room: `started` to this is
-    /// waiting, this to its end is running (Alex, 2026-12-06: never one total).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub box_started: Option<String>,
-    /// Set when this job failed on mf's own setup, not on anything of the job's: packing its
-    /// payload, writing its files or taking a fetched archive's copy (mf-cgr). Its summary starts
-    /// "mf:", and the merge queue reads this to test a candidate again rather than drop it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mf_setup: Option<bool>,
-}
-
-/// One step of a job: its name, pass | fail | skipped, and how long it took.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct StepResult {
-    pub name: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_s: Option<u64>,
-}
 
 /// What `run_artifact` found: a listing, or one file and its size.
 pub enum ArtifactAnswer {
     List(Value),
     File(PathBuf, u64),
-}
-
-/// One review of one commit. A commit's note holds a list of these.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Review {
-    /// approve | changes (owners), or request (anyone: "ready for review")
-    pub verdict: String,
-    /// Who acted: a person, or a named agent.
-    pub actor: String,
-    pub role: Role,
-    /// The person an agent acted for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_behalf_of: Option<String>,
-    pub sha: String,
-    pub at: String,
-    /// Markdown, typically numbered points citing file:line. On a request, the author's summary
-    /// of the submission (what was tested, what not, the evidence it fails without the fix): what
-    /// the reviewer reads before the diff (mf-nqs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comments: Option<String>,
-    /// On a request: the branch whose last reviewed commit this one continues (`mf review request
-    /// --replaces <branch>`), so a reviewer diffs from there (mf-nqs). A full ref.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replaces: Option<String>,
-}
-
-#[derive(Debug)]
-pub enum Error {
-    BadRequest(String),
-    Forbidden(String),
-    NotFound(String),
-    /// The gate said no; the body explains why.
-    Refused(Value),
-    /// Over a size cap ([serve] max_push_mib): 413.
-    TooLarge(String),
-    /// Over a count or rate cap ([serve] max_tokens, mints_per_hour): 429.
-    TooMany(String),
-    Internal(anyhow::Error),
-}
-
-impl From<anyhow::Error> for Error {
-    fn from(e: anyhow::Error) -> Self {
-        Error::Internal(e)
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Error::Internal(e.into())
-    }
-}
-
-/// The message a person reads: the reason without mf's own error kind around it, for a command's
-/// line or a log.
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::BadRequest(m) | Error::Forbidden(m) | Error::NotFound(m) | Error::TooLarge(m) | Error::TooMany(m) => f.write_str(m),
-            Error::Refused(v) => f.write_str(v.get("error").and_then(Value::as_str).unwrap_or("refused")),
-            Error::Internal(e) => write!(f, "{e:#}"),
-        }
-    }
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-/// The Beads issue an agent branch works on: `agent/<issue>-<slug>`, where an
-/// issue id is `<prefix>-<id>` with optional `.N` child suffixes
-/// (`agent/mf-8xx.1-review-verdicts` -> `mf-8xx.1`). None for other branches.
-/// The epic an issue belongs to: its id up to the first `.` (mf-7b2.13's is mf-7b2), or
-/// none for a top-level issue (mf-grr.1).
-pub fn epic_of(issue: &str) -> Option<String> {
-    issue.split_once('.').map(|(e, _)| e.to_string())
 }
 
 /// A branch's merge state against main, as the queue and status show it (mf-grr.2).
@@ -359,25 +197,6 @@ fn merge_json(repo: &std::path::Path, main: Option<&str>, sha: &str) -> Value {
     }
 }
 
-pub fn issue_of(full_ref: &str) -> Option<String> {
-    let rest = full_ref.strip_prefix("refs/heads/agent/")?;
-    let (prefix, after) = rest.split_once('-')?;
-    let starts_alpha = prefix.chars().next().is_some_and(|c| c.is_ascii_lowercase());
-    if !starts_alpha || !prefix.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
-        return None;
-    }
-    let id: String = after.chars().take_while(|c| *c != '-').collect();
-    let mut parts = id.split('.');
-    let hash = parts.next()?;
-    let hash_ok = !hash.is_empty() && hash.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let children_ok = parts.all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-    (hash_ok && children_ok).then(|| format!("{prefix}-{id}"))
-}
-
-pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
-
 /// A branch's unanswered review request as the queue reads it (mf-a2w, mf-nqs): when it was made,
 /// on which commit, and with the author's note.
 struct Request {
@@ -416,11 +235,7 @@ impl Forge {
     }
 
     pub fn repo(&self, name: &str) -> Result<PathBuf> {
-        let p = self.root.repo_path(name).map_err(|e| Error::BadRequest(e.to_string()))?;
-        if !p.is_dir() {
-            return Err(Error::NotFound(format!("no repo named {name:?}")));
-        }
-        Ok(p)
+        crate::base::repo(&self.root, name)
     }
 
     pub fn repo_list(&self) -> Result<Vec<String>> {
@@ -733,7 +548,7 @@ impl Forge {
         }
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
         mark_queue_dirty(&self.root.dir, repo_name);
-        crate::wake::event(self, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
+        crate::wake::event(&self.root, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
     }
 
@@ -744,7 +559,7 @@ impl Forge {
     #[allow(clippy::too_many_arguments)]
     fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str) -> Result<Option<String>> {
         let now = crate::policy::human_only_change(repo, main, sha, human_only)?;
-        for (id, approved) in crate::passkeys::approved_starting(self, &p.user, &format!("merge {full} at "))? {
+        for (id, approved) in crate::passkeys::approved_starting(&self.root, &p.user, &format!("merge {full} at "))? {
             let Some(old) = crate::policy::approved_sha(&approved, action, full, sha) else { continue };
             if git::resolve(repo, old)?.is_none() {
                 continue;
@@ -808,7 +623,7 @@ impl Forge {
             let carried = self.approval_carried_over(&repo, p, &full, &sha, main.as_deref(), &human_only, &action)?;
             let found = match carried {
                 Some(id) => Ok(id),
-                None => crate::passkeys::approval_for(self, &p.user, &p.actor(), &action)?,
+                None => crate::passkeys::approval_for(&self.root, &p.user, &p.actor(), &action)?,
             };
             match found {
                 Ok(id) => approval = Some(id),
@@ -842,12 +657,12 @@ impl Forge {
         let issue = issue_of(&full);
         // On its issue (mf-tj0.7): what merged and what now needs main. Closing stays the
         // coordinator's, against the done-when.
-        crate::issues::merged(self, repo_name, &full, &sha, &p.actor());
+        crate::issues::merged(&self.root, repo_name, &full, &sha, &p.actor());
         // The branch's review is closed: its name's next review starts a new one (mf-t50.1).
         if let Err(e) = crate::review::close(&repo, &full, &sha, &p.actor()) {
             eprintln!("mf: {repo_name}: closing {full}'s review ref: {e:#}");
         }
-        crate::wake::event(self, "merged", repo_name, &full, &sha, json!({ "by": p.actor() }));
+        crate::wake::event(&self.root, "merged", repo_name, &full, &sha, json!({ "by": p.actor() }));
         Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "merged": sha, "previous_main": main, "audit": audit }))
     }
 
@@ -971,7 +786,7 @@ impl Forge {
         let last = t.messages.last().map(|m| m.kind.clone()).unwrap_or_default();
         let audit = self.audit(&repo, p, "review_thread", json!({ "ref": full, "sha": sha, "thread": t.id, "kind": last, "state": t.state }));
         mark_queue_dirty(&self.root.dir, repo_name);
-        crate::wake::event(self, "review_thread", repo_name, &full, &sha, json!({ "thread": t.id, "kind": last, "state": t.state, "by": actor }));
+        crate::wake::event(&self.root, "review_thread", repo_name, &full, &sha, json!({ "thread": t.id, "kind": last, "state": t.state, "by": actor }));
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "thread": t, "audit": audit }))
     }
 
@@ -1007,7 +822,7 @@ impl Forge {
         // A merge ask that no longer stands is left out: its commit is on main already (an
         // approval of an earlier commit carried over, mf-1ta), or its branch is gone or has moved
         // on (a merge of the new head asks, or carries over, anew).
-        let approvals: Vec<Value> = crate::passkeys::waiting_for(self, &p.user).unwrap_or_default().into_iter().filter(|a| self.merge_ask_stands(a["action"].as_str().unwrap_or(""))).collect();
+        let approvals: Vec<Value> = crate::passkeys::waiting_for(&self.root, &p.user).unwrap_or_default().into_iter().filter(|a| self.merge_ask_stands(a["action"].as_str().unwrap_or(""))).collect();
         let mut mains = vec![];
         for name in self.repo_list()?.into_iter().filter(|r| p.may_use(r)) {
             let repo = self.repo(&name)?;
@@ -1769,7 +1584,7 @@ impl Forge {
             let issue = issue_of(&full);
             let branch = full.trim_start_matches("refs/heads/");
             // The repo's reviewers (`.mf/config.toml`), who pick their work from mf (mf-a2w).
-            crate::wake::review_requested(self, repo_name, &full, &sha, ci.as_ref().map(|n| n.status.as_str()), &req.at);
+            crate::wake::review_requested(&self.root, repo_name, &full, &sha, ci.as_ref().map(|n| n.status.as_str()), &req.at);
             crate::notify::send(&self.root, crate::notify::Event {
                 kind: "review_requested",
                 repo: repo_name,

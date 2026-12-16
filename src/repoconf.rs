@@ -69,7 +69,7 @@ pub struct RepoConfig {
 impl RepoConfig {
     /// `main`'s `.mf/config.toml`, or the defaults when main or the file is absent.
     pub fn load(repo: &Path) -> Result<RepoConfig> {
-        match git::read_blob(repo, &format!("{}:{PATH}", crate::forge::MAIN))? {
+        match git::read_blob(repo, &format!("{}:{PATH}", crate::base::MAIN))? {
             None => Ok(RepoConfig::default()),
             Some(s) => Self::parse(&s),
         }

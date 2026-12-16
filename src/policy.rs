@@ -15,7 +15,7 @@
 //! commit's signed build. Every other tag is plain git: any token that pushes branches may push,
 //! move or delete it.
 
-use crate::forge::{Error, MAIN};
+use crate::base::{Error, MAIN};
 use std::path::Path;
 
 pub const PATH: &str = ".mf/policy.toml";

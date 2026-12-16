@@ -42,8 +42,7 @@
 //! that merge's, and with several mf says it can't tell, naming the suspects (record_broken). That
 //! record is kept even where mf can message nobody; only the messages need a gateway.
 
-use crate::config::{Principal, Role};
-use crate::forge::Forge;
+use crate::config::{Principal, Role, Root};
 use std::time::Duration;
 
 /// The provider whose identities mf can message.
@@ -51,8 +50,8 @@ pub const WICKET: &str = "wicket";
 
 /// The gateway to send through: mf's own (it runs in a wicket box), or `[wake] gateway` in
 /// mf.toml (tests, and an mf beside a gateway it reaches some other way).
-fn gateway(forge: &Forge) -> Option<String> {
-    gateway_for_root(&forge.root)
+fn gateway(root: &Root) -> Option<String> {
+    gateway_for_root(root)
 }
 
 fn gateway_for_root(root: &crate::config::Root) -> Option<String> {
@@ -96,10 +95,10 @@ pub fn tell_owner(root: &crate::config::Root, kind: &str, body: serde_json::Valu
     true
 }
 
-pub fn event(forge: &Forge, kind: &str, repo: &str, full_ref: &str, sha: &str, fields: serde_json::Value) {
-    let Some(issue) = crate::forge::issue_of(full_ref) else { return };
-    let Some(gateway) = gateway(forge) else { return };
-    let to = crate::store::open(&forge.root.dir).ok().and_then(|c| {
+pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fields: serde_json::Value) {
+    let Some(issue) = crate::base::issue_of(full_ref) else { return };
+    let Some(gateway) = gateway(root) else { return };
+    let to = crate::store::open(&root.dir).ok().and_then(|c| {
         let owner = crate::store::branch_owner(&c, repo, full_ref).ok().flatten()?;
         crate::store::identity(&c, &owner, WICKET).ok().flatten()
     });
@@ -126,34 +125,34 @@ pub fn event(forge: &Forge, kind: &str, repo: &str, full_ref: &str, sha: &str, f
 /// A review was asked for on a branch (mf-a2w): tell the repo's `reviewers` (`.mf/config.toml`) at
 /// their linked wicket identities, as a red main tells its `main_watchers`, so a reviewer picks the
 /// work from what mf says is ready rather than polling the queue.
-pub fn review_requested(forge: &Forge, repo: &str, full_ref: &str, sha: &str, ci: Option<&str>, at: &str) {
-    let Ok(repo_dir) = forge.repo(repo) else { return };
+pub fn review_requested(root: &Root, repo: &str, full_ref: &str, sha: &str, ci: Option<&str>, at: &str) {
+    let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
     let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
     if config.reviewers.is_empty() {
         return;
     }
-    let Some(gateway) = gateway(forge) else { return };
-    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let Some(gateway) = gateway(root) else { return };
+    let Ok(c) = crate::store::open(&root.dir) else { return };
     let mut to: Vec<String> = config.reviewers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
     to.sort();
     to.dedup();
     let body = serde_json::json!({
         "kind": "review_requested", "repo": repo, "branch": full_ref.trim_start_matches("refs/heads/"),
-        "issue": crate::forge::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
+        "issue": crate::base::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
     });
     send_all(&gateway, repo, to, body, None, None);
 }
 
 /// A `--when-green` request lapsed (mf-6ub): its head's CI failed, or the head moved, so mf did not
 /// queue the branch. Tell the requester, as it asked to be told; best effort, off this thread.
-pub fn when_green_lapsed(forge: &Forge, w: &crate::merge_queue::WhenGreen, why: &str) {
-    let Some(gateway) = gateway(forge) else { return };
-    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+pub fn when_green_lapsed(root: &Root, w: &crate::merge_queue::WhenGreen, why: &str) {
+    let Some(gateway) = gateway(root) else { return };
+    let Ok(c) = crate::store::open(&root.dir) else { return };
     let Some(to) = crate::store::identity(&c, &w.by, WICKET).ok().flatten() else { return };
     let body = serde_json::json!({
         "kind": "when_green_lapsed", "repo": w.repo,
         "branch": w.git_ref.trim_start_matches("refs/heads/"),
-        "issue": crate::forge::issue_of(&w.git_ref), "sha": w.sha, "asked": w.at, "why": why,
+        "issue": crate::base::issue_of(&w.git_ref), "sha": w.sha, "asked": w.at, "why": why,
     });
     send_each(&gateway, &format!("when_green_lapsed on {}", w.git_ref.trim_start_matches("refs/heads/")), vec![(to, body)]);
 }
@@ -162,14 +161,14 @@ pub fn when_green_lapsed(forge: &Forge, w: &crate::merge_queue::WhenGreen, why: 
 /// (mf-7iv): tell the repo's `main_watchers` (`.mf/config.toml`) at their linked identities, as a
 /// red main does. The queue repeats one line across different candidates when the cause is mf's or
 /// main's, not each candidate's own. Best effort, off the queue's thread.
-pub fn queue_stuck(forge: &Forge, repo: &str, summary: &str, details: serde_json::Value) {
-    let Ok(repo_dir) = forge.repo(repo) else { return };
+pub fn queue_stuck(root: &Root, repo: &str, summary: &str, details: serde_json::Value) {
+    let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
     let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
     if config.main_watchers.is_empty() {
         return;
     }
-    let Some(gateway) = gateway(forge) else { return };
-    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let Some(gateway) = gateway(root) else { return };
+    let Ok(c) = crate::store::open(&root.dir) else { return };
     let mut to: Vec<String> = config.main_watchers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
     to.sort();
     to.dedup();
@@ -188,13 +187,13 @@ pub fn queue_stuck(forge: &Forge, repo: &str, summary: &str, details: serde_json
 /// main_watchers, each once per red streak (a new failing commit's own queuer and owner each time),
 /// with the failing jobs, the run, the range, and the Beads issues filed for it. Green again: all
 /// of them, and the watchers.
-pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
+pub fn main_finished(root: &Root, repo: &str, note: &crate::base::CiNote) {
     let red = match note.status.as_str() {
         "pass" => false,
         "fail" | "error" => true,
         _ => return,
     };
-    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+    let Ok(c) = crate::store::open(&root.dir) else { return };
     let (red_key, green_key, told_key) = (format!("main-red:{repo}"), format!("main-green:{repo}"), format!("main-told:{repo}"));
     // The failing run's number, kept with the red commit: a rerun may replace its note before main
     // is green, and the audit record of what broke main needs the run that failed (mf-7ki).
@@ -204,7 +203,7 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
     let green_sha = crate::store::meta_get(&c, &green_key).ok().flatten();
     let was_red = red_sha.is_some();
     let told: Vec<String> = crate::store::meta_get(&c, &told_key).ok().flatten().map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
-    let Ok(repo_dir) = forge.repo(repo) else { return };
+    let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
     let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
     let ident = |a: &str| crate::store::identity(&c, a, WICKET).ok().flatten();
     let sha12 = |s: &str| s[..12.min(s.len())].to_string();
@@ -212,7 +211,7 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
         // The streak ends here: work out who broke main while mf.db still says where it began,
         // and keep it in the audit log whatever mf can message (mf-7ki).
         if let Some(r) = red_sha.as_deref() {
-            record_broken(forge, &repo_dir, r, green_sha.as_deref(), &note.sha, red_run);
+            record_broken(&repo_dir, r, green_sha.as_deref(), &note.sha, red_run);
         }
         let _ = crate::store::meta_set(&c, &green_key, Some(&note.sha));
         let _ = crate::store::meta_set(&c, &red_key, None);
@@ -221,7 +220,7 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
         if !was_red {
             return;
         }
-        let Some(gateway) = gateway(forge) else { return };
+        let Some(gateway) = gateway(root) else { return };
         let mut to = told;
         to.extend(config.main_watchers.iter().filter_map(|a| ident(a)));
         to.sort();
@@ -234,7 +233,7 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
     // decides on (mf-7ki).
     let _ = crate::store::meta_set(&c, &red_key, Some(&note.sha));
     let _ = crate::store::meta_set(&c, &run_key, Some(&note.run.to_string()));
-    let Some(gateway) = gateway(forge) else { return };
+    let Some(gateway) = gateway(root) else { return };
     // The main commits since the last green one (or this one alone), each with its branch and owner.
     let last_green = crate::store::meta_get(&c, &green_key).ok().flatten();
     let range_arg = match &last_green {
@@ -281,15 +280,15 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
     // The Beads issues filed for it, when the repo files main's failures (filed just after this).
     let issues_for: Option<Vec<String>> = config.file_main_failures.then(|| failed.iter().filter_map(|j| j["job"].as_str().map(|s| format!("ci:{s}"))).collect());
     let suspects = suspects_of(&range);
-    let deadline = (chrono::Utc::now() + chrono::Duration::seconds(follow_up_s(forge))).format("%H:%M UTC").to_string();
+    let deadline = (chrono::Utc::now() + chrono::Duration::seconds(follow_up_s(root))).format("%H:%M UTC").to_string();
     let actions = Actions { author: config.red_main_author_actions.clone(), watcher: config.red_main_watcher_actions.clone(), suspects, deadline, authors, watchers: watchers.clone() };
     // The follow-up an hour on (main_followups), once per red streak: on its first red run.
     if !was_red {
         let all: Vec<String> = everyone.iter().filter_map(|a| ident(a)).chain(watchers).collect();
-        let f = serde_json::json!({ "due": chrono::Utc::now().timestamp() + follow_up_s(forge), "sha": note.sha, "run": note.run, "range": range, "to": all, "keys": issues_for.clone().unwrap_or_default() });
+        let f = serde_json::json!({ "due": chrono::Utc::now().timestamp() + follow_up_s(root), "sha": note.sha, "run": note.run, "range": range, "to": all, "keys": issues_for.clone().unwrap_or_default() });
         let _ = crate::store::meta_set(&c, &format!("main-followup:{repo}"), Some(&f.to_string()));
     }
-    send_all(&gateway, repo, to, body, issues_for.map(|keys| (forge.root.dir.clone(), keys)), Some(actions));
+    send_all(&gateway, repo, to, body, issues_for.map(|keys| (root.dir.clone(), keys)), Some(actions));
 }
 
 /// The green run that ended a red streak: which merge broke main and what fixed it, in the repo's
@@ -300,7 +299,7 @@ pub fn main_finished(forge: &Forge, repo: &str, note: &crate::forge::CiNote) {
 /// A revert landing names its target exactly, so a revert of a merge in the red range is that
 /// merge's doing. Otherwise a fix landed: with one merge since the last green, that merge; with
 /// several mf can't honestly tell which, so it records the suspects and charges none.
-fn record_broken(forge: &Forge, repo: &std::path::Path, red: &str, last_green: Option<&str>, green: &str, run: Option<u64>) {
+fn record_broken(repo: &std::path::Path, red: &str, last_green: Option<&str>, green: &str, run: Option<u64>) {
     let commits = first_parent_commits(repo, red, last_green);
     let merges = merges_in(repo, &commits);
     let range: Vec<serde_json::Value> = commits.iter().map(|(sha, _)| serde_json::json!({ "sha": sha, "ref": merges.get(sha) })).collect();
@@ -341,7 +340,9 @@ fn record_broken(forge: &Forge, repo: &std::path::Path, red: &str, last_green: O
     let mf = Principal { user: "mf".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
     // The audit log chains by compare-and-swap, so this needs no forge write lock (merge_queue_drop
     // is recorded the same way from the queue's step).
-    forge.audit(repo, &mf, "main_broken_by", details);
+    if let Err(e) = crate::audit::append(repo, &mf, "main_broken_by", details) {
+        eprintln!("mf audit: {} main_broken_by: {e:#}", repo.display());
+    }
 }
 
 /// A range of main's first-parent history, oldest first, with each commit's message.
@@ -386,8 +387,8 @@ fn merges_in(repo: &std::path::Path, commits: &[(String, String)]) -> std::colle
 
 /// How long after main goes red mf follows up if its Beads issue is still unclaimed: an hour, or
 /// mf.toml's `[wake] follow_up_s`.
-fn follow_up_s(forge: &Forge) -> i64 {
-    crate::config::serve::optional_section(&forge.root.config, "wake").ok().flatten().and_then(|v| v.get("follow_up_s").and_then(|x| x.as_integer())).unwrap_or(3600)
+fn follow_up_s(root: &Root) -> i64 {
+    crate::config::serve::optional_section(&root.config, "wake").ok().flatten().and_then(|v| v.get("follow_up_s").and_then(|x| x.as_integer())).unwrap_or(3600)
 }
 
 /// The suspect commits, as a message names them: `<sha12> (<branch>, <owner>)`, newest last.
@@ -430,9 +431,9 @@ impl Actions {
 
 /// Follow-ups due (called by the scheduler every few seconds): main still red an hour after it went
 /// red, and its Beads issue unclaimed (or none filed): everyone told, named the suspects, again.
-pub fn main_followups(forge: &Forge) {
-    let Some(gateway) = gateway(forge) else { return };
-    let Ok(c) = crate::store::open(&forge.root.dir) else { return };
+pub fn main_followups(root: &Root) {
+    let Some(gateway) = gateway(root) else { return };
+    let Ok(c) = crate::store::open(&root.dir) else { return };
     let now = chrono::Utc::now().timestamp();
     for (key, value) in crate::store::meta_like(&c, "main-followup:").unwrap_or_default() {
         let Ok(f) = serde_json::from_str::<serde_json::Value>(&value) else { continue };
@@ -445,7 +446,7 @@ pub fn main_followups(forge: &Forge) {
             continue; // green again
         }
         let issues: Vec<String> = f["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).filter_map(|k| crate::store::main_failure(&c, &repo, k).ok().flatten()).map(|(id, _)| id).collect();
-        if !issues.is_empty() && issues.iter().all(|id| crate::issues::claimed(forge, &repo, id) == Some(true)) {
+        if !issues.is_empty() && issues.iter().all(|id| crate::issues::claimed(root, &repo, id) == Some(true)) {
             continue; // someone owns it
         }
         let range: Vec<serde_json::Value> = f["range"].as_array().cloned().unwrap_or_default();
@@ -512,13 +513,13 @@ fn send_each(gateway: &str, what: &str, to: Vec<(String, serde_json::Value)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::CiNote;
+    use crate::base::CiNote;
     use crate::testfx::{fake_gateway, fx, Fx};
 
     /// A main run's note, as a CI worker writes it: `fail` on the red commits, `pass` on a green.
     fn main_run(f: &Fx, sha: &str, status: &str, run: u64, at: &str) -> CiNote {
         let n: CiNote = serde_json::from_value(serde_json::json!({
-            "status": status, "run": run, "sha": sha, "ref": crate::forge::MAIN, "started": at, "log": format!("mf ci log {run}"),
+            "status": status, "run": run, "sha": sha, "ref": crate::base::MAIN, "started": at, "log": format!("mf ci log {run}"),
             "jobs": [{ "job": "gate/e2e", "runs_on": "rust", "status": status, "summary": if status == "pass" { "" } else { "main broke: exit 1" } }],
         }))
         .unwrap();
@@ -548,7 +549,7 @@ mod tests {
     fn green_base(f: &Fx) -> String {
         let base = f.git(&["rev-parse", "main"]);
         let n = main_run(f, &base, "pass", 1, "2026-12-09T09:00:00Z");
-        main_finished(&f.forge, "r", &n);
+        main_finished(&f.forge.root, "r", &n);
         base
     }
 
@@ -563,14 +564,14 @@ mod tests {
         let f = fx();
         green_base(&f);
         let a = land(&f, "agent/mf-7ki-a", "main", "a", 2, "2026-12-09T10:00:00Z");
-        main_finished(&f.forge, "r", &main_run(&f, &a, "fail", 10, "2026-12-09T10:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &a, "fail", 10, "2026-12-09T10:05:00Z"));
         // A second merge lands while main is red, so the window has more than the culprit in it.
         let b = land(&f, "agent/mf-7ki-b", &a, "b", 3, "2026-12-09T11:00:00Z");
-        main_finished(&f.forge, "r", &main_run(&f, &b, "fail", 11, "2026-12-09T11:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &b, "fail", 11, "2026-12-09T11:05:00Z"));
         let r = revert(&f, "agent/mf-7ki-revert", &b, &a);
         f.note_on(&r, "refs/heads/agent/mf-7ki-revert", "pass", 4, "2026-12-09T12:00:00Z");
         f.forge.merge(&f.owner, "r", "agent/mf-7ki-revert").unwrap();
-        main_finished(&f.forge, "r", &main_run(&f, &r, "pass", 12, "2026-12-09T12:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &r, "pass", 12, "2026-12-09T12:05:00Z"));
 
         // The revert named a, and only a is charged: b was in the window but the audit says why.
         let x = broken_by(&f, "agent/mf-7ki-a");
@@ -588,9 +589,9 @@ mod tests {
         let f = fx();
         green_base(&f);
         let a = land(&f, "agent/mf-7ki-c", "main", "c", 2, "2026-12-09T10:00:00Z");
-        main_finished(&f.forge, "r", &main_run(&f, &a, "fail", 10, "2026-12-09T10:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &a, "fail", 10, "2026-12-09T10:05:00Z"));
         let fix = land(&f, "agent/mf-7ki-fix", &a, "fixed", 3, "2026-12-09T11:00:00Z");
-        main_finished(&f.forge, "r", &main_run(&f, &fix, "pass", 11, "2026-12-09T11:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &fix, "pass", 11, "2026-12-09T11:05:00Z"));
 
         let x = broken_by(&f, "agent/mf-7ki-c");
         assert_eq!(x.len(), 1, "{x:?}");
@@ -603,10 +604,10 @@ mod tests {
         let f = fx();
         green_base(&f);
         let a = land(&f, "agent/mf-7ki-g", "main", "g", 2, "2026-12-09T10:00:00Z");
-        main_finished(&f.forge, "r", &main_run(&f, &a, "fail", 10, "2026-12-09T10:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &a, "fail", 10, "2026-12-09T10:05:00Z"));
         // A rerun of the same commit passes and turns main green: the note now says run 11, but
         // the run that failed, and that the audit must name, was 10.
-        main_finished(&f.forge, "r", &main_run(&f, &a, "pass", 11, "2026-12-09T11:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &a, "pass", 11, "2026-12-09T11:05:00Z"));
 
         let x = broken_by(&f, "agent/mf-7ki-g");
         assert_eq!(x.len(), 1, "{x:?}");
@@ -618,11 +619,11 @@ mod tests {
         let f = fx();
         green_base(&f);
         let a = land(&f, "agent/mf-7ki-d", "main", "d", 2, "2026-12-09T10:00:00Z");
-        main_finished(&f.forge, "r", &main_run(&f, &a, "fail", 10, "2026-12-09T10:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &a, "fail", 10, "2026-12-09T10:05:00Z"));
         let b = land(&f, "agent/mf-7ki-e", &a, "e", 3, "2026-12-09T11:00:00Z");
-        main_finished(&f.forge, "r", &main_run(&f, &b, "fail", 11, "2026-12-09T11:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &b, "fail", 11, "2026-12-09T11:05:00Z"));
         let fix = land(&f, "agent/mf-7ki-f", &b, "f", 4, "2026-12-09T12:00:00Z");
-        main_finished(&f.forge, "r", &main_run(&f, &fix, "pass", 12, "2026-12-09T12:05:00Z"));
+        main_finished(&f.forge.root, "r", &main_run(&f, &fix, "pass", 12, "2026-12-09T12:05:00Z"));
 
         // mf can't know which of the two broke main: it says so, names both, and charges neither.
         assert!(broken_by(&f, "agent/mf-7ki-d").is_empty(), "a suspect isn't the culprit");

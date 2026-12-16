@@ -18,7 +18,8 @@
 //! - merge-queue rows are pruned to the newest 50 finished entries. Drops are audited from mf-em5
 //!   on (`merge_queue_drop`); drops older than that audit line are not recoverable.
 
-use crate::forge::{CiNote, Error, Forge, Result, Review, MAIN};
+use crate::base::{CiNote, Error, Result, Review, MAIN};
+use crate::forge::Forge;
 use crate::git;
 use anyhow::Context;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -223,7 +224,7 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
             }
         }
         let shas: Vec<String> = shas.into_iter().collect();
-        let notes = git::notes_for(&repo, crate::forge::REVIEW_NOTES, &shas)?;
+        let notes = git::notes_for(&repo, crate::base::REVIEW_NOTES, &shas)?;
         for (sha, body) in notes {
             let reviews: Vec<Review> = serde_json::from_str(&body).with_context(|| format!("review note on {sha}"))?;
             for r in reviews {
@@ -281,7 +282,7 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
 
     // Which branches the ask is about.
     let wanted: Vec<String> = match target {
-        None => hists.keys().filter(|b| crate::forge::issue_of(b).is_some()).cloned().collect(),
+        None => hists.keys().filter(|b| crate::base::issue_of(b).is_some()).cloned().collect(),
         Some(t) => {
             let full = if t.starts_with("refs/heads/") { t.to_string() } else { format!("refs/heads/{t}") };
             if hists.contains_key(&full) || t.starts_with("agent/") || t.starts_with("refs/heads/") {
@@ -290,7 +291,7 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
                 }
                 vec![full]
             } else if is_issue_id(t) {
-                hists.keys().filter(|b| crate::forge::issue_of(b).as_deref() == Some(t)).cloned().collect()
+                hists.keys().filter(|b| crate::base::issue_of(b).as_deref() == Some(t)).cloned().collect()
             } else {
                 return Err(Error::NotFound(format!("no branch or bead {t:?}")));
             }
@@ -323,7 +324,7 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
                 (None, None) => a["sha"].as_str().cmp(&b["sha"].as_str()),
             });
             json!({
-                "ref": b, "issue": crate::forge::issue_of(b),
+                "ref": b, "issue": crate::base::issue_of(b),
                 "heads": heads,
                 "reviews": h.reviews,
                 "queue": h.queue,
@@ -340,11 +341,11 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
 }
 
 fn ci_notes(repo: &Path) -> Result<Vec<CiNote>> {
-    let shas = git::note_list(repo, crate::forge::CI_NOTES)?;
+    let shas = git::note_list(repo, crate::base::CI_NOTES)?;
     if shas.is_empty() {
         return Ok(vec![]);
     }
-    let notes = git::notes_for(repo, crate::forge::CI_NOTES, &shas)?;
+    let notes = git::notes_for(repo, crate::base::CI_NOTES, &shas)?;
     let mut out = vec![];
     for (sha, body) in notes {
         let note: CiNote = serde_json::from_str(&body).with_context(|| format!("CI note on {sha}"))?;
@@ -410,7 +411,7 @@ fn at_after(at: Option<&str>, since: &DateTime<Utc>) -> bool {
 }
 
 fn is_issue_id(s: &str) -> bool {
-    crate::forge::issue_of(&format!("refs/heads/agent/{s}-x")).as_deref() == Some(s)
+    crate::base::issue_of(&format!("refs/heads/agent/{s}-x")).as_deref() == Some(s)
 }
 
 struct MainCommit {
@@ -470,7 +471,7 @@ pub(crate) fn revert_targets(message: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::config::Role;
-    use crate::forge::Review;
+    use crate::base::Review;
     use crate::testfx::{fx, Fx};
 
     fn review(f: &Fx, branch: &str, sha: &str, verdict: &str, actor: &str, at: &str, comments: Option<&str>) {
@@ -616,7 +617,7 @@ mod tests {
             Review { verdict: "request".into(), actor: "alex".into(), role: Role::Owner, on_behalf_of: None, sha: h.clone(), at: "2026-12-09T10:05:00Z".into(), comments: None, replaces: None },
             Review { verdict: "approve".into(), actor: "alex".into(), role: Role::Owner, on_behalf_of: None, sha: h.clone(), at: "2026-12-09T10:10:00Z".into(), comments: None, replaces: None },
         ];
-        crate::git::note_write(&f.bare, crate::forge::REVIEW_NOTES, &h, &serde_json::to_string(&rs).unwrap()).unwrap();
+        crate::git::note_write(&f.bare, crate::base::REVIEW_NOTES, &h, &serde_json::to_string(&rs).unwrap()).unwrap();
         let o = f.forge.outcome("r", Some("agent/mf-em5-n"), None).unwrap();
         let verdicts: Vec<&str> = branch(&o, "refs/heads/agent/mf-em5-n")["reviews"].as_array().unwrap().iter().map(|r| r["verdict"].as_str().unwrap()).collect();
         assert_eq!(verdicts, ["request", "approve"], "{o}");
