@@ -1,0 +1,764 @@
+{
+  "$defs": {
+    "Escalation": {
+      "additionalProperties": false,
+      "description": "Who may escalate (#50): ask for more, and grant others what this zone may do.",
+      "properties": {
+        "grant": {
+          "default": true,
+          "description": "May approve or deny its descendants' requests, only for what its own zone reaches (the\ngateway's `decide` tool).",
+          "type": "boolean"
+        },
+        "request": {
+          "default": true,
+          "description": "May raise pending requests (a blocked request, `request_access`, `spawn` with `escalate`,\n`request_capacity`, `request_update`). Off: anything outside the zone's reach is \"never\nallowed\" instead of pending.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ForbidRule": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "pattern": "^[^/]+$",
+          "type": "string"
+        },
+        "paths": {
+          "default": [
+            "/**"
+          ],
+          "description": "Path globs, as in reach rules, but matched ignoring ASCII case (#115): many upstreams\n(GitHub's owner and repository names, for one) fold case, so `/repos/ACME/prod` must not dodge\na forbid on `/repos/acme/prod/**`. Reach globs stay case-sensitive (narrower is safer there).\nDefault: everything on the host.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host"
+      ],
+      "type": "object"
+    },
+    "InjectRule": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "default": "{secret}",
+          "description": "e.g. `Bearer {secret}`, or `Basic {basic:x-access-token}` for base64(\"x-access-token:<secret>\").",
+          "type": "string"
+        },
+        "header": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "optional": {
+          "default": false,
+          "description": "If the secret isn't in the vault, send requests to this host without it instead of refusing\nto start (e.g. anonymous reads of a public repo until a token is set up).",
+          "type": "boolean"
+        },
+        "paths": {
+          "description": "Path globs, as in reach rules: the credential goes only on requests to these paths. None\n(the field left out): every path on the host, as before. `[]` is refused. Not serialized when empty, so a rule\nwithout it is the record an older node reads; a node needs protocol 24 for one with it\n([`ZoneSpec::inject_protocol_forms`]).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "secret": {
+          "description": "Name of the secret in wicket's vault.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "header",
+        "secret"
+      ],
+      "type": "object"
+    },
+    "Isolation": {
+      "oneOf": [
+        {
+          "const": "gvisor",
+          "description": "gVisor (runsc): the default floor.",
+          "type": "string"
+        },
+        {
+          "const": "runc",
+          "description": "Plain runc containers: development only.",
+          "type": "string"
+        }
+      ]
+    },
+    "Limits": {
+      "additionalProperties": false,
+      "properties": {
+        "authority": {
+          "description": "How long the box's authority lasts from the run's start (#153): its token's block 0, and so\nhow long its node keeps working for it without the control host. The box stops when it\nends. Default: the run's `timeout`.",
+          "pattern": "^(0|\\s*([0-9]+(\\.[0-9]+)?\\s*(nanos|nsec|ns|usec|us|µs|millis|msec|ms|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y)\\s*)+)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cpus": {
+          "default": 1.0,
+          "format": "float",
+          "type": "number"
+        },
+        "cpus_reserve": {
+          "description": "What a box of this zone reserves of its node's vCPUs, as `memory_reserve` does of memory;\n`cpus` stays the limit. Default: `cpus`.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "exit_grace": {
+          "description": "How long the harness has to exit by itself once its session is over (#293): after the agent\nasked to `finish` and its session closed, or when it asked to hibernate and other processes\nstill run in the box. Then wicket stops what is left. Default 30 s.\n(Left out when it is the default, so a node of an earlier version reads the manifest.)",
+          "pattern": "^(0|\\s*([0-9]+(\\.[0-9]+)?\\s*(nanos|nsec|ns|usec|us|µs|millis|msec|ms|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y)\\s*)+)$",
+          "type": "string"
+        },
+        "memory": {
+          "default": "2g",
+          "pattern": "^\\s*[0-9]+(\\.[0-9]+)?\\s*[kKmMgGbB]?\\s*$",
+          "type": "string"
+        },
+        "memory_advice": {
+          "description": "Advice for this zone's work, appended to the warning its agent gets near its memory limit\n(#348): operator text from the manifest, one line of at most [`MEMORY_ADVICE_MAX`]\ncharacters (\"for example CARGO_BUILD_JOBS=1, `make -j1`\"). A spawned zone inherits it, and\nmay replace it (empty: none). (Left out when unset, so a node of an earlier version reads\nthe manifest.)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "memory_reserve": {
+          "description": "What a box of this zone reserves of its node's memory (wk-6ynry.35): what placement, its\nnode's admission and the node's room count it as, while `memory` stays the limit the kernel\nenforces (and the box is reclaimed down towards this first when the node runs short). Never\nmore than `memory` (a larger one counts as `memory`). Default: `memory`, so nothing changes\nunless it is set. (Left out when unset, so a node of an earlier version reads the manifest;\nsuch a node counts the limit.)",
+          "pattern": "^\\s*[0-9]+(\\.[0-9]+)?\\s*[kKmMgGbB]?\\s*$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "on_output_full": {
+          "$ref": "#/$defs/OnOutputFull",
+          "default": "keep_newest",
+          "description": "When a box's output passes `output`: keep its newest output (the oldest goes, and the bytes\ndropped are recorded), or stop the box."
+        },
+        "output": {
+          "default": "64m",
+          "description": "What a box's output may take on its node's disk (its stdout and stderr together), outside\nthe box's own limits (#151). Default 64 MiB.",
+          "pattern": "^\\s*[0-9]+(\\.[0-9]+)?\\s*[kKmMgGbB]?\\s*$",
+          "type": "string"
+        },
+        "pids": {
+          "default": 512,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeout": {
+          "default": "30m",
+          "pattern": "^(0|\\s*([0-9]+(\\.[0-9]+)?\\s*(nanos|nsec|ns|usec|us|µs|millis|msec|ms|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y)\\s*)+)$",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "LimitsOverride": {
+      "additionalProperties": false,
+      "description": "Memory, cpus and pids in place of a zone's own, field by field (one left out is the zone's):\n`zone.own.limits` (wk-avss5), and `program.children` (wk-t0w0s).",
+      "properties": {
+        "cpus": {
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "memory": {
+          "pattern": "^\\s*[0-9]+(\\.[0-9]+)?\\s*[kKmMgGbB]?\\s*$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pids": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LinkSpec": {
+      "additionalProperties": false,
+      "description": "`zone.links` (wk-d96mr): a link the zone declares, by the internal name it is opened under.",
+      "properties": {
+        "http": {
+          "default": false,
+          "description": "The link carries HTTP/1.1, read on the connecting box's node, where the zone's inject rules\nfor `<name>.wicket.internal` add their credentials.",
+          "type": "boolean"
+        },
+        "methods": {
+          "description": "The methods the link forwards, of those egress forwards. Left out: all of them.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "An internal name, `<label>.<zone>`, with or without `.wicket.internal`: the name a box\nlinks to with `connect(name)`.",
+          "type": "string"
+        },
+        "program": {
+          "description": "The installed standing program (`wicket program install`) whose run must hold the name for\nthe link to open as http: required with `http`. An internal name is any run's that asks for\nit first, so the credential is pinned to what an operator installed, never to whoever holds\nthe name (wk-d96mr review, 1).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "LlmSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_server_tools": {
+          "default": false,
+          "description": "Allow server-side tools (web search/fetch). They bypass the egress proxy, so default false.",
+          "type": "boolean"
+        },
+        "max_input_tokens": {
+          "description": "Optional cap on input tokens, counting cached ones (cache reads and cache writes) too: with\nprompt caching, a long conversation's input is mostly cache reads. None: no input cap.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_output_tokens": {
+          "default": 400000,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_requests": {
+          "default": 300,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "models": {
+          "description": "The models a box may call (#366): each an exact name (`claude-opus-4-5`) or a prefix ending\nin `*` (`claude-sonnet-*`). The model proxy refuses a call naming any other, or none. Left\nout: any model the credential reaches. A zone a box starts may only narrow it.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "provider": {
+          "default": "",
+          "description": "The model provider (the model proxy's profile for its API). Empty: the harness's own, filled\nin by its adapter when the manifest is loaded ([`LlmSpec::fill`]).",
+          "type": "string"
+        },
+        "routes": {
+          "description": "More model routes besides the main one (#174), for a harness that runs several agent CLIs\n(Paseo): each reached by the box at `http://wicket.internal:8080/r/<name>/…`, with its own\nprovider, secret and upstream, and the zone's one budget, model list and server-tool rule.\nAn empty route field is the harness's own default for that name, filled at load.",
+          "items": {
+            "$ref": "#/$defs/NamedRoute"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "secret": {
+          "default": "",
+          "description": "Vault secret holding the model credential. Empty: the harness's own default secret.",
+          "type": "string"
+        },
+        "upstream": {
+          "default": "",
+          "description": "Upstream base URL (override for a mock in tests). Empty: the harness's provider's.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "NamedRoute": {
+      "additionalProperties": false,
+      "description": "One of `zone.llm.routes`: a named extra model route.",
+      "properties": {
+        "name": {
+          "description": "Its path prefix in the model proxy (`/r/<name>/`): 1-32 lowercase letters, digits and '-'.",
+          "pattern": "^[a-z0-9-]{1,32}$",
+          "type": "string"
+        },
+        "provider": {
+          "default": "",
+          "type": "string"
+        },
+        "secret": {
+          "default": "",
+          "type": "string"
+        },
+        "upstream": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "OnOutputFull": {
+      "description": "What happens when a box's output passes its zone's `limits.output`.",
+      "enum": [
+        "keep_newest",
+        "stop"
+      ],
+      "type": "string"
+    },
+    "OwnSpec": {
+      "additionalProperties": false,
+      "description": "`zone.own` (wk-avss5): the box's own permissions, each a subset of its zone's (refused\notherwise). The zone bounds the children the box starts; this bounds the box itself: its egress,\nits token, its limits and the room placement reserves for it.",
+      "properties": {
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LimitsOverride"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The box's own memory, cpus and pids: each at most the zone's. One left out is the zone's."
+        },
+        "reach": {
+          "description": "The box's own reach: every rule within the zone's reach. Left out: the zone's; `[]`: the box\nreaches nothing itself.",
+          "items": {
+            "$ref": "#/$defs/ReachRule"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Persist": {
+      "description": "A volume's class when an agent hibernates.",
+      "oneOf": [
+        {
+          "const": "durable",
+          "description": "Per agent, saved with the box's files and restored on wake (the agent's own data).",
+          "type": "string"
+        },
+        {
+          "const": "node",
+          "description": "Shared by the zone on the node that runs it, kept there and not saved (the default).",
+          "type": "string"
+        },
+        {
+          "const": "cache",
+          "description": "Re-derivable (`node_modules`, `target/`): never saved, and may be empty on wake.",
+          "type": "string"
+        }
+      ]
+    },
+    "ReachRule": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_dangerous": {
+          "default": false,
+          "description": "Allow requests that the dangerous-pattern list rates R3+ without a grant. Default false.",
+          "type": "boolean"
+        },
+        "decode_slash": {
+          "description": "Path segments (1 for the first) in which one encoded slash, `%2F` or `%2f`, is decided as\n`/` for this rule's host (#664): for an API that names one resource with an encoded slash,\nas some package registries name a scoped package (`/@scope%2fname`). The request still goes upstream as written;\nonly the decision, and every rule and forbid of the zone on the host, reads the decoded\npath, which must still be canonical (no dot or empty segment, no other escape of a separator).\nEmpty by default: an encoded slash is refused.",
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Exact host, or `*.example.com`.",
+          "pattern": "^[^/]+$",
+          "type": "string"
+        },
+        "methods": {
+          "default": [
+            "GET",
+            "HEAD"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "paths": {
+          "default": [
+            "/**"
+          ],
+          "description": "Path globs: `*` matches within one segment, `**` across segments.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host"
+      ],
+      "type": "object"
+    },
+    "Splice": {
+      "anyOf": [
+        {
+          "enum": [
+            "on",
+            "off"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        }
+      ],
+      "description": "Whether hosts the zone allows wholesale are spliced through: `on` or `off`; a boolean is read as `true` = on, `false` = off (YAML 1.1 reads a bare `off` as `false`)."
+    },
+    "TcpRule": {
+      "additionalProperties": false,
+      "description": "`zone.tcp` (wk-6ynry.1): one host and port a box may open a raw TCP connection to, not\ninspected.",
+      "properties": {
+        "host": {
+          "description": "One host, named exactly: no wildcard, no IP address.",
+          "pattern": "^[^/]+$",
+          "type": "string"
+        },
+        "port": {
+          "description": "One port, 1-65535.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "host",
+        "port"
+      ],
+      "type": "object"
+    },
+    "UnlistedHosts": {
+      "enum": [
+        "escalate",
+        "hide"
+      ],
+      "type": "string"
+    },
+    "VolumeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "keep": {
+          "default": false,
+          "description": "Kept on the node across runs, shared by the zone's runs (#377). Not kept (the default), it\nis the run's own cache: empty when the run starts, and deleted with the box's files once\nthey are kept elsewhere, or [`Self::retention`] after the run ends if they never are.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "`[a-z0-9-]+`, unique within the zone.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Absolute path inside the box: `/volumes/`, then one or more segments of `[a-z0-9_-]`,\nseparated by single `/`s.",
+          "maxLength": 255,
+          "pattern": "^/volumes/[a-z0-9_-]+(/[a-z0-9_-]+)*$",
+          "type": "string"
+        },
+        "persist": {
+          "$ref": "#/$defs/Persist",
+          "default": "node",
+          "description": "What happens to it when an agent hibernates (#70)."
+        },
+        "retention": {
+          "default": null,
+          "description": "For a kept volume, how long it may go unused before the node deletes it (none: never); for\na run's cache, how long after the run ends it is kept if the box's files aren't kept elsewhere\n(default [`CACHE_RETENTION`]). A duration: `12h`, `7d`.",
+          "pattern": "^(0|\\s*([0-9]+(\\.[0-9]+)?\\s*(nanos|nsec|ns|usec|us|µs|millis|msec|ms|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y)\\s*)+)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "path"
+      ],
+      "type": "object"
+    },
+    "WarmDir": {
+      "additionalProperties": false,
+      "description": "A warm directory (wk-mb5un): `path` in the box, cached under `key`. The key is built by the\ncaller (repo, job, toolchain and so on); wicket scopes it to the zone that asked, which is the\nrun's own zone, or its parent's for a spawned zone: so a caller's boxes reuse that zone's cache\nacross its runs, and no other zone reads or publishes it. Only a run that may\n[`Self::publish`] saves its layer; any other run's writes are discarded when its box ends.",
+      "properties": {
+        "key": {
+          "description": "The caller's key for what belongs in it, such as `cargo-target-repo-job-...`; at most 1024\nbytes, no control characters. It names no path: the node hashes it.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Where it is mounted, read-write, over the box's private layer: an absolute path under\n`/workspace`, such as `/workspace/target`, with segments of `[a-z0-9_-]` (a leading `.` is\nallowed for a hidden directory, as in `/workspace/.cargo`).",
+          "maxLength": 255,
+          "pattern": "^/workspace/(\\.?[a-z0-9_-]+)(/(\\.?[a-z0-9_-]+))*$",
+          "type": "string"
+        },
+        "publish": {
+          "default": false,
+          "description": "Whether this run's writes become the key's new base when its box ends. The caller sets it\nonly on the runs whose output is trusted (mf: main's).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "key"
+      ],
+      "type": "object"
+    },
+    "WildcardSpec": {
+      "additionalProperties": false,
+      "description": "What a zone allows of wildcard reach rules (#20).",
+      "properties": {
+        "forbid": {
+          "default": false,
+          "description": "No reach rule may be a wildcard: every host the zone reaches is named exactly. For sensitive\nzones, where even a narrow DNS channel matters.",
+          "type": "boolean"
+        },
+        "max_names": {
+          "default": 32,
+          "description": "How many distinct names under each wildcard reach rule one run may reach; past that, a new\nname is refused (names already reached keep working). At least 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://github.com/public/wicket/zonespec/v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "accept_from": {
+      "default": [],
+      "description": "Who may send messages to agents in this zone (besides parent and children): each entry a\nzone's name (every agent in it) or one principal's id (#250, `spiffe://…/a/<agent>`, or an\noperator's `…/op/<via>/<name>`). Empty = nobody else. Senders are identified by wicket, never\nby their own claim; [`accepts`] is the one test.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "escalation": {
+      "$ref": "#/$defs/Escalation",
+      "description": "Whether this zone's agents may ask for what is outside their reach, and decide their\ndescendants' requests within it (#50). Both default on. Written out only when it isn't the\ndefault, so a zone that doesn't use it reads the same to a node that doesn't know it."
+    },
+    "exec": {
+      "description": "Whether an operator, or the run's owner, may run a shell or a command in the zone's boxes\nwith `wicket exec` (wk-r60n2), which reads whatever the box holds. Unset: yes, unless the box\nholds program secrets (`program.secrets`, mounted at /run/secrets), which only `true` opens\nto exec ([`ZoneSpec::exec_allowed`]). The box's node decides. Written out only when set; a\nnode needs protocol 32 for a zone that sets it (`wicket_chan::chan::OPERATOR_EXEC`).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "forbid": {
+      "default": [],
+      "description": "Hosts or paths refused outright, whatever the method: no pending request, no grant. Checked\nbefore `reach`.",
+      "items": {
+        "$ref": "#/$defs/ForbidRule"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "images": {
+      "default": [],
+      "description": "Images boxes in this zone may start other boxes from (besides their own), with `spawn`.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "inject": {
+      "default": [],
+      "description": "Credentials injected by the egress proxy into exactly one header slot per host.",
+      "items": {
+        "$ref": "#/$defs/InjectRule"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "isolation": {
+      "$ref": "#/$defs/Isolation",
+      "default": "gvisor"
+    },
+    "limits": {
+      "$ref": "#/$defs/Limits",
+      "default": {
+        "cpus": 1.0,
+        "memory": "2g",
+        "on_output_full": "keep_newest",
+        "output": "64m",
+        "pids": 512,
+        "timeout": "30m"
+      }
+    },
+    "links": {
+      "description": "Links the zone declares HTTP (wk-d96mr): a link to one of these internal names carries\nHTTP/1.1, which the connecting box's node reads, and the zone's inject rules for\n`<name>.wicket.internal` add their credentials to its requests there, so the box never holds\nthem. A link not listed (or listed without `http`) stays a byte relay. Off unless written;\nwritten out only when set, so a zone without it reads the same to a node that doesn't know\nit. A node needs the protocol `wicket_chan::chan::HTTP_LINKS` for one that sets it.",
+      "items": {
+        "$ref": "#/$defs/LinkSpec"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "llm": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LlmSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "The model route; required for agents, absent for programs."
+    },
+    "name": {
+      "type": "string"
+    },
+    "own": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OwnSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the box itself has, narrower than its zone (wk-avss5): the zone is the policy the\noperator approves, which bounds the children the box starts, and `own` what the box itself\nruns with, each part within the zone's. Left out: the zone's, so a zone without it means\nwhat it always did. Written out only when set (a node that doesn't know it never sees it:\nit is sent the box's own view, [`ZoneSpec::own_view`])."
+    },
+    "reach": {
+      "default": [],
+      "description": "What the zone may reach over HTTP(S). Anything else becomes a pending escalation.",
+      "items": {
+        "$ref": "#/$defs/ReachRule"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "splice": {
+      "$ref": "#/$defs/Splice",
+      "default": "on",
+      "description": "Whether the egress proxy may splice through the hosts this zone allows wholesale (#884): `on`\n(the default) relays such a host's TLS unmodified, `off` inspects every host. A spliced host\non a shared CDN can front for other sites behind it ([`crate::splice::shared_cdn`]), so a\nzone where exfiltration matters turns it off. Written out only when off, so a zone that\ndoesn't set it reads the same to a node that doesn't know it; a node needs protocol 26 for one\nthat does (#884: `wicket_chan::chan::SPLICE_OFF`)."
+    },
+    "tcp": {
+      "description": "Raw TCP ports the zone's boxes may open connections to (wk-6ynry.1): each one host, named\nexactly, and one port. Nothing in such a connection is inspected or injected: wicket decides\nit on the host and port when it opens, dials an address it resolved and checked itself, and\naudits it when it closes. A host on the node's own network is reached only if the node's\n`egress-private.json` lists the port for it. Off unless written; written out only when set, so\na zone without it reads the same to a node that doesn't know it. A node needs protocol 34 for\none that sets it (`wicket_chan::chan::RAW_TCP`).",
+      "items": {
+        "$ref": "#/$defs/TcpRule"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "unlisted_hosts": {
+      "$ref": "#/$defs/UnlistedHosts",
+      "default": "escalate",
+      "description": "What a host that no reach rule names looks like from inside: `escalate` (default) treats a\nrequest to it as a pending request a human can approve; `hide` makes it look like it doesn't\nexist (the proxy refuses the connection before TLS, with a not-found status), for zones that\nshould never learn or ask about anything beyond their reach."
+    },
+    "uses": {
+      "description": "Per-node services the zone's boxes use (#579 step 3): each reached at\n`<name>.wicket.internal`, the instance on the box's own node, through a link. Using a service\nis having its reach: the link opens without a human only if this zone's reach covers the\nservice's ([`crate::service`]). Written out only when set.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "volumes": {
+      "default": [],
+      "description": "Named directories that persist between runs of this zone, mounted read-write at `path`: any\nstate a workload keeps (a cache, a dataset, model weights, a database). Per tenant and zone,\nand shared by the zone's runs, so whatever one run leaves there the next one reads (and\ninherits its labels, design §12).",
+      "items": {
+        "$ref": "#/$defs/VolumeSpec"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "warm": {
+      "description": "Cached directories (wk-mb5un): each is mounted with the key's current saved base read-only\nunderneath a private writable layer, and a run that may publish saves the layer as the\nkey's new base when its box ends. Keys are scoped to the caller's zone, so a spawned box\nreuses its caller's cache across the caller's runs and never another zone's. Empty for a\nzone that doesn't ask, and left out when it does (a node that doesn't know it never sees\nit; the box simply has the directory empty and writable).",
+      "items": {
+        "$ref": "#/$defs/WarmDir"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "wildcards": {
+      "$ref": "#/$defs/WildcardSpec",
+      "default": {
+        "forbid": false,
+        "max_names": 32
+      },
+      "description": "Wildcard reach rules (`*.cdn.example`) and the DNS channel they open (#20): every name under one\nis resolved on the host, so a zone may forbid them, and bounds how many distinct names under\neach one a run may reach."
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "ZoneSpec",
+  "type": "object"
+}
