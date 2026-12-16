@@ -101,6 +101,56 @@ if [ -n "${MF_JOB:-}" ]; then
   fi
 fi
 
+# Room first (mf-wjg): before stopping the running mf, prove home1 can take another box of mf's
+# own size beside it. That box runs a one-line program and exits 0; `wicket run` waits for the box
+# to exit and returns 0 when it did. The old mf keeps serving when there is no room (the timer
+# retries next tick, and a bounded deferral counter eventually fails loudly instead of deferring
+# forever), and once there is room the old mf's freed slot plus the checked one leaves room for
+# mf's successor even if another box (dev3 on 2026-12-12) takes a slot in the gap.
+own=$(sed -n '/^  own:/,/^  [a-zA-Z]/p' "$new/mf.yaml")
+own_mem=$(printf '%s\n' "$own" | awk '/limits:/ { for (i=1;i<=NF;i++) if ($i == "memory:") { m=$(i+1); gsub(/[},]/,"",m); print m; exit } }')
+own_cpus=$(printf '%s\n' "$own" | awk '/limits:/ { for (i=1;i<=NF;i++) if ($i == "cpus:") { c=$(i+1); gsub(/[},]/,"",c); print c; exit } }')
+[ -n "$own_mem" ] && [ -n "$own_cpus" ] || { echo "deploy: no zone.own.limits memory/cpus in $new/mf.yaml" >&2; exit 1; }
+room=$SHARE/deploy-room
+rm -rf "$room"
+mkdir -p "$room/prog"
+: > "$room/prog/.keep"
+cat > "$room/check.yaml" <<EOF
+program:
+  name: mf-deploy-room-check
+  command: [sh, -c, "exit 0"]
+  source: prog
+placement:
+  node_selector: { publish: "true" }
+zone:
+  name: mf-deploy-room-check
+  limits: { memory: $own_mem, cpus: $own_cpus, timeout: 2m }
+EOF
+rc=0
+timeout 180 sg wicket-operators -c "wicket run --workdir '$room' '$room/check.yaml'" > "$room/log" 2>&1 || rc=$?
+if [ "$rc" != 0 ]; then
+  # Wicket's scheduler refusals for want of room are the only deferral: any other failure (a
+  # manifest wicket rejects, a down node, sg, the timeout) is a broken deploy and must show as one.
+  if grep -Eqi 'no room (on this node|for the box)|no node of this tenant may take this box|may start at most [0-9]+ boxes' "$room/log"; then
+    max=${MF_DEPLOY_ROOM_DEFER_MAX:-3}
+    n=$(cat "$SHARE/deploy-room-deferred" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    if [ "$n" -gt "$max" ]; then
+      echo "deploy: still no room on home1 for another $own_mem box beside mf after $max deferrals; not deploying (old mf still serving): $(tail -3 "$room/log" | tr '\n' ' ')" >&2
+      rm -rf "$room"
+      exit 1
+    fi
+    printf '%s\n' "$n" > "$SHARE/deploy-room-deferred"
+    echo "deploy: no room on home1 for another $own_mem box beside mf right now (deferral $n/$max; old mf still serving; the timer retries): $(tail -3 "$room/log" | tr '\n' ' ')" >&2
+    rm -rf "$room"
+    exit 0
+  fi
+  echo "deploy: room check failed (exit $rc, not a no-room refusal); old mf still serving: $(tail -5 "$room/log" | tr '\n' ' ')" >&2
+  rm -rf "$room"
+  exit 1
+fi
+rm -rf "$room" "$SHARE/deploy-room-deferred"
+
 # Tell the running mf this restart is a deploy's (mf-zow), so its successor doesn't report a crash:
 # a crash and a deploy look the same in mf-wicket's restart count. An mf from before that route
 # answers 404, and that is only a line: the restarted mf then says the restart was no deploy's.
