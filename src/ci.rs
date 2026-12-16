@@ -9,7 +9,7 @@
 //! profiles, and a job's `runs-on` picks one. It is re-read for every run and is
 //! never read from the branch under test.
 
-use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, set_job_priority, take_box_started, without_permit};
+use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, take_box_started, without_permit};
 pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_FILES, job_box_started, running_since};
 #[cfg(test)]
 pub use crate::ci_spawn::box_started_for_test;
@@ -1603,10 +1603,11 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     let write_m = &write_m;
                     sc.spawn(move || {
                         let profile = &settings.profiles[&pj.runs_on];
+                        // Main's jobs, then a merge queue candidate's, then a branch's get a slot and
+                        // room first, each oldest first (mf-126, mf-h19): set before the permit.
+                        ci_spawn::set_job_class(if job.git_ref == MAIN { 0 } else if job.pushed_by == "mf-queue" { 1 } else { ci_spawn::CLASS_BRANCH });
                         // A runner's job (mf-chb.9) runs elsewhere: it takes none of this server's slots.
                         let _permit = profile.runner.is_none().then(crate::ci_spawn::take_permit);
-                        // Main's and the merge queue's jobs get room first (mf-126).
-                        set_job_priority(job.git_ref == MAIN || job.pushed_by == "mf-queue");
                         ci_spawn::set_run_stop(queue_run.then(|| Arc::clone(stop)));
                         let timeout = match &adopted {
                             Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),

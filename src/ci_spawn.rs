@@ -27,20 +27,58 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// At most this many CI jobs at once, across every run: [ci] jobs, as
-/// it was when the server started.
+/// it was when the server started. Jobs waiting for a permit are served in order, not as the
+/// condvar happens to wake them (mf-h19): main's first, then a merge queue candidate's, then a
+/// branch's, each class oldest first, so a freed slot never goes to a branch job while a main or
+/// queue job waits, except that a branch job waiting longer than [`BRANCH_AGE`] counts as a queue
+/// job's (with its own ticket), so a busy queue can't hold branch jobs back without bound.
 struct Permits {
-    free: Mutex<usize>,
+    state: Mutex<PermitState>,
     freed: Condvar,
 }
 
+struct PermitState {
+    free: usize,
+    /// Who waits: (class, ticket, since).
+    waiting: Vec<(u8, u64, Instant)>,
+    next_ticket: u64,
+}
+
+/// How long a branch job waits for a slot before it ranks with the merge queue's (mf-h19).
+const BRANCH_AGE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(600) };
+const BRANCH_AGE_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(5) };
+
 impl Permits {
-    fn take(&self) -> PermitGuard<'_> {
-        let mut f = self.free.lock().unwrap();
-        while *f == 0 {
-            f = self.freed.wait(f).unwrap();
+    fn new(jobs: usize) -> Permits {
+        Permits { state: Mutex::new(PermitState { free: jobs, waiting: vec![], next_ticket: 0 }), freed: Condvar::new() }
+    }
+
+    /// Waits for the first place in the order and a free permit, then takes it.
+    fn acquire(&self) {
+        let mut st = self.state.lock().unwrap();
+        let ticket = st.next_ticket;
+        st.next_ticket += 1;
+        st.waiting.push((job_class(), ticket, Instant::now()));
+        // A branch job past BRANCH_AGE ranks as a queue job's: checked again every poll, as no
+        // release need come to wake it.
+        let first = |st: &PermitState| st.waiting.iter().map(|(c, t, since)| (if *c > 1 && since.elapsed() >= BRANCH_AGE { 1 } else { *c }, *t)).min().map(|(_, t)| t);
+        while st.free == 0 || first(&st) != Some(ticket) {
+            st = self.freed.wait_timeout(st, BRANCH_AGE_POLL).unwrap().0;
         }
-        *f -= 1;
+        st.waiting.retain(|(_, t, _)| *t != ticket);
+        st.free -= 1;
         HOLDS_PERMIT.set(true);
+        // The next in order may be able to go too.
+        self.freed.notify_all();
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().free += 1;
+        self.freed.notify_all();
+    }
+
+    fn take(&self) -> PermitGuard<'_> {
+        self.acquire();
         PermitGuard(self)
     }
 }
@@ -50,25 +88,37 @@ struct PermitGuard<'a>(&'a Permits);
 impl Drop for PermitGuard<'_> {
     fn drop(&mut self) {
         HOLDS_PERMIT.set(false);
-        *self.0.free.lock().unwrap() += 1;
-        self.0.freed.notify_one();
+        self.0.release();
     }
 }
 
+/// A branch job's class: after main's (0) and a merge queue candidate's (1).
+pub(crate) const CLASS_BRANCH: u8 = 2;
+
 thread_local! {
-    /// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126): its boxes
-    /// get room before any branch job's.
-    static JOB_PRIORITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The class of the job this thread runs (mf-126, mf-h19): main's, a merge-queue candidate's,
+    /// or a branch's. Its permit and its boxes' room are served in this order.
+    static JOB_CLASS: std::cell::Cell<u8> = const { std::cell::Cell::new(CLASS_BRANCH) };
+}
+
+fn job_class() -> u8 {
+    JOB_CLASS.get()
 }
 
 /// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126).
 pub(crate) fn job_priority() -> bool {
-    JOB_PRIORITY.get()
+    JOB_CLASS.get() < CLASS_BRANCH
 }
 
-/// Marks this thread's job as main's or a merge-queue candidate's, or not (mf-126).
+/// Gives this thread's job its class: 0 main's, 1 a merge-queue candidate's, else a branch's
+/// (mf-126, mf-h19). Set before the job takes its permit.
+pub(crate) fn set_job_class(class: u8) {
+    JOB_CLASS.set(class.min(CLASS_BRANCH));
+}
+
+/// The same, as a flag: main's or a merge-queue candidate's, or not (mf-126).
 pub(crate) fn set_job_priority(on: bool) {
-    JOB_PRIORITY.set(on);
+    set_job_class(if on { 1 } else { CLASS_BRANCH });
 }
 
 thread_local! {
@@ -85,23 +135,21 @@ pub(crate) fn without_permit<T>(f: impl FnOnce() -> T) -> T {
     if !HOLDS_PERMIT.get() {
         return f();
     }
+    without_permit_in(permits(), f)
+}
+
+fn without_permit_in<T>(p: &'static Permits, f: impl FnOnce() -> T) -> T {
+    if !HOLDS_PERMIT.get() {
+        return f();
+    }
     /// Takes the permit back however `f` ends, so the job's own guard gives back exactly one.
     struct Retake(&'static Permits);
     impl Drop for Retake {
         fn drop(&mut self) {
-            let mut f = self.0.free.lock().unwrap();
-            while *f == 0 {
-                f = self.0.freed.wait(f).unwrap();
-            }
-            *f -= 1;
-            HOLDS_PERMIT.set(true);
+            self.0.acquire();
         }
     }
-    let p = permits();
-    {
-        *p.free.lock().unwrap() += 1;
-        p.freed.notify_one();
-    }
+    p.release();
     HOLDS_PERMIT.set(false);
     let _retake = Retake(p);
     f()
@@ -121,7 +169,7 @@ fn permits() -> &'static Permits {
 }
 
 pub(crate) fn set_permits(jobs: usize) {
-    let _ = PERMITS.set(Permits { free: Mutex::new(jobs), freed: Condvar::new() });
+    let _ = PERMITS.set(Permits::new(jobs));
 }
 
 pub(crate) fn take_permit() -> impl Drop {
@@ -131,7 +179,7 @@ pub(crate) fn take_permit() -> impl Drop {
 /// One of the job permits, from a pool of one when no worker made the pool (mf-26g's tests).
 #[cfg(test)]
 pub(crate) fn test_permit() -> impl Drop {
-    PERMITS.get_or_init(|| Permits { free: Mutex::new(1), freed: Condvar::new() }).take()
+    PERMITS.get_or_init(|| Permits::new(1)).take()
 }
 
 /// When each running job's box started running, after any wait for room (Alex, 2026-12-06: waiting
@@ -2473,6 +2521,129 @@ mod tests {
         set_run_stop(Some(Arc::clone(&stop)));
         assert!(run_stopped(), "a job of a stopped run asks for no box");
         set_run_stop(None);
+    }
+
+    #[test]
+    fn a_freed_slot_goes_to_main_then_a_queue_candidate_then_a_branch_job_each_oldest_first() {
+        // mf-h19: slots were taken in no order, so a branch job could take the slot a main job
+        // waited for.
+        let p: &'static Permits = Box::leak(Box::new(Permits::new(1)));
+        let held = p.take();
+        let order = Arc::new(Mutex::new(Vec::<&str>::new()));
+        let mut threads = vec![];
+        for (name, class) in [("branch1", 2u8), ("branch2", 2), ("queue", 1), ("main", 0)] {
+            let order = order.clone();
+            threads.push(std::thread::spawn(move || {
+                set_job_class(class);
+                let g = p.take();
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(30));
+                drop(g);
+            }));
+            // Each joins the line after the one before it.
+            let until = Instant::now() + Duration::from_secs(5);
+            while p.state.lock().unwrap().waiting.len() < threads.len() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        drop(held);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["main", "queue", "branch1", "branch2"]);
+    }
+
+    #[test]
+    fn a_branch_job_that_has_waited_long_ranks_with_the_queue_and_jobs_sharing_a_fetch_all_finish() {
+        // mf-h19 review: (1) strict order must not starve a branch job without bound; (2) a slot
+        // per job sharing one fetch, with main and queue jobs arriving while the waiters wait.
+        let p: &'static Permits = Box::leak(Box::new(Permits::new(1)));
+        let held = p.take();
+        let order = Arc::new(Mutex::new(Vec::<&str>::new()));
+        let mut threads = vec![];
+        let mut join = |name: &'static str, class: u8, order: Arc<Mutex<Vec<&'static str>>>| {
+            threads.push(std::thread::spawn(move || {
+                set_job_class(class);
+                let g = p.take();
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+                drop(g);
+            }));
+            let n = threads.len();
+            let until = Instant::now() + Duration::from_secs(5);
+            while p.state.lock().unwrap().waiting.len() < n && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        join("branch", 2, order.clone());
+        std::thread::sleep(BRANCH_AGE + Duration::from_millis(200));
+        join("queue1", 1, order.clone());
+        join("queue2", 1, order.clone());
+        join("main", 0, order.clone());
+        drop(held);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["main", "branch", "queue1", "queue2"], "the old branch job goes after main, ahead of the later queue jobs");
+
+        // One slot per job sharing a fetch: a leader and two waiters hold all three; the waiters
+        // give theirs back while they wait, so main's and the queue's jobs get them.
+        let p: &'static Permits = Box::leak(Box::new(Permits::new(3)));
+        let fetched = Arc::new((Mutex::new(false), Condvar::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
+        let mut handles = vec![];
+        for name in ["leader", "waiter1", "waiter2"] {
+            let (fetched, done_tx) = (fetched.clone(), done_tx.clone());
+            handles.push(std::thread::spawn(move || {
+                set_job_class(2);
+                let g = p.take();
+                if name == "leader" {
+                    let (m, c) = &*fetched;
+                    // The fetch ends once the arrivals below have all run.
+                    let mut ok = m.lock().unwrap();
+                    while !*ok {
+                        ok = c.wait(ok).unwrap();
+                    }
+                } else {
+                    let (m, c) = &*fetched;
+                    without_permit_in(p, || {
+                        let mut ok = m.lock().unwrap();
+                        while !*ok {
+                            ok = c.wait(ok).unwrap();
+                        }
+                    });
+                }
+                drop(g);
+                done_tx.send(name).unwrap();
+            }));
+        }
+        // All three hold a slot; then the waiters release theirs. Main's and queue jobs arrive.
+        let until = Instant::now() + Duration::from_secs(5);
+        while p.state.lock().unwrap().free != 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (name, class) in [("main", 0u8), ("queue", 1)] {
+            let done_tx = done_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                set_job_class(class);
+                drop(p.take());
+                done_tx.send(name).unwrap();
+            }));
+        }
+        let mut done = vec![];
+        for _ in 0..2 {
+            done.push(done_rx.recv_timeout(Duration::from_secs(10)).expect("main's and the queue's jobs get the slots the waiters gave back"));
+        }
+        done.sort();
+        assert_eq!(done, ["main", "queue"]);
+        *fetched.0.lock().unwrap() = true;
+        fetched.1.notify_all();
+        for _ in 0..3 {
+            done.push(done_rx.recv_timeout(Duration::from_secs(10)).expect("the leader and its waiters all finish"));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 
     #[test]
