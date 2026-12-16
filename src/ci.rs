@@ -673,9 +673,26 @@ struct BoxAdoption {
     resume: Resume,
 }
 
+/// Stops a recorded box a restarted mf does not adopt (mf-6ti) by keeping its secret in the job
+/// feed with `alive` answering 410 (the box's watchdog ends the job), then forgets its record. The
+/// feed keeps the slot until the box posts its exit or `survive_parent`'s hour passes.
+fn stop_unadopted_box(feed: &ci_spawn::Feed, c: &rusqlite::Connection, b: &crate::store::SpawnBox) {
+    feed.stop_unadopted(
+        &b.secret,
+        b.tarball.as_ref().map(std::path::PathBuf::from),
+        std::path::Path::new(&b.log),
+        b.result.as_ref().map(std::path::PathBuf::from),
+        b.out.as_ref().map(std::path::PathBuf::from),
+    );
+    if let Err(e) = crate::store::spawn_box_remove(c, &b.secret) {
+        eprintln!("mf ci: forgetting box {} of run {} {}: {e:#}", b.run_id, b.run, b.job);
+    }
+}
+
 /// Takes over the boxes wicket still runs for jobs the old mf started (mf-vgm): each gets its
-/// feed slot again with the secret it knows, its job stays claimed, and a run whose every
-/// unfinished job is one of them is resumed rather than queued again. Returns those runs, and the
+/// feed slot again with the secret it knows, its job stays claimed, and a run with at least one
+/// running job box is resumed rather than queued again, its jobs still waiting for room started as
+/// new. Any recorded box it does not adopt is stopped (mf-6ti). Returns those runs, and the
 /// working directories a sweep must leave alone.
 fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::path::PathBuf>) {
     let (mut adoptions, mut keep) = (vec![], vec![]);
@@ -701,8 +718,8 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
     let r = match &settings.sandbox {
         Sandbox::Spawn(r) => r,
         _ => {
-            // A config change away from spawn leaves no feed to adopt on: the runs are queued
-            // again as any restart's were.
+            // A config change away from spawn leaves no feed to adopt or stop boxes on: the runs
+            // are queued again as any restart's were, and their records go.
             for b in &records {
                 crate::store::spawn_box_remove(&c, &b.secret).ok();
             }
@@ -713,6 +730,8 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
         Ok(f) => f,
         Err(e) => {
             eprintln!("mf ci: adopting boxes: {e:#}");
+            // No feed to answer 410 on: just forget the records, without gateway calls that can't
+            // stop anything when the feed itself didn't start.
             for b in &records {
                 crate::store::spawn_box_remove(&c, &b.secret).ok();
             }
@@ -728,7 +747,7 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
             // Wicket didn't say: no box is safe to adopt, and the runs are queued again.
             eprintln!("mf ci: asking wicket for the boxes a stopped server started: {e:#}");
             for b in &records {
-                crate::store::spawn_box_remove(&c, &b.secret).ok();
+                stop_unadopted_box(feed, &c, b);
             }
             return (adoptions, keep);
         }
@@ -742,7 +761,7 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
             Ok(r) => r,
             Err(_) => {
                 for b in &boxes {
-                    crate::store::spawn_box_remove(&c, &b.secret).ok();
+                    stop_unadopted_box(feed, &c, b);
                 }
                 continue;
             }
@@ -751,7 +770,7 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
             Ok(Some(n)) if n.status == "running" => n,
             _ => {
                 for b in &boxes {
-                    crate::store::spawn_box_remove(&c, &b.secret).ok();
+                    stop_unadopted_box(feed, &c, b);
                 }
                 continue;
             }
@@ -762,7 +781,7 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
             if b.run == note.run as i64 {
                 this_run.push(b);
             } else {
-                crate::store::spawn_box_remove(&c, &b.secret).ok();
+                stop_unadopted_box(feed, &c, &b);
             }
         }
         let boxes = this_run;
@@ -770,15 +789,17 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
             continue;
         }
         let open: Vec<String> = note.jobs.iter().filter(|j| matches!(j.status.as_str(), "queued" | "running")).map(|j| j.job.clone()).collect();
-        let adoptable = !open.is_empty()
-            && open.iter().all(|job| {
-                boxes.iter().any(|b| b.job_box && &b.job == job && !b.run_id.is_empty() && running.get(&b.run_id).copied() == Some(true))
-            });
+        let running_box = |job: &str| boxes.iter().any(|b| b.job_box && &b.job == job && !b.run_id.is_empty() && running.get(&b.run_id).copied() == Some(true));
+        // No recorded job box for this job: either it was waiting for room, or the old mf died
+        // between wicket answering its spawn and the spawn_boxes record being written. Neither can
+        // be adopted; starting it again is no worse than the old whole-run requeue, which did too.
+        let no_box_record = |job: &str| !boxes.iter().any(|b| b.job_box && &b.job == job);
+        let adoptable = !open.is_empty() && open.iter().any(|job| running_box(job)) && open.iter().all(|job| running_box(job) || no_box_record(job));
         if !adoptable {
-            // A box that ended meanwhile (or a run with a job no box is running) is queued
-            // again as any restart's run was.
+            // A box that ended meanwhile, or a run with no running box left, is queued again as
+            // any restart's run was; its boxes are stopped so they don't outlive their feed.
             for b in &boxes {
-                crate::store::spawn_box_remove(&c, &b.secret).ok();
+                stop_unadopted_box(feed, &c, b);
             }
             continue;
         }
@@ -787,7 +808,7 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
         if let Err(e) = forge.write_ci_note(&repo, &resume_note) {
             eprintln!("mf ci: {name}@{sha}: taking over its boxes: {e:?}");
             for b in &boxes {
-                crate::store::spawn_box_remove(&c, &b.secret).ok();
+                stop_unadopted_box(feed, &c, b);
             }
             continue;
         }
@@ -800,12 +821,14 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
         };
         let mut adopted = HashMap::new();
         for b in &boxes {
-            if b.job_box && running.get(&b.run_id).copied() == Some(true) {
+            let take = b.job_box && !b.run_id.is_empty() && open.iter().any(|job| job == &b.job) && running.get(&b.run_id).copied() == Some(true) && !adopted.contains_key(&b.job);
+            if take {
                 keep.push(std::path::PathBuf::from(&b.dir));
                 adopted.insert(b.job.clone(), b.clone());
             } else {
-                // A fetch box, or one that ended: no job comes back to it.
-                crate::store::spawn_box_remove(&c, &b.secret).ok();
+                // A fetch box, one that ended, or one for a job no longer open: no job comes back
+                // to it.
+                stop_unadopted_box(feed, &c, b);
             }
         }
         eprintln!("mf ci: {name}@{}: run {} goes on with the box of {}; taken over", &sha[..12.min(sha.len())], resume_note.run, open.join(", "));
@@ -4551,6 +4574,286 @@ right: 2</failure></testcase>
         let waiting = crate::store::spool_waiting(&c).unwrap();
         assert!(waiting.iter().any(|j| j.repo == "r" && j.sha == sha), "the run waits in the spool again: {waiting:?}");
         drop(holder);
+    }
+
+    /// A gateway for one restart's box adoption: `children` names the boxes still running, and
+    /// `expose` accepts the job feed offer.
+    fn adoption_gateway(running: &[&'static str]) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let list = serde_json::Value::Array(running.iter().map(|r| serde_json::json!({ "run": r, "state": "running" })).collect()).to_string();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "expose" => "exposed".to_string(),
+                    "children" => list.clone(),
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        format!("http://127.0.0.1:{port}/mcp")
+    }
+
+    /// A restart gateway for a run with more than one box (mf-6ti): each spawn runs the real
+    /// bootstrap with a run id of its own and `children` reports every spawned box as running.
+    fn multi_restart_gateway(feed: &ci_spawn::Feed, base: PathBuf) -> (String, Arc<Mutex<Vec<String>>>) {
+        let feed_port = feed.port;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let spawns: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let sp = spawns.clone();
+        let base_id = format!("run_01testmulti{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        std::thread::spawn(move || {
+            let mut i = 0usize;
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let run = format!("{base_id}b{i}");
+                        sp.lock().unwrap().push(run.clone());
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+                        let mut args = cmd[3..].to_vec();
+                        let dir = base.join(format!("box{i}"));
+                        std::fs::create_dir_all(&dir).unwrap();
+                        args[4] = dir.display().to_string();
+                        i += 1;
+                        let mut child = Command::new("bash").arg("-c").arg(ci_spawn::BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                        });
+                        format!("started {run} on node local")
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "children" => {
+                        let list: Vec<serde_json::Value> = sp.lock().unwrap().iter().map(|r| serde_json::json!({ "run": r, "state": "running" })).collect();
+                        serde_json::Value::Array(list).to_string()
+                    }
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        "no message".into()
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), spawns)
+    }
+
+    fn feed_alive(feed: &ci_spawn::Feed, secret: &str) -> std::result::Result<ureq::Response, ureq::Error> {
+        ureq::get(&format!("http://127.0.0.1:{}/job/{secret}/alive", feed.port)).call()
+    }
+
+    #[test]
+    fn a_resumed_run_starts_its_waiting_job_as_a_new_box_and_stops_an_unadopted_one() {
+        // mf-6ti: a run with one job box still running and another waiting for room is resumed:
+        // the running box is adopted, the waiting job is started as a new box, and a box that
+        // cannot be adopted (here a fetch box) is stopped with wicket.
+        drop(test_permit());
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, spawns) = multi_restart_gateway(feed, children.path().to_path_buf());
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n  wait:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        let sha = f.commit_file("agent/mf-vgm", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let go = children.path().join("go");
+        let script = format!("echo started > \"$MF_BOX/started\"\nwhile [ ! -e {go} ]; do sleep 0.05; done\necho after-the-restart\nexit 0\n", go = go.display());
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), &script);
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        record.worker = "old:gone".into();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::spawn_box_add(&c, &record).unwrap();
+        // A fetch box of the same run, still "running": it is not adopted and must be stopped.
+        let fetch = crate::store::SpawnBox {
+            secret: "old-fetch".into(),
+            worker: "old:gone".into(),
+            run_id: "run_old_fetch".into(),
+            repo: "r".into(),
+            git_ref: "refs/heads/agent/mf-vgm".into(),
+            sha: sha.clone(),
+            run: 42,
+            job: "ci/test".into(),
+            log: children.path().join("fetch.log").display().to_string(),
+            timeout_s: 60,
+            started: 1,
+            dir: children.path().join("fetch-dir").display().to_string(),
+            tarball: None,
+            result: None,
+            out: None,
+            job_box: false,
+        };
+        crate::store::spawn_box_add(&c, &fetch).unwrap();
+        drop(c);
+        wait_for("the old box to fetch its payload and run", || children.path().join("box0/started").exists().then_some(()));
+        feed.drop_slot(&record.secret);
+        // The old note's second job was still waiting for room: running, with no box behind it.
+        let started = chrono::Utc::now().to_rfc3339();
+        let note: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "running", "run": 42, "sha": sha, "ref": "refs/heads/agent/mf-vgm", "started": started,
+            "log": "mf ci log 42", "pushed_by": "alex", "worker": "old:gone",
+            "jobs": [
+                { "job": "ci/test", "runs_on": "default", "status": "running", "attempt": 1, "started": started },
+                { "job": "ci/wait", "runs_on": "default", "status": "running", "attempt": 1, "started": started }
+            ]
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &note).unwrap();
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        assert!(matches!(feed_alive(feed, "old-fetch"), Err(ureq::Error::Status(410, _))), "the unadopted fetch box is told 410 by the feed");
+        feed.drop_slot("old-fetch");
+        // Let the adopted job finish: the waiting job was waiting for room, and gets a box of its
+        // own once the permit is free.
+        std::fs::write(&go, "").unwrap();
+        let done = wait_for("the resumed run's verdict", || {
+            let n = f.forge.ci_note(&f.bare, &sha).ok().flatten()?;
+            (n.status != "running" && n.status != "queued").then_some(n)
+        });
+        assert_eq!(done.status, "pass", "{done:?}");
+        assert_eq!((done.jobs[0].status.as_str(), done.jobs[1].status.as_str()), ("pass", "pass"), "{done:?}");
+        assert_eq!(spawns.lock().unwrap().len(), 2, "only the waiting job got a new box: {:?}", *spawns.lock().unwrap());
+        let log1 = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), 42, Some("ci/test"))).unwrap();
+        assert!(log1.contains("adopted its job's box") && log1.contains("after-the-restart"), "{log1}");
+        assert!(log_file(&f.forge.root.logs_dir().join("r"), 42, Some("ci/wait")).is_file(), "the waiting job's new box wrote its log");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::spawn_boxes(&c).unwrap().is_empty(), "all records are gone once the run ends");
+        drop(holder);
+    }
+
+    #[test]
+    fn an_unadopted_box_is_told_410_and_ends_its_job() {
+        // mf-6ti review: a box that is not adopted must really stop. The feed answers its own
+        // `alive` polling with 410 (the mf-b5a watchdog path), so the running job ends; no wicket
+        // tool called "stop" is used.
+        drop(test_permit());
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, _spawns) = multi_restart_gateway(feed, children.path().to_path_buf());
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit("agent/mf-6ti-unadopted", Some("main"), "f");
+        let script = "echo started > \"$MF_BOX/started\"\nwhile [ \"$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' \"$MF_FEED/alive\" 2>/dev/null)\" != 410 ]; do sleep 0.05; done\necho stopped > \"$MF_BOX/stopped\"\n";
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), script);
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        record.worker = "old:gone".into();
+        crate::store::spawn_box_add(&crate::store::open(&f.forge.root.dir).unwrap(), &record).unwrap();
+        wait_for("the old box's job to start", || children.path().join("box0/started").exists().then_some(()));
+        assert!(feed_alive(feed, &record.secret).is_ok(), "the box is alive before the restart");
+        // The run concluded meanwhile, so its box is not adopted.
+        let mut note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        note.status = "fail".into();
+        f.forge.write_ci_note(&f.bare, &note).unwrap();
+        let (adoptions, _) = adopt_boxes(&f.forge, &[]);
+        assert!(adoptions.is_empty(), "a finished run adopts no box");
+        wait_for("the unadopted box's job to end after alive answered 410", || children.path().join("box0/stopped").exists().then_some(()));
+        wait_for("the box to finish and post its exit", || (!children.path().join("box0/.mf-peak").exists()).then_some(()));
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::spawn_boxes(&c).unwrap().is_empty(), "the unadopted box's record is gone");
+        drop(holder);
+    }
+
+    #[test]
+    fn a_restart_adopts_running_boxes_while_other_jobs_wait_and_stops_the_rest() {
+        // mf-6ti: a run with one job's box still running and another job still waiting for room
+        // used to be queued whole; now the running box is adopted, the waiting job is left to be
+        // started new by the resumed run, and any recorded box that isn't adopted is stopped.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let gw = adoption_gateway(&["run_old_first", "run_old_fetch", "run_old_other"]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit("agent/mf-6ti", Some("main"), "f");
+        let started = chrono::Utc::now().to_rfc3339();
+        let note: crate::forge::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "running", "run": 42, "sha": sha, "ref": "refs/heads/agent/mf-6ti", "started": started,
+            "log": "mf ci log 42", "pushed_by": "alex", "worker": "old:gone",
+            "jobs": [
+                { "job": "ci/first", "runs_on": "default", "status": "running", "attempt": 1, "started": started },
+                { "job": "ci/second", "runs_on": "default", "status": "running", "attempt": 1, "started": started }
+            ]
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &note).unwrap();
+        let dirs = tempfile::tempdir().unwrap();
+        let mk = |secret: &str, run_id: &str, job: &str, job_box: bool, run: i64| crate::store::SpawnBox {
+            secret: secret.into(),
+            worker: "old:gone".into(),
+            run_id: run_id.into(),
+            repo: "r".into(),
+            git_ref: "refs/heads/agent/mf-6ti".into(),
+            sha: sha.clone(),
+            run,
+            job: job.into(),
+            log: dirs.path().join(format!("{secret}.log")).display().to_string(),
+            timeout_s: 60,
+            started: 1,
+            dir: dirs.path().join(format!("{secret}-dir")).display().to_string(),
+            tarball: None,
+            result: None,
+            out: None,
+            job_box,
+        };
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let first = mk("s1", "run_old_first", "ci/first", true, 42);
+        crate::store::spawn_box_add(&c, &first).unwrap();
+        // A fetch box of this run, and a job box of another run of the commit: neither is adopted.
+        crate::store::spawn_box_add(&c, &mk("s2", "run_old_fetch", "ci/first", false, 42)).unwrap();
+        crate::store::spawn_box_add(&c, &mk("s3", "run_old_other", "ci/first", true, 41)).unwrap();
+        drop(c);
+
+        let (adoptions, keep) = adopt_boxes(&f.forge, &[]);
+        assert_eq!(adoptions.len(), 1, "the run is resumed, not queued whole");
+        let a = &adoptions[0];
+        assert_eq!(a.repo, "r");
+        assert_eq!(a.sha, sha);
+        assert_eq!(a.resume.boxes.keys().map(String::as_str).collect::<Vec<_>>(), ["ci/first"], "only the running job box is adopted; the waiting job starts new");
+        assert_eq!(a.resume.boxes["ci/first"].secret, "s1");
+        assert_eq!(keep, vec![PathBuf::from(&first.dir)], "only the adopted box's working directory is kept");
+        for secret in ["s2", "s3"] {
+            assert!(matches!(feed_alive(&feed, secret), Err(ureq::Error::Status(410, _))), "unadopted box {secret} is told 410 by the feed");
+        }
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let left: Vec<String> = crate::store::spawn_boxes(&c).unwrap().into_iter().map(|b| b.secret).collect();
+        assert_eq!(left, ["s1"], "only the adopted box is still on record");
+        feed.drop_slot("s2");
+        feed.drop_slot("s3");
+        let after = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(after.status, "running");
+        assert_eq!(after.worker.as_deref(), Some(me()), "the resumed run belongs to this worker");
     }
 
     #[test]

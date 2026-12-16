@@ -611,6 +611,55 @@ impl Feed {
         self.slots.lock().unwrap().get(secret).and_then(|s| s.node.clone())
     }
 
+    /// Stops a box a restarted mf cannot adopt (mf-6ti): keeps its secret in the feed with `alive`
+    /// answering 410, so the box's watchdog ends its job (mf-b5a). The slot stays until the box
+    /// posts its exit or `survive_parent`'s hour passes, so a late poll still hears it.
+    pub(crate) fn stop_unadopted(&self, secret: &str, tarball: Option<std::path::PathBuf>, log: &Path, result: Option<std::path::PathBuf>, out: Option<std::path::PathBuf>) {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .or_else(|_| std::fs::OpenOptions::new().write(true).open("/dev/null"))
+            .expect("opening the stopped box's log or /dev/null");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let slots = self.slots.clone();
+        let key = secret.to_string();
+        slots.lock().unwrap().insert(
+            key.clone(),
+            Slot {
+                payload: Arc::new(tarball.unwrap_or_default()),
+                log: Arc::new(Mutex::new(log)),
+                exit: None,
+                fetched: false,
+                result: result.map(Arc::new),
+                out: out.map(Arc::new),
+                node: None,
+                received: Default::default(),
+                stop: Some(stop),
+                git: None,
+            },
+        );
+        // Only a test outlives the slot in seconds; a real box has survive_parent's hour.
+        let ttl = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(3600) };
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + ttl;
+            loop {
+                let keep = {
+                    let g = slots.lock().unwrap();
+                    match g.get(&key) {
+                        None => return,
+                        Some(s) => s.exit.is_none() && Instant::now() < deadline,
+                    }
+                };
+                if !keep {
+                    slots.lock().unwrap().remove(&key);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(if cfg!(test) { 20 } else { 1000 }));
+            }
+        });
+    }
+
     /// A test's stand-in for a restart dropping this process's in-memory feed: its port stays (a
     /// restarted mf listens on the same one), but the slot goes.
     #[cfg(test)]
