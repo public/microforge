@@ -1211,6 +1211,28 @@ pub fn log_file(logs: &Path, run: u64, job: Option<&str>) -> PathBuf {
     }
 }
 
+/// Whether any other planned job needs `id`, directly or through a chain of needs.
+fn has_dependent(plan: &[PlannedJob], id: &str) -> bool {
+    let mut seen: Vec<String> = vec![];
+    let mut todo = vec![id.to_string()];
+    while let Some(cur) = todo.pop() {
+        for j in plan {
+            if j.needs.iter().any(|n| n == &cur) && !seen.contains(&j.id) {
+                seen.push(j.id.clone());
+                todo.push(j.id.clone());
+            }
+        }
+    }
+    !seen.is_empty()
+}
+
+/// Whether a publishing job's files wait for the run's gating jobs: always when signed (mf-3mx),
+/// and when unsigned unless another planned job needs its package as soon as it passes (mf-1l4,
+/// as mf's own deploy needs mf-main from the run that builds it).
+fn hold_publish(plan: &[PlannedJob], job: &PlannedJob) -> bool {
+    job.publish.as_ref().is_some_and(|p| !p.sign.is_empty() || !has_dependent(plan, &job.id))
+}
+
 /// The jobs a run of `job` keeps from the commit's last note: those that passed, except a
 /// publishing job (mf-22u) that passed on a branch, which runs again on main (only a run on
 /// main publishes, so keeping its branch pass would publish nothing).
@@ -1506,6 +1528,13 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
         write(&note)?;
     }
 
+    // Whether a job here may publish: a run on main, of a commit on main (mf-22u).
+    let may_publish = job.git_ref == MAIN && main.as_deref().is_some_and(|m| m == job.sha || git::is_ancestor(&repo, &job.sha, m).unwrap_or(false));
+    // A publishing job on main builds alongside the run's gating jobs, not after its needs
+    // (mf-1l4): its publish is held until the gating jobs pass instead. Only when its publish
+    // is held: one another planned job needs waits for its needs, so it can't publish early
+    // past its gate (mf-1l4 review).
+    let builds_alongside: Vec<bool> = plan.iter().map(|j| may_publish && hold_publish(&plan, j)).collect();
     // Each job runs once everything it needs has passed, in a thread of its
     // own, holding one of the server's job permits; one whose needs failed is
     // skipped. Jobs that passed before (kept) are already done.
@@ -1545,7 +1574,11 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         continue;
                     }
                     let need = |name: &String| n.jobs.iter().find(|r| &r.job == name).map(|r| r.status.clone());
-                    let states: Vec<(String, Option<String>)> = pj.needs.iter().map(|x| (x.clone(), need(x))).collect();
+                    let states: Vec<(String, Option<String>)> = if builds_alongside[i] {
+                        vec![]
+                    } else {
+                        pj.needs.iter().map(|x| (x.clone(), need(x))).collect()
+                    };
                     if let Some((x, _)) = states.iter().find(|(_, st)| !matches!(st.as_deref(), Some("pass") | Some("queued") | Some("running"))) {
                         n.jobs[i].status = "skipped".into();
                         n.jobs[i].summary = Some(format!("needs {x}, which did not pass"));
@@ -1560,6 +1593,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     running += 1;
                     let done_tx = done_tx.clone();
                     let adopted = resume_boxes.get(&pj.id).cloned();
+                    let hold_publish = hold_publish(&plan, pj);
                     let (note_m, settings, logs, repo, main, work_dir) = (&note_m, &settings, &logs, &repo, &main, &work_dir);
                     let write_m = &write_m;
                     sc.spawn(move || {
@@ -1596,9 +1630,8 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                             None => log_file(logs, run, Some(&pj.id)),
                         };
                         let attempt = note_m.lock().unwrap().jobs[i].attempt.unwrap_or(1);
-                        let may_publish = job.git_ref == MAIN && main.as_deref().is_some_and(|m| m == job.sha || git::is_ancestor(repo, &job.sha, m).unwrap_or(false));
                         set_current_job(&job.repo, run, &pj.id);
-                        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
+                        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
                         let publish = pj.publish.as_ref().filter(|_| may_publish);
                         let outcome = match (&adopted, &profile.runner) {
                             (Some(b), _) => match &settings.sandbox {
@@ -2848,13 +2881,13 @@ fn publish_matches(dir: &Path, patterns: &[String]) -> Result<Vec<(String, PathB
 
 /// Publishes a passed job's files on main (mf-22u): each as a file of `version` of the package,
 /// and a `<file>.sig` for each `sign` names, signed with [release]'s key, the signatures last.
-/// A publish block that signs (mf-3mx, Alex 2026-12-03): its files are signed and published only
-/// once the whole run passes, so a signed build passed everything, e2e included. Until then they
-/// are held in MF_ROOT/publish-held/<repo>/<sha>/<job>/; the run's end publishes them or drops
-/// them. One that signs nothing publishes at once, as before (mf's own deploy installs mf-main
-/// from the run that builds it).
+/// A publishing job's files are held in MF_ROOT/publish-held/<repo>/<sha>/<job>/ until the run's
+/// gating jobs pass (mf-3mx, Alex 2026-12-03; mf-1l4): a signed build has passed everything,
+/// e2e included, and an unsigned one goes live when the gate passes too. The run's end publishes
+/// them or drops them. An unsigned publish that another planned job needs publishes at once, as
+/// before, so that job can fetch it (mf's own deploy installs mf-main from the run that builds it).
 fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Path, log_path: &Path) -> Result<()> {
-    if p.sign.is_empty() {
+    if !ctx.hold_publish && p.sign.is_empty() {
         return publish_files(ctx, &job.id, p, dir, log_path);
     }
     let held = held_dir(ctx.forge, ctx.repo_name, ctx.sha).join(job.id.replace('/', "__"));
@@ -2868,18 +2901,22 @@ fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &
     let meta = serde_json::json!({ "job": job.id, "run": ctx.run, "attempt": ctx.attempt, "log": log_path, "publish": p });
     std::fs::write(held.join("publish.json"), serde_json::to_vec_pretty(&meta)?)?;
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log_path) {
-        let _ = writeln!(f, "microforge: publish: {} is signed, so it waits for the whole run to pass (mf-3mx)", p.package);
+        let why = match p.sign.is_empty() {
+            true => "so it waits for the run's gating jobs to pass (mf-1l4)",
+            false => "is signed, so it waits for the run's gating jobs to pass (mf-3mx)",
+        };
+        let _ = writeln!(f, "microforge: publish: {} {why}", p.package);
     }
     Ok(())
 }
 
-/// Where a commit's signed files wait for its run's verdict (mf-3mx).
+/// Where a commit's held publishing files wait for its run's gating jobs (mf-3mx, mf-1l4).
 fn held_dir(forge: &Forge, repo_name: &str, sha: &str) -> PathBuf {
     forge.root.dir.join("publish-held").join(repo_name).join(sha)
 }
 
 /// A run's verdict is final (mf-3mx): passed, its held files are signed and published; anything
-/// else, they are dropped.
+/// else, they are dropped. Also called mid-run once all the gating jobs have passed (mf-1l4).
 fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
     let dir = held_dir(forge, repo_name, &note.sha);
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
@@ -2902,6 +2939,7 @@ fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
                 run: meta["run"].as_u64().unwrap_or(note.run),
                 attempt: meta["attempt"].as_u64().unwrap_or(1) as u32,
                 may_publish: true,
+                hold_publish: false,
                 repo,
                 sha: &note.sha,
                 git_ref: &note.git_ref,
@@ -2911,7 +2949,11 @@ fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
             };
             let log = Path::new(log);
             if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
-                let _ = writeln!(f, "microforge: publish: run {}'s gating jobs all passed: signing and publishing {}", note.run, p.package);
+                let what = match p.sign.is_empty() {
+                    true => "publishing",
+                    false => "signing and publishing",
+                };
+                let _ = writeln!(f, "microforge: publish: run {}'s gating jobs all passed: {what} {}", note.run, p.package);
             }
             if let Err(e) = publish_files(&ctx, job_id, &p, &held.join("files"), log) {
                 eprintln!("mf ci: {repo_name}@{}: publishing {}: {e:#}", &note.sha[..12], p.package);
@@ -3510,6 +3552,8 @@ struct JobCtx<'a> {
     attempt: u32,
     /// Whether a job here may publish: a run on main, of a commit on main (mf-22u).
     may_publish: bool,
+    /// Whether this publishing job's files wait for the run's gating jobs (mf-3mx, mf-1l4).
+    hold_publish: bool,
     repo: &'a Path,
     sha: &'a str,
     git_ref: &'a str,
@@ -5539,6 +5583,25 @@ right: 2</failure></testcase>
 
     fn job(id: &str) -> PlannedJob {
         PlannedJob { id: id.into(), runs_on: "default".into(), lfs: false, needs: vec![], env: BTreeMap::new(), timeout_minutes: None, continue_on_error: false, publish: None, steps: vec![], notice: None }
+    }
+
+    #[test]
+    fn a_publishing_job_holds_its_publish_unless_a_job_needs_it_or_it_is_signed() {
+        let publish = |sign: &[&str]| workflow::Publish { package: "site".into(), version: "${MF_SHA}".into(), files: vec!["a".into()], sign: sign.iter().map(|s| s.to_string()).collect() };
+        let mut b = job("site/build");
+        b.publish = Some(publish(&[]));
+        let mut gate = job("site/gate");
+        assert!(hold_publish(&[gate.clone(), b.clone()], &b), "an unsigned publish waits for its gate");
+        gate.needs = vec!["site/build".into()];
+        assert!(!hold_publish(&[gate.clone(), b.clone()], &b), "a job that needs the package can fetch it at once");
+        let mut mid = job("site/mid");
+        mid.needs = vec!["site/build".into()];
+        let mut end = job("site/end");
+        end.needs = vec!["site/mid".into()];
+        assert!(!hold_publish(&[b.clone(), mid, end], &b), "even through a chain of needs");
+        let mut signed = b.clone();
+        signed.publish = Some(publish(&["a"]));
+        assert!(hold_publish(&[gate, signed.clone()], &signed), "a signed publish always waits");
     }
 
     #[test]

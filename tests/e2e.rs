@@ -2489,6 +2489,160 @@ fn a_signed_build_waits_only_for_gating_jobs_and_a_schedule_runs_on_mains_head()
     assert!(log.contains("nightly-ran"), "{log}");
 }
 
+#[test]
+fn a_publishing_job_builds_alongside_the_gate_and_waits_to_publish_until_it_passes() {
+    // mf-1l4: a publishing job on main does not wait for its needs to build: it runs alongside
+    // the gating jobs and holds its publish until they pass.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "pp"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/pp.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    let go = tmp.path().join("go");
+    std::fs::write(
+        work.join(".mf/workflows/site.yml"),
+        format!("on:\n  push:\n    branches: [main]\njobs:\n  gate:\n    steps:\n      - run: while [ ! -f {} ]; do sleep 0.1; done\n  build:\n    needs: gate\n    steps:\n      - run: mkdir -p dist && echo site > dist/site\n    publish:\n      package: site-main\n      version: ${{MF_SHA}}\n      files: [dist/site]\n", go.display()),
+    )
+    .unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/pp-site"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "site"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/pp-site"]));
+    ok(&mf(&s, &owner, &["-R", "pp", "ci", "wait", "agent/pp-site", "--timeout", "60"]));
+    ok(&mf(&s, &owner, &["-R", "pp", "merge", "agent/pp-site"]));
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    let note = || json(&mf(&s, &owner, &["-R", "pp", "commit", &sha, "--json"]));
+    let job = |id: &str| note()["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned();
+    let published = || mf(&s, &owner, &["-R", "pp", "package", "show", "site-main", &sha, "--json"]).status.success();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !job("site/build").is_some_and(|j| j["status"] == "pass") {
+        assert!(Instant::now() < deadline, "the publishing job didn't build while the gate waited: {}", note());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(job("site/gate").unwrap()["status"], "running", "the gate is still waiting: {}", note());
+    assert!(!published(), "published before the gating job passed");
+    std::fs::write(&go, "go\n").unwrap();
+    while !published() {
+        assert!(Instant::now() < deadline, "never published after the gate passed: {}", note());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    while note()["ci"]["status"] != "pass" {
+        assert!(Instant::now() < deadline, "the run never passed: {}", note());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_publishing_job_that_ran_ahead_of_its_need_drops_the_held_files_when_the_need_fails() {
+    // mf-1l4 review: a publishing job on main builds alongside its needs and holds its files;
+    // when a need fails, the run fails and the held files are dropped, never published.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "ph"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/ph.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    let go = tmp.path().join("go");
+    std::fs::write(
+        work.join(".mf/workflows/site.yml"),
+        format!("on:\n  push:\n    branches: [main]\njobs:\n  gate:\n    steps:\n      - run: while [ ! -f {} ]; do sleep 0.1; done; exit 1\n  build:\n    needs: gate\n    steps:\n      - run: mkdir -p dist && echo site > dist/site\n    publish:\n      package: site-main\n      version: ${{MF_SHA}}\n      files: [dist/site]\n", go.display()),
+    )
+    .unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/ph-site"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "site"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/ph-site"]));
+    ok(&mf(&s, &owner, &["-R", "ph", "ci", "wait", "agent/ph-site", "--timeout", "60"]));
+    ok(&mf(&s, &owner, &["-R", "ph", "merge", "agent/ph-site"]));
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    let note = || json(&mf(&s, &owner, &["-R", "ph", "commit", &sha, "--json"]));
+    let job = |id: &str| note()["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned();
+    let published = || mf(&s, &owner, &["-R", "ph", "package", "show", "site-main", &sha, "--json"]).status.success();
+    let held = root.join("publish-held").join("ph").join(&sha);
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !job("site/build").is_some_and(|j| j["status"] == "pass") {
+        assert!(Instant::now() < deadline, "the publishing job didn't build while the gate waited: {}", note());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(job("site/gate").unwrap()["status"], "running", "the gate is still waiting: {}", note());
+    assert!(!published(), "published before the gating job passed");
+    assert!(held.exists(), "the publishing job's files should be held while the gate waits");
+    std::fs::write(&go, "go\n").unwrap();
+    while note()["ci"]["status"] != "fail" {
+        assert!(Instant::now() < deadline, "the failed gate never failed the run: {}", note());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(job("site/gate").unwrap()["status"], "fail");
+    assert_eq!(job("site/build").unwrap()["status"], "pass", "its build had already run: {}", note());
+    assert!(!published(), "nothing may be published after its gate failed");
+    assert!(!held.exists(), "the held files should be dropped when the run fails");
+    let run = note()["ci"]["run"].as_u64().unwrap().to_string();
+    let log = ok(&mf(&s, &owner, &["-R", "ph", "ci", "log", &run, "--job", "site/build"]));
+    assert!(log.contains("nothing signed or published"), "{log}");
+}
+
+#[test]
+fn a_publishing_job_with_a_dependent_waits_for_its_gate_and_publishes_nothing_if_it_fails() {
+    // mf-1l4 review: a publishing job another job needs publishes as soon as it passes, so it
+    // must keep its needs; if its gate fails, the build and the dependent never run and nothing
+    // is published.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "pd"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/pd.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    let go = tmp.path().join("go");
+    let build_ran = tmp.path().join("build-ran");
+    let deploy_ran = tmp.path().join("deploy-ran");
+    std::fs::write(
+        work.join(".mf/workflows/site.yml"),
+        format!("on:\n  push:\n    branches: [main]\njobs:\n  gate:\n    steps:\n      - run: while [ ! -f {} ]; do sleep 0.1; done; exit 1\n  build:\n    needs: gate\n    steps:\n      - run: touch {} && mkdir -p dist && echo site > dist/site\n    publish:\n      package: site-main\n      version: ${{MF_SHA}}\n      files: [dist/site]\n  deploy:\n    needs: build\n    steps:\n      - run: touch {}\n", go.display(), build_ran.display(), deploy_ran.display()),
+    )
+    .unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/pd-site"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "site"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/pd-site"]));
+    ok(&mf(&s, &owner, &["-R", "pd", "ci", "wait", "agent/pd-site", "--timeout", "60"]));
+    ok(&mf(&s, &owner, &["-R", "pd", "merge", "agent/pd-site"]));
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    let note = || json(&mf(&s, &owner, &["-R", "pd", "commit", &sha, "--json"]));
+    let job = |id: &str| note()["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned();
+    let published = || mf(&s, &owner, &["-R", "pd", "package", "show", "site-main", &sha, "--json"]).status.success();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !job("site/gate").is_some_and(|j| j["status"] == "running") {
+        assert!(Instant::now() < deadline, "the gate never started: {}", note());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // An unsigned publish with a dependent publishes as soon as it passes, so it must not run
+    // until its gate has passed; give a skipped-build run time to show its bypass.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!build_ran.exists(), "the publishing job built before its gate passed: {}", note());
+    assert!(!published(), "published before its gate passed: {}", note());
+    assert!(!deploy_ran.exists(), "the dependent ran before the gate passed: {}", note());
+    std::fs::write(&go, "go\n").unwrap();
+    while note()["ci"]["status"] != "fail" {
+        assert!(Instant::now() < deadline, "the failed gate never failed the run: {}", note());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(job("site/gate").unwrap()["status"], "fail");
+    assert_eq!(job("site/build").unwrap()["status"], "skipped", "the build waited for its failed gate: {}", note());
+    assert_eq!(job("site/deploy").unwrap()["status"], "skipped", "the dependent never ran: {}", note());
+    assert!(!build_ran.exists() && !deploy_ran.exists(), "no step ran past the failed gate");
+    assert!(!published(), "nothing may be published after its gate failed");
+}
+
 /// What the fake bd serve received: each POST's path and JSON body.
 type Received = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
 

@@ -345,7 +345,13 @@ git config --global credential.https://home1.local:20000.helper \
   (mf-spl.6; `mf merge` records main before in `refs/mf/base/<sha>`): a branch that changes
   what a job builds or signs takes effect from the next merge, never its own. A publishing job
   main didn't have before publishes nothing that time, and nor does a commit merged before mf
-  kept that record (except a repo's first).
+  kept that record (except a repo's first). A publishing job on main builds alongside the
+  run's gating jobs instead of waiting for its `needs`: its `needs` on main only gate when its
+  files are released, never its build, so a job that reads data produced by a `needs` job must
+  not rely on that ordering on main. Its files wait until every gating job
+  (not `continue-on-error`) passes before publishing (mf-1l4); when a gate fails, the held
+  files are dropped. An unsigned publish that another planned job needs waits for its `needs`
+  as usual and publishes as soon as it passes, so that job can fetch it.
 - **Runner profiles (mf-chb.9): jobs that need a whole machine.** A profile with `runner = true`
   (and the `repos`, `workflows` and `refs` it serves) isn't run in mf's sandbox: its jobs wait in
   mf.db for an outside runner, `mf runner --profile <name> --ssh user@host` (or `--local`), which
@@ -398,8 +404,10 @@ git config --global credential.https://home1.local:20000.helper \
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
 - Up to `[ci] jobs` CI jobs run at once, across all runs: several commits'
-  runs side by side, and within a run every job whose `needs` have passed. Two pushes of the
-  same commit never run at once (they share its note).
+  runs side by side, and within a run every job whose `needs` have passed (a publishing job on
+  main with no dependent job builds at once, its `needs` only gating its publish until the
+  gating jobs pass; see Signed releases).
+  Two pushes of the same commit never run at once (they share its note).
 - A job that passed for a commit never runs again for it. `mf merge` queues a
   run for `main`, which runs only the jobs `main` adds (a workflow filtered to
   `branches: [main]`, such as a release build) and keeps the rest; with none,
