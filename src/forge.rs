@@ -2245,7 +2245,7 @@ mod tests {
         f.note_on(&sha, "refs/heads/agent/rv", "pass", 1, "2026-12-13T20:00:00Z");
         let b = row(&f, "agent/rv");
         assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("review"), Some("green, needs review")), "{b}");
-        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
         assert!(text.contains("Needs your review:") && text.contains("green, needs review"), "the text queue says it too: {text}");
         f.forge.request_review(&f.owner, "r", "agent/rv", None, None).unwrap();
         let b = row(&f, "agent/rv");
@@ -2291,7 +2291,7 @@ mod tests {
         let r = row(&f, "agent/n");
         assert_eq!(r["note"].as_str(), Some(note), "the whole note for --json: {r}");
         assert_eq!((r["sha"].as_str(), r["pushed_since_request"].as_bool()), (Some(a.as_str()), Some(false)), "{r}");
-        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
         assert!(text.contains("note: tested: cargo test --bin mf"), "the note's first line: {text}");
         assert!(!text.contains("not run:"), "a row is one line: {text}");
         assert!(!text.contains("pushed since request"), "nothing pushed yet: {text}");
@@ -2301,7 +2301,7 @@ mod tests {
         let r = row(&f, "agent/n");
         assert_eq!((r["sha"].as_str(), r["pushed_since_request"].as_bool()), (Some(b.as_str()), Some(true)), "{r}");
         assert_eq!(r["note"].as_str(), Some(note), "the request still stands for the branch: {r}");
-        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
         assert!(text.contains("pushed since request") && text.contains("note: tested: cargo test --bin mf"), "{text}");
     }
 
@@ -2324,7 +2324,7 @@ mod tests {
         assert_eq!(r["last_verdict"], json!({ "sha": a, "kind": "changes", "at": at }), "the verdict is the one on the branch, whatever commit it was on: {r}");
         assert_eq!(r["since"], json!({ "commits": 2, "merges": 1 }), "the commit since and main's merge apart: {r}");
         assert_eq!(r["sha"], c, "the entry is the current head: {r}");
-        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
         assert!(text.contains(&format!("since changes on {}: 2 commits (1 merge of main)", &a[..12])), "{text}");
     }
 

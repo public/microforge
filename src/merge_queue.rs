@@ -2493,7 +2493,7 @@ mod tests {
         assert_eq!(row["waiting_on"].as_str(), Some("ci"), "the queue says it waits for green: {row}");
         let why = row["why"].as_str().unwrap_or("");
         assert!(why.starts_with("queues when its CI passes (asked by alex at ") && why.ends_with(')'), "{row}");
-        let text = crate::client::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
         assert!(text.contains("queues when its CI passes"), "the text queue says it too: {text}");
         f.note_on(&sha, "refs/heads/agent/wg", "pass", 21, "2026-12-13T20:00:00Z");
         let queued = when_green_ci(&f.forge, "r", "refs/heads/agent/wg", &sha, "pass").unwrap().unwrap();
