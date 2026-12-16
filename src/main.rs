@@ -28,6 +28,7 @@ mod repoconf;
 mod s3;
 mod serve_lock;
 mod maintenance;
+mod orphans;
 mod store;
 mod server;
 mod setup;
@@ -195,6 +196,13 @@ enum Cmd {
     Backup {
         #[command(subcommand)]
         cmd: BackupCmd,
+    },
+    /// Post the open issues commits on main name on each repo's standing Beads bead now (mf-qqn).
+    Orphans {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
     },
     /// Git LFS: remove objects no ref reaches, after [lfs] gc_grace_days.
     Lfs {
@@ -843,6 +851,10 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable for {} day(s)", m.every_hours, m.prune_days);
                 maintenance::spawn(root.clone(), m);
             }
+            if let Some(o) = orphans::OrphansConfig::load(&root)? {
+                eprintln!("mf serve: reporting open issues named by commits on main every {}h on each repo's standing bead", o.every_hours);
+                orphans::spawn(root.clone(), o);
+            }
             if let Some(w) = passkeys::WebConfig::load(&root)? {
                 eprintln!("mf serve: passkeys for {} (pages at {})", w.rp_id, w.origin);
             }
@@ -880,6 +892,13 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
             println!("{}", backup::run_once(&root, &b)?);
+        }
+        Cmd::Orphans { root, config } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            println!("{}", orphans::run_once(&root)?);
         }
         Cmd::Release { cmd: ReleaseCmd::Keygen { out } } => {
             let key = release::keygen(out)?;
@@ -959,6 +978,7 @@ fn run(cli: Cli) -> Result<i32> {
             backup::BackupConfig::load(&root)?;
             lfs::LfsConfig::load(&root)?;
             maintenance::MaintenanceConfig::load(&root)?;
+            orphans::OrphansConfig::load(&root)?;
             retention::RetentionConfig::load(&root)?;
             passkeys::WebConfig::load(&root)?;
             // [release], in release.toml beside it or in it (both is refused).

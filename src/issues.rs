@@ -106,6 +106,46 @@ fn bd(forge: &Forge, repo: &str, method: &str, path: &str, body: Option<serde_js
     }
 }
 
+/// One issue from `repo`'s Beads, or None when it is not there (HTTP 404).
+pub(crate) fn try_issue(forge: &Forge, repo: &str, id: &str) -> Result<Option<serde_json::Value>> {
+    let base = base_url(forge, repo)?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).try_proxy_from_env(false).build();
+    match agent.get(&format!("{base}/v0/beads/issues/{id}")).call() {
+        Ok(r) => Ok(Some(r.into_json().unwrap_or(serde_json::Value::Null))),
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(ureq::Error::Status(code, r)) => bail!("GET /v0/beads/issues/{id}: HTTP {code}: {}", r.into_string().unwrap_or_default()),
+        Err(e) => {
+            if let Some(m) = LINKS.lock().unwrap().as_mut() {
+                m.remove(repo);
+            }
+            Err(e.into())
+        }
+    }
+}
+
+/// Makes an issue in `repo`'s Beads and returns its id.
+pub(crate) fn create_issue(forge: &Forge, repo: &str, body: serde_json::Value) -> Result<String> {
+    let made = bd(forge, repo, "POST", "/v0/beads/issues", Some(body))?;
+    Ok(made["id"].as_str().context("bd serve made an issue with no id")?.to_string())
+}
+
+/// Adds a comment to `issue` in `repo`'s Beads.
+pub(crate) fn comment(forge: &Forge, repo: &str, issue: &str, text: String) -> Result<()> {
+    let base = base_url(forge, repo)?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).try_proxy_from_env(false).build();
+    match agent.post(&format!("{base}/v0/beads/issues/{issue}/comments")).send_json(serde_json::json!({ "author": AUTHOR, "text": text })) {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, r)) => bail!("HTTP {code}: {}", r.into_string().unwrap_or_default()),
+        Err(e) => {
+            // The link may have gone with the Beads box's restart: link again next time.
+            if let Some(m) = LINKS.lock().unwrap().as_mut() {
+                m.remove(repo);
+            }
+            Err(e.into())
+        }
+    }
+}
+
 /// A run on main is in (mf-pvx.7, opt-in from main's .mf/config.toml): each failing job is filed
 /// as a bug keyed `ci:<workflow>/<job>` (its external ref), or commented on while that bug is
 /// open (a closed one means a new bug); a job filed before that passes again gets one comment,
@@ -138,17 +178,14 @@ fn main_finished_now(forge: &Forge, repo: &str, note: &CiNote) -> Result<()> {
                 let summary = j.summary.as_deref().unwrap_or("");
                 let issue = match filed.filter(|(id, _)| open(id)) {
                     Some((id, _)) => id,
-                    None => {
-                        let made = bd(forge, repo, "POST", "/v0/beads/issues", Some(serde_json::json!({
-                            "title": format!("CI fails on main: {}", j.job),
-                            "issue_type": "bug",
-                            "priority": 1,
-                            "external_ref": key,
-                            "actor": AUTHOR,
-                            "description": format!("`{}` fails on main (first at `{at}`, run {}): {summary}\n\nFiled by microforge (mf-pvx.7); each later run of main comments here. A pass comments too, and closing is the owner's.", j.job, note.run),
-                        })))?;
-                        made["id"].as_str().context("bd serve made an issue with no id")?.to_string()
-                    }
+                    None => create_issue(forge, repo, serde_json::json!({
+                        "title": format!("CI fails on main: {}", j.job),
+                        "issue_type": "bug",
+                        "priority": 1,
+                        "external_ref": key,
+                        "actor": AUTHOR,
+                        "description": format!("`{}` fails on main (first at `{at}`, run {}): {summary}\n\nFiled by microforge (mf-pvx.7); each later run of main comments here. A pass comments too, and closing is the owner's.", j.job, note.run),
+                    }))?,
                 };
                 post(forge, repo, &issue, format!("`{}` fails on main at `{at}` (run {}): {} {summary}\n\n`mf ci log {} --job {}` has its log.", j.job, note.run, j.status, note.run, j.job));
                 crate::store::set_main_failure(&c, repo, &key, &issue, "fail")?;
@@ -167,26 +204,8 @@ fn main_finished_now(forge: &Forge, repo: &str, note: &CiNote) -> Result<()> {
 
 /// Adds a comment to `issue` in `repo`'s Beads; a failure is logged. Call it off the request path.
 fn post(forge: &Forge, repo: &str, issue: &str, text: String) {
-    let (repo, issue) = (repo.to_string(), issue.to_string());
-    let url = base_url(forge, &repo);
-    {
-        let r = url.and_then(|base| {
-            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).try_proxy_from_env(false).build();
-            match agent.post(&format!("{base}/v0/beads/issues/{issue}/comments")).send_json(serde_json::json!({ "author": AUTHOR, "text": text })) {
-                Ok(_) => Ok(()),
-                Err(ureq::Error::Status(code, r)) => bail!("HTTP {code}: {}", r.into_string().unwrap_or_default()),
-                Err(e) => {
-                    // The link may have gone with the Beads box's restart: link again next time.
-                    if let Some(m) = LINKS.lock().unwrap().as_mut() {
-                        m.remove(&repo);
-                    }
-                    Err(e.into())
-                }
-            }
-        });
-        if let Err(e) = r {
-            eprintln!("mf: a comment on {repo}'s {issue}: {e:#}");
-        }
+    if let Err(e) = comment(forge, repo, issue, text) {
+        eprintln!("mf: a comment on {repo}'s {issue}: {e:#}");
     }
 }
 

@@ -198,6 +198,11 @@ secret_file = "/run/secrets/backblaze-microforge"
 every_hours = 24
 prune_days = 3
 
+# Open issues named by commits on main (mf-qqn): once a day, on one standing bead per repo (created
+# if missing), list the issues commits on main name that are still open.
+[orphans]
+every_hours = 24
+
 # mf-gah.7: wicket-main is ~120 MB a merge. Pin a build an installation still runs
 # (mf -R wicket package pin wicket-main <version>) and it stays past the newest 20.
 [retention]

@@ -3030,6 +3030,94 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
 }
 
 #[test]
+fn orphans_reports_open_issues_named_by_main_commits_on_the_standing_bead() {
+    // mf-qqn: mf orphans (and mf serve's [orphans] schedule) posts the issues commits on main name
+    // that are still open on one standing bead per repo, creating it if missing and leaving closed
+    // and off-main ones out.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir_all(root.join("repos")).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    // creates, comments, created count
+    let state = std::sync::Arc::new(std::sync::Mutex::new((Vec::<serde_json::Value>::new(), Vec::<(String, serde_json::Value)>::new(), 0usize)));
+    let st = state.clone();
+    std::thread::spawn(move || {
+        for mut r in server.incoming_requests() {
+            let method = r.method().as_str().to_string();
+            let path = r.url().to_string();
+            let mut body = String::new();
+            let _ = r.as_reader().read_to_string(&mut body);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+            let (code, answer) = {
+                let mut g = st.lock().unwrap();
+                match (method.as_str(), path.as_str()) {
+                    ("GET", "/v0/beads/issues/mf-9") => (200, serde_json::json!({ "id": "mf-9", "title": "Nine", "status": "open" })),
+                    ("GET", "/v0/beads/issues/mf-8") => (200, serde_json::json!({ "id": "mf-8", "title": "Eight", "status": "closed" })),
+                    ("GET", p) if p.starts_with("/v0/beads/issues/or-") => {
+                        let id = p.trim_start_matches("/v0/beads/issues/").to_string();
+                        let n = id.trim_start_matches("or-").parse::<usize>().unwrap_or(0);
+                        if n >= 1 && n <= g.2 {
+                            (200, serde_json::json!({ "id": id, "title": "Open issues named by commits on main", "status": "open" }))
+                        } else {
+                            (404, serde_json::json!({ "error": "not found" }))
+                        }
+                    }
+                    ("POST", "/v0/beads/issues") => {
+                        g.2 += 1;
+                        let id = format!("or-{}", g.2);
+                        g.0.push(body.clone());
+                        (200, serde_json::json!({ "id": id }))
+                    }
+                    ("POST", p) if p.ends_with("/comments") => {
+                        let id = p.trim_start_matches("/v0/beads/issues/").trim_end_matches("/comments").to_string();
+                        g.1.push((id, body.clone()));
+                        (200, serde_json::json!({}))
+                    }
+                    ("GET", _) => (404, serde_json::json!({ "error": "not found" })),
+                    _ => (404, serde_json::json!({})),
+                }
+            };
+            let a = answer.to_string();
+            let response = tiny_http::Response::from_string(a).with_status_code(code).with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+            let _ = r.respond(response);
+        }
+    });
+    std::fs::write(root.join("mf.toml"), format!("[beads]\nurl = \"{url}\"\n")).unwrap();
+    let repo = root.join("repos/r.git");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let g = |d: &std::path::Path, args: &[&str]| ok(&Command::new("git").current_dir(d).args(args).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap());
+    g(tmp.path(), &["init", "-q", "--bare", repo.to_str().unwrap()]);
+    g(&work, &["init", "-q", "-b", "main"]);
+    for (f, m) in [("a", "fix: nine (mf-9)"), ("b", "fix: eight (mf-8)"), ("c", "chore: no bead")] {
+        std::fs::write(work.join(f), f).unwrap();
+        g(&work, &["add", "-A"]);
+        g(&work, &["commit", "-q", "-m", m]);
+    }
+    g(&work, &["push", "-q", repo.to_str().unwrap(), "main:refs/heads/main"]);
+    let run = || Command::new(MF).args(["orphans", "--root"]).arg(&root).output().unwrap();
+    let o = run();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(said.contains("r (1 open)"), "{said}");
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.0.len(), 1, "{:?}", st.0);
+        assert_eq!(st.0[0]["title"], "Open issues named by commits on main");
+        assert_eq!(st.1.len(), 1, "{:?}", st.1);
+        assert_eq!(st.1[0].0, "or-1");
+        let text = st.1[0].1["text"].as_str().unwrap();
+        assert!(text.contains("- `mf-9` — Nine (open)") && !text.contains("mf-8"), "{text}");
+    }
+    // A second run comments on the same standing bead instead of creating another.
+    ok(&run());
+    let st = state.lock().unwrap();
+    assert_eq!((st.0.len(), st.1.len()), (1, 2), "{:?}", st.1);
+    assert_eq!(st.1[1].0, "or-1");
+}
+
+#[test]
 fn a_running_jobs_log_streams_as_server_sent_events() {
     // mf-huo: new lines arrive as they're written, a reconnect resumes from its offset, and the
     // stream ends with the job's status.
