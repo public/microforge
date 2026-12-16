@@ -20,8 +20,10 @@
 
 use crate::config::{Principal, Role};
 use crate::base::{CiNote, MAIN};
+use crate::ci_results::CiResults;
 use crate::forge::Forge;
 use crate::git;
+use crate::refs::Refs;
 use anyhow::{Context, Result, bail};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -199,9 +201,9 @@ enum OwnCi {
     Failed(String),
 }
 
-fn own_ci(forge: &Forge, r: &std::path::Path, branch: &str, sha: &str) -> Result<OwnCi> {
+fn own_ci(ci: &dyn CiResults, branch: &str, sha: &str) -> Result<OwnCi> {
     let short = &sha[..12.min(sha.len())];
-    Ok(match forge.ci_note(r, sha).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+    Ok(match ci.result(sha)? {
         None => OwnCi::Pending(format!("its own CI hasn't run on {short} yet")),
         Some(n) if n.status == "pass" && n.sha == sha => OwnCi::Pass,
         Some(n) if n.status == "fail" || n.status == "error" => {
@@ -227,20 +229,22 @@ pub fn add_when_green(forge: &Forge, p: &Principal, repo: &str, refs: &[String])
     add_inner(forge, repo, refs, false, &p.actor(), on_behalf.as_deref(), true)
 }
 
-fn add_inner(forge: &Forge, repo: &str, refs: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
+fn add_inner(forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let _g = FILE.lock().unwrap();
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let refs = crate::refs::BareRefs::new(&r);
+    let ci = crate::ci_results::CiNotes::new(forge, &r);
     let q = load(forge)?;
     let c = db(forge)?;
     let tx = c.unchecked_transaction()?;
     let mut added = vec![];
     let mut pending = vec![];
-    for b in refs {
+    for b in branches {
         let full = if b.starts_with("refs/") { b.clone() } else { format!("refs/heads/{b}") };
         if full == MAIN {
             bail!("main can't be queued");
         }
-        let sha = git::resolve(&r, &full)?.with_context(|| format!("no branch {b}"))?;
+        let sha = refs.resolve(&full)?.with_context(|| format!("no branch {b}"))?;
         if q.iter().any(|e| e.open() && e.repo == repo && e.git_ref == full) {
             // It is in the queue: a request to queue it when green has nothing left to do.
             tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, full])?;
@@ -250,7 +254,7 @@ fn add_inner(forge: &Forge, repo: &str, refs: &[String], force: bool, by: &str, 
             continue;
         }
         if !force {
-            match own_ci(forge, &r, b, &sha)? {
+            match own_ci(&ci, b, &sha)? {
                 OwnCi::Pass => {}
                 OwnCi::Pending(_why) if when_green => {
                     let w = WhenGreen {
@@ -355,7 +359,8 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
     match status {
         "pass" => {
             let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            let head = git::resolve(&r, git_ref)?;
+            let refs = crate::refs::BareRefs::new(&r);
+            let head = refs.resolve(git_ref)?;
             if head.as_deref() != Some(sha) {
                 crate::wake::when_green_lapsed(&forge.root, &w, "its head moved before its CI passed; ask again on the new head");
                 return Ok(None);
@@ -384,6 +389,7 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
 /// ref to head, as the queue read it.
 pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::HashMap<String, String>) -> Result<()> {
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let ci = crate::ci_results::CiNotes::new(forge, &r);
     for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo) {
         let Some(head) = heads.get(&w.git_ref) else {
             if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
@@ -401,7 +407,7 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
         }
         // Its CI concluded while the request was being recorded (or no run's verdict path reached
         // it): apply that verdict now, rather than show "queues when its CI passes" under green.
-        if let Ok(Some(n)) = forge.ci_note(&r, &w.sha) {
+        if let Ok(Some(n)) = ci.result(&w.sha) {
             if n.sha == w.sha && matches!(n.status.as_str(), "pass" | "fail" | "error") {
                 if let Err(e) = when_green_ci(forge, repo, &w.git_ref, &w.sha, &n.status) {
                     eprintln!("mf queue: {repo}: applying a --when-green request: {e:#}");
@@ -578,14 +584,14 @@ fn has_queue_only_jobs(repo: &Path, head: &str) -> bool {
 /// so the head's passing note counts for it too (mf-cnx): written as the candidate's own note,
 /// naming the head, since the gate reads the commit that lands. A candidate that already has a
 /// note (its own run, or a pass reused before) is left as it is.
-fn reuse_head_ci(forge: &Forge, repo: &Path, e: &Entry, head: &str, cand: &str) -> Result<()> {
+fn reuse_head_ci(ci: &dyn CiResults, repo: &Path, e: &Entry, head: &str, cand: &str) -> Result<()> {
     if cand == head || has_queue_only_jobs(repo, head) || !same_tree(repo, cand, head) {
         return Ok(());
     }
-    if forge.ci_note(repo, cand).map_err(|x| anyhow::anyhow!("{x:?}"))?.is_some() {
+    if ci.result(cand)?.is_some() {
         return Ok(());
     }
-    let Some(note) = forge.ci_note(repo, head).map_err(|x| anyhow::anyhow!("{x:?}"))? else { return Ok(()) };
+    let Some(note) = ci.result(head)? else { return Ok(()) };
     if note.sha != head || note.status != "pass" {
         return Ok(());
     }
@@ -593,7 +599,7 @@ fn reuse_head_ci(forge: &Forge, repo: &Path, e: &Entry, head: &str, cand: &str) 
     own.sha = cand.to_string();
     own.git_ref = e.git_ref.clone();
     own.summary = Some(format!("passed as its branch head {}, the same tree", &head[..12.min(head.len())]));
-    forge.write_ci_note(repo, &own).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    ci.write(&own)?;
     Ok(())
 }
 
@@ -712,14 +718,8 @@ fn cand_ref(e: &Entry) -> String {
     format!("refs/mf/queue/{}", e.id)
 }
 
-fn set_ref(repo: &Path, name: &str, sha: Option<&str>) {
-    let mut c = std::process::Command::new("git");
-    c.arg("--git-dir").arg(repo);
-    match sha {
-        Some(s) => c.args(["update-ref", "-m", "mf merge queue: candidate", name, s]),
-        None => c.args(["update-ref", "-d", name]),
-    };
-    let _ = c.output();
+fn set_ref(refs: &dyn Refs, name: &str, sha: Option<&str>) {
+    let _ = refs.swap(name, sha, None, "mf merge queue: candidate");
 }
 
 /// One repo's queue as the queue page draws it (mf-jvr): the batch under test as one block (its
@@ -828,7 +828,15 @@ pub fn step(forge: &Forge) -> Result<()> {
     };
     for name in repos {
         let idx: Vec<usize> = q.iter().enumerate().filter(|(_, e)| e.open() && e.repo == name).map(|(i, _)| i).collect();
-        if let Err(e) = step_repo(forge, &name, &mut q, &idx) {
+        let res = match forge.repo(&name) {
+            Ok(repo) => {
+                let refs = crate::refs::BareRefs::new(&repo);
+                let ci = crate::ci_results::CiNotes::new(forge, &repo);
+                step_repo(forge, &name, &refs, &ci, &mut q, &idx)
+            }
+            Err(x) => Err(anyhow::anyhow!("{x:?}")),
+        };
+        if let Err(e) = res {
             if let Some(&i) = idx.first() {
                 q[i].why = format!("{e:#}");
             }
@@ -844,16 +852,16 @@ pub fn step(forge: &Forge) -> Result<()> {
 /// Drops an entry and tells its branch's owner why (Alex, 2026-12-06: agents hear about their
 /// CI): a drop said nothing, and a fix dropped at 03:14 sat unnoticed for five hours. The same
 /// message channel as a CI result or a merge (mf-7b2.4), kind "queue_dropped".
-fn drop_entry(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String) {
-    drop_with(forge, name, repo, e, why, serde_json::json!({}));
+fn drop_entry(forge: &Forge, name: &str, refs: &dyn Refs, repo: &Path, e: &mut Entry, why: String) {
+    drop_with(forge, name, refs, repo, e, why, serde_json::json!({}));
 }
 
 /// Drop `e`, telling its owner why, with `more` (a failed run's number and jobs) in the message.
-fn drop_with(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String, more: serde_json::Value) {
-    set_ref(repo, &cand_ref(e), None);
+fn drop_with(forge: &Forge, name: &str, refs: &dyn Refs, repo: &Path, e: &mut Entry, why: String, more: serde_json::Value) {
+    set_ref(refs, &cand_ref(e), None);
     e.state = "dropped".into();
     e.why = why.clone();
-    let sha = git::resolve(repo, &e.git_ref).ok().flatten().or_else(|| e.head.clone()).unwrap_or_default();
+    let sha = refs.resolve(&e.git_ref).ok().flatten().or_else(|| e.head.clone()).unwrap_or_default();
     let mut body = serde_json::json!({ "why": why });
     if let (Some(b), Some(m)) = (body.as_object_mut(), more.as_object()) {
         b.extend(m.clone());
@@ -875,7 +883,7 @@ fn drop_with(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String,
     let who = Principal { user: "mf-queue".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.audit(repo, &who, "merge_queue_drop", details);
     crate::wake::event(&forge.root, "queue_dropped", name, &e.git_ref, &sha, body);
-    record_drop(forge, name, repo, e, &more);
+    record_drop_with(forge, name, refs, e, &more);
 }
 
 
@@ -896,7 +904,8 @@ pub fn own(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) ->
     if why.is_empty() {
         bail!("say why the failure is this branch's (-m)");
     }
-    drop_entry(forge, repo, &r, e, format!("its author owned the batch's failure: {why}"));
+    let refs = crate::refs::BareRefs::new(&r);
+    drop_entry(forge, repo, &refs, &r, e, format!("its author owned the batch's failure: {why}"));
     let e = e.clone();
     save_changed(forge, &[&e])?;
     crate::forge::mark_queue_dirty(&forge.root.dir, repo);
@@ -1095,14 +1104,20 @@ fn clear_streak(forge: &Forge, repo: &str) {
 
 /// Count one drop toward its repo's streak (mf-7iv). A drop with no failure summary, a different
 /// line, or one after main moved starts or ends a streak; the third in a row is told once.
+#[cfg(test)]
 fn record_drop(forge: &Forge, name: &str, repo: &Path, e: &Entry, more: &serde_json::Value) {
+    let refs = crate::refs::BareRefs::new(repo);
+    record_drop_with(forge, name, &refs, e, more);
+}
+
+fn record_drop_with(forge: &Forge, name: &str, refs: &dyn Refs, e: &Entry, more: &serde_json::Value) {
     let Ok(c) = db(forge) else { return };
     let old = load_streak(&c, name);
     // A loaded box can fail to read main (mf-7y6): that is no evidence main moved, so a streak
     // already running keeps its base instead of starting again at one. If its first drop could not
     // read main either, its base is empty; the first readable main then sets the base without
     // splitting the streak (a later unreadable read must not have made that look like a move).
-    let base = match git::resolve(repo, MAIN) {
+    let base = match refs.resolve(MAIN) {
         Ok(Some(m)) => m,
         Ok(None) => old.as_ref().map(|s| s.base.clone()).unwrap_or_default(),
         Err(x) => {
@@ -1211,8 +1226,9 @@ fn started_before(started: &str, added: &str) -> bool {
     }
 }
 
-fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Result<()> {
+fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: &mut [Entry], idx: &[usize]) -> Result<()> {
     let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    refs.sync()?;
     let mut batch = load_batch_size(forge, name)?;
     // Candidates left from a step before a restart are still that batch's: keep its size.
     if batch.current.is_none() && idx.iter().any(|&i| q[i].open() && q[i].state == "rebased") {
@@ -1225,10 +1241,10 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     // infrastructure fault, on a main that hadn't moved, got the same candidate and was dropped
     // again at once): it is run again, as if it had none.
     let ci_of = |sha: &str, added: &str| -> Result<Option<String>> {
-        let n = forge.ci_note(&repo, sha).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+        let n = ci.result(sha)?;
         Ok(n.filter(|n| n.sha == sha).filter(|n| !(matches!(n.status.as_str(), "fail" | "error") && started_before(&n.started, added))).map(|n| n.status))
     };
-    let mut main = git::resolve(&repo, MAIN)?;
+    let mut main = refs.resolve(MAIN)?;
     // 1. The batch as it stands: from the front, the entries whose candidates stack on main and
     //    on each other, with what CI said of each.
     let mut chain: Vec<(usize, String, Option<String>)> = vec![];
@@ -1238,13 +1254,13 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         if !e.open() {
             continue;
         }
-        let Some(head) = git::resolve(&repo, &e.git_ref)? else {
-            drop_entry(forge, name, &repo, e, "the branch is gone".into());
+        let Some(head) = refs.resolve(&e.git_ref)? else {
+            drop_entry(forge, name, refs, &repo, e, "the branch is gone".into());
             continue;
         };
         if let Some(m) = &main {
             if git::is_ancestor(&repo, &head, m)? {
-                set_ref(&repo, &cand_ref(e), None);
+                set_ref(refs, &cand_ref(e), None);
                 e.state = "merged".into();
                 e.why = "already on main".into();
                 continue;
@@ -1259,7 +1275,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     let passed = chain.iter().rposition(|(_, _, st)| st.as_deref() == Some("pass"));
     let mut merged = 0;
     if let Some(top) = passed {
-        let covering = forge.ci_note(&repo, &chain[top].1).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+        let covering = ci.result(&chain[top].1)?;
         for (i, cand, st) in &chain[..=top] {
             let e = &mut q[*i];
             // Covered by the batch's passing run: the gate reads each commit's own note, so it
@@ -1270,17 +1286,17 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                     own.sha = cand.clone();
                     own.git_ref = e.git_ref.clone();
                     own.summary = Some(format!("passed with its batch: run {} tested {}, which holds it", n.run, &chain[top].1[..12]));
-                    forge.write_ci_note(&repo, &own).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+                    ci.write(&own)?;
                 }
             }
-            let head = git::resolve(&repo, &e.git_ref)?.unwrap_or_default();
+            let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
             if *cand != head {
-                git::update_ref(&repo, &e.git_ref, cand, &head, "mf merge queue: the tested candidate")?;
+                refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
             }
             let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
             match forge.merge(&p, &e.repo, &e.git_ref) {
                 Ok(_) => {
-                    set_ref(&repo, &cand_ref(e), None);
+                    set_ref(refs, &cand_ref(e), None);
                     e.state = "merged".into();
                     e.why = format!("merged {}", &cand[..12]);
                     main = Some(cand.clone());
@@ -1288,7 +1304,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                     clear_streak(forge, name);
                 }
                 Err(x) => {
-                    drop_entry(forge, name, &repo, e, format!("the merge was refused: {x:?}"));
+                    drop_entry(forge, name, refs, &repo, e, format!("the merge was refused: {x:?}"));
                     break;
                 }
             }
@@ -1307,7 +1323,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error"))) {
         if f == 0 {
             let (i, cand, _) = &rest[0];
-            let note = forge.ci_note(&repo, cand).map_err(|x| anyhow::anyhow!("{x:?}"))?.filter(|n| &n.sha == cand);
+            let note = ci.result(cand)?.filter(|n| &n.sha == cand);
             let (why, more) = failed_run(cand, note.as_ref());
             let e = &mut q[*i];
             let mf_only = note.as_ref().is_some_and(mf_setup_only);
@@ -1324,10 +1340,10 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                     e.why = format!("{why}; that is mf's own setup, and its retest waits for a worker");
                     retesting = Some(*i);
                 } else {
-                    drop_with(forge, name, &repo, e, format!("{why}; mf's own setup again after a retest"), more);
+                    drop_with(forge, name, refs, &repo, e, format!("{why}; mf's own setup again after a retest"), more);
                 }
             } else {
-                drop_with(forge, name, &repo, e, why, more);
+                drop_with(forge, name, refs, &repo, e, why, more);
             }
         }
     }
@@ -1358,8 +1374,8 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             e.why = "waiting for the next batch: the one ahead of it is under test".into();
             continue;
         }
-        let Some(head) = git::resolve(&repo, &e.git_ref)? else {
-            drop_entry(forge, name, &repo, e, "the branch is gone".into());
+        let Some(head) = refs.resolve(&e.git_ref)? else {
+            drop_entry(forge, name, refs, &repo, e, "the branch is gone".into());
             continue;
         };
         // The nearest entry below whose head this branch holds: its head is the merge base its
@@ -1376,19 +1392,19 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                     Ok(new) => new,
                     Err(files) => {
                         let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
-                        drop_entry(forge, name, &repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
+                        drop_entry(forge, name, refs, &repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
                         continue;
                     }
                 },
             };
-            set_ref(&repo, &cand_ref(e), Some(&cand));
+            set_ref(refs, &cand_ref(e), Some(&cand));
             e.state = "rebased".into();
             e.head = Some(head.clone());
             e.base = base.clone();
             e.sha = Some(cand);
         }
         let cand = e.sha.clone().unwrap_or_default();
-        reuse_head_ci(forge, &repo, e, &head, &cand)?;
+        reuse_head_ci(ci, &repo, e, &head, &cand)?;
         base = e.sha.clone();
         if let Some(c) = e.sha.as_deref() {
             in_flight |= matches!(ci_of(c, &e.added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, c)?;
@@ -1422,7 +1438,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
         // Kept in mf.db, so a restart neither tells again nor waits again.
         let first = crate::store::queue_failure_seen(&crate::store::open(&forge.root.dir)?, name, &cand, chrono::Utc::now().timestamp())?;
         if first.0 {
-            let note = forge.ci_note(&repo, &cand).map_err(|x| anyhow::anyhow!("{x:?}"))?.filter(|n| n.sha == cand);
+            let note = ci.result(&cand)?.filter(|n| n.sha == cand);
             let (said, more) = failed_run(&cand, note.as_ref());
             let branches: Vec<String> = stack[lo..=f].iter().map(|&i| q[i].git_ref.trim_start_matches("refs/heads/").to_string()).collect();
             for &i in &stack[lo..=f] {
@@ -1432,7 +1448,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
                 if let (Some(b), Some(m)) = (body.as_object_mut(), more.as_object()) {
                     b.extend(m.clone());
                 }
-                let head = git::resolve(&repo, &e.git_ref).ok().flatten().unwrap_or_default();
+                let head = refs.resolve(&e.git_ref).ok().flatten().unwrap_or_default();
                 crate::wake::event(&forge.root, "batch_failed", name, &e.git_ref, &head, body);
             }
         }
@@ -1578,6 +1594,67 @@ mod tests {
         }
         fn spooled(&self, sha: &str) -> i64 {
             db(&self.forge).unwrap().query_row("SELECT COUNT(*) FROM spool WHERE sha = ?1 AND pushed_by = 'mf-queue'", [sha], |r| r.get(0)).unwrap()
+        }
+    }
+
+    /// Run one queue step for repo "r" through the given seam adapters (in-memory fakes in tests).
+    fn step_with_seams(f: &crate::testfx::Fx, refs: &dyn Refs, ci: &dyn CiResults) {
+        let _g = FILE.lock().unwrap();
+        let mut q = load(&f.forge).unwrap();
+        let before = q.clone();
+        let idx: Vec<usize> = q.iter().enumerate().filter(|(_, e)| e.open() && e.repo == "r").map(|(i, _)| i).collect();
+        if idx.is_empty() {
+            return;
+        }
+        step_repo(&f.forge, "r", refs, ci, &mut q, &idx).unwrap();
+        let changed: Vec<&Entry> = q.iter().zip(before.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
+        if !changed.is_empty() {
+            save_changed(&f.forge, &changed).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_fake_refs_and_ci_adapter_drive_a_queue_drop() {
+        use crate::ci_results::testing::MemoryCi;
+        use crate::refs::testing::MemoryRefs;
+        let f = fx();
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let head = f.commit("agent/fake", Some("main"), "fake");
+        f.queue("agent/fake");
+        let refs = MemoryRefs::new();
+        refs.put(MAIN, &main);
+        refs.put("refs/heads/agent/fake", &head);
+        let ci = MemoryCi::new();
+        step_with_seams(&f, &refs, &ci);
+        let e = f.entry("agent/fake");
+        let cand = e.sha.clone().unwrap();
+        assert_eq!(e.state, "rebased", "{e:?}");
+        assert!(refs.syncs.get() > 0, "the queue synced through the Refs adapter");
+        assert!(ci.reads.get() > 0, "the queue read CI through the CiResults adapter");
+        assert_eq!(refs.get(&cand_ref(&e)).as_deref(), Some(cand.as_str()), "the candidate ref lives through the fake");
+        let n: CiNote = serde_json::from_value(serde_json::json!({
+            "status": "fail", "run": 9, "sha": cand, "ref": "refs/heads/agent/fake",
+            "started": "2999-01-01T00:00:00Z", "log": "mf ci log 9",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "fail", "summary": "fake CI failed" }],
+        }))
+        .unwrap();
+        ci.put(n);
+        step_with_seams(&f, &refs, &ci);
+        let e = f.entry("agent/fake");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("fake CI failed"), "{}", e.why);
+        assert_eq!(refs.get(&cand_ref(&e)), None, "the drop removed the candidate through the fake");
+        assert_eq!(refs.get("refs/heads/agent/fake").as_deref(), Some(head.as_str()), "the branch was left where it was");
+    }
+
+    /// mf-01i.1: the queue resolves/swaps refs and reads/writes CI notes only through the seam
+    /// traits (the non-test code is read from disk).
+    #[test]
+    fn merge_queue_reaches_refs_and_ci_only_through_the_seam_traits() {
+        let src = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_queue.rs")).unwrap();
+        let live = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(&src);
+        for needle in ["git::resolve", "git::update_ref", "forge.ci_note", "forge.write_ci_note"] {
+            assert!(!live.contains(needle), "merge_queue.rs still reaches its seams directly: {needle}");
         }
     }
 

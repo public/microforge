@@ -199,6 +199,27 @@ pub fn update_ref(repo: &Path, full_ref: &str, new: &str, old: &str, msg: &str) 
     run(c).map(|_| ())
 }
 
+/// Set a ref without checking its old value (the merge queue's private candidate refs).
+pub fn set_ref(repo: &Path, full_ref: &str, new: &str, msg: &str) -> Result<()> {
+    let mut c = git(repo);
+    c.args(["update-ref", "-m", msg, full_ref, new]);
+    run(c).map(|_| ())
+}
+
+/// Delete a ref without checking its old value.
+pub fn delete_ref(repo: &Path, full_ref: &str, msg: &str) -> Result<()> {
+    let mut c = git(repo);
+    c.args(["update-ref", "-m", msg, "-d", full_ref]);
+    run(c).map(|_| ())
+}
+
+/// Delete a ref only if it still has `old`.
+pub fn delete_ref_if(repo: &Path, full_ref: &str, old: &str, msg: &str) -> Result<()> {
+    let mut c = git(repo);
+    c.args(["update-ref", "-m", msg, "-d", full_ref, old]);
+    run(c).map(|_| ())
+}
+
 pub fn note_show(repo: &Path, notes_ref: &str, sha: &str) -> Result<Option<String>> {
     let out = git(repo)
         .args(["notes", "--ref", notes_ref, "show", sha])
