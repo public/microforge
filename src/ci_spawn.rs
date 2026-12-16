@@ -1123,6 +1123,12 @@ pub const NO_ROOM_RETRY: Duration = if cfg!(test) { Duration::from_millis(300) }
 /// changed (mf-7n5: a 2 h wait otherwise read as one line and no news).
 const NO_ROOM_DETAIL_EVERY: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(600) };
 
+/// wicket's subset rule: a child's memory_reserve may not be less than its parent zone's
+/// (mf-a0a: a wrong or rolled-back zone reserve refused every job box before it started).
+fn memory_reserve_refused(s: &str) -> bool {
+    s.contains("memory_reserve") && s.contains("less than this zone's")
+}
+
 /// Whether a box was refused for something that frees up: room on its node, one of this box's
 /// child slots (`max_children`; a child that ends gives its slot back), or its image reaching
 /// its node.
@@ -1206,10 +1212,13 @@ pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(10) } el
 
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, room_wait: Duration, record: Option<&BoxRecord>) -> Result<Ended> {
     let since = Instant::now();
+    // A spawn refused for its memory_reserve clears it here, so the retry and any later room
+    // retry carry none, and the refusal is logged once (mf-a0a).
+    let mut child = *child;
     let not_run = |why: &str| anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60);
     let kind = if child.job_box { "job" } else { "fetch" };
     // Others of its size already waiting: it queues behind them before asking at all.
-    let mut waiting: Option<RoomTicket> = RoomTicket::anyone_waiting(child).then(|| RoomTicket::new(child));
+    let mut waiting: Option<RoomTicket> = RoomTicket::anyone_waiting(&child).then(|| RoomTicket::new(&child));
     // The job log says when it began waiting for room, so a long wait reads as one (mf-og6).
     {
         let mut f = log.lock().unwrap();
@@ -1247,14 +1256,14 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
         // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
         let deadline = Instant::now() + timeout + GRACE;
-        match try_child(r, feed, child, secret, log, timeout, deadline, &mut waiting, record, since)? {
+        match try_child(r, feed, &mut child, secret, log, timeout, deadline, &mut waiting, record, since)? {
             Try::Ended(e) => return Ok(e),
             Try::NoRoom(why) => {
                 if since.elapsed() + NO_ROOM_RETRY >= room_wait {
                     return Err(not_run(&why.chars().take(300).collect::<String>()));
                 }
                 if waiting.is_none() {
-                    waiting = Some(RoomTicket::new(child));
+                    waiting = Some(RoomTicket::new(&child));
                 }
                 // One line for the phase, not one per 30 s attempt (mf-7n5), but with the reason
                 // visible: the refusal's own text, again when it changes or every ten minutes.
@@ -1277,7 +1286,7 @@ const CHILD_FILES_RETENTION: &str = "1h";
 /// `waiting`: the job's place in the room queue, given up once its box has fetched its job: the
 /// room is its then, and the next job of its size may ask (held to the job's end, it let one job
 /// of a size run at a time, 2026-12-05).
-fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>, record: Option<&BoxRecord>, room_since: Instant) -> Result<Try> {
+fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>, record: Option<&BoxRecord>, room_since: Instant) -> Result<Try> {
     let kind = if child.job_box { "job" } else { "fetch" };
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
@@ -1316,10 +1325,21 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     if !child.nodes.only.is_empty() {
         args["only"] = json!(child.nodes.only);
     }
-    let said = match call(&r.gateway, "spawn", args, Duration::from_secs(60)) {
-        Ok(s) => s,
-        Err(e) if no_room(&format!("{e:#}")) => return Ok(Try::NoRoom(format!("{e:#}"))),
-        Err(e) => return Err(e).context("starting the job's box"),
+    let said = loop {
+        match call(&r.gateway, "spawn", args.clone(), Duration::from_secs(60)) {
+            Ok(s) => break s,
+            // A wrong or rolled-back zone reserve must never fail CI (mf-a0a): say so once in the
+            // job log, and ask again with no memory_reserve. A second refusal is reported as any.
+            Err(e) if child.job_box && child.memory_reserve.is_some() && memory_reserve_refused(&format!("{e:#}")) => {
+                let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
+                let mut f = log.lock().unwrap();
+                let _ = writeln!(f, "microforge: wicket refused its job box's memory_reserve ({detail}); asking again once without a reserve");
+                child.memory_reserve = None;
+                args["zone"]["limits"] = child_limits(child, box_timeout);
+            }
+            Err(e) if no_room(&format!("{e:#}")) => return Ok(Try::NoRoom(format!("{e:#}"))),
+            Err(e) => return Err(e).context("starting the job's box"),
+        }
     };
     let run = first_run_id(&said);
     if let (Some(rec), Some(id)) = (record, run.as_deref()) {
@@ -2612,6 +2632,12 @@ mod tests {
     /// of its own, as its plan says. Every spawn's `avoid` and `only` are kept, so a test sees
     /// what mf asked for.
     pub(crate) fn box_gateway(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2]) -> (String, Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>, Option<String>)>>>) {
+        box_gateway_refusing(feed, base, plans, None)
+    }
+
+    /// `box_gateway`, with its first spawn refused with `refusal` (mf-a0a's reserve fallback test).
+    fn box_gateway_refusing(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2], refusal: Option<&'static str>) -> (String, Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>, Option<String>)>>>) {
+        let mut refusal = refusal;
         let feed_port = feed.port;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
@@ -2629,6 +2655,12 @@ mod tests {
                         let args = &v["params"]["arguments"];
                         let names = |k: &str| -> Vec<String> { args[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect() };
                         a.lock().unwrap().push((names("avoid"), names("only"), names("prefer"), args["zone"]["limits"]["memory_reserve"].as_str().map(str::to_string)));
+                        if let Some(why) = refusal.take() {
+                            let text = format!("error: {why}");
+                            let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": true, "content": [{ "type": "text", "text": text }] } });
+                            req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                            continue;
+                        }
                         let run = format!("{run_base}b{i}");
                         last = run.clone();
                         let cmd: Vec<String> = args["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
@@ -2893,6 +2925,32 @@ mod tests {
             let _ = avoid;
         }
         assert_eq!(asks[1].0, ["n1"], "the retry still avoids the node that failed");
+    }
+
+    #[test]
+    fn a_refused_memory_reserve_spawns_again_once_without_a_reserve() {
+        // mf-a0a: run 4418's text. If mf's zone reserves more than a job's remembered mean, wicket
+        // refuses the child before it starts. One line in the job log, then the box starts without
+        // a reserve; a second refusal is not swallowed.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let refusal = "starting the job's box: gateway spawn: not started: survive_parent is only for a child within your zone, and this one isn't: - memory_reserve 512m: less than this zone's 8g (a child reserves at least what its parent does, up to its own memory)";
+        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: Some(512) };
+        let end = run(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None).unwrap();
+        assert_eq!(end.ended, Ended::Exited(0));
+        let a = asks.lock().unwrap().clone();
+        assert_eq!(a.len(), 2, "the refused spawn then the retry: {a:?}");
+        assert_eq!(a[0].3.as_deref(), Some("512m"), "the first spawn asked for the job's reserve: {a:?}");
+        assert_eq!(a[1].3, None, "the retry carried no memory_reserve: {a:?}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let said: Vec<&str> = text.lines().filter(|l| l.contains("memory_reserve")).collect();
+        assert_eq!(said.len(), 1, "one log line for the refusal: {text}");
+        assert!(said[0].contains("less than this zone's 8g") && said[0].contains("without a reserve"), "{text}");
     }
 
     #[test]

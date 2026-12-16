@@ -3768,16 +3768,6 @@ fn setup_retrying<T>(log: &Path, mut step: impl FnMut() -> Result<T>) -> Result<
     }
 }
 
-/// What a job's spawned box came to, from its end and what it sent back: its $MF_OUT kept, its
-/// published files signed and stored. `sent` and `out_tar` are the feed's upload paths (None when
-/// the box may send none), and are used by a run a restart took over as by its first server.
-#[allow(clippy::too_many_arguments)]
-/// Whether a job box asks for its job's mean as its memory_reserve (mf-a0a). Off until mf's zone
-/// reserves less than every box would ask (2026-12-13: wicket refuses a child with survive_parent
-/// reserving below its parent zone, and mf's zone reserved 8g: every job with three recorded means
-/// was refused at box start, runs 4411, 4413, 4418). Means are still recorded.
-const SEND_MEMORY_RESERVE: bool = false;
-
 /// A size as mf.toml writes one ("2g", "512m", "1536m") in MiB.
 fn parse_mb(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_lowercase();
@@ -3819,6 +3809,10 @@ fn record_job_memory(ctx: &JobCtx, job: &PlannedJob, log_path: &Path) {
     }
 }
 
+/// What a job's spawned box came to, from its end and what it sent back: its $MF_OUT kept, its
+/// published files signed and stored. `sent` and `out_tar` are the feed's upload paths (None when
+/// the box may send none), and are used by a run a restart took over as by its first server.
+#[allow(clippy::too_many_arguments)]
 fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: Duration, publish: Option<&workflow::Publish>, sent: Option<&Path>, out_tar: Option<&Path>, end: ci_spawn::BoxEnd) -> Result<Outcome> {
     record_job_memory(ctx, job, log_path);
     if let Some(out_tar) = out_tar {
@@ -3941,7 +3935,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             .ok()
             .and_then(|c| crate::store::job_memory_reserve(&c, ctx.repo_name, &job.id).ok().flatten())
             .filter(|&mb| parse_mb(&profile.boxed.memory).is_none_or(|limit| mb < limit));
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref(), memory_reserve: memory_reserve.filter(|_| SEND_MEMORY_RESERVE) };
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref(), memory_reserve };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
@@ -4816,9 +4810,7 @@ right: 2</failure></testcase>
         run("agent/mf-a0a-warm");
         let a = asks.lock().unwrap().clone();
         assert_eq!(a.first().map(|x| x.3.clone()), Some(None), "no history: it reserves its limit: {a:?}");
-        // While SEND_MEMORY_RESERVE is off (mf's zone still reserves its 8g), none is sent at all.
-        let want = SEND_MEMORY_RESERVE.then(|| "1024m".to_string());
-        assert_eq!(a.last().map(|x| x.3.clone()), Some(want), "three means of 800: 1000 up to 1024, when sent: {a:?}");
+        assert_eq!(a.last().map(|x| x.3.clone()), Some(Some("1024m".to_string())), "three means of 800: 1000 up to 1024: {a:?}");
     }
 
     /// A profile with `fetch = true`, as `[ci]` and `[ci.profile.*]` give one.
