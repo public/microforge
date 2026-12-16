@@ -53,7 +53,7 @@ fi
 #    links (forge.mf), as Beads' bd-<db> names, so they reach mf on any node, not through
 #    home1.local. Asked for once mf answers; only mf.yaml's accept_from zones may connect.
 (
-  for i in $(seq 60); do curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8470/healthz 2>/dev/null && break; sleep 1; done
+  for i in $(seq 60); do curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8470/livez 2>/dev/null && break; sleep 1; done
   ask='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_name","arguments":{"kind":"internal","name":"forge","port":8470}}}'
   if said=$(curl -sS --max-time 15 --noproxy wicket.internal -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
               --data "$ask" http://wicket.internal:8081/mcp 2>&1); then

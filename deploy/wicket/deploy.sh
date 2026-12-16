@@ -182,7 +182,7 @@ healthy() {
   for _ in $(seq 1 90); do
     now=$(serving)
     if [ -n "$now" ] && [ "$now" != "$old_run" ] \
-      && curl -fs ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} "$MF_URL/healthz" >/dev/null; then
+      && curl -fs ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} "$MF_URL/livez" >/dev/null; then
       return 0
     fi
     sleep 2

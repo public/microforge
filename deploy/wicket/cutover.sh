@@ -127,7 +127,7 @@ url=https://$MF_HOST:$port
 echo "  mf is at $url"
 run "for i in \$(seq 60); do openssl s_client -connect $MF_HOST:$port -servername $MF_HOST </dev/null 2>/dev/null | openssl x509 > $cert.tmp 2>/dev/null && [ -s $cert.tmp ] && break; sleep 2; done; mv $cert.tmp $cert && chown $NEW_USER $cert"
 run "openssl x509 -in $cert -outform der | sha256sum | cut -d' ' -f1"
-run "curl -fsS --cacert $cert $url/healthz"
+run "curl -fsS --cacert $cert $url/livez"
 run "printf 'MF_TOKEN_FILE=%s\nMF_URL=%s\nMF_CA_FILE=%s\n' $new_home/.config/microforge/agent-token $url $cert > $new_home/.config/microforge/deploy.env && chown $NEW_USER $new_home/.config/microforge/deploy.env"
 as_new "systemctl --user enable --now mf-wicket-deploy.timer"
 

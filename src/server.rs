@@ -128,11 +128,16 @@ pub fn serve(forge: Arc<Forge>, listen: &str, tls: Option<(String, Arc<rustls::S
 }
 
 fn dispatch(forge: &Forge, req: Request) {
-    if req.url() == "/healthz" {
+    // Liveness only: the process is up and serving. Deploy probes use this, so a server that is
+    // merely busy is not rolled back; /healthz below is the health view and goes through the
+    // request slots (mf-78k review).
+    if req.url() == "/livez" {
         let _ = req.respond(text_resp(200, "ok\n".into()));
         return;
     }
-    // A bounded number at once (mf-gah.4): past it, a request gets 503 at once.
+    // A bounded number at once (mf-gah.4): past it, a request gets 503 at once. /healthz is a
+    // request like any other, so a saturated server reports unhealthy rather than always ok
+    // (mf-78k).
     if forge.busy.fetch_add(1, Ordering::SeqCst) >= forge.limits.max_requests {
         forge.busy.fetch_sub(1, Ordering::SeqCst);
         let _ = req.respond(text_resp(503, "mf is busy: too many requests at once; try again shortly\n".into()).with_header("Retry-After", "5"));
@@ -154,7 +159,16 @@ fn handle(forge: &Forge, mut req: Request) {
     let (path, query) = (path.to_string(), query.to_string());
 
     if path == "/healthz" {
-        let _ = req.respond(text_resp(200, "ok\n".into()));
+        // The request itself proves handling can run; the store read proves the API's state is
+        // readable (mf-78k). A failure is 503, as an overloaded server's is.
+        let resp = match forge.root.users() {
+            Ok(_) => text_resp(200, "ok\n".into()),
+            Err(e) => {
+                eprintln!("mf healthz: {e:#}");
+                text_resp(503, format!("mf is unhealthy: {e:#}\n"))
+            }
+        };
+        let _ = req.respond(resp);
         return;
     }
 
@@ -949,6 +963,7 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn an_lfs_batchs_hrefs_say_how_the_client_reached_mf() {
@@ -997,6 +1012,68 @@ mod tests {
         assert_eq!(v["running"].as_array().unwrap().len(), 80, "{v}");
         assert!(v["on_runners"].as_array().unwrap().is_empty(), "{v}");
         assert_eq!(reads, 1, "80 running runs of one repo read its notes {reads} times");
+    }
+
+    fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+        (code, body)
+    }
+
+    fn serve_for_test(forge: Arc<Forge>) -> crate::http::Server {
+        let f = forge.clone();
+        crate::http::serve(
+            "127.0.0.1:0",
+            None,
+            crate::http::Timeouts { header: Duration::from_secs(5), io: Duration::from_secs(5), max_conns: 16 },
+            Arc::new(move |req| dispatch(&f, req)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn healthz_goes_through_the_requests_slots_and_is_unhealthy_when_they_are_full() {
+        // mf-78k: /healthz used to bypass dispatch, so it said ok while every request was 503.
+        use std::io::Write;
+        let f = crate::testfx::fx();
+        let mut forge = f.forge;
+        forge.limits.max_requests = 1;
+        let forge = Arc::new(forge);
+        let srv = serve_for_test(forge.clone());
+        assert_eq!(http_get(srv.addr, "/healthz"), (200, "ok\n".into()), "healthy when a slot is free");
+        // One request holding the only slot (waiting for its body).
+        let mut slow = std::net::TcpStream::connect(srv.addr).unwrap();
+        write!(slow, "POST /api/signin/finish HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n").unwrap();
+        slow.flush().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while forge.busy.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the slow request took a slot");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (code, body) = http_get(srv.addr, "/healthz");
+        assert_eq!(code, 503, "healthz sees the server is full: {body}");
+        assert!(body.contains("mf is busy"), "{body}");
+        assert_eq!(http_get(srv.addr, "/livez"), (200, "ok\n".into()), "liveness answers outside the request slots");
+        drop(slow);
+    }
+
+    #[test]
+    fn healthz_is_unhealthy_when_the_store_cannot_be_read() {
+        // mf-78k: the health answer also reads mf.db, so a broken store is not reported healthy.
+        let f = crate::testfx::fx();
+        let db = f.forge.root.dir.join(crate::store::FILE);
+        let _ = std::fs::remove_file(&db);
+        std::fs::create_dir(&db).unwrap();
+        let srv = serve_for_test(Arc::new(f.forge));
+        let (code, body) = http_get(srv.addr, "/healthz");
+        assert_eq!(code, 503, "an unreadable store is unhealthy: {body}");
+        assert!(body.contains("mf is unhealthy"), "{body}");
     }
 
     #[test]

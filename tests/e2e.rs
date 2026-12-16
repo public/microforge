@@ -2037,7 +2037,8 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
     assert!(got.starts_with("HTTP/1.1 413"), "{got}");
     drop(c);
     // A slow client holds the one request slot (its body never comes): the next request is
-    // turned away at once with 503, health checks still answer, and once it's gone all is well.
+    // turned away at once with 503, /healthz is the health view and says busy too (mf-78k), /livez
+    // is the liveness probe and still answers, and once the slow one is gone all is well.
     // It's the slow one that holds the slot only once nothing else was in it: one turned away
     // (with 503 at once) tries again.
     let slow = loop {
@@ -2062,7 +2063,11 @@ fn serve_caps_requests_at_once_push_size_and_token_minting() {
             }
         }
     }
-    assert_eq!(ureq::get(&format!("{}/healthz", s.url)).call().unwrap().status(), 200);
+    match ureq::get(&format!("{}/healthz", s.url)).call() {
+        Err(ureq::Error::Status(503, r)) => assert!(r.into_string().unwrap().contains("too many requests")),
+        other => panic!("/healthz should see the busy server: {:?}", other.map(|r| r.status())),
+    }
+    assert_eq!(ureq::get(&format!("{}/livez", s.url)).call().unwrap().status(), 200);
     drop(slow);
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/api/repos", s.url)).set("Authorization", &format!("Bearer {owner}")).call().is_err() {

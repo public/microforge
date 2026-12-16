@@ -63,11 +63,12 @@ wider than the token that mints it), and pipe one into wicket's vault for a box 
 programs running itself (wicket wk-57mdt). `deploy.sh` with `mf-wicket-deploy.timer` deploys `main`
 when it moves: it builds the commit as the program (`build.sh`), pins its digest in a copy of
 `mf.yaml` under `~/.local/share/microforge/wicket/<commit>/`, points `current` at it, restarts the
-unit, and points `current` back if mf doesn't answer `MF_URL/healthz` over HTTPS within two minutes.
-Before stopping the running mf, it checks that home1 has room for another box of mf's own size
-beside it (a one-line `wicket run` probe): if the refusal says there is no room, it leaves the old
-mf serving and exits 0 without recording the commit deployed. A CI deploy job (`MF_JOB`) that
-defers for room therefore leaves the deployment to the timer, which retries every five minutes
+unit, and points `current` back if mf doesn't answer `MF_URL/livez` over HTTPS within two minutes
+(liveness stays outside the request slots, so a busy server isn't rolled back; `/healthz` is the
+health view). Before stopping the running mf, it checks that home1 has room for another box of mf's
+own size beside it (a one-line `wicket run` probe): if the refusal says there is no room, it leaves
+the old mf serving and exits 0 without recording the commit deployed. A CI deploy job (`MF_JOB`)
+that defers for room therefore leaves the deployment to the timer, which retries every five minutes
 (three deferrals in a row then fail loudly); any other probe failure exits 1. Thus no box can take
 mf's room while it restarts (mf-wjg, 2026-12-12).
 `~/.config/microforge/deploy.env` gives it `MF_TOKEN_FILE`, `MF_URL` (`https://home1.local`) and

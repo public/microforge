@@ -51,7 +51,9 @@ systemctl --user restart mf
 
 healthy() {
   for _ in $(seq 1 20); do
-    curl -fs "$FORGE/healthz" >/dev/null && return 0
+    if curl -fs "$FORGE/livez" >/dev/null 2>&1 || curl -fs "$FORGE/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
     sleep 0.5
   done
   return 1
