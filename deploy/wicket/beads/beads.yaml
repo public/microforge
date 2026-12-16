@@ -32,9 +32,10 @@ zone:
     - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**", "/git/ma.git/**", "/git/footprint.git/**", "/git/ducat.git/**", "/git/pen.git/**"], allow_dangerous: true }
   inject:
     - { host: home1.local, header: Authorization, format: "Basic {basic:mf}", secret: mf-beads-sync }
-  # Boxes that may connect to its ports: mf itself (it comments on issues, mf-tj0.7), and mf's and wicket's development zones.
-  accept_from: [mf, mf-dev, wicket-dev, wicket-review, ducat-dev]
+  # Boxes that may connect to its ports: mf itself (it comments on issues, mf-tj0.7), mf's and wicket's development zones, and mf's reviewer (Alex 2026-12-16: agents talking to Beads shouldn't ask).
+  accept_from: [mf, mf-dev, mf-dev-pi, mf-dev-sonnet, mf-review, wicket-dev, wicket-review, ducat-dev]
   volumes:
     - { name: beads-data, path: /volumes/beads, persist: node, keep: true }
-  # 2g: dolt and the web UI (node) side by side.
-  limits: { memory: 2g, cpus: 1, timeout: 720h }
+  # 2g: dolt and the web UI (node) side by side. Reserves its mean, not its limit (2026-12-16: a
+  # restart found 0.5 vCPU free on home1 and Beads, asking for a whole one, stayed down).
+  limits: { memory: 2g, cpus: 1, timeout: 720h, cpus_reserve: 0.5, memory_reserve: 1g }
