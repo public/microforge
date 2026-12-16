@@ -24,7 +24,12 @@
    (mf-spl.6's second part, with passkeys and policy).
 
 4. **CI can't grade itself.** Jobs come from the repo's `.mf/workflows/` and
-   run in a sandbox. Only the worker outside it writes the CI note.
+   run in a sandbox. Only the worker outside it writes the CI note. The worker
+   talks to the forge through `ci_worker.rs` (mf-chb.4): claim a job (and finish
+   its claim), append to its log, post its result, publish its files. Only the
+   in-process implementation ships; an HTTP one would authenticate a worker
+   token, stream logs and uploads, and post idempotent results, with the worker
+   process having no access to the data root.
 
 5. **Issues live in git too.** Beads (`bd`) tracks the work; `bd ready` says
    what to do next. The issue ID in a branch name (`agent/mf-a1b2-fix-login`)

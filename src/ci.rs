@@ -15,11 +15,16 @@ pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_FILES, job_box_started, running
 pub use crate::ci_spawn::box_started_for_test;
 #[cfg(test)]
 use crate::ci_spawn::test_permit;
-use crate::config::{Principal, Root};
 use crate::base::{CiNote, JobResult, MAIN, now};
+use crate::config::Root;
 use crate::forge::Forge;
 use crate::git;
 use crate::hooks::Job;
+pub use crate::ci_worker::{ANNOTATION_NOTES, CI_PUBLISHER};
+use crate::ci_worker::Worker;
+pub(crate) use crate::ci_worker::publish_matches;
+#[cfg(test)]
+pub(crate) use crate::ci_worker::store_annotations;
 use crate::workflow::{self, PlannedJob};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -806,14 +811,14 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
         }
         let mut resume_note = note;
         resume_note.worker = Some(me().to_string());
-        if let Err(e) = forge.write_ci_note(&repo, &resume_note) {
+        if let Err(e) = crate::ci_worker::InProcess::new(forge).post_result(&name, &resume_note) {
             eprintln!("mf ci: {name}@{sha}: taking over its boxes: {e:?}");
             for b in &boxes {
                 stop_unadopted_box(feed, &c, b);
             }
             continue;
         }
-        let spool = match crate::store::spool_reassign(&c, &name, &sha, me()) {
+        let spool = match crate::ci_worker::reassign_claim(forge, &name, &sha, me()) {
             Ok(id) => id,
             Err(e) => {
                 eprintln!("mf ci: {name}@{sha}: keeping its job claimed while its box runs: {e:#}");
@@ -873,7 +878,7 @@ fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) {
         Err(e) => eprintln!("mf ci: marking interrupted runs: {e:#}"),
     }
     // Jobs a gone worker had claimed: their runs are interrupted (marked above).
-    match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_drop_claims_but(&c, &alive)) {
+    match crate::ci_worker::drop_claims_but(forge, &alive) {
         Ok(0) => {}
         Ok(n) => eprintln!("mf ci: dropped {n} job(s) a stopped worker had claimed"),
         Err(e) => eprintln!("mf ci: dropping a stopped worker's claims: {e:#}"),
@@ -940,7 +945,7 @@ const WORKERS_PER_PERMIT: usize = 2;
 /// ended before writing a verdict. Two workers still never run one commit at once: until the
 /// verdict is written its row stays claimed.
 fn spool_finished(forge: &Forge, id: i64) {
-    if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_done(&c, id)) {
+    if let Err(e) = crate::ci_worker::InProcess::new(forge).finish_claim(id) {
         eprintln!("mf ci: removing finished job {id} from the spool: {e:#}");
     }
 }
@@ -1011,7 +1016,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             // job that restarted this server), isn't cut off: this server takes it over.
             if adoptable(forge, &name, &note) {
                 note.worker = Some(me().to_string());
-                forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                crate::ci_worker::InProcess::new(forge).post_result(&name, &note)?;
                 eprintln!("mf ci: {name}@{}: run {} goes on with its runner job(s); taken over", &sha[..12.min(sha.len())], note.run);
                 adopted.push((name.clone(), sha.clone()));
                 continue;
@@ -1032,10 +1037,10 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
                 }
                 note.status = "queued".into();
                 note.summary = Some(REQUEUED.into());
-                forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                crate::ci_worker::InProcess::new(forge).post_result(&name, &note)?;
                 if !waiting.contains(&(name.clone(), sha.clone())) {
                     let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
-                    crate::hooks::spool_job(&forge.root.dir, &job)?;
+                    crate::ci_worker::enqueue(forge, &job)?;
                 }
                 eprintln!("mf ci: {name}@{}: run {} was interrupted; queued again", &sha[..12.min(sha.len())], note.run);
                 n += 1;
@@ -1050,7 +1055,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             }
             note.status = "error".into();
             note.summary = Some(INTERRUPTED.into());
-            forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            crate::ci_worker::InProcess::new(forge).post_result(&name, &note)?;
             eprintln!("mf ci: {name}@{}: run {} was interrupted; marked error", &sha[..12.min(sha.len())], note.run);
             concluded(forge, &name, &repo, &note);
             n += 1;
@@ -1135,8 +1140,8 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
         let outcome = await_remote(&c, r.id, &r.profile, Duration::from_secs(r.timeout_s.max(0) as u64), adopted_at);
         // As execute() does: after what the job (or its runner) logged, how it ended, so a
         // skipped job's log doesn't end on "waiting for a runner".
-        if let (Err(e), Ok(mut f)) = (&outcome, std::fs::OpenOptions::new().append(true).open(&r.log)) {
-            let _ = writeln!(f, "microforge: {e:#}");
+        if let Err(e) = &outcome {
+            let _ = crate::ci_worker::append_log(Path::new(&r.log), format!("microforge: {e:#}\n").as_bytes());
         }
         let (status, summary) = match outcome {
             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
@@ -1152,7 +1157,7 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
             j.summary = Some(summary);
             j.duration_s = r.claimed_at.map(|t| (chrono::Utc::now().timestamp() - t).max(0) as u64);
         }
-        forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        crate::ci_worker::InProcess::new(forge).post_result(repo_name, &note)?;
     }
     let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
     settle_pending(forge, repo_name, &repo, &mut note)?;
@@ -1160,7 +1165,7 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
     note.status = status.into();
     note.summary = Some(format!("{summary} (finished after a restart)"));
     note.duration_s = chrono::DateTime::parse_from_rfc3339(&note.started).ok().map(|t| (chrono::Utc::now().timestamp() - t.timestamp()).max(0) as u64);
-    forge.write_ci_note(&repo, &note).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    crate::ci_worker::InProcess::new(forge).post_result(repo_name, &note)?;
     eprintln!("mf ci: {repo_name}@{}: run {} taken over after a restart: {status}", &sha[..12.min(sha.len())], note.run);
     concluded(forge, repo_name, &repo, &note);
     Ok(())
@@ -1173,7 +1178,6 @@ fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
     if DRAINING.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
-    let c = crate::store::open(&forge.root.dir)?;
     // The claim and its flight are one step to a reader (mf-61h). A status read looks at the spool's
     // waiting rows first and then at the flights; once the row is claimed it is no longer waiting,
     // so until its flight is there the commit read as its last verdict: `mf ci wait` on a rerun
@@ -1181,7 +1185,7 @@ fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
     // before the claim until the flight is pushed makes a reader that saw the row claimed wait
     // for the flight.
     let mut flights = IN_FLIGHT.lock().unwrap();
-    let Some((id, job)) = crate::store::spool_claim(&c, me(), live_turn())? else { return Ok(None) };
+    let Some((id, job)) = crate::ci_worker::InProcess::new(forge).claim_job(me(), live_turn())? else { return Ok(None) };
     #[cfg(test)]
     tests::after_claim(&job);
     flights.push(InFlight { repo: job.repo.clone(), sha: job.sha.clone(), stage: Stage::Planning, spool: Some(id) });
@@ -1346,7 +1350,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     let branch = job.git_ref.trim_start_matches("refs/heads/");
     let logs = forge.root.logs_dir().join(&job.repo);
     std::fs::create_dir_all(&logs)?;
-    let write = |n: &CiNote| forge.write_ci_note(&repo, n).map_err(|e| anyhow::anyhow!("{e:?}"));
+    let write = |n: &CiNote| crate::ci_worker::InProcess::new(forge).post_result(&job.repo, n);
     // The commit's note before this run's (read once, before this run writes its own over it):
     // what passed is kept and each job's attempt counts on from it. None when resuming.
     let mut before: Option<(Option<CiNote>, Vec<JobResult>)> = None;
@@ -1419,7 +1423,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     // Planning failures (no workflows, a bad file, an unknown profile) are the
     // commit's own fault: an `error` verdict, explained in <run>.log.
     let fail_early = |note: &mut CiNote, why: String| -> Result<()> {
-        std::fs::write(log_file(&logs, run, None), format!("microforge: {why}\n")).ok();
+        crate::ci_worker::write_log(&log_file(&logs, run, None), &format!("microforge: {why}\n")).ok();
         finish(note, "error", why)?;
         if let Some(id) = spool {
             spool_finished(forge, id);
@@ -1676,9 +1680,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                             Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
                             Err(e) => {
                                 // After whatever the job (or its runner) already logged.
-                                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-                                    let _ = std::io::Write::write_all(&mut f, format!("microforge: {e:#}\n").as_bytes());
-                                }
+                                let _ = crate::ci_worker::append_log(&log, format!("microforge: {e:#}\n").as_bytes());
                                 let summary = match mf_setup {
                                     true => format!("mf: {e:#}"),
                                     false => format!("{e:#}"),
@@ -1721,13 +1723,11 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                             said.push(format!("microforge: {} annotation(s) kept (mf ci annotations)", list.len()));
                         }
                         said.extend(wrong.iter().map(|w| format!("microforge: annotations.jsonl: {w}")));
-                        if let Err(e) = store_annotations(repo, &job.sha, &pj.id, run, &list) {
+                        if let Err(e) = crate::ci_worker::store_annotations(repo, &job.sha, &pj.id, run, &list) {
                             said.push(format!("microforge: storing the annotations failed: {e:#}"));
                         }
                         if !said.is_empty() {
-                            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log) {
-                                let _ = std::io::Write::write_all(&mut f, format!("{}\n", said.join("\n")).as_bytes());
-                            }
+                            let _ = crate::ci_worker::append_log(&log, format!("{}\n", said.join("\n")).as_bytes());
                         }
                         let mut n = note_m.lock().unwrap();
                         n.jobs[i].status = status.into();
@@ -1847,8 +1847,6 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
 
 /// The commit's workflow files, `(file stem, text)`, read from git (not a
 /// checkout), sorted by name.
-/// The user CI publishes as: a version in a package main's workflows publish is made only by it.
-pub const CI_PUBLISHER: &str = "mf-ci";
 
 /// The publish blocks of main's workflows that sign (mf-wgx.13): a tag releases their builds.
 pub fn signed_publishes(repo: &Path) -> Vec<workflow::Publish> {
@@ -2211,12 +2209,13 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
     if let Some(m) = ctx.main {
         env.insert("MF_BASE".into(), m.into());
     }
-    let mut log = std::fs::File::create(log_path)?;
+    let mut text = String::new();
     if let Some(n) = &job.notice {
-        std::io::Write::write_all(&mut log, format!("{n}\n").as_bytes())?;
+        text.push_str(n);
+        text.push('\n');
     }
-    std::io::Write::write_all(&mut log, format!("microforge: waiting for a runner of profile {profile_name}\n").as_bytes())?;
-    drop(log);
+    text.push_str(&format!("microforge: waiting for a runner of profile {profile_name}\n"));
+    crate::ci_worker::write_log(log_path, &text)?;
     let c = crate::store::open(&ctx.forge.root.dir)?;
     let id = crate::store::remote_add(
         &c,
@@ -2347,7 +2346,7 @@ fn concluded(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
         let (status, summary) = verdict(&dep, &continue_on_error_jobs(repo, &r.sha, &dep.git_ref));
         dep.status = status.into();
         dep.summary = Some(summary);
-        if let Err(e) = forge.write_ci_note(repo, &dep) {
+        if let Err(e) = crate::ci_worker::InProcess::new(forge).post_result(repo_name, &dep) {
             eprintln!("mf ci: {repo_name}@{}: {e:?}", &r.sha[..12]);
             continue;
         }
@@ -2405,7 +2404,8 @@ pub fn fire_schedules(forge: &Forge, t: chrono::DateTime<chrono::Utc>) -> Result
             continue;
         }
         eprintln!("mf ci: {name}@{}: scheduled {} for {minute}", &main[..12], fired.join(", "));
-        crate::hooks::spool_job(&forge.root.dir, &Job { repo: name, git_ref: MAIN.into(), sha: main, pushed_by: "schedule".into(), on_behalf_of: None, scheduled: fired })?;
+        let job = Job { repo: name, git_ref: MAIN.into(), sha: main, pushed_by: "schedule".into(), on_behalf_of: None, scheduled: fired };
+        crate::ci_worker::enqueue(forge, &job)?;
         queued += 1;
     }
     Ok(queued)
@@ -2527,7 +2527,6 @@ pub fn publish_from_main_before(repo: &Path, sha: &str, plan: &mut [PlannedJob])
 }
 
 /// Where CI's annotations live (mf-pvx.2): one note per commit, `{ "<wf>/<job>": { run, annotations } }`.
-pub const ANNOTATION_NOTES: &str = "refs/notes/ci-annotations";
 /// Per job: annotations kept, and the longest a title and a message may be.
 pub const ANNOTATIONS_MAX: usize = 200;
 const TITLE_MAX: usize = 200;
@@ -2773,21 +2772,6 @@ fn check_annotation(line: &str) -> std::result::Result<serde_json::Value, String
     Ok(out)
 }
 
-/// Record a job's annotations on its commit, beside other jobs' (compare-and-swap: jobs
-/// finishing together each keep theirs). A job with none clears its earlier ones.
-pub fn store_annotations(repo: &Path, sha: &str, job: &str, run: u64, list: &[serde_json::Value]) -> Result<()> {
-    git::note_update(repo, ANNOTATION_NOTES, sha, |cur| {
-        let mut all: serde_json::Map<String, serde_json::Value> = cur.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
-        if list.is_empty() {
-            all.remove(job);
-        } else {
-            all.insert(job.to_string(), serde_json::json!({ "run": run, "annotations": list }));
-        }
-        if all.is_empty() { None } else { Some(serde_json::to_string(&all).unwrap()) }
-    })?;
-    Ok(())
-}
-
 /// Where a job's $MF_OUT is kept: beside its log, `<run>-<job>.out/`.
 pub fn out_dir(log_path: &Path) -> PathBuf {
     log_path.with_extension("out")
@@ -2800,9 +2784,7 @@ pub(crate) fn log_out(log_path: &Path, kept: Result<OutKept>) {
         Err(e) => Some(format!("microforge: $MF_OUT: kept nothing: {e:#}")),
     };
     if let Some(l) = line {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
-            let _ = std::io::Write::write_all(&mut f, format!("\n{l}\n").as_bytes());
-        }
+        let _ = crate::ci_worker::append_log(log_path, format!("\n{l}\n").as_bytes());
     }
 }
 
@@ -2837,49 +2819,6 @@ fi
     }
 }
 
-/// The files under `dir` each pattern matches (`*` within one name), as (path in the checkout,
-/// file). Every pattern must match one or more; the same file name twice is refused, since a
-/// package's files sit side by side.
-fn publish_matches(dir: &Path, patterns: &[String]) -> Result<Vec<(String, PathBuf)>> {
-    fn walk(base: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
-        let Ok(rd) = std::fs::read_dir(base.join(rel)) else { return };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            let r = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            let ft = match e.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            if depth > 1 && ft.is_dir() {
-                walk(base, &r, depth - 1, out);
-            } else if depth == 1 && ft.is_file() {
-                out.push(r);
-            }
-        }
-    }
-    let mut found: Vec<(String, PathBuf)> = vec![];
-    for p in patterns {
-        let mut names = vec![];
-        walk(dir, "", p.split('/').count(), &mut names);
-        let mut hits: Vec<String> = names.into_iter().filter(|n| workflow::path_match(p, n)).collect();
-        hits.sort();
-        if hits.is_empty() {
-            bail!("publish: {p} matched no file");
-        }
-        for h in hits {
-            if !found.iter().any(|(r, _)| *r == h) {
-                found.push((h.clone(), dir.join(&h)));
-            }
-        }
-    }
-    let mut names: Vec<&str> = found.iter().map(|(r, _)| r.rsplit('/').next().unwrap_or(r)).collect();
-    names.sort();
-    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
-        bail!("publish: two files named {} (a package's files sit side by side)", w[0]);
-    }
-    Ok(found)
-}
-
 /// Publishes a passed job's files on main (mf-22u): each as a file of `version` of the package,
 /// and a `<file>.sig` for each `sign` names, signed with [release]'s key, the signatures last.
 /// A publishing job's files are held in MF_ROOT/publish-held/<repo>/<sha>/<job>/ until the run's
@@ -2888,8 +2827,10 @@ fn publish_matches(dir: &Path, patterns: &[String]) -> Result<Vec<(String, PathB
 /// them or drops them. An unsigned publish that another planned job needs publishes at once, as
 /// before, so that job can fetch it (mf's own deploy installs mf-main from the run that builds it).
 fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Path, log_path: &Path) -> Result<()> {
+    let worker = crate::ci_worker::InProcess::new(ctx.forge);
+    let req = crate::ci_worker::PublishRequest { repo: ctx.repo_name, repo_path: ctx.repo, run: ctx.run, attempt: ctx.attempt, sha: ctx.sha, git_ref: ctx.git_ref, job_id: &job.id, publish: p, dir, log_path };
     if !ctx.hold_publish && p.sign.is_empty() {
-        return publish_files(ctx, &job.id, p, dir, log_path);
+        return worker.publish_files(&req);
     }
     let held = held_dir(ctx.forge, ctx.repo_name, ctx.sha).join(job.id.replace('/', "__"));
     let _ = std::fs::remove_dir_all(&held);
@@ -2901,13 +2842,11 @@ fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &
     }
     let meta = serde_json::json!({ "job": job.id, "run": ctx.run, "attempt": ctx.attempt, "log": log_path, "publish": p });
     std::fs::write(held.join("publish.json"), serde_json::to_vec_pretty(&meta)?)?;
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log_path) {
-        let why = match p.sign.is_empty() {
-            true => "so it waits for the run's gating jobs to pass (mf-1l4)",
-            false => "is signed, so it waits for the run's gating jobs to pass (mf-3mx)",
-        };
-        let _ = writeln!(f, "microforge: publish: {} {why}", p.package);
-    }
+    let why = match p.sign.is_empty() {
+        true => "so it waits for the run's gating jobs to pass (mf-1l4)",
+        false => "is signed, so it waits for the run's gating jobs to pass (mf-3mx)",
+    };
+    let _ = worker.append_log(log_path, format!("microforge: publish: {} {why}\n", p.package).as_bytes());
     Ok(())
 }
 
@@ -2921,9 +2860,8 @@ fn held_dir(forge: &Forge, repo_name: &str, sha: &str) -> PathBuf {
 fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
     let dir = held_dir(forge, repo_name, &note.sha);
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let worker = crate::ci_worker::InProcess::new(forge);
     if note.status == "pass" {
-        let main = git::resolve(repo, MAIN).ok().flatten();
-        let work = forge.root.work_dir();
         for e in entries.flatten() {
             let held = e.path();
             let meta: serde_json::Value = match std::fs::read(held.join("publish.json")).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
@@ -2934,99 +2872,39 @@ fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
                 }
             };
             let (Some(job_id), Ok(p), Some(log)) = (meta["job"].as_str(), serde_json::from_value::<workflow::Publish>(meta["publish"].clone()), meta["log"].as_str()) else { continue };
-            let ctx = JobCtx {
-                forge,
-                repo_name,
+            let log = Path::new(log);
+            let what = match p.sign.is_empty() {
+                true => "publishing",
+                false => "signing and publishing",
+            };
+            let _ = worker.append_log(log, format!("microforge: publish: run {}'s gating jobs all passed: {what} {}\n", note.run, p.package).as_bytes());
+            let files = held.join("files");
+            let req = crate::ci_worker::PublishRequest {
+                repo: repo_name,
+                repo_path: repo,
                 run: meta["run"].as_u64().unwrap_or(note.run),
                 attempt: meta["attempt"].as_u64().unwrap_or(1) as u32,
-                may_publish: true,
-                hold_publish: false,
-                repo,
                 sha: &note.sha,
                 git_ref: &note.git_ref,
-                main: main.as_deref(),
-                work: &work,
-                scheduled: false,
+                job_id,
+                publish: &p,
+                dir: &files,
+                log_path: log,
             };
-            let log = Path::new(log);
-            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
-                let what = match p.sign.is_empty() {
-                    true => "publishing",
-                    false => "signing and publishing",
-                };
-                let _ = writeln!(f, "microforge: publish: run {}'s gating jobs all passed: {what} {}", note.run, p.package);
-            }
-            if let Err(e) = publish_files(&ctx, job_id, &p, &held.join("files"), log) {
+            if let Err(e) = worker.publish_files(&req) {
                 eprintln!("mf ci: {repo_name}@{}: publishing {}: {e:#}", &note.sha[..12], p.package);
-                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
-                    let _ = writeln!(f, "microforge: {e:#}");
-                }
+                let _ = worker.append_log(log, format!("microforge: {e:#}\n").as_bytes());
             }
         }
     } else {
         for e in entries.flatten() {
             let log = std::fs::read(e.path().join("publish.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|m| m["log"].as_str().map(str::to_string));
-            if let Some(mut f) = log.and_then(|l| std::fs::OpenOptions::new().append(true).open(l).ok()) {
-                let _ = writeln!(f, "microforge: publish: run {} ended {}: nothing signed or published", note.run, note.status);
+            if let Some(l) = log {
+                let _ = worker.append_log(Path::new(&l), format!("microforge: publish: run {} ended {}: nothing signed or published\n", note.run, note.status).as_bytes());
             }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn publish_files(ctx: &JobCtx, job_id: &str, p: &workflow::Publish, dir: &Path, log_path: &Path) -> Result<()> {
-    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(log_path)?;
-    let mut say = |s: String| {
-        std::io::Write::write_all(&mut log, format!("microforge: {s}\n").as_bytes()).ok();
-    };
-    let files = publish_matches(dir, &p.files)?;
-    let signing: Vec<&(String, PathBuf)> = files.iter().filter(|(r, _)| p.sign.iter().any(|s| workflow::path_match(s, r))).collect();
-    let key = if signing.is_empty() {
-        None
-    } else {
-        match crate::release::ReleaseConfig::load(&ctx.forge.root)? {
-            // No signing set up on this server yet: publish nothing, rather than a version with
-            // files and no .sig (which installers take for an upload cut short), and pass.
-            None => {
-                say(format!("publish: {} would be signed, but this server has no [release] (its key) yet: published nothing", p.package));
-                return Ok(());
-            }
-            // Set up but its key unreadable: a real fault, so the job errors.
-            Some(rc) => Some((crate::release::load_key(&rc.key_file)?, rc.environment)),
-        }
-    };
-    let version = p.version_for(ctx.sha);
-    if ctx.forge.package_version(ctx.repo_name, &p.package, &version).is_ok() {
-        bail!("publish: {} {version} exists already (versions never change: delete it to publish again)", p.package);
-    }
-    let ci = Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
-    let up = |name: &str, body: &mut dyn std::io::Read| ctx.forge.package_upload_meta(&ci, ctx.repo_name, &p.package, &version, name, body, Some(ctx.run), Some(ctx.sha)).map_err(|e| anyhow::anyhow!("publish: {name}: {e:?}"));
-    let mut sums = vec![];
-    for (rel, path) in &files {
-        let name = rel.rsplit('/').next().unwrap_or(rel);
-        let info = up(name, &mut std::fs::File::open(path)?)?;
-        say(format!("published {} {version}: {name} ({} bytes, sha256 {})", p.package, info.size, info.sha256));
-        sums.push((rel.clone(), name.to_string(), info.sha256));
-    }
-    if let Some((key, environment)) = key {
-        let stem = job_id.split('/').next().unwrap_or("");
-        let workflow = [".yml", ".yaml"]
-            .iter()
-            .map(|ext| format!("{}/{stem}{ext}", workflow::DIR))
-            .find(|f| git::read_blob(ctx.repo, &format!("{}:{f}", ctx.sha)).ok().flatten().is_some())
-            .unwrap_or_else(|| format!("{}/{stem}.yml", workflow::DIR));
-        let prov = crate::release::Provenance { repo: ctx.repo_name, commit: ctx.sha, git_ref: ctx.git_ref, workflow: &workflow, run_id: ctx.run, run_attempt: ctx.attempt, environment: &environment };
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        for (rel, name, sha) in &sums {
-            if !signing.iter().any(|(r, _)| r == rel) {
-                continue;
-            }
-            let sig = crate::release::sign(&key, name, sha, &prov, at);
-            up(&format!("{name}.sig"), &mut sig.as_bytes())?;
-            say(format!("signed {name}: {name}.sig (key {})", crate::release::public(&key).1));
-        }
-    }
-    Ok(())
 }
 
 /// The file a fetch box's crates come back in, in the job's box directory (and so its payload).
@@ -3326,8 +3204,7 @@ fn run_fetch_box(
 ) -> Result<Option<Outcome>> {
     // Made before anything that can fail: a waiting job must be told either way.
     let owner = FetchOwner { id, shared, run, done: false };
-    let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
-    std::io::Write::write_all(&mut log, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::base::now()).as_bytes())?;
+    crate::ci_worker::append_log(log_path, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::base::now()).as_bytes())?;
     let fname = format!("{name}-fetch");
     let git = GIT_READS.with(|g| g.borrow().clone());
     let lines = r.git.box_lines(git.as_ref());
@@ -3344,7 +3221,7 @@ fn run_fetch_box(
         Ok(e) => e,
         Err(e) => {
             let why = format!("{e:#}");
-            let _ = std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed: {why}\n").as_bytes());
+            let _ = crate::ci_worker::append_log(log_path, format!("\nmicroforge: fetching crates or npm packages failed: {why}\n").as_bytes());
             owner.finish(SharedEnd { kept: None, run, why: Some(why), error: true });
             return Err(e);
         }
@@ -3353,7 +3230,7 @@ fn run_fetch_box(
     let why = match end.ended {
         ci_spawn::Ended::Exited(0) if dest.is_file() => match keep_fetch(root, key, run, dest) {
             Ok(tar) => {
-                std::io::Write::write_all(&mut log, format!("microforge: the fetch box ended at {ended_at}\n").as_bytes())?;
+                crate::ci_worker::append_log(log_path, format!("microforge: the fetch box ended at {ended_at}\n").as_bytes())?;
                 owner.finish(SharedEnd { kept: Some(tar), run, why: None, error: false });
                 return Ok(None);
             }
@@ -3364,7 +3241,7 @@ fn run_fetch_box(
         ci_spawn::Ended::Box(why) => explain_box_end(&why),
         ci_spawn::Ended::TimedOut => format!("it took longer than {}s", f.timeout.as_secs()),
     };
-    std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed at {ended_at}: {why}\n").as_bytes())?;
+    crate::ci_worker::append_log(log_path, format!("\nmicroforge: fetching crates or npm packages failed at {ended_at}: {why}\n").as_bytes())?;
     owner.finish(SharedEnd { kept: None, run, why: Some(why), error: false });
     Ok(Some(Outcome::BoxFailed(-1)))
 }
@@ -3378,9 +3255,8 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
     let dir = boxdir.with_extension("fetch");
     std::fs::create_dir_all(&dir)?;
     let payload = fetch_payload(work, &dir, f)?;
-    let mut log = std::fs::OpenOptions::new().append(true).open(log_path)?;
     if payload.locks == 0 {
-        std::io::Write::write_all(&mut log, b"microforge: no Cargo.lock or package-lock.json to fetch for\n")?;
+        crate::ci_worker::append_log(log_path, b"microforge: no Cargo.lock or package-lock.json to fetch for\n")?;
         std::fs::remove_dir_all(&dir).ok();
         return Ok(None);
     }
@@ -3414,7 +3290,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
     };
     let out = match claim {
         Claim::Kept(from_run) => {
-            std::io::Write::write_all(&mut log, format!("microforge: crates from an earlier fetch ({short}, run {from_run})\n").as_bytes())?;
+            crate::ci_worker::append_log(log_path, format!("microforge: crates from an earlier fetch ({short}, run {from_run})\n").as_bytes())?;
             Ok(None)
         }
         Claim::Wait(shared) => {
@@ -3438,7 +3314,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
                     };
                     match linked {
                         Some(()) => {
-                            std::io::Write::write_all(&mut log, format!("microforge: crates from an earlier fetch ({short}, run {})\n", end.run).as_bytes())?;
+                            crate::ci_worker::append_log(log_path, format!("microforge: crates from an earlier fetch ({short}, run {})\n", end.run).as_bytes())?;
                             Ok(None)
                         }
                         // Kept, then pruned before this job linked it (the oldest, and other keys
@@ -3457,7 +3333,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
                     if end.error {
                         return Err(anyhow::anyhow!("{why}"));
                     }
-                    std::io::Write::write_all(&mut log, format!("\nmicroforge: fetching crates or npm packages failed: {why}\n").as_bytes())?;
+                    crate::ci_worker::append_log(log_path, format!("\nmicroforge: fetching crates or npm packages failed: {why}\n").as_bytes())?;
                     Ok(Some(Outcome::BoxFailed(-1)))
                 }
             }
@@ -3668,9 +3544,7 @@ fn setup_retrying<T>(log: &Path, mut step: impl FnMut() -> Result<T>) -> Result<
     match step() {
         Ok(v) => Ok(v),
         Err(e) => {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-                let _ = std::io::Write::write_all(&mut f, format!("microforge: retried: mf's own setup failed: {e:#}\n").as_bytes());
-            }
+            let _ = crate::ci_worker::append_log(log, format!("microforge: retried: mf's own setup failed: {e:#}\n").as_bytes());
             step().map_err(|e| ci_spawn::setup_failed(format!("{e:#}")))
         }
     }
@@ -3745,9 +3619,8 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
         }
         ci_spawn::Ended::Exited(c) => Outcome::Exited(c),
         ci_spawn::Ended::Box(why) => {
-            let mut f = std::fs::OpenOptions::new().append(true).open(log_path)?;
             let why: String = explain_box_end(&why).chars().take(1700).collect();
-            std::io::Write::write_all(&mut f, format!("\nmicroforge: the job's box ended without a status: {why}\n").as_bytes())?;
+            crate::ci_worker::append_log(log_path, format!("\nmicroforge: the job's box ended without a status: {why}\n").as_bytes())?;
             Outcome::BoxFailed(-1)
         }
         ci_spawn::Ended::TimedOut => Outcome::TimedOut,
@@ -3807,16 +3680,16 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     // mf's, not the job's, so each is tried once more and a second failure is reported as mf's
     // (mf-cgr); the log says so in the same words a retried box's does.
     let log = setup_retrying(log_path, || {
-        let log = std::fs::File::create(log_path)?;
+        let mut log = crate::ci_worker::create_log(log_path)?;
         if let Some(n) = &job.notice {
-            std::io::Write::write_all(&mut &log, format!("{n}\n").as_bytes())?;
+            std::io::Write::write_all(&mut log, format!("{n}\n").as_bytes())?;
         }
         Ok(log)
     })?;
     setup_retrying(log_path, || Ok(std::fs::write(&script, workflow::script(job))?))?;
     let publish = job.publish.as_ref().filter(|_| ctx.may_publish);
     if job.publish.is_some() && !ctx.may_publish {
-        setup_retrying(log_path, || Ok(std::io::Write::write_all(&mut std::fs::OpenOptions::new().create(true).append(true).open(log_path)?, b"microforge: this job publishes only in a run on main; it publishes nothing here\n")?))?;
+        setup_retrying(log_path, || crate::ci_worker::append_log(log_path, b"microforge: this job publishes only in a run on main; it publishes nothing here\n"))?;
     }
     if let Sandbox::Spawn(r) = sandbox {
         // What this repo's boxes may fetch of this forge's git (mf-zpy): the job's box, and its

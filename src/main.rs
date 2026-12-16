@@ -4,6 +4,7 @@ mod base;
 mod ci;
 mod ci_nodes;
 mod ci_spawn;
+mod ci_worker;
 mod client;
 mod config;
 mod diff;
