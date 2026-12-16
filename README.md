@@ -200,6 +200,32 @@ approval, review verdict, tag, publish, token or administration. A developer is 
 scoped token mints only tokens as narrow (patterns within its own; `--no-merge` kept), and every
 push and merge is recorded as `<agent> for <person>`.
 
+### OIDC ID tokens (mf-9o4)
+
+mf also takes a JWT ID token from a trusted issuer, as `Authorization: Bearer` or as git's Basic
+password, beside mf tokens. The issuer and its JWKS are fetched over https (http only from localhost), and `mf config check` and `mf serve` refuse a broken `[[auth.oidc]]` (the JWT itself, not an RFC 8693 exchange: the caller can only attach the
+token it holds, and the token is already short-lived and per run). In mf.toml (read per request):
+
+```toml
+[[auth.oidc]]
+issuer = "https://wicket.example"   # = the token's iss and the discovery document's issuer
+audience = "mf"
+# jwks_url = "..."  ca_file = "/path/ca.pem"  max_lifetime_s = 3600  skew_s = 60
+# jwks_ttl_s = 3600  jwks_min_refresh_s = 30   # keys are cached, refreshed on an unknown kid
+[[auth.oidc.rules]]                 # in order; first match wins; none matching: 403
+match = { zone = "wicket-dev" }     # claim == value, or one of a list; an array claim contains it
+user = "alex"                       # the person it acts for
+repos = ["wicket"]                 # required: ["*"] for every repo
+push = ["agent/*"]
+no_merge = true                     # also read_only = true, or role = "reader"; never owner
+```
+
+ES256, EdDSA and RS256 verify against the issuer's JWKS; `alg: none` and the rest are refused, as
+are a wrong issuer, audience, signature, an expired or not-yet-valid token, or one living longer
+than `max_lifetime_s`. The actor is the `agent` claim (a plain name, never `runner.*`), else the
+`sub`; it is audited as that, and the sub is recorded as its wicket identity on first use (never
+replacing a link already there, and only when the sub's last path segment is that name: the `agent` claim is the issuer's word, so a JWT can't claim another actor's name for its sub), so CI and review notices reach it with no `mf identity add`.
+
 Never put a token in a remote URL: `bd` copies the URL into
 `.beads/config.yaml`, which is tracked. Use `mf` as git's credential helper
 instead. Configure it globally, since `bd sync` (and `bd dolt push`) runs git

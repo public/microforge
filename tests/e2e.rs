@@ -5866,3 +5866,86 @@ fn a_ci_job_with_lfs_true_reads_the_real_file() {
     let ci = json(&mf(&s, &owner, &["-R", "lc", "ci", "wait", "agent/mf-1l2.3-ci", "--timeout", "120", "--json"]));
     assert_eq!(ci["ci"]["status"], "pass", "{ci}");
 }
+
+#[test]
+fn an_oidc_id_token_from_a_trusted_issuer_works_for_git_and_the_api_with_its_rules_rights() {
+    // mf-9o4: wicket's run ID tokens as bearers, mapped to rights by claim rules.
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let b64 = |v: &[u8]| B64.encode(v);
+    let rng = ring::rand::SystemRandom::new();
+    let kp = |kid_pk: &ring::pkcs8::Document| Ed25519KeyPair::from_pkcs8(kid_pk.as_ref()).unwrap();
+    let key = kp(&Ed25519KeyPair::generate_pkcs8(&rng).unwrap());
+    // The issuer: discovery and a JWKS, both served from here.
+    let jwks = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!([{ "kty": "OKP", "crv": "Ed25519", "kid": "k1", "use": "sig", "x": b64(key.public_key().as_ref()) }])));
+    let idp = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let issuer = format!("http://127.0.0.1:{}", idp.server_addr().to_ip().unwrap().port());
+    let (j, base) = (jwks.clone(), issuer.clone());
+    std::thread::spawn(move || {
+        for req in idp.incoming_requests() {
+            let body = if req.url().ends_with("openid-configuration") { serde_json::json!({ "issuer": base, "jwks_uri": format!("{base}/jwks") }) } else { serde_json::json!({ "keys": *j.lock().unwrap() }) };
+            let _ = req.respond(tiny_http::Response::from_string(body.to_string()));
+        }
+    });
+    let sign = |key: &Ed25519KeyPair, kid: &str, claims: serde_json::Value| {
+        let msg = format!("{}.{}", b64(serde_json::json!({ "alg": "EdDSA", "kid": kid }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+        format!("{msg}.{}", b64(key.sign(msg.as_bytes()).as_ref()))
+    };
+    let now = chrono::Utc::now().timestamp();
+    let claims = |zone: &str, aud: &str, exp: i64| serde_json::json!({ "iss": issuer, "aud": aud, "sub": format!("spiffe://t/z/{zone}/a/dev1"), "agent": "dev1", "zone": zone, "iat": now - 5, "exp": exp });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    let p = root.join("mf.toml");
+    let mut conf = std::fs::read_to_string(&p).unwrap();
+    conf.push_str(&format!(
+        "\n[[auth.oidc]]\nissuer = \"{issuer}\"\naudience = \"mf\"\njwks_min_refresh_s = 0\n\
+         [[auth.oidc.rules]]\nmatch = {{ zone = \"wicket-dev\" }}\nuser = \"alex\"\nrepos = [\"sc\"]\npush = [\"agent/*\"]\nno_merge = true\n"
+    ));
+    std::fs::write(&p, conf).unwrap();
+    // mf.toml is read on each request for [auth]: no restart.
+    ok(&mf(&s, &owner, &["repo", "create", "sc"]));
+    ok(&mf(&s, &owner, &["repo", "create", "other"]));
+
+    let good = sign(&key, "k1", claims("wicket-dev", "mf", now + 600));
+    let who = ok(&mf(&s, &good, &["whoami"]));
+    assert!(who.contains("dev1"), "{who}");
+    // Git with the JWT as the Basic password, within the rule's scope.
+    let work = tmp.path().join("work");
+    let remote = |t: &str, r: &str| format!("{}/git/{r}.git", s.url.replace("http://", &format!("http://x:{t}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote(&good, "sc")]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-9o4-oidc"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "x"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-9o4-oidc"]));
+    let other = git(&work, &["push", "origin", "agent/mf-9o4-oidc:feature/x"]);
+    assert!(!other.status.success() && String::from_utf8_lossy(&other.stderr).contains("pushes only agent/*"), "{}", String::from_utf8_lossy(&other.stderr));
+    assert!(!git(&work, &["push", &remote(&good, "other"), "agent/mf-9o4-oidc"]).status.success(), "the rule's repos only");
+    refused_says(&mf(&s, &good, &["-R", "sc", "merge", "agent/mf-9o4-oidc"]), "--no-merge");
+    // Audited as the agent; its sub is a wicket identity with no `identity add`.
+    ok(&mf(&s, &good, &["-R", "sc", "review", "request", "agent/mf-9o4-oidc"]));
+    let ids = ok(&mf(&s, &owner, &["identity", "list", "--json"]));
+    assert!(ids.contains("spiffe://t/z/wicket-dev/a/dev1") && ids.contains("\"wicket\""), "{ids}");
+    let audit = ok(&mf(&s, &owner, &["-R", "sc", "audit", "show"]));
+    assert!(audit.contains("dev1"), "{audit}");
+    // Refusals say which.
+    refused_says(&mf(&s, &sign(&key, "k1", claims("elsewhere", "mf", now + 600)), &["whoami"]), "no rule");
+    refused_says(&mf(&s, &sign(&key, "k1", claims("wicket-dev", "other", now + 600)), &["whoami"]), "audience");
+    refused_says(&mf(&s, &sign(&key, "k1", claims("wicket-dev", "mf", now - 3600)), &["whoami"]), "expired");
+    let stranger = kp(&Ed25519KeyPair::generate_pkcs8(&rng).unwrap());
+    refused_says(&mf(&s, &sign(&stranger, "k1", claims("wicket-dev", "mf", now + 600)), &["whoami"]), "signature");
+    let mut bad_iss = claims("wicket-dev", "mf", now + 600);
+    bad_iss["iss"] = "https://elsewhere.example".into();
+    refused_says(&mf(&s, &sign(&key, "k1", bad_iss), &["whoami"]), "not trusted");
+    // A rotated key: a new kid is picked up from the JWKS.
+    let rotated = kp(&Ed25519KeyPair::generate_pkcs8(&rng).unwrap());
+    *jwks.lock().unwrap() = serde_json::json!([{ "kty": "OKP", "crv": "Ed25519", "kid": "k2", "use": "sig", "x": b64(rotated.public_key().as_ref()) }]);
+    ok(&mf(&s, &sign(&rotated, "k2", claims("wicket-dev", "mf", now + 600)), &["whoami"]));
+    refused_says(&mf(&s, &good, &["whoami"]), "no key k1");
+    // mf tokens keep working beside it.
+    ok(&mf(&s, &owner, &["whoami"]));
+}

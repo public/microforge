@@ -18,6 +18,7 @@ mod logstream;
 mod wake;
 mod merge_queue;
 mod notify;
+mod oidc;
 mod outcome;
 mod packages;
 mod release;
@@ -823,6 +824,7 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
             let file = config::serve::Serve::load(&root.config)?;
+            oidc::load(&root)?;
             let listen = listen.clone().unwrap_or_else(|| file.listen.clone());
             let tls = match (tls_listen, tls_cert, tls_key) {
                 (Some(l), Some(c), Some(k)) => Some((l.clone(), c.clone(), k.clone())),
@@ -982,6 +984,7 @@ fn run(cli: Cli) -> Result<i32> {
             orphans::OrphansConfig::load(&root)?;
             retention::RetentionConfig::load(&root)?;
             passkeys::WebConfig::load(&root)?;
+            oidc::load(&root)?;
             // [release], in release.toml beside it or in it (both is refused).
             release::ReleaseConfig::load(&root)?;
             println!("{}: ok", config.display());

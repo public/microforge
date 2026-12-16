@@ -189,7 +189,22 @@ fn handle(forge: &Forge, mut req: Request) {
     let via_session = session.is_some();
     let found = match (session, token_from(&req), forge.root.users()) {
         (Some(p), _, _) => crate::config::Lookup::Valid(p),
-        (None, Some(t), Ok(users)) => users.find(&t, chrono::Utc::now()),
+        (None, Some(t), Ok(users)) => match users.find(&t, chrono::Utc::now()) {
+            // Not one of mf's tokens: an ID token from a trusted issuer (mf-9o4)?
+            crate::config::Lookup::Unknown => match crate::oidc::authenticate(&forge.root, &t) {
+                Ok(Some(p)) => crate::config::Lookup::Valid(p),
+                Ok(None) => crate::config::Lookup::Unknown,
+                Err(r) => {
+                    let mut resp = json_resp(r.status, &json!({ "error": r.why }));
+                    if path.starts_with("/git/") && r.status == 401 {
+                        resp.add_header("WWW-Authenticate", "Basic realm=\"microforge\"");
+                    }
+                    let _ = req.respond(resp);
+                    return;
+                }
+            },
+            other => other,
+        },
         _ => crate::config::Lookup::Unknown,
     };
     let principal = match found {

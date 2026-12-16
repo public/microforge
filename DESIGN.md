@@ -109,6 +109,7 @@ is still process-local, and why it's safe while there is one process:
 | `http.rs` `RT` | the HTTP runtime | per process by design | none needed |
 | `server.rs` `SUM` | the sha256 of this process's own binary, for `/api/cli/mf.sha256` | per process by design: each serves its own binary | none needed |
 | `client.rs` `PROXIED`, `DIRECT` | the CLI's HTTP agents | the client, not the server | none needed |
+| `oidc.rs` `CACHE` | each trusted OIDC issuer's JWKS (and its jwks_uri), with when it was fetched and last tried, so a request's JWT is checked without a fetch and a refresh is at most one per `jwks_min_refresh_s` (mf-9o4) | each process fetches its own; keys are a cache of the issuer's published ones, not a decision | none needed |
 | `s3.rs` `CLIENTS` | this process's S3 client per distinct `[lfs.s3]` / `[backup.s3]` config, so its connection pool and its idle connections are reused across requests (mf-1l2.11) | each process builds its own; a client is a cache of connections, not a decision, so two processes' clients are interchangeable | none needed: each process keeps its own |
 | `forge.rs` `Forge::write` | read-check-write sequences on refs | one server writes; main moves by compare-and-swap | compare-and-swap everywhere (notes already are, mf-chb.2) |
 
