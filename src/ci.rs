@@ -5681,6 +5681,7 @@ right: 2</failure></testcase>
         let (max_mem, max_cpus) = (gib(y["zone"]["limits"]["memory"].as_str().unwrap()), y["zone"]["limits"]["cpus"].as_u64().unwrap());
         // mf's own box stays small, and reaches B2 alone: the secrets it holds are bound to that.
         assert_eq!(y["zone"]["own"]["limits"]["memory"].as_str(), Some("2g"));
+        assert_eq!(y["zone"]["own"]["limits"]["cpus"].as_u64(), Some(4), "mf's own box gets 4 cpus (mf-2vd)");
         let own: Vec<&str> = y["zone"]["own"]["reach"].as_sequence().unwrap().iter().filter_map(|r| r["host"].as_str()).collect();
         assert_eq!(own, ["s3.eu-central-003.backblazeb2.com"]);
         for (name, p) in &s.profiles {
