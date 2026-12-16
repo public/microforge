@@ -23,8 +23,198 @@ use std::io::Write;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// At most this many CI jobs at once, across every run: [ci] jobs, as
+/// it was when the server started.
+struct Permits {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Permits {
+    fn take(&self) -> PermitGuard<'_> {
+        let mut f = self.free.lock().unwrap();
+        while *f == 0 {
+            f = self.freed.wait(f).unwrap();
+        }
+        *f -= 1;
+        HOLDS_PERMIT.set(true);
+        PermitGuard(self)
+    }
+}
+
+struct PermitGuard<'a>(&'a Permits);
+
+impl Drop for PermitGuard<'_> {
+    fn drop(&mut self) {
+        HOLDS_PERMIT.set(false);
+        *self.0.free.lock().unwrap() += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+thread_local! {
+    /// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126): its boxes
+    /// get room before any branch job's.
+    static JOB_PRIORITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126).
+pub(crate) fn job_priority() -> bool {
+    JOB_PRIORITY.get()
+}
+
+/// Marks this thread's job as main's or a merge-queue candidate's, or not (mf-126).
+pub(crate) fn set_job_priority(on: bool) {
+    JOB_PRIORITY.set(on);
+}
+
+thread_local! {
+    /// Whether this thread (a job's) holds one of the job permits.
+    static HOLDS_PERMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` without this thread's job permit, if it holds one, and takes a permit back after
+/// (mf-d9x): for a job that waits on something only another job can finish. A job that held its
+/// permit while waiting could leave every permit held by waiters, and the jobs they wait for could
+/// never take one back: CI stopped for hours twice on 2026-12-11, jobs waiting on a shared fetch
+/// box (mf-3i7) holding all 8 while the fetch box and the head of the room queue waited for one.
+pub(crate) fn without_permit<T>(f: impl FnOnce() -> T) -> T {
+    if !HOLDS_PERMIT.get() {
+        return f();
+    }
+    /// Takes the permit back however `f` ends, so the job's own guard gives back exactly one.
+    struct Retake(&'static Permits);
+    impl Drop for Retake {
+        fn drop(&mut self) {
+            let mut f = self.0.free.lock().unwrap();
+            while *f == 0 {
+                f = self.0.freed.wait(f).unwrap();
+            }
+            *f -= 1;
+            HOLDS_PERMIT.set(true);
+        }
+    }
+    let p = permits();
+    {
+        *p.free.lock().unwrap() += 1;
+        p.freed.notify_one();
+    }
+    HOLDS_PERMIT.set(false);
+    let _retake = Retake(p);
+    f()
+}
+
+/// Waits `d` for room for a job's box (mf-c4s) without holding a job permit meanwhile: another job
+/// can run in its slot, and this one takes a permit back before it asks again. All 8 permits
+/// held by jobs waiting for room for wicket's big test boxes once kept every small job out.
+pub fn wait_for_room(d: Duration) {
+    without_permit(|| std::thread::sleep(d));
+}
+
+static PERMITS: OnceLock<Permits> = OnceLock::new();
+
+fn permits() -> &'static Permits {
+    PERMITS.get().expect("spawn_worker sets the job permits before any job runs")
+}
+
+pub(crate) fn set_permits(jobs: usize) {
+    let _ = PERMITS.set(Permits { free: Mutex::new(jobs), freed: Condvar::new() });
+}
+
+pub(crate) fn take_permit() -> impl Drop {
+    permits().take()
+}
+
+/// One of the job permits, from a pool of one when no worker made the pool (mf-26g's tests).
+#[cfg(test)]
+pub(crate) fn test_permit() -> impl Drop {
+    PERMITS.get_or_init(|| Permits { free: Mutex::new(1), freed: Condvar::new() }).take()
+}
+
+/// When each running job's box started running, after any wait for room (Alex, 2026-12-06: waiting
+/// and running shown apart): (repo, run, job, RFC 3339), while the job runs; the queue page reads it.
+static BOX_STARTED: Mutex<Vec<(String, u64, String, String)>> = Mutex::new(Vec::new());
+thread_local! {
+    /// The job this thread runs: (repo, run, job), for `box_started_now`.
+    static CURRENT_JOB: std::cell::RefCell<Option<(String, u64, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The job this thread runs has its box running now (a spawned box fetched its job, or a local
+/// process started). Once per job.
+pub fn box_started_now() {
+    CURRENT_JOB.with(|c| {
+        if let Some((repo, run, job)) = c.borrow().clone() {
+            let mut v = BOX_STARTED.lock().unwrap();
+            if !v.iter().any(|(r, n, j, _)| r == &repo && *n == run && j == &job) {
+                v.push((repo, run, job, crate::forge::now()));
+            }
+        }
+    });
+}
+
+/// Marks this thread's job as `job` of `repo`'s run `run`, for `box_started_now`.
+pub(crate) fn set_current_job(repo: &str, run: u64, job: &str) {
+    CURRENT_JOB.with(|c| *c.borrow_mut() = Some((repo.into(), run, job.into())));
+}
+
+/// Clears this thread's current job once its boxes have ended.
+pub(crate) fn clear_current_job() {
+    CURRENT_JOB.with(|c| *c.borrow_mut() = None);
+}
+
+/// Takes a job's live box start once its outcome is written to the note.
+pub(crate) fn take_box_started(repo: &str, run: u64, job: &str) -> Option<String> {
+    let mut v = BOX_STARTED.lock().unwrap();
+    v.iter().position(|(r, n, j, _)| r == repo && *n == run && j == job).map(|k| v.remove(k).3)
+}
+
+/// As `box_started_now` for job `job` of `repo`'s run `run`: tests that have no CI worker.
+#[cfg(test)]
+pub fn box_started_for_test(repo: &str, run: u64, job: &str) {
+    with_current_job(repo, run, job, box_started_now);
+}
+
+/// Runs `f` as job `job` of `repo`'s run `run`, so what it records is that job's (a test's
+/// stand-in for the worker's own thread setting `CURRENT_JOB` before it executes a job).
+#[cfg(test)]
+pub fn with_current_job<T>(repo: &str, run: u64, job: &str, f: impl FnOnce() -> T) -> T {
+    set_current_job(repo, run, job);
+    let out = f();
+    clear_current_job();
+    out
+}
+
+/// Forgets a job's live box start once a test has read it (it lives until the run writes its
+/// note; a test's run never does).
+#[cfg(test)]
+pub fn box_started_forget_for_test(repo: &str, run: u64, job: &str) {
+    BOX_STARTED.lock().unwrap().retain(|(r, n, j, _)| r != repo || *n != run || j != job);
+}
+
+/// When a running run's first box started running, if one has.
+pub fn running_since(repo: &str, run: u64) -> Option<String> {
+    BOX_STARTED.lock().unwrap().iter().filter(|(r, n, _, _)| r == repo && *n == run).map(|(_, _, _, at)| at.clone()).min()
+}
+
+/// When one job's box started running, while it runs (the queue page's per-job time; the note
+/// keeps it once the job has ended).
+pub fn job_box_started(repo: &str, run: u64, job: &str) -> Option<String> {
+    BOX_STARTED.lock().unwrap().iter().find(|(r, n, j, _)| r == repo && *n == run && j == job).map(|(_, _, _, at)| at.clone())
+}
+
+/// The most a job's $MF_OUT may hold (mf-pvx.1): over either cap, none of it is kept.
+pub const OUT_MAX_BYTES: u64 = 64 << 20;
+pub const OUT_MAX_FILES: usize = 1000;
+
+/// This server's name in the spool's claims: one per process.
+pub(crate) fn me() -> &'static str {
+    static ME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ME.get_or_init(|| format!("{}:{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())))
+}
+
 
 /// Which of this forge's repos each repo's CI boxes may fetch with git (mf-zpy), and the URLs that
 /// name this forge's git, which a box's git sends to the job feed instead.
@@ -310,7 +500,7 @@ impl BoxRecord {
         let Ok(c) = crate::store::open(&self.job.root) else { return };
         let b = crate::store::SpawnBox {
             secret: secret.into(),
-            worker: crate::ci::me().to_string(),
+            worker: me().to_string(),
             run_id: run_id.into(),
             repo: self.job.repo.clone(),
             git_ref: self.job.git_ref.clone(),
@@ -606,7 +796,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
                 let _ = req.respond(not_found());
                 return;
             };
-            let cap = crate::ci::OUT_MAX_BYTES + crate::ci::OUT_MAX_FILES as u64 * 1024 + (1 << 20);
+            let cap = OUT_MAX_BYTES + OUT_MAX_FILES as u64 * 1024 + (1 << 20);
             let part = dest.with_extension("part");
             let ok = File::create(&part).and_then(|mut f| std::io::copy(&mut std::io::Read::take(req.as_reader(), cap + 1), &mut f));
             let resp = match ok {
@@ -1171,7 +1361,7 @@ impl RoomTicket {
     fn new(child: &Child) -> RoomTicket {
         let size = format!("{}/{}", child.memory, child.cpus);
         let n = ROOM_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ROOM_QUEUE.lock().unwrap().push((size.clone(), n, crate::ci::job_priority(), Instant::now()));
+        ROOM_QUEUE.lock().unwrap().push((size.clone(), n, job_priority(), Instant::now()));
         RoomTicket { size, n }
     }
 
@@ -1224,7 +1414,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         let mut f = log.lock().unwrap();
         let _ = writeln!(f, "microforge: {kind} box waiting for room since {}", crate::forge::now());
     }
-    let priority = crate::ci::job_priority();
+    let priority = job_priority();
     // The last refusal said, and when: say it again only when it changes or ten minutes pass.
     let mut no_room_said: Option<(String, Instant)> = None;
     loop {
@@ -1240,7 +1430,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
             if since.elapsed() >= room_wait {
                 return Err(not_run("it waited for main's and the merge queue's jobs to get room"));
             }
-            crate::ci::wait_for_room(ROOM_TURN_POLL);
+            wait_for_room(ROOM_TURN_POLL);
             continue;
         }
         // Behind an older job of the same size: wait for it to get its room (or give up) first.
@@ -1249,7 +1439,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
                 if since.elapsed() >= room_wait {
                     return Err(not_run("it waited behind older jobs of its size"));
                 }
-                crate::ci::wait_for_room(ROOM_TURN_POLL);
+                wait_for_room(ROOM_TURN_POLL);
                 continue;
             }
         }
@@ -1274,7 +1464,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
                     let _ = writeln!(f, "microforge: no room on the node for the job's box yet; asking again every {}s until one has room; its timeout starts with its box ({detail})", NO_ROOM_RETRY.as_secs());
                     no_room_said = Some((detail, Instant::now()));
                 }
-                crate::ci::wait_for_room(NO_ROOM_RETRY);
+                wait_for_room(NO_ROOM_RETRY);
             }
         }
     }
@@ -1372,7 +1562,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
                 let _ = writeln!(f, "microforge: {kind} box fetched its payload at {}: it runs from here", crate::forge::now());
             }
             if child.job_box {
-                crate::ci::box_started_now();
+                box_started_now();
             }
         }
         if let Some(c) = feed.exit(secret) {
@@ -1824,7 +2014,7 @@ mod tests {
         let t0 = Instant::now();
         let (big_end, small_end) = std::thread::scope(|sc| {
             let b = sc.spawn(|| {
-                let _slot = crate::ci::test_permit();
+                let _slot = test_permit();
                 let r = SpawnRunner { gateway: no_room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
                 let e = run(&r, &feed, &big, bd.path(), &logs.path().join("big"), Duration::from_secs(30), None, None);
                 assert!(format!("{:#}", e.unwrap_err()).contains("not run: no node had room"));
@@ -1832,7 +2022,7 @@ mod tests {
             });
             std::thread::sleep(Duration::from_millis(300));
             let s = sc.spawn(|| {
-                let _slot = crate::ci::test_permit();
+                let _slot = test_permit();
                 let r = SpawnRunner { gateway: room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
                 assert_eq!(run(&r, &feed, &small, sd.path(), &logs.path().join("small"), Duration::from_secs(30), None, None).unwrap().ended, Ended::Exited(0));
                 t0.elapsed()
@@ -2282,10 +2472,10 @@ mod tests {
         let r = SpawnRunner { gateway: fetch_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
         feed.offer_to_children(&r.gateway).unwrap();
         let fetch = Child { name: "mf-ci-test-fetch", image: None, memory: "1g", cpus: 1, reach: &[], job_box: false, nodes: Nodes::default(), git: None, memory_reserve: None };
-        crate::ci::with_current_job(repo, run_no, job, || {
+        with_current_job(repo, run_no, job, || {
             run(&r, &feed, &fetch, fetch_dir.path(), &fetch_log, Duration::from_secs(20), None, None).unwrap()
         });
-        assert!(crate::ci::running_since(repo, run_no).is_none(), "the fetch box's payload is not the job running");
+        assert!(running_since(repo, run_no).is_none(), "the fetch box's payload is not the job running");
         let text = std::fs::read_to_string(&fetch_log).unwrap();
         assert!(text.contains("fetch box waiting for room since") && text.contains("got room for its fetch box at") && text.contains("fetch box fetched its payload at"), "{text}");
         assert!(!text.contains("job box"), "a fetch box logs as a fetch box: {text}");
@@ -2297,13 +2487,13 @@ mod tests {
         let (job_gw, _) = mock_gateway(&feed, job_children.path().to_path_buf(), true);
         let r = SpawnRunner { gateway: job_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
         let child = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
-        crate::ci::with_current_job(repo, run_no, job, || {
+        with_current_job(repo, run_no, job, || {
             run(&r, &feed, &child, job_boxdir.path(), &job_log, Duration::from_secs(20), None, None).unwrap()
         });
-        assert!(crate::ci::running_since(repo, run_no).is_some(), "the job box's payload starts the job's running time");
+        assert!(running_since(repo, run_no).is_some(), "the job box's payload starts the job's running time");
         let text = std::fs::read_to_string(&job_log).unwrap();
         assert!(text.contains("job box waiting for room since") && text.contains("got room for its job box at") && text.contains("job box fetched its payload at"), "{text}");
-        crate::ci::box_started_forget_for_test(repo, run_no, job);
+        box_started_forget_for_test(repo, run_no, job);
     }
 
     #[test]
@@ -2391,7 +2581,7 @@ mod tests {
         // each freed slot. While a job of main or a merge-queue candidate waits for room, any size,
         // a branch job doesn't ask; once it has its room, the branch job goes on.
         let held = std::thread::spawn(|| {
-            crate::ci::set_job_priority(true);
+            set_job_priority(true);
             let main_job = Child { name: "m", image: None, memory: "888m", cpus: 8, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
             let t = RoomTicket::new(&main_job);
             std::thread::sleep(Duration::from_millis(800));
@@ -2416,10 +2606,10 @@ mod tests {
         let branch = RoomTicket::new(&c);
         let queue_job = std::thread::scope(|sc| {
             sc.spawn(|| {
-                crate::ci::set_job_priority(true);
+                set_job_priority(true);
                 let t = RoomTicket::new(&c);
                 let first = t.first();
-                crate::ci::set_job_priority(false);
+                set_job_priority(false);
                 first
             })
             .join()
@@ -2436,7 +2626,7 @@ mod tests {
         // 2026-12-13: wicket's queue test box (7 GB) fit no node while n2 was down, and as it waited
         // no branch job of any size asked for room: CI started nothing for 15 min with room on home1.
         let held = std::thread::spawn(|| {
-            crate::ci::set_job_priority(true);
+            set_job_priority(true);
             let big = Child { name: "q", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
             let t = RoomTicket::new(&big);
             std::thread::sleep(PRIORITY_HOLD * 3);
@@ -3123,6 +3313,13 @@ mod tests {
         let i = g.iter().position(|(under, n, _)| *n > 0 && boxdir.starts_with(under))?;
         g[i].1 -= 1;
         Some(g[i].2.clone())
+    }
+
+    #[test]
+    fn ci_spawn_does_not_depend_on_ci() {
+        let src = include_str!("ci_spawn.rs");
+        let needle = concat!("crate::ci", "::");
+        assert!(!src.contains(needle), "ci_spawn.rs must not reach back into ci.rs (mf-3s4)");
     }
 }
 

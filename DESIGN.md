@@ -84,10 +84,10 @@ is still process-local, and why it's safe while there is one process:
 | `serve_lock.rs` `LEADER` | whether this process leads the root | only the lock's holder sets it | a lease row in the database (mf-chb.5's `is_leader()`) |
 | `serve_lock.rs` `HOLDER` | this process's serve.lock identity, which its CI workers record | one holder at a time | the same lease row |
 | `merge_queue.rs` `FILE` | serialises queue steps and adds | only the leader steps; adds are one transaction each | the queue's rows, claimed by transaction |
-| `ci.rs` `PERMITS` | this process's job slots (`[ci] jobs`) | a per-process cap | per-worker caps, with a worker id (mf-chb.3) |
+| `ci_spawn.rs` `PERMITS` | this process's job slots (`[ci] jobs`) | a per-process cap | per-worker caps, with a worker id (mf-chb.3) |
 | `ci_spawn.rs` `ROOM_QUEUE` `ROOM_TICKET` | jobs waiting for room, per box size, oldest first (mf-c4s) | one process asks for every box | a shared queue in mf.db, if two processes ever spawn boxes |
 | `ci_spawn.rs` `RUN_STOP` | the stop flag of the merge-queue run a job thread belongs to (mf-b5a): set at its first failed job, so its other jobs ask for no box and their boxes are told to stop | a run's jobs are threads of one process | the flag in the run's note, if a run's jobs ever span processes |
-| `ci.rs` `BOX_STARTED` | when each running job's box started (after waiting for room), for the queue page | one process runs every job | the same claims naming their worker |
+| `ci_spawn.rs` `BOX_STARTED` | when each running job's box started (after waiting for room), for the queue page | one process runs every job | the same claims naming their worker |
 | `ci.rs` `IN_FLIGHT` | what this process has taken from the spool and how far it got (planning, the run it writes, or nothing to run), for "running" vs "queued" | one process runs every job | claims naming their worker (mf-chb.3) |
 | `ci.rs` `FETCHING` | the fetch boxes this process runs, by data root and fetch key, and the jobs waiting for each (mf-3i7) | one process runs every job, so jobs of one key meet here instead of starting a second box; a kept archive is the shared thing on disk | the archive under the data root with a lock on its key, if two processes ever spawn boxes |
 | `store.rs` `SET_UP` | the database files whose schema this process has set up, so later opens skip the schema statements | a schema change ships with a new process | a schema version read on each open |
@@ -103,7 +103,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci.rs` `TURN` | where a drain in turn (a deploy) waits in the spool: workers take commits only up to it | one server to drain | a turn row in the database |
 | `ci.rs` `TURN_SEEN` | when the turn's holder last asked for it; a turn nobody asks for lapses (TURN_LEASE) | one server to drain | the turn row's lease |
 | `ci.rs` `TURN_SINCE`, `TURN_COOLDOWN_UNTIL` | when the turn was taken, and until when none may be (mf-7b2.28): a turn holds CI at most TURN_MAX, then none for TURN_COOLDOWN | one server to drain | the turn row's times |
-| `ci.rs` `ME` | this process's id for spool claims | per process by design | already per process |
+| `ci_spawn.rs` `ME` | this process's id for spool claims | per process by design | already per process |
 | `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |
 | `ci_spawn.rs` `ENDED` | ends of child boxes this process started | per process by design | per worker |
 | `http.rs` `RT` | the HTTP runtime | per process by design | none needed |

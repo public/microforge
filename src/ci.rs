@@ -9,7 +9,12 @@
 //! profiles, and a job's `runs-on` picks one. It is re-read for every run and is
 //! never read from the branch under test.
 
-use crate::ci_spawn::{self, SpawnRunner};
+use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, set_job_priority, take_box_started, without_permit};
+pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_FILES, job_box_started, running_since};
+#[cfg(test)]
+pub use crate::ci_spawn::box_started_for_test;
+#[cfg(test)]
+use crate::ci_spawn::test_permit;
 use crate::config::{Principal, Root};
 use crate::forge::{CiNote, Forge, JobResult, MAIN, now};
 use crate::git;
@@ -23,7 +28,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// `[ci]` in the server's mf.toml (deploy/mf.toml.example, `mf config example`).
@@ -434,160 +439,6 @@ impl Settings {
     }
 }
 
-/// At most this many CI jobs at once, across every run: [ci] jobs, as
-/// it was when the server started.
-struct Permits {
-    free: Mutex<usize>,
-    freed: Condvar,
-}
-
-impl Permits {
-    fn take(&self) -> PermitGuard<'_> {
-        let mut f = self.free.lock().unwrap();
-        while *f == 0 {
-            f = self.freed.wait(f).unwrap();
-        }
-        *f -= 1;
-        HOLDS_PERMIT.set(true);
-        PermitGuard(self)
-    }
-}
-
-struct PermitGuard<'a>(&'a Permits);
-
-impl Drop for PermitGuard<'_> {
-    fn drop(&mut self) {
-        HOLDS_PERMIT.set(false);
-        *self.0.free.lock().unwrap() += 1;
-        self.0.freed.notify_one();
-    }
-}
-
-thread_local! {
-    /// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126): its boxes
-    /// get room before any branch job's.
-    static JOB_PRIORITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126).
-pub fn job_priority() -> bool {
-    JOB_PRIORITY.get()
-}
-
-/// Marks this thread's job as main's or a merge-queue candidate's, or not (mf-126).
-pub fn set_job_priority(on: bool) {
-    JOB_PRIORITY.set(on);
-}
-
-thread_local! {
-    /// Whether this thread (a job's) holds one of the job permits.
-    static HOLDS_PERMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` without this thread's job permit, if it holds one, and takes a permit back after
-/// (mf-d9x): for a job that waits on something only another job can finish. A job that held its
-/// permit while waiting could leave every permit held by waiters, and the jobs they wait for could
-/// never take one back: CI stopped for hours twice on 2026-12-11, jobs waiting on a shared fetch
-/// box (mf-3i7) holding all 8 while the fetch box and the head of the room queue waited for one.
-pub fn without_permit<T>(f: impl FnOnce() -> T) -> T {
-    if !HOLDS_PERMIT.get() {
-        return f();
-    }
-    /// Takes the permit back however `f` ends, so the job's own guard gives back exactly one.
-    struct Retake(&'static Permits);
-    impl Drop for Retake {
-        fn drop(&mut self) {
-            let mut f = self.0.free.lock().unwrap();
-            while *f == 0 {
-                f = self.0.freed.wait(f).unwrap();
-            }
-            *f -= 1;
-            HOLDS_PERMIT.set(true);
-        }
-    }
-    let p = permits();
-    {
-        *p.free.lock().unwrap() += 1;
-        p.freed.notify_one();
-    }
-    HOLDS_PERMIT.set(false);
-    let _retake = Retake(p);
-    f()
-}
-
-/// Waits `d` for room for a job's box (mf-c4s) without holding a job permit meanwhile: another job
-/// can run in its slot, and this one takes a permit back before it asks again. All 8 permits
-/// held by jobs waiting for room for wicket's big test boxes once kept every small job out.
-pub fn wait_for_room(d: Duration) {
-    without_permit(|| std::thread::sleep(d));
-}
-
-static PERMITS: OnceLock<Permits> = OnceLock::new();
-
-fn permits() -> &'static Permits {
-    PERMITS.get().expect("spawn_worker sets the job permits before any job runs")
-}
-
-/// One of the job permits, from a pool of one when no worker made the pool (mf-26g's tests).
-#[cfg(test)]
-pub(crate) fn test_permit() -> impl Drop {
-    PERMITS.get_or_init(|| Permits { free: Mutex::new(1), freed: Condvar::new() }).take()
-}
-
-/// When each running job's box started running, after any wait for room (Alex, 2026-12-06: waiting
-/// and running shown apart): (repo, run, job, RFC 3339), while the job runs; the queue page reads it.
-static BOX_STARTED: Mutex<Vec<(String, u64, String, String)>> = Mutex::new(Vec::new());
-thread_local! {
-    /// The job this thread runs: (repo, run, job), for `box_started_now`.
-    static CURRENT_JOB: std::cell::RefCell<Option<(String, u64, String)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The job this thread runs has its box running now (a spawned box fetched its job, or a local
-/// process started). Once per job.
-pub fn box_started_now() {
-    CURRENT_JOB.with(|c| {
-        if let Some((repo, run, job)) = c.borrow().clone() {
-            let mut v = BOX_STARTED.lock().unwrap();
-            if !v.iter().any(|(r, n, j, _)| r == &repo && *n == run && j == &job) {
-                v.push((repo, run, job, now()));
-            }
-        }
-    });
-}
-
-/// As `box_started_now` for job `job` of `repo`'s run `run`: tests that have no CI worker.
-#[cfg(test)]
-pub fn box_started_for_test(repo: &str, run: u64, job: &str) {
-    with_current_job(repo, run, job, box_started_now);
-}
-
-/// Runs `f` as job `job` of `repo`'s run `run`, so what it records is that job's (a test's
-/// stand-in for the worker's own thread setting `CURRENT_JOB` before it executes a job).
-#[cfg(test)]
-pub fn with_current_job<T>(repo: &str, run: u64, job: &str, f: impl FnOnce() -> T) -> T {
-    CURRENT_JOB.with(|c| *c.borrow_mut() = Some((repo.into(), run, job.into())));
-    let out = f();
-    CURRENT_JOB.with(|c| *c.borrow_mut() = None);
-    out
-}
-
-/// Forgets a job's live box start once a test has read it (it lives until the run writes its
-/// note; a test's run never does).
-#[cfg(test)]
-pub fn box_started_forget_for_test(repo: &str, run: u64, job: &str) {
-    BOX_STARTED.lock().unwrap().retain(|(r, n, j, _)| r != repo || *n != run || j != job);
-}
-
-/// When a running run's first box started running, if one has.
-pub fn running_since(repo: &str, run: u64) -> Option<String> {
-    BOX_STARTED.lock().unwrap().iter().filter(|(r, n, _, _)| r == repo && *n == run).map(|(_, _, _, at)| at.clone()).min()
-}
-
-/// When one job's box started running, while it runs (the queue page's per-job time; the note
-/// keeps it once the job has ended).
-pub fn job_box_started(repo: &str, run: u64, job: &str) -> Option<String> {
-    BOX_STARTED.lock().unwrap().iter().find(|(r, n, j, _)| r == repo && *n == run && j == job).map(|(_, _, _, at)| at.clone())
-}
 
 /// How far a worker has got with a commit it took from the spool (mf-gc2).
 #[derive(Clone, Copy, Debug)]
@@ -740,7 +591,7 @@ pub fn turn(forge: &Forge) -> anyhow::Result<Option<(i64, usize)>> {
 /// jobs share the same `jobs` permits), each taking the next commit from the
 /// spool.
 pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
-    let _ = PERMITS.set(Permits { free: Mutex::new(jobs), freed: Condvar::new() });
+    crate::ci_spawn::set_permits(jobs);
     // Off the server's own thread, so it listens at once; the workers start
     // only once the sweep is done, so none of them takes a job first.
     let since = chrono::Utc::now();
@@ -1291,11 +1142,6 @@ fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
     Ok(())
 }
 
-/// This server's name in the spool's claims: one per process.
-pub(crate) fn me() -> &'static str {
-    static ME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ME.get_or_init(|| format!("{}:{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())))
-}
 
 /// The oldest spooled commit no other worker is running, claimed (mf-chb.1: one transaction in
 /// the server's database, so no two workers or processes take it).
@@ -1696,7 +1542,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     sc.spawn(move || {
                         let profile = &settings.profiles[&pj.runs_on];
                         // A runner's job (mf-chb.9) runs elsewhere: it takes none of this server's slots.
-                        let _permit = profile.runner.is_none().then(|| permits().take());
+                        let _permit = profile.runner.is_none().then(crate::ci_spawn::take_permit);
                         // Main's and the merge queue's jobs get room first (mf-126).
                         set_job_priority(job.git_ref == MAIN || job.pushed_by == "mf-queue");
                         ci_spawn::set_run_stop(queue_run.then(|| Arc::clone(stop)));
@@ -1728,7 +1574,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         };
                         let attempt = note_m.lock().unwrap().jobs[i].attempt.unwrap_or(1);
                         let may_publish = job.git_ref == MAIN && main.as_deref().is_some_and(|m| m == job.sha || git::is_ancestor(repo, &job.sha, m).unwrap_or(false));
-                        CURRENT_JOB.with(|c| *c.borrow_mut() = Some((job.repo.clone(), run, pj.id.clone())));
+                        set_current_job(&job.repo, run, &pj.id);
                         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
                         let publish = pj.publish.as_ref().filter(|_| may_publish);
                         let outcome = match (&adopted, &profile.runner) {
@@ -1753,13 +1599,10 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                             }
                         }
                         // When its box started running: kept on the job, no longer live.
-                        CURRENT_JOB.with(|c| *c.borrow_mut() = None);
+                        clear_current_job();
                         let box_started = match &adopted {
                             Some(b) => chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339()),
-                            None => {
-                                let mut v = BOX_STARTED.lock().unwrap();
-                                v.iter().position(|(r, n, j, _)| r == &job.repo && *n == run && j == &pj.id).map(|k| v.remove(k).3)
-                            }
+                            None => take_box_started(&job.repo, run, &pj.id),
                         };
                         // mf's own setup failing is mf's, never the job's (mf-cgr): its summary says
                         // so, and the note keeps it for the queue to test the candidate again.
@@ -2090,9 +1933,6 @@ exit "$code"
     }
 }
 
-/// The most a job's $MF_OUT may hold (mf-pvx.1): over either cap, none of it is kept.
-pub const OUT_MAX_BYTES: u64 = 64 << 20;
-pub const OUT_MAX_FILES: usize = 1000;
 
 /// What came of a job's $MF_OUT, for its log.
 #[derive(Debug, PartialEq)]
@@ -4744,7 +4584,7 @@ right: 2</failure></testcase>
         // mf-cgr: mf's own setup failing twice is still mf's, never the job's. The summary says so
         // and the job's result says `mf_setup`, which the merge queue reads to test a candidate
         // again rather than drop it (2026-12-11: one packing failure dropped 69 wicket candidates).
-        drop(crate::ci::test_permit());
+        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         // The process has one job feed, on one port; it's this test's [ci.spawn] feed_port.
         let feed = ci_spawn::Feed::shared(0).unwrap();
@@ -4780,7 +4620,7 @@ right: 2</failure></testcase>
     fn a_job_with_three_recorded_means_spawns_reserving_them_and_a_new_one_its_limit() {
         // mf-a0a review: the wiring, at execute's level: the reserve is looked up per (repo, job)
         // and goes into the spawn's zone.limits; a job with no history spawns without one.
-        drop(crate::ci::test_permit());
+        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [
@@ -5696,7 +5536,7 @@ right: 2</failure></testcase>
         // neither (the row no longer waiting, no flight yet) and gave the run before's "fail" as the
         // commit's result: `mf ci wait` on the rerun returned at once, in a loaded CI box. A read in
         // that moment must say queued.
-        drop(crate::ci::test_permit());
+        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: exit 1\n";
@@ -5741,7 +5581,7 @@ right: 2</failure></testcase>
         // keeps working after it writes the verdict. That window held a rerun of the same commit
         // behind the first run's row under load, until `mf ci wait` timed out. The row must go as
         // the verdict is written, while a run still going keeps its row claimed (the spool's test).
-        drop(crate::ci::test_permit());
+        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: exit 1\n";
@@ -5792,7 +5632,7 @@ right: 2</failure></testcase>
         // mf-og6: the job's box start (not a fetch box's) divides its time; the run's starts with
         // its first job box. The two each add up to the duration kept for older readers.
         // A job permit, as the worker's threads have: run_commit's job threads take one.
-        drop(crate::ci::test_permit());
+        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let d = tempfile::tempdir().unwrap();
@@ -5895,7 +5735,7 @@ right: 2</failure></testcase>
 
     #[test]
     fn ci_with_lfs_true_gets_the_objects_and_without_it_gets_the_pointers() {
-        drop(crate::ci::test_permit());
+        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         ci_config(&f, Some(&s3));
@@ -5915,7 +5755,7 @@ right: 2</failure></testcase>
 
     #[test]
     fn a_job_with_lfs_true_whose_object_is_missing_fails_before_it_runs_naming_the_file() {
-        drop(crate::ci::test_permit());
+        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         ci_config(&f, Some(&s3));
@@ -5931,7 +5771,7 @@ right: 2</failure></testcase>
 
     #[test]
     fn a_job_with_lfs_true_on_a_server_without_lfs_says_lfs_is_not_enabled() {
-        drop(crate::ci::test_permit());
+        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         ci_config(&f, None);
         let workflow = "jobs:\n  test:\n    lfs: true\n    steps:\n      - run: 'true'\n";
