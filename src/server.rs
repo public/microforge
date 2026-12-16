@@ -645,7 +645,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let until = std::time::Instant::now() + wait.unwrap_or_default();
             let st = loop {
                 let st = forge.status(r, &git_ref)?;
-                let done = st["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error")) && st["ci"]["sha"] == st["sha"];
+                let done = st["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error" | "superseded")) && st["ci"]["sha"] == st["sha"];
                 if done || std::time::Instant::now() >= until {
                     break st;
                 }

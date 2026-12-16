@@ -481,7 +481,7 @@ fn run_stop() -> Option<Arc<std::sync::atomic::AtomicBool>> {
     RUN_STOP.with(|s| s.borrow().clone())
 }
 
-fn run_stopped() -> bool {
+pub(crate) fn run_stopped() -> bool {
     run_stop().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
 }
 
@@ -1146,7 +1146,7 @@ fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: 
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop: run_stop() });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop: if child.job_box { run_stop() } else { None } });
     // What a restart needs to adopt it (mf-vgm): only a box a job's own thread started is recorded.
     let record = BOX_JOB.with(|c| c.borrow().clone()).map(|job| BoxRecord {
         job,
@@ -1515,8 +1515,10 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     // The last refusal said, and when: say it again only when it changes or ten minutes pass.
     let mut no_room_said: Option<(String, Instant)> = None;
     loop {
-        // Its run already failed (a merge queue run, mf-b5a): it doesn't ask for a box at all.
-        if run_stopped() {
+        // Its run already failed (a merge queue run, mf-b5a): it doesn't ask for a box at all. A
+        // fetch box is never stopped with its run: other runs' jobs share it (mf-3i7), and would end
+        // with the stopped run's end. Its job stops when the fetch is done and asks for its own box.
+        if child.job_box && run_stopped() {
             return Err(anyhow::anyhow!("{STOPPED}"));
         }
         // A job of main or a merge-queue candidate waits for room (mf-126): a branch job doesn't ask

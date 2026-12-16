@@ -1247,7 +1247,7 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
     // again at once): it is run again, as if it had none.
     let ci_of = |sha: &str, added: &str| -> Result<Option<String>> {
         let n = ci.result(sha)?;
-        Ok(n.filter(|n| n.sha == sha).filter(|n| !(matches!(n.status.as_str(), "fail" | "error") && started_before(&n.started, added))).map(|n| n.status))
+        Ok(n.filter(|n| n.sha == sha).filter(|n| n.status != "superseded").filter(|n| !(matches!(n.status.as_str(), "fail" | "error") && started_before(&n.started, added))).map(|n| n.status))
     };
     let mut main = refs.resolve(MAIN)?;
     // 1. The batch as it stands: from the front, the entries whose candidates stack on main and
@@ -2224,6 +2224,68 @@ mod tests {
         assert_eq!((row["candidate"].as_str(), row["ci"].as_str()), (Some(cand.as_str()), Some("running")), "{row}");
     }
 
+    #[test]
+    fn the_sweep_spares_every_candidate_of_a_batch_and_of_its_bisection_and_stops_the_replaced() {
+        // mf-b5a review: a batch of 4 has four `rebased` candidates (only the top runs); a failed
+        // top starts a search on its first half. Whatever the queue holds as a candidate at each
+        // step is spared, and a candidate it no longer holds is stopped.
+        let (f, _got) = stuck_fixture();
+        let names = ["agent/mf-4-a", "agent/mf-5-b", "agent/mf-6-c", "agent/mf-7-d"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let sha = |i: usize| f.entry(names[i]).sha.unwrap();
+        let (a, b, top) = (sha(0), sha(1), sha(3));
+        let stale = "0123456789abcdef0123456789abcdef01234567".to_string();
+        type Live = (crate::ci::LiveGuard, std::sync::Arc<std::sync::atomic::AtomicBool>);
+        let live = |sha: &str, name: &str| -> Live {
+            let (stop, why) = (std::sync::Arc::default(), std::sync::Arc::default());
+            (crate::ci::LiveRun::add("r", sha, &format!("refs/heads/{name}"), true, &stop, &why), stop)
+        };
+        let stopped = |l: &Live| l.1.load(std::sync::atomic::Ordering::SeqCst);
+        // A batch of 4: the top's run goes; the three below hold their candidates too.
+        let runs = [live(&a, names[0]), live(&b, names[1]), live(&top, names[3]), live(&stale, names[3])];
+        crate::ci::cancel_unneeded(&f.forge);
+        assert_eq!(runs.each_ref().map(stopped), [false, false, false, true], "a batch's candidates are all current; the stale one is not");
+        // The top fails: the search runs the first half (b), and a's and the top's old runs are
+        // whatever the queue now holds.
+        a_failed_note(&f, &top, "refs/heads/agent/mf-7-d", 61, "the batch failed");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&b), 1, "the search starts with the first half");
+        let held: Vec<String> = names.iter().filter_map(|n| f.entry(n).sha).collect();
+        let runs = [live(&a, names[0]), live(&b, names[1]), live(&top, names[3])];
+        crate::ci::cancel_unneeded(&f.forge);
+        assert!(!stopped(&runs[1]), "the bisect half's run is never stopped");
+        for (r, s) in runs.iter().zip([&a, &b, &top]) {
+            assert_eq!(stopped(r), !held.contains(s), "{s} is stopped only when no entry holds it as its candidate: {held:?}");
+        }
+    }
+
+    #[test]
+    fn a_replaced_or_dropped_candidates_run_is_stopped_and_the_current_ones_is_not() {
+        // mf-b5a: the queue's run of a commit that is no open entry's candidate is stopped; the
+        // current candidate's, and main's, never.
+        let f = fx();
+        f.commit("agent/a", Some("main"), "a");
+        f.queue("agent/a");
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/a").sha.unwrap();
+        let live = |sha: &str, git_ref: &str| {
+            let (stop, why) = (std::sync::Arc::default(), std::sync::Arc::default());
+            let guard = crate::ci::LiveRun::add("r", sha, git_ref, git_ref != "refs/heads/main", &stop, &why);
+            (guard, stop, why)
+        };
+        let current = live(&cand, "refs/heads/agent/a");
+        let old = live("0123456789abcdef0123456789abcdef01234567", "refs/heads/agent/a");
+        let main = live("fedcba9876543210fedcba9876543210fedcba98", "refs/heads/main");
+        assert_eq!(crate::ci::cancel_unneeded(&f.forge), 1);
+        let stopped = |l: &(crate::ci::LiveGuard, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::Mutex<Option<String>>>)| l.1.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(stopped(&old) && old.2.lock().unwrap().as_deref().is_some_and(|w| w.starts_with("superseded:")));
+        assert!(!stopped(&current) && !stopped(&main));
+    }
+
     /// A candidate's CI note, with the jobs the queue page reads.
     fn candidate_note(f: &crate::testfx::Fx, sha: &str, status: &str, run: u64, jobs: serde_json::Value) {
         let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
@@ -2681,6 +2743,10 @@ mod tests {
         assert!(why.starts_with("queues when its CI passes (asked by alex at ") && why.ends_with(')'), "{row}");
         let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
         assert!(text.contains("queues when its CI passes"), "the text queue says it too: {text}");
+        // A run stopped as unneeded (mf-b5a) is no verdict: the request neither queues nor errors
+        // (the queue read's sweep lapses it once the head has moved).
+        assert!(when_green_ci(&f.forge, "r", "refs/heads/agent/wg", &sha, "superseded").unwrap().is_none());
+        assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1, "the request stays");
         f.note_on(&sha, "refs/heads/agent/wg", "pass", 21, "2026-12-13T20:00:00Z");
         let queued = when_green_ci(&f.forge, "r", "refs/heads/agent/wg", &sha, "pass").unwrap().unwrap();
         assert_eq!((queued.git_ref.as_str(), queued.state.as_str(), queued.sha.as_deref()), ("refs/heads/agent/wg", "queued", Some(sha.as_str())), "{queued:?}");

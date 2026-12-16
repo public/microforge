@@ -3883,6 +3883,54 @@ fn a_merge_queue_run_stops_at_its_first_failed_job_and_a_branch_run_finishes_eve
 }
 
 #[test]
+fn pushing_a_branch_again_stops_the_old_heads_run_as_superseded() {
+    // mf-b5a (2026-12-12: 6 of 15 running runs were for commits no branch pointed at): a run of a
+    // head its branch has moved off ends `superseded` within a minute, its job stopped at once
+    // rather than left to its 120 s sleep; the new head's own run goes on and passes.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &tok, &["repo", "create", "sp"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/sp.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "sp"], args].concat());
+    let wf = work.join(".mf/workflows/ci.yml");
+    std::fs::create_dir_all(wf.parent().unwrap()).unwrap();
+    std::fs::write(&wf, "jobs:\n  slow:\n    timeout-minutes: 5\n    steps:\n      - run: if [ -e second ]; then exit 0; fi; sleep 120\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-97-twice"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "first"]));
+    let first = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-97-twice"]));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !ok(&a(&["ci", "status", "agent/mf-97-twice"])).contains("running") {
+        assert!(Instant::now() < deadline, "the first run never started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::write(work.join("second"), "x\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "second"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-97-twice"]));
+    let note = || {
+        let o = Command::new("git").arg("--git-dir").arg(root.join("repos/sp.git")).args(["notes", "--ref", "refs/notes/ci", "show", &first]).output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap_or_default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while note()["status"] != "superseded" {
+        assert!(Instant::now() < deadline, "the first head's run never ended superseded: {}", note());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let n = note();
+    assert!(n["summary"].as_str().is_some_and(|w| w.contains("no longer points at")), "{n}");
+    assert_eq!(n["jobs"][0]["status"], "skipped", "{n}");
+    // The new head is the branch's own run: it passes.
+    let v = json(&a(&["ci", "wait", "agent/mf-97-twice", "--timeout", "120", "--json"]));
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+}
+
+#[test]
 fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

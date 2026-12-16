@@ -446,6 +446,78 @@ impl Settings {
 }
 
 
+/// A run in progress that the sweep may cancel (mf-b5a).
+pub(crate) struct LiveRun {
+    repo: String,
+    sha: String,
+    git_ref: String,
+    /// A merge queue candidate's run, not a branch's.
+    queue: bool,
+    since: Instant,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Why it was cancelled, once it has been.
+    cancelled: Arc<Mutex<Option<String>>>,
+}
+
+static LIVE: Mutex<Vec<LiveRun>> = Mutex::new(Vec::new());
+
+/// Keeps a run in LIVE while it runs.
+pub(crate) struct LiveGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        LIVE.lock().unwrap().retain(|l| !Arc::ptr_eq(&l.stop, &self.0));
+    }
+}
+
+impl LiveRun {
+    pub(crate) fn add(repo: &str, sha: &str, git_ref: &str, queue: bool, stop: &Arc<std::sync::atomic::AtomicBool>, cancelled: &Arc<Mutex<Option<String>>>) -> LiveGuard {
+        LIVE.lock().unwrap().push(LiveRun { repo: repo.into(), sha: sha.into(), git_ref: git_ref.into(), queue, since: Instant::now(), stop: Arc::clone(stop), cancelled: Arc::clone(cancelled) });
+        LiveGuard(Arc::clone(stop))
+    }
+}
+
+/// How long a merge queue candidate's run is left alone before the sweep may call it replaced: the
+/// queue saves its candidate before it spools the run, but a step may be mid-way.
+const CANDIDATE_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+
+/// Stops the runs nobody needs (mf-b5a): a branch's run of a commit its branch no longer points at
+/// (pushed again, or deleted), and a merge queue run of a commit that is no open entry's current
+/// candidate (replaced, or dropped). Never main's, and never a queue's current candidate. A
+/// stopped run's boxes end, its unstarted jobs ask for none, and it ends `superseded`. How many
+/// it stopped.
+pub fn cancel_unneeded(forge: &Forge) -> usize {
+    let mut n = 0;
+    let candidates: Vec<(String, String)> = crate::merge_queue::load(forge)
+        .map(|v| v.into_iter().filter(|e| e.open() && e.state == "rebased").filter_map(|e| e.sha.map(|s| (e.repo, s))).collect())
+        .unwrap_or_default();
+    // Read before the lock: a repo read under it would hold up every run starting or ending.
+    let live: Vec<(String, String, String, bool, Instant)> = LIVE.lock().unwrap().iter().filter(|l| l.git_ref != MAIN && !l.stop.load(std::sync::atomic::Ordering::SeqCst)).map(|l| (l.repo.clone(), l.sha.clone(), l.git_ref.clone(), l.queue, l.since)).collect();
+    for (repo_name, sha, git_ref, queue, since) in live {
+        let why = if queue {
+            if since.elapsed() < CANDIDATE_GRACE || candidates.iter().any(|(r, s)| *r == repo_name && *s == sha) {
+                continue;
+            }
+            format!("superseded: {} is no longer a merge queue candidate", &sha[..12.min(sha.len())])
+        } else {
+            let Ok(repo) = forge.repo(&repo_name) else { continue };
+            // A read that fails is not a branch that moved.
+            let Ok(head) = git::resolve(&repo, &git_ref) else { continue };
+            if head.as_deref() == Some(sha.as_str()) {
+                continue;
+            }
+            format!("superseded: {} no longer points at {}", git_ref.trim_start_matches("refs/heads/"), &sha[..12.min(sha.len())])
+        };
+        for l in LIVE.lock().unwrap().iter().filter(|l| l.repo == repo_name && l.sha == sha && l.git_ref == git_ref && l.queue == queue) {
+            *l.cancelled.lock().unwrap() = Some(why.clone());
+            l.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("mf ci: {repo_name}@{}: {why}: its run is stopped", &sha[..12.min(sha.len())]);
+            n += 1;
+        }
+    }
+    n
+}
+
 /// How far a worker has got with a commit it took from the spool (mf-gc2).
 #[derive(Clone, Copy, Debug)]
 enum Stage {
@@ -1556,6 +1628,10 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     let queue_run = job.pushed_by == "mf-queue";
     let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = &stop_flag;
+    // Listed while it runs, so the sweep (`cancel_unneeded`) can stop a run nobody needs (mf-b5a).
+    let cancelled: Arc<Mutex<Option<String>>> = Arc::default();
+    let _live = LiveRun::add(&job.repo, &job.sha, &job.git_ref, queue_run, &stop_flag, &cancelled);
+    let stopped_summary = || cancelled.lock().unwrap().clone().unwrap_or_else(|| ci_spawn::STOPPED.to_string());
     std::thread::scope(|sc| -> Result<()> {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
         let mut started = vec![false; plan.len()];
@@ -1573,7 +1649,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     }
                     if stop.load(std::sync::atomic::Ordering::SeqCst) {
                         n.jobs[i].status = "skipped".into();
-                        n.jobs[i].summary = Some(crate::ci_spawn::STOPPED.into());
+                        n.jobs[i].summary = Some(stopped_summary());
                         started[i] = true;
                         write_m(&n)?;
                         continue;
@@ -1608,7 +1684,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         ci_spawn::set_job_class(if job.git_ref == MAIN { 0 } else if job.pushed_by == "mf-queue" { 1 } else { ci_spawn::CLASS_BRANCH });
                         // A runner's job (mf-chb.9) runs elsewhere: it takes none of this server's slots.
                         let _permit = profile.runner.is_none().then(crate::ci_spawn::take_permit);
-                        ci_spawn::set_run_stop(queue_run.then(|| Arc::clone(stop)));
+                        ci_spawn::set_run_stop(Some(Arc::clone(stop)));
                         let timeout = match &adopted {
                             Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),
                             None => match pj.timeout_minutes {
@@ -1693,8 +1769,8 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         };
                         // A merge queue run (mf-b5a): a job that didn't pass once the run was stopped
                         // was stopped, not failed; the first gating job to fail stops the rest.
-                        let (status, summary) = if queue_run && status != "pass" && stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            ("skipped", ci_spawn::STOPPED.to_string())
+                        let (status, summary) = if status != "pass" && stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            ("skipped", stopped_summary())
                         } else {
                             if queue_run && matches!(status, "fail" | "error") && !pj.continue_on_error {
                                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1780,6 +1856,11 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     // run has its verdict already.
     settle_pending(forge, &job.repo, &repo, &mut note)?;
     let (status, summary) = verdict(&note, &allowed);
+    // A run cancelled as unneeded (mf-b5a) is no verdict on its commit: `superseded`.
+    let (status, summary) = match cancelled.lock().unwrap().clone() {
+        Some(why) if status != "pass" => ("superseded", why),
+        _ => (status, summary),
+    };
     finish(&mut note, status, summary.clone())?;
     // When this run was first queued, read while its spool row is still there (the release below
     // removes it).
@@ -1824,7 +1905,10 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     if job.git_ref != MAIN {
         crate::issues::ci_finished(&forge.root, &job.repo, &job.git_ref, &note);
         // And the agent working on it is woken (mf-7b2.4), instead of polling mf wait.
-        crate::wake::event(&forge.root, "ci", &job.repo, &job.git_ref, &note.sha, serde_json::json!({ "status": note.status, "summary": note.summary, "run": note.run }));
+        // A run stopped as unneeded (mf-b5a) says nothing: its branch moved on, and the new head's run will.
+        if note.status != "superseded" {
+            crate::wake::event(&forge.root, "ci", &job.repo, &job.git_ref, &note.sha, serde_json::json!({ "status": note.status, "summary": note.summary, "run": note.run }));
+        }
         // A reviewer's --when-green request queues the branch now, or lapses (mf-6ub).
         if let Err(e) = crate::merge_queue::when_green_ci(forge, &job.repo, &job.git_ref, &note.sha, &note.status) {
             eprintln!("mf ci: {}@{}: a --when-green request: {e:#}", job.repo, &note.sha[..12.min(note.sha.len())]);
@@ -1833,7 +1917,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
 
     // A failure on a branch already put up for review needs the owner to know
     // the request is stale; failures on unrequested work are the agent's.
-    if status != "pass" && forge.ever_requested(&repo, &job.sha).unwrap_or(false) {
+    if status != "pass" && status != "superseded" && forge.ever_requested(&repo, &job.sha).unwrap_or(false) {
         let issue = crate::base::issue_of(&job.git_ref);
         crate::notify::send(&forge.root, crate::notify::Event {
             kind: "ci_failed",
@@ -2369,6 +2453,10 @@ pub fn spawn_scheduler(forge: Arc<Forge>) {
         // A canary on each node CI is avoiding, every ten minutes (mf-30k): one that passes there
         // takes the node back into CI, and no one has to put it back by hand. Its own thread: a
         // canary box can take a minute, and the schedules this loop fires must not wait for it.
+        // Runs nobody needs any more (mf-b5a).
+        crate::serve_lock::as_leader(|| {
+            cancel_unneeded(&forge);
+        });
         match crate::ci_nodes::due(&forge.root.dir, chrono::Utc::now().timestamp()) {
             Ok(true) => {
                 let forge = forge.clone();
@@ -3811,6 +3899,17 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             }
             return Ok(outcome);
         }
+        // Its run was stopped (mf-b5a): a decided or unneeded run's job ends here, not at its timeout.
+        if ci_spawn::run_stopped() {
+            match boxed {
+                true => stop(&mut child),
+                false => {
+                    child.kill().ok();
+                    child.wait().ok();
+                }
+            }
+            return Ok(Outcome::BoxFailed(-1));
+        }
         if Instant::now() >= deadline {
             match boxed {
                 true => stop(&mut child),
@@ -5230,6 +5329,34 @@ right: 2</failure></testcase>
         assert!(a.join(FETCHED).is_file() && b.join(FETCHED).is_file(), "both jobs get the crates");
         let log = std::fs::read_to_string(t.path().join("b.log")).unwrap();
         assert!(log.contains("crates from an earlier fetch (") && log.contains(", run 7)"), "{log}");
+    }
+
+    #[test]
+    fn a_stopped_runs_fetch_box_still_serves_the_job_of_another_run_waiting_for_it() {
+        // mf-b5a review: a run stopped as superseded led the shared fetch, and the other run's job
+        // waiting for it ended with the stopped run's end. The fetch box ignores its run's stop.
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let gate = Arc::new(ci_spawn::SpawnGate::shut());
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &fake_fetch_bin(t.path(), 0), Some(gate.clone()));
+        let f = fetch_cfg(&t.path().join("seed"));
+        let w = repo_with(&[("package-lock.json", "{}\n")]);
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        let (out_a, out_b) = std::thread::scope(|sc| {
+            let ta = sc.spawn(|| {
+                // Its run is already stopped.
+                ci_spawn::set_run_stop(Some(Arc::new(std::sync::atomic::AtomicBool::new(true))));
+                a_fetch(&gw, &feed, &f, w.path(), &a, &t.path().join("a.log"), root.path(), 7)
+            });
+            until("the stopped run's fetch box to start", || !spawns.lock().unwrap().is_empty());
+            let tb = sc.spawn(|| a_fetch(&gw, &feed, &f, w.path(), &b, &t.path().join("b.log"), root.path(), 8));
+            until("the other run's job to wait for it", || fetch_waiters(root.path()) == 1);
+            gate.open();
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        assert!(matches!(out_a, Ok(None)), "the fetch itself passed");
+        assert!(matches!(out_b, Ok(None)), "the other run's job gets the crates, not the stop");
+        assert!(b.join(FETCHED).is_file());
     }
 
     #[test]
