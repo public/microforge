@@ -4898,6 +4898,77 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn several_jobs_take_one_kept_fetch_at_once_and_pack() {
+        // mf-1gy: mf-3i7's tests ran jobs one at a time. Several jobs of one run taking a kept
+        // archive at once while each packs its box is what made wk-gaox4's hard link fail: tar
+        // saw the shared inode's change time move and said "file changed as we read it".
+        use std::os::unix::fs::MetadataExt;
+        const JOBS: usize = 8;
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let bin = fake_fetch_bin(t.path(), 0);
+        let (gw, spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &bin, None);
+        let f = fetch_cfg(&t.path().join("seed"));
+        let w = repo_with(&[("package-lock.json", "{}\n")]);
+        // One fetch run first, kept for the run's jobs behind it.
+        a_fetch(&gw, &feed, &f, w.path(), &t.path().join("seedjob"), &t.path().join("seedjob.log"), root.path(), 7).unwrap();
+        assert_eq!(spawns.lock().unwrap().len(), 1, "the seed fetch started one box");
+        let key = kept_keys(root.path()).pop().expect("a kept fetch archive");
+        let kept = fetch_dir(root.path()).join(format!("{key}.tar"));
+        // Make the archive big enough that packing and siblings taking it overlap in time.
+        let payload = t.path().join("payload");
+        std::fs::create_dir_all(&payload).unwrap();
+        std::fs::write(payload.join("crates"), vec![b'x'; 4 << 20]).unwrap();
+        let big = t.path().join("big.tar");
+        assert!(Command::new("tar").arg("-C").arg(&payload).args(["-cf"]).arg(&big).arg(".").status().unwrap().success());
+        std::fs::rename(&big, &kept).unwrap();
+
+        let barrier = std::sync::Barrier::new(JOBS);
+        let gw = gw.as_str();
+        let work = w.path();
+        let rootp = root.path();
+        let keptp = kept.as_path();
+        let tdir = t.path();
+        let results: Vec<(u64, u64)> = std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..JOBS)
+                .map(|i| {
+                    let (feed, f, barrier) = (&feed, &f, &barrier);
+                    sc.spawn(move || {
+                        let boxdir = tdir.join(format!("job{i}"));
+                        let log = tdir.join(format!("job{i}.log"));
+                        std::fs::create_dir_all(&boxdir).unwrap();
+                        std::fs::write(boxdir.join("job.txt"), format!("job {i}\n")).unwrap();
+                        barrier.wait();
+                        let out = a_fetch(gw, feed, f, work, &boxdir, &log, rootp, 8).unwrap();
+                        assert!(out.is_none(), "job {i} did not use the kept fetch");
+                        let tarball = boxdir.with_extension("tar");
+                        let packed = Command::new("tar").arg("-C").arg(&boxdir).arg("-cf").arg(&tarball).arg(".").output().unwrap();
+                        assert!(packed.status.success(), "job {i} packing failed: {}", String::from_utf8_lossy(&packed.stderr));
+                        let listed = Command::new("tar").arg("-tf").arg(&tarball).output().unwrap();
+                        assert!(listed.status.success());
+                        assert!(String::from_utf8_lossy(&listed.stdout).lines().any(|l| l.trim_start_matches("./") == FETCHED), "job {i}'s tar has the crates");
+                        let m = std::fs::metadata(boxdir.join(FETCHED)).unwrap();
+                        (m.ino(), m.nlink())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(spawns.lock().unwrap().len(), 1, "the kept fetch serves all jobs: no new fetch box");
+        let kept_ino = std::fs::metadata(keptp).unwrap().ino();
+        let mut inodes = std::collections::HashSet::new();
+        for (i, (ino, nlink)) in results.into_iter().enumerate() {
+            assert_eq!(nlink, 1, "job {i}'s archive is its own file, not a link to the cache's");
+            assert_ne!(ino, kept_ino, "job {i}'s archive is not the kept file");
+            assert!(inodes.insert(ino), "job {i}'s archive has an inode of its own");
+        }
+        for i in 0..JOBS {
+            let log = std::fs::read_to_string(tdir.join(format!("job{i}.log"))).unwrap();
+            assert!(log.contains("crates from an earlier fetch (") && log.contains(", run 7)"), "job {i}: {log}");
+        }
+    }
+
+    #[test]
     fn two_jobs_with_the_same_lockfiles_in_a_run_start_one_fetch_box() {
         // mf-3i7: a run's jobs read the same lockfiles. The first fetches; the next uses what it
         // fetched, so a job waits for room for its job's box only.
