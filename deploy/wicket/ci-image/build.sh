@@ -16,7 +16,7 @@ trap 'rm -rf "$ctx"' EXIT
 # wicketd reads the directory as its own user (wicket): let it in. It holds only committed source.
 chmod 755 "$ctx"
 umask 022
-cp "$here/Dockerfile" "$ctx/"
+cp "$here/Dockerfile" "$here/advisory-db-date" "$here/pin-advisory-db.sh" "$ctx/"
 mkdir -p "$ctx/src/microforge" "$ctx/src/wicket"
 git -C "$mf" archive "$mfs" | tar -x -C "$ctx/src/microforge"
 git -C "$wk" archive "$wks" | tar -x -C "$ctx/src/wicket"

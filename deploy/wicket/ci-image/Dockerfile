@@ -10,7 +10,8 @@
 #   nothing else of it (not Claude Code, which no job runs);
 # - cargo-deny 0.22.2 and cargo-nextest 0.9.152, built --locked;
 # - a crate cache filled from each staged repo's Cargo.lock files (cargo fetch --locked), the RustSec
-#   advisory database (cargo deny fetch), and an npm cache from web/session's lockfile.
+#   advisory database (cargo deny fetch, pinned to advisory-db-date), and an npm cache from
+#   web/session's lockfile.
 #
 # Jobs run offline (CARGO_NET_OFFLINE, npm_config_offline), so a lockfile that gains a crate needs
 # this image rebuilt. Nothing secret is baked in. Build it with build.sh beside this file, which
@@ -29,12 +30,15 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
  && rm -rf /var/lib/apt/lists/*
 COPY --from=tools /opt/tools/bin/ /usr/local/cargo/bin/
 COPY src/ /src/
+COPY advisory-db-date pin-advisory-db.sh /tmp/
 # Every crate each repo's lockfiles name (its own workspaces too, e.g. wicket's fuzz/ and ci/*, whose
 # lockfile preflight checks; not experiments/), and the advisory database cargo-deny reads offline.
 RUN set -eu; find /src -name Cargo.lock -not -path '*/experiments/*' -not -path '*/target/*' | \
       while read -r l; do cargo fetch --locked --manifest-path "$(dirname "$l")/Cargo.toml"; done; \
     cd /src/wicket && cargo deny fetch db; \
-    rm -rf /usr/local/cargo/registry/src; \
+    sh /tmp/pin-advisory-db.sh /usr/local/cargo/advisory-dbs "$(cat /tmp/advisory-db-date)"; \
+    cargo deny check advisories --disable-fetch; \
+    rm -rf /usr/local/cargo/registry/src /tmp/advisory-db-date /tmp/pin-advisory-db.sh; \
     chmod -R a+rwX /usr/local/cargo/registry /usr/local/cargo/advisory-dbs
 
 FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS node

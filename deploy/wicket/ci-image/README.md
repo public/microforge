@@ -14,8 +14,14 @@ Then put the digest (`microforge/ci:…@sha256:…`) in `../program/mf.toml`'s `
 job at a time: `1` is enough; the installed wicket must know `program.max_children`, wk-ti49a).
 
 **Rebuild** when a lockfile gains a crate (a job fails with cargo's "attempting to make an HTTP
-request, but --offline was specified"), when the advisory database should be refreshed (cargo
-deny warns of its age), or when the toolchain moves.
+request, but --offline was specified") or when the toolchain moves. The RustSec advisory database
+is pinned to the last commit on or before the date in `advisory-db-date` (currently 2026-12-10),
+not to the image's build date: a rebuilt image keeps the same database, so cargo deny doesn't start
+failing repos on a new image of the day. To refresh it, bump `advisory-db-date` in its own commit
+with the other repos' CI prepared for the new advisories (and run their main CI, deny included,
+before pinning the new image). The image build itself runs `cargo deny check advisories
+--disable-fetch` in wicket against the pinned database before it prints a digest, so a date that
+fails deny doesn't produce an image to pin.
 
 **Limits.** spawn only narrows: a child's memory and cpus must fit within mf's own zone's. The
 `wicket` profile asks 8g and 4 cpus, so mf's zone needs at least that while it runs alone.
