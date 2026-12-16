@@ -46,7 +46,7 @@ mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imp
 mf review request agent/mf-1-fix-thing     # ask someone to look (whatever its CI); optional
 mf review request agent/mf-1-fix-thing -m "tested: cargo test --bin mf; not run: e2e" --replaces agent/mf-0-base   # the reviewer's summary, and the branch this one continues (mf-nqs)
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
-mf queue                                   # this clone's repo, grouped by repo, epic and issue, each branch with its merge state against main (--all: every repo)
+mf queue                                   # this clone's repo: the merge queue and your own branches (--all: every repo's whole board, on request)
 mf queue --by-state                        # the old view: grouped by what each branch waits on (review requests oldest first, the merge queue, merge, CI, the agent)
 mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf outcome agent/mf-1-fix-thing            # its whole history: every head and CI run, reviews, queue drops, the merge, a red main it broke (and the fix), later reverts (still there after the branch is deleted)
@@ -163,6 +163,10 @@ lists the oldest first. The entry carries what the reviewer needs (mf-nqs): the 
 `last_verdict` (`sha`, `kind`, `at`) with `since` (`commits`, `merges` of main) — the verdict on
 this branch, or on the predecessor a request named with `--replaces`, so the reviewer diffs from
 the last reviewed sha. `stacked_on` names the nearest open branch whose head this one holds.
+`mf queue` without `--all` shows the merge queue's open branches plus the branches the asker's
+token owns, checking merge state only for those; `--all` serves the whole-repo board from its
+stale-while-revalidate copy (rebuilt in the background), while `/api/queue?known=1` is accepted as
+that copy's cached form; the queue page reads only the merge queue's own view (mf-cv9).
 Up to four candidates per repo run CI at once, so a branch doesn't wait for
 the one ahead to merge and then run again. A batch's size is per repo and adaptive (mf-dd7): starting
 from the repo's recent batch pass rate, a passing batch grows the next by half (up to 32) and a

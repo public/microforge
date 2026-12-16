@@ -25,7 +25,7 @@ use std::path::Path;
 
 pub const PATH: &str = ".mf/config.toml";
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
     #[serde(default)]

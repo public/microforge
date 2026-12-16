@@ -132,6 +132,8 @@ pub enum Error {
     TooLarge(String),
     /// Over a count or rate cap ([serve] max_tokens, mints_per_hour): 429.
     TooMany(String),
+    /// A cached read that has no copy yet and whose build did not finish in time: 503.
+    Unavailable(String),
     Internal(anyhow::Error),
 }
 
@@ -152,7 +154,7 @@ impl From<std::io::Error> for Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::BadRequest(m) | Error::Forbidden(m) | Error::NotFound(m) | Error::TooLarge(m) | Error::TooMany(m) => f.write_str(m),
+            Error::BadRequest(m) | Error::Forbidden(m) | Error::NotFound(m) | Error::TooLarge(m) | Error::TooMany(m) | Error::Unavailable(m) => f.write_str(m),
             Error::Refused(v) => f.write_str(v.get("error").and_then(Value::as_str).unwrap_or("refused")),
             Error::Internal(e) => write!(f, "{e:#}"),
         }

@@ -279,9 +279,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: CiCmd,
     },
-    /// Every open branch and who it waits on (all repos, or -R one).
+    /// The merge queue and your own branches (all repos, or -R one); --all is the whole board.
     Queue {
-        /// Every repo, not just this clone's (or -R's).
+        /// Every repo and every branch: the whole board, computed on request.
         #[arg(long)]
         all: bool,
         /// Grouped by what each branch waits on (review, merge, CI, the agent), not by issue.
@@ -1154,9 +1154,10 @@ fn run(cli: Cli) -> Result<i32> {
             c.each(&r, targets, "merge", |b| c.merge(&r, b))?
         }
         Cmd::Queue { all, by_state } => {
-            // This clone's repo (or -R's) unless --all: in a clone, its own queue.
+            // This clone's repo (or -R's) unless --all: without --all, the merge queue plus this
+            // token's own branches; --all is every repo's whole board, computed on request (mf-cv9).
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };
-            client()?.queue(one.as_deref(), *by_state)?
+            client()?.queue(one.as_deref(), *by_state, *all)?
         }
         Cmd::Runner { profile, ssh, ssh_port, ssh_key, known_hosts, local, workdir, once, start_cmd, stop_cmd, idle_stop } => {
             let exec = match (ssh, local) {

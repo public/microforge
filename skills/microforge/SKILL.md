@@ -154,12 +154,15 @@ failure says what failed rather than `exit 1`.
   entries and drops, the merge, a red main that its merge broke (and the revert or fix that ended
   it), and later reverts. It still works after
   the branch is deleted; with `--since` and no branch it lists every bead branch merged since then.
-- `mf queue`: every open branch and who it waits on (`waiting_on` "review" for a request no
-  verdict has answered, with `requested_at`, its `note` and `pushed_since_request`; "queue" while a
+- `mf queue`: the merge queue, your own branches (the asker's), and other authors' branches with
+  an open review request, and who each waits on (`waiting_on` "review" for a request no verdict
+  has answered, with `requested_at`, its `note` and `pushed_since_request`; "queue" while a
   merge-queue entry is open); each row also has `last_verdict` and `since` (the author's commits
   and merges of main after it) so a reviewer diffs from the last reviewed sha, and `stacked_on`
   (the nearest open branch whose head it holds) (mf-nqs); `--by-state`
-  groups them, review requests oldest first then the merge queue; `--first` (on
+  groups them, review requests oldest first then the merge queue. `--all` is the whole repo's
+  board (every repo without `-R`), computed on request and cached briefly, so use it when you
+  need every branch, not for normal polling; `--first` (on
   `mf merge --queue` and
   `mf ci run`) puts one at the front, audited, for a change that unblocks others ("no CI yet": a branch
   CI never ran on, such as an imported one; `mf ci run <branch>` starts it on

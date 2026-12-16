@@ -49,6 +49,7 @@ fn error_resp(e: Error) -> Resp {
         Error::Refused(v) => json_resp(409, &v),
         Error::TooLarge(m) => json_resp(413, &json!({ "error": m })),
         Error::TooMany(m) => json_resp(429, &json!({ "error": m })),
+        Error::Unavailable(m) => json_resp(503, &json!({ "error": m })),
         Error::Internal(e) => {
             eprintln!("mf serve: {e:#}");
             json_resp(500, &json!({ "error": "internal error" }))
@@ -530,6 +531,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let e = crate::merge_queue::own(forge, p, r, branch, why).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             json_resp(200, &json!({ "dropped": e }))
         }
+        (Get, ["api", "repos", r, "merge-queue"]) => json_resp(200, &forge.merge_queue_known(Some(r))?),
         (Post, ["api", "repos", r, "merge-queue"]) => {
             let refs: Vec<String> = body.get("refs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             if refs.is_empty() {
@@ -552,14 +554,31 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, &forge.limits, p, body)?),
         (Get, ["api", "tokens"]) => json_resp(200, &crate::token_api::list(&forge.root, p)?),
         (Delete, ["api", "tokens", id]) => json_resp(200, &crate::token_api::revoke(&forge.root, p, id)?),
+        (Get, ["api", "merge-queue"]) => {
+            let mut q = forge.merge_queue_known(None)?;
+            if let Value::Array(items) = &mut q {
+                items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_use(r)));
+            }
+            json_resp(200, &q)
+        }
         (Get, ["api", "queue"]) => {
             let only = query_param(query, "repo");
             if let Some(r) = only.as_deref().filter(|r| !p.may_use(r)) {
                 return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
             }
-            // ?known=1 (the queue page): only what is known already, so it answers within a second.
-            // Otherwise the warm copy unless a write changed the repo (mf-jvr): never a rebuild per poll.
-            let mut q = if query_param(query, "known").is_some_and(|v| v == "1") { forge.queue_known(only.as_deref())? } else { forge.queue_fresh(only.as_deref())? };
+            // Default: the merge queue plus the asker's own branches (and others' open review
+            // requests), merge checks only for the asker's branches (mf-cv9). ?all=1 is the
+            // whole-repo board, computed on request (stale-while-revalidate); ?known=1 is the
+            // whole board's warm copy (accepted as all=1's cached form); ?issue= is one issue's branches.
+            let all = query_param(query, "all").is_some_and(|v| v == "1" || v == "true");
+            let known = query_param(query, "known").is_some_and(|v| v == "1" || v == "true");
+            let issue = query_param(query, "issue");
+            let mut q = match (all, issue.as_deref(), known) {
+                (_, Some(issue), _) => forge.queue_issue(only.as_deref(), issue)?,
+                (_, None, true) => forge.queue_known(only.as_deref())?,
+                (true, None, false) => forge.queue_fresh(only.as_deref())?,
+                (false, None, false) => forge.queue_for(only.as_deref(), &p.actor())?,
+            };
             if let Value::Array(items) = &mut q {
                 items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_use(r)));
             }
@@ -723,6 +742,7 @@ fn lfs_error(e: Error) -> Resp {
         Error::NotFound(m) => (404, m),
         Error::TooLarge(m) => (413, m),
         Error::TooMany(m) => (429, m),
+        Error::Unavailable(m) => (503, m),
         Error::Refused(v) => (409, v.get("error").and_then(Value::as_str).unwrap_or("refused").to_string()),
         Error::Internal(e) => {
             eprintln!("mf lfs: {e:#}");

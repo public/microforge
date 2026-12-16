@@ -10,18 +10,19 @@ impl Client {
     /// branch for it in `repo`, those with fewer commits ahead of main first (a stack's ancestors).
     pub fn resolve(&self, repo: &str, targets: &[String]) -> Result<Vec<String>> {
         let mut out: Vec<String> = vec![];
-        let mut queue: Option<Vec<Value>> = None;
+        let mut queues: std::collections::HashMap<String, Vec<Value>> = Default::default();
         for t in targets {
             let looks_like_id = !t.contains('/') && t.contains('-') && crate::base::issue_of(&format!("refs/heads/agent/{t}-x")).as_deref() == Some(t.as_str());
             if !looks_like_id {
                 out.push(t.clone());
                 continue;
             }
-            let items = match &queue {
+            // Just this issue's branches (mf-cv9): resolving an id must not build the whole board.
+            let items = match queues.get(t) {
                 Some(q) => q.clone(),
                 None => {
-                    let q = self.get(&format!("/api/queue?repo={}", enc(repo)))?.as_array().cloned().unwrap_or_default();
-                    queue = Some(q.clone());
+                    let q = self.get(&format!("/api/queue?repo={}&issue={}", enc(repo), enc(t)))?.as_array().cloned().unwrap_or_default();
+                    queues.insert(t.clone(), q.clone());
                     q
                 }
             };

@@ -3512,7 +3512,7 @@ fn lfs_pointers(work: &Path) -> Result<Vec<(PathBuf, String)>> {
 fn forge_error_text(e: crate::base::Error) -> String {
     use crate::base::Error::*;
     match e {
-        BadRequest(m) | Forbidden(m) | NotFound(m) | TooLarge(m) | TooMany(m) => m,
+        BadRequest(m) | Forbidden(m) | NotFound(m) | TooLarge(m) | TooMany(m) | Unavailable(m) => m,
         Refused(v) => v.get("error").and_then(serde_json::Value::as_str).unwrap_or("refused").to_string(),
         Internal(e) => format!("{e:#}"),
     }

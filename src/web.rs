@@ -370,7 +370,7 @@ const batchLine = bl => {
   if (bl.suspect) return short(bl.suspect.ref) + ' broke the batch: it is dropped, and the others are retested without it.';
   return 'Batch of ' + size + ': testing these ' + n + ' branches together' + runOf(bl.testing) + '. If it passes, all ' + n + ' merge.';
 };
-// The drain line fills in after the queue is drawn (mf-jvr): /api/queue?known=1 answers in 0.04 s,
+// The drain line fills in after the queue is drawn (mf-jvr): the merge queue view answers in 0.04 s,
 // /api/ci/drain took 0.9-4 s while it read a note per running run, and the page waited for both.
 let drawn = 0;
 function drainLine(drain, id) {
@@ -390,10 +390,11 @@ const here = link('/ui/queue', 'Queue'); here.setAttribute('aria-current', 'page
 nav.append(link('/ui/needs', 'What needs you'), here, link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/ci', 'CI'), link('/ui/packages', 'Packages'));
 if (repo) nav.append(link('/ui/queue/' + encodeURIComponent(repo), repo));
 async function drawRepos() {
-  const [repos, queue] = await Promise.all([get('/api/repos'), get('/api/queue?known=1')]);
+  const [repos, queues] = await Promise.all([get('/api/repos'), get('/api/merge-queue')]);
+  const byRepo = new Map(queues.map(q => [q.repo, q]));
   const t = el('table'); t.append(row(['repo', 'in the queue'], 'th'));
   for (const r of repos) {
-    const n = queue.filter(b => b.repo === r && b.merge_queue).length;
+    const n = ((byRepo.get(r)?.places) || []).filter(p => !/^refs\/heads\/__dolt_/.test(p.ref)).length;
     t.append(row([link('/ui/queue/' + encodeURIComponent(r), r), n + (n === 1 ? ' branch' : ' branches')]));
   }
   document.getElementById('sub').textContent = repos.length + (repos.length === 1 ? ' repo.' : ' repos.');
@@ -401,13 +402,13 @@ async function drawRepos() {
 }
 async function drawQueue() {
   document.getElementById('h').textContent = 'Queue: ' + repo;
-  const queue = await get('/api/queue?known=1&repo=' + encodeURIComponent(repo));
+  const q = await get('/api/repos/' + encodeURIComponent(repo) + '/merge-queue');
   const id = ++drawn;
-  const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref) && b.merge_queue).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
+  const live = ((q.places) || []).filter(p => !/^refs\/heads\/__dolt_/.test(p.ref)).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
   const out = [];
   // The merge queue as blocks (mf-jvr): the batch under test, its candidates' runs and each
   // job's state and time, a failed batch's bisection, then what waits for the next batch.
-  const block = live.map(b => b.batch).find(x => x && x.batch);
+  const block = q.batch && q.batch.batch ? q.batch : null;
   if (!live.length) {
     out.push(section('Merge queue: ' + repo, []));
   } else if (!block) {
@@ -528,7 +529,7 @@ async function drawRepos() {
 }
 async function drawBranches() {
   document.getElementById('h').textContent = 'Branches: ' + repo;
-  const queue = await get('/api/queue?known=1&repo=' + encodeURIComponent(repo));
+  const queue = await get('/api/queue?repo=' + encodeURIComponent(repo) + '&all=1');
   const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref) && !b.merge_queue);
   const ci = live.filter(b => b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
   // A request stands for the branch until a verdict answers it (mf-a2w), oldest request first.
@@ -990,8 +991,9 @@ mod tests {
         let page = super::queue_page();
         assert!(page.contains("'/ui/queue/' + encodeURIComponent(r)"), "each repo links to its own queue page");
         assert!(page.contains("in the queue"), "with its queue's size");
-        assert!(page.contains("await get('/api/queue?known=1&repo=' + encodeURIComponent(repo))"), "one repo asks for one repo");
-        assert!(page.contains("get('/api/queue?known=1')"), "the list reads the whole queue for the sizes");
+        assert!(page.contains("await get('/api/repos/' + encodeURIComponent(repo) + '/merge-queue')"), "one repo asks for its merge queue");
+        assert!(page.contains("get('/api/merge-queue')"), "the list reads each repo's merge queue size");
+        assert!(!page.contains("/api/queue"), "the queue page never asks for the whole branch board (mf-cv9)");
     }
 
     #[test]
@@ -1009,7 +1011,7 @@ mod tests {
         // plain words ("ready to merge", never "green: ready to merge").
         let page = super::branches_page();
         assert!(page.contains("'/ui/branches/' + encodeURIComponent(r)"), "repos link to their branches page");
-        assert!(page.contains("await get('/api/queue?known=1&repo=' + encodeURIComponent(repo))"), "one repo asks for its branches");
+        assert!(page.contains("await get('/api/queue?repo=' + encodeURIComponent(repo) + '&all=1')"), "one repo asks for its branches");
         assert!(page.contains("section('Waiting for CI'") && page.contains("section('Review requested'"));
         assert!(page.contains("section('CI passed, not queued'"), "green, not queued is headed as asked");
         assert!(page.contains("Branches whose CI passed that nobody has queued."), "what it is");
@@ -1042,8 +1044,8 @@ mod tests {
         // mf-jvr: /api/queue?known=1 answers in 0.04 s, /api/ci/drain took 0.9-4 s, and the page
         // waited for both before drawing anything.
         let page = super::queue_page();
-        assert!(!page.contains("Promise.all([get('/api/queue"), "the queue waits for nothing else");
-        assert!(page.contains("const queue = await get('/api/queue?known=1&repo=' + encodeURIComponent(repo));"), "drawn from its own answer");
+        assert!(!page.contains("Promise.all([get('/api/repos/'"), "one repo's queue waits for nothing else");
+        assert!(page.contains("const q = await get('/api/repos/' + encodeURIComponent(repo) + '/merge-queue');"), "drawn from its own merge queue answer");
         assert!(page.contains("get('/api/ci/drain').then(d => drainLine(d, id))"), "the drain line fills in when its answer comes");
         assert!(page.contains("id !== drawn"), "a late drain answer doesn't draw into a newer page");
     }

@@ -1306,14 +1306,14 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let page = agent.get(&format!("{}/ui/needs", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(page.contains("/api/needs") && !page.contains("/api/queue") && page.contains("textContent"), "drawn from /api/needs alone, as text");
     let queue = agent.get(&format!("{}/ui/queue", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(queue.contains("/api/queue") && queue.contains("/api/ci/drain") && queue.contains("textContent"), "the queue page, from the API, as text");
+    assert!(queue.contains("/api/merge-queue") && !queue.contains("/api/queue") && queue.contains("/api/ci/drain") && queue.contains("textContent"), "the queue page reads only the merge queue, from the API, as text");
     // mf-gs3: one queue page per repo, a branches page for what isn't queued, and the logo's home.
     let repoq = agent.get(&format!("{}/ui/queue/pg", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(repoq.contains("/api/queue?known=1&repo=") && repoq.contains("'/ui/branches/' + encodeURIComponent(repo)") && repoq.contains("class=\"mf-logo\" href=\"/ui/needs\""), "{repoq}");
+    assert!(repoq.contains("'/api/repos/' + encodeURIComponent(repo) + '/merge-queue'") && !repoq.contains("/api/queue") && repoq.contains("'/ui/branches/' + encodeURIComponent(repo)") && repoq.contains("class=\"mf-logo\" href=\"/ui/needs\""), "{repoq}");
     assert!(!repoq.contains("Waiting for CI") && !repoq.contains("Green, not queued"), "the queue page is only the queue: {repoq}");
     let branches = agent.get(&format!("{}/ui/branches/pg", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(branches.contains("CI passed, not queued") && branches.contains("mf merge --queue <branch>, or deletes them."), "{branches}");
-    assert!(branches.contains("/api/queue?known=1&repo=") && branches.contains("ready to merge"), "{branches}");
+    assert!(branches.contains("await get('/api/queue?repo=' + encodeURIComponent(repo) + '&all=1')") && branches.contains("ready to merge"), "{branches}");
     let action = approve(&id, 10);
     assert!(!needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == id.as_str()), "approved, it no longer waits");
     assert!(action.contains("into main of pg") && action.contains(".mf/policy.toml"), "{action}");
@@ -4331,24 +4331,32 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     // Imported branches never had CI: the queue says so, not that CI is running.
     let a = |args: &[&str]| mf(&s, &agent, &[&["-R", "proj"], args].concat());
     let o = |args: &[&str]| mf(&s, &owner, &[&["-R", "proj"], args].concat());
-    let waiting = |b: &str| {
-        let q = json(&a(&["queue", "--json"]));
-        let i = q.as_array().unwrap().iter().find(|i| i["ref"] == format!("refs/heads/{b}")).cloned().unwrap();
-        (i["waiting_on"].as_str().unwrap().to_string(), i["why"].as_str().unwrap().to_string())
+    let waiting = |b: &str, want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let q = json(&a(&["queue", "--all", "--json"]));
+            if let Some(i) = q.as_array().unwrap().iter().find(|i| i["ref"] == format!("refs/heads/{b}")).cloned() {
+                if i["waiting_on"] == want {
+                    return (i["waiting_on"].as_str().unwrap().to_string(), i["why"].as_str().unwrap().to_string());
+                }
+            }
+            assert!(Instant::now() < deadline, "the whole board never showed {b} waiting on {want}: {q}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     };
-    assert_eq!(waiting("agent/mf-14-old").0, "run");
-    assert!(waiting("feature/other").1.starts_with("no CI yet"));
-    let human = ok(&o(&["queue", "--by-state"]));
+    assert_eq!(waiting("agent/mf-14-old", "run").0, "run");
+    assert!(waiting("feature/other", "run").1.starts_with("no CI yet"));
+    let human = ok(&o(&["queue", "--all", "--by-state"]));
     assert!(human.contains("No CI yet:") && human.contains("proj/feature/other"), "{human}");
     // By issue (the default), branches no one has run CI on are counted, not listed.
-    let human = ok(&o(&["queue"]));
+    let human = ok(&o(&["queue", "--all"]));
     assert!(human.contains("with no CI yet") && !human.contains("feature/other"), "{human}");
 
     // `mf ci run` starts it, on any branch, for any token (mf-8n4).
     refused(&a(&["ci", "run", "agent/mf-404-none"]), "CI on a branch that doesn't exist");
     assert!(ok(&a(&["ci", "run", "agent/mf-14-old"])).contains("CI queued"));
     ok(&a(&["ci", "wait", "agent/mf-14-old", "--timeout", "60"]));
-    assert_eq!(waiting("agent/mf-14-old").0, "merge", "green: ready to merge");
+    assert_eq!(waiting("agent/mf-14-old", "merge").0, "merge", "green: ready to merge");
     ok(&o(&["ci", "run", "feature/other"]));
     ok(&a(&["ci", "wait", "feature/other", "--timeout", "60"]));
     // A rerun of a passed head keeps its jobs and stays green.
@@ -5130,8 +5138,137 @@ fn the_queue_is_this_repos_and_leaves_out_ignored_and_landed_branches() {
     let here = |dir: &Path, args: &[&str]| Command::new(MF).args(args).current_dir(dir).env("MF_TOKEN", &t).env_remove("MF_URL").env_remove("MF_REPO").output().unwrap();
     let mine = refs(json(&here(&work, &["queue", "--json"])));
     assert!(mine.iter().all(|r| r.starts_with("qa/")) && !mine.is_empty(), "{mine:?}");
-    let all = refs(json(&here(&work, &["queue", "--all", "--json"])));
+    // ?all=1 is stale-while-revalidate (mf-cv9 review): wait for its background rebuild to show both.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let all = loop {
+        let all = refs(json(&here(&work, &["queue", "--all", "--json"])));
+        if all.contains(&"qb/agent/mf-4-b".to_string()) && all.contains(&"qa/agent/mf-3-open".to_string()) {
+            break all;
+        }
+        assert!(Instant::now() < deadline, "the whole board never showed both repos: {all:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert!(all.contains(&"qb/agent/mf-4-b".to_string()) && all.contains(&"qa/agent/mf-3-open".to_string()), "{all:?}");
+}
+
+#[test]
+fn queue_shows_the_merge_queue_and_the_askers_branches_and_all_is_the_whole_board() {
+    // mf-cv9: mf queue without --all shows the merge queue plus the branches owned by the asker,
+    // with merge checks only for those; --all is the whole board; the queue page API is only the
+    // merge queue's own places, batch, run and next.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let alice = token(&root, "alice", "agent");
+    let bob = token(&root, "bob", "agent");
+    // The gate below holds the branches' CI until this test ends (long enough not to time out).
+    let s = start_with(&root, "sandbox = \"none\"\ntimeout_s = 300\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "qv"]));
+    let clone = |dir: &Path, tok: &str| {
+        let remote = format!("{}/git/qv.git", s.url.replace("http://", &format!("http://agent:{tok}@")));
+        ok(&Command::new("git").args(["clone", "-q", &remote]).arg(dir).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    };
+    let commit = |dir: &Path, branch: &str, file: &str| {
+        ok(&git(dir, &["checkout", "-q", "-B", branch, "origin/main"]));
+        std::fs::write(dir.join(file), format!("{file}\n")).unwrap();
+        ok(&git(dir, &["add", "-A"]));
+        ok(&git(dir, &["commit", "-q", "-m", branch]));
+        ok(&git(dir, &["push", "-q", "origin", branch]));
+    };
+    // A CI gate that holds until the test releases it keeps the queued branch in the queue.
+    let work = tmp.path().join("work");
+    let release = tmp.path().join("release");
+    clone(&work, &alice);
+    write_ci(&work, &format!("while [ ! -e {} ]; do sleep 0.1; done\necho ok", release.display()));
+    std::fs::write(&release, "").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-base"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-base"]));
+    ok(&mf(&s, &alice, &["-R", "qv", "ci", "wait", "agent/mf-1-base", "--timeout", "120"]));
+    ok(&mf(&s, &owner, &["-R", "qv", "merge", "agent/mf-1-base"]));
+    std::fs::remove_file(&release).unwrap();
+
+    let wa = tmp.path().join("work-a");
+    let wb = tmp.path().join("work-b");
+    clone(&wa, &alice);
+    clone(&wb, &bob);
+    commit(&wa, "agent/mf-2-alice", "alice");
+    commit(&wb, "agent/mf-3-bob", "bob");
+    commit(&wb, "agent/mf-4-queued", "queued");
+    ok(&mf(&s, &bob, &["-R", "qv", "merge", "--queue", "--force", "agent/mf-4-queued"]));
+
+    let refs = |q: serde_json::Value| -> Vec<String> {
+        q.as_array().unwrap().iter().map(|i| i["ref"].as_str().unwrap().trim_start_matches("refs/heads/").to_string()).collect()
+    };
+    let aq = json(&mf(&s, &alice, &["-R", "qv", "queue", "--json"]));
+    let ar = refs(aq.clone());
+    assert!(ar.contains(&"agent/mf-2-alice".to_string()) && ar.contains(&"agent/mf-4-queued".to_string()), "alice sees her branch and the merge queue: {ar:?}");
+    assert!(!ar.contains(&"agent/mf-3-bob".to_string()), "alice does not see bob's unqueued branch: {ar:?}");
+    // ?known=1 is accepted as the whole board's cached form (mf-cv9 review), never the default view.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let kr = loop {
+        let known: serde_json::Value = ureq::get(&format!("{}/api/queue?repo=qv&known=1", s.url))
+            .set("Authorization", &format!("Bearer {alice}"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let kr = refs(known);
+        if kr.contains(&"agent/mf-2-alice".to_string()) && kr.contains(&"agent/mf-3-bob".to_string()) {
+            break kr;
+        }
+        assert!(Instant::now() < deadline, "known=1 is the cached whole board, never the default view: {kr:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(kr.contains(&"agent/mf-2-alice".to_string()) && kr.contains(&"agent/mf-3-bob".to_string()), "known=1 is the cached whole board: {kr:?}");
+    let queued = aq.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-4-queued").unwrap();
+    assert!(queued["merge_queue"].is_object(), "the queued branch is there for its place: {queued}");
+    let bq = refs(json(&mf(&s, &bob, &["-R", "qv", "queue", "--json"])));
+    assert!(bq.contains(&"agent/mf-3-bob".to_string()) && bq.contains(&"agent/mf-4-queued".to_string()), "bob sees his branches: {bq:?}");
+    assert!(!bq.contains(&"agent/mf-2-alice".to_string()), "bob does not see alice's unqueued branch: {bq:?}");
+    // A queued branch owned by someone else has no merge check; its text says so sensibly.
+    let aqs = ok(&mf(&s, &alice, &["-R", "qv", "queue", "--by-state"]));
+    assert!(aqs.contains("in the merge queue, place 1") && !aqs.contains("null"), "alice's by-state text: {aqs}");
+    let aqi = ok(&mf(&s, &alice, &["-R", "qv", "queue"]));
+    assert!(aqi.contains("agent/mf-4-queued") && aqi.contains("waiting its turn") && !aqi.contains("null"), "alice's by-issue text: {aqi}");
+    // Alice asks for review; Bob, who does not own her branch, still sees her request in his
+    // default view (reviewers keep their work list, mf-cv9 review).
+    ok(&mf(&s, &alice, &["-R", "qv", "review", "request", "agent/mf-2-alice", "-m", "review please"]));
+    let bob_review = json(&mf(&s, &bob, &["-R", "qv", "queue", "--json"]));
+    let row = bob_review.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/mf-2-alice").cloned().expect("bob sees alice's review request");
+    assert_eq!((row["waiting_on"].as_str(), row["merge"].is_null()), (Some("review"), true), "{row}");
+    let bstate = ok(&mf(&s, &bob, &["-R", "qv", "queue", "--by-state"]));
+    assert!(bstate.contains("Needs your review:") && bstate.contains("agent/mf-2-alice") && !bstate.contains("null"), "bob's by-state text: {bstate}");
+    let bissue = ok(&mf(&s, &bob, &["-R", "qv", "queue"]));
+    assert!(bissue.contains("agent/mf-2-alice") && !bissue.contains("null"), "bob's by-issue text: {bissue}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let all = loop {
+        let all = refs(json(&mf(&s, &alice, &["-R", "qv", "queue", "--all", "--json"])));
+        if all.contains(&"agent/mf-2-alice".to_string()) && all.contains(&"agent/mf-3-bob".to_string()) && all.contains(&"agent/mf-4-queued".to_string()) {
+            break all;
+        }
+        assert!(Instant::now() < deadline, "--all is the whole board: {all:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(all.contains(&"agent/mf-2-alice".to_string()) && all.contains(&"agent/mf-3-bob".to_string()) && all.contains(&"agent/mf-4-queued".to_string()), "--all is the whole board: {all:?}");
+
+    // The merge queue view is warmed in the background like the board (mf-cv9): wait for its
+    // copy to include the queued branch before checking it.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mq: serde_json::Value = loop {
+        let mq: serde_json::Value = ureq::get(&format!("{}/api/repos/qv/merge-queue", s.url)).set("Authorization", &format!("Bearer {owner}")).call().unwrap().into_json().unwrap();
+        let places: Vec<&str> = mq["places"].as_array().unwrap().iter().map(|p| p["ref"].as_str().unwrap()).collect();
+        if places.contains(&"refs/heads/agent/mf-4-queued") {
+            break mq;
+        }
+        assert!(Instant::now() < deadline, "the merge queue view never showed the queued branch: {mq}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let places: Vec<&str> = mq["places"].as_array().unwrap().iter().map(|p| p["ref"].as_str().unwrap()).collect();
+    assert!(places.contains(&"refs/heads/agent/mf-4-queued") && !places.iter().any(|r| r.contains("mf-2-alice") || r.contains("mf-3-bob")), "the merge queue view carries only queued branches: {mq}");
+    assert!(mq["batch"].is_object() && mq["next"].is_array() && mq.get("run").is_some(), "places, batch, its run and next: {mq}");
+    let _ = std::fs::write(&release, "");
 }
 
 /// `--tls-listen`: git and the API over HTTPS, relayed to the plain listener (mf-7b2.16).

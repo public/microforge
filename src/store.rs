@@ -1338,6 +1338,19 @@ pub fn branch_owner(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<
     }
 }
 
+/// Each branch's last pusher in a repo, from one query: `mf queue` uses it to pick the asker's
+/// branches without asking git about every branch (mf-cv9).
+pub fn branch_owners(c: &Connection, repo: &str) -> Result<std::collections::HashMap<String, String>> {
+    let mut st = c.prepare("SELECT git_ref, actor FROM branch_owner WHERE repo = ?1")?;
+    let rows = st.query_map([repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (git_ref, actor) = row?;
+        out.insert(git_ref, actor);
+    }
+    Ok(out)
+}
+
 pub fn issue_ci_state(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {
     match c.query_row("SELECT state FROM issue_ci WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref], |r| r.get(0)) {
         Ok(s) => Ok(Some(s)),

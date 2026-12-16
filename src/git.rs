@@ -377,6 +377,14 @@ pub fn rev_list(repo: &Path, head: &str, exclude: Option<&str>, max: usize) -> R
 }
 
 /// Every branch with the commit it points at.
+/// Every ref and its object id in one line each: what a cached view of a repo's git state was
+/// made from, so a ref moving (a branch, main, a note, a review) is detected without reading them.
+pub fn ref_fingerprint(repo: &Path) -> Result<String> {
+    let mut c = git(repo);
+    c.args(["for-each-ref", "--format=%(refname) %(objectname)"]);
+    run(c)
+}
+
 pub fn branches(repo: &Path) -> Result<Vec<(String, String)>> {
     let mut c = git(repo);
     c.args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"]);

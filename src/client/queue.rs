@@ -308,10 +308,12 @@ impl Client {
         Ok(())
     }
 
-    pub fn queue(&self, repo: Option<&str>, by_state: bool) -> Result<()> {
-        let path = match repo {
-            Some(r) => format!("/api/queue?repo={}", enc(r)),
-            None => "/api/queue".to_string(),
+    pub fn queue(&self, repo: Option<&str>, by_state: bool, all: bool) -> Result<()> {
+        let path = match (repo, all) {
+            (Some(r), true) => format!("/api/queue?repo={}&all=1", enc(r)),
+            (Some(r), false) => format!("/api/queue?repo={}", enc(r)),
+            (None, true) => "/api/queue?all=1".to_string(),
+            (None, false) => "/api/queue".to_string(),
         };
         let v = self.get(&path)?;
         if !by_state {
@@ -542,8 +544,12 @@ fn queue_timing(i: &Value) -> String {
     }
 }
 
-/// A branch's merge state, as one phrase (mf-grr.2).
+/// A branch's merge state, as one phrase (mf-grr.2). A merge-queue entry owned by someone else
+/// comes with no merge check (merge null); the queue text says it waits its turn (mf-cv9).
 fn merge_phrase(i: &Value) -> Option<String> {
+    if i["merge"].is_null() {
+        return (i["waiting_on"] == "queue" && i["merge_queue"].is_object()).then(|| "waiting its turn".into());
+    }
     match i["merge"].as_str()? {
         "ready" => Some("on main's head".into()),
         "behind" => Some(format!("{} behind main, merges cleanly", i["behind"].as_u64().unwrap_or(0))),
