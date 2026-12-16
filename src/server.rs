@@ -230,10 +230,16 @@ fn handle(forge: &Forge, mut req: Request) {
         }
     };
     // A token limited to some repos reaches no other, by git or the API.
+    // A repo it may only read (read_repos, mf-hz1.1) is reached as by a read-only token: the
+    // checks below then refuse every write to it.
+    let mut principal = principal;
     if let Some(r) = repo_in_path(&path) {
         if !principal.may_use(&r) {
-            let _ = req.respond(error_resp(Error::Forbidden(format!("this token may not use the repo {r:?}"))));
-            return;
+            if !principal.may_read(&r) {
+                let _ = req.respond(error_resp(Error::Forbidden(format!("this token may not use the repo {r:?}"))));
+                return;
+            }
+            principal.read_only = true;
         }
     }
 
@@ -323,7 +329,7 @@ fn handle(forge: &Forge, mut req: Request) {
             if method != Method::Get {
                 return Err(Error::NotFound(format!("no route {method} {path}")));
             }
-            if !principal.may_use(r) {
+            if !principal.may_read(r) {
                 return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
             }
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
@@ -563,7 +569,7 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         }
         (Get, ["api", "queue"]) => {
             let only = query_param(query, "repo");
-            if let Some(r) = only.as_deref().filter(|r| !p.may_use(r)) {
+            if let Some(r) = only.as_deref().filter(|r| !p.may_read(r)) {
                 return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
             }
             // Default: the merge queue plus the asker's own branches (and others' open review
@@ -580,11 +586,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 (false, None, false) => forge.queue_for(only.as_deref(), &p.actor())?,
             };
             if let Value::Array(items) = &mut q {
-                items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_use(r)));
+                items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_read(r)));
             }
             json_resp(200, &q)
         }
-        (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?.into_iter().filter(|r| p.may_use(r)).collect::<Vec<_>>())),
+        (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?.into_iter().filter(|r| p.may_read(r)).collect::<Vec<_>>())),
         (Get, ["api", "needs"]) => json_resp(200, &forge.needs(p)?),
         (Post, ["api", "repos", "import"]) => {
             let branches: Vec<String> = body

@@ -6086,3 +6086,44 @@ fn an_oidc_id_token_from_a_trusted_issuer_works_for_git_and_the_api_with_its_rul
     // mf tokens keep working beside it.
     ok(&mf(&s, &owner, &["whoami"]));
 }
+
+#[test]
+fn a_read_scope_fetches_another_repo_but_never_writes_to_it() {
+    // mf-hz1.1: --read-repos beside --repos.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "mine"]));
+    ok(&mf(&s, &owner, &["repo", "create", "theirs"]));
+    ok(&mf(&s, &owner, &["repo", "create", "secret"]));
+    let dev = ok(&mf(&s, &owner, &["token", "add", "--agent", "dev1", "--repos", "mine", "--read-repos", "theirs", "--push", "agent/*", "--expires", "1d"])).trim().to_string();
+    let list = ok(&mf(&s, &owner, &["token", "list"]));
+    assert!(list.contains("reads also theirs"), "{list}");
+    let seed = tmp.path().join("seed");
+    let remote = |t: &str, r: &str| format!("{}/git/{r}.git", s.url.replace("http://", &format!("http://x:{t}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote(&owner, "theirs")]).arg(&seed).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&seed, "true");
+    ok(&git(&seed, &["checkout", "-q", "-b", "agent/mf-1-x"]));
+    ok(&git(&seed, &["add", "-A"]));
+    ok(&git(&seed, &["commit", "-q", "-m", "x"]));
+    ok(&git(&seed, &["push", "-q", "origin", "agent/mf-1-x"]));
+    // Reads: a fetch, the read API.
+    let work = tmp.path().join("work");
+    ok(&Command::new("git").args(["clone", "-q", &remote(&dev, "theirs")]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    ok(&mf(&s, &dev, &["-R", "theirs", "status", "agent/mf-1-x"]));
+    let repos = ok(&mf(&s, &dev, &["repo", "list"]));
+    assert!(repos.contains("theirs") && repos.contains("mine") && !repos.contains("secret"), "{repos}");
+    // Writes are refused there: a push, a review request, a CI run.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-2-y"]));
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "y"]));
+    assert!(!git(&work, &["push", "origin", "agent/mf-2-y"]).status.success(), "no push to a read-only repo");
+    assert!(!mf(&s, &dev, &["-R", "theirs", "review", "request", "agent/mf-1-x"]).status.success());
+    assert!(!mf(&s, &dev, &["-R", "theirs", "ci", "run", "agent/mf-1-x"]).status.success());
+    // A repo in neither scope is out of reach, and it writes to its own as before.
+    assert!(!Command::new("git").args(["clone", "-q", &remote(&dev, "secret")]).arg(tmp.path().join("no")).env("GIT_TERMINAL_PROMPT", "0").output().unwrap().status.success());
+    // Minting no wider: it can't hand out a read of `secret` or of everything.
+    assert!(!mf(&s, &dev, &["token", "add", "--agent", "sub", "--read-repos", "secret", "--expires", "1h"]).status.success());
+    assert!(!mf(&s, &dev, &["token", "add", "--agent", "sub", "--read-repos", "*", "--expires", "1h"]).status.success());
+    ok(&mf(&s, &dev, &["token", "add", "--agent", "sub", "--read-repos", "theirs", "--expires", "1h"]));
+}

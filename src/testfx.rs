@@ -19,7 +19,7 @@ pub fn fx() -> Fx {
     let root = crate::config::Root::new(d.path().join("root"));
     root.ensure().unwrap();
     let forge = Forge::new(root);
-    let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.repo_create(&owner, "r").unwrap();
     let bare = forge.repo("r").unwrap();
     let f = Fx { d, forge, owner, bare };

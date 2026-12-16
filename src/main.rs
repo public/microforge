@@ -459,6 +459,10 @@ enum TokenCmd {
         /// Limit the token to these repos (comma-separated); without it, every repo.
         #[arg(long = "repos", value_delimiter = ',')]
         repos: Vec<String>,
+        /// Further repos it may only read, not write (comma-separated, or * for every repo): a
+        /// fetch, the read API, never a push, review, queue or CI run there (mf-hz1.1).
+        #[arg(long = "read-repos", value_delimiter = ',')]
+        read_repos: Vec<String>,
         /// When it stops working: 30d, 12h, an RFC 3339 time, or never.
         /// Default: 30d for agent tokens, never for owner and reader tokens.
         #[arg(long)]
@@ -990,13 +994,13 @@ fn run(cli: Cli) -> Result<i32> {
             release::ReleaseConfig::load(&root)?;
             println!("{}: ok", config.display());
         }
-        Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, expires, read_only, push, no_merge, root: None, .. } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, read_repos, expires, read_only, push, no_merge, root: None, .. } } => {
             let agent = agent.as_deref().context("over the API a token is an agent's: give --agent <name>")?;
-            client()?.token_add(user.as_deref(), agent, repos, expires.as_deref().unwrap_or("30d"), *read_only, push, *no_merge)?;
+            client()?.token_add(user.as_deref(), agent, repos, read_repos, expires.as_deref().unwrap_or("30d"), *read_only, push, *no_merge)?;
         }
         Cmd::Token { cmd: TokenCmd::List { root: None } } => client()?.token_list()?,
         Cmd::Token { cmd: TokenCmd::Revoke { id, root: None } } => client()?.token_revoke(id)?,
-        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, expires, read_only, push, no_merge, root: Some(root) } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, read_repos, expires, read_only, push, no_merge, root: Some(root) } } => {
             if let Some(p) = push.iter().find(|p| !token_api::valid_push(p)) {
                 bail!("--push {p:?}: a branch name, maybe ending in * (agent/*); never main");
             }
@@ -1008,6 +1012,7 @@ fn run(cli: Cli) -> Result<i32> {
             let opts = config::NewToken {
                 agent: agent.clone(),
                 repos: (!repos.is_empty()).then(|| repos.clone()),
+                read_repos: (!read_repos.is_empty()).then(|| read_repos.clone()),
                 expires: config::parse_expiry(expires.as_deref().unwrap_or(default), chrono::Utc::now())?,
                 read_only: *read_only,
                 push: (!push.is_empty()).then(|| push.clone()),
@@ -1016,7 +1021,7 @@ fn run(cli: Cli) -> Result<i32> {
             let token = root.add_token(user, role, &opts)?;
             let id = &config::hash_token(&token)[..12];
             let details = serde_json::json!({
-                "token": id, "user": user, "role": role.to_string(), "agent": agent, "repos": opts.repos,
+                "token": id, "user": user, "role": role.to_string(), "agent": agent, "repos": opts.repos, "read_repos": opts.read_repos,
                 "expires": opts.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)), "read_only": opts.read_only,
                 "push": opts.push, "no_merge": opts.no_merge,
             });
@@ -1030,7 +1035,7 @@ fn run(cli: Cli) -> Result<i32> {
                 let v: Vec<_> = users
                     .tokens
                     .iter()
-                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge }))
+                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "read_repos": t.read_repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge }))
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
@@ -1046,6 +1051,7 @@ fn run(cli: Cli) -> Result<i32> {
                         Some(e) => format!("expires {e}"),
                     };
                     let ro = if t.read_only { ", read-only" } else { "" };
+                    let repos = match &t.read_repos { Some(r) => format!("{repos} (reads also {})", r.join(",")), None => repos };
                     let push = t.push.as_ref().map(|p| format!(", pushes {}", p.join(","))).unwrap_or_default();
                     let nm = if t.no_merge { ", no merge" } else { "" };
                     println!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}", t.id(), t.role);

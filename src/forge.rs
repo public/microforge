@@ -1975,7 +1975,7 @@ impl Forge {
     /// Copies a planned tag's builds to their release packages (as CI, who alone makes their
     /// versions), each file checked unchanged by its sha256.
     pub fn tag_release(&self, repo_name: &str, name: &str, plan: &TagPlan) -> Result<Vec<Value>> {
-        let ci = Principal { user: crate::ci::CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let ci = Principal { user: crate::ci::CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         let mut released = vec![];
         for r in &plan.releases {
             for f in &r.version.files {

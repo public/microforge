@@ -388,7 +388,7 @@ fn release_pushed_tag(root: &Path, repo: &str, name: &str, new: &str, user: &str
         Some(person) => (person.to_string(), Some(user.to_string())),
         None => (user.to_string(), None),
     };
-    let p = crate::config::Principal { user: who, role: Role::Agent, agent, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    let p = crate::config::Principal { user: who, role: Role::Agent, agent, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     match forge.tag_pushed(&p, repo, name, &sha) {
         Ok(v) => {
             println!("microforge: tagged {name} at {}", &sha[..12.min(sha.len())]);

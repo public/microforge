@@ -43,7 +43,7 @@ impl RetentionConfig {
 
 /// Who expiry's audit lines name.
 fn retention_principal() -> Principal {
-    Principal { user: "mf".into(), role: Role::Owner, agent: Some("retention".into()), repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    Principal { user: "mf".into(), role: Role::Owner, agent: Some("retention".into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
 }
 
 fn dirs(d: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
@@ -133,7 +133,7 @@ mod tests {
     use super::*;
 
     fn owner() -> Principal {
-        Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false }
+        Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
     }
 
     #[test]

@@ -171,7 +171,7 @@ mod tests {
     fn a_deploys_announced_restart_is_not_told_and_spends_the_announcement() {
         let d = tempfile::tempdir().unwrap();
         let (root, got) = owned_root(d.path());
-        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         on_start(&root);
         let c = crate::store::open(&root.dir).unwrap();
         crate::store::meta_set(&c, START, Some(&json!({ "at": chrono::Utc::now().timestamp() - 3600, "run": "run_01deployed" }).to_string())).unwrap();
@@ -212,9 +212,9 @@ mod tests {
     fn a_read_only_token_announces_no_restart() {
         let d = tempfile::tempdir().unwrap();
         let (root, _got) = owned_root(d.path());
-        let reader = Principal { user: "alex".into(), role: crate::config::Role::Reader, agent: None, repos: None, expires: None, read_only: true, push: None, no_merge: false };
+        let reader = Principal { user: "alex".into(), role: crate::config::Role::Reader, agent: None, repos: None, read_repos: None, expires: None, read_only: true, push: None, no_merge: false };
         assert!(retiring(&root, &reader, &json!({})).is_err());
-        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         assert!(retiring(&root, &owner, &json!({ "commit": "nope" })).is_err(), "a commit is a full sha");
     }
 }

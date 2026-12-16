@@ -1607,7 +1607,7 @@ mod tests {
     }
 
     fn read_only() -> Principal {
-        Principal { user: "alex".into(), role: Role::Agent, agent: Some("follower".into()), repos: Some(vec!["r".into()]), expires: None, read_only: true, push: None, no_merge: false }
+        Principal { user: "alex".into(), role: Role::Agent, agent: Some("follower".into()), repos: Some(vec!["r".into()]), read_repos: None, expires: None, read_only: true, push: None, no_merge: false }
     }
 
     /// An LFS store on the fixture's data root, its cache cap set to `cache` bytes.

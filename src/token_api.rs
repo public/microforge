@@ -44,6 +44,21 @@ pub fn limits(p: &Principal, body: &Value, now: chrono::DateTime<chrono::Utc>) -
         }
         Some(_) => return Err(bad("repos is a non-empty list of repo names, or absent for the minting token's own")),
     };
+    // The read scope (mf-hz1.1): within what the minting token may read, repos and read_repos.
+    let read_repos: Option<Vec<String>> = match body.get("read_repos") {
+        None | Some(Value::Null) => p.read_repos.clone(),
+        Some(Value::Array(a)) if !a.is_empty() => {
+            let want: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad("read_repos are names, or *"))).collect::<Result<_, _>>()?;
+            if want.iter().any(|w| w != "*" && config::valid_repo_name(w).is_err()) || (want.len() > 1 && want.iter().any(|w| w == "*")) {
+                return Err(bad("read_repos are repo names, or * alone"));
+            }
+            if let Some(w) = want.iter().find(|w| !p.may_grant_read(std::slice::from_ref(w))) {
+                return Err(Error::Forbidden(format!("this token may not read {}, so it can't mint one that does", if w == "*" { "every repo".to_string() } else { format!("the repo {w:?}") })));
+            }
+            Some(want)
+        }
+        Some(_) => return Err(bad("read_repos is a non-empty list of repo names (or *), or absent for the minting token's own")),
+    };
     let asked = body.get("expires").and_then(Value::as_str).ok_or_else(|| bad("expires is required: 30d, 12h, an RFC 3339 time, or never"))?;
     let expires = config::parse_expiry(asked, now).map_err(|e| bad(format!("{e:#}")))?;
     let mine = match &p.expires {
@@ -92,7 +107,7 @@ pub fn limits(p: &Principal, body: &Value, now: chrono::DateTime<chrono::Utc>) -
         }
         Some(_) => return Err(bad("no_merge is true or false")),
     };
-    Ok(NewToken { agent: Some(agent.to_string()), repos, expires, read_only, push, no_merge })
+    Ok(NewToken { agent: Some(agent.to_string()), repos, read_repos, expires, read_only, push, no_merge })
 }
 
 /// A push pattern: a branch name, maybe ending in `*`; never main, never empty.
@@ -112,7 +127,7 @@ fn push_within(w: &str, m: &str) -> bool {
 
 fn details(id: &str, user: &str, o: &NewToken, by: &Principal) -> Value {
     json!({
-        "token": id, "user": user, "role": Role::Agent.to_string(), "agent": o.agent, "repos": o.repos,
+        "token": id, "user": user, "role": Role::Agent.to_string(), "agent": o.agent, "repos": o.repos, "read_repos": o.read_repos,
         "expires": o.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         "read_only": o.read_only, "push": o.push, "no_merge": o.no_merge, "via": "api", "by": by.actor(),
     })
@@ -143,7 +158,7 @@ pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, body: &Val
     let id = config::hash_token(&token)[..12].to_string();
     crate::audit::append_file(&root.audit_path(), &p.actor(), "token_add", details(&id, &p.user, &o, p))?;
     Ok(json!({
-        "token": token, "id": id, "user": p.user, "agent": o.agent, "repos": o.repos,
+        "token": token, "id": id, "user": p.user, "agent": o.agent, "repos": o.repos, "read_repos": o.read_repos,
         "expires": o.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)), "read_only": o.read_only,
     }))
 }
@@ -156,7 +171,7 @@ pub fn list(root: &Root, p: &Principal) -> Result<Value, Error> {
         .tokens
         .iter()
         .filter(|t| t.user == p.user)
-        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge }))
+        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "read_repos": t.read_repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge }))
         .collect();
     Ok(json!(v))
 }
@@ -185,6 +200,7 @@ mod tests {
             role: Role::Agent,
             agent: Some("lead".into()),
             repos: repos.map(|r| r.into_iter().map(String::from).collect()),
+            read_repos: None,
             expires: expires.map(String::from),
             read_only: false,
             push: None,
@@ -247,6 +263,24 @@ mod tests {
         assert!(limits(&ro(), &json!({ "agent": "f", "expires": "1d" }), now()).unwrap().read_only, "inherited");
         let e = format!("{:?}", limits(&ro(), &json!({ "agent": "f", "expires": "1d", "read_only": false }), now()).unwrap_err());
         assert!(e.contains("read-only"), "{e}");
+    }
+
+    #[test]
+    fn a_read_scope_is_inherited_and_a_minted_token_never_reads_more() {
+        let e = |p: &Principal, b: Value| format!("{:?}", limits(p, &b, now()).unwrap_err());
+        let dev = || Principal { read_repos: Some(vec!["*".into()]), ..who(Some(vec!["wicket"]), None) };
+        let t = limits(&dev(), &json!({ "agent": "s", "expires": "1d" }), now()).unwrap();
+        assert_eq!((t.repos, t.read_repos), (Some(vec!["wicket".to_string()]), Some(vec!["*".to_string()])), "inherited");
+        assert!(limits(&dev(), &json!({ "agent": "s", "expires": "1d", "read_repos": ["other"] }), now()).is_ok(), "narrower");
+        // Reads only what it reads: its repos, its read_repos, never more.
+        let some = || Principal { read_repos: Some(vec!["a".into()]), ..who(Some(vec!["w"]), None) };
+        assert!(limits(&some(), &json!({ "agent": "s", "expires": "1d", "read_repos": ["a", "w"] }), now()).is_ok());
+        assert!(e(&some(), json!({ "agent": "s", "expires": "1d", "read_repos": ["b"] })).contains("may not read"));
+        assert!(e(&some(), json!({ "agent": "s", "expires": "1d", "read_repos": ["*"] })).contains("every repo"));
+        assert!(e(&who(Some(vec!["w"]), None), json!({ "agent": "s", "expires": "1d", "read_repos": ["*"] })).contains("every repo"));
+        // A token for every repo may give any read scope.
+        assert!(limits(&who(None, None), &json!({ "agent": "s", "expires": "1d", "repos": ["w"], "read_repos": ["*"] }), now()).is_ok());
+        assert!(e(&who(None, None), json!({ "agent": "s", "expires": "1d", "read_repos": ["*", "a"] })).contains("alone"));
     }
 
     #[test]

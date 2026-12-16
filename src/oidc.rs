@@ -64,6 +64,8 @@ pub struct Rule {
     /// The person the agent acts for.
     pub user: String,
     pub repos: Option<Vec<String>>,
+    /// Repos it may only read, beside `repos` (mf-hz1.1); `["*"]` for every repo.
+    pub read_repos: Option<Vec<String>>,
     pub push: Option<Vec<String>>,
     #[serde(default)]
     pub no_merge: bool,
@@ -176,6 +178,14 @@ fn check(i: &Issuer) -> Result<()> {
         }
         for repo in repos.iter().filter(|r| *r != "*") {
             crate::config::valid_repo_name(repo)?;
+        }
+        if let Some(rr) = &r.read_repos {
+            for x in rr.iter().filter(|x| *x != "*") {
+                crate::config::valid_repo_name(x)?;
+            }
+            if rr.is_empty() || (rr.len() > 1 && rr.iter().any(|x| x == "*")) {
+                bail!("read_repos is a list of repo names, or [\"*\"] alone");
+            }
         }
         if repos.iter().any(|r| r == "*") && repos.len() > 1 {
             bail!("repos = [\"*\"] stands alone");
@@ -402,6 +412,7 @@ pub fn verify(issuers: &[Issuer], token: &str, now: i64) -> Result<Option<(Princ
         role: if rule.role.as_deref() == Some("reader") { Role::Reader } else { Role::Agent },
         agent: Some(actor),
         repos: rule.repos.clone().filter(|r| !r.iter().any(|x| x == "*")),
+        read_repos: rule.read_repos.clone(),
         expires: chrono::DateTime::from_timestamp(exp, 0).map(|t| t.to_rfc3339()),
         read_only: rule.read_only || rule.role.as_deref() == Some("reader"),
         push: rule.push.clone(),
@@ -669,6 +680,7 @@ role = "reader"
             check(&i).unwrap_err().to_string()
         };
         assert!(bad("match = {}").contains("empty match"));
+        assert!(bad("match = { zone = \"z\" }\nread_repos = [\"a\", \"*\"]").contains("alone"));
         assert!(bad("match = { zone = \"z\" }\nrole = \"owner\"").contains("never grants owner"));
     }
 
@@ -706,7 +718,7 @@ role = "reader"
     fn a_jwt_naming_an_actor_its_sub_does_not_end_in_does_not_link_it() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Root::new(tmp.path());
-        let p = |agent: &str| Principal { user: "alex".into(), role: Role::Agent, agent: Some(agent.into()), repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let p = |agent: &str| Principal { user: "alex".into(), role: Role::Agent, agent: Some(agent.into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         let linked = |c: &rusqlite::Connection, a: &str| crate::store::identity(c, a, crate::wake::WICKET).unwrap();
         record_identity(&root, &p("victim"), "spiffe://t/z/wicket-dev/a/dev1");
         let c = crate::store::open(&root.dir).unwrap();

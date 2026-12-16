@@ -12,7 +12,10 @@
    `.mf/workflows/`. Nothing else holds it (mf-8n4): reviews (approve, changes,
    request) are notes for whoever reads them, and every token but a read-only one may
    push any branch and merge. Tokens have no roles (`reader` is read-only, the rest are
-   labels). The server-side hook refuses every push to `main`, tags, `refs/notes/*` and
+   labels). A token may also carry a read scope (`--read-repos`, `*` for every repo; mf-hz1.1): beside the
+   `--repos` it may use, repos it may only read. A request there is served as a read-only token's
+   (fetch, GET, the read API; never a push, review, queue, CI run, publish or mint), and a minted
+   token reads no repo its minter couldn't, in either scope. The server-side hook refuses every push to `main`, tags, `refs/notes/*` and
    `refs/mf/*`.
 
    So a CI release signature (mf-22u) attests that mf's worker built the file from a

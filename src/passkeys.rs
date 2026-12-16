@@ -443,7 +443,7 @@ pub fn session_principal(root: &Root, secret: &str) -> Option<Principal> {
     }
     // Checked each time: revoking a person's tokens ends their sessions too.
     let role = person_role(root, &user).ok()??;
-    Some(Principal { user, role, agent: None, repos: None, expires: chrono::DateTime::from_timestamp(expires, 0).map(|x| x.to_rfc3339()), read_only: true, push: None, no_merge: false })
+    Some(Principal { user, role, agent: None, repos: None, read_repos: None, expires: chrono::DateTime::from_timestamp(expires, 0).map(|x| x.to_rfc3339()), read_only: true, push: None, no_merge: false })
 }
 
 /// `POST /api/signout` (public): ends the cookie's session, if any.

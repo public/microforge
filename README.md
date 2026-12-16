@@ -22,6 +22,7 @@ for its own person, no wider than itself: the same repos or fewer, expiring no l
 
 ```sh
 mf token add --agent builder --repos wicket --expires 30d   # the token alone on stdout
+mf token add --agent dev --repos wicket --read-repos '*' --expires 30d   # writes wicket, reads every repo (mf-hz1.1)
 mf token add --agent builder --repos wicket --expires 30d | sudo wicket secret set --hosts home1.local mf-builder
 mf token list                                # your person's tokens
 mf token revoke 3f2a9c01
@@ -221,6 +222,7 @@ match = { zone = "wicket-dev" }     # claim == value, or one of a list; an array
 user = "alex"                       # the person it acts for
 repos = ["wicket"]                 # required: ["*"] for every repo
 push = ["agent/*"]
+read_repos = ["*"]                   # optional: repos it may only read (mf-hz1.1)
 no_merge = true                     # also read_only = true, or role = "reader"; never owner
 ```
 

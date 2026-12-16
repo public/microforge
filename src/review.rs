@@ -753,7 +753,7 @@ mod tests {
     }
 
     fn agent(user: &str) -> crate::config::Principal {
-        crate::config::Principal { user: user.into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false }
+        crate::config::Principal { user: user.into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
     }
 
     fn thread(f: &Fx, branch: &str, id: &str) -> Thread {

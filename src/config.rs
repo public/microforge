@@ -56,6 +56,9 @@ pub struct Principal {
     /// The repos the token may use; None: every repo.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repos: Option<Vec<String>>,
+    /// More repos it may only read (mf-hz1.1): `["*"]` for every repo; None: none beyond `repos`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_repos: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
     /// Reads only (GET and HEAD, git fetch): never pushes, merges, publishes or mints.
@@ -73,6 +76,18 @@ impl Principal {
     /// Whether the token may use this repo at all (read or write).
     pub fn may_use(&self, repo: &str) -> bool {
         self.repos.as_ref().is_none_or(|r| r.iter().any(|x| x == repo))
+    }
+
+    /// Whether the token may read this repo: one it may use, or one in `read_repos` (mf-hz1.1).
+    /// Writing needs `may_use`.
+    pub fn may_read(&self, repo: &str) -> bool {
+        self.may_use(repo) || self.read_repos.as_ref().is_some_and(|r| r.iter().any(|x| x == "*" || x == repo))
+    }
+
+    /// Whether this token reads no repo that `want` (a `read_repos` list) doesn't name, for a
+    /// token minted from it: every entry must be a repo it may read (`*` only if it reads all).
+    pub fn may_grant_read(&self, want: &[String]) -> bool {
+        want.iter().all(|w| if w == "*" { self.repos.is_none() || self.read_repos.as_ref().is_some_and(|r| r.iter().any(|x| x == "*")) } else { self.may_read(w) })
     }
 
     /// The runner profile a runner token serves (mf-chb.9): an agent named `runner.<profile>`.
@@ -103,6 +118,9 @@ pub struct TokenEntry {
     /// The repos it may use; absent: every repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repos: Option<Vec<String>>,
+    /// Further repos it may only read (mf-hz1.1); `*`: every repo. Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_repos: Option<Vec<String>>,
     /// When it stops working (RFC 3339); absent: never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
@@ -154,6 +172,8 @@ pub enum Lookup {
 pub struct NewToken {
     pub agent: Option<String>,
     pub repos: Option<Vec<String>>,
+    /// Repos it may only read, beside `repos` (mf-hz1.1); `*` for all.
+    pub read_repos: Option<Vec<String>>,
     pub expires: Option<chrono::DateTime<chrono::Utc>>,
     pub read_only: bool,
     pub push: Option<Vec<String>>,
@@ -217,7 +237,7 @@ impl Users {
         if t.expired_at(now) {
             return Lookup::Expired(t.expires.clone().unwrap_or_default());
         }
-        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), expires: t.expires.clone(), read_only: t.read_only || t.role == Role::Reader, push: t.push.clone(), no_merge: t.no_merge })
+        Lookup::Valid(Principal { user: t.user.clone(), role: t.role, agent: t.agent.clone(), repos: t.repos.clone(), read_repos: t.read_repos.clone(), expires: t.expires.clone(), read_only: t.read_only || t.role == Role::Reader, push: t.push.clone(), no_merge: t.no_merge })
     }
 }
 
@@ -286,6 +306,9 @@ impl Root {
         for r in opts.repos.iter().flatten() {
             valid_repo_name(r)?;
         }
+        for r in opts.read_repos.iter().flatten().filter(|r| *r != "*") {
+            valid_repo_name(r)?;
+        }
         if let Some(a) = agent {
             if role != Role::Agent {
                 bail!("only an agent token names an agent");
@@ -304,6 +327,7 @@ impl Root {
             role,
             agent: agent.map(str::to_string),
             repos: opts.repos.clone(),
+            read_repos: opts.read_repos.clone(),
             expires: opts.expires.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             sha256: hash_token(&token),
             created: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -346,6 +370,32 @@ mod tests {
     /// mf-4hc: server settings live in config/serve.rs, not in the module every caller of a
     /// principal imports. Moving one back into config.rs fails this guard.
     #[test]
+    fn a_read_scope_reads_more_repos_than_it_writes() {
+        let p = |repos: Option<Vec<&str>>, read: Option<Vec<&str>>| Principal {
+            user: "alex".into(),
+            role: Role::Agent,
+            agent: None,
+            repos: repos.map(|r| r.into_iter().map(String::from).collect()),
+            read_repos: read.map(|r| r.into_iter().map(String::from).collect()),
+            expires: None,
+            read_only: false,
+            push: None,
+            no_merge: false,
+        };
+        let dev = p(Some(vec!["wicket"]), Some(vec!["mf"]));
+        assert!(dev.may_use("wicket") && dev.may_read("wicket"));
+        assert!(!dev.may_use("mf") && dev.may_read("mf"), "read allowed, write refused on a read-only repo");
+        assert!(!dev.may_use("other") && !dev.may_read("other"));
+        let all = p(Some(vec!["wicket"]), Some(vec!["*"]));
+        assert!(all.may_read("anything") && !all.may_use("anything"));
+        // A token with no read scope reads what it uses, as before.
+        assert!(!p(Some(vec!["wicket"]), None).may_read("mf"));
+        // Minting: no read the minter lacks; `*` only from a reader of everything.
+        assert!(dev.may_grant_read(&["mf".into(), "wicket".into()]) && !dev.may_grant_read(&["other".into()]) && !dev.may_grant_read(&["*".into()]));
+        assert!(all.may_grant_read(&["*".into()]) && p(None, None).may_grant_read(&["*".into()]));
+    }
+
+    #[test]
     fn server_settings_are_in_their_own_module() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let tokens = std::fs::read_to_string(src.join("config.rs")).unwrap();
@@ -384,7 +434,7 @@ mod tests {
         assert_eq!(root.users().unwrap().find(&t, now), Lookup::Unknown);
         // An expiry that doesn't parse fails closed.
         let mut e = root.users().unwrap();
-        e.tokens.push(TokenEntry { user: "x".into(), role: Role::Agent, agent: None, repos: None, expires: Some("garbage".into()), sha256: hash_token("mf_x"), created: String::new(), read_only: false, push: None, no_merge: false });
+        e.tokens.push(TokenEntry { user: "x".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: Some("garbage".into()), sha256: hash_token("mf_x"), created: String::new(), read_only: false, push: None, no_merge: false });
         assert!(matches!(e.find("mf_x", now), Lookup::Expired(_)));
     }
 

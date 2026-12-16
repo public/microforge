@@ -872,7 +872,7 @@ fn drop_with(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, why: String,
             }
         }
     }
-    let who = Principal { user: "mf-queue".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    let who = Principal { user: "mf-queue".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.audit(repo, &who, "merge_queue_drop", details);
     crate::wake::event(&forge.root, "queue_dropped", name, &e.git_ref, &sha, body);
     record_drop(forge, name, repo, e, &more);
@@ -1277,7 +1277,7 @@ fn step_repo(forge: &Forge, name: &str, q: &mut [Entry], idx: &[usize]) -> Resul
             if *cand != head {
                 git::update_ref(&repo, &e.git_ref, cand, &head, "mf merge queue: the tested candidate")?;
             }
-            let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, expires: None, read_only: false, push: None, no_merge: false };
+            let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
             match forge.merge(&p, &e.repo, &e.git_ref) {
                 Ok(_) => {
                     set_ref(&repo, &cand_ref(e), None);
@@ -1706,10 +1706,10 @@ mod tests {
         assert_eq!(body["branches"], serde_json::json!(names), "{body}");
         assert!(body["own"].as_str().unwrap_or("").starts_with("mf own agent/mf-"), "{body}");
         // Owned: b goes with its author's reason, and the rest is retested without it, no search.
-        let stranger = Principal { user: "eve".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let stranger = Principal { user: "eve".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         assert!(own(&f.forge, &stranger, "r", names[1], "mine").is_err(), "only its queuer or an owner");
         // Its author, told of the failure though the reviewer may have queued it, owns it.
-        let dev1 = Principal { user: "dev1".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let dev1 = Principal { user: "dev1".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         let dropped = own(&f.forge, &dev1, "r", names[1], "my Child change broke the test").unwrap();
         assert_eq!(dropped.state, "dropped");
         assert!(dropped.why.contains("its author owned the batch's failure: my Child change"), "{}", dropped.why);
@@ -2376,7 +2376,7 @@ mod tests {
         let root = crate::config::Root::new(d.path());
         root.ensure().unwrap();
         let forge = Forge::new(root);
-        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         forge.repo_create(&owner, "r").unwrap();
         let c = db(&forge).unwrap();
         for (b, state) in [("a", "rebased"), ("b", "queued"), ("c", "queued"), ("d", "merged")] {

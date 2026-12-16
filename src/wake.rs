@@ -337,7 +337,7 @@ fn record_broken(repo: &std::path::Path, red: &str, last_green: Option<&str>, gr
         }
     }
     // mf decided it, from main's own history, not a person or an agent's token.
-    let mf = Principal { user: "mf".into(), role: Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    let mf = Principal { user: "mf".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     // The audit log chains by compare-and-swap, so this needs no forge write lock (merge_queue_drop
     // is recorded the same way from the queue's step).
     if let Err(e) = crate::audit::append(repo, &mf, "main_broken_by", details) {

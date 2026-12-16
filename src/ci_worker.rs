@@ -228,7 +228,7 @@ fn publish_files(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> Result<()>
     if forge.package_version(req.repo, &p.package, &version).is_ok() {
         bail!("publish: {} {version} exists already (versions never change: delete it to publish again)", p.package);
     }
-    let ci = Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    let ci = Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     let up = |name: &str, body: &mut dyn Read| forge.package_upload_meta(&ci, req.repo, &p.package, &version, name, body, Some(req.run), Some(req.sha)).map_err(|e| anyhow::anyhow!("publish: {name}: {e:?}"));
     let mut sums = vec![];
     for (rel, path) in &files {
