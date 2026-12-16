@@ -111,16 +111,27 @@ pub fn tags(repo: &Path) -> Result<Vec<(String, String, String)>> {
         .collect())
 }
 
-/// The commit a full ref points at, or None if the ref does not exist.
+/// The commit a full ref points at, or None if the ref does not exist. A git that failed for
+/// another reason (a loaded node, an unreadable repo) is an error, not a missing ref: callers
+/// must not drop a branch or restart a drop streak because one read came back empty (mf-7y6).
 pub fn resolve(repo: &Path, full_ref: &str) -> Result<Option<String>> {
-    let out = git(repo)
-        .args(["rev-parse", "--verify", "--quiet", &format!("{full_ref}^{{commit}}")])
-        .output()?;
-    if out.status.success() {
-        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
-    } else {
-        Ok(None)
+    let arg = format!("{full_ref}^{{commit}}");
+    let mut last = None;
+    for attempt in 0..5u64 {
+        match git(repo).args(["rev-parse", "--verify", "--quiet", &arg]).stderr(Stdio::piped()).output() {
+            Ok(out) if out.status.success() => return Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string())),
+            Ok(out) if out.status.code() == Some(1) && out.stderr.is_empty() => return Ok(None),
+            Ok(out) => {
+                let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                last = Some(anyhow::anyhow!("git rev-parse {full_ref}: {:?}: {why}", out.status.code()));
+            }
+            Err(e) => last = Some(anyhow::Error::new(e).context(format!("running git rev-parse {full_ref}"))),
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
+        }
     }
+    Err(last.expect("resolve tried at least once"))
 }
 
 /// The branches whose head isn't in `main`'s history, with their heads: one git process for them all.
@@ -627,6 +638,27 @@ mod transport_tests {
         assert_eq!(transport_of("file:///srv/a"), Some("file"));
         assert_eq!(transport_of("ext::sh -c x"), None);
         assert_eq!(transport_of("fd::3"), None);
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::resolve;
+    use std::path::Path;
+
+    #[test]
+    fn a_missing_ref_is_none_but_a_git_failure_is_an_error() {
+        // mf-7y6: a loaded box's failed git read once looked like a missing ref (or a moved main),
+        // dropping a branch as gone and clearing its drop streak. A real missing ref is still None;
+        // a repo git cannot read is an error.
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("bare");
+        let o = std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&repo).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(resolve(&repo, "refs/heads/not-there").unwrap(), None, "a missing ref is None");
+        let unreadable = d.path().join("not-a-repo");
+        let err = resolve(Path::new(&unreadable), "refs/heads/main").expect_err("a repo git cannot read is not a missing ref");
+        assert!(format!("{err:#}").contains("git rev-parse"), "{err:#}");
     }
 }
 

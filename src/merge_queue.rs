@@ -1097,9 +1097,10 @@ fn clear_streak(forge: &Forge, repo: &str) {
 fn record_drop(forge: &Forge, name: &str, repo: &Path, e: &Entry, more: &serde_json::Value) {
     let Ok(c) = db(forge) else { return };
     let old = load_streak(&c, name);
-    // A loaded box can fail to read main once (mf-7y6): that is no evidence main moved, so a
-    // streak already running keeps its base instead of starting again at one. An absent main in
-    // a repo with no streak is still the empty base it always was.
+    // A loaded box can fail to read main (mf-7y6): that is no evidence main moved, so a streak
+    // already running keeps its base instead of starting again at one. If its first drop could not
+    // read main either, its base is empty; the first readable main then sets the base without
+    // splitting the streak (a later unreadable read must not have made that look like a move).
     let base = match git::resolve(repo, MAIN) {
         Ok(Some(m)) => m,
         Ok(None) => old.as_ref().map(|s| s.base.clone()).unwrap_or_default(),
@@ -1113,8 +1114,11 @@ fn record_drop(forge: &Forge, name: &str, repo: &Path, e: &Entry, more: &serde_j
         return;
     };
     let line = normalize_line(&sample);
-    let old = old.filter(|s| s.line == line && s.base == base);
-    let mut s = old.unwrap_or(Streak { line, sample, count: 0, drops: vec![], base, told: false });
+    let old = old.filter(|s| s.line == line && (s.base == base || s.base.is_empty()));
+    let mut s = old.unwrap_or(Streak { line, sample, count: 0, drops: vec![], base: base.clone(), told: false });
+    if s.base.is_empty() {
+        s.base = base;
+    }
     s.count += 1;
     s.drops.push(DropRecord {
         run: more.get("run").and_then(|v| v.as_u64()),
@@ -1886,6 +1890,28 @@ mod tests {
         let (kept, count, told) = streak_row(&f);
         assert!(kept.contains("no space left on device"), "{kept}");
         assert_eq!((count, told), (2, 0), "a drop whose main could not be read continues the streak");
+    }
+
+    #[test]
+    fn a_streak_that_began_before_main_could_be_read_keeps_going_when_it_can() {
+        // mf-7y6: if a loaded box cannot read main for the first drop of a streak, its base is
+        // empty; when a later read succeeds, that is the first known base, not main moving. The
+        // old code compared "" with the new main and started the streak again at one.
+        let f = fx();
+        let line = "link failed: no space left on device";
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let o = std::process::Command::new("git").args(["--git-dir", f.bare.to_str().unwrap(), "update-ref", "-d", MAIN]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let e = Entry { repo: "r".into(), git_ref: "refs/heads/agent/mf-7y6".into(), by: "x".into(), on_behalf_of: None, added: String::new(), state: "dropped".into(), why: String::new(), sha: None, base: None, head: None, retests: 0, id: 0, first: false };
+        let more = serde_json::json!({ "run": 506, "jobs": [{ "job": "ci/test", "status": "fail", "summary": line }] });
+        record_drop(&f.forge, "r", &f.bare, &e, &more);
+        assert_eq!(streak_row(&f).1, 1, "the first drop starts the streak with no readable main");
+        let o = std::process::Command::new("git").args(["--git-dir", f.bare.to_str().unwrap(), "update-ref", MAIN, &main]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        record_drop(&f.forge, "r", &f.bare, &e, &more);
+        let (kept, count, told) = streak_row(&f);
+        assert!(kept.contains("no space left on device"), "{kept}");
+        assert_eq!((count, told), (2, 0), "the first readable main sets the base without starting the streak again");
     }
 
     /// The fixture's LFS store, configured by a real [lfs] in its mf.toml and backed by the fake S3.
