@@ -28,6 +28,10 @@ pub const DOMAIN: &[u8] = b"wicket-ci-release-v1\0";
 /// The file beside mf.toml that holds `[release]`.
 pub const FILE: &str = "release.toml";
 
+/// The CI release public key pinned in this binary (deploy/release-signing.pub), so `mf update`
+/// checks a package's mf.sig against the key it shipped with, not one the server names.
+pub const PINNED_RELEASE_PUB: &str = include_str!("../deploy/release-signing.pub");
+
 /// `[release]` in release.toml (or, for older installations, in mf.toml). Every field is required.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

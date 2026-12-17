@@ -304,6 +304,15 @@ enum Cmd {
         #[arg(long)]
         since: Option<String>,
     },
+    /// Replace the running mf client with the newest mf-main build (or --version's). Checks the
+    /// package's sha256; when the version has mf.sig it verifies it against the pinned release
+    /// key, else reports the build unsigned (only the package's own sha256 was checked). Writes
+    /// over the running binary when writable, else into $MF_BIN_DIR (default /workspace/bin).
+    Update {
+        /// A specific mf-main version (usually the main commit id) instead of the newest.
+        #[arg(long)]
+        version: Option<String>,
+    },
     /// The audit log: every verdict, merge, tag, package and repo change, hash-chained.
     Audit {
         #[command(subcommand)]
@@ -1241,6 +1250,10 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Tag { cmd: TagCmd::List } => client()?.tag_list(&repo()?)?,
         Cmd::Tag { cmd: TagCmd::Create { name, rev, message } } => client()?.tag_create(&repo()?, name, rev.as_deref(), message.as_deref())?,
         Cmd::Commit { rev, since } => client()?.commit(&repo()?, rev, since.as_deref())?,
+        Cmd::Update { version } => {
+            let repo = cli.repo.clone().or_else(client::repo_from_origin).unwrap_or_else(|| "microforge".to_string());
+            client()?.update(&repo, version.as_deref())?
+        }
         Cmd::Package { cmd: PackageCmd::List { package } } => client()?.package_list(&repo()?, package.as_deref())?,
         Cmd::Package { cmd: PackageCmd::Show { package, version } } => client()?.package_show(&repo()?, package, version)?,
         Cmd::Package { cmd: PackageCmd::Upload { package, version, files } } => {

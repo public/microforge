@@ -5005,6 +5005,86 @@ fn a_merge_runs_main_s_own_jobs_and_keeps_what_passed() {
 }
 
 #[test]
+fn mf_update_replaces_the_client_with_the_newest_build_checked_against_its_sha256() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "microforge"]));
+    let dist = tmp.path().join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    let fake = dist.join("mf");
+    // An older version whose stored bytes are tampered with after upload: its sha256 no longer
+    // matches the package's record.
+    let bad = "a".repeat(40);
+    std::fs::write(&fake, b"tampered after upload\n").unwrap();
+    ok(&mf(&s, &owner, &["-R", "microforge", "package", "upload", "mf-main", &bad, fake.to_str().unwrap()]));
+    let bad_file = root.join("packages/microforge/mf-main").join(&bad).join("mf");
+    std::fs::write(&bad_file, b"not what was published\n").unwrap();
+    // The newest build, which mf update should choose by default.
+    let good = "b".repeat(40);
+    let fresh = b"#!/bin/sh\necho the newer mf\n";
+    std::fs::write(&fake, fresh).unwrap();
+    ok(&mf(&s, &owner, &["-R", "microforge", "package", "upload", "mf-main", &good, fake.to_str().unwrap()]));
+    let want = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(fresh));
+
+    let run = |bin: &Path, args: &[&str], bin_dir: Option<&Path>| -> Output {
+        let mut c = Command::new(bin);
+        c.args(args).env("MF_URL", &s.url).env("MF_TOKEN", &owner);
+        match bin_dir {
+            Some(d) => c.env("MF_BIN_DIR", d),
+            None => c.env_remove("MF_BIN_DIR"),
+        };
+        c.output().unwrap()
+    };
+    // A writable running binary is replaced in place; first a wrong sha256 leaves it alone.
+    let cur_dir = tmp.path().join("cur");
+    std::fs::create_dir_all(&cur_dir).unwrap();
+    let cur = cur_dir.join("mf");
+    std::fs::copy(MF, &cur).unwrap();
+    std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let before = std::fs::read(&cur).unwrap();
+    refused_says(&run(&cur, &["update", "--version", &bad], None), "sha256");
+    assert_eq!(std::fs::read(&cur).unwrap(), before, "a wrong sha256 leaves the old binary in place");
+    let said = ok(&run(&cur, &["update"], None));
+    assert!(said.contains(cur.to_str().unwrap()) && said.contains("unsigned"), "{said}");
+    assert_eq!(std::fs::read(&cur).unwrap(), fresh, "the newest mf-main mf replaces the running binary");
+    assert_eq!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(fresh)), want);
+
+    // A read-only directory holding a writable running binary falls back to $MF_BIN_DIR, saying
+    // how to PATH it; the running binary stays as it was.
+    let ro_dir = tmp.path().join("ro");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    let ro = ro_dir.join("mf");
+    std::fs::copy(MF, &ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let said = ok(&run(&ro, &["update"], Some(&bin_dir)));
+    let wrote = bin_dir.join("mf");
+    assert!(said.contains(wrote.to_str().unwrap()) && said.contains("PATH") && said.contains("unsigned"), "{said}");
+    assert_eq!(std::fs::read(&wrote).unwrap(), fresh);
+    assert_eq!(std::fs::read(&ro).unwrap(), before, "the running binary stays as it was");
+    assert_eq!(std::fs::metadata(&wrote).unwrap().permissions().mode() & 0o111, 0o111);
+
+    // A newer version with an mf.sig that doesn't verify against the pinned key is refused before
+    // anything is written: the old binary and the install dir are left alone.
+    let bad_sig = "c".repeat(40);
+    let fresh2 = b"#!/bin/sh\necho should not be installed\n";
+    std::fs::write(&fake, fresh2).unwrap();
+    let sig = dist.join("mf.sig");
+    std::fs::write(&sig, b"not a release signature").unwrap();
+    ok(&mf(&s, &owner, &["-R", "microforge", "package", "upload", "mf-main", &bad_sig, fake.to_str().unwrap()]));
+    ok(&mf(&s, &owner, &["-R", "microforge", "package", "upload", "mf-main", &bad_sig, sig.to_str().unwrap()]));
+    let bin_dir2 = tmp.path().join("bin2");
+    refused_says(&run(&ro, &["update", "--version", &bad_sig], Some(&bin_dir2)), "release signature");
+    assert!(!bin_dir2.join("mf").exists(), "a bad signature writes nothing");
+    assert_eq!(std::fs::read(&ro).unwrap(), before);
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
 fn packages_and_commits_for_installations() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

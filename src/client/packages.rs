@@ -168,4 +168,110 @@ impl Client {
         });
         Ok(())
     }
+
+    /// Replace this mf with the newest `mf-main` build (or --version's). The file is checked
+    /// against the package's sha256, and its mf.sig against the pinned release key when the
+    /// version carries one; a version without mf.sig is reported unsigned (only the package's own
+    /// sha256 is checked). Writes over the running binary when a temp beside it can be made and
+    /// persisted, else into $MF_BIN_DIR (default /workspace/bin). Uses only package GETs an old
+    /// client's token already has.
+    pub fn update(&self, repo: &str, version: Option<&str>) -> Result<()> {
+        let info = match version {
+            Some(v) => self.get(&format!("/api/repos/{}/packages/mf-main/{}", enc(repo), enc(v)))?,
+            None => {
+                let versions = self.get(&format!("/api/repos/{}/packages/mf-main", enc(repo)))?;
+                let mut versions = versions.as_array().cloned().unwrap_or_default();
+                // The API lists newest first (by package id); sort anyway so a reorder can't pick old.
+                versions.sort_by_key(|v| std::cmp::Reverse(v["id"].as_u64().unwrap_or(0)));
+                versions.into_iter().next().with_context(|| format!("{repo} has no mf-main package to update from"))?
+            }
+        };
+        let ver = info["version"].as_str().context("the package has no version")?.to_string();
+        let files = info["files"].as_array().cloned().unwrap_or_default();
+        let file = files.iter().find(|f| f["name"] == "mf").with_context(|| format!("mf-main {ver} has no mf file"))?;
+        let want = file["sha256"].as_str().context("the mf file has no sha256")?.to_string();
+        let sig_file = files.iter().find(|f| f["name"] == "mf.sig").cloned();
+        let cur = std::env::current_exe().context("finding the running mf")?;
+        let fallback_dir = std::env::var_os("MF_BIN_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/workspace/bin"));
+        // Try a temp beside the running binary when the file itself is writable; any failure there
+        // (a root-owned directory, a read-only mount) falls back to $MF_BIN_DIR.
+        let mut dest = cur.clone();
+        let mut replaced = false;
+        let mut tmp = None;
+        if std::fs::metadata(&cur).map(|m| !m.permissions().readonly()).unwrap_or(false)
+            && let Some(dir) = cur.parent()
+        {
+            tmp = tempfile::NamedTempFile::new_in(dir).ok();
+            replaced = tmp.is_some();
+        }
+        if !replaced {
+            std::fs::create_dir_all(&fallback_dir).with_context(|| format!("creating {}", fallback_dir.display()))?;
+            dest = fallback_dir.join("mf");
+        }
+        let file_dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")).to_path_buf();
+        let mut tmp = match tmp {
+            Some(t) => t,
+            None => tempfile::NamedTempFile::new_in(&file_dir).with_context(|| format!("writing beside {}", dest.display()))?,
+        };
+        let url = format!("{}/api/repos/{}/packages/mf-main/{}/mf", self.url.trim_end_matches('/'), enc(repo), enc(&ver));
+        let res = agent(&self.url).get(&url).set_auth(self.token.as_deref()).timeout(Duration::from_secs(3600)).call();
+        let mut body = match res {
+            Ok(r) => r.into_reader(),
+            Err(ureq::Error::Status(status, r)) => return Err(ApiError { status, body: r.into_json().unwrap_or(Value::Null) }.into()),
+            Err(e) => return Err(e).with_context(|| format!("talking to {}", self.url)),
+        };
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = std::io::Read::read(&mut body, &mut buf)?;
+            if n == 0 { break; }
+            hash.update(&buf[..n]);
+            std::io::Write::write_all(&mut tmp, &buf[..n])?;
+        }
+        let got = hex::encode(hash.finalize());
+        if got != want {
+            bail!("mf-main {ver} mf: sha256 {got}, the package says {want}");
+        }
+        let signed = if let Some(sig) = sig_file {
+            let sig_url = format!("{}/api/repos/{}/packages/mf-main/{}/mf.sig", self.url.trim_end_matches('/'), enc(repo), enc(&ver));
+            let sig_text = match agent(&self.url).get(&sig_url).set_auth(self.token.as_deref()).timeout(Duration::from_secs(60)).call() {
+                Ok(r) => r.into_string()?,
+                Err(ureq::Error::Status(status, r)) => return Err(ApiError { status, body: r.into_json().unwrap_or(Value::Null) }.into()),
+                Err(e) => return Err(e).with_context(|| format!("talking to {}", self.url)),
+            };
+            let pinned = crate::release::parse_public_key(crate::release::PINNED_RELEASE_PUB).context("the pinned release key")?;
+            let bytes = std::fs::read(tmp.path())?;
+            crate::release::verify(&pinned, "mf", &bytes, &sig_text).with_context(|| format!("mf-main {ver} mf.sig ({} bytes)", sig["size"]))?;
+            true
+        } else {
+            false
+        };
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))?;
+        if let Err(e) = tmp.persist(&dest) {
+            if !replaced {
+                return Err(e.error).with_context(|| format!("writing {}", dest.display()));
+            }
+            // The temp was made beside the running binary but replacing it failed: fall back.
+            std::fs::create_dir_all(&fallback_dir).with_context(|| format!("creating {}", fallback_dir.display()))?;
+            dest = fallback_dir.join("mf");
+            e.file.persist(&dest).map_err(|e| e.error).with_context(|| format!("writing {}", dest.display()))?;
+            replaced = false;
+        }
+        let path = dest.display().to_string();
+        let file_dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")).to_path_buf();
+        let out = json!({ "path": path, "version": ver, "sha256": got, "signed": signed, "replaced": replaced });
+        self.print(&out, |v| {
+            let path = v["path"].as_str().unwrap_or("?");
+            let trust = if signed { "signed".to_string() } else { "unsigned: no mf.sig; only the package's sha256 was checked".to_string() };
+            if replaced {
+                format!("updated {path} to mf-main {} ({}, {trust})", v["version"].as_str().unwrap_or("?"), v["sha256"].as_str().unwrap_or("?"))
+            } else {
+                format!("wrote {path} (mf-main {}, {}, {trust})\nput it first on PATH: export PATH={}:$PATH", v["version"].as_str().unwrap_or("?"), v["sha256"].as_str().unwrap_or("?"), file_dir.display())
+            }
+        });
+        Ok(())
+    }
+
 }

@@ -84,7 +84,16 @@ mf commit 1a2b3c4d                    # full id, on main?, commits behind main's
 mf commit 1a2b3c4d --since 0f9e8d7c   # ...and does it descend from that commit?
 mf package list builds                # versions, newest first
 mf package download builds <version> <file> -o here   # checked against its sha256
+mf update [--version <sha>]           # replace this mf with the newest mf-main build (or that version)
 ```
+
+`mf update` checks the downloaded `mf` against the sha256 the package states. When the version
+also carries `mf.sig`, it verifies that against the release key pinned in this binary
+(`deploy/release-signing.pub`, the same key `deploy/verify-release.sh` uses) and refuses a bad
+signature; a version with no `mf.sig` is reported unsigned, so only the package's own sha256 was
+checked. It writes over the running binary when a temp file beside it can be made and persisted
+(else into `$MF_BIN_DIR`, default `/workspace/bin`), prints the path, and for a fallback says to
+put it first on `PATH`.
 
 Any token publishes, e.g. a signed build of a commit on main:
 
