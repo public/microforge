@@ -211,7 +211,11 @@ token owns, checking merge state only for those; `--all` serves the whole-repo b
 stale-while-revalidate copy (rebuilt in the background), while `/api/queue?known=1` is accepted as
 that copy's cached form; the queue page reads only the merge queue's own view (mf-cv9).
 Up to four candidates per repo run CI at once, so a branch doesn't wait for
-the one ahead to merge and then run again. A batch's size is per repo and adaptive (mf-dd7): starting
+the one ahead to merge and then run again. With `batch_linger_s` set, a new batch's first run waits
+that long after its newest branch joined (mf-49m); if a `--when-green` branch's own CI is running
+and due within min(10 min, a quarter of the repo's typical branch run), the linger stretches until
+its expected finish plus 60 s, once per branch head (mf-wbi.5), and `mf queue` and the page say
+`waiting up to N min for <branch>, whose CI is due`. A batch's size is per repo and adaptive (mf-dd7): starting
 from the repo's recent batch pass rate, a passing batch grows the next by half (up to 32) and a
 failing one halves it (down to 2), while the batch a failure is searched in keeps its size; the
 queue page says "batch of N". When the front candidate passes, its branch moves to it and main fast-forwards; the

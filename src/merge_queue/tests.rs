@@ -1373,6 +1373,86 @@
         assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != "refs/heads/agent/wg-fail"), "the failed head was not queued");
     }
 
+    fn ago(secs: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    #[test]
+    fn a_batch_stretches_its_linger_for_a_due_when_green_branch_once() {
+        // mf-wbi.5: a when-green branch whose own CI is running and due within a quarter of the
+        // repo's typical branch run stretches the new batch's linger until its due time plus 60s;
+        // the same branch head is never stretched twice, and queue text says why.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "batch_linger_s = 180\n");
+        {
+            let c = db(&f.forge).unwrap();
+            for i in 0..3 {
+                crate::store::run_time_add(&c, "r", crate::store::RUN_BRANCH, 20, 1200, 100 + i).unwrap();
+            }
+        }
+        f.commit("agent/batch", Some("main"), "batch");
+        f.queue("agent/batch");
+        let due_sha = f.commit("agent/due", Some("main"), "due");
+        // Typical branch run 1200s, started 1000s ago: due in 200s, within min(600, 300)s.
+        f.note_on(&due_sha, "refs/heads/agent/due", "running", 21, &ago(1000));
+        let (added, pending) = add_when_green(&f.forge, &f.owner, "r", &["agent/due".to_string()]).unwrap();
+        assert!(added.is_empty() && pending.len() == 1, "the branch has a when-green request: {added:?} {pending:?}");
+        step(&f.forge).unwrap();
+        let b = f.entry("agent/batch");
+        assert_eq!(f.spooled(b.sha.as_deref().unwrap()), 0, "the batch waits for the due branch: {}", b.why);
+        assert!(b.why.starts_with("the batch of 1: waiting up to ") && b.why.ends_with("for agent/due, whose CI is due"), "{}", b.why);
+        let text = crate::client::queue::queue_by_issue(&f.forge.queue(Some("r")).unwrap());
+        assert!(text.contains("waiting up to") && text.contains("for agent/due, whose CI is due"), "mf queue says why: {text}");
+        // Not stretched twice for the same branch: even if its note's start would now stretch
+        // later, the remembered deadline stays the first one.
+        let c = db(&f.forge).unwrap();
+        let until1: i64 = c
+            .query_row("SELECT until FROM linger_stretched WHERE repo = 'r' AND git_ref = 'refs/heads/agent/due' AND sha = ?1", [&due_sha], |r| r.get(0))
+            .unwrap();
+        f.note_on(&due_sha, "refs/heads/agent/due", "running", 22, &ago(900));
+        step(&f.forge).unwrap();
+        let until2: i64 = c
+            .query_row("SELECT until FROM linger_stretched WHERE repo = 'r' AND git_ref = 'refs/heads/agent/due' AND sha = ?1", [&due_sha], |r| r.get(0))
+            .unwrap();
+        assert_eq!(until2, until1, "the same branch head is not stretched twice");
+        let b = f.entry("agent/batch");
+        assert!(b.why.contains("waiting up to") && f.spooled(b.sha.as_deref().unwrap()) == 0, "still the first stretch: {}", b.why);
+        // Once that one stretch is over, the same head is never stretched again: expire both the
+        // stretch and the normal linger, and the batch starts its run.
+        c.execute("UPDATE linger_stretched SET until = ?1 WHERE repo = 'r' AND git_ref = 'refs/heads/agent/due' AND sha = ?2", rusqlite::params![chrono::Utc::now().timestamp() - 10, &due_sha]).unwrap();
+        c.execute("UPDATE merge_queue SET added = '2000-01-01T00:00:00Z' WHERE repo = 'r' AND git_ref = 'refs/heads/agent/batch'", []).unwrap();
+        step(&f.forge).unwrap();
+        let b = f.entry("agent/batch");
+        assert_eq!(f.spooled(b.sha.as_deref().unwrap()), 1, "no second stretch for the same branch: {}", b.why);
+        assert!(!b.why.contains("waiting up to"), "{}", b.why);
+    }
+
+    #[test]
+    fn a_batch_does_not_wait_for_a_branch_past_its_typical_time() {
+        // mf-wbi.5: a running when-green branch past its typical time is not a reason to wait.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "batch_linger_s = 180\n");
+        {
+            let c = db(&f.forge).unwrap();
+            for i in 0..3 {
+                crate::store::run_time_add(&c, "r", crate::store::RUN_BRANCH, 20, 1200, 100 + i).unwrap();
+            }
+        }
+        f.commit("agent/batch", Some("main"), "batch");
+        f.queue("agent/batch");
+        let late_sha = f.commit("agent/late", Some("main"), "late");
+        // Started 2000s ago with a 1200s typical run: already past its typical time.
+        f.note_on(&late_sha, "refs/heads/agent/late", "running", 23, &ago(2000));
+        add_when_green(&f.forge, &f.owner, "r", &["agent/late".to_string()]).unwrap();
+        let c = db(&f.forge).unwrap();
+        c.execute("UPDATE merge_queue SET added = '2000-01-01T00:00:00Z' WHERE repo = 'r' AND git_ref = 'refs/heads/agent/batch'", []).unwrap();
+        step(&f.forge).unwrap();
+        let b = f.entry("agent/batch");
+        assert_eq!(f.spooled(b.sha.as_deref().unwrap()), 1, "it does not wait for a late run: {}", b.why);
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM linger_stretched", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "nothing was stretched");
+    }
+
     #[test]
     fn an_approve_in_a_reviewer_repo_queues_a_running_head_when_ci_passes() {
         // mf-wbi.4: in a repo with reviewers, an approve also records a --when-green request for

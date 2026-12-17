@@ -56,7 +56,8 @@ pub struct RepoConfig {
     pub red_main_watcher_actions: Option<String>,
     /// How long the merge queue waits, before a batch's run starts, for more branches to join it
     /// (mf-49m, Alex 2026-12-13): one run for what arrives together instead of a run started and
-    /// then overtaken. 0 (the default) starts at once; --first never waits.
+    /// then overtaken. Stretched for a due `--when-green` branch when set (mf-wbi.5). 0 (the
+    /// default) starts at once; --first never waits.
     #[serde(default)]
     pub batch_linger_s: u64,
     /// How long, after a batch's run fails, the merge queue waits for one of its branches' authors

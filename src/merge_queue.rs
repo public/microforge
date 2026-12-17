@@ -145,6 +145,14 @@ fn db_root(root: &Root) -> Result<rusqlite::Connection> {
             on_behalf_of TEXT, at TEXT NOT NULL, PRIMARY KEY (repo, git_ref)
         )",
     )?;
+    // A when-green branch whose due CI stretched a batch's linger (mf-wbi.5): one stretch per
+    // branch head, remembered across restarts, never extended a second time.
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS linger_stretched (
+            repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, until INTEGER NOT NULL,
+            at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref, sha)
+        )",
+    )?;
     // The file an older mf kept, once.
     let old = root.dir.join("merge-queue.json");
     if old.exists() {
@@ -885,11 +893,11 @@ fn set_ref(refs: &dyn Refs, name: &str, sha: Option<&str>) {
 /// place 1 too, while place 8 was testing).
 pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes: &std::collections::HashMap<String, CiNote>, size: usize) -> Value {
     // A candidate is an entry step 4 rebuilt (`rebased`); one still holding its head waits on.
-    let mut cands: Vec<(&str, usize, &str, Option<&CiNote>)> = vec![];
+    let mut cands: Vec<(&str, usize, &str, Option<&CiNote>, &str)> = vec![];
     let mut next = vec![];
     for (_, full, place, e) in entries {
         match e.sha.as_deref().filter(|_| e.state == "rebased") {
-            Some(cand) => cands.push((full, *place, cand, notes.get(cand).filter(|n| n.sha == cand))),
+            Some(cand) => cands.push((full, *place, cand, notes.get(cand).filter(|n| n.sha == cand), &e.why)),
             None => next.push(json!({ "place": place, "ref": full })),
         }
     }
@@ -905,7 +913,7 @@ pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes
         None => cands.len().checked_sub(1),
     };
     let mut branches = vec![];
-    for (k, (full, place, cand, note)) in cands.iter().enumerate() {
+    for (k, (full, place, cand, note, why)) in cands.iter().enumerate() {
         let jobs: Vec<Value> = note.map(|n| n.jobs.iter().map(|j| job_json(repo, n, j)).collect()).unwrap_or_default();
         let state = match st(k) {
             Some("pass") => "passed",
@@ -923,6 +931,7 @@ pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes
             "run": note.map(|n| n.run),
             "state": state,
             "jobs": jobs,
+            "why": why,
         }));
     }
     let testing = run.map(|k| {
@@ -1748,16 +1757,103 @@ fn tell_batch_failure(
     Ok(claiming)
 }
 
+/// How long a batch's test waits: the linger alone, or stretched to a when-green branch's due CI
+/// plus 60 s (mf-wbi.5).
+#[derive(Debug, Clone)]
+struct Linger {
+    remaining_s: u64,
+    due: Option<String>,
+}
+
 /// The linger (mf-49m): a batch's first run waits batch_linger_s after its newest branch joined,
-/// so branches queued together share one run. --first skips it.
-fn batch_linger(repo: &Path, q: &[Entry], stack: &[usize], fail: Option<usize>) -> Option<u64> {
+/// so branches queued together share one run. --first skips it. A queued branch whose own CI is
+/// running and due within min(10 min, a quarter of the repo's typical branch run) stretches it
+/// until that CI's expected finish plus 60 s (mf-wbi.5), once per branch head, never past its
+/// typical time.
+#[allow(clippy::too_many_arguments)]
+fn batch_linger(
+    forge: &Forge,
+    name: &str,
+    repo: &Path,
+    refs: &dyn Refs,
+    ci: &dyn CiResults,
+    q: &[Entry],
+    stack: &[usize],
+    fail: Option<usize>,
+    st: &[Option<String>],
+) -> Result<Option<Linger>> {
     let linger = crate::repoconf::RepoConfig::load(repo).map(|c| c.batch_linger_s).unwrap_or(0);
-    (linger > 0 && fail.is_none() && !stack.iter().any(|&i| q[i].first))
-        .then(|| stack.iter().filter_map(|&i| chrono::DateTime::parse_from_rfc3339(&q[i].added).ok()).max())
-        .flatten()
-        .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
-        .filter(|&age| age < linger)
-        .map(|age| linger - age)
+    if linger == 0 || stack.is_empty() || fail.is_some() || stack.iter().any(|&i| q[i].first) {
+        return Ok(None);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let newest = stack.iter().filter_map(|&i| chrono::DateTime::parse_from_rfc3339(&q[i].added).ok()).max();
+    let normal_until = newest.map(|t| t.with_timezone(&chrono::Utc).timestamp() + linger as i64);
+    let mut due: Option<(i64, String)> = None;
+    // Only before the batch's run starts: an in-flight candidate has nothing left to linger for.
+    if st.iter().all(Option::is_none) {
+        let c = db(forge)?;
+        let typical = crate::store::run_time_typical(&c)?.get(&(name.to_string(), crate::store::RUN_BRANCH)).copied();
+        if let Some((_wait, typical_run)) = typical {
+            let window = (typical_run / 4).min(600);
+            for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == name) {
+                if refs.resolve(&w.git_ref)? != Some(w.sha.clone()) {
+                    continue;
+                }
+                let Some(note) = ci.result(&w.sha)? else { continue };
+                if note.sha != w.sha || note.git_ref != w.git_ref || note.status != "running" {
+                    continue;
+                }
+                let existing: Option<i64> = c
+                    .query_row(
+                        "SELECT until FROM linger_stretched WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3",
+                        rusqlite::params![name, &w.git_ref, &w.sha],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let until = match existing {
+                    Some(until) => {
+                        // Its one stretch already ran (or is still the same one).
+                        if until <= now {
+                            continue;
+                        }
+                        until
+                    }
+                    None => {
+                        let Ok(started) = chrono::DateTime::parse_from_rfc3339(&note.started) else { continue };
+                        let finish = started.timestamp() + typical_run as i64;
+                        let left = finish - now;
+                        // Never for a run already past its typical time, nor one too far away.
+                        if left <= 0 || left as u64 > window {
+                            continue;
+                        }
+                        let until = finish + 60;
+                        // The ordinary linger may already cover it; then nothing is stretched.
+                        if normal_until.is_some_and(|n| n >= until) {
+                            continue;
+                        }
+                        c.execute(
+                            "INSERT OR IGNORE INTO linger_stretched (repo, git_ref, sha, until, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                            rusqlite::params![name, &w.git_ref, &w.sha, until, now],
+                        )?;
+                        c.execute("DELETE FROM linger_stretched WHERE until < ?1", [now - 30 * 86400])?;
+                        until
+                    }
+                };
+                if until > now && due.as_ref().is_none_or(|(best, _)| until > *best) {
+                    due = Some((until, w.git_ref.trim_start_matches("refs/heads/").to_string()));
+                }
+            }
+        }
+    }
+    let normal_left = normal_until.filter(|u| *u > now).map(|u| (u - now) as u64);
+    if let Some((until, branch)) = due.filter(|(until, _)| *until > now) {
+        let remaining_s = (until - now) as u64;
+        if normal_left.is_none_or(|n| remaining_s > n) {
+            return Ok(Some(Linger { remaining_s, due: Some(branch) }));
+        }
+    }
+    Ok(normal_left.map(|remaining_s| Linger { remaining_s, due: None }))
 }
 
 /// The reason text for one queued branch in its batch, and whether its candidate must be spooled.
@@ -1772,7 +1868,7 @@ fn entry_reason(
     i: usize,
     run: Option<usize>,
     claiming: Option<u64>,
-    lingering: Option<u64>,
+    lingering: Option<&Linger>,
     old: &str,
 ) -> (String, bool) {
     let bisecting = fail.is_some();
@@ -1783,7 +1879,14 @@ fn entry_reason(
         Some("fail") | Some("error") => (format!("the batch of {n} failed; finding which branch broke it"), false),
         Some(_) if bisecting => (format!("retesting the first {} of {n} to find which branch broke the batch", k + 1), false),
         Some(_) => (format!("testing the batch of {n}"), false),
-        None if Some(k) == run && !bisecting && lingering.is_some() => (format!("the batch of {n}: its test starts in {}s, once more branches have had a moment to join it", lingering.unwrap_or(0)), false),
+        None if Some(k) == run && !bisecting && lingering.is_some() => {
+            let l = lingering.unwrap();
+            let why = match l.due.as_deref() {
+                Some(branch) => format!("the batch of {n}: waiting up to {} min for {branch}, whose CI is due", l.remaining_s.div_ceil(60).max(1)),
+                None => format!("the batch of {n}: its test starts in {}s, once more branches have had a moment to join it", l.remaining_s),
+            };
+            (why, false)
+        }
         // Once: it has no CI note until a worker starts it, and the queue steps every few seconds
         // (2026-12-06: 459 copies of two candidates piled up, and every page that lists the spool
         // took a minute).
@@ -1807,7 +1910,7 @@ fn set_batch_wordings(
     retesting: Option<usize>,
     run: Option<usize>,
     claiming: Option<u64>,
-    lingering: Option<u64>,
+    lingering: Option<&Linger>,
 ) -> Result<()> {
     let n = stack.len();
     for (k, &i) in stack.iter().enumerate() {
@@ -1874,8 +1977,8 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
     let run = choose_run(lo, fail, stack.len());
     let claiming = tell_batch_failure(forge, name, seams, &repo, q, &stack, lo, fail)?;
     let run = if claiming.is_some() { None } else { run };
-    let lingering = batch_linger(&repo, q, &stack, fail);
-    set_batch_wordings(forge, &stack, q, &st, lo, fail, retesting, run, claiming, lingering)?;
+    let lingering = batch_linger(forge, name, &repo, seams.refs, seams.ci, q, &stack, fail, &st)?;
+    set_batch_wordings(forge, &stack, q, &st, lo, fail, retesting, run, claiming, lingering.as_ref())?;
     finish_batch(forge, name, seams.ci, q, idx, &mut batch)?;
     Ok(())
 }

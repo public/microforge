@@ -369,6 +369,8 @@ const batchLine = bl => {
       + (now ? 'now testing ' + span(now) + runOf(bl.testing) + ', to find which branch broke it.' : 'finding which branch broke it.');
   }
   if (bl.suspect) return short(bl.suspect.ref) + ' broke the batch: it is dropped, and the others are retested without it.';
+  const due = bl.batch.map(e => e.why || '').find(w => w.includes('waiting up to'));
+  if (due) return 'Batch of ' + size + ': ' + due.slice(due.indexOf(': ') + 2);
   return 'Batch of ' + size + ': testing these ' + n + ' branches together' + runOf(bl.testing) + '. If it passes, all ' + n + ' merge.';
 };
 // The drain line fills in after the queue is drawn (mf-jvr): the merge queue view answers in 0.04 s,
@@ -987,6 +989,7 @@ mod tests {
         assert!(page.contains("batchLine(block)"), "the batch's one line: what is tested, and a failed batch's search");
         assert!(page.contains("bl.batch_size") && page.contains("'Batch of ' + size"), "the line shows the repo's adaptive batch size (mf-dd7)");
         assert!(page.contains("block.next"), "the branches waiting for the next batch");
+        assert!(page.contains("waiting up to"), "the batch line says when it lingers for a due branch (mf-wbi.5)");
         assert!(page.contains("state(e.state)") && page.contains("stateWord"), "each branch's own state, short and with a shape");
         assert!(!page.contains("'s candidate") && !page.contains("Bisecting") && !page.contains("'candidate'"), "words about the batch, not commits or candidates");
         assert!(page.contains("?sha="), "its run linked");
