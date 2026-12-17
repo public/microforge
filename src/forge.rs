@@ -2555,16 +2555,19 @@ impl Forge {
     }
 
     /// A run's log: one job's (`job` = `<workflow>/<job>`), or every log the
-    /// run wrote, each under a header.
-    pub fn run_log(&self, repo_name: &str, run: u64, job: Option<&str>) -> Result<String> {
+    /// run wrote, each under a header. Streamed file by file (mf-ni4), so a request never holds a
+    /// whole log in memory.
+    pub fn run_log_stream(&self, repo_name: &str, run: u64, job: Option<&str>) -> Result<(LogStream, u64)> {
         self.repo(repo_name)?;
         let dir = self.root.logs_dir().join(repo_name);
         if let Some(j) = job {
             if !j.chars().all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c)) {
                 return Err(Error::BadRequest("invalid job name".into()));
             }
-            return std::fs::read_to_string(crate::ci::log_file(&dir, run, Some(j)))
-                .map_err(|_| Error::NotFound(format!("no log for job {j} of run {run}")));
+            let p = crate::ci::log_file(&dir, run, Some(j));
+            let (s, len) = LogStream::new(vec![(Vec::new(), p)], false)
+                .map_err(|_| Error::NotFound(format!("no log for job {j} of run {run}")))?;
+            return Ok((s, len));
         }
         let prefix = format!("{run}-");
         let mut parts: Vec<(String, PathBuf)> = log_dir_entries(&dir, "logs")
@@ -2576,20 +2579,128 @@ impl Forge {
             })
             .collect();
         parts.sort();
-        let combined = crate::ci::log_file(&dir, run, None);
-        let mut out = match std::fs::read_to_string(&combined) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(Error::Internal(anyhow::Error::new(e).context(format!("reading {}", combined.display())))),
-        };
-        for (job, path) in parts {
-            out.push_str(&format!("===== {job}\n"));
-            out.push_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?);
-        }
-        if out.is_empty() {
+        let had_jobs = !parts.is_empty();
+        let mut chunks = vec![(Vec::new(), crate::ci::log_file(&dir, run, None))];
+        chunks.extend(parts.into_iter().map(|(job, path)| (format!("===== {job}\n").into_bytes(), path)));
+        let (s, len) = LogStream::new(chunks, true)?;
+        if len == 0 && !had_jobs {
             return Err(Error::NotFound(format!("no log for run {run}")));
         }
-        Ok(out)
+        Ok((s, len))
+    }
+}
+
+/// A run's log files read in order from disk as the HTTP response is written: headers and files
+/// one after another, each file bounded by its own length when opened (mf-ni4). A file that
+/// grows (a live log) is cut at its opened size; one that shrinks says so and is padded to it,
+/// so the stream always writes exactly the Content-Length it returned.
+pub struct LogStream {
+    chunks: Vec<LogChunk>,
+    at: usize,
+    head_at: usize,
+    left: u64,
+}
+
+struct FileChunk {
+    f: std::fs::File,
+    left: u64,
+}
+
+enum LogChunk {
+    Header(Vec<u8>),
+    File(FileChunk),
+    Fill { note: Vec<u8>, at: usize, left: u64 },
+}
+
+impl LogStream {
+    fn new(parts: Vec<(Vec<u8>, PathBuf)>, ignore_errors: bool) -> std::io::Result<(Self, u64)> {
+        let mut chunks = Vec::new();
+        let mut len = 0u64;
+        for (head, path) in parts {
+            let f = match std::fs::File::open(&path) {
+                Ok(f) => f,
+                Err(_) if ignore_errors => continue,
+                Err(e) => return Err(e),
+            };
+            let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if !head.is_empty() {
+                len += head.len() as u64;
+                chunks.push(LogChunk::Header(head));
+            }
+            len += size;
+            chunks.push(LogChunk::File(FileChunk { f, left: size }));
+        }
+        Ok((LogStream { chunks, at: 0, head_at: 0, left: len }, len))
+    }
+}
+
+impl std::io::Read for LogStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.left == 0 {
+            return Ok(0);
+        }
+        loop {
+            let Some(chunk) = self.chunks.get_mut(self.at) else { return Ok(0) };
+            match chunk {
+                LogChunk::Header(bytes) => {
+                    if self.head_at < bytes.len() {
+                        let n = buf.len().min(bytes.len() - self.head_at).min(self.left as usize);
+                        if n == 0 {
+                            return Ok(0);
+                        }
+                        buf[..n].copy_from_slice(&bytes[self.head_at..self.head_at + n]);
+                        self.head_at += n;
+                        self.left -= n as u64;
+                        return Ok(n);
+                    }
+                }
+                LogChunk::File(file) => {
+                    if file.left > 0 {
+                        let want = buf.len().min(self.left as usize).min(file.left as usize);
+                        if want == 0 {
+                            return Ok(0);
+                        }
+                        let n = std::io::Read::read(&mut file.f, &mut buf[..want])?;
+                        if n > 0 {
+                            file.left -= n as u64;
+                            self.left -= n as u64;
+                            return Ok(n);
+                        }
+                        // The file shrank (or was replaced) after its size was taken: say so
+                        // inside the bytes already promised, then pad the rest of its budget.
+                        let missing = file.left;
+                        let note = format!(
+                            "[mf: log file is {missing} bytes shorter than when the stream opened (shrank while streaming)]\n"
+                        )
+                        .into_bytes();
+                        *chunk = LogChunk::Fill { note, at: 0, left: missing };
+                        continue;
+                    }
+                }
+                LogChunk::Fill { note, at, left } => {
+                    if *left > 0 {
+                        let want = buf.len().min(self.left as usize).min(*left as usize);
+                        if want == 0 {
+                            return Ok(0);
+                        }
+                        if *at < note.len() {
+                            let n = want.min(note.len() - *at);
+                            buf[..n].copy_from_slice(&note[*at..*at + n]);
+                            *at += n;
+                            *left -= n as u64;
+                            self.left -= n as u64;
+                            return Ok(n);
+                        }
+                        buf[..want].fill(b'\n');
+                        *left -= want as u64;
+                        self.left -= want as u64;
+                        return Ok(want);
+                    }
+                }
+            }
+            self.at += 1;
+            self.head_at = 0;
+        }
     }
 }
 
@@ -3466,6 +3577,61 @@ mod tests {
         f.commit_file("main", None, ".mf/config.toml", "not = [valid");
         assert!(crate::repoconf::RepoConfig::load(&f.bare).is_err());
         assert!(f.forge.queue(Some("r")).is_ok(), "the queue view still answers with the defaults");
+    }
+
+    #[test]
+    fn a_runs_log_streams_file_by_file_with_its_headers() {
+        // mf-ni4: run logs are streamed as files are read, not loaded whole per request.
+        let f = crate::testfx::fx();
+        let dir = f.forge.root.logs_dir().join("r");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(crate::ci::log_file(&dir, 9, Some("ci/test")), "test out\n").unwrap();
+        std::fs::write(crate::ci::log_file(&dir, 9, Some("build/job")), "build out\n").unwrap();
+        std::fs::write(crate::ci::log_file(&dir, 9, None), "run notice\n").unwrap();
+        use std::io::Read as _;
+        let (mut s, len) = f.forge.run_log_stream("r", 9, None).unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).unwrap();
+        let want = "run notice\n===== build/job\nbuild out\n===== ci/test\ntest out\n";
+        assert_eq!((got.as_str(), len), (want, want.len() as u64));
+        let (mut one, len) = f.forge.run_log_stream("r", 9, Some("ci/test")).unwrap();
+        let mut got = String::new();
+        one.read_to_string(&mut got).unwrap();
+        assert_eq!((got.as_str(), len), ("test out\n", 9), "one job's log has no header");
+        assert!(f.forge.run_log_stream("r", 9, Some("ci/none")).is_err());
+        assert!(f.forge.run_log_stream("r", 10, None).is_err());
+    }
+
+    #[test]
+    fn a_run_log_that_grows_is_cut_at_its_opened_size_and_a_shrinking_one_is_padded_and_says_so() {
+        // mf-ni4 review: each file keeps its own opened size, so a live log growing after open
+        // can't eat the later jobs' bytes, and a shrunk log still writes its promised length.
+        let f = crate::testfx::fx();
+        let dir = f.forge.root.logs_dir().join("r");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = crate::ci::log_file(&dir, 28, Some("build/job"));
+        let second = crate::ci::log_file(&dir, 28, Some("ci/test"));
+        std::fs::write(&first, "build out\n").unwrap();
+        std::fs::write(&second, "test out\n").unwrap();
+        use std::io::{Read as _, Write as _};
+        let (mut s, len) = f.forge.run_log_stream("r", 28, None).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&first).unwrap().write_all(b"MORE\n").unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).unwrap();
+        let want = "===== build/job\nbuild out\n===== ci/test\ntest out\n";
+        assert_eq!((got.as_str(), len), (want, want.len() as u64), "growth doesn't take the next job's bytes");
+
+        let third = crate::ci::log_file(&dir, 29, Some("build/job"));
+        let fourth = crate::ci::log_file(&dir, 29, Some("ci/test"));
+        std::fs::write(&third, format!("old log\n{}", "x".repeat(1024))).unwrap();
+        std::fs::write(&fourth, "test out\n").unwrap();
+        let (mut s, len) = f.forge.run_log_stream("r", 29, None).unwrap();
+        std::fs::write(&third, "x\n").unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).unwrap();
+        assert_eq!(got.len() as u64, len, "the short file is padded to the promised length");
+        assert!(got.contains("shrank while streaming"), "{got}");
+        assert!(got.ends_with("===== ci/test\ntest out\n"), "later files still follow: {got}");
     }
 
 }

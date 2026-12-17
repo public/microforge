@@ -869,7 +869,8 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         }
         (Get, ["api", "repos", r, "ci", "log", run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
-            text_resp(200, forge.run_log(r, run, query_param(query, "job").as_deref())?)
+            let (body, len) = forge.run_log_stream(r, run, query_param(query, "job").as_deref())?;
+            Response::new(200, vec![header("Content-Type", "text/plain; charset=utf-8")], Box::new(body), Some(len))
         }
         (Get, ["api", "repos", r, "diff"]) => json_resp(200, &forge.diff(r, &need(body, query, "ref")?)?),
         (Get, ["ui", "review", ..]) => html_resp(crate::web::review_page()),

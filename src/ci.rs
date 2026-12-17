@@ -1577,21 +1577,31 @@ pub fn unpack_out(tarball: &Path, staging: &Path, dest: &Path) -> Result<OutKept
 pub const SUMMARY_MAX: usize = 64 << 10;
 
 /// A job's own summary, if it left one: cut to SUMMARY_MAX (with a note saying so) in place,
-/// and its one-line form for `mf status` and the queue.
+/// and its one-line form for `mf status` and the queue. Only SUMMARY_MAX + 1 bytes are read
+/// (mf-ni4): a giant summary is never loaded into the server whole.
 pub fn job_summary(log_path: &Path) -> Option<String> {
     let p = out_dir(log_path).join("summary.md");
-    let text = match std::fs::read(&p) {
-        Ok(text) => text,
+    let mut f = match std::fs::File::open(&p) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             eprintln!("mf ci: reading {}: {e}", p.display());
             return None;
         }
     };
-    let mut text = String::from_utf8_lossy(&text).into_owned();
-    if text.len() > SUMMARY_MAX {
-        let mut cut = SUMMARY_MAX;
-        while !text.is_char_boundary(cut) {
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read as _;
+        if let Err(e) = std::io::Read::by_ref(&mut f).take(SUMMARY_MAX as u64 + 1).read_to_end(&mut bytes) {
+            eprintln!("mf ci: reading {}: {e}", p.display());
+            return None;
+        }
+    }
+    let over = bytes.len() > SUMMARY_MAX;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if over {
+        let mut cut = SUMMARY_MAX.min(text.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
             cut -= 1;
         }
         text.truncate(cut);
@@ -1652,37 +1662,43 @@ pub fn one_line(md: &str) -> Option<String> {
 /// out); one that never started was skipped. The markers come from the job's own output, so
 /// they inform; the job's status still comes from its exit.
 pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::base::StepResult> {
-    let log = match std::fs::read_to_string(log_path) {
-        Ok(log) => log,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            eprintln!("mf ci: reading job log {}: {e}", log_path.display());
-            String::new()
-        }
-    };
     let mut started = vec![false; job.steps.len()];
     let mut ended: Vec<Option<(i32, u64)>> = vec![None; job.steps.len()];
-    for line in log.lines() {
-        let Some(rest) = line.strip_prefix("::: step ") else { continue };
-        let Some((n, tail)) = rest.split_once(": ") else { continue };
-        let Ok(n) = n.parse::<usize>() else { continue };
-        let Some(i) = n.checked_sub(1).filter(|i| *i < job.steps.len()) else { continue };
-        let end = (|| {
-            let (c, d) = tail.strip_prefix("exit ")?.split_once(" after ")?;
-            let c: i32 = match c.parse() {
-                Ok(c) => c,
-                Err(_) => return None,
-            };
-            let d: u64 = match d.strip_suffix('s')?.parse() {
-                Ok(d) => d,
-                Err(_) => return None,
-            };
-            Some((c, d))
-        })();
-        match end {
-            Some(e) => ended[i] = Some(e),
-            None => started[i] = true,
+    match std::fs::File::open(log_path) {
+        Ok(f) => {
+            use std::io::BufRead as _;
+            let mut r = std::io::BufReader::new(f);
+            let mut line = Vec::new();
+            loop {
+                let n = match r.read_until(b'\n', &mut line) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("mf ci: reading job log {}: {e}", log_path.display());
+                        break;
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                while matches!(line.last(), Some(b'\n' | b'\r')) {
+                    line.pop();
+                }
+                let text = String::from_utf8_lossy(&line);
+                if let Some(rest) = text.strip_prefix("::: step ")
+                    && let Some((n, tail)) = rest.split_once(": ")
+                    && let Some(i) = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|i| *i < job.steps.len())
+                {
+                    let end = tail.strip_prefix("exit ").and_then(|t| t.split_once(" after ")).and_then(|(c, d)| Some((c.parse().ok()?, d.strip_suffix('s')?.parse().ok()?)));
+                    match end {
+                        Some(e) => ended[i] = Some(e),
+                        None => started[i] = true,
+                    }
+                }
+                line.clear();
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("mf ci: opening job log {}: {e}", log_path.display()),
     }
     job.steps
         .iter()
@@ -2102,6 +2118,25 @@ pub const ANNOTATIONS_MAX: usize = 200;
 const TITLE_MAX: usize = 200;
 const MESSAGE_MAX: usize = 8 << 10;
 
+/// The most of `$MF_OUT/annotations.jsonl` read (mf-ni4): enough for the 200 kept annotations at
+/// MESSAGE_MAX plus JSON overhead. A larger file is cut and named, not loaded whole.
+const ANNOTATIONS_READ_MAX: u64 = 4 << 20;
+/// The most of one JUnit report read (mf-ni4): a bigger file is named and skipped.
+const JUNIT_READ_MAX: u64 = 8 << 20;
+
+/// The first `max` bytes of a file as text, and whether it had more (mf-ni4).
+fn read_capped(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
+    use std::io::Read as _;
+    let f = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    let over = bytes.len() as u64 > max;
+    if over {
+        bytes.truncate(max as usize);
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), over))
+}
+
 /// The annotations a job left in `$MF_OUT/annotations.jsonl`, checked, and what was wrong with
 /// the rest (for its log). One JSON object per line: `level` (error, warning or notice),
 /// `message` (Markdown), and optionally `gate`, `file`, `line` and `title` (plain text).
@@ -2116,7 +2151,14 @@ pub fn job_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>)
 pub fn job_annotations_with_warnings(log_path: &Path) -> (Vec<serde_json::Value>, Vec<JobWarning>, Vec<String>) {
     let mut kept = vec![];
     let mut wrong = vec![];
-    if let Ok(text) = std::fs::read_to_string(out_dir(log_path).join("annotations.jsonl")) {
+    if let Ok((text, over)) = read_capped(&out_dir(log_path).join("annotations.jsonl"), ANNOTATIONS_READ_MAX) {
+        if over {
+            wrong.push(format!(
+                "annotations.jsonl: over {} MiB, only the first {} MiB is read (mf-ni4)",
+                ANNOTATIONS_READ_MAX >> 20,
+                ANNOTATIONS_READ_MAX >> 20
+            ));
+        }
         for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
             let n = i + 1;
             if kept.len() == ANNOTATIONS_MAX {
@@ -2159,13 +2201,22 @@ fn junit_annotations_and_warnings(log_path: &Path) -> (Vec<serde_json::Value>, V
     let mut files = vec![];
     junit_files(&out_dir(log_path), 0, &mut files);
     for path in files.into_iter().take(8) {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
+        let too_big = std::fs::metadata(&path).map(|m| m.len() > JUNIT_READ_MAX).unwrap_or(false);
+        if too_big {
+            wrong.push(format!("{}: over {} MiB, skipped (mf-ni4)", path.display(), JUNIT_READ_MAX >> 20));
+            continue;
+        }
+        let (text, over) = match read_capped(&path, JUNIT_READ_MAX) {
+            Ok(v) => v,
             Err(e) => {
                 wrong.push(format!("{}: {e}", path.display()));
                 continue;
             }
         };
+        if over {
+            wrong.push(format!("{}: over {} MiB, skipped (mf-ni4)", path.display(), JUNIT_READ_MAX >> 20));
+            continue;
+        }
         match junit_report(&text) {
             Ok((mut a, mut w)) => {
                 kept.append(&mut a);
@@ -3713,6 +3764,30 @@ mod tests {
         store_annotations(&repo, &sha, "ci/lint", 2, &[]).unwrap();
         let note: serde_json::Value = serde_json::from_str(&git::note_show(&repo, ANNOTATION_NOTES, &sha).unwrap().unwrap()).unwrap();
         assert_eq!(note.as_object().unwrap().keys().collect::<Vec<_>>(), ["ci/test"]);
+    }
+
+    #[test]
+    fn oversized_annotation_and_junit_files_are_capped_and_named_not_loaded_whole() {
+        // mf-ni4: a job's $MF_OUT files are read with caps, so one giant report can't hold the
+        // server's memory.
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("1-ci.test.log");
+        let out = out_dir(&log);
+        std::fs::create_dir_all(&out).unwrap();
+        let line = format!("{{\"level\":\"notice\",\"message\":\"{}\"}}\n", "x".repeat(4 << 10));
+        let mut many = String::new();
+        while many.len() <= ANNOTATIONS_READ_MAX as usize {
+            many.push_str(&line);
+        }
+        std::fs::write(out.join("annotations.jsonl"), many).unwrap();
+        let (kept, wrong) = job_annotations(&log);
+        assert_eq!(kept.len(), ANNOTATIONS_MAX, "the readable part is still kept");
+        assert!(wrong.iter().any(|w| w.contains("annotations.jsonl") && w.contains("over 4 MiB")), "{wrong:?}");
+        // A sparse JUnit report this big is skipped by its size, never read.
+        let junit = out.join("junit.xml");
+        std::fs::File::create(&junit).unwrap().set_len(JUNIT_READ_MAX + 1).unwrap();
+        let (_, wrong) = job_annotations(&log);
+        assert!(wrong.iter().any(|w| w.contains("junit.xml") && w.contains("over 8 MiB")), "{wrong:?}");
     }
 
     #[test]
@@ -5989,4 +6064,3 @@ right: 2</failure></testcase>
     }
 
 }
-

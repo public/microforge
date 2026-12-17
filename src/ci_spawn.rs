@@ -1045,8 +1045,15 @@ pub fn call(gateway: &str, tool: &str, args: Value, timeout: Duration) -> Result
     Ok(said)
 }
 
-/// Children's ends, by every run id their message names, until their job reads them.
-static ENDED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// Children's ends, by every run id their message names, until their job reads them. Bounded
+/// (mf-ni4): a run id in a message that no job claims must not keep its message forever, and
+/// when full only the oldest unclaimed entry goes, never the live ones.
+struct EndedMap {
+    entries: HashMap<String, (String, u64)>,
+    next: u64,
+}
+static ENDED: Mutex<Option<EndedMap>> = Mutex::new(None);
+const ENDED_MAX: usize = 4096;
 
 fn run_ids(s: &str) -> Vec<String> {
     let mut out = vec![];
@@ -1061,18 +1068,30 @@ fn run_ids(s: &str) -> Vec<String> {
     out
 }
 
+fn insert_ended(ended: &mut EndedMap, id: String, m: &str) {
+    if ended.entries.len() >= ENDED_MAX
+        && !ended.entries.contains_key(&id)
+        && let Some(old) = ended.entries.iter().min_by_key(|(_, (_, seq))| *seq).map(|(k, _)| k.clone())
+    {
+        ended.entries.remove(&old);
+    }
+    let seq = ended.next;
+    ended.next = ended.next.wrapping_add(1);
+    ended.entries.insert(id, (m.to_string(), seq));
+}
+
 fn file_ended(m: &str) {
     let mut g = ENDED.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
+    let ended = g.get_or_insert_with(|| EndedMap { entries: HashMap::new(), next: 0 });
     for id in run_ids(m) {
         // Whole: wicket's run_finished is JSON, and its cause (e.g. "no room on this node") can
         // come after the first few hundred characters. The log trims it.
-        map.insert(id, m.to_string());
+        insert_ended(ended, id, m);
     }
 }
 
 fn ended_message(run: &str) -> Option<String> {
-    ENDED.lock().unwrap().as_mut().and_then(|m| m.remove(run))
+    ENDED.lock().unwrap().as_mut().and_then(|e| e.entries.remove(run)).map(|(m, _)| m)
 }
 
 fn first_run_id(s: &str) -> Option<String> {
@@ -1369,11 +1388,14 @@ fn log_len(log: &Path) -> u64 {
 /// earlier attempt, whose network errors are not this box's.
 fn log_since(log: &Path, from: u64) -> String {
     use std::io::{Read, Seek};
+    const READ_MAX: u64 = 4 << 20;
     let mut s = Vec::new();
     match std::fs::File::open(log) {
         Ok(mut f) => {
-            if let Err(e) = f.seek(std::io::SeekFrom::Start(from)).and_then(|_| f.read_to_end(&mut s)) {
-                eprintln!("mf ci: reading log since byte {from} from {}: {e}", log.display());
+            let end = f.metadata().map(|m| m.len()).unwrap_or(from);
+            let start = from.max(end.saturating_sub(READ_MAX));
+            if let Err(e) = f.seek(std::io::SeekFrom::Start(start)).and_then(|_| f.take(READ_MAX).read_to_end(&mut s)) {
+                eprintln!("mf ci: reading log since byte {start} from {}: {e}", log.display());
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

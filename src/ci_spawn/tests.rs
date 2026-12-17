@@ -856,6 +856,20 @@
     }
 
     #[test]
+    fn a_full_ended_map_evicts_the_oldest_entry_not_every_pending_end() {
+        // mf-ni4 review: filling the bound must not clear live job ends that are about to be read.
+        let mut ended = EndedMap { entries: HashMap::new(), next: 0 };
+        for i in 0..=ENDED_MAX + 1 {
+            insert_ended(&mut ended, format!("run_{i:05}"), "ended");
+        }
+        assert_eq!(ended.entries.len(), ENDED_MAX, "kept bounded");
+        assert!(ended.entries.contains_key(&format!("run_{:05}", ENDED_MAX + 1)), "newest kept");
+        assert!(ended.entries.contains_key(&format!("run_{:05}", ENDED_MAX - 5)), "recent pending end kept");
+        assert!(!ended.entries.contains_key("run_00000"), "oldest evicted");
+        assert!(!ended.entries.contains_key("run_00001"), "in insertion order");
+    }
+
+    #[test]
     fn only_the_job_boxs_payload_marks_when_the_job_started_running() {
         // mf-og6: a job's fetch box fetches its payload before its job box does, under the same
         // job thread. Only the job box's fetch starts the job's running time; the fetch box and
