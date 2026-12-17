@@ -110,3 +110,18 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # [retention]
 # log_days = 30
 # versions = 20
+
+# [mirror] / [[mirror]]: push selected refs of a repo to an external git remote (mf-msg). The
+# default refs are main and tags; notes/reviews/audit send review text, CI notes and the audit log
+# to the external host, and branches includes agent/* branches. A credential_file token is only
+# accepted with an https:// URL (handed to git through a credential helper; never in the URL).
+# Branches/tags are never force-pushed; refs/mf/* and refs/notes/* are. Each push is killed after
+# timeout_seconds (default 300). See README "Mirroring to external git remotes".
+# [[mirror]]
+# repo = "microforge"
+# url = "https://example.com/owner/mirror.git"
+# refs = ["main", "tags"]          # or "branches", "notes", "audit", "dolt", "refs/heads/x", ...
+# every_minutes = 15
+# timeout_seconds = 300
+# credential_file = "/run/secrets/mirror-token"
+# on_merge = true

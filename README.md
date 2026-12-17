@@ -529,6 +529,46 @@ streak tells them it works again. The owner is mf.toml's `[wake] owners`, each a
 linked wicket identity (`mf identity add alex wicket spiffe://…/a/alex`), as a branch's owner is
 reached. With no `[wake] owners` (or no gateway) nobody is told and mf only logs.
 
+## Mirroring to external git remotes
+
+mf can push a repo's selected refs to an external git remote (for example a private backup
+mirror) on a schedule (`mf-msg`). Add a `[[mirror]]` entry to mf.toml (or a `[mirror.<repo>]`
+table):
+
+```toml
+[[mirror]]
+repo = "microforge"
+url = "https://example.com/owner/mirror.git"
+refs = ["main", "tags"]          # aliases: main, branches, tags, notes, audit, dolt, ci, reviews;
+                                 # or ref names / globs like "refs/heads/main" or "refs/mf/*"
+every_minutes = 15
+timeout_seconds = 300            # optional: a push's process group is killed after this
+credential_file = "/run/secrets/mirror-token"  # optional, https:// URLs only; token read by a git credential helper
+on_merge = true                  # optional: also push right after a merge (try-lock; skipped if a push is running)
+```
+
+`refs = ["notes"]` includes `refs/notes/*` (CI annotations and old review notes) and
+`refs/mf/reviews/*`; `audit` is `refs/mf/audit`; `dolt` is Beads' `refs/dolt/*`. The default
+`refs = ["main", "tags"]` is the safe public mirror; selected refs leave this host, so
+`notes`/`reviews`/`audit` send review text, CI notes and the audit log to the external remote,
+and `branches` sends every branch including `agent/*` work branches. No `[mirror]` entry is
+shipped in `deploy/wicket/program/mf.toml`, so enabling one on home1 later is Alex's config
+change (with a passkey where the deploy policy requires it).
+
+A URL containing credentials (`https://user:token@host/...`) is refused, and `credential_file`
+is accepted only with an `https://` URL (never `http://`, ssh, git or a local path: a token must
+not travel in the clear). git receives the token through a short-lived credential helper (never
+in the URL, config or a log; error output is redacted). Branches, tags and Beads refs are pushed
+without force; server-written refs (`refs/mf/*`, `refs/notes/*`) may be forced, and forced
+updates (`+`) count in `last_pushed`. mf serve retries on the interval; every push is bounded by
+`timeout_seconds` (default 300): git runs in its own process group and is killed at the limit,
+with HTTP low-speed and SSH `ConnectTimeout` limits set too. Each result is logged and recorded
+in mf.db, `mf mirror status [--json]` shows the last attempt/error, and a failure alerts the owner
+through `notify.toml` and `[wake] owners`. `mf mirror push` pushes now (taking the mirror lock, or
+saying "a mirror push is already running"); a merge-time push skips while another push holds the
+lock and the schedule retries. The remote host must be reachable from mf's zone (in wicket,
+spliced at egress for its credential).
+
 ## Git LFS
 
 Git LFS keeps big files out of git: the commit holds a small pointer, and the bytes travel

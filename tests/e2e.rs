@@ -6056,6 +6056,112 @@ fn a_ci_job_with_lfs_true_reads_the_real_file() {
     assert_eq!(ci["ci"]["status"], "pass", "{ci}");
 }
 
+/// mf-msg: a repo's refs go to an external remote via `mf mirror push` (the schedule calls the same
+/// push), a failure is recorded and shown by `mf mirror status`, and a token from a credential
+/// file never appears in the URL, output, log or status.
+#[test]
+fn mirror_pushes_refs_and_status_reports_failures_without_leaking_the_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let repo = root.join("repos/r.git");
+    std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
+    let remote = tmp.path().join("remote.git");
+    let init = |dir: &Path, extra: &[&str]| {
+        let mut args = vec!["init", "-q", "--bare", "-b", "main"];
+        args.extend_from_slice(extra);
+        args.push(dir.to_str().unwrap());
+        ok(&Command::new("git").args(args).output().unwrap());
+    };
+    let git_tmp = |args: &[&str]| ok(&Command::new("git").current_dir(tmp.path()).args(args).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap());
+    init(&repo, &[]);
+    init(&remote, &[]);
+    git_tmp(&["init", "-q", "-b", "main", "work"]);
+    let work = tmp.path().join("work");
+    let git_work = |args: &[&str]| ok(&Command::new("git").current_dir(&work).args(args).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap());
+    std::fs::write(work.join("a.txt"), "one\n").unwrap();
+    git_work(&["add", "."]);
+    git_work(&["commit", "-q", "-m", "one"]);
+    let sha = git_work(&["rev-parse", "HEAD"]).trim().to_string();
+    git_work(&["remote", "add", "origin", repo.to_str().unwrap()]);
+    git_work(&["push", "-q", "origin", "main"]);
+    git_work(&["tag", "-a", "v1", "-m", "v1"]);
+    git_work(&["push", "-q", "origin", "v1"]);
+    git_work(&["notes", "--ref", "refs/notes/ci", "add", "-m", "pass", &sha]);
+    git_work(&["push", "-q", "origin", "refs/notes/ci"]);
+    ok(&Command::new("git").args(["--git-dir"]).arg(&repo).args(["update-ref", "refs/mf/audit", &sha]).output().unwrap());
+
+    let token = tmp.path().join("token");
+    std::fs::write(&token, "very-secret-token\n").unwrap();
+    let leaked = |text: &str| assert!(!text.contains("very-secret-token"), "token leaked: {text}");
+    // The mirror URL is https (so credential_file is allowed); git's insteadOf sends the actual
+    // push to the local bare remotes, so the test needs no network.
+    let mirror_url = "https://example.invalid/mirror.git";
+    let missing_url = "https://example.invalid/missing.git";
+    ok(&Command::new("git").args(["--git-dir"]).arg(&repo).args(["config", &format!("url.{}.insteadOf", remote.to_str().unwrap()), mirror_url]).output().unwrap());
+    ok(&Command::new("git").args(["--git-dir"]).arg(&repo).args(["config", &format!("url.{}.insteadOf", tmp.path().join("missing.git").to_str().unwrap()), missing_url]).output().unwrap());
+    // A token file is refused unless the push goes over https: it must never travel in the clear.
+    std::fs::write(
+        root.join("mf.toml"),
+        format!("[[mirror]]\nrepo = \"r\"\nurl = \"http://example.invalid/r.git\"\nrefs = [\"main\"]\ncredential_file = {:?}\n", token.to_str().unwrap()),
+    )
+    .unwrap();
+    let o = Command::new(MF).args(["mirror", "push", "--root"]).arg(&root).output().unwrap();
+    let err = refused(&o, "a credential_file with http:// is refused");
+    assert!(err.contains("https://") && err.contains("credential_file"), "{err}");
+    leaked(&err);
+    std::fs::write(
+        root.join("mf.toml"),
+        format!(
+            "[serve]\nlisten = \"127.0.0.1:0\"\n[[mirror]]\nrepo = \"r\"\nurl = {:?}\nrefs = [\"main\", \"tags\", \"ci\", \"audit\"]\nevery_minutes = 15\ncredential_file = {:?}\n",
+            mirror_url,
+            token.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let o = Command::new(MF).args(["mirror", "push", "--root"]).arg(&root).output().unwrap();
+    let said = ok(&o);
+    assert!(said.contains("pushed 4 ref(s)"), "{said}");
+    let names: Vec<String> = ok(&Command::new("git").args(["--git-dir"]).arg(&remote).args(["for-each-ref", "--format=%(refname)"]).output().unwrap()).lines().map(str::to_string).collect();
+    for want in ["refs/heads/main", "refs/tags/v1", "refs/notes/ci", "refs/mf/audit"] {
+        assert!(names.iter().any(|n| n == want), "{want} on remote: {names:?}");
+    }
+    leaked(&said);
+    let o = Command::new(MF).args(["mirror", "status", "--root"]).arg(&root).arg("--json").output().unwrap();
+    let st = ok(&o);
+    leaked(&st);
+    let v: serde_json::Value = serde_json::from_str(&st).unwrap();
+    assert_eq!(v[0]["failures"], 0, "{v}");
+    assert!(v[0]["last_error"].is_null() && v[0]["last_success"].is_string(), "{v}");
+
+    // `mf mirror push` doesn't race the server's pushes: while the mirror lock is held it says
+    // so and exits nonzero.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join("mirror.lock")).unwrap();
+    lock.lock().unwrap();
+    let o = Command::new(MF).args(["mirror", "push", "--root"]).arg(&root).output().unwrap();
+    let err = refused(&o, "a held mirror lock refuses a CLI push");
+    assert!(err.contains("a mirror push is already running"), "{err}");
+    leaked(&err);
+    lock.unlock().unwrap();
+    drop(lock);
+
+    // A failed push exits nonzero and is in `mf mirror status`, still without the token.
+    std::fs::write(
+        root.join("mf.toml"),
+        format!("[[mirror]]\nrepo = \"r\"\nurl = {:?}\nrefs = [\"main\"]\nevery_minutes = 15\ncredential_file = {:?}\n", missing_url, token.to_str().unwrap()),
+    )
+    .unwrap();
+    let o = Command::new(MF).args(["mirror", "push", "--root"]).arg(&root).output().unwrap();
+    assert!(!o.status.success(), "a failed push exits nonzero");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    leaked(&err);
+    let o = Command::new(MF).args(["mirror", "status", "--root"]).arg(&root).arg("--json").output().unwrap();
+    let st = ok(&o);
+    leaked(&st);
+    let v: serde_json::Value = serde_json::from_str(&st).unwrap();
+    assert_eq!(v[0]["failures"], 1, "{v}");
+    assert!(v[0]["last_error"].as_str().is_some_and(|e| e.contains("git push")), "{v}");
+}
+
 #[test]
 fn an_oidc_id_token_from_a_trusted_issuer_works_for_git_and_the_api_with_its_rules_rights() {
     // mf-9o4: wicket's run ID tokens as bearers, mapped to rights by claim rules.

@@ -903,6 +903,9 @@ impl Forge {
             eprintln!("mf: {repo_name}: closing {full}'s review ref: {e:#}");
         }
         crate::wake::event(&self.root, "merged", repo_name, &full, &sha, json!({ "by": p.actor() }));
+        // Mirrors configured with on_merge push off the merge's path (mf-msg): the merge never
+        // waits for a remote, and a failed push is recorded and retried on the schedule.
+        crate::mirror::after_merge(&self.root, repo_name);
         Ok(json!({ "repo": repo_name, "ref": full, "issue": issue, "merged": sha, "previous_main": main, "audit": audit }))
     }
 

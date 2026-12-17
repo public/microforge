@@ -21,6 +21,7 @@ mod issues;
 mod logstream;
 mod wake;
 mod merge_queue;
+mod mirror;
 mod notify;
 mod oidc;
 mod outcome;
@@ -122,6 +123,24 @@ enum BackupCmd {
 }
 
 #[derive(Subcommand)]
+enum MirrorCmd {
+    /// Push every configured mirror now (or -R's repo), recording the results.
+    Push {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Each configured mirror's schedule, last attempt, last success and last failure.
+    Status {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum LfsCmd {
     /// Remove LFS objects no ref reaches after [lfs] gc_grace_days; with --dry-run, list them.
     Gc {
@@ -204,6 +223,11 @@ enum Cmd {
     Backup {
         #[command(subcommand)]
         cmd: BackupCmd,
+    },
+    /// Push selected refs of repos to external git remotes on a schedule (mf-msg).
+    Mirror {
+        #[command(subcommand)]
+        cmd: MirrorCmd,
     },
     /// Post the open issues commits on main name on each repo's standing Beads bead now (mf-qqn).
     Orphans {
@@ -860,6 +884,11 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: backing up every {}h to {} (bucket {})", b.every_hours, b.s3.endpoint, b.s3.bucket);
                 backup::spawn(root.clone(), b);
             }
+            let mirrors = mirror::MirrorEntry::load(&root)?;
+            if !mirrors.is_empty() {
+                eprintln!("mf serve: mirroring {} repo(s) to {} external remote(s)", mirrors.iter().map(|m| m.repo.as_str()).collect::<std::collections::BTreeSet<_>>().len(), mirrors.len());
+                mirror::spawn(root.clone(), mirrors);
+            }
             if let Some(m) = maintenance::MaintenanceConfig::load(&root)? {
                 eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable for {} day(s)", m.every_hours, m.prune_days);
                 maintenance::spawn(root.clone(), m);
@@ -938,6 +967,54 @@ fn run(cli: Cli) -> Result<i32> {
             let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
             print!("{}", backup::list(&b)?);
         }
+        Cmd::Mirror { cmd: MirrorCmd::Push { root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let entries = mirror::MirrorEntry::load(&root)?;
+            let entries: Vec<_> = entries.into_iter().filter(|e| cli.repo.as_deref().is_none_or(|r| e.repo == r)).collect();
+            if entries.is_empty() {
+                bail!("no matching [mirror] configured");
+            }
+            let outcomes = match crate::store::try_with_file_lock(&root.dir.join(mirror::LOCK_FILE), || {
+                Ok(entries.iter().map(|e| mirror::run_once(&root, e)).collect::<Vec<_>>())
+            })? {
+                Some(v) => v,
+                None => bail!("a mirror push is already running"),
+            };
+            let mut failed = 0;
+            for res in outcomes {
+                match res {
+                    Ok(said) => println!("{said}"),
+                    Err(err) => {
+                        eprintln!("mf mirror: {err:#}");
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("{failed} mirror push(es) failed");
+            }
+        }
+        Cmd::Mirror { cmd: MirrorCmd::Status { root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let entries = mirror::MirrorEntry::load(&root)?;
+            let entries: Vec<_> = entries.into_iter().filter(|e| cli.repo.as_deref().is_none_or(|r| e.repo == r)).collect();
+            let statuses = mirror::status(&root, &entries)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&statuses)?);
+            } else if statuses.is_empty() {
+                println!("no [mirror] configured");
+            } else {
+                for st in &statuses {
+                    print!("{}", st.text());
+                }
+            }
+        }
         Cmd::Lfs { cmd: LfsCmd::Gc { dry_run, root, config } } => {
             let mut root = default_root(root.clone())?;
             if let Some(c) = config {
@@ -989,6 +1066,7 @@ fn run(cli: Cli) -> Result<i32> {
             root.config = config.clone();
             ci::Settings::load(&root)?;
             backup::BackupConfig::load(&root)?;
+            mirror::MirrorEntry::load(&root)?;
             lfs::LfsConfig::load(&root)?;
             maintenance::MaintenanceConfig::load(&root)?;
             orphans::OrphansConfig::load(&root)?;

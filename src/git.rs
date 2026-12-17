@@ -199,6 +199,18 @@ pub fn update_ref(repo: &Path, full_ref: &str, new: &str, old: &str, msg: &str) 
     run(c).map(|_| ())
 }
 
+/// Every full ref in `repo` and the object it points at, sorted by refname.
+pub fn refs(repo: &Path) -> Result<Vec<(String, String)>> {
+    let out = git(repo).args(["for-each-ref", "--format=%(refname)\t%(objectname)"]).output().context("listing refs")?;
+    if !out.status.success() {
+        bail!("git for-each-ref failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(r, s)| (r.to_string(), s.to_string())))
+        .collect())
+}
+
 /// Set a ref without checking its old value (the merge queue's private candidate refs).
 pub fn set_ref(repo: &Path, full_ref: &str, new: &str, msg: &str) -> Result<()> {
     let mut c = git(repo);

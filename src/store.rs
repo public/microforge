@@ -1125,6 +1125,24 @@ pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T
     r
 }
 
+/// Like `with_file_lock`, but returns `None` instead of waiting when another holder has `path`:
+/// for an optional off-path job (a mirror push after a merge) that must never park a thread.
+pub fn try_with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).with_context(|| format!("opening {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {
+            let r = f();
+            let _ = lock.unlock();
+            r.map(Some)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
 /// The next package id, from one counter; an older packages/next-id seeds it, once.
 pub fn next_package_id(c: &Connection, root: &Path) -> Result<u64> {
     let old = root.join("packages").join("next-id");

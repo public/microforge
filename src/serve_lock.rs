@@ -172,6 +172,7 @@ mod tests {
         for (file, src) in [
             ("merge_queue.rs", include_str!("merge_queue.rs")),
             ("backup.rs", include_str!("backup.rs")),
+            ("mirror.rs", include_str!("mirror.rs")),
             ("maintenance.rs", include_str!("maintenance.rs")),
             ("retention.rs", include_str!("retention.rs")),
             ("ci.rs", include_str!("ci.rs")),
