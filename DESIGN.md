@@ -38,17 +38,56 @@
    what to do next. The issue ID in a branch name (`agent/mf-a1b2-fix-login`)
    links branch, CI and review without a database.
 
-6. **Agents are woken, not polling.** A dev pushes a branch whose commit message says what and
-   why, then hibernates or ends its turn. mf tells the branch's owner through wicket: a
-   `ci_finished` notice once per current head with the failing jobs, first failure lines and the
-   log command (mf-wbi.3); a changes-requested verdict, or an approved branch that conflicts with
-   main when main moves, once per move (mf-wbi.2); and the queuer and owner on a merge-queue drop
-   or requeue (mf-wbi.1). In a repo with `reviewers` (`.mf/config.toml`), a head whose CI passes
-   and has no verdict counts as review requested by itself: mf records it once per head and tells
-   the reviewers, with the head commit's message as notes. `mf review request -m` still adds
-   notes (and only adds them on a head already requested), while `mf review draft <branch>` marks
-   work in progress so a green head asks nobody until requested or pushed again. `mf ci wait`
-   remains for people and scripts, not an agent's normal path.
+6. **Agents are woken, not polling.** The loop runs without a coordinator in the middle:
+
+   ```
+   Alex ⇄ coordinator: agree work ──► beads (done-when, lane, priority, assignee = a lane's agent)
+                                           │
+                   ┌───────────────────────┘ bd ready --assignee <me> --claim
+                   ▼
+        ┌─► developer (standing, one per lane, own identity) ── push ──► CI on the head
+        │        ▲  ▲  ▲  ▲                                               │        │
+        │        │  │  │  └──── ci failed (wbi.3) ──────────────────────────┘        │ green, no verdict
+        │        │  │  └─────── changes requested / conflicts with main (wbi.2) ◄───┐ ▼
+        │        │  └────────── dropped from the queue (wbi.1) ◄──────────┐        reviewer (standing)
+        │        └───────────── merged: bead closed, take the next ◄───┐  │        wakes on a notice,
+        │                                                              │  │        and sweeps the queue
+        │                                                    merge queue ◄─ approve = queue when green (wbi.4)
+        │                                                              │
+        └── lane empty ──► coordinator ──► Alex          needs a passkey (wbi.4) ──► Alex
+   ```
+
+   (The two `wbi.4` arrows are that bead's step once it lands; until then a green approval is
+   queued with `mf merge --queue --when-green <branch>`.) A developer is a standing agent per lane with one generic brief (this skill): at start it runs
+   `mf update` to get the newest `mf-main` client (before updating, the older image binary lacks
+   the newest commands/flags and they fail as unrecognized), takes work with
+   `bd ready --assignee <its name> --claim`, branches `agent/<id>-<slug>` from `main`, tests, and
+   pushes a head whose commit message is the review notes (what changed and why, what was tested
+   and not run, evidence it fails without the fix), then hibernates. It never ends its session
+   while it holds an open bead, because an ended session can't be woken; hibernate is how it
+   waits, and `finish` is only for a lane with no open bead and no more work. With no assigned
+   bead ready it says `lane empty` to its starter and hibernates.
+
+   mf tells the branch's owner through wicket what to act on: `ci_finished` with the failing jobs,
+   first failure lines and log command (mf-wbi.3); `review` with a changes-requested verdict, or
+   `behind_main` when an approved branch conflicts with `main` after a merge (mf-wbi.2); and
+   `queue_dropped`/`queue_requeued` on a merge-queue drop or retest (mf-wbi.1). A merge closes the
+   bead the branch or its commits name and sends `merged: <branch> at <sha>; take your next bead`
+   (mf-dlf.2); the branch is archived under `refs/mf/merged/<name>/<sha12>` and remains restorable
+   with plain git once mf-dlf.6 is deployed (before it lands the branch stays in `refs/heads/`).
+   The owner then takes its next assigned bead, or says `lane empty`.
+
+   In a repo with `reviewers` (`.mf/config.toml`), a head whose CI passes and has no verdict
+   counts as review requested by itself: mf records it once per head and tells the reviewers, with
+   the head commit's message as notes (mf-wbi.3). On every wake the reviewer runs
+   `mf queue --needs-review` once mf-dlf.3 is deployed (before it lands, the same rows are
+   filtered from `mf queue --json`), the sweep of green heads with no verdict and unanswered
+   requests, oldest first, drafts and merged branches left out, and reviews each. When the
+   server has mf-wbi.4, an approval queues a green branch when its CI is green; without it the
+   reviewer queues with `mf merge --queue --when-green <branch>`. Changes wake the developer.
+   `mf review draft <branch>` marks work in progress so a green head asks nobody until requested
+   or pushed again; `mf review request -m` adds notes. `mf ci wait` remains for people and
+   scripts, not an agent's normal path.
 
 ## Micro version (the first build)
 

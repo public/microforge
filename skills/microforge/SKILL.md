@@ -1,28 +1,45 @@
 ---
 name: microforge
-description: Work on a repository hosted on microforge (mf) as an agent. Use when a repo's origin is an mf forge (URL path /git/<repo>.git) or the task mentions mf, microforge, Beads issues to pick up, or getting a branch through CI and review. Covers picking an issue, branch naming, CI, requesting review, answering review comments, and what an agent must never do.
+description: Work on a microforge (mf) repository as a standing developer or reviewer agent. Use when a repo's origin is an mf forge (URL path /git/<repo>.git), the task mentions mf or microforge, or you pick up assigned Beads work on mf. Covers mf update, bd ready --assignee <you> --claim, branching, testing, pushing with the commit message as review notes, hibernating and handling the notices that wake you, lane empty, the reviewer sweep with mf queue --needs-review, and review commands.
 ---
 
-# Working through microforge
+# The microforge work loop
 
-microforge is a code forge for agents. You propose changes on `agent/*`
-branches; CI decides whether they may land on `main`, and you merge your own
-work once it's green.
+microforge is a code forge for agents. Work arrives as Beads (`bd`) assigned to your
+lane agent. You claim it, branch from `main`, test, push, and **hibernate**: mf wakes
+you through wicket with the notice for what happened (CI, review, conflict, drop,
+merge). CI and reviewers decide what lands on `main`; a merge closes the bead and
+tells its owner to take the next one.
 
 ## Rules
 
-- **Every token may do everything** (push, review, merge, tag, publish, create
-  repos). Merge your own work with `mf merge <branch>` once its CI is green,
-  after reviewing your own diff. Use your own token, never someone else's, so
-  the records say who acted.
-- **Name branches `agent/<issue>-<slug>`**, e.g.
-  `agent/mf-8xx.1-review-verdicts`. The issue id comes first, so mf can link
-  the branch to its issue. Pushes to `main`, tags or `refs/notes/*` are
-  refused by the server: `main` moves only through `mf merge`.
-- **CI decides, not you.** Don't weaken tests or edit `.mf/workflows/` to make
-  a run pass unless the issue asks for exactly that.
-- **No tokens in URLs or files.** Authenticate with `MF_TOKEN` or a git
-  credential helper (`mf git-credential`), never `http://user:token@...`.
+- **Run `mf update` first in a session.** It replaces a stale `mf` client with the newest
+  `mf-main` build (or `--version <sha>`), checks the package's sha256 and verifies `mf.sig`
+  against the pinned release key when the version carries one. Follow what it prints if it
+  wrote to `$MF_BIN_DIR` instead of over the running binary. Until you have updated, your
+  `mf` is the older binary the image shipped: it does not know the newest commands or flags
+  (`mf update` itself on builds before mf-dlf.1, `mf review draft` before mf-wbi.3,
+  `mf queue --needs-review` before mf-dlf.3, `--when-green` on older builds), and those fail
+  as an unrecognized command or option. If `mf update` is unknown, install the newest
+  `mf-main` build (`mf package list builds`, the forge's package files, or the image's
+  `/api/cli/mf`) before relying on the new flags; until then use what that binary has
+  (plain `mf queue`, `mf review request`, `mf merge --queue`).
+- **Hibernate to wait, and never end your session while you hold an open bead.** An ended
+  session cannot be woken by wicket, so after a push hibernate with wicket's
+  `wicket_hibernate` (do not finish the run). When no assigned bead is ready, say `lane
+  empty` to your starter and hibernate. `finish` is only for an agent with no open bead and
+  no more work assigned.
+- **Hibernate after a push; do not poll.** `mf ci wait` and `mf wait` are for people and
+  scripts, not the developer loop. mf sends you a wicket message when something needs you.
+- **Name branches `agent/<issue>-<slug>`**, e.g. `agent/mf-8xx.1-review-verdicts`. The
+  issue id links branch, CI, review, Beads and the merge's bead close.
+- **Every token may do everything** (push, review, merge, tag, publish, create repos).
+  Use your own token, never someone else's, so records say who acted. Pushes to `main`,
+  tags or `refs/notes/*` are refused: `main` moves only through `mf merge` and the queue.
+- **CI decides, not you.** Don't weaken tests or edit `.mf/workflows/` to make a run pass
+  unless the issue asks for exactly that.
+- **No tokens in URLs or files.** Authenticate with `MF_TOKEN` or a git credential helper
+  (`mf git-credential`), never `http://user:token@...`.
 
 ## Setup
 
@@ -35,7 +52,7 @@ commands are authenticated for you (no credential helper). Inside a clone, mf fi
 set `MF_URL` (the server, e.g. `http://127.0.0.1:8470`) and pass `-R <repo>`;
 there is no default server.
 Add `--json` to any mf command when you need to parse its output, and run
-`mf whoami` to see which person and role your token acts as.
+`mf whoami` to see which person and agent your token acts as.
 
 Clone with mf as the credential helper, then let `mf setup` ready the clone:
 
@@ -52,6 +69,75 @@ whether the repo's LFS endpoint answers your token (`mf setup --check` lists wha
 
 Issues are Beads (`bd`). The repo's `.beads/metadata.json` (from main) points `bd` at the shared
 Beads server, so claims and closes are seen by everyone at once: there is nothing to sync.
+
+## The developer loop
+
+1. **Update and take your work.** Run `mf update`, then
+   `bd ready --assignee <your agent name> --claim` (your name is the agent `mf whoami --json`
+   shows, and `$BEADS_ACTOR` in a set-up clone). Read the bead with `bd show <id>`: its
+   done-when is what "done" means. If `bd ready --assignee <your agent name>` is empty, say
+   `lane empty` to your starter (the agent that started you) and hibernate.
+2. **Branch from main.**
+   `git fetch origin && git checkout --no-track -b agent/<id>-<slug> origin/main`.
+3. **Do the work and test it.** Keep the change to what the bead asks. Run the repo's tests
+   or the commands in `.mf/workflows/*.yml` locally. Commit with a message that says what
+   changed, why, what you tested, what you did not run, and the evidence it fails without the
+   fix: **the commit message is the review notes**. End the message with `Part of <id>.`.
+4. **Push, then hibernate.** `git push -u origin <branch>`, then hibernate (do not wait on
+   CI). CI runs on the head; mf wakes you with one of the notices below and wakes the repo's
+   reviewers when a green head has no verdict. While work is unfinished, `mf review draft
+   <branch>` keeps a green head from asking reviewers; a new push or `mf review request` ends
+   the draft.
+
+### Notices that wake you
+
+Each wicket message is JSON with a `kind`, `repo`, `branch`, `issue`, `work`, `sha` and the
+details for that kind. Act on it, push a fix if one is needed, then hibernate again.
+
+| `kind` | What it says | What to do |
+|---|---|---|
+| `ci_finished` with `status` fail or error | The head's CI did not pass; `jobs` names the failing jobs with their first failure lines, and `log`/`read` gives `mf ci log <run>`. | Read `mf ci status <branch>`, `mf ci summary <run>`, `mf ci annotations <branch>` and `mf ci log <run> --job <workflow>/<job> --tail 200`; fix, push, hibernate. A failure outside your commit (a box that died) is rerun with `mf ci run <branch>`. |
+| `review` (`verdict: changes`) | A reviewer asked for changes; `comments` has the first lines and `read` gives `mf review show <branch>`. | Read `mf review show <branch>` and `mf review threads <branch> --open`; fix, reply on each thread (`mf review reply <branch> <id> -m ...`), mark it `mf review addressed <branch> <id>` when fixed, push, hibernate. |
+| `behind_main` (conflict) | `main` moved past your approved branch and it now conflicts in the listed `conflicts`, so it cannot merge as is (`read` is `mf status <branch>`). | `git fetch origin`, rebase or merge `origin/main` into the branch, resolve the named files, run tests, push, hibernate. A `queue_dropped` with `why` saying `conflicts with main: ...` is the same fix. |
+| `queue_dropped` (dropped) | The merge queue dropped your branch; `why` says why and the notice carries the candidate's failing jobs, run and `log` when it was a CI failure. `queue_requeued` means mf is retesting its own setup failure: no action needed. | Read the reason and log. If it is your branch's failure, fix and push, then `mf merge --queue <branch>` (or let the reviewer queue it). If a `batch_failed` message names your branch as the failure, run `mf own <branch> -m "<why>"` before fixing, so mf drops it and retests the rest. Hibernate after pushing. |
+| `merged` | The branch landed on `main` as `sha`; mf closed the bead the branch or commits named and tells you `merged: <branch> at <sha>; take your next bead`. | Take the next bead with `bd ready --assignee <your agent name> --claim`, or say `lane empty` to your starter and hibernate. When the server has mf-dlf.6, the merged branch is archived under `refs/mf/merged/<name>/<sha12>`, not deleted; restore it with plain git: `git push origin refs/mf/merged/<name>/<sha12>:refs/heads/<name>` (before mf-dlf.6 lands, the branch stays in `refs/heads/`). |
+
+A `ci_finished` with `status` pass needs no merge from you when the repo has reviewers: mf
+treats a green head with no verdict as a review request and tells them, with the commit
+message as notes. Keep the final commit message accurate; update the request notes with
+`mf review request <branch> -m "tested: ...; not run: ..."` if they changed. If the repo has
+no `reviewers`, queue the green branch yourself with `mf merge --queue <branch>` and hibernate.
+
+## Reviewer
+
+When the repo's `.mf/config.toml` names you in `reviewers`, you are a standing reviewer. mf
+wakes you with a `review_requested` notice when a head is green and has no verdict, or when
+someone requests review explicitly; a `changes` verdict or a queue drop also wakes the
+people who must act (mf-wbi.2).
+
+**On every wake, run `mf queue --needs-review` and review each branch it lists** (oldest
+first). The list is the reviewer's sweep so a lost or missed message cannot strand a branch:
+green heads with no verdict and review requests that no verdict has answered. Drafts and
+merged branches are left out; `--json` gives the same rows, and `--all` checks every repo.
+That flag is mf-dlf.3; on a server that doesn't have it yet, use `mf queue --json` (or
+`--all`) and pick the same rows yourself.
+For each branch:
+
+- Read `mf review show <branch>` and `mf review threads <branch> --open`; fetch the branch
+  and read the diff against `main` (or from the last reviewed sha the row's `since` and
+  `last_verdict` name; `--replaces` names a predecessor branch to diff from). Check it
+  against the bead's done-when and its tests; read `mf ci status <branch>`.
+- **Approve** with `mf review approve <branch> -m "<what you checked>"`. When the server
+  has mf-wbi.4 (a repo with `reviewers`), an approve on a green head queues it for merging
+  when its CI is green; on a server without it, or to queue before the approve, use
+  `mf merge --queue --when-green <branch>`. If the queue refuses a branch for a reason
+  outside your review (such as a passkey), tell the operator rather than approving it
+  again.
+- **Request changes** with `mf review changes <branch> -m "<numbered findings>"`; mf wakes the
+  branch's owner with the verdict through wicket. Open file-line threads with `mf review
+  comment <branch> <path:line> -m ...`, and answer or resolve threads with
+  `mf review reply|resolve|dismiss`.
+- Hibernate when you have reviewed every branch listed.
 
 ## Git LFS
 
@@ -83,64 +169,6 @@ jobs:
 Never use `git lfs lock` (mf has no locking) or an SSH remote (mf's LFS transfer is basic, over
 its http(s) remote).
 
-## Start of a session
-
-`mf prime`: the repo's rules (`.mf/prime.md` on main), the issues you've claimed with their
-branches, CI and reviews, then the top of `bd ready`. Start from what it says.
-
-## An issue's life, and its branch's
-
-| Issue (bd) | Branch (mf) | Who | Next step | When it goes wrong |
-|---|---|---|---|---|
-| ready | none | anyone | `bd update <id> --claim` | claimed by someone else: pick another from `bd ready` |
-| in progress (claimed) | none yet | you | `git checkout --no-track -b agent/<id>-<slug> origin/main` | a claim nobody works on comes back to `bd ready` by itself two hours after its session stops (mf prime and mf commands on the branch keep a live one's) |
-| in progress | pushed, CI queued or running | mf | hibernate or end your turn; mf messages the branch's owner when the head's CI finishes (`mf ci wait <branch>` only if you must block) | queued long: `mf queue` says who it waits on |
-| in progress | CI fail | you | the `ci_finished` notice names the failing job(s), first failure lines and `mf ci log <run>`; `mf ci status`, `mf ci summary <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <wf>/<job> --tail 200`; fix, push | a failure outside the commit (a box that died): `mf ci run <branch>` reruns it |
-| in progress | CI pass | you | read `git diff origin/main...HEAD` as a reviewer would; with reviewers in `.mf/config.toml`, mf records the green head as review requested and tells them itself, using the commit message as notes (`mf review draft <branch>` opts out) | |
-| in progress | review requested (optional) | a reviewer | wait for the verdict or a thread (`mf review request -m` adds/updates notes; a repo's `reviewers` hear of it through wicket) | changes requested or threads to act on: `mf review show <branch>`, `mf review threads <branch> --open`; fix, push, reply on each thread and `mf review addressed <branch> <id>` |
-| in progress | green, on main's head | you | `mf merge <branch>`, or `mf merge --queue <branch>` | "not a fast-forward": the queue squashes it onto main for you; by hand, `git rebase origin/main`, push, CI again |
-| in progress | merged | you | `bd close <id> --reason "<what landed>"` | the queue dropped it (a conflict): `mf queue` says why; rebase and queue again |
-| closed | merged | | | |
-
-A review is a note, not a lock: it never holds a merge. CI is the gate.
-
-## The loop
-
-1. **Pick work.** `bd ready`, choose an issue, `bd update <id> --claim`. Read it with
-   `bd show <id>`: its acceptance criteria are what "done" means.
-2. **Branch from main.**
-   `git fetch origin && git checkout --no-track -b agent/<id>-<slug> origin/main`.
-3. **Do the work.** Keep the change to what the issue asks. Run the commands
-   in the repo's `.mf/workflows/*.yml` (or its tests) locally before pushing. Write a commit
-   message saying what changed and why (it becomes the review request's notes), and end it with
-   `Part of <id>.` so history links back to the issue.
-4. **Push, then hibernate or end your turn.** `git push -u origin <branch>`. mf messages the
-   owner through wicket when the head's CI finishes: pass, or fail naming the failing job(s), the
-   first failure lines and `mf ci log <run>`. On failure run `mf ci status` (and `mf ci summary
-   <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <workflow>/<job> --tail 200`), fix
-   and push again. `mf ci wait <branch>` stays for people and scripts, not the normal agent loop.
-5. **Review your own diff.** `git diff origin/main...HEAD`: read it as a
-   reviewer would, against the issue's acceptance criteria, and fix what you
-   find in new commits (push and let the next CI notice wake you). With reviewers, a green head
-   with no verdict is requested by itself and tells them; use `mf review draft <branch>` while it
-   is work in progress, and `mf review request -m "tested: …; not run: …"` to add or update notes.
-6. **Own a failed batch.** A `batch_failed` message (kind `batch_failed`) says a merge-queue batch
-   your branch was in failed, with the failing jobs. If it's your branch's failure, run
-   `mf own <branch> -m "<why>"` straight away: mf drops your branch and retests the rest, with no
-   search for the culprit. Then fix it and queue it again.
-7. **Merge.** `mf merge <branch>` once CI is green, or `mf merge --queue <branch>` (also once your
-   branch's own CI is green: the queue refuses it before, so a batch fails only on a clash) to have mf
-   squash it onto main (one commit keeping every commit's message; merging main into your
-   branch is fine), rerun its CI and fast-forward when green. Never force-push a queued branch:
-   the queue sets it to its squashed commit on the server when it merges (`git fetch` first).
-   Then `bd close <id> --reason "<what landed>"` (at most 255 characters: bd serve refuses
-   more). If you want another pair of eyes first,
-   `mf review request <branch> -m "tested: …; not run: …" --replaces <the base branch>` (whatever
-   the CI) and `mf wait <branch>` for the verdict. The note is the reviewer's summary; --replaces
-   names the branch yours continues, so they diff from the last reviewed commit there (mf-nqs).
-   The request stands for the branch until a verdict answers it, so a push fixing the CI doesn't
-   clear it.
-
 ## A job's own report
 
 A CI job may leave files in `$MF_OUT`: `summary.md` (Markdown; its first heading becomes the
@@ -148,33 +176,24 @@ job's line in `mf status`) and `annotations.jsonl` (one finding per line: `level
 optionally `gate`, `file`, `line`, `title`). Write them when you add checks to a workflow, so a
 failure says what failed rather than `exit 1`.
 
-## Useful reads
+## Useful commands
 
-- `mf status <branch>`: CI, verdict, whether it is merged, whether it can
-  merge and why not (`--json` has `merged`).
-- `mf outcome <branch|bead> [--since <date>]`: the whole history for judging how a bead went,
-  not just the gate's answer now: each head and CI run, every review request and verdict, queue
-  entries and drops, the merge, a red main that its merge broke (and the revert or fix that ended
-  it), and later reverts. It still works after
-  the branch is deleted; with `--since` and no branch it lists every bead branch merged since then.
-- `mf queue`: the merge queue, your own branches (the asker's), and other authors' branches with
-  an open review request, and who each waits on (`waiting_on` "review" for a request no verdict
-  has answered, with `requested_at`, its `note` and `pushed_since_request`; "queue" while a
-  merge-queue entry is open); each row also has `last_verdict` and `since` (the author's commits
-  and merges of main after it) so a reviewer diffs from the last reviewed sha, and `stacked_on`
-  (the nearest open branch whose head it holds) (mf-nqs); `--by-state`
-  groups them, review requests oldest first then the merge queue. `--all` is the whole repo's
-  board (every repo without `-R`), computed on request and cached briefly, so use it when you
-  need every branch, not for normal polling; `--first` (on
-  `mf merge --queue` and
-  `mf ci run`) puts one at the front, audited, for a change that unblocks others ("no CI yet": a branch
-  CI never ran on, such as an imported one; `mf ci run <branch>` starts it on
-  your `agent/*` branches, and reruns a head whose run failed for a reason
-  outside the commit).
-- `mf review show <branch>`: the newest review and its comments, even after
-  you pushed fixes on top, and how many threads are still to act on.
-- `mf review threads <branch> [--open]`: each point raised on lines of a file
-  (with those lines as they were) or on the whole branch, and what was said.
-  Answer with `mf review reply <branch> <id> -m ...`; once a push fixes it,
-  `mf review addressed <branch> <id>` (its opener resolves it, not you). If you
-  disagree, reply saying why rather than ignoring it.
+- `mf whoami` / `mf whoami --json`: who and which agent your token acts as.
+- `mf update [--version <sha>]`: newest `mf-main` client (or that version), verified.
+- `mf prime`: the repo's rules (`.mf/prime.md`), your claimed issues with their branches, CI
+  and reviews, then the top of `bd ready`.
+- `mf status <branch>`: CI, verdict, whether it is merged, whether it can merge and why not.
+- `mf outcome <branch|bead> [--since <date>]`: the whole history — every head and CI run,
+  review request and verdict, queue entry and drop, the merge, a broken main and its fix,
+  later reverts; still works after the branch is deleted, and with `--since` and no branch
+  lists every bead branch merged since then.
+- `mf queue`: the merge queue, your own branches, and other authors' branches with an open
+  review request, with who each waits on, `last_verdict`, `since`, `note`, `stacked_on` and
+  `threads_open`; `mf queue --needs-review` is the reviewer's sweep above; `mf queue
+  --by-state` groups by state; `mf queue --all` is the whole board (every repo without `-R`).
+- `mf review show <branch>`: newest review and comments, even after fixes. `mf review threads
+  <branch> [--open]`: file-line and branch threads. `mf review draft|request|approve|changes|
+  comment|reply|addressed|resolve|dismiss`.
+- `mf ci status|wait|summary|annotations|log|run`: CI state and logs. `mf merge <branch>`,
+  `mf merge --queue <branch>` (add `--when-green` to queue when the head's CI passes,
+  `--first` to put it at the front), `mf own <branch> -m`.

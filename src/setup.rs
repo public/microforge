@@ -469,6 +469,50 @@ mod tests {
     }
 
     #[test]
+    fn the_skill_and_design_describe_the_agent_work_loop_and_no_old_one() {
+        let design = include_str!("../DESIGN.md");
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let skill_lc = flat(SKILL);
+        let design_lc = flat(design);
+        for needle in [
+            "mf update",
+            "bd ready --assignee",
+            "--claim",
+            "commit message is the review notes",
+            "hibernate",
+            "ci_finished",
+            "behind_main",
+            "queue_dropped",
+            "merged",
+            "lane empty",
+            "never end your session while you hold an open bead",
+        ] {
+            assert!(skill_lc.contains(&needle.to_lowercase()), "the microforge skill is missing {needle:?}");
+        }
+        for needle in [
+            "developer (standing",
+            "reviewer (standing",
+            "bd ready --assignee <me> --claim",
+            "mf update",
+            "commit message is the review notes",
+            "hibernate",
+            "ci_finished",
+            "behind_main",
+            "queue_dropped",
+            "merged",
+            "lane empty",
+            "never ends its session while it holds an open bead",
+        ] {
+            assert!(design_lc.contains(&needle.to_lowercase()), "DESIGN.md is missing {needle:?}");
+        }
+        // The loop replaces the old coordinator workflow; the skill no longer tells agents to
+        // wait on CI or close their own bead by hand.
+        for old in ["bd close <id>", "`mf ci wait <branch>`", "`mf wait <branch>` for the verdict"] {
+            assert!(!SKILL.contains(old), "the skill still names the old workflow {old:?}");
+        }
+    }
+
+    #[test]
     fn setup_then_check_then_remove_leaves_the_clone_as_it_was() {
         let d = clone_with_beads();
         let t = d.path();
