@@ -1,6 +1,8 @@
+mod approvals;
 mod audit;
 mod backup;
 mod base;
+mod change_requests;
 mod ci;
 mod ci_nodes;
 mod ci_results;
@@ -41,6 +43,7 @@ mod webauthn;
 mod passkeys;
 mod policy;
 mod refs;
+mod reviews;
 mod web;
 mod token_api;
 mod workflow;

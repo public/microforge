@@ -633,13 +633,7 @@ impl Forge {
     /// A commit's review requests and verdicts, in order: from its review refs once the repo's
     /// notes are copied there (mf-t50.2), else from `refs/notes/review`.
     pub fn reviews(&self, repo: &std::path::Path, sha: &str) -> Result<Vec<Review>> {
-        if let Some(v) = crate::review::for_commit(repo, sha)? {
-            return Ok(v);
-        }
-        match git::note_show(repo, REVIEW_NOTES, sha)? {
-            None => Ok(vec![]),
-            Some(s) => Ok(serde_json::from_str(&s).context("bad review note")?),
-        }
+        crate::reviews::Reviews::verdicts(&crate::reviews::RepoReviews::new(repo), sha).map_err(Error::from)
     }
 
     /// `reviews` for many commits: the review refs read once, or each commit's note.
@@ -778,9 +772,9 @@ impl Forge {
     /// that don't touch the human-only paths lands the same files the person approved. Each
     /// path's blob before and after must match; a change on main to those files asks again.
     #[allow(clippy::too_many_arguments)]
-    fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str) -> Result<Option<String>> {
+    fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str, approvals: &dyn crate::approvals::Approvals) -> Result<Option<String>> {
         let now = crate::policy::human_only_change(repo, main, sha, human_only)?;
-        for (id, approved) in crate::passkeys::approved_starting(&self.root, &p.user, &format!("merge {full} at "))? {
+        for (id, approved) in approvals.approved_starting(&p.user, &format!("merge {full} at "))? {
             let Some(old) = crate::policy::approved_sha(&approved, action, full, sha) else { continue };
             if git::resolve(repo, old)?.is_none() {
                 continue;
@@ -795,6 +789,15 @@ impl Forge {
 
     /// Fast-forward main to the branch head, only if the gate passes.
     pub fn merge(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let approvals = crate::approvals::MfApprovals::new(&self.root);
+        let changes = crate::change_requests::MfChangeRequests::new(self, repo_name, &repo);
+        self.merge_with(p, repo_name, branch, &approvals, &changes)
+    }
+
+    /// `merge` through the given approvals and change-request adapters (the merge queue passes
+    /// its own, so tests can drive it with fakes).
+    pub(crate) fn merge_with(&self, p: &Principal, repo_name: &str, branch: &str, approvals: &dyn crate::approvals::Approvals, changes: &dyn crate::change_requests::ChangeRequests) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         if full == MAIN {
@@ -840,11 +843,26 @@ impl Forge {
         let human_only = crate::policy::human_only_changes(&repo, main.as_deref(), &sha)?;
         let mut approval = None;
         if !human_only.is_empty() {
-            let action = crate::policy::merge_action(repo_name, &full, &sha, &human_only);
-            let carried = self.approval_carried_over(&repo, p, &full, &sha, main.as_deref(), &human_only, &action)?;
-            let found = match carried {
+            let action_text = crate::policy::merge_action(repo_name, &full, &sha, &human_only);
+            let carried = self.approval_carried_over(&repo, p, &full, &sha, main.as_deref(), &human_only, &action_text, approvals)?;
+            let found: std::result::Result<String, Value> = match carried {
                 Some(id) => Ok(id),
-                None => crate::passkeys::approval_for(&self.root, &p.user, &p.actor(), &action)?,
+                None => {
+                    let action = crate::approvals::Action { user: p.user.clone(), asked_by: p.actor(), text: action_text };
+                    let ask = approvals.ask(&action)?;
+                    match approvals.state(&ask)? {
+                        crate::approvals::Approval::Approved(proof) => Ok(proof.id),
+                        crate::approvals::Approval::Pending { id, url } => Err(json!({
+                            "id": id, "user": action.user, "action": action.text, "url": url, "state": "waiting"
+                        })),
+                        crate::approvals::Approval::Expired => Err(json!({
+                            "id": ask.id, "user": action.user, "action": action.text, "url": ask.url, "state": "expired"
+                        })),
+                        crate::approvals::Approval::Refused(why) => {
+                            return Err(Error::Refused(json!({ "error": format!("approval refused: {why}") })));
+                        }
+                    }
+                }
             };
             match found {
                 Ok(id) => approval = Some(id),
@@ -880,7 +898,8 @@ impl Forge {
         // coordinator's, against the done-when.
         crate::issues::merged(&self.root, repo_name, &full, &sha, &p.actor());
         // The branch's review is closed: its name's next review starts a new one (mf-t50.1).
-        if let Err(e) = crate::review::close(&repo, &full, &sha, &p.actor()) {
+        let change = crate::change_requests::Change { repo: repo_name.to_string(), git_ref: full.clone(), sha: sha.clone(), actor: p.actor(), queued_by: None };
+        if let Err(e) = changes.landed(&change, &sha) {
             eprintln!("mf: {repo_name}: closing {full}'s review ref: {e:#}");
         }
         crate::wake::event(&self.root, "merged", repo_name, &full, &sha, json!({ "by": p.actor() }));

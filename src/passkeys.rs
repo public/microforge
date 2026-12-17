@@ -308,6 +308,24 @@ pub fn approved(root: &Root, id: &str, user: &str, action: &str) -> Result<bool,
     Ok(a.state == "approved" && a.user == user && a.action == action)
 }
 
+/// The state of `user`'s approval `id` of exactly `action`: waiting (still live), expired,
+/// approved or refused. For the approvals seam's state check.
+pub fn approval_state(root: &Root, user: &str, action: &str, id: &str) -> Result<&'static str, Error> {
+    let a = approval(&db(root)?, id)?;
+    if a.user != user || a.action != action {
+        return Err(Error::NotFound(format!("no approval {id}")));
+    }
+    if a.state == "waiting" && a.expires <= now() {
+        return Ok("expired");
+    }
+    Ok(match a.state.as_str() {
+        "waiting" => "waiting",
+        "approved" => "approved",
+        "refused" => "refused",
+        _ => "refused",
+    })
+}
+
 /// `GET /api/approvals/<id>/options` (public): what the browser's get() needs, and the action.
 pub fn approve_options(root: &Root, id: &str) -> Result<Value, Error> {
     let w = web(root)?;

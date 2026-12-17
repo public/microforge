@@ -18,6 +18,8 @@
 //! State: the `merge_queue` table in mf.db (mf-chb.1), one row per entry, worked by one thread;
 //! an older `<root>/merge-queue.json` is imported once.
 
+use crate::approvals::Approvals;
+use crate::change_requests::ChangeRequests;
 use crate::config::{Principal, Role};
 use crate::base::{CiNote, MAIN};
 use crate::ci_results::CiResults;
@@ -849,15 +851,25 @@ pub fn step(forge: &Forge) -> Result<()> {
     Ok(())
 }
 
+/// The seam adapters one queue step (or drop) works through.
+struct QueueSeams<'a> {
+    refs: &'a dyn Refs,
+    ci: &'a dyn CiResults,
+    changes: &'a dyn ChangeRequests,
+    approvals: &'a dyn Approvals,
+}
+
 /// Drops an entry and tells its branch's owner why (Alex, 2026-12-06: agents hear about their
 /// CI): a drop said nothing, and a fix dropped at 03:14 sat unnoticed for five hours. The same
 /// message channel as a CI result or a merge (mf-7b2.4), kind "queue_dropped".
-fn drop_entry(forge: &Forge, name: &str, refs: &dyn Refs, repo: &Path, e: &mut Entry, why: String) {
-    drop_with(forge, name, refs, repo, e, why, serde_json::json!({}));
+fn drop_entry(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, e: &mut Entry, why: String) {
+    drop_with(forge, name, seams, repo, e, why, serde_json::json!({}));
 }
 
 /// Drop `e`, telling its owner why, with `more` (a failed run's number and jobs) in the message.
-fn drop_with(forge: &Forge, name: &str, refs: &dyn Refs, repo: &Path, e: &mut Entry, why: String, more: serde_json::Value) {
+fn drop_with(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, e: &mut Entry, why: String, more: serde_json::Value) {
+    let refs = seams.refs;
+    let changes = seams.changes;
     set_ref(refs, &cand_ref(e), None);
     e.state = "dropped".into();
     e.why = why.clone();
@@ -882,8 +894,18 @@ fn drop_with(forge: &Forge, name: &str, refs: &dyn Refs, repo: &Path, e: &mut En
     }
     let who = Principal { user: "mf-queue".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.audit(repo, &who, "merge_queue_drop", details);
-    // The agent that queued it and its owner, not the token's user (mf-wbi.1).
-    crate::wake::queue_notice(&forge.root, "queue_dropped", name, &e.git_ref, &sha, &e.by, body);
+    // The change adapter tells the agent that queued it and its owner, not the token's user
+    // (mf-wbi.1).
+    let change = crate::change_requests::Change {
+        repo: name.to_string(),
+        git_ref: e.git_ref.clone(),
+        sha: sha.clone(),
+        actor: "mf-queue".into(),
+        queued_by: Some(e.by.clone()),
+    };
+    if let Err(x) = changes.say(&change, &body.to_string()) {
+        eprintln!("mf merge queue: saying {name}'s drop: {x:#}");
+    }
     record_drop_with(forge, name, refs, e, &more);
 }
 
@@ -906,7 +928,11 @@ pub fn own(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) ->
         bail!("say why the failure is this branch's (-m)");
     }
     let refs = crate::refs::BareRefs::new(&r);
-    drop_entry(forge, repo, &refs, &r, e, format!("its author owned the batch's failure: {why}"));
+    let ci = crate::ci_results::CiNotes::new(forge, &r);
+    let changes = crate::change_requests::MfChangeRequests::new(forge, repo, &r);
+    let approvals = crate::approvals::MfApprovals::new(&forge.root);
+    let seams = QueueSeams { refs: &refs, ci: &ci, changes: &changes, approvals: &approvals };
+    drop_entry(forge, repo, &seams, &r, e, format!("its author owned the batch's failure: {why}"));
     let e = e.clone();
     save_changed(forge, &[&e])?;
     crate::forge::mark_queue_dirty(&forge.root.dir, repo);
@@ -1233,6 +1259,18 @@ fn started_before(started: &str, added: &str) -> bool {
 
 fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: &mut [Entry], idx: &[usize]) -> Result<()> {
     let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    let changes = crate::change_requests::MfChangeRequests::new(forge, name, &repo);
+    let approvals = crate::approvals::MfApprovals::new(&forge.root);
+    let seams = QueueSeams { refs, ci, changes: &changes, approvals: &approvals };
+    step_repo_with(forge, name, &seams, q, idx)
+}
+
+fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry], idx: &[usize]) -> Result<()> {
+    let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    let refs = seams.refs;
+    let ci = seams.ci;
+    let changes = seams.changes;
+    let approvals = seams.approvals;
     refs.sync()?;
     let mut batch = load_batch_size(forge, name)?;
     // Candidates left from a step before a restart are still that batch's: keep its size.
@@ -1260,7 +1298,7 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
             continue;
         }
         let Some(head) = refs.resolve(&e.git_ref)? else {
-            drop_entry(forge, name, refs, &repo, e, "the branch is gone".into());
+            drop_entry(forge, name, seams, &repo, e, "the branch is gone".into());
             continue;
         };
         if let Some(m) = &main
@@ -1298,7 +1336,7 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
                 refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
             }
             let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
-            match forge.merge(&p, &e.repo, &e.git_ref) {
+            match forge.merge_with(&p, &e.repo, &e.git_ref, approvals, changes) {
                 Ok(_) => {
                     set_ref(refs, &cand_ref(e), None);
                     e.state = "merged".into();
@@ -1308,7 +1346,7 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
                     clear_streak(forge, name);
                 }
                 Err(x) => {
-                    drop_entry(forge, name, refs, &repo, e, format!("the merge was refused: {x:?}"));
+                    drop_entry(forge, name, seams, &repo, e, format!("the merge was refused: {x:?}"));
                     break;
                 }
             }
@@ -1350,10 +1388,10 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
                     e.why = format!("{why}; that is mf's own setup, and its retest waits for a worker");
                     retesting = Some(*i);
                 } else {
-                    drop_with(forge, name, refs, &repo, e, format!("{why}; mf's own setup again after a retest"), more);
+                    drop_with(forge, name, seams, &repo, e, format!("{why}; mf's own setup again after a retest"), more);
                 }
             } else {
-                drop_with(forge, name, refs, &repo, e, why, more);
+                drop_with(forge, name, seams, &repo, e, why, more);
             }
         }
     // 4. The open entries' candidates, stacked on main and each other: kept while they still
@@ -1384,7 +1422,7 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
             continue;
         }
         let Some(head) = refs.resolve(&e.git_ref)? else {
-            drop_entry(forge, name, refs, &repo, e, "the branch is gone".into());
+            drop_entry(forge, name, seams, &repo, e, "the branch is gone".into());
             continue;
         };
         // The nearest entry below whose head this branch holds: its head is the merge base its
@@ -1401,7 +1439,7 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
                     Ok(new) => new,
                     Err(files) => {
                         let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
-                        drop_entry(forge, name, refs, &repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
+                        drop_entry(forge, name, seams, &repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
                         continue;
                     }
                 },
@@ -1654,6 +1692,80 @@ mod tests {
         assert!(e.why.contains("fake CI failed"), "{}", e.why);
         assert_eq!(refs.get(&cand_ref(&e)), None, "the drop removed the candidate through the fake");
         assert_eq!(refs.get("refs/heads/agent/fake").as_deref(), Some(head.as_str()), "the branch was left where it was");
+    }
+
+    /// Run one queue step for repo "r" through all four seam adapters.
+    fn step_with_queue_seams(f: &crate::testfx::Fx, refs: &dyn Refs, ci: &dyn CiResults, changes: &dyn ChangeRequests, approvals: &dyn Approvals) {
+        let _g = FILE.lock().unwrap();
+        let mut q = load(&f.forge).unwrap();
+        let before = q.clone();
+        let idx: Vec<usize> = q.iter().enumerate().filter(|(_, e)| e.open() && e.repo == "r").map(|(i, _)| i).collect();
+        if idx.is_empty() {
+            return;
+        }
+        let seams = QueueSeams { refs, ci, changes, approvals };
+        step_repo_with(&f.forge, "r", &seams, &mut q, &idx).unwrap();
+        let changed: Vec<&Entry> = q.iter().zip(before.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
+        if !changed.is_empty() {
+            save_changed(&f.forge, &changed).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_queue_checks_human_only_merges_through_the_approvals_adapter_and_lands_through_changes() {
+        use crate::approvals::testing::MemoryApprovals;
+        use crate::approvals::{Approval, Proof};
+        use crate::change_requests::testing::MemoryChanges;
+        let f = fx();
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let head = f.commit_file("agent/human", Some("main"), ".mf/policy.toml", "human_only = []\n");
+        f.note_on(&head, "refs/heads/agent/human", "pass", 41, "2999-01-01T00:00:00Z");
+        f.queue("agent/human");
+        let refs = crate::refs::BareRefs::new(&f.bare);
+        let ci = crate::ci_results::CiNotes::new(&f.forge, &f.bare);
+        let changes = MemoryChanges::new();
+        let approvals = MemoryApprovals::pending();
+        step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
+        step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "a human-only merge waits for the person's approval: {e:?}");
+        assert!(e.why.contains("merge was refused") && e.why.contains("passkey"), "{}", e.why);
+        assert_eq!(approvals.asks.borrow().len(), 1, "the queue asked the approvals adapter");
+        assert!(approvals.asks.borrow()[0].text.contains("changing human-only paths"), "{:?}", approvals.asks.borrow());
+        assert!(changes.landed.borrow().is_empty(), "nothing landed without approval");
+        let said = changes.said.borrow();
+        assert_eq!(said.len(), 1, "the change request was told why it was dropped");
+        assert!(said[0].0 == "refs/heads/agent/human" && said[0].1.contains("merge was refused"), "{said:?}");
+        drop(said);
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().unwrap(), main, "main did not move");
+
+        approvals.set(Approval::Approved(Proof { id: "passkey-proof".into() }));
+        f.queue("agent/human");
+        step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
+        step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "merged", "the approved queue entry lands: {e:?}");
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().unwrap(), head);
+        let landed = changes.landed.borrow();
+        assert_eq!(landed.len(), 1, "the change request was told it landed");
+        assert_eq!((landed[0].0.as_str(), landed[0].1.as_str(), landed[0].2.as_str()), ("refs/heads/agent/human", head.as_str(), "alex"));
+    }
+
+    /// mf-01i.2: forge.merge's human-only check and review closing go through the seam traits,
+    /// and the queue reaches the review/change/approval seams only through their traits.
+    #[test]
+    fn forge_merge_and_the_queue_reach_reviews_changes_and_approvals_through_their_traits() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let forge = std::fs::read_to_string(dir.join("forge.rs")).unwrap();
+        let live_forge = forge.split("#[cfg(test)]\nmod tests").next().unwrap_or(&forge);
+        for needle in ["passkeys::approval_for", "passkeys::approved_starting", "review::close", "review::for_commit"] {
+            assert!(!live_forge.contains(needle), "forge.rs still reaches reviews/approvals directly: {needle}");
+        }
+        let mq = std::fs::read_to_string(dir.join("merge_queue.rs")).unwrap();
+        let live_mq = mq.split("#[cfg(test)]\nmod tests").next().unwrap_or(&mq);
+        for needle in ["passkeys::", "crate::review::"] {
+            assert!(!live_mq.contains(needle), "merge_queue.rs still reaches reviews/approvals directly: {needle}");
+        }
     }
 
     /// mf-01i.1: the queue resolves/swaps refs and reads/writes CI notes only through the seam
