@@ -1,4 +1,6 @@
-/* Everything global in one import (rooms.css is separate: import it on pages that use rooms). Order of layers: tokens, base, layout, then your own CSS. */
+/* Everything global in one import (rooms.css is separate: import it on pages that use rooms). Order of
+   layers: tokens, base, layout, controls, parts, rooms; your own CSS, in no layer, wins over all of them.
+   fonts.css is in no layer: it holds only @font-face rules. */
 @layer ma.tokens, ma.base, ma.layout, ma.controls, ma.parts, ma.rooms;
 @import "./styles/fonts.css";
 @import "./styles/tokens.css";

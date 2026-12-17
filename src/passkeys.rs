@@ -490,12 +490,65 @@ if ('onpagereveal' in window) {
 // a row's key to its last state; the first draw only records.
 const seen = new Map();
 function settle(root) {
-  for (const tr of root.querySelectorAll('tr[data-key]')) {
+  for (const tr of root.querySelectorAll('[data-key]')) {
     const was = seen.get(tr.dataset.key), now = tr.dataset.state;
     if (was !== undefined && was !== now) tr.classList.add('mf-settle');
     seen.set(tr.dataset.key, now);
   }
 }
+// The pages draw records with ma's parts (docs/parts.html): a .ma-list of rows inside a section
+// whose .ma-section-head carries its heading and count. These make one from plain values or nodes.
+const mfNode = x => x instanceof Node ? x : document.createTextNode(x == null ? '' : String(x));
+function mfSpan(cls, xs) { const s = document.createElement('span'); if (cls) s.className = cls; for (const x of xs) s.append(mfNode(x)); return s; }
+function mfList(rows) {
+  const ul = document.createElement('ul'); ul.className = 'ma-list';
+  for (const r of rows) {
+    const li = document.createElement('li');
+    if (r.tone) li.dataset.tone = r.tone;
+    if (r.cls) li.className = r.cls;
+    if (r.on) li.classList.add('on');
+    if (r.key) { li.dataset.key = r.key[0]; li.dataset.state = r.key[1]; }
+    if (r.click) li.onclick = r.click;
+    if (r.id != null && r.id !== '') li.append(mfSpan('ma-list-id', [r.id]));
+    li.append(mfSpan('ma-list-name', [r.name == null ? '' : r.name]));
+    if (r.end != null && r.end !== '') li.append(mfSpan('ma-list-end', Array.isArray(r.end) ? r.end : [r.end]));
+    const sub = (r.sub || []).filter(x => x != null && x !== '');
+    if (sub.length) li.append(mfSpan('ma-list-sub', sub));
+    if (r.actions && r.actions.length) li.append(mfSpan('ma-row-actions', r.actions));
+    ul.append(li);
+  }
+  return ul;
+}
+function mfHead(title, count, level) {
+  const head = document.createElement('header'); head.className = 'ma-section-head';
+  const h = document.createElement(level || 'h2'); h.textContent = title; head.append(h);
+  if (count != null) head.append(mfSpan('ma-n', [count]));
+  return head;
+}
+function mfSection(title, rows, opts) {
+  opts = opts || {};
+  const box = document.createElement('section'); box.className = 'mf-section';
+  const head = mfHead(title, rows.length || opts.count, opts.level);
+  for (const x of opts.head || []) head.append(mfNode(x));
+  box.append(head);
+  if (!rows.length) { const p = document.createElement('p'); p.className = 'none'; p.textContent = opts.empty || 'Empty.'; box.append(p); }
+  else box.append(mfList(rows));
+  return box;
+}
+// ma's .ma-id part: a machine id at the line's size, and its button copies the full value on a
+// click, saying " copied" through ma's stylesheet (ma's copyIds, in CSS only here).
+function mfCodeId(text, full) { const c = document.createElement('code'); c.className = 'ma-id'; if (full) c.title = full; c.textContent = text; return c; }
+function mfId(text, full) { const b = document.createElement('button'); b.type = 'button'; b.className = 'ma-id'; if (full) { b.dataset.full = full; b.title = full; } b.textContent = text; return b; }
+function copyIds() {
+  document.addEventListener('click', e => {
+    const b = e.target && e.target.closest && e.target.closest('button.ma-id[data-full]');
+    if (!b) return;
+    const done = ok => { b.dataset.maCopied = ok ? '' : 'failed'; clearTimeout(b.mfCopy); b.mfCopy = setTimeout(() => { delete b.dataset.maCopied; }, 1500); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(b.dataset.full).then(() => done(true), () => done(false));
+    else done(false);
+  });
+}
+copyIds();
 const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const unb64u = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/') + '==='.slice((s.length+3)%4)), c => c.charCodeAt(0));
 async function post(path, body) { const r = await fetch(path, {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body)}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; }
@@ -504,14 +557,14 @@ function say(t) { document.getElementById('out').textContent = t; }
 function ago(iso) { const t = Date.parse(iso); if (!t) return ''; const s = Math.max(0, (Date.now() - t) / 1000);
   return s < 60 ? 'now' : s < 3600 ? Math.round(s / 60) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' d ago'; }
 function took(s) { return s == null ? '' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h'; }
-</script>"#;
+</script><body class="ma-grid">"#;
 
 /// `GET /ui/enrol?code=...`: makes a passkey for the code's person.
 pub fn enrol_page() -> String {
     format!(
         r#"{PAGE_HEAD}
 <h1>Enrol a passkey</h1><p>This makes a passkey for microforge on this device. It is how you approve what only a person may.</p>
-<p><label>Name it <input id="name" value="" placeholder="e.g. laptop"></label></p><button id="go">Make the passkey</button><div id="out"></div>
+<form class="ma-form" id="enrol"><label for="name">Name it</label><input id="name" value="" placeholder="e.g. laptop"><div class="ma-form-actions"><button id="go" type="button">Make the passkey</button></div></form><div id="out"></div>
 <script>
 const code = new URLSearchParams(location.search).get('code');
 document.getElementById('go').onclick = async () => {{ try {{

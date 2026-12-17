@@ -3,8 +3,17 @@
   *, *::before, *::after { box-sizing: border-box; }
   /* the scrollbar's space is always kept, so a page doesn't shift sideways between long and short views */
   html { -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
-  @media (min-width: 64rem) { html { font-size: 112.5%; } }
-  body { margin: 0; background: var(--ma-bg); color: var(--ma-fg); font: 400 1rem / var(--ma-lh) var(--ma-serif); font-optical-sizing: auto; }
+  html { font-size: var(--ma-root-size); }
+  body { margin: 0; background: var(--ma-bg); color: var(--ma-fg); font: var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-serif); font-optical-sizing: auto; }
   .ma-dark, .ma-light { background: var(--ma-bg); color: var(--ma-fg); }
-  :where(h1, h2, h3, p, blockquote, figure) { margin: 0; }
+  :where(h1, h2, h3, h4, p, blockquote, figure) { margin: 0; }
+  /* headings below the page's title (an <ma-headline>), in the interface voice, one baseline each, so
+     a level reads at a glance: h2 a section, h3 a group in it, h4 an item. Sizes from --ma-h2-size,
+     --ma-h3-size and --ma-h4-size; a heading never falls back to body text or the machine voice. */
+  :where(h2) { font: var(--ma-weight-strong) var(--ma-h2-size) / var(--ma-lh) var(--ma-sans); }
+  :where(h3) { font: var(--ma-weight-strong) var(--ma-h3-size) / var(--ma-lh) var(--ma-sans); }
+  :where(h4) { font: var(--ma-weight-medium) var(--ma-h4-size) / var(--ma-lh) var(--ma-sans); }
+  /* hidden means hidden: every ma rule that sets display (.ma-sub, a part, a component's :host)
+     would otherwise beat the browser's own [hidden]. until-found keeps its own behaviour. */
+  :where([hidden]:not([hidden="until-found"])) { display: none !important; }
 }

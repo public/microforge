@@ -49,11 +49,11 @@ const link = (href, text) => {{ const a = el('a', text); a.href = href; return a
 async function get(path, asText) {{ const r = await fetch(path); if (r.status === 401) {{ location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }} if (!r.ok) {{ let m = r.status; try {{ m = (await r.json()).error || m; }} catch (_) {{}} throw new Error(m); }} return asText ? r.text() : r.json(); }}
 const live = s => s === 'running' || s === 'queued';
 const short = r => r.replace(/^refs\/heads\//, '');
+const when = iso => {{ const w = el('span', ago(iso), 'when'); w.title = iso; return w; }};
 const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub'), logEl = document.getElementById('log'), logBar = document.getElementById('logbar');
 const here = link('/ui/ci', 'CI'); here.setAttribute('aria-current', 'page');
 nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/packages', 'Packages'), here);
 if (repo) nav.append(link('/ui/ci/' + encodeURIComponent(repo), repo));
-function row(cells) {{ const tr = el('tr'); for (const c of cells) {{ const td = el('td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
 function status(s) {{ return el('span', s || 'none', 's ' + (s || '')); }}
 // A job's waiting and running apart, never one total (mf-og6); an old note has only its duration.
 // A running job and the run say what is left from the run's own medians (mf-lhk), as the queue page does.
@@ -71,14 +71,13 @@ const jobTiming = (j, typical) => {{
   if (j.status === 'queued' && j.started) return 'waiting ' + took(secsSince(j.started));
   return j.waited_s != null && j.ran_s != null ? 'ran ' + took(j.ran_s) + ' after waiting ' + took(j.waited_s) : took(j.duration_s);
 }};
-const head = cells => {{ const tr = row(cells); tr.className = 'head'; return tr; }};
 // A failed run leads with its annotations (mf-i1t): failed test, where, why; the log is a click away.
 function annotationBox(ann) {{
   const jobs = (ann && ann.jobs) || {{}}, rows = [];
   for (const [job, j] of Object.entries(jobs)) for (const a of (j.annotations || [])) rows.push([job, a]);
   if (!rows.length) return null;
-  const box = el('section'), list = el('ul', null, 'annotations');
-  box.append(el('h2', 'Annotations (' + rows.length + ')'));
+  const box = el('section', null, 'mf-section'), list = el('ul', null, 'annotations');
+  box.append(mfHead('Annotations', rows.length));
   for (const [job, a] of rows) {{
     const li = el('li'), head = el('p', null, 'th-head');
     head.append(el('span', a.level || 'error', 's ' + (a.level === 'error' ? 'fail' : 'waiting')), el('code', job));
@@ -95,16 +94,19 @@ function annotationBox(ann) {{
   box.append(list); return box;
 }}
 async function repos() {{
-  const rs = await get('/api/repos'); const t = el('table');
-  for (const r of rs) t.append(row([link('/ui/ci/' + encodeURIComponent(r), r)]));
-  body.replaceChildren(t);
+  const rs = await get('/api/repos');
+  body.replaceChildren(mfSection('Repos', rs.map(r => ({{ name: link('/ui/ci/' + encodeURIComponent(r), r) }}))));
 }}
 async function branches() {{
   document.getElementById('h').textContent = repo;
-  const bs = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/branches'); const t = el('table');
-  t.append(head(['', 'branch', 'CI', 'started']));
-  for (const b of bs) {{ const w = el('span', ago(b.started), 'when'); if (b.started) w.title = b.started; const tr = row([status(b.status), link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(b.ref)), short(b.ref)), b.summary, w]); tr.dataset.key = b.ref; tr.dataset.state = (b.status || '') + ' ' + (b.sha || ''); t.append(tr); }}
-  body.replaceChildren(t);
+  const bs = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/branches');
+  const rows = bs.map(b => ({{
+    key: [b.ref, (b.status || '') + ' ' + (b.sha || '')],
+    name: link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(b.ref)), short(b.ref)),
+    end: status(b.status),
+    sub: [b.summary, b.started ? when(b.started) : ''],
+  }}));
+  body.replaceChildren(mfSection('Branches', rows));
   settle(body);
   if (bs.some(b => live(b.status))) setTimeout(() => branches().catch(e => say(e.message)), 5000);
 }}
@@ -178,16 +180,21 @@ async function run() {{
     get('/api/repos/' + encodeURIComponent(repo) + '/ci/annotations?ref=' + encodeURIComponent(only || branch))
   ]);
   ci = st.ci; sha = st.sha || '';
-  const parts = [el('code', (st.sha || '').slice(0, 12)), ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
+  const parts = [st.sha ? mfId((st.sha || '').slice(0, 12), st.sha) : '', ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
   if (ci && ci.status === 'running' && ci.started) {{
     const left = leftOf(ci.started, st.typical);
     parts.push(' · ', el('span', 'running ' + took(secsSince(ci.started)) + (left ? ' · ' + left : ''), 'when'));
   }}
   parts.push(' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'), ' · ', link('/ui/packages/' + encodeURIComponent(repo), 'Packages'));
   sub.replaceChildren(...parts);
-  const t = el('table'); t.append(head(['', 'job', 'summary', 'took']));
-  for (const j of (ci && ci.jobs) || []) {{ const r = row([status(j.status), j.job, j.summary, el('span', jobTiming(j, st.typical), 'when')]); r.className = 'job' + (job === j.job ? ' on' : ''); r.onclick = () => {{ job = j.job; stopStream(); run(); }}; t.append(r); }}
-  // The whole log is a link by the log, not a table row pretending to be a job (mf-lhk).
+  const jobs = ((ci && ci.jobs) || []).map(j => ({{
+    cls: 'mf-job', on: job === j.job, click: () => {{ job = j.job; stopStream(); run(); }},
+    key: [j.job, (j.status || '') + ' ' + (j.started || j.box_started || '')],
+    id: j.job, name: j.summary || j.job, end: status(j.status),
+    sub: [el('span', jobTiming(j, st.typical), 'when')],
+  }}));
+  const t = mfSection('Jobs', jobs, {{ count: jobs.length, empty: 'No jobs.' }});
+  // The whole log is a link by the log, not a list row pretending to be a job (mf-lhk).
   if (ci && ci.run != null) {{
     const whole = link('#', 'whole log'); whole.onclick = e => {{ e.preventDefault(); job = null; stopStream(); run(); }};
     if (!job) whole.setAttribute('aria-current', 'page');
@@ -221,7 +228,6 @@ const enc = s => s.split('/').map(encodeURIComponent).join('/');
 const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
 const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
 async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
-function row(cells, tag) { const tr = el('tr'); for (const c of cells) { const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); } return tr; }
 const when = iso => { const w = el('span', ago(iso), 'when'); w.title = iso; return w; };
 const short = s => (s || '').slice(0, 12);
 const bytes = n => n < 1000 ? n + ' B' : n < 1000000 ? (n / 1000).toFixed(1) + ' KB' : (n / 1000000).toFixed(1) + ' MB';
@@ -232,56 +238,58 @@ nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link
 if (repo) nav.append(link('/ui/packages/' + encodeURIComponent(repo), repo));
 if (pkg) nav.append(link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(pkg), pkg));
 async function drawRepos() {
-  const rs = await get('/api/repos'); const t = el('table'); t.append(row(['repo'], 'th'));
-  for (const r of rs) t.append(row([link('/ui/packages/' + encodeURIComponent(r), r)]));
+  const rs = await get('/api/repos');
+  body.replaceChildren(mfSection('Repos', rs.map(r => ({ name: link('/ui/packages/' + encodeURIComponent(r), r) }))));
   sub.textContent = rs.length + (rs.length === 1 ? ' repo.' : ' repos.');
-  body.replaceChildren(t);
 }
 async function drawPackages() {
   document.getElementById('h').textContent = 'Packages: ' + repo;
   const ps = await get('/api/repos/' + encodeURIComponent(repo) + '/packages');
-  const t = el('table'); t.append(row(['package', 'newest', 'versions', 'pinned'], 'th'));
-  for (const p of ps) t.append(row([
-    link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(p.package), p.package),
-    p.newest == null ? '' : link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(p.package) + '/' + encodeURIComponent(p.newest), p.newest),
-    String(p.versions || 0), p.pinned ? String(p.pinned) : '—'
-  ]));
-  if (!ps.length) t.append(row(['No packages.', '', '', '']));
+  const rows = ps.map(p => ({
+    key: [p.package, String(p.versions || 0) + ' ' + (p.pinned || 0)],
+    name: link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(p.package), p.package),
+    end: p.newest == null ? '' : link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(p.package) + '/' + encodeURIComponent(p.newest), p.newest),
+    sub: [String(p.versions || 0) + (p.versions === 1 ? ' version' : ' versions'), 'newest', p.pinned ? p.pinned + ' pinned' : 'unpinned'],
+  }));
+  body.replaceChildren(mfSection('Packages: ' + repo, rows, { empty: 'No packages.' }));
   sub.textContent = ps.length + (ps.length === 1 ? ' package.' : ' packages.');
-  body.replaceChildren(t);
 }
 async function drawVersions() {
   document.getElementById('h').textContent = 'Package: ' + repo + '/' + pkg;
   const vs = await get('/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg));
-  const t = el('table'); t.append(row(['version', 'when', 'by', 'run', 'commit', 'pinned', 'signed'], 'th'));
-  for (const v of vs) {
-    const commit = v.commit ? link('/ui/ci/' + encodeURIComponent(repo) + '/main?sha=' + encodeURIComponent(v.commit), short(v.commit)) : '—';
-    t.append(row([
-      link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(v.version), v.version),
-      when(v.created), who(v), v.run != null ? 'run ' + v.run : '—', commit, v.pinned ? 'pinned' : '—', v.signed ? 'signed' : '—'
-    ]));
-  }
-  if (!vs.length) t.append(row(['No versions.', '', '', '', '', '', '']));
+  const rows = vs.map(v => {
+    const commit = v.commit ? link('/ui/ci/' + encodeURIComponent(repo) + '/main?sha=' + encodeURIComponent(v.commit), short(v.commit)) : '';
+    return {
+      key: [v.version, (v.pinned ? 'pinned ' : '') + (v.signed ? 'signed' : '')],
+      id: v.run != null ? 'run ' + v.run : '',
+      name: link('/ui/packages/' + encodeURIComponent(repo) + '/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(v.version), v.version),
+      end: commit ? [el('span', 'commit '), commit] : '',
+      sub: [when(v.created), 'by ' + who(v), v.run != null ? 'run ' + v.run : '', commit ? 'commit' : '', v.pinned ? 'pinned' : 'unpinned', v.signed ? 'signed' : 'unsigned'],
+    };
+  });
+  body.replaceChildren(mfSection('Versions: ' + repo + '/' + pkg, rows, { empty: 'No versions.' }));
   sub.textContent = vs.length + (vs.length === 1 ? ' version, newest first.' : ' versions, newest first.');
-  body.replaceChildren(t);
 }
 async function drawVersion() {
   document.getElementById('h').textContent = pkg + ' ' + ver;
   const v = await get('/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver));
-  const facts = [el('code', ver), ' ', when(v.created), ' by ' + who(v), v.pinned ? ' · pinned' : '', v.signed ? ' · signed' : ''];
+  const facts = [mfCodeId(ver, ver), ' ', when(v.created), ' by ' + who(v), v.pinned ? ' · pinned' : '', v.signed ? ' · signed' : ''];
   if (v.run != null) facts.push(' · run ' + v.run);
   if (v.commit) facts.push(' · commit ', link('/ui/ci/' + encodeURIComponent(repo) + '/main?sha=' + encodeURIComponent(v.commit), short(v.commit)));
   sub.replaceChildren(...facts);
   const sigs = new Set((v.files || []).filter(f => f.name.endsWith('.sig')).map(f => f.name));
-  const t = el('table'); t.append(row(['file', 'size', 'sha256', 'signature'], 'th'));
-  for (const f of v.files || []) {
+  const rows = (v.files || []).map(f => {
     const base = '/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver) + '/' + encodeURIComponent(f.name);
     const sig = (v.files || []).find(x => x.name === f.name + '.sig');
-    const sigLink = sig ? link('/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver) + '/' + encodeURIComponent(sig.name), sig.name) : (sigs.has(f.name) ? '—' : '—');
-    t.append(row([link(base, f.name), bytes(f.size), el('code', f.sha256), sigLink]));
-  }
-  if (!(v.files || []).length) t.append(row(['No files.', '', '', '']));
-  body.replaceChildren(t);
+    const sigLink = sig ? link('/api/repos/' + encodeURIComponent(repo) + '/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver) + '/' + encodeURIComponent(sig.name), sig.name) : (sigs.has(f.name) ? '—' : 'no signature');
+    return {
+      key: [f.name, f.sha256],
+      name: link(base, f.name),
+      end: bytes(f.size),
+      sub: [mfCodeId(f.sha256, f.sha256), sigLink],
+    };
+  });
+  body.replaceChildren(mfSection('Files', rows, { empty: 'No files.' }));
 }
 (repo ? (pkg ? (ver ? drawVersion() : drawVersions()) : drawPackages()) : drawRepos()).catch(e => say(e.message));
 </script>"#
@@ -303,7 +311,6 @@ const link = (href, text) => { const a = el('a', text); a.href = href; return a;
 const enc = s => s.split('/').map(encodeURIComponent).join('/');
 const short = r => r.replace(/^refs\/heads\//, '');
 async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
-function row(cells, tag) { const tr = el('tr'); for (const c of cells) { const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); } return tr; }
 const status = s => el('span', s || 'waiting', 's ' + (s || 'waiting'));
 // The queue's short states, each with its shape as the page's other states have one (mf-gs3).
 const stateWord = s => s === 'testing' || s === 'running' ? 'testing' : s === 'passed' || s === 'pass' ? 'passed' : s === 'failed' || s === 'fail' || s === 'error' ? 'failed' : s === 'in the batch' || s === 'rebased' ? 'in the batch' : 'waiting';
@@ -324,13 +331,6 @@ const ciOf = b => {
   const a = link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)) + '?sha=' + b.candidate, '');
   a.append(b.ci === 'pass' ? el('span', 'merging', 's running') : status(b.ci)); a.title = 'the merge queue\'s run of ' + b.candidate.slice(0, 12); return a;
 };
-function section(title, rows, head, keys) {
-  const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
-  if (!rows.length) { box.append(el('p', 'Empty.', 'none')); return box; }
-  const t = el('table'); if (head) t.append(row(head, 'th'));
-  rows.forEach((r, k) => { const tr = row(r); if (keys && keys[k]) { tr.dataset.key = keys[k][0]; tr.dataset.state = keys[k][1]; } t.append(tr); });
-  box.append(t); return box;
-}
 const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '') + ' ' + (b.threads_open || 0)];
 // Each job of a candidate's run: its own state (a running job whose box hasn't started is queued
 // for room), and how long it ran or has waited, never one total (mf-og6, mf-jvr).
@@ -379,8 +379,9 @@ function drainLine(drain, id) {
   const said = [];
   if (drain && (drain.draining || drain.turn != null)) {
     const n = (drain.running || []).length;
-    said.push(el('p', drain.draining ? 'CI is drained: no new runs start until mf restarts (' + n + ' still going).'
-      : 'CI is paused for a deploy: runs queued before it go on (' + (drain.before_turn || 0) + ' not started), later ones wait until it is done. Waiting for ' + n + ' run(s) still going.', 'paused'));
+    const saidP = el('p', drain.draining ? 'CI is drained: no new runs start until mf restarts (' + n + ' still going).'
+      : 'CI is paused for a deploy: runs queued before it go on (' + (drain.before_turn || 0) + ' not started), later ones wait until it is done. Waiting for ' + n + ' run(s) still going.', 'ma-callout');
+    saidP.dataset.tone = 'live'; said.push(saidP);
   }
   if (drain && drain.nodes_text) document.getElementById('sub').textContent += ' ' + drain.nodes_text + '.';
   box.replaceChildren(...said);
@@ -392,13 +393,12 @@ if (repo) nav.append(link('/ui/queue/' + encodeURIComponent(repo), repo));
 async function drawRepos() {
   const [repos, queues] = await Promise.all([get('/api/repos'), get('/api/merge-queue')]);
   const byRepo = new Map(queues.map(q => [q.repo, q]));
-  const t = el('table'); t.append(row(['repo', 'in the queue'], 'th'));
-  for (const r of repos) {
+  const rows = repos.map(r => {
     const n = ((byRepo.get(r)?.places) || []).filter(p => !/^refs\/heads\/__dolt_/.test(p.ref)).length;
-    t.append(row([link('/ui/queue/' + encodeURIComponent(r), r), n + (n === 1 ? ' branch' : ' branches')]));
-  }
+    return { name: link('/ui/queue/' + encodeURIComponent(r), r), end: n + (n === 1 ? ' branch' : ' branches') };
+  });
   document.getElementById('sub').textContent = repos.length + (repos.length === 1 ? ' repo.' : ' repos.');
-  document.getElementById('body').replaceChildren(t);
+  document.getElementById('body').replaceChildren(mfSection('Repos', rows));
 }
 async function drawQueue() {
   document.getElementById('h').textContent = 'Queue: ' + repo;
@@ -410,9 +410,12 @@ async function drawQueue() {
   // job's state and time, a failed batch's bisection, then what waits for the next batch.
   const block = q.batch && q.batch.batch ? q.batch : null;
   if (!live.length) {
-    out.push(section('Merge queue: ' + repo, []));
+    out.push(mfSection('Merge queue: ' + repo, []));
   } else if (!block) {
-    out.push(section('Merge queue: ' + repo, live.map(b => [String(b.merge_queue.place), branchLink(b), issueCell(b), ciOf(b), state(b.merge_queue.state)]), ['#', 'branch', 'issue', 'CI', 'state'], live.map(keyOf)));
+    out.push(mfSection('Merge queue: ' + repo, live.map(b => ({
+      key: keyOf(b), id: '#' + b.merge_queue.place, name: branchLink(b),
+      end: state(b.merge_queue.state), sub: [issueCell(b), ciOf(b)],
+    }))));
   } else {
     const byRef = new Map(live.map(b => [b.ref, b]));
     // Which branches the run going now includes (Alex, 2026-12-12: the state column didn't make
@@ -431,29 +434,25 @@ async function drawQueue() {
     };
     const rows = block.batch.filter(e => byRef.has(e.ref)).map((e, i) => {
       const b = byRef.get(e.ref);
-      return [String(e.place), branchLink(b), issueCell(b), rowState(e, i)];
+      return { key: keyOf(b), id: '#' + e.place, name: branchLink(b), sub: [issueCell(b)], end: rowState(e, i) };
     });
-    const box = section('Batch under test: ' + repo, rows, ['#', 'branch', 'issue', 'status'], block.batch.filter(e => byRef.has(e.ref)).map(e => keyOf(byRef.get(e.ref))));
+    const box = mfSection('Batch under test: ' + repo, rows);
     // The batch's runs, newest first: what each tested and how it ended; the one going now with its jobs.
-    const runs = block.batch.filter(e => e.run != null).sort((a, b) => b.run - a.run).map(e => {
-      const r = link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(e.ref)) + (e.candidate ? '?sha=' + e.candidate : ''), 'run ' + e.run);
-      return [r, span(e), state(e.state), now && e.ref === now.ref ? jobsOf(e) : ''];
-    });
-    if (runs.length) {
-      const t = el('table'); t.append(row(['run', 'tested', 'result', 'jobs'], 'th')); runs.forEach(r => t.append(row(r)));
-      box.append(el('h3', 'Runs of this batch'), t);
-    }
-    const line = el('p', batchLine(block), 'when');
-    const head = box.querySelector('h2, h3');
-    if (head) head.after(line); else box.prepend(line);
+    const runs = block.batch.filter(e => e.run != null).sort((a, b) => b.run - a.run).map(e => ({
+      id: link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(e.ref)) + (e.candidate ? '?sha=' + e.candidate : ''), 'run ' + e.run),
+      name: el('span', span(e)), end: state(e.state), sub: [now && e.ref === now.ref ? jobsOf(e) : ''],
+    }));
+    if (runs.length) box.append(mfSection('Runs of this batch', runs, { level: 'h3' }));
+    const line = el('p', batchLine(block), 'ma-meta-line');
+    box.querySelector('.ma-section-head').after(line);
     // Just queued, before the first step built a candidate: only the next batch is there yet.
     if (block.batch.length) out.push(box);
     if (block.next.length) {
       const next = block.next.filter(e => byRef.has(e.ref)).map(e => {
         const b = byRef.get(e.ref);
-        return [String(e.place), branchLink(b), issueCell(b), state('waiting')];
+        return { key: keyOf(b), id: '#' + e.place, name: branchLink(b), sub: [issueCell(b)], end: state('waiting') };
       });
-      out.push(section('Waiting for the next batch: ' + repo, next, ['#', 'branch', 'issue', 'state'], block.next.filter(e => byRef.has(e.ref)).map(e => keyOf(byRef.get(e.ref)))));
+      out.push(mfSection('Waiting for the next batch: ' + repo, next));
     }
   }
   document.getElementById('sub').textContent = live.length + (live.length === 1 ? ' branch in the merge queue.' : ' branches in the merge queue.');
@@ -485,7 +484,6 @@ const link = (href, text) => { const a = el('a', text); a.href = href; return a;
 const enc = s => s.split('/').map(encodeURIComponent).join('/');
 const short = r => r.replace(/^refs\/heads\//, '');
 async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
-function row(cells, tag) { const tr = el('tr'); for (const c of cells) { const td = el(tag || 'td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); } return tr; }
 const status = s => el('span', s || 'waiting', 's ' + (s || 'waiting'));
 const issueCell = b => b.issue ? (b.issue_url ? link(b.issue_url, b.issue) : b.issue) : '';
 const branchLink = b => {
@@ -493,13 +491,6 @@ const branchLink = b => {
   if (!b.threads_open) return a;
   const c = el('span', null, 'branch'); c.append(a, link('/ui/review/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), b.threads_open + (b.threads_open === 1 ? ' open thread' : ' open threads'))); return c;
 };
-function section(title, rows, head, keys) {
-  const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
-  if (!rows.length) { box.append(el('p', 'Empty.', 'none')); return box; }
-  const t = el('table'); if (head) t.append(row(head, 'th'));
-  rows.forEach((r, k) => { const tr = row(r); if (keys && keys[k]) { tr.dataset.key = keys[k][0]; tr.dataset.state = keys[k][1]; } t.append(tr); });
-  box.append(t); return box;
-}
 // How long a branch has waited for CI, and how long its runs usually take (mf-og6).
 const timing = b => {
   const secs = iso => (Date.now() - Date.parse(iso)) / 1000, apart = (a, z) => (Date.parse(z) - Date.parse(a)) / 1000;
@@ -522,10 +513,8 @@ nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), here
 if (repo) nav.append(link('/ui/branches/' + encodeURIComponent(repo), repo));
 async function drawRepos() {
   const repos = await get('/api/repos');
-  const t = el('table'); t.append(row(['repo'], 'th'));
-  for (const r of repos) t.append(row([link('/ui/branches/' + encodeURIComponent(r), r)]));
   document.getElementById('sub').textContent = repos.length + (repos.length === 1 ? ' repo.' : ' repos.');
-  document.getElementById('body').replaceChildren(t);
+  document.getElementById('body').replaceChildren(mfSection('Repos', repos.map(r => ({ name: link('/ui/branches/' + encodeURIComponent(r), r) }))));
 }
 async function drawBranches() {
   document.getElementById('h').textContent = 'Branches: ' + repo;
@@ -538,11 +527,20 @@ async function drawBranches() {
   const agent = live.filter(b => b.waiting_on === 'agent').length;
   const pending = live.filter(b => b.waiting_on === 'pending').length;
   const out = [];
-  out.push(section('Waiting for CI', ci.map(b => [branchLink(b), issueCell(b), status(b.ci), timing(b)]), ['branch', 'issue', 'CI', 'waiting'], ci.map(b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.threads_open || 0)])));
-  out.push(section('Review requested', review.map(b => [branchLink(b), issueCell(b), el('span', b.why || 'review requested', 's open')]), ['branch', 'issue', 'state'], review.map(b => [b.repo + ' ' + b.ref, (b.why || '') + ' ' + (b.threads_open || 0)])));
-  const greenBox = section('CI passed, not queued', green.map(b => [branchLink(b), issueCell(b), el('span', 'ready to merge', 's pass')]), ['branch', 'issue', 'state'], green.map(b => [b.repo + ' ' + b.ref, 'ready to merge ' + (b.threads_open || 0)]));
+  out.push(mfSection('Waiting for CI', ci.map(b => ({
+    key: [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.threads_open || 0)],
+    name: branchLink(b), end: status(b.ci), sub: [issueCell(b), timing(b)],
+  }))));
+  out.push(mfSection('Review requested', review.map(b => ({
+    key: [b.repo + ' ' + b.ref, (b.why || '') + ' ' + (b.threads_open || 0)],
+    name: branchLink(b), end: el('span', b.why || 'review requested', 's open'), sub: [issueCell(b)],
+  }))));
+  const greenBox = mfSection('CI passed, not queued', green.map(b => ({
+    key: [b.repo + ' ' + b.ref, 'ready to merge ' + (b.threads_open || 0)],
+    name: branchLink(b), end: el('span', 'ready to merge', 's pass'), sub: [issueCell(b)],
+  })));
   const note = el('p', 'Branches whose CI passed that nobody has queued. Their agent runs mf merge --queue <branch>, or deletes them.', 'dim');
-  const gh = greenBox.querySelector('h2'); if (gh) gh.after(note); else greenBox.prepend(note);
+  greenBox.querySelector('.ma-section-head').after(note);
   out.push(greenBox);
   document.getElementById('sub').textContent = live.length + (live.length === 1 ? ' branch' : ' branches') + ' not in a merge queue: ' + ci.length + ' waiting for CI, ' + review.length + ' with review requested, ' + green.length + ' with CI passed; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.');
   document.getElementById('body').replaceChildren(...out);
@@ -563,38 +561,36 @@ tick();
 /// every value set as text. Branches, reviews and failing CI belong to the agents that own them and
 /// are on `/ui/queue` (Alex: a long list of failed builds that didn't need him, and slow).
 pub fn needs_page() -> String {
-    format!(
-        r#"{PAGE_HEAD}
-<nav id="nav">{NAV_LOGO}<a href="/ui/needs" aria-current="page">What needs you</a><a href="/ui/queue">Queue</a><a href="/ui/branches">Branches</a><a href="/ui/ci">CI</a><a href="/ui/packages">Packages</a></nav><h1>What needs you</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
+    PAGE_HEAD.to_string()
+        + r#"<nav id="nav">"# + NAV_LOGO + r#"<a href="/ui/needs" aria-current="page">What needs you</a><a href="/ui/queue">Queue</a><a href="/ui/branches">Branches</a><a href="/ui/ci">CI</a><a href="/ui/packages">Packages</a></nav><h1>What needs you</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
 <script>
-const el = (tag, text, cls) => {{ const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }};
-const link = (href, text) => {{ const a = el('a', text); a.href = href; return a; }};
-async function get(path) {{ const r = await fetch(path); if (r.status === 401) {{ location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); }} if (!r.ok) {{ let m = r.status; try {{ m = (await r.json()).error || m; }} catch (_) {{}} throw new Error(m); }} return r.json(); }}
-function row(cells) {{ const tr = el('tr'); for (const c of cells) {{ const td = el('td'); if (c instanceof Node) td.append(c); else td.textContent = c ?? ''; tr.append(td); }} return tr; }}
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
+async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
 const status = s => el('span', s || 'none', 's ' + (s || ''));
-function section(title, rows, head) {{
-  const box = el('div'); box.append(el('h2', title + (rows.length ? ' (' + rows.length + ')' : '')));
-  if (!rows.length) {{ box.append(el('p', 'Nothing.', 'none')); return box; }}
-  const t = el('table'); if (head) t.append(row(head)); for (const r of rows) t.append(row(r)); box.append(t); return box;
-}}
-async function draw() {{
+async function draw() {
   const needs = await get('/api/needs');
-  const approve = needs.approvals.map(a => [link(a.url, 'Approve'), a.action, 'asked by ' + a.asked_by]);
-  const red = needs.mains.filter(m => m.status === 'fail' || m.status === 'error')
-    .map(m => [status(m.status), link('/ui/ci/' + encodeURIComponent(m.repo) + '/main', m.repo + ' main'), m.summary || '', m.run != null ? 'run ' + m.run : '']);
+  const approve = needs.approvals.map(a => {
+    const go = link(a.url, 'Approve'); go.className = 'ma-btn';
+    return { name: a.action, sub: ['asked by ' + a.asked_by], actions: [go] };
+  });
+  const red = needs.mains.filter(m => m.status === 'fail' || m.status === 'error').map(m => ({
+    name: link('/ui/ci/' + encodeURIComponent(m.repo) + '/main', m.repo + ' main'),
+    end: status(m.status),
+    sub: [m.summary || '', m.run != null ? 'run ' + m.run : ''],
+  }));
   const n = approve.length + red.length;
   document.getElementById('sub').textContent = 'Signed in as ' + needs.user + '. ' + (n ? n + (n === 1 ? ' thing needs you.' : ' things need you.') : 'Nothing needs you.');
   document.getElementById('body').replaceChildren(
-    section('Approve with your passkey', approve),
-    section('Main is red', red));
-}}
+    mfSection('Approve with your passkey', approve, { empty: 'Nothing.' }),
+    mfSection('Main is red', red, { empty: 'Nothing.' }));
+}
 // Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
 let timer = null;
-const tick = () => {{ clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => {{ clearTimeout(timer); timer = setTimeout(tick, 10000); }}); }};
-document.addEventListener('visibilitychange', () => {{ if (document.visibilityState === 'visible') tick(); }});
+const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
 tick();
 </script>"#
-    )
 }
 
 /// `GET /ui/review/<repo>/<branch>` (mf-t50.6): a branch's review. Its verdict and whether review
@@ -605,7 +601,7 @@ tick();
 pub fn review_page() -> String {
     // Not format!: nothing here is filled in, so the script's braces stay as written.
     PAGE_HEAD.to_string()
-        + r#"<nav id="nav">"# + NAV_LOGO + r#"</nav><h1 id="h"></h1><p id="sub"></p><p id="reason" class="ma-reason" hidden></p><div id="body"></div><div id="out"></div>
+        + r#"<nav id="nav">"# + NAV_LOGO + r#"</nav><h1 id="h"></h1><p id="sub"></p><p id="reason" class="ma-quote" hidden></p><div id="body"></div><div id="out"></div>
 <script src="/ui/static/highlight.js"></script>
 <script>
 const parts = location.pathname.replace(/^\/ui\/review\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
@@ -625,12 +621,13 @@ document.getElementById('h').textContent = branch;
 
 // The page's parts, made once: the thread list with its filters, the threads on the whole branch,
 // those with no place in the diff, and the diff.
-const listBox = el('section'), branchBox = el('section'), elseBox = el('section'), changes = el('section', null, 'diff');
-const filters = el('div', null, 'ma-filters'), table = el('table', null, 'threads');
+const listBox = el('section', null, 'mf-section'), branchBox = el('section', null, 'mf-section'), elseBox = el('section', null, 'mf-section'), changes = el('section', null, 'diff mf-section');
+const filters = el('div', null, 'ma-filters'), threadList = el('div', null, 'threads'), threadCount = el('span', null, 'ma-n');
+const threadHead = mfHead('Threads', null); threadHead.append(threadCount);
 const branchList = el('div'), elseList = el('div');
-listBox.append(el('h2', 'Threads'), filters, table);
-branchBox.append(el('h2', 'On the whole branch'), branchList);
-elseBox.append(el('h2', 'Not on the changed lines'), elseList);
+listBox.append(threadHead, filters, threadList);
+branchBox.append(mfHead('On the whole branch', null), branchList);
+elseBox.append(mfHead('Not on the changed lines', null), elseList);
 body.append(listBox, branchBox, elseBox, changes);
 
 // What the filters show: these states, and (with outdated) every outdated thread besides.
@@ -647,7 +644,7 @@ const VERB = { open: 'opened it', reply: 'replied', addressed: 'marked it addres
 
 function threadEl(t, apart) {
   const box = el('article', null, 'thread'); box.id = 't-' + t.id; box.hidden = !visible(t);
-  const head = el('p', null, 'th-head'); head.append(state(t.state), el('code', t.id));
+  const head = el('p', null, 'th-head'); head.append(state(t.state), el('code', t.id, 'ma-id'));
   if (apart) head.append(el('code', where(t), 'dim'));
   if (outdated(t)) head.append(el('span', 'outdated', 'dim'));
   box.append(head);
@@ -658,7 +655,7 @@ function threadEl(t, apart) {
   for (const m of t.messages) {
     const li = el('li'), meta = el('p', null, 'meta');
     meta.append(el('span', m.by + (m.on_behalf_of ? ' for ' + m.on_behalf_of : ''), 'who'), el('span', VERB[m.kind] || m.kind, 'dim'));
-    if (m.commit) meta.append(el('code', m.commit.slice(0, 12), 'dim'));
+    if (m.commit) meta.append(mfCodeId(m.commit.slice(0, 12), m.commit));
     meta.append(when(m.at)); li.append(meta);
     if (m.body) li.append(el('p', m.body, 'said'));
     ol.append(li);
@@ -699,12 +696,15 @@ const oldLineId = (path, n) => path + ':old:L' + n;
 // A thread is opened right where the line is (mf-mn8): one form, under that line.
 function openComment(path, n, row) {
   const old = changes.querySelector('.comment-form'); if (old) old.remove();
-  const form = el('form', null, 'comment-form'), said = el('span', null, 'dim');
-  const text = el('textarea'); text.required = true; text.placeholder = 'Comment on ' + path + ':' + n;
+  const form = el('form', null, 'ma-form comment-form');
+  const label = el('label', 'Comment on ' + path + ':' + n); label.htmlFor = 'comment-body';
+  const text = el('textarea'); text.id = 'comment-body'; text.required = true; text.placeholder = 'Comment on ' + path + ':' + n;
+  const actions = el('div', null, 'ma-form-actions'), said = el('span', null, 'dim');
   const send = el('button', 'Comment'); send.type = 'submit';
   const cancel = el('button', 'Cancel', 'ma-quiet'); cancel.type = 'button';
   said.textContent = 'A comment opens a thread on this line; it does not change the code.';
-  form.append(text, send, cancel, said);
+  actions.append(send, cancel, said);
+  form.append(label, text, actions);
   cancel.onclick = () => form.remove();
   form.onsubmit = async e => {
     e.preventDefault(); send.disabled = true;
@@ -727,7 +727,8 @@ function drawDiff() {
   const files = diff.files || [], add = files.reduce((n, f) => n + (f.added || 0), 0), rem = files.reduce((n, f) => n + (f.removed || 0), 0);
   const h = el('h2', 'Changes against main'), sum = el('p', null, 'dim');
   const commit = (sha, label) => {
-    const a = link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(branch) + '?sha=' + encodeURIComponent(sha), (sha || '').slice(0, 12));
+    const a = link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(branch) + '?sha=' + encodeURIComponent(sha), '');
+    a.append(mfCodeId((sha || '').slice(0, 12), sha || ''));
     a.title = label + ' commit ' + sha + ', with its CI run'; return a;
   };
   sum.append(files.length + (files.length === 1 ? ' file, ' : ' files, '), el('code', '+' + add + ' -' + rem), ', base ', commit(diff.base, 'base'), ' → head ', commit(diff.head, 'head'));
@@ -799,14 +800,19 @@ function filter() {
     return b;
   }));
   const rows = threads.filter(visible);
-  table.replaceChildren(...rows.map(t => {
-    const tr = el('tr'), first = (t.messages[0] && t.messages[0].body || '').split('\n')[0], last = t.messages[t.messages.length - 1];
-    const cells = [state(t.state), link('#t-' + t.id, t.id), el('code', where(t)), el('span', first, 'gist'), last ? when(last.at) : ''];
-    for (const c of cells) { const td = el('td'); td.append(c); tr.append(td); }
-    tr.dataset.key = t.id; tr.dataset.state = t.state + ' ' + t.messages.length; return tr;
-  }));
-  if (!rows.length) table.replaceChildren(el('caption', threads.length ? 'None shown: ' + threads.length + ' hidden by the filters.' : 'No threads yet. A line number in the changes opens one.', 'none'));
-  settle(table);
+  threadCount.textContent = String(rows.length);
+  if (rows.length) threadList.replaceChildren(mfList(rows.map(t => {
+    const first = (t.messages[0] && t.messages[0].body || '').split('\n')[0], last = t.messages[t.messages.length - 1];
+    return {
+      key: [t.id, t.state + ' ' + t.messages.length],
+      id: link('#t-' + t.id, t.id),
+      name: first,
+      end: [state(t.state), last ? when(last.at) : ''],
+      sub: [el('code', where(t))],
+    };
+  })));
+  else threadList.replaceChildren(el('p', threads.length ? 'None shown: ' + threads.length + ' hidden by the filters.' : 'No threads yet. A line number in the changes opens one.', 'none'));
+  settle(threadList);
   for (const t of threads) { const e = document.getElementById('t-' + t.id); if (e) e.hidden = !visible(t); }
   elseBox.hidden = ![...elseList.children].some(e => !e.hidden);
   jumpToHash();
@@ -816,7 +822,7 @@ function drawTop() {
   const sub = document.getElementById('sub'), reason = document.getElementById('reason'), rv = show.review;
   const verdict = rv ? state(rv.verdict === 'approve' ? 'approved' : 'changes requested') : el('span', 'no verdict yet', 'dim');
   if (rv) verdict.className = 's ' + (rv.verdict === 'approve' ? 'pass' : 'fail');
-  const parts = [el('code', (show.head || '').slice(0, 12)), verdict];
+  const parts = [show.head ? mfId((show.head || '').slice(0, 12), show.head) : '', verdict];
   if (rv) { const by = el('span', 'by ' + rv.actor + ' '); by.append(when(rv.at)); if (!show.for_head) by.append(', ' + show.commits_since + (show.commits_since === 1 ? ' commit' : ' commits') + ' before the head'); parts.push(by); }
   parts.push(el('span', show.requested ? 'review requested' : 'review not requested', show.requested ? null : 'dim'));
   parts.push(link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(branch), 'CI'));
@@ -853,9 +859,9 @@ mod tests {
         // when/by/run/commit/pin/signature, and a version's files with size, sha256 and download.
         let page = super::packages_page();
         assert!(page.contains("/ui/packages/") && page.contains("api/repos/' + encodeURIComponent(repo) + '/packages"), "the pages read the package API");
-        assert!(page.contains("row(['package', 'newest', 'versions', 'pinned']"), "a repo's packages");
-        assert!(page.contains("row(['version', 'when', 'by', 'run', 'commit', 'pinned', 'signed']"), "a package's versions, newest first");
-        assert!(page.contains("row(['file', 'size', 'sha256', 'signature']"), "a version's files");
+        assert!(page.contains("mfSection('Packages: ' + repo, rows"), "a repo's packages");
+        assert!(page.contains("mfSection('Versions: ' + repo + '/' + pkg, rows"), "a package's versions, newest first");
+        assert!(page.contains("mfSection('Files', rows"), "a version's files");
         assert!(page.contains("/packages/' + encodeURIComponent(pkg) + '/' + encodeURIComponent(ver) + '/' + encodeURIComponent(f.name)"), "each file downloads");
         assert!(page.contains("v.pinned") && page.contains("v.signed") && page.contains("v.run") && page.contains("v.commit"), "pinned, signed, run and commit show");
         for page in [super::ci_page(), super::queue_page(), super::branches_page(), super::needs_page(), super::review_page()] {
@@ -940,7 +946,7 @@ mod tests {
         // the failed test's place linking to its line in the review.
         let page = super::ci_page();
         assert!(page.contains("annotationBox(ann)") && page.contains("/ci/annotations?ref="), "the run page reads annotations");
-        assert!(page.contains("'Annotations ('") && page.contains("if (a.file)"), "each annotation says its test and place");
+        assert!(page.contains("mfHead('Annotations', rows.length)") && page.contains("if (a.file)"), "each annotation says its test and place");
         assert!(page.contains("'#' + encodeURIComponent(a.file) + (a.line ? ':L' + a.line : '')"), "its place deep-links to the review");
         assert!(page.contains("[notes, t]") && page.contains(".filter(x => x)"), "the annotations lead the body, before the jobs");
     }
@@ -974,14 +980,14 @@ mod tests {
             assert!(!page.contains(gone), "{gone} left the queue page: {page}");
         }
         assert_eq!(page.matches("batchLine(block)").count(), 1, "the batch line is drawn once, above the table");
-        assert!(page.contains("head.after(line)"), "above the table, not in a row");
-        assert!(page.contains("section('Batch under test: ' + repo, rows,"), "the section adds the count, once");
+        assert!(page.contains("box.querySelector('.ma-section-head').after(line)"), "above the list, not in a row");
+        assert!(page.contains("mfSection('Batch under test: ' + repo, rows)"), "the section adds the count, once");
         assert!(!page.contains("block.batch.length + ')'"), "the title doesn't add the count a second time");
-        assert!(page.contains("['#', 'branch', 'issue', 'status']"), "short columns only");
+        assert!(page.contains("rowState(e, i)") && page.contains("id: '#' + e.place"), "short records only");
         // Alex, 2026-12-12: what is actually being run. Each row says whether the run going now
         // includes it; the batch's runs are listed apart, each with what it tested and its result.
         assert!(page.contains("', running now'") && page.contains("'not in the current run'") && page.contains("'cleared: passed in run '"), "each row: in the run now, cleared, or not in it");
-        assert!(page.contains("'Runs of this batch'") && page.contains("['run', 'tested', 'result', 'jobs']"), "the batch's runs, apart");
+        assert!(page.contains("mfSection('Runs of this batch', runs, { level: 'h3' })") && page.contains("'run ' + e.run"), "the batch's runs, apart");
     }
 
     #[test]
@@ -990,7 +996,7 @@ mod tests {
         // /ui/queue/<repo> asks the API for that repo.
         let page = super::queue_page();
         assert!(page.contains("'/ui/queue/' + encodeURIComponent(r)"), "each repo links to its own queue page");
-        assert!(page.contains("in the queue"), "with its queue's size");
+        assert!(page.contains("byRepo.get(r)?.places") && page.contains("' branch'"), "with its queue's size");
         assert!(page.contains("await get('/api/repos/' + encodeURIComponent(repo) + '/merge-queue')"), "one repo asks for its merge queue");
         assert!(page.contains("get('/api/merge-queue')"), "the list reads each repo's merge queue size");
         assert!(!page.contains("/api/queue"), "the queue page never asks for the whole branch board (mf-cv9)");
@@ -1000,8 +1006,8 @@ mod tests {
     fn the_queue_page_heads_what_waits_behind_the_batch_waiting_for_the_next_batch() {
         // mf-gs3 (f): the next batch is everything queued behind the batch under test.
         let page = super::queue_page();
-        assert!(page.contains("section('Waiting for the next batch: ' + repo, next,"), "{page}");
-        assert!(!page.contains("section('Next batch:"), "not just 'Next batch'");
+        assert!(page.contains("mfSection('Waiting for the next batch: ' + repo, next)"), "{page}");
+        assert!(!page.contains("mfSection('Next batch:"), "not just 'Next batch'");
     }
 
     #[test]
@@ -1012,8 +1018,8 @@ mod tests {
         let page = super::branches_page();
         assert!(page.contains("'/ui/branches/' + encodeURIComponent(r)"), "repos link to their branches page");
         assert!(page.contains("await get('/api/queue?repo=' + encodeURIComponent(repo) + '&all=1')"), "one repo asks for its branches");
-        assert!(page.contains("section('Waiting for CI'") && page.contains("section('Review requested'"));
-        assert!(page.contains("section('CI passed, not queued'"), "green, not queued is headed as asked");
+        assert!(page.contains("mfSection('Waiting for CI'") && page.contains("mfSection('Review requested'"));
+        assert!(page.contains("mfSection('CI passed, not queued'"), "green, not queued is headed as asked");
         assert!(page.contains("Branches whose CI passed that nobody has queued."), "what it is");
         assert!(page.contains("mf merge --queue <branch>, or deletes them."), "what to do");
         assert!(page.contains("el('span', 'ready to merge', 's pass')"), "plain words, with the passed shape");
@@ -1048,5 +1054,27 @@ mod tests {
         assert!(page.contains("const q = await get('/api/repos/' + encodeURIComponent(repo) + '/merge-queue');"), "drawn from its own merge queue answer");
         assert!(page.contains("get('/api/ci/drain').then(d => drainLine(d, id))"), "the drain line fills in when its answer comes");
         assert!(page.contains("id !== drawn"), "a late drain answer doesn't draw into a newer page");
+    }
+
+    #[test]
+    fn the_pages_use_ma_parts_and_its_stylesheet_is_shorter() {
+        // mf-d5b: re-vendored ma (d544c51) supplies the section heads, record lists, ids, quote and
+        // form; mf's own table and phone CSS is gone, and its stylesheet got shorter.
+        let css = include_str!("../assets/mf.css");
+        assert!(css.lines().count() < 150, "mf.css is {} lines, down from 164", css.lines().count());
+        assert!(!css.contains("table") && !css.contains("@media (max-width: 40rem)"), "rows wrap with ma's .ma-list, not mf's tables");
+        let vendor = include_str!("../assets/ma/VENDOR.md");
+        assert!(vendor.contains("d544c51"), "ma is d544c51 or later: {vendor}");
+        let parts = include_str!("../assets/ma/styles/parts.css");
+        for part in [".ma-section-head", ".ma-list", ".ma-row-actions", ".ma-id", ".ma-usage", ".ma-form"] {
+            assert!(parts.contains(part), "vendored ma has {part}");
+        }
+        assert!(super::review_page().contains("id=\"reason\" class=\"ma-quote\""), "the thread reason uses ma's quote");
+        for page in [super::ci_page(), super::queue_page(), super::branches_page(), super::needs_page(), super::packages_page(), super::review_page()] {
+            assert!(page.contains("mfList(") && page.contains("mfSection(") && page.contains("mfId("), "a page draws ma lists, section heads and ids");
+            assert!(page.contains("<body class=\"ma-grid\">"), "the page sits on ma's grid");
+            assert!(page.contains("copyIds()"), "ma-id buttons copy");
+        }
+        assert!(crate::passkeys::enrol_page().contains("class=\"ma-form\""), "the enrol form is on ma's subgrid");
     }
 }

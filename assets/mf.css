@@ -1,147 +1,101 @@
-/* microforge's pages on ma (mf-v5v). ma (assets/ma) gives the type, rhythm, surfaces and controls;
-   this gives mf its own colours (Alex's option C: ma's type and surfaces, orange for what needs you,
-   green for information and passed) and the pages' shape. Every value is one of ma's tokens.
-   Light or dark follows the system, as ma does. */
+/* microforge's pages on ma (mf-v5v, mf-d5b). ma (assets/ma) gives the type, rhythm, surfaces,
+   layout, controls and parts; this gives mf its own colours (Alex's option C: ma's type and
+   surfaces, orange for what needs you, green for information and passed) and only what ma's main
+   doesn't have yet. Every value is one of ma's tokens. Light or dark follows the system, as ma does. */
 
 :root {
   --ma-a: #f0580c; --ma-a-ink: #b84308; --ma-a-light: #ff8a4c;
   --ma-b: #12855c; --ma-b-ink: #0d6b49; --ma-b-light: #5cd3a5;
-  /* What ma's main doesn't have yet: live's darker form for marks and text on a light page, a page
-     measure, and a margin that grows on wide screens. */
-  --ma-live-ink: #8a6200;
-  --mf-measure: 64rem;
-  --mf-margin: clamp(var(--ma-r3), 6vw, var(--ma-r6));
+  --ma-measure: 64rem;
+  --ma-margin: clamp(var(--ma-r3), 6vw, var(--ma-r6));
 }
-:root, .ma-light { --mf-live: var(--ma-live-ink); }
-.ma-dark { --mf-live: var(--ma-live); }
-@media (prefers-color-scheme: dark) { :root:not(.ma-light) { --mf-live: var(--ma-live); } }
-
-body { margin: 0; background: var(--ma-bg); color: var(--ma-fg); font: 400 1rem / var(--ma-lh) var(--ma-sans); }
+html { background: var(--ma-bg); }
 
 /* The corridor: where you are, the same on every page. */
-body > nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--ma-r3); min-height: calc(var(--ma-lh) * 2);
-  padding: 0 var(--mf-margin); box-shadow: inset 0 -1px var(--ma-rule); font-size: .8125rem; color: var(--ma-fg-2); }
+body > nav { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--ma-r3); min-height: calc(var(--ma-lh) * 2);
+  padding: 0 var(--ma-margin); box-shadow: inset 0 -1px var(--ma-rule); font-size: var(--ma-size-label); color: var(--ma-fg-2); }
 body > nav .mf-logo { display: inline-flex; align-items: center; margin-right: auto; color: var(--ma-fg); }
 body > nav .mf-logo svg { display: block; }
 body > nav a { color: inherit; text-decoration: none; padding: var(--ma-h) 0; }
 body > nav a:hover, body > nav a[aria-current] { color: var(--ma-fg); }
 body > nav a[aria-current] { box-shadow: inset 0 -2px var(--ma-fg); }
+body > nav { view-transition-name: ma-corridor; }
 
-/* Everything else on one measure, centred, with the margin around it. */
-body > :not(nav, script) { box-sizing: border-box; max-width: var(--mf-measure); margin-inline: auto; padding-inline: var(--mf-margin); }
-body > h1 { margin-block: calc(var(--ma-lh) * 2) var(--ma-h); font: 600 var(--ma-r4) / calc(var(--ma-lh) * 2) var(--ma-sans); letter-spacing: -.01em; overflow-wrap: anywhere; }
+body > h1 { margin-block: calc(var(--ma-lh) * 2) var(--ma-h); font: var(--ma-weight-strong) var(--ma-r4) / calc(var(--ma-lh) * 2) var(--ma-sans); letter-spacing: -.01em; overflow-wrap: anywhere; }
 body > h1:first-child { margin-top: calc(var(--ma-lh) * 3); }
 body > p { margin-block: 0 var(--ma-h); }
 #sub { color: var(--ma-fg-2); }
-#sub code, code { font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
-h2 { margin: calc(var(--ma-lh) * 2) 0 0; font: 600 .764rem / calc(var(--ma-lh) * 2) var(--ma-sans); letter-spacing: .06em; text-transform: uppercase; color: var(--ma-fg-2); }
+code:not(.ma-id) { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
 .none, .dim { color: var(--ma-fg-2); }
 a { color: var(--ma-fg); text-underline-offset: .2em; }
 
-/* Lists of branches, jobs and approvals: ruled rows, not boxes. */
-table { width: 100%; border-collapse: collapse; margin-top: var(--ma-h); }
-th, td { padding: var(--ma-h) var(--ma-r2) var(--ma-h) 0; text-align: left; vertical-align: baseline; box-shadow: inset 0 -1px var(--ma-rule); }
-th, tr.head > td { font: 500 .764rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
-.when { color: var(--ma-fg-2); white-space: nowrap; font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
-tr.job { cursor: pointer; }
-/* An approval is the one thing on a page that needs the person: it looks like the act it is. */
-td a[href^="/ui/approve/"] { display: inline-flex; align-items: center; min-height: calc(var(--ma-h) * 3); padding: 0 var(--ma-r3); border-radius: var(--ma-r1); corner-shape: squircle;
-  background: var(--ma-act-bg); color: var(--ma-act-fg); font-weight: 600; text-decoration: none; }
-td a[href^="/ui/approve/"]:hover { background: var(--ma-act-hover); }
-tr.job:hover, tr.job.on { background: var(--ma-raised); }
+/* The page's sections and lists are ma's subgrids: #body is the 12 content columns, each section
+   a subgrid of it, and each .ma-list row a subgrid of the section (ma's layout and parts). */
+#body { grid-column: 2 / -2; }
+#body, .mf-section, .file { display: grid; grid-template-columns: subgrid; min-width: 0; }
+.mf-section, .file { grid-column: 1 / -1; }
+#body > *, .mf-section > *, .file > * { grid-column: 1 / -1; }
+.mf-job { cursor: pointer; }
+.mf-job:hover, .mf-job.on { background: var(--ma-raised); }
 
 /* A state: its word after its shape, in its role's colour. A circle passed, a triangle failed, an
    arc running, a ring waiting. */
-.s { display: inline-flex; align-items: baseline; gap: .4em; font-weight: 600; white-space: nowrap; color: var(--ma-fg-2); }
+.s { display: inline-flex; align-items: baseline; gap: .4em; font: var(--ma-weight-strong) var(--ma-size-micro) / 1 var(--ma-sans); white-space: nowrap; color: var(--ma-fg-2); }
 .s::before { content: ""; flex: none; align-self: center; width: .62em; height: .62em; box-sizing: border-box; border: 1.5px solid currentColor; border-radius: 50%; }
 .s.pass { color: var(--ma-b-text); } .s.pass::before { background: currentColor; }
 .s.fail, .s.error { color: var(--ma-a-text); } .s.fail::before, .s.error::before { border: 0; border-radius: 0; background: currentColor; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-.s.running { color: var(--mf-live); } .s.running::before { border-width: .14em; border-right-color: transparent; animation: mf-spin var(--ma-spin) linear infinite; }
-/* A queue row's batch state (mf-gs3): a dashed ring for what waits its turn. */
+.s.running { color: var(--ma-live-text); } .s.running::before { border-width: .14em; border-right-color: transparent; animation: mf-spin var(--ma-spin) linear infinite; }
 .s.batch::before { border-style: dashed; }
-/* Motion only on events (Alex, 2026-12-06): a running arc turns while the run runs (--ma-spin is 0s,
-   so still, under reduced motion); a row whose state changed since the last refresh settles in
-   once; pages move as rooms (ma's rooms.css), the nav their corridor. */
-@keyframes mf-spin { to { rotate: 1turn; } }
-tr.mf-settle { animation: mf-settle var(--ma-t3) var(--ma-settle); }
-@keyframes mf-settle { from { opacity: 0; translate: 0 var(--ma-h); } }
-body > nav { view-transition-name: ma-corridor; }
-
-/* What the machine says, in its voice: an action to approve, and a run's log, which is its own dark
-   place (the log element carries ma-dark). */
-pre { font: 400 .8125rem / var(--ma-lh) var(--ma-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin-top: var(--ma-lh); padding: var(--ma-lh) var(--ma-r3); background: var(--ma-raised); }
-#log { font: 400 .8125rem / var(--ma-lh) var(--ma-mono); background: var(--ma-bg); color: var(--ma-fg); max-height: 70vh; overflow: auto; padding: var(--ma-lh) var(--ma-r3); }
-#log .log-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
-#log .step { margin: 0 0 var(--ma-h); }
-#log .step summary { cursor: pointer; color: var(--ma-fg-2); font-weight: 600; }
-#log .step.pass summary { color: var(--ma-b-text); }
-#log .step.fail summary { color: var(--ma-a-text); }
-#log .step pre { margin: var(--ma-h) 0 0; padding: var(--ma-h) var(--ma-r3); background: var(--ma-raised); white-space: pre-wrap; overflow-wrap: anywhere; }
-body > button, body > p > button, #body > button { margin-top: var(--ma-lh); }
-label input { display: block; margin-top: var(--ma-h); }
-
-/* CI paused or drained: something the operator should know, tinted as live. */
-.paused { margin-top: var(--ma-lh); padding: var(--ma-h) var(--ma-r3); background: color-mix(in srgb, var(--ma-live) 18%, transparent); box-shadow: inset 3px 0 var(--mf-live); }
-
-/* A review thread's state (mf-t50.6), a word after its shape: open needs someone (a squircle, colour
-   A: act on it); addressed waits on its reviewer (a still arc, live); resolved is settled (a filled
-   circle, colour B); dismissed is settled with nothing done (a ring, the default). */
-.s.open { color: var(--ma-a-text); } .s.open::before { border: 0; border-radius: .2em; corner-shape: squircle; background: currentColor; }
-.s.addressed { color: var(--mf-live); } .s.addressed::before { border-width: .14em; border-right-color: transparent; }
+.s.open { color: var(--ma-a-text); } .s.open::before { border: 0; border-radius: var(--ma-r1); corner-shape: squircle; background: currentColor; }
+.s.addressed { color: var(--ma-live-text); } .s.addressed::before { border-width: .14em; border-right-color: transparent; }
 .s.resolved { color: var(--ma-b-text); } .s.resolved::before { background: currentColor; }
+@keyframes mf-spin { to { rotate: 1turn; } }
+[data-key].mf-settle { animation: mf-settle var(--ma-t3) var(--ma-settle); }
+@keyframes mf-settle { from { opacity: 0; translate: 0 var(--ma-h); } }
+
+.when { color: var(--ma-fg-2); white-space: nowrap; font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
 
 /* A queue row's branch with its open threads after it. */
 .branch { display: inline-flex; flex-wrap: wrap; gap: 0 var(--ma-r2); }
-.branch > a + a { color: var(--ma-fg-2); font-size: .8125rem; }
+.branch > a + a { color: var(--ma-fg-2); font-size: var(--ma-size-small); }
 
-/* The review page (mf-t50.6). Its sections are ruled by their headings, as elsewhere. */
-.ma-filters { margin-top: var(--ma-h); }
-table.threads caption { caption-side: bottom; text-align: left; padding-top: var(--ma-h); }
-table.threads .gist { color: var(--ma-fg-2); }
-table.threads code { white-space: nowrap; }
-
-/* A thread: its state and id, and what was said in order (the authored voice). In the diff it sits
-   at the reading edge, where the code's text starts. */
+/* The review page: its filters, threads and their words (the authored voice). */
+.ma-filters { margin-block: var(--ma-h) 0; }
 .thread { padding: var(--ma-h) 0; box-shadow: inset 0 -1px var(--ma-rule); }
 .diff .thread { margin-left: calc(var(--ma-r5) * 2 + var(--ma-r2) * 2); }
 .th-head, .meta, #sub.facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--ma-r2); margin: 0; }
-.th-head code, .meta code { font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
+.th-head code:not(.ma-id), .meta code:not(.ma-id) { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
 .msgs { list-style: none; margin: 0; padding: 0; }
-.meta { font-size: .8125rem; color: var(--ma-fg-2); }
-.meta .who { color: var(--ma-fg); font-weight: 600; }
-.said { margin: 0 0 var(--ma-h); font: 400 1rem / var(--ma-lh) var(--ma-serif); white-space: pre-wrap; overflow-wrap: anywhere; }
+.meta { font-size: var(--ma-size-small); color: var(--ma-fg-2); }
+.meta .who { color: var(--ma-fg); font-weight: var(--ma-weight-strong); }
+.said { margin: 0 0 var(--ma-h); font: var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-serif); white-space: pre-wrap; overflow-wrap: anywhere; }
 pre.snippet { margin: var(--ma-h) 0; padding: var(--ma-h) var(--ma-r3); }
 #reason { margin-block: 0 var(--ma-h); }
 
 /* The diff: a file's name stays in view while its lines go by; each line is its old and new
-   numbers, then its text, wrapped (never scrolled sideways). Added lines are tinted as information (colour B), removed ones grey: a removal isn't a
-   problem, so never colour A. */
+   numbers, then its text, wrapped (never scrolled sideways). Added lines are tinted as information
+   (colour B), removed ones grey: a removal isn't a problem, so never colour A. */
 .file { margin-top: var(--ma-lh); }
 .fhead { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--ma-r2); margin: 0; padding: var(--ma-h) 0;
-  background: var(--ma-bg); box-shadow: inset 0 -1px var(--ma-rule); font: 500 .875rem / var(--ma-lh) var(--ma-sans); }
-.fhead code { font: 600 .8125rem / var(--ma-lh) var(--ma-mono); overflow-wrap: anywhere; }
-.fhead code.dim { font-weight: 400; }
-.hunk { margin-top: var(--ma-h); font: 400 .764rem / var(--ma-lh) var(--ma-mono); color: var(--ma-fg-2); overflow-wrap: anywhere; }
-.dl { display: grid; grid-template-columns: var(--ma-r5) var(--ma-r5) minmax(0, 1fr) auto; column-gap: var(--ma-r2); font: 400 .8125rem / var(--ma-lh) var(--ma-mono); }
+  background: var(--ma-bg); box-shadow: inset 0 -1px var(--ma-rule); font: var(--ma-weight-medium) var(--ma-size-label) / var(--ma-lh) var(--ma-sans); }
+.fhead code { font: var(--ma-weight-strong) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); overflow-wrap: anywhere; }
+.fhead code.dim { font-weight: var(--ma-weight); }
+.hunk { margin-top: var(--ma-h); font: var(--ma-weight) var(--ma-size-micro) / var(--ma-lh) var(--ma-mono); color: var(--ma-fg-2); overflow-wrap: anywhere; }
+.dl { display: grid; grid-template-columns: var(--ma-r5) var(--ma-r5) minmax(0, 1fr) auto; column-gap: var(--ma-r2); font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
 .dl .lo, .dl .ln { align-self: start; text-align: right; color: var(--ma-fg-2); font-variant-numeric: tabular-nums; }
 .dl .lo a, .dl .ln a { color: inherit; text-decoration: none; }
 .dl .tx { white-space: pre-wrap; overflow-wrap: anywhere; }
 .fhead .fpath { color: inherit; text-decoration: none; }
 .dl:target, .file .fhead:target { background: color-mix(in srgb, var(--ma-b) 16%, transparent); }
-
-/* The review page's mono is ma's machine voice at the line's size, never a smaller ad-hoc code
-   size (mf-mn8). A line's comment control is visible, quiet until pointed at. */
-body.review code, body.review #sub code, body.review .th-head code, body.review .meta code { font-size: 1em; }
-.line-comment { opacity: .35; height: auto; padding: 0 var(--ma-r2); background: transparent; color: var(--ma-fg-2); font: 500 .764rem / var(--ma-lh) var(--ma-sans); }
+body.review code:not(.ma-id), body.review #sub code:not(.ma-id) { font-size: 1em; }
+.line-comment { opacity: .35; height: auto; padding: 0 var(--ma-r2); background: transparent; color: var(--ma-fg-2); font: var(--ma-weight-medium) var(--ma-size-micro) / var(--ma-lh) var(--ma-sans); }
 .line-comment:hover, .line-comment:focus-visible, .dl:hover .line-comment { opacity: 1; background: var(--ma-raised); color: var(--ma-fg); }
-.comment-form { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--ma-h) var(--ma-r2); padding: var(--ma-h) 0 var(--ma-lh); }
-.comment-form textarea { flex: 1 1 28rem; }
-.comment-form .dim { flex-basis: 100%; font-size: .8125rem; }
+.comment-form { grid-column: 1 / -1; padding-block: var(--ma-h) var(--ma-lh); }
 /* A vendored highlighter's tokens (mf-mn8): colours from ma's roles, text always text. */
-.hl-k { color: var(--ma-b-text); font-weight: 600; }
+.hl-k { color: var(--ma-b-text); font-weight: var(--ma-weight-strong); }
 .hl-s { color: var(--ma-a-text); }
 .hl-c { color: var(--ma-fg-2); font-style: italic; }
-.hl-n { color: var(--mf-live); }
+.hl-n { color: var(--ma-live-text); }
 .hl-t { color: var(--ma-b-text); }
 .dl.add { background: color-mix(in srgb, var(--ma-b) 10%, transparent); }
 .dl.del { background: color-mix(in srgb, var(--ma-fg) 6%, transparent); }
@@ -149,16 +103,18 @@ body.review code, body.review #sub code, body.review .th-head code, body.review 
 /* A failed run's annotations, before its jobs (mf-i1t): failed test, where, why. */
 .annotations { list-style: none; padding: 0; margin: var(--ma-h) 0 0; }
 .annotations li { padding: var(--ma-h) 0; box-shadow: inset 0 -1px var(--ma-rule); }
-.annotations .said { font: 400 .8125rem / var(--ma-lh) var(--ma-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--ma-h) 0 0; }
+.annotations .said { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--ma-h) 0 0; }
 #out { margin-top: var(--ma-lh); color: var(--ma-fg-2); }
 #out:empty { display: none; }
 
-/* A phone: a row's cells flow as one wrapped line (each says what it is: a state, a branch, a time),
-   and the column labels go. */
-@media (max-width: 40rem) {
-  table, tbody { display: block; }
-  tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--ma-r2); padding: var(--ma-h) 0; box-shadow: inset 0 -1px var(--ma-rule); }
-  th, td { padding: 0; box-shadow: none; }
-  tr:has(> th), tr.head { display: none; }
-  td:empty { display: none; }
-}
+/* What the machine says, in its voice: a command to approve, and a run's log, which is its own dark
+   place (the log element carries ma-dark). */
+pre { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin-top: var(--ma-lh); padding: var(--ma-lh) var(--ma-r3); background: var(--ma-raised); }
+#log { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); background: var(--ma-bg); color: var(--ma-fg); max-height: 70vh; overflow: auto; padding: var(--ma-lh) var(--ma-r3); }
+#log .log-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
+#log .step { margin: 0 0 var(--ma-h); }
+#log .step summary { cursor: pointer; color: var(--ma-fg-2); font-weight: var(--ma-weight-strong); }
+#log .step.pass summary { color: var(--ma-b-text); }
+#log .step.fail summary { color: var(--ma-a-text); }
+#log .step pre { margin: var(--ma-h) 0 0; padding: var(--ma-h) var(--ma-r3); background: var(--ma-raised); white-space: pre-wrap; overflow-wrap: anywhere; }
+body > button, body > p > button, #body > button { margin-top: var(--ma-lh); }

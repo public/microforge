@@ -27,6 +27,24 @@
   }
   :root:has(dialog.ma-sheet[open]) { overflow: hidden; }
 
+  /* A form on the page's columns: a subgrid, so it takes its container's columns and places its
+     labels and fields by tokens (--ma-form-label, --ma-form-field, --ma-form-beside). A label with
+     `for` takes the label columns; everything else (a control, an <ma-field>, a label around a
+     checkbox, the actions) takes the field columns. On phones a label is above its field; on wide
+     screens beside it, a control tall with its words centred on the control's. The controls are the
+     browser's, styled by controls.css and nothing here; half a baseline after each field.
+       <form class="ma-form"><label for="branch">Branch</label><input id="branch" name="branch">
+         <div class="ma-form-actions"><button>Start run</button></div></form> */
+  :where(.ma-form) { display: grid; grid-template-columns: subgrid; align-items: start; margin: 0; }
+  :where(.ma-sub) > :where(.ma-form) { grid-column: 1 / -1; }   /* in .ma-grid it takes the content columns, as any child does */
+  :where(.ma-form) > * { grid-column: var(--ma-form-field); min-width: 0; }
+  :where(.ma-form) > :where(:not(label[for], :last-child)) { margin-block-end: var(--ma-h); }
+  :where(.ma-form) > :where(label[for]) {
+    grid-column: var(--ma-form-label); display: grid; align-content: center; min-height: calc(var(--ma-h) * var(--ma-control) * var(--ma-form-beside));
+    font: var(--ma-weight-medium) var(--ma-size-micro) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); letter-spacing: .02em;
+  }
+  :where(.ma-form-actions) { display: flex; flex-wrap: wrap; gap: var(--ma-h) var(--ma-r2); align-items: center; }
+
   /* Cards: a ruled section of the page, not a floating box. Problems are tinted; routine is not.
        <article class="ma-card"> … </article>   <article class="ma-card" data-tone="problem"> */
   :where(.ma-card) { display: grid; row-gap: var(--ma-h); padding: var(--ma-lh) 0; box-shadow: inset 0 1px var(--ma-rule); }
@@ -34,30 +52,40 @@
   :where(.ma-card[data-tone="problem"]) { background: color-mix(in srgb, var(--ma-a) 9%, transparent); }
   :where(.ma-card[data-tone="live"]) { background: color-mix(in srgb, var(--ma-live) 14%, transparent); }
   :where(.ma-card[data-tone="info"]) { background: color-mix(in srgb, var(--ma-b) 9%, transparent); }
-  :where(.ma-card) > :where(h3, .ma-headline) { margin: 0; font: 600 1.0625rem / var(--ma-lh) var(--ma-sans); }
-  :where(.ma-reason) { margin: 0; font: italic 400 1rem / var(--ma-lh) var(--ma-serif); color: var(--ma-fg-2); }
-  :where(.ma-reason)::before { content: "“"; } :where(.ma-reason)::after { content: "”"; }
-  :where(.ma-meta-line) { display: flex; flex-wrap: wrap; gap: 0 var(--ma-r3); align-items: center; font: 400 .764rem / var(--ma-lh) var(--ma-mono); color: var(--ma-fg-2); }
+  :where(.ma-card) > :where(h3, .ma-headline) { margin: 0; font: var(--ma-weight-strong) var(--ma-size-large) / var(--ma-lh) var(--ma-sans); }
+  /* A quote: what a person wrote, in the authored voice, upright; its quote marks say it is quoted. */
+  :where(.ma-quote) { margin: 0; font: var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-serif); color: var(--ma-fg-2); }
+  :where(.ma-quote)::before { content: "“"; } :where(.ma-quote)::after { content: "”"; }
+  :where(.ma-meta-line) { display: flex; flex-wrap: wrap; gap: 0 var(--ma-r3); align-items: center; font: var(--ma-weight) var(--ma-size-micro) / var(--ma-lh) var(--ma-mono); color: var(--ma-fg-2); }
 
-  /* The effect box: what allowing does, as label/value lines; values in the machine's voice.
-       <dl class="ma-effect"><dt>Exactly</dt><dd>GET registry.npmjs.org/…</dd> … </dl>
-     A line wider than the request itself: <div class="ma-wide"><dt>…</dt><dd>…</dd></div> */
-  :where(dl.ma-effect) { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0 var(--ma-r3); margin: 0; }
-  :where(dl.ma-effect) > :where(div) { display: contents; }
-  :where(dl.ma-effect) :where(dt) { font: 500 .764rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
-  :where(dl.ma-effect) :where(dd) { margin: 0; font: 400 .8125rem / var(--ma-lh) var(--ma-mono); overflow-wrap: anywhere; }
-  :where(dl.ma-effect) :where(.ma-wide) > * { background: color-mix(in srgb, var(--ma-live) 18%, transparent); }
+  /* Facts: label and value lines. Values in the interface voice; .ma-exact for one the machine
+     reports exactly (an id, a hash, a command), in its voice.
+       <dl class="ma-facts"><dt>Branch</dt><dd>main</dd><dt>Commit</dt><dd class="ma-exact">4e1d0c3</dd></dl> */
+  :where(dl.ma-facts) { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0 var(--ma-r3); margin: 0; }
+  :where(dl.ma-facts) > :where(div) { display: contents; }
+  :where(dl.ma-facts) :where(dt) { font: var(--ma-weight-medium) var(--ma-size-micro) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
+  :where(dl.ma-facts) :where(dd) { margin: 0; font: var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-sans); overflow-wrap: anywhere; }
+  :where(dl.ma-facts) :where(dd.ma-exact) { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
 
-  /* Chips: a state or a risk, always as a word and a shape, never colour alone.
-       <span class="ma-chip" data-tone="problem" data-shape="triangle">Pushes code</span> */
+  /* Chips: a state or a risk, always as a word and a shape, never colour alone. Only a state that
+     isn't the default gets a tint (data-tone); the default (settled, passed) is just its word and
+     shape, so a tint means something.
+       <span class="ma-chip" data-tone="problem" data-shape="triangle">Pushes code</span>
+       <span class="ma-chip" data-shape="circle">Passed</span> */
   :where(.ma-chip) {
-    display: inline-flex; align-items: center; gap: var(--ma-r1); height: var(--ma-lh); padding: 0 var(--ma-r2);
-    font: 600 .764rem / 1 var(--ma-sans); white-space: nowrap; color: var(--ma-fg);
-    background: color-mix(in srgb, var(--ma-fg) 7%, transparent); border-radius: var(--ma-r1); corner-shape: squircle;
+    display: inline-flex; align-items: center; gap: var(--ma-r1); height: var(--ma-lh); padding: 0;
+    font: var(--ma-weight-strong) var(--ma-size-micro) / 1 var(--ma-sans); white-space: nowrap; color: var(--ma-fg);
+    border-radius: var(--ma-r1); corner-shape: squircle;
   }
+  :where(.ma-chip[data-tone]) { padding: 0 var(--ma-r2); }
   :where(.ma-chip[data-tone="problem"]) { background: color-mix(in srgb, var(--ma-a) 14%, transparent); color: var(--ma-a-text); }
   :where(.ma-chip[data-tone="info"]) { background: color-mix(in srgb, var(--ma-b) 12%, transparent); color: var(--ma-b-text); }
   :where(.ma-chip[data-tone="live"]) { background: color-mix(in srgb, var(--ma-live) 22%, transparent); }
+  /* on a surface already tinted with its tone, a chip takes no tint of its own: the surface says it,
+     and two tints stacked would take its words under their contrast floor */
+  :where(.ma-card, .ma-callout, .ma-banner):where([data-tone="problem"]) :where(.ma-chip[data-tone="problem"]),
+  :where(.ma-card, .ma-callout, .ma-banner):where([data-tone="live"]) :where(.ma-chip[data-tone="live"]),
+  :where(.ma-card, .ma-callout, .ma-banner):where([data-tone="info"]) :where(.ma-chip[data-tone="info"]) { background: none; }
   :where(.ma-chip[data-shape])::before { content: ""; width: .6rem; height: .6rem; flex: none; background: currentColor; }
   :where(.ma-chip[data-shape="circle"])::before { border-radius: 50%; }
   :where(.ma-chip[data-shape="ring"])::before { border-radius: 50%; background: none; box-shadow: inset 0 0 0 1.5px currentColor; }
@@ -67,21 +95,24 @@
   /* Callouts: a tinted panel that says what happened and what to do. Banners: the same, across the
      page, for the state of the whole page (stale, offline). */
   :where(.ma-callout, .ma-banner) {
-    padding: var(--ma-h) var(--ma-r3); font: 400 .875rem / var(--ma-lh) var(--ma-sans);
-    background: color-mix(in srgb, var(--ma-fg) 6%, transparent); box-shadow: inset 3px 0 var(--ma-fg-2);
+    --ma-stripe: var(--ma-fg-2);
+    padding: var(--ma-h) var(--ma-r3); font: var(--ma-weight) var(--ma-size-label) / var(--ma-lh) var(--ma-sans);
+    background: color-mix(in srgb, var(--ma-fg) 6%, transparent); box-shadow: inset 3px 0 var(--ma-stripe);
   }
-  :where(.ma-callout[data-tone="problem"], .ma-banner[data-tone="problem"]) { background: color-mix(in srgb, var(--ma-a) 10%, transparent); box-shadow: inset 3px 0 var(--ma-a-text); }
-  :where(.ma-callout[data-tone="live"], .ma-banner[data-tone="live"]) { background: color-mix(in srgb, var(--ma-live) 18%, transparent); box-shadow: inset 3px 0 var(--ma-live); }
-  :where(.ma-callout[data-tone="info"], .ma-banner[data-tone="info"]) { background: color-mix(in srgb, var(--ma-b) 9%, transparent); box-shadow: inset 3px 0 var(--ma-b-text); }
-  :where(.ma-banner) { position: sticky; top: 0; z-index: 20; box-shadow: inset 0 -1px var(--ma-rule); }
+  /* a banner is ruled below; only a toned one is striped too. Tones set the stripe's colour, not the
+     shadow, so a banner keeps its rule whatever its tone */
+  :where(.ma-banner) { --ma-stripe: transparent; position: sticky; top: 0; z-index: 20; box-shadow: inset 3px 0 var(--ma-stripe), inset 0 -1px var(--ma-rule); }
+  :where(.ma-callout[data-tone="problem"], .ma-banner[data-tone="problem"]) { background: color-mix(in srgb, var(--ma-a) 10%, transparent); --ma-stripe: var(--ma-a-text); }
+  :where(.ma-callout[data-tone="live"], .ma-banner[data-tone="live"]) { background: color-mix(in srgb, var(--ma-live) 18%, transparent); --ma-stripe: var(--ma-live-text); }
+  :where(.ma-callout[data-tone="info"], .ma-banner[data-tone="info"]) { background: color-mix(in srgb, var(--ma-b) 9%, transparent); --ma-stripe: var(--ma-b-text); }
 
   /* The place nav: places with counts. A bar at the bottom of a phone, within reach of the thumb;
      in the top bar on wide screens (placed by --ma-nav-* tokens).
-       <nav class="ma-nav"><a href="#inbox" aria-current="page">Inbox <span class="ma-count">3</span></a> … */
+       <nav class="ma-nav"><a href="#runs" aria-current="page">Runs <span class="ma-count">3</span></a> … */
   :where(nav.ma-nav) {
     position: var(--ma-nav-position); inset: var(--ma-nav-inset); z-index: 25; display: flex; justify-content: var(--ma-nav-justify);
-    gap: 0 var(--ma-r4); padding: 0 var(--ma-r3) env(safe-area-inset-bottom); background: var(--ma-bg); box-shadow: inset 0 1px var(--ma-rule);
-    font: 500 .875rem / 1 var(--ma-sans);
+    gap: 0 var(--ma-nav-gap); padding: 0 var(--ma-r3) env(safe-area-inset-bottom); background: var(--ma-bg); box-shadow: inset 0 1px var(--ma-rule);
+    font: var(--ma-weight-medium) var(--ma-size-label) / 1 var(--ma-sans);
   }
   :where(nav.ma-nav) :where(a) {
     display: inline-flex; align-items: center; gap: var(--ma-r1); height: calc(var(--ma-h) * var(--ma-control)); padding: 0 var(--ma-r1);
@@ -91,14 +122,14 @@
   :where(nav.ma-nav) :where(a[aria-current]) { box-shadow: inset 0 -2px var(--ma-fg); }
   :where(.ma-count) {
     display: inline-grid; place-items: center; min-width: var(--ma-lh); height: var(--ma-h); padding: 0 .3em;
-    font: 600 .7rem / 1 var(--ma-mono); color: var(--ma-bg); background: var(--ma-fg); border-radius: var(--ma-r1); corner-shape: squircle;
+    font: var(--ma-weight-strong) var(--ma-size-tiny) / 1 var(--ma-mono); color: var(--ma-bg); background: var(--ma-fg); border-radius: var(--ma-r1); corner-shape: squircle;
   }
   :where(.ma-count[data-tone="problem"]) { background: var(--ma-a-text); }
 
   /* Details: a disclosure on the baseline. */
   :where(details.ma-details) > :where(summary) {
     display: flex; align-items: center; gap: var(--ma-r1); min-height: var(--ma-lh); cursor: pointer; list-style: none;
-    font: 500 .875rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2);
+    font: var(--ma-weight-medium) var(--ma-size-label) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2);
   }
   :where(details.ma-details) > :where(summary)::-webkit-details-marker { display: none; }
   :where(details.ma-details) > :where(summary)::before { content: ""; width: 0; height: 0; border-left: .32rem solid currentColor; border-block: .25rem solid transparent; transition: rotate var(--ma-t2) var(--ma-glide); }
@@ -106,32 +137,139 @@
 
   /* Stats: a strip of figures, each a label with its shape, a figure and a note. Ruled above, no box;
      each keeps its own height (a long note doesn't stretch its neighbours). Tiles flow on the grid.
-       <div class="ma-stats"><div class="ma-stat" data-tone="problem"><span class="ma-stat-label">Nodes</span>
-         <span class="ma-stat-figure">2 <small>of 3 healthy</small></span><p class="ma-stat-note">…</p></div>…</div> */
+       <div class="ma-stats"><div class="ma-stat" data-tone="problem"><span class="ma-stat-label">Runners</span>
+         <span class="ma-stat-figure">2 <small>of 3 up</small></span><p class="ma-stat-note">…</p></div>…</div> */
   :where(.ma-stats) { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr)); gap: var(--ma-lh) var(--ma-gutter, var(--ma-r4)); align-items: start; }
   :where(.ma-stat) { display: grid; align-content: start; padding-top: var(--ma-h); box-shadow: inset 0 1px var(--ma-rule); min-width: 0; }
   :where(.ma-stat[data-tone]) { box-shadow: inset 0 2px var(--ma-tone); }
   :where(.ma-stat[data-tone="problem"]) { --ma-tone: var(--ma-a-text); }
-  :where(.ma-stat[data-tone="live"]) { --ma-tone: var(--ma-live); }
+  :where(.ma-stat[data-tone="live"]) { --ma-tone: var(--ma-live-text); }
   :where(.ma-stat[data-tone="info"]) { --ma-tone: var(--ma-b-text); }
-  :where(.ma-stat-label) { display: flex; align-items: center; gap: var(--ma-r1); font: 600 .764rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
+  :where(.ma-stat-label) { display: flex; align-items: center; gap: var(--ma-r1); font: var(--ma-weight-strong) var(--ma-size-micro) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
   :where(.ma-stat[data-tone]) :where(.ma-stat-label)::before { content: ""; width: .55rem; height: .55rem; flex: none; border-radius: 50%; background: var(--ma-tone); }
   :where(.ma-stat[data-tone="problem"]) :where(.ma-stat-label)::before { border-radius: 0; width: .62rem; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-  :where(.ma-stat-figure) { display: flex; align-items: baseline; gap: .3em; height: calc(var(--ma-h) * 3); font: 400 1.618rem / calc(var(--ma-h) * 3) var(--ma-mono); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-  :where(.ma-stat-figure) :where(small) { font: 500 .875rem / 1 var(--ma-sans); letter-spacing: 0; color: var(--ma-fg-2); }
-  :where(.ma-stat-note) { margin: 0; font: 400 .8125rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); overflow-wrap: anywhere; }
+  :where(.ma-stat-figure) { display: flex; align-items: baseline; gap: .3em; height: calc(var(--ma-h) * 3); font: var(--ma-weight) var(--ma-r4) / calc(var(--ma-h) * 3) var(--ma-mono); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  :where(.ma-stat-figure) :where(small) { font: var(--ma-weight-medium) var(--ma-size-label) / 1 var(--ma-sans); letter-spacing: 0; color: var(--ma-fg-2); }
+  :where(.ma-stat-note) { margin: 0; font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); overflow-wrap: anywhere; }
 
   /* Filters: one style for every filter and every choice of one (a time range), a baseline tall
      (a control's height on a touch screen). Selected is filled. Counts in mono after the word.
-       <div class="ma-filters"><button class="ma-filter" aria-pressed="true">Requests <span class="ma-n">32</span></button>…</div> */
+       <div class="ma-filters"><button class="ma-filter" aria-pressed="true">Failed <span class="ma-n">3</span></button>…</div> */
   :where(.ma-filters) { display: flex; flex-wrap: wrap; gap: var(--ma-h) var(--ma-r2); align-items: center; }
   :where(.ma-filters + .ma-filters) { margin-top: var(--ma-h); }
   :where(button.ma-filter) {
     height: var(--ma-chip); min-height: 0; padding: 0 var(--ma-r2); gap: var(--ma-r1);
-    font: 500 .8125rem / 1 var(--ma-sans); color: var(--ma-fg); background: transparent; border: 0;
+    font: var(--ma-weight-medium) var(--ma-size-small) / 1 var(--ma-sans); color: var(--ma-fg); background: transparent; border: 0;
     box-shadow: inset 0 0 0 1px var(--ma-rule); border-radius: var(--ma-r1); corner-shape: squircle;
   }
-  :where(button.ma-filter):hover:not(:disabled) { background: var(--ma-raised); }
+  /* hover only on an unselected chip, and all inside :where(), so it never beats the selected fill */
+  :where(button.ma-filter:hover:not(:disabled, [aria-pressed="true"], [aria-checked="true"])) { background: var(--ma-raised); }
   :where(button.ma-filter[aria-pressed="true"], button.ma-filter[aria-checked="true"]) { background: var(--ma-fg); color: var(--ma-bg); box-shadow: none; }
-  :where(.ma-n) { font: 400 .764rem / 1 var(--ma-mono); color: inherit; opacity: .7; font-variant-numeric: tabular-nums; }
+  /* disabled: the button's disabled look at a chip's 1px edge; a selected one keeps its fill, in the
+     disabled edge colour */
+  :where(button.ma-filter:disabled) { background: var(--ma-disabled-bg); color: var(--ma-disabled-fg); box-shadow: inset 0 0 0 1px var(--ma-disabled-edge); }
+  :where(button.ma-filter:disabled:is([aria-pressed="true"], [aria-checked="true"])) { background: var(--ma-disabled-edge); color: var(--ma-disabled-bg); box-shadow: none; }
+  :where(.ma-n) { font: var(--ma-weight) var(--ma-size-micro) / 1 var(--ma-mono); color: inherit; opacity: .7; font-variant-numeric: tabular-nums; }
+  :where(button.ma-filter:disabled) :where(.ma-n) { opacity: 1; }
+
+  /* A section header: what separates one group from the next (a project, a place, a day). Its heading,
+     a count in the machine voice, an optional state chip, and its actions at the end. Ruled above in
+     the text colour, stronger than the rules between rows, so groups read apart at a glance.
+       <header class="ma-section-head"><h2>Builds</h2><span class="ma-n">4</span>
+         <span class="ma-chip" data-tone="problem" data-shape="triangle">1 problem</span>
+         <div class="ma-row-actions"><button>Pause all</button></div></header> */
+  :where(.ma-section-head) {
+    grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--ma-r3); min-height: var(--ma-lh);
+    margin-top: var(--ma-lh); padding-top: var(--ma-h); box-shadow: inset 0 2px var(--ma-fg);
+  }
+  :where(.ma-section-head) > :where(h2, h3, h4) { margin: 0; }
+  :where(.ma-section-head) > :where(.ma-n) { font-size: var(--ma-size-small); opacity: 1; color: var(--ma-fg-2); }
+  :where(.ma-section-head) > :where(.ma-row-actions) { margin-inline-start: auto; }
+
+  /* A list of records (builds, keys, files, people): rows on the page's columns. On wide screens
+     its places are an <ma-row>'s, so the two line up; on phones a row's name, facts and actions each
+     take the width (--ma-list-* tokens). The list is a subgrid: put it where an <ma-row> would go (in
+     .ma-grid, or a .ma-sub spanning its 12 columns).
+     A row is its id, its name, a line of facts under the name, its state at the end and its actions;
+     long words wrap onto the next baseline rather than widen the page. A row that needs someone is
+     marked in the first column with a triangle, as <ma-row> marks one.
+       <ul class="ma-list"><li data-tone="problem">
+         <span class="ma-list-id">b-7k2</span><span class="ma-list-name">Nightly build</span>
+         <span class="ma-list-end"><span class="ma-chip" data-tone="problem" data-shape="triangle">Failed</span></span>
+         <span class="ma-list-sub"><span>main</span><span>3 min 12 s</span></span>
+         <span class="ma-row-actions"><button>Rerun</button></span></li></ul> */
+  :where(.ma-list) { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; margin: 0; padding: 0; list-style: none; }
+  :where(.ma-list) > :where(li) {
+    grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; grid-auto-flow: row dense; align-items: start; row-gap: 0;
+    padding-block: var(--ma-h); box-shadow: inset 0 1px var(--ma-rule); min-width: 0;
+  }
+  :where(.ma-list-id) { grid-column: var(--ma-list-id); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); color: var(--ma-fg-2); }
+  :where(.ma-list-name) { grid-column: var(--ma-list-name); min-width: 0; overflow-wrap: anywhere; font: var(--ma-weight-medium) var(--ma-size-control) / var(--ma-lh) var(--ma-sans); }
+  :where(.ma-list-end) { grid-column: var(--ma-list-end); justify-self: end; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 var(--ma-r2); min-width: 0; font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); color: var(--ma-fg-2); }
+  :where(.ma-list-sub) { grid-column: var(--ma-list-sub); display: flex; flex-wrap: wrap; gap: 0 var(--ma-r3); min-width: 0; overflow-wrap: anywhere; font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
+  :where(.ma-list) > :where(li[data-tone="problem"])::before {
+    content: ""; grid-column: 1; grid-row: 1; align-self: center; justify-self: center; width: .62rem; height: .55rem;
+    background: var(--ma-a-text); clip-path: polygon(50% 0, 100% 100%, 0 100%);
+  }
+  :where(.ma-list) > :where(li) > :where(.ma-row-actions) { grid-column: var(--ma-list-actions); justify-content: var(--ma-list-actions-justify); }
+
+  /* Row actions: what can be done to one row (Renew, Revoke, Open), small and quiet so they never
+     outweigh what the row says: a chip's height and edge, the same for every action, at the row's
+     end. Removing is an ordinary choice, not a problem: no action takes colour A for it.
+       <div class="ma-row-actions"><button>Renew</button><button>Revoke</button></div> */
+  :where(.ma-row-actions) { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--ma-h) var(--ma-r1); min-width: 0; }
+  :where(.ma-row-actions) > :where(button, .ma-btn) {
+    height: var(--ma-chip); padding: 0 var(--ma-r2); gap: var(--ma-r1);
+    font: var(--ma-weight-medium) var(--ma-size-small) / 1 var(--ma-sans); color: var(--ma-fg); background: transparent;
+    box-shadow: inset 0 0 0 1px var(--ma-rule); border-radius: var(--ma-r1); corner-shape: squircle;
+  }
+  :where(.ma-row-actions) > :where(button, .ma-btn):hover:not(:disabled) { background: var(--ma-raised); }
+
+
+  /* An id: what the machine calls a thing (a run, a commit, a key), short, in the machine voice at
+     the size of the line it sits in (never a smaller monospace inside larger text). The full id is
+     in title, and in data-full on a button, which copyIds() (ma/core/ids.js) copies on a click; the
+     words "copied" follow it for a moment.
+       <code class="ma-id" title="b-9fx1c02e77a4">b-9fx1</code>
+       <button type="button" class="ma-id" data-full="b-9fx1c02e77a4" title="b-9fx1c02e77a4">b-9fx1</button> */
+  :where(.ma-id) { font-family: var(--ma-mono); font-size: inherit; font-weight: var(--ma-weight); color: inherit; overflow-wrap: anywhere; }
+  :where(button.ma-id) {
+    display: inline; height: auto; padding: 0; border: 0; border-radius: 0; background: none; color: inherit; cursor: copy;
+    font-family: var(--ma-mono); font-size: inherit; font-weight: var(--ma-weight); line-height: inherit; text-decoration: underline dotted; text-underline-offset: .2em;
+  }
+  :where(button.ma-id):hover:not(:disabled) { background: none; color: var(--ma-fg); }
+  :where(button.ma-id):active:not(:disabled) { transform: none; }
+  :where(.ma-id[data-ma-copied])::after { content: " copied"; font-family: var(--ma-sans); color: var(--ma-fg-2); text-decoration: none; display: inline-block; }
+  :where(.ma-id[data-ma-copied="failed"])::after { content: " not copied"; }
+
+  /* Usage: how much of a limit is used, as its words, its numbers and a bar: the browser's own
+     <meter>, so its value, limits and good or bad range are native and read out. Colour B while it
+     is well within the limit, colour A from its high mark (set low, high and optimum on the meter);
+     say it in words too when it matters (a chip beside the figure).
+       <div class="ma-usage"><span class="ma-usage-label">Model requests</span>
+         <span class="ma-usage-figure">54 <small>of 300</small></span>
+         <meter min="0" max="300" high="270" optimum="0" value="54">54 of 300</meter></div> */
+  :where(.ma-usage) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; column-gap: var(--ma-r2); min-width: 0; }
+  :where(.ma-usage-label) { font: var(--ma-weight-medium) var(--ma-size-label) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); min-width: 0; }
+  :where(.ma-usage-figure) { justify-self: end; font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  :where(.ma-usage-figure) :where(small) { font: inherit; color: var(--ma-fg-2); }
+  :where(.ma-usage) > :where(meter) {
+    grid-column: 1 / -1; display: block; width: 100%; height: var(--ma-h); margin: 0; padding: calc(var(--ma-h) / 3) 0;
+    appearance: none; background: none; border: 0;
+  }
+  :where(.ma-usage) > :where(meter)::-webkit-meter-bar { height: calc(var(--ma-h) / 3); background: var(--ma-rule); border: 0; border-radius: 0; }
+  :where(.ma-usage) > :where(meter)::-webkit-meter-optimum-value { background: var(--ma-b-text); }
+  :where(.ma-usage) > :where(meter)::-webkit-meter-suboptimum-value,
+  :where(.ma-usage) > :where(meter)::-webkit-meter-even-less-good-value { background: var(--ma-a-text); }
+  :where(.ma-usage) > :where(meter)::-moz-meter-bar { background: var(--ma-b-text); }
+  :where(.ma-usage) > :where(meter:-moz-meter-sub-optimum)::-moz-meter-bar,
+  :where(.ma-usage) > :where(meter:-moz-meter-sub-sub-optimum)::-moz-meter-bar { background: var(--ma-a-text); }
+
+  /* A disclosure with nothing in it says so instead of opening onto nothing: its summary is plain
+     words with "none", and a click does nothing. (Better still, don't draw one: but if an app does,
+     it reads true.) */
+  :where(details.ma-details:not(:has(> :not(summary)))) > :where(summary) { cursor: default; pointer-events: none; }
+  :where(details.ma-details:not(:has(> :not(summary)))) > :where(summary)::before { display: none; }
+  :where(details.ma-details:not(:has(> :not(summary)))) > :where(summary)::after { content: "none"; font-weight: var(--ma-weight); }
+
 }

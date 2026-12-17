@@ -5,14 +5,15 @@
 @layer ma.controls {
   :where(button, input, select, textarea) { font: inherit; color: inherit; margin: 0; }
   :where(button, input, select, textarea):focus-visible { outline: 2px solid var(--ma-focus); outline-offset: 3px; }
-  :where(button, input, select, textarea):disabled { opacity: .45; cursor: not-allowed; }
+  /* disabled: no wash. Words in --ma-disabled-fg, still 4.5:1 on what they sit on; buttons below. */
+  :where(button, input, select, textarea):disabled { cursor: not-allowed; color: var(--ma-disabled-fg); }
 
-  /* buttons: squircle = you can act on this. Filled by default; .ma-quiet outlined; .ma-danger in
-     colour A, the colour of a problem (deny, stop) */
+  /* buttons: squircle = you can act on this. Filled by default; .ma-quiet outlined. Refusing or
+     removing is an ordinary choice, not a problem: no button takes colour A for it. */
   :where(button, .ma-btn) {
     display: inline-flex; align-items: center; justify-content: center; gap: var(--ma-r2);
     height: calc(var(--ma-h) * var(--ma-control)); padding: 0 var(--ma-r4); border: 0; cursor: pointer;
-    font: 600 .875rem / 1 var(--ma-sans); white-space: nowrap; text-decoration: none;
+    font: var(--ma-weight-strong) var(--ma-size-label) / 1 var(--ma-sans); white-space: nowrap; text-decoration: none;
     background: var(--ma-act-bg); color: var(--ma-act-fg);
     border-radius: var(--ma-r3); corner-shape: squircle;
     transition: background var(--ma-t2) var(--ma-glide), color var(--ma-t2), transform var(--ma-t1) var(--ma-glide);
@@ -22,18 +23,26 @@
   :where(button, .ma-btn):active:not(:disabled) { transform: scale(.97); }
   :where(.ma-quiet) { background: transparent; color: var(--ma-fg); box-shadow: inset 0 0 0 1.5px var(--ma-fg); }
   :where(.ma-quiet):hover:not(:disabled) { background: color-mix(in srgb, var(--ma-b) 14%, transparent); }
-  :where(.ma-danger) { background: var(--ma-a-text); color: var(--ma-bg); }
-  :where(.ma-danger):hover:not(:disabled) { background: var(--ma-fg); }
-  :where(.ma-link) { background: none; color: var(--ma-b-text); padding: 0; height: auto; text-decoration: underline; text-underline-offset: .2em; font-weight: 500; }
+  :where(.ma-link) { background: none; color: var(--ma-b-text); padding: 0; height: auto; text-decoration: underline; text-underline-offset: .2em; font-weight: var(--ma-weight-medium); }
+  /* a link takes no fill under the pointer or press: it beats the button's hover and press above, as
+     their pseudo-classes outweigh the bare :where() */
+  :where(.ma-link):hover:not(:disabled) { background: none; }
+  :where(.ma-link):active:not(:disabled) { transform: none; }
+  /* a disabled button, filled or quiet: a raised fill inside a --ma-disabled-edge outline (3:1 on the
+     page), its label in --ma-disabled-fg (4.5:1 on the fill). It does not take hover or press. */
+  :where(button:disabled, .ma-btn[aria-disabled="true"]) {
+    background: var(--ma-disabled-bg); color: var(--ma-disabled-fg); box-shadow: inset 0 0 0 1.5px var(--ma-disabled-edge); cursor: not-allowed;
+  }
+  :where(button.ma-link:disabled) { background: none; box-shadow: none; color: var(--ma-disabled-fg); }
 
   /* a label around a control: its words on one baseline line, the control under it */
-  :where(label.ma-label) { display: grid; font: 500 .764rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); letter-spacing: .02em; }
+  :where(label.ma-label) { display: grid; font: var(--ma-weight-medium) var(--ma-size-micro) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); letter-spacing: .02em; }
 
   /* text inputs and selects */
-  :where(input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=file], [type=hidden], [type=submit], [type=button]), select) {
+  :where(input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=file], [type=hidden], [type=submit], [type=button], [type=reset], [type=image]), select) {
     height: calc(var(--ma-h) * var(--ma-control)); padding: 0 var(--ma-r3); border: 0; outline-offset: 3px;
     background: var(--ma-raised); color: var(--ma-fg); box-shadow: inset 0 0 0 1px var(--ma-rule);
-    font: 400 .9375rem / 1 var(--ma-mono); letter-spacing: 0;
+    font: var(--ma-weight) var(--ma-size-control) / 1 var(--ma-mono); letter-spacing: 0;
     border-radius: var(--ma-r3); corner-shape: squircle;
     transition: box-shadow var(--ma-t2) var(--ma-glide);
   }
@@ -44,7 +53,7 @@
   :where(textarea) {
     display: block; min-height: calc(var(--ma-h) * var(--ma-control) * 2); padding: calc(var(--ma-h) / 2) var(--ma-r3); border: 0; resize: vertical;
     background: var(--ma-raised); color: var(--ma-fg); box-shadow: inset 0 0 0 1px var(--ma-rule);
-    font: 400 .8125rem / var(--ma-lh) var(--ma-mono); border-radius: var(--ma-r2); corner-shape: squircle;
+    font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); border-radius: var(--ma-r2); corner-shape: squircle;
   }
   @supports not (corner-shape: squircle) { :where(input, select, textarea) { border-radius: var(--ma-r1); } }
   :where(input, select, textarea):focus { box-shadow: inset 0 0 0 1.5px var(--ma-fg-2); }
@@ -57,7 +66,7 @@
      words, so the whole line is the target */
   :where(label:has(> input[type=checkbox], > input[type=radio])) {
     display: inline-flex; align-items: center; gap: var(--ma-r2); min-height: calc(var(--ma-h) * var(--ma-control));
-    font: 400 .9375rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg); cursor: pointer;
+    font: var(--ma-weight) var(--ma-size-control) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg); cursor: pointer;
   }
   :where(input[type=checkbox], input[type=radio]) {
     appearance: none; flex: none; display: inline-grid; place-items: center; width: 1.125rem; height: 1.125rem; margin: 0;
@@ -73,17 +82,21 @@
   }
   :where(input[type=radio]):checked { box-shadow: inset 0 0 0 1.5px var(--ma-fg); }
   :where(input[type=radio]):checked::before { content: ""; width: .5rem; height: .5rem; border-radius: 50%; background: var(--ma-fg); }
+  :where(label:has(> input[type=checkbox]:disabled, > input[type=radio]:disabled)) { color: var(--ma-disabled-fg); cursor: not-allowed; }
+  :where(input[type=checkbox], input[type=radio]):disabled { box-shadow: inset 0 0 0 1.5px var(--ma-disabled-edge); }
+  :where(input[type=checkbox]):disabled:checked { background: var(--ma-disabled-edge); box-shadow: none; }
+  :where(input[type=radio]):disabled:checked::before { background: var(--ma-disabled-edge); }
 
-  /* radio cards: a choice with its consequence under it (e.g. how far to trust a request) */
+  /* radio cards: a choice with what it means under it */
   :where(label.ma-choice) {
     display: grid; grid-template-columns: auto 1fr; gap: 0 var(--ma-r2); align-items: baseline;
     padding: calc(var(--ma-h) / 2) var(--ma-r3); min-height: calc(var(--ma-h) * var(--ma-control));
     box-shadow: inset 0 0 0 1px var(--ma-rule); border-radius: var(--ma-r3); corner-shape: squircle; cursor: pointer;
-    font: 500 .9375rem / var(--ma-lh) var(--ma-sans);
+    font: var(--ma-weight-medium) var(--ma-size-control) / var(--ma-lh) var(--ma-sans);
     transition: box-shadow var(--ma-t2) var(--ma-glide), background var(--ma-t2);
   }
   :where(label.ma-choice) > input { align-self: center; }
   :where(label.ma-choice) > :not(input) { grid-column: 2; }
-  :where(label.ma-choice) small { font: 400 .8125rem / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
+  :where(label.ma-choice) small { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
   :where(label.ma-choice):has(input:checked) { box-shadow: inset 0 0 0 1.5px var(--ma-fg); background: var(--ma-raised); }
 }

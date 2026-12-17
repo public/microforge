@@ -4641,7 +4641,7 @@ fn packages_and_commits_for_installations() {
     // The packages UI (mf-2wg): the page for the repo, and each version's pin, signature and
     // provenance in the API it reads.
     let page = ureq::get(&format!("{}/ui/packages/pk", s.url)).set("Authorization", &format!("Bearer {reader}")).call().unwrap().into_string().unwrap();
-    assert!(page.contains("row(['package', 'newest', 'versions', 'pinned']") && page.contains("/api/repos/' + encodeURIComponent(repo) + '/packages"), "{page}");
+    assert!(page.contains("mfSection('Packages: ' + repo, rows") && page.contains("/api/repos/' + encodeURIComponent(repo) + '/packages"), "{page}");
     let pv: serde_json::Value = ureq::get(&format!("{}/api/repos/pk/packages/builds", s.url)).set("Authorization", &format!("Bearer {reader}")).call().unwrap().into_json().unwrap();
     let first_v = pv.as_array().unwrap().iter().find(|v| v["version"] == first.as_str()).unwrap();
     assert_eq!((first_v["pinned"].as_bool(), first_v["signed"].as_bool(), first_v["commit"].as_str()), (Some(false), Some(true), Some(first.as_str())), "{pv}");

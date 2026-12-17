@@ -17,6 +17,35 @@
   ::view-transition-group(ma-corridor), ::view-transition-new(ma-corridor) { animation: none; }
   ::view-transition-old(ma-corridor) { display: none; }
 
+  /* Following: the marker beside the item you followed ([data-ma-followed], set by core/rooms.js).
+     One baseline of dots in colour B, from the page's edge (the window's, unless the page has a
+     measure) to one dot short of where a failure's
+     bar hangs in the gutter, so a failed row's own bar caps it and nothing is drawn behind the bar,
+     the state shape or the text. The dots are laid from the end nearest the item, so a whole column
+     meets the gap. It is drawn on the item's ::after, which an item that marks itself must leave
+     free. --ma-follow-top places it on the item's first line (on a row, the row's middle, where
+     its bar is). It reaches the page's edge from an item on the section edge, and stays inside the
+     window, so a room change can move it whole. Between rooms it is one mark that moves, at the
+     pace of the room changing. */
+  :where(ma-row) { --ma-follow-top: var(--ma-h); }
+  :where([data-ma-followed]:not(ma-row)) { position: relative; }
+  /* the dots' colour: colour B, eased back; set it on the item to change it */
+  :where([data-ma-followed]) { --ma-follow-ink: color-mix(in srgb, var(--ma-b-text) 72%, transparent); }
+  /* a row in conflict with its moiré beside it already fills that margin: the conflict is the more
+     urgent of the two, so the marker gives way (aria-current still says it is followed) */
+  ma-row[conflict][moire="beside"][data-ma-followed]::after { display: none; }
+  [data-ma-followed]::after {
+    content: ""; position: absolute; pointer-events: none;
+    top: var(--ma-follow-top, 0px); height: var(--ma-lh);
+    left: calc((var(--ma-m, var(--ma-margin)) + var(--ma-g, var(--ma-gutter))) * -1);
+    right: calc(100% + var(--ma-g, var(--ma-gutter)) + var(--ma-r1));
+    background: radial-gradient(circle, var(--ma-follow-ink) calc(var(--ma-r1) * .2), transparent calc(var(--ma-r1) * .28))
+      right center / var(--ma-r1) calc(var(--ma-h) / 2) repeat;
+    view-transition-name: ma-follow;
+  }
+  @media (forced-colors: active) { [data-ma-followed]::after { --ma-follow-ink: CanvasText; forced-color-adjust: none; } }
+  ::view-transition-group(ma-follow) { animation-duration: var(--ma-through); animation-timing-function: var(--ma-productive-spatial); }
+
   @keyframes ma-leave { to { filter: var(--ma-dim); opacity: 0; } }
   @keyframes ma-enter { from { filter: var(--ma-dim); opacity: 0; } }
   @keyframes ma-enter-deeper { from { filter: var(--ma-dim); opacity: 0; translate: 0 var(--ma-h); } }
