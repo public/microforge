@@ -14,9 +14,17 @@ use crate::config::Root;
 use crate::package_store::{LocalPackageStore, PackageStore};
 use crate::s3::{Client, S3Config};
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+/// What a backup manifest's signature is over, before its payload (mf-9e8.1).
+pub const MANIFEST_DOMAIN: &[u8] = b"mf-backup-manifest-v1\0";
+/// The committed public half of the backup signing key.
+const PINNED_PUBLIC: &str = include_str!("../deploy/backup-signing.pub");
 
 /// `[backup]` in mf.toml. Every field is required.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -32,6 +40,16 @@ pub struct BackupConfig {
     pub keep_local: u32,
     /// Tarballs kept in the store.
     pub keep: usize,
+    /// The backup signing key (mf-9e8.1): an Ed25519 PKCS#8 PEM file, e.g. the wicket vault secret
+    /// mounted at /run/secrets/mf-backup-signing-key. Optional: without it (or with one that is
+    /// missing, unreadable or not the pinned key) backups still upload, unsigned, and the run fails
+    /// loudly rather than losing the data.
+    #[serde(default)]
+    pub signing_key_file: Option<PathBuf>,
+    /// The public key the signing key must match: the committed deploy/backup-signing.pub when
+    /// absent. Set only by tests or an installation pinning its own backup key.
+    #[serde(default)]
+    pub signing_public_key_file: Option<PathBuf>,
     pub s3: S3Config,
 }
 
@@ -45,13 +63,211 @@ impl BackupConfig {
                 if c.every_hours == 0 || c.keep == 0 {
                     bail!("{}: [backup] every_hours and keep must be at least 1", root.config.display());
                 }
+                if c.signing_key_file.is_none() {
+                    eprintln!("mf backup: {}: [backup] signing_key_file is not set: backups will upload without a signed manifest", root.config.display());
+                }
                 Ok(Some(c))
             }
         }
     }
 }
 
-/// One backup: the tarball, uploaded; new package files, uploaded; old tarballs in the store, removed.
+/// The backup signing public key: its base64url raw Ed25519 bytes (as mf's release keys are named)
+/// and its fingerprint, the first 16 hex digits of the raw key's sha256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicKey {
+    pub key: String,
+    pub key_id: String,
+    pub raw: Vec<u8>,
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn unb64(s: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).with_context(|| format!("not base64url: {s:?}"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// The DER prefix of an Ed25519 SubjectPublicKeyInfo, before its 32-byte public key.
+const ED25519_SPKI_PREFIX: &[u8] = &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+
+/// An Ed25519 public key as a PEM SubjectPublicKeyInfo, as `openssl pkey -pubout` writes it.
+#[cfg(test)]
+pub fn public_key_pem(raw: &[u8]) -> Result<String> {
+    if raw.len() != 32 {
+        bail!("an Ed25519 public key is 32 bytes, this is {}", raw.len());
+    }
+    let mut der = ED25519_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(raw);
+    let body = base64::engine::general_purpose::STANDARD.encode(&der);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    Ok(pem)
+}
+
+/// Parses the pinned public key file: an Ed25519 SubjectPublicKeyInfo PEM (deploy/backup-signing.pub).
+/// Its fingerprint is the first 16 hex digits of the raw public key's sha256.
+pub fn parse_public_key(text: &str) -> Result<PublicKey> {
+    if !text.contains("-----BEGIN PUBLIC KEY-----") || !text.contains("-----END PUBLIC KEY-----") {
+        bail!("public key: not a PEM PUBLIC KEY");
+    }
+    let body: String = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(body).context("public key: PEM is not base64")?;
+    if der.len() != ED25519_SPKI_PREFIX.len() + 32 || !der.starts_with(ED25519_SPKI_PREFIX) {
+        bail!("public key: not an Ed25519 SubjectPublicKeyInfo");
+    }
+    let raw = der[ED25519_SPKI_PREFIX.len()..].to_vec();
+    let key_id = sha256_hex(&raw)[..16].to_string();
+    Ok(PublicKey { key: b64(&raw), key_id, raw })
+}
+
+/// The committed deploy/backup-signing.pub.
+pub fn pinned_public_key() -> PublicKey {
+    parse_public_key(PINNED_PUBLIC).expect("deploy/backup-signing.pub parses")
+}
+
+fn expected_public_key(c: &BackupConfig) -> Result<PublicKey> {
+    match &c.signing_public_key_file {
+        Some(p) => parse_public_key(&std::fs::read_to_string(p).with_context(|| format!("reading backup public key {}", p.display()))?),
+        None => Ok(pinned_public_key()),
+    }
+}
+
+struct SigningKey {
+    key: Ed25519KeyPair,
+    expected: PublicKey,
+    id: String,
+}
+
+/// The signing key this config names, checked against the pinned public key. An error here means
+/// backups still upload but write no manifest and fail the run loudly (mf-9e8.1 review).
+fn signing_key_for(c: &BackupConfig) -> Result<SigningKey> {
+    let Some(path) = &c.signing_key_file else {
+        bail!("[backup] signing_key_file is not set (install the vault secret mf-backup-signing-key)");
+    };
+    let key = crate::release::load_key(path).with_context(|| format!("[backup] signing_key_file {} (the backup signing key)", path.display()))?;
+    let expected = expected_public_key(c)?;
+    let (public, id) = crate::release::public(&key);
+    if public != expected.key || id != expected.key_id {
+        bail!(
+            "[backup] signing_key_file {} is key {id}, but the pinned backup public key is {}: they must be the same key",
+            path.display(),
+            expected.key_id
+        );
+    }
+    Ok(SigningKey { key, expected, id })
+}
+
+/// Why this config cannot sign a manifest, for `mf config check` (None when the key is usable).
+pub fn signing_key_problem(c: &BackupConfig) -> Option<String> {
+    signing_key_for(c).err().map(|e| format!("{e:#}; backups will upload without a signed manifest"))
+}
+
+/// One file a backup manifest names: its store key, size and sha256.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ManifestFile {
+    pub key: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// The signed payload of `<backup>.manifest` (mf-9e8.1): the backup's tarball, every package file
+/// in the store, and the restore kit (RESTORE.md, restore.sh, tools/mf and tools/mf.sha256).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Manifest {
+    pub v: u32,
+    pub kind: String,
+    pub backup: String,
+    pub created: String,
+    pub files: Vec<ManifestFile>,
+}
+
+/// Signs `m`: the manifest file is a small JSON wrapper carrying the encoded payload bytes, their
+/// sha256, the signing key's id, and the Ed25519 signature over `MANIFEST_DOMAIN` ++ payload.
+pub fn sign_manifest(key: &Ed25519KeyPair, m: &Manifest) -> Result<String> {
+    let payload = serde_json::to_vec(m)?;
+    let mut msg = MANIFEST_DOMAIN.to_vec();
+    msg.extend_from_slice(&payload);
+    let sig = key.sign(&msg);
+    let (public, id) = crate::release::public(key);
+    let wrap = serde_json::json!({
+        "alg": "ed25519",
+        "domain": "mf-backup-manifest-v1",
+        "key_id": id,
+        "key": public,
+        "sha256": sha256_hex(&payload),
+        "sig": b64(sig.as_ref()),
+        "payload": b64(&payload),
+    });
+    Ok(format!("{}\n", serde_json::to_string_pretty(&wrap)?))
+}
+
+/// Checks `text` is a manifest signed by `expected` and returns its payload. Any other key, a
+/// changed payload, or a signature that doesn't verify is refused.
+pub fn verify_manifest(text: &str, expected: &PublicKey) -> Result<Manifest> {
+    let wrap: serde_json::Value = serde_json::from_str(text).context("manifest: not JSON")?;
+    if wrap["alg"].as_str() != Some("ed25519") {
+        bail!("manifest: unsupported algorithm {}", wrap["alg"]);
+    }
+    if wrap["domain"].as_str() != Some("mf-backup-manifest-v1") {
+        bail!("manifest: unsupported domain {}", wrap["domain"]);
+    }
+    let key = wrap["key"].as_str().context("manifest: no key")?;
+    let key_id = wrap["key_id"].as_str().context("manifest: no key_id")?;
+    if key_id != expected.key_id || key != expected.key {
+        bail!("manifest is signed by key {key_id}, not the pinned key {}", expected.key_id);
+    }
+    let payload = unb64(wrap["payload"].as_str().context("manifest: no payload")?).context("manifest: payload")?;
+    let sig = unb64(wrap["sig"].as_str().context("manifest: no sig")?).context("manifest: sig")?;
+    let sum = wrap["sha256"].as_str().context("manifest: no sha256")?;
+    if sha256_hex(&payload) != sum {
+        bail!("manifest: the payload's sha256 is not {sum}");
+    }
+    let mut msg = MANIFEST_DOMAIN.to_vec();
+    msg.extend_from_slice(&payload);
+    UnparsedPublicKey::new(&ED25519, &expected.raw)
+        .verify(&msg, &sig)
+        .map_err(|_| anyhow::anyhow!("manifest: signature doesn't verify with key {}", expected.key_id))?;
+    let m: Manifest = serde_json::from_slice(&payload).context("manifest: bad payload")?;
+    if m.v != 1 || m.kind != "mf-backup-manifest" {
+        bail!("manifest: unsupported version {} or kind {:?}", m.v, m.kind);
+    }
+    Ok(m)
+}
+
+fn digest_file(path: &Path) -> Result<(u64, String)> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut n = 0u64;
+    loop {
+        let got = std::io::Read::read(&mut f, &mut buf)?;
+        if got == 0 {
+            break;
+        }
+        h.update(&buf[..got]);
+        n += got as u64;
+    }
+    Ok((n, hex::encode(h.finalize())))
+}
+
+/// A backup tarball's key in the store, not a `.manifest` beside it.
+fn is_tarball_key(key: &str) -> bool {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    name.starts_with("mf-backup-") && (name.ends_with(".tar.gz") || name.ends_with(".tar.zst"))
+}
+
+/// One backup: the tarball, uploaded; new package files, uploaded; old tarballs in the store, removed;
+/// and a signed manifest of the tarball, every package file in the store and the restore kit.
 /// Returns what it did, for the log.
 pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
     let store = LocalPackageStore::new(&root.dir);
@@ -59,6 +275,10 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
 }
 
 fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Result<String> {
+    // The key is checked up front, but a missing or wrong key must not lose the data: the backup
+    // still uploads the tarball, packages and restore kit, writes no manifest, and returns an
+    // error at the end so the run is loud (status, notify) (mf-9e8.1 review).
+    let signing = signing_key_for(c);
     std::fs::create_dir_all(&c.dir)?;
     let out = Command::new("sh")
         .arg(&c.script)
@@ -79,9 +299,12 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     // and a second backup or a `mf backup list` beside it reuses it too (mf-1l2.11).
     let s3 = Client::shared(c.s3.clone())?;
     s3.put_file(&s3.key(&name), &tarball)?;
+    let (tarball_size, tarball_sha) = digest_file(&tarball)?;
+    let tarball_entry = ManifestFile { key: s3.key(&name), size: tarball_size, sha256: tarball_sha };
     // How to restore, beside the backups rather than inside them: someone starting from nothing
     // but the store's key reads this first (Alex, 2026-12-10).
-    let tools = publish_restore_kit(&s3, c, &tools_exe()?)?;
+    let published = publish_restore_kit(&s3, c, &tools_exe()?)?;
+    let tools = published.said;
 
     // Package files: uploaded once each (a published file never changes).
     let pk_prefix = s3.key("packages/");
@@ -100,32 +323,88 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
         crate::store::gone_done(&db, &rel)?;
     }
     let mut sent = 0;
-    for rel in store.files().map_err(|e| anyhow::anyhow!("{e:?}"))? {
+    let store_files = store.files().map_err(|e| anyhow::anyhow!("listing package store files: {e:?}"))?;
+    for rel in &store_files {
         let key = format!("{pk_prefix}{rel}");
         if !have.contains(&key) {
-            upload_stored_file(&s3, &key, store, &rel)?;
+            let (size, sha256) = upload_stored_file(&s3, &key, store, rel)?;
+            crate::store::package_hash_put(&db, &key, size, &sha256)?;
+            have.insert(key);
             sent += 1;
         }
     }
 
-    // The newest `keep` tarballs stay in the store.
-    let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?;
+    // The newest `keep` tarballs stay in the store, each with its manifest; older ones go together.
+    let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
     tarballs.sort();
     let gone = tarballs.len().saturating_sub(c.keep);
     for k in &tarballs[..gone] {
         s3.delete(k)?;
+        s3.delete(&format!("{k}.manifest"))?;
     }
-    Ok(format!("{name} uploaded; {sent} package file(s) uploaded, {removed} removed; {gone} old tarball(s) removed from the store; {tools}"))
+
+    let signing = match signing {
+        Ok(s) => s,
+        Err(e) => return Err(e.context(format!("{name} and its files were uploaded, but no signed manifest was written"))),
+    };
+    // The manifest lists every file the backup and store hold (but itself): its tarball, every
+    // package file in the store, and the restore kit. Package files never change: their size and
+    // sha256 are kept in mf.db by store key, filled when uploaded or first hashed, so a backup
+    // neither re-hashes local copies nor downloads store copies it has hashed before.
+    let mut files = published.files;
+    let mut keys: Vec<&String> = have.iter().collect();
+    keys.sort();
+    for key in keys {
+        let (size, sha256) = match crate::store::package_hash_get(&db, key)? {
+            Some(cached) => cached,
+            None => {
+                let rel = key.strip_prefix(&pk_prefix).unwrap_or(key);
+                let (size, sha256) = match store_files.iter().any(|r| r == rel) {
+                    true => stored_digest(store, rel)?,
+                    false => {
+                        let tmp = c.dir.join(format!(".manifest-pkg-{}", sha256_hex(key.as_bytes())));
+                        let r = s3.get_file(key, &tmp).and_then(|_| digest_file(&tmp));
+                        std::fs::remove_file(&tmp).ok();
+                        r?
+                    }
+                };
+                crate::store::package_hash_put(&db, key, size, &sha256)?;
+                (size, sha256)
+            }
+        };
+        files.push(ManifestFile { key: key.clone(), size, sha256 });
+    }
+    files.push(tarball_entry);
+    files.sort_by(|a, b| a.key.cmp(&b.key));
+    if let Some(w) = files.windows(2).find(|w| w[0].key == w[1].key) {
+        bail!("manifest would list {} twice", w[0].key);
+    }
+    let manifest = Manifest { v: 1, kind: "mf-backup-manifest".into(), backup: name.clone(), created: crate::base::now(), files };
+    let text = sign_manifest(&signing.key, &manifest)?;
+    // Check what is about to be uploaded against the pinned public key, as a restore will.
+    let checked = verify_manifest(&text, &signing.expected).context("checking the backup manifest just signed")?;
+    if checked != manifest {
+        bail!("the signed backup manifest does not read back the same as what was signed");
+    }
+    let manifest_key = format!("{}.manifest", s3.key(&name));
+    let tmp = c.dir.join(format!(".upload-{}", manifest_key.replace('/', "_")));
+    std::fs::write(&tmp, text.as_bytes())?;
+    let put = s3.put_file(&manifest_key, &tmp);
+    std::fs::remove_file(&tmp).ok();
+    put?;
+    Ok(format!("{name} uploaded; {sent} package file(s) uploaded, {removed} removed; {gone} old tarball(s) removed from the store; {tools}; manifest {name}.manifest signed by {}", signing.id))
 }
 
 /// The guide an agent restores from (deploy/RESTORE.md), filled in with this store's endpoint,
 /// bucket, region and prefix.
 fn restore_guide(c: &BackupConfig) -> String {
+    let id = pinned_public_key().key_id;
     include_str!("../deploy/RESTORE.md")
         .replace("{{ENDPOINT}}", &c.s3.endpoint)
         .replace("{{BUCKET}}", &c.s3.bucket)
         .replace("{{REGION}}", &c.s3.region)
         .replace("{{PREFIX}}", &c.s3.prefix)
+        .replace("{{BACKUP_KEY_ID}}", &id)
         .replace("{{WRITTEN}}", &chrono::Utc::now().format("%Y-%m-%d %H:%M").to_string())
 }
 
@@ -141,12 +420,16 @@ fn tools_exe() -> Result<PathBuf> {
     tests::TOOLS_EXE.lock().unwrap().clone().context("a test sets tests::TOOLS_EXE")
 }
 
+struct Published {
+    said: String,
+    files: Vec<ManifestFile>,
+}
+
 /// Puts what a restore from scratch needs at the top of the store, beside the tarballs: RESTORE.md,
 /// restore.sh, and the mf that wrote them as tools/mf with its tools/mf.sha256 (uploaded only when
 /// the store's differs, since it is megabytes). Small files are written next to the tarballs first:
-/// the client uploads files.
-fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path) -> Result<String> {
-    use sha2::Digest;
+/// the client uploads files. Returns what it said and the manifest entries for what it put there.
+fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path) -> Result<Published> {
     let put = |key: &str, body: &[u8]| -> Result<()> {
         let tmp = c.dir.join(format!(".upload-{}", key.replace('/', "_")));
         std::fs::write(&tmp, body)?;
@@ -154,20 +437,29 @@ fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path) -> Result<Stri
         std::fs::remove_file(&tmp).ok();
         r
     };
-    put("RESTORE.md", restore_guide(c).as_bytes())?;
-    put("restore.sh", include_str!("../deploy/restore.sh").as_bytes())?;
-    let mut h = sha2::Sha256::new();
-    std::io::copy(&mut std::fs::File::open(exe).with_context(|| format!("reading {}", exe.display()))?, &mut h)?;
-    let sum = format!("{}  mf\n", hex::encode(h.finalize()));
+    let guide = restore_guide(c);
+    let restore_sh = include_str!("../deploy/restore.sh");
+    put("RESTORE.md", guide.as_bytes())?;
+    put("restore.sh", restore_sh.as_bytes())?;
+    let (exe_size, exe_sha) = digest_file(exe)?;
+    let sum = format!("{exe_sha}  mf\n");
     let have = c.dir.join(".store-mf.sha256");
     let stored = s3.get_file(&s3.key("tools/mf.sha256"), &have).ok().and_then(|_| std::fs::read_to_string(&have).ok());
     std::fs::remove_file(&have).ok();
-    if stored.as_deref() == Some(sum.as_str()) {
-        return Ok("restore guide uploaded, tools/mf unchanged".into());
-    }
-    s3.put_file(&s3.key("tools/mf"), exe)?;
-    put("tools/mf.sha256", sum.as_bytes())?;
-    Ok("restore guide and tools/mf uploaded".into())
+    let said = if stored.as_deref() == Some(sum.as_str()) {
+        "restore guide uploaded, tools/mf unchanged".to_string()
+    } else {
+        s3.put_file(&s3.key("tools/mf"), exe)?;
+        put("tools/mf.sha256", sum.as_bytes())?;
+        "restore guide and tools/mf uploaded".to_string()
+    };
+    let files = vec![
+        ManifestFile { key: s3.key("RESTORE.md"), size: guide.len() as u64, sha256: sha256_hex(guide.as_bytes()) },
+        ManifestFile { key: s3.key("restore.sh"), size: restore_sh.len() as u64, sha256: sha256_hex(restore_sh.as_bytes()) },
+        ManifestFile { key: s3.key("tools/mf"), size: exe_size, sha256: exe_sha },
+        ManifestFile { key: s3.key("tools/mf.sha256"), size: sum.len() as u64, sha256: sha256_hex(sum.as_bytes()) },
+    ];
+    Ok(Published { said, files })
 }
 
 /// What the store holds under the prefix: one line per tarball (newest last), then the package files in all.
@@ -175,6 +467,7 @@ pub fn list(c: &BackupConfig) -> Result<String> {
     let s3 = Client::shared(c.s3.clone())?;
     let mut out = String::new();
     let mut tarballs = s3.objects(&s3.key("mf-backup-"))?;
+    tarballs.retain(|o| is_tarball_key(&o.key));
     tarballs.sort_by(|a, b| a.key.cmp(&b.key));
     for o in &tarballs {
         out.push_str(&format!("{}  {:>12} bytes  {}\n", o.key, o.size, o.modified));
@@ -195,7 +488,7 @@ pub fn list(c: &BackupConfig) -> Result<String> {
 /// Download a tarball (the newest, or `name`) and every package file into `into`, for restore.sh.
 pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path) -> Result<String> {
     let s3 = Client::shared(c.s3.clone())?;
-    let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?;
+    let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
     tarballs.sort();
     let key = match name {
         Some(n) => s3.key(n),
@@ -235,7 +528,14 @@ fn newest_tarball(dir: &Path) -> Result<Option<PathBuf>> {
 
 /// Upload one package file from the package store to the backup bucket: its length and sha256
 /// are read through the store, then its bytes are sent through the store again (mf-chb.6).
-fn upload_stored_file(s3: &Client, key: &str, store: &dyn crate::package_store::PackageStore, rel: &str) -> Result<()> {
+fn upload_stored_file(s3: &Client, key: &str, store: &dyn crate::package_store::PackageStore, rel: &str) -> Result<(u64, String)> {
+    let (len, sha) = stored_digest(store, rel)?;
+    s3.put_reader(key, len, &sha, store.open_rel(rel).map_err(|e| anyhow::anyhow!("{e:?}"))?)?;
+    Ok((len, sha))
+}
+
+/// A package store file's length and sha256, read through the store (mf-chb.6).
+fn stored_digest(store: &dyn crate::package_store::PackageStore, rel: &str) -> Result<(u64, String)> {
     use sha2::Digest;
     use std::io::Read;
     let mut h = sha2::Sha256::new();
@@ -250,9 +550,7 @@ fn upload_stored_file(s3: &Client, key: &str, store: &dyn crate::package_store::
         len += n as u64;
         h.update(&buf[..n]);
     }
-    let sha = hex::encode(h.finalize());
-    s3.put_reader(key, len, &sha, store.open_rel(rel).map_err(|e| anyhow::anyhow!("{e:?}"))?)?;
-    Ok(())
+    Ok((len, hex::encode(h.finalize())))
 }
 
 /// mf serve's schedule: one backup every `every_hours`, counted from the last
@@ -343,6 +641,7 @@ fn stamp_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::signature::KeyPair;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
@@ -351,12 +650,21 @@ mod tests {
 
     /// Just enough of S3 (path style) for a backup: list, put, get, delete. Signatures go unchecked.
     type FakeObjects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+    type FakeFetched = Arc<Mutex<Vec<String>>>;
 
     fn fake_s3() -> (String, FakeObjects) {
+        let (url, objects, _fetched) = fake_s3_counted();
+        (url, objects)
+    }
+
+    /// The fake S3 above, also recording every object key fetched by a GET (not list).
+    fn fake_s3_counted() -> (String, FakeObjects, FakeFetched) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
-        let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+        let objects: FakeObjects = Arc::default();
+        let fetched: FakeFetched = Arc::default();
         let o = objects.clone();
+        let f = fetched.clone();
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
                 let url = req.url().to_string();
@@ -369,10 +677,13 @@ mod tests {
                         let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len())).collect();
                         tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
                     }
-                    tiny_http::Method::Get => match m.get(&key) {
-                        Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
-                        None => tiny_http::Response::from_string("").with_status_code(404),
-                    },
+                    tiny_http::Method::Get => {
+                        f.lock().unwrap().push(key.clone());
+                        match m.get(&key) {
+                            Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
+                            None => tiny_http::Response::from_string("").with_status_code(404),
+                        }
+                    }
                     tiny_http::Method::Put => {
                         let mut b = vec![];
                         req.as_reader().read_to_end(&mut b).unwrap();
@@ -389,7 +700,7 @@ mod tests {
                 let _ = req.respond(resp);
             }
         });
-        (url, objects)
+        (url, objects, fetched)
     }
 
     /// One stand-in mf for every test that runs a backup (they run in parallel, and share it).
@@ -403,17 +714,31 @@ mod tests {
         .clone()
     }
 
+    /// A test backup signing key and its public-key file, generated once per test directory.
+    fn test_signing_key(d: &Path) -> (PathBuf, PathBuf) {
+        let key = d.join("backup-signing-key.pem");
+        let public = d.join("backup-signing.pub");
+        if !key.exists() {
+            let k = crate::release::keygen(&key).unwrap();
+            std::fs::write(&public, public_key_pem(k.public_key().as_ref()).unwrap()).unwrap();
+        }
+        (key, public)
+    }
+
     fn a_config(d: &Path, endpoint: String) -> BackupConfig {
         let script = d.join("backup.sh");
         std::fs::write(&script, "touch \"$MF_BACKUP_DIR/mf-backup-20261130T000000Z.tar.gz\"\n").unwrap();
         let secret = d.join("secret");
         std::fs::write(&secret, "s").unwrap();
+        let (signing_key_file, signing_public_key_file) = test_signing_key(d);
         BackupConfig {
             every_hours: 1,
             script,
             dir: d.join("backups"),
             keep_local: 2,
             keep: 2,
+            signing_key_file: Some(signing_key_file),
+            signing_public_key_file: Some(signing_public_key_file),
             s3: S3Config { endpoint, bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
         }
     }
@@ -542,6 +867,188 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_uploads_a_signed_manifest_of_every_file_with_matching_hashes() {
+        // mf-9e8.1: each backup puts <name>.manifest beside its tarball, signed by the backup key;
+        // the manifest lists the tarball, every package file in the store and the restore kit,
+        // with sizes and sha256s that match the store, and verifies with the pinned public key.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        stand_in_mf();
+        let pk_dir = root.dir.join("packages/proj/builds/v1");
+        std::fs::create_dir_all(&pk_dir).unwrap();
+        std::fs::write(pk_dir.join("pkg.tar"), b"a package's bytes").unwrap();
+        let said = run_once(&root, &c).unwrap();
+        assert!(said.contains("manifest mf-backup-20261130T000000Z.tar.gz.manifest signed by "), "{said}");
+        let o = objects.lock().unwrap().clone();
+        let manifest_key = "mf/mf-backup-20261130T000000Z.tar.gz.manifest";
+        let mtext = String::from_utf8(o[manifest_key].clone()).unwrap();
+        let pk = parse_public_key(&std::fs::read_to_string(c.signing_public_key_file.as_ref().unwrap()).unwrap()).unwrap();
+        let m = verify_manifest(&mtext, &pk).unwrap();
+        assert_eq!((m.v, m.kind.as_str(), m.backup.as_str()), (1, "mf-backup-manifest", "mf-backup-20261130T000000Z.tar.gz"));
+        // Exactly every file in the store except the manifest itself is listed, and hashes match.
+        let mut listed: Vec<String> = m.files.iter().map(|f| f.key.clone()).collect();
+        listed.sort();
+        let mut stored: Vec<String> = o.keys().filter(|k| k.as_str() != manifest_key).cloned().collect();
+        stored.sort();
+        assert_eq!(listed, stored, "every file the backup and store hold is listed");
+        for f in &m.files {
+            assert_eq!(o[&f.key].len() as u64, f.size, "{} size", f.key);
+            assert_eq!(sha256_hex(&o[&f.key]), f.sha256, "{} sha256", f.key);
+        }
+        for want in [
+            "mf/mf-backup-20261130T000000Z.tar.gz",
+            "mf/packages/proj/builds/v1/pkg.tar",
+            "mf/RESTORE.md",
+            "mf/restore.sh",
+            "mf/tools/mf",
+            "mf/tools/mf.sha256",
+        ] {
+            assert!(listed.iter().any(|k| k == want), "{want} in {listed:?}");
+        }
+        // The committed public key parses, the guide names its fingerprint, and another key or a
+        // changed payload does not verify.
+        let pinned = pinned_public_key();
+        assert_eq!(pinned.key_id.len(), 16);
+        assert!(!PINNED_PUBLIC.contains("PRIVATE KEY"), "only the public half is committed");
+        let guide = String::from_utf8(o["mf/RESTORE.md"].clone()).unwrap();
+        assert!(guide.contains(&pinned.key_id), "RESTORE.md names the key's fingerprint");
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = crate::release::keygen(&other_dir.path().join("k.pem")).unwrap();
+        let (other_key, other_id) = crate::release::public(&other);
+        let other_pk = PublicKey { key: other_key, key_id: other_id, raw: other.public_key().as_ref().to_vec() };
+        let e = verify_manifest(&mtext, &other_pk).unwrap_err().to_string();
+        assert!(e.contains("not the pinned key"), "{e}");
+        let mut bad: serde_json::Value = serde_json::from_str(&mtext).unwrap();
+        let mut payload = unb64(bad["payload"].as_str().unwrap()).unwrap();
+        payload.push(b' ');
+        bad["payload"] = serde_json::json!(b64(&payload));
+        bad["sha256"] = serde_json::json!(sha256_hex(&payload));
+        let e = verify_manifest(&bad.to_string(), &pk).unwrap_err().to_string();
+        assert!(e.contains("signature"), "a changed payload fails the signature: {e}");
+        let mut bad: serde_json::Value = serde_json::from_str(&mtext).unwrap();
+        let sig = bad["sig"].as_str().unwrap().to_string();
+        let mut bytes = unb64(&sig).unwrap();
+        bytes[0] ^= 1;
+        bad["sig"] = serde_json::json!(b64(&bytes));
+        let e = verify_manifest(&bad.to_string(), &pk).unwrap_err().to_string();
+        assert!(e.contains("signature"), "a changed signature fails: {e}");
+    }
+
+    #[test]
+    fn a_backup_with_a_missing_or_wrong_signing_key_uploads_unsigned_and_fails_loudly() {
+        // mf-9e8.1 review: the data matters more than the signature. A missing, unreadable or
+        // wrong key still uploads the tarball, packages and restore kit, but writes no manifest
+        // and returns a loud error naming the key problem.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let pkg = root.dir.join("packages/proj/builds/v1/pkg");
+        std::fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        std::fs::write(&pkg, b"a package").unwrap();
+        let (endpoint, objects) = fake_s3();
+        let mut c = a_config(d.path(), endpoint);
+        stand_in_mf();
+        let missing = d.path().join("not-there.pem");
+        c.signing_key_file = Some(missing.clone());
+        let e = format!("{:#}", run_once(&root, &c).unwrap_err());
+        assert!(e.contains("signing_key_file") && e.contains("not-there.pem") && e.contains("no signed manifest"), "{e}");
+        {
+            let o = objects.lock().unwrap();
+            assert!(o.contains_key("mf/mf-backup-20261130T000000Z.tar.gz"), "tarball still uploaded: {:?}", o.keys().collect::<Vec<_>>());
+            assert!(o.contains_key("mf/packages/proj/builds/v1/pkg"), "packages still uploaded");
+            assert!(o.contains_key("mf/RESTORE.md") && o.contains_key("mf/restore.sh"), "restore kit still uploaded");
+            assert!(!o.keys().any(|k| k.ends_with(".manifest")), "no manifest without a key: {:?}", o.keys().collect::<Vec<_>>());
+        }
+        // A second key that isn't the pinned backup key: also unsigned and refused, naming both ids.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = crate::release::keygen(&other_dir.path().join("other.pem")).unwrap();
+        c.signing_key_file = Some(other_dir.path().join("other.pem"));
+        let e = format!("{:#}", run_once(&root, &c).unwrap_err());
+        assert!(e.contains("pinned backup public key") && e.contains(&crate::release::public(&other).1) && e.contains("no signed manifest"), "{e}");
+        assert!(!objects.lock().unwrap().keys().any(|k| k.ends_with(".manifest")), "still no manifest with the wrong key");
+        // No signing_key_file at all is parsed as optional and is an unsigned failure, not a parse error.
+        c.signing_key_file = None;
+        let e = format!("{:#}", run_once(&root, &c).unwrap_err());
+        assert!(e.contains("signing_key_file is not set") && e.contains("no signed manifest"), "{e}");
+    }
+
+    #[test]
+    fn signing_key_problem_names_the_cause_for_config_check() {
+        // mf-9e8.1 review: `mf config check` says when the config cannot sign a manifest.
+        let d = tempfile::tempdir().unwrap();
+        let mut c = a_config(d.path(), "http://127.0.0.1:1".into());
+        assert!(signing_key_problem(&c).is_none());
+        let missing = d.path().join("not-there.pem");
+        c.signing_key_file = Some(missing.clone());
+        let e = signing_key_problem(&c).unwrap();
+        assert!(e.contains("signing_key_file") && e.contains("not-there.pem"), "{e}");
+        c.signing_key_file = None;
+        let e = signing_key_problem(&c).unwrap();
+        assert!(e.contains("signing_key_file is not set"), "{e}");
+        let other = crate::release::keygen(&d.path().join("other.pem")).unwrap();
+        c.signing_key_file = Some(d.path().join("other.pem"));
+        let e = signing_key_problem(&c).unwrap();
+        assert!(e.contains("pinned backup public key") && e.contains(&crate::release::public(&other).1), "{e}");
+    }
+
+    #[test]
+    fn a_second_backup_uses_cached_package_hashes_and_downloads_no_package_file() {
+        // mf-9e8.1 review: a published file never changes; its size and sha256 are kept in mf.db
+        // by store key when uploaded or first hashed, so a later backup neither re-hashes local
+        // copies nor downloads packages from the store.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let pkg = root.dir.join("packages/proj/builds/v1/pkg");
+        std::fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        let body = b"a published package file's bytes".to_vec();
+        std::fs::write(&pkg, &body).unwrap();
+        let (endpoint, objects, fetched) = fake_s3_counted();
+        let c = a_config(d.path(), endpoint);
+        stand_in_mf();
+        let said = run_once(&root, &c).unwrap();
+        assert!(said.contains("1 package file(s) uploaded"), "{said}");
+        // The local copy is gone (a lost local copy, not a retired version): the store still has it.
+        std::fs::remove_dir_all(root.dir.join("packages/proj")).unwrap();
+        fetched.lock().unwrap().clear();
+        let said = run_once(&root, &c).unwrap();
+        assert!(said.contains("0 package file(s) uploaded"), "{said}");
+        let f = fetched.lock().unwrap().clone();
+        assert!(!f.iter().any(|k| k.starts_with("mf/packages/")), "the second backup downloaded a package file: {f:?}");
+        // Its manifest still lists the package with the right size and sha256 from the cache.
+        let pk = parse_public_key(&std::fs::read_to_string(c.signing_public_key_file.as_ref().unwrap()).unwrap()).unwrap();
+        let mtext = String::from_utf8(objects.lock().unwrap()["mf/mf-backup-20261130T000000Z.tar.gz.manifest"].clone()).unwrap();
+        let m = verify_manifest(&mtext, &pk).unwrap();
+        let entry = m.files.iter().find(|f| f.key == "mf/packages/proj/builds/v1/pkg").expect("package listed");
+        assert_eq!((entry.size, entry.sha256.as_str()), (body.len() as u64, sha256_hex(&body).as_str()));
+    }
+
+    #[test]
+    fn old_tarballs_and_their_manifests_are_removed_together() {
+        // Pruning old tarballs takes each one's manifest, and manifest keys never count as tarballs.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let mut c = a_config(d.path(), endpoint);
+        stand_in_mf();
+        // Put two older tarballs (and manifests) in the store directly; the new backup makes three.
+        for n in ["mf/mf-backup-20261128T000000Z.tar.gz", "mf/mf-backup-20261129T000000Z.tar.gz"] {
+            objects.lock().unwrap().insert(n.into(), b"old".to_vec());
+            objects.lock().unwrap().insert(format!("{n}.manifest"), b"{}".to_vec());
+        }
+        c.keep = 2;
+        run_once(&root, &c).unwrap();
+        let keys = objects.lock().unwrap().clone();
+        assert!(!keys.contains_key("mf/mf-backup-20261128T000000Z.tar.gz") && !keys.contains_key("mf/mf-backup-20261128T000000Z.tar.gz.manifest"), "{:?}", keys.keys());
+        assert!(keys.contains_key("mf/mf-backup-20261129T000000Z.tar.gz") && keys.contains_key("mf/mf-backup-20261129T000000Z.tar.gz.manifest"));
+        assert!(keys.contains_key("mf/mf-backup-20261130T000000Z.tar.gz") && keys.contains_key("mf/mf-backup-20261130T000000Z.tar.gz.manifest"));
+    }
+
+    #[test]
     fn mf_goes_to_the_store_again_only_when_it_changed() {
         let d = tempfile::tempdir().unwrap();
         let (endpoint, objects) = fake_s3();
@@ -550,13 +1057,13 @@ mod tests {
         let s3 = Client::new(c.s3.clone()).unwrap();
         let exe = d.path().join("mf");
         std::fs::write(&exe, "v1").unwrap();
-        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap(), "restore guide and tools/mf uploaded");
+        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap().said, "restore guide and tools/mf uploaded");
         // Changed in the store behind its back: an unchanged mf isn't uploaded again.
         objects.lock().unwrap().insert("mf/tools/mf".into(), b"left alone".to_vec());
-        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap(), "restore guide uploaded, tools/mf unchanged");
+        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap().said, "restore guide uploaded, tools/mf unchanged");
         assert_eq!(objects.lock().unwrap()["mf/tools/mf"], b"left alone");
         std::fs::write(&exe, "v2").unwrap();
-        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap(), "restore guide and tools/mf uploaded");
+        assert_eq!(publish_restore_kit(&s3, &c, &exe).unwrap().said, "restore guide and tools/mf uploaded");
         assert_eq!(objects.lock().unwrap()["mf/tools/mf"], b"v2");
     }
 
@@ -653,12 +1160,15 @@ mod tests {
         let secret = d.path().join("secret");
         std::fs::write(&secret, "s").unwrap();
         let (endpoint, objects) = fake_s3();
+        let (signing_key_file, signing_public_key_file) = test_signing_key(d.path());
         let c = BackupConfig {
             every_hours: 1,
             script,
             dir: d.path().join("backups"),
             keep_local: 2,
             keep: 2,
+            signing_key_file: Some(signing_key_file),
+            signing_public_key_file: Some(signing_public_key_file),
             s3: S3Config { endpoint, bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
         };
         let said = run_once(&root, &c).unwrap();

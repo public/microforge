@@ -5537,17 +5537,50 @@ fn backups_go_to_s3_and_restore() {
     let secret = tmp.path().join("secret");
     std::fs::write(&secret, "the-secret\n").unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh");
+    // A backup signing key for the test; its public half in the file the config pins (mf-9e8.1).
+    let key = tmp.path().join("backup-signing-key.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let pubkey = ok(&Command::new(MF).args(["release", "pubkey", "--key"]).arg(&key).output().unwrap());
+    let field = |name: &str| pubkey.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").trim().to_string();
+    let public = tmp.path().join("backup-signing.pub");
+    {
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(field("public key ")).unwrap();
+        let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        der.extend_from_slice(&raw);
+        let body = base64::engine::general_purpose::STANDARD.encode(&der);
+        std::fs::write(&public, format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")).unwrap();
+    }
     let cfg = std::fs::read_to_string(root.join("mf.toml")).unwrap();
     std::fs::write(
         root.join("mf.toml"),
         format!(
-            "{cfg}\n[backup]\nevery_hours = 24\nscript = \"{}\"\ndir = \"{}\"\nkeep_local = 1\nkeep = 2\n[backup.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"mf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
+            "{cfg}\n[backup]\nevery_hours = 24\nscript = \"{}\"\ndir = \"{}\"\nkeep_local = 1\nkeep = 2\nsigning_key_file = \"{}\"\nsigning_public_key_file = \"{}\"\n[backup.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"mf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
             script.display(),
             root.join("backups").display(),
+            key.display(),
+            public.display(),
             secret.display()
         ),
     )
     .unwrap();
+    // mf-9e8.1 review: config check names a key file that is missing or not set, and the
+    // parser no longer requires the field.
+    let missing = tmp.path().join("no-such-key.pem");
+    let with_missing = std::fs::read_to_string(root.join("mf.toml")).unwrap().replace(&format!("signing_key_file = \"{}\"", key.display()), &format!("signing_key_file = \"{}\"", missing.display()));
+    let missing_cfg = tmp.path().join("missing-key.toml");
+    std::fs::write(&missing_cfg, &with_missing).unwrap();
+    let o = Command::new(MF).args(["config", "check", "--config"]).arg(&missing_cfg).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(said.contains("signing_key_file") && said.contains("no-such-key.pem") && said.contains("without a signed manifest"), "{said}");
+    let without_field = with_missing.lines().filter(|l| !l.starts_with("signing_key_file =")).collect::<Vec<_>>().join("\n");
+    let none_cfg = tmp.path().join("no-key.toml");
+    std::fs::write(&none_cfg, without_field).unwrap();
+    let o = Command::new(MF).args(["config", "check", "--config"]).arg(&none_cfg).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(said.contains("signing_key_file") && said.contains("without a signed manifest"), "{said}");
     let now = || Command::new(MF).args(["backup", "now", "--root"]).arg(&root).output().unwrap();
     for i in 0..3 {
         let o = now();
@@ -5557,8 +5590,11 @@ fn backups_go_to_s3_and_restore() {
         std::thread::sleep(Duration::from_millis(1100)); // backup.sh names tarballs by the second
     }
     let keys: Vec<String> = store.lock().unwrap().keys().cloned().collect();
-    let tarballs: Vec<&String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-")).collect();
+    let tarballs: Vec<&String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-") && !k.ends_with(".manifest")).collect();
     assert_eq!(tarballs.len(), 2, "the newest two are kept: {keys:?}");
+    let manifests: Vec<&String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-") && k.ends_with(".manifest")).collect();
+    assert_eq!(manifests.len(), 2, "each kept tarball has its signed manifest: {keys:?}");
+    assert!(manifests.iter().all(|m| keys.contains(&m.trim_end_matches(".manifest").to_string())), "every manifest names a kept tarball: {keys:?}");
     assert!(keys.contains(&"mf/packages/bk/builds/v1/app.tar.gz".to_string()), "{keys:?}");
     let listed = Command::new(MF).args(["backup", "list", "--root"]).arg(&root).output().unwrap();
     assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));

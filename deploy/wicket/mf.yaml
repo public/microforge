@@ -25,6 +25,11 @@ program:
     # CI-signed releases (mf-22u, [release] in program/release.toml): the CI release key, which signs what a main
     # run publishes. No job ever holds it; wicket trusts its public half for builds of wicket.
     - { name: mf-release-key }            # /run/secrets/mf-release-key
+    # Signed backups (mf-9e8.1, [backup] in program/mf.toml): the backup signing key, whose public
+    # half is deploy/backup-signing.pub (key id 226381f7ea9af3d5). No job ever holds it.
+    # Install this vault secret (fresh key generated where the vault is) before deploying mf-9e8.1;
+    # without it backups still upload unsigned and fail loudly, and the mount may fail the deploy.
+    - { name: mf-backup-signing-key }     # /run/secrets/mf-backup-signing-key
 placement:
   # On home1, where its kept volume is: the node with the publish label (cutover.sh step 4), and
   # the volume's own node.

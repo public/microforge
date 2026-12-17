@@ -87,6 +87,7 @@ pub fn open(root: &Path) -> Result<Connection> {
             PRIMARY KEY (repo, package, version)
          );
          CREATE TABLE IF NOT EXISTS package_gone (rel TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS package_hashes (key TEXT PRIMARY KEY, size INTEGER NOT NULL, sha256 TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, beat INTEGER NOT NULL, serve TEXT);
          CREATE TABLE IF NOT EXISTS passkeys (
             id         TEXT PRIMARY KEY,
@@ -1496,6 +1497,20 @@ pub fn gone(c: &Connection) -> Result<Vec<String>> {
 
 pub fn gone_done(c: &Connection, rel: &str) -> Result<()> {
     c.execute("DELETE FROM package_gone WHERE rel = ?1", [rel])?;
+    Ok(())
+}
+
+/// A store package file's size and sha256, kept once (mf-9e8.1): a published file never changes,
+/// so backups read these from mf.db instead of re-hashing or downloading it.
+pub fn package_hash_get(c: &Connection, key: &str) -> Result<Option<(u64, String)>> {
+    Ok(c.query_row("SELECT size, sha256 FROM package_hashes WHERE key = ?1", [key], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?))).optional()?)
+}
+
+pub fn package_hash_put(c: &Connection, key: &str, size: u64, sha256: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO package_hashes (key, size, sha256) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET size = excluded.size, sha256 = excluded.sha256",
+        params![key, size as i64, sha256],
+    )?;
     Ok(())
 }
 

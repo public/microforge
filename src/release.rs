@@ -103,7 +103,7 @@ pub fn check_key_hidden(c: &ReleaseConfig, ci: &crate::ci::Settings) -> Result<(
 
 /// A key from a PKCS#8 PEM file.
 pub fn load_key(path: &Path) -> Result<Ed25519KeyPair> {
-    let pem = std::fs::read_to_string(path).with_context(|| format!("reading the release key {}", path.display()))?;
+    let pem = std::fs::read_to_string(path).with_context(|| format!("reading the signing key {}", path.display()))?;
     let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let der = base64::engine::general_purpose::STANDARD.decode(body.trim()).with_context(|| format!("{}: not a PEM file", path.display()))?;
     Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).map_err(|e| anyhow::anyhow!("{}: not an Ed25519 PKCS#8 key: {e}", path.display()))

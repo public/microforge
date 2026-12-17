@@ -522,7 +522,16 @@ and the file holding the secret; signed with SigV4), and keeps the newest `keep`
 top of the store, beside the tarballs rather than inside them: `RESTORE.md` (deploy/RESTORE.md,
 filled in with the store's endpoint, bucket and prefix: a guide an agent can follow with nothing but
 the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its
-`tools/mf.sha256` (uploaded when it changes).
+`tools/mf.sha256` (uploaded when it changes). Each backup also uploads `<name>.manifest`, signed with the dedicated backup signing key
+(`[backup] signing_key_file`, the vault secret mounted into mf's box; its public half is committed
+as `deploy/backup-signing.pub`, an Ed25519 PEM, key id `226381f7ea9af3d5`, and named in `RESTORE.md`): it lists
+the sha256 and size of the tarball, every package file in the store and the restore kit. Package
+files never change, so their size and sha256 are kept in mf.db by store key when uploaded or
+first hashed: a later backup neither re-hashes local package copies nor downloads packages from
+the store. `[backup] signing_key_file` is optional and checked by `mf config check`; if it is
+unset, missing, unreadable or not the pinned key, the backup still uploads the tarball, packages
+and restore kit, without a manifest, and the run fails loudly (status, notify) rather than
+losing the data.
 
 A backup that fails is told, not just logged (mf-5y9; 2026-12-09: every retry failed for four days
 with only a line on mf's stderr). mf tells its owner on the first failure of a streak, and once a

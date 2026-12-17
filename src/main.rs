@@ -1073,7 +1073,11 @@ fn run(cli: Cli) -> Result<i32> {
             let mut root = config::Root::new(config.parent().unwrap_or(std::path::Path::new(".")));
             root.config = config.clone();
             ci::Settings::load(&root)?;
-            backup::BackupConfig::load(&root)?;
+            if let Some(b) = backup::BackupConfig::load(&root)?
+                && let Some(problem) = backup::signing_key_problem(&b)
+            {
+                eprintln!("mf config check: warning: {problem}");
+            }
             mirror::MirrorEntry::load(&root)?;
             lfs::LfsConfig::load(&root)?;
             maintenance::MaintenanceConfig::load(&root)?;

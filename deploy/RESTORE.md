@@ -15,6 +15,7 @@ this store, and it ends with a forge that serves every repository it held.
 | `restore.sh` | Rebuilds a data root from a backup tarball (below). |
 | `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. |
 | `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds a git bundle of every repository (every ref: branches, tags, CI and review notes, reviews, the audit log, Beads' `refs/dolt`), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl` and the CI logs. |
+| `mf-backup-<UTC time>.tar.gz.manifest` (or `.tar.zst.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): the sha256 and size of its tarball, of every package file in the store, and of `RESTORE.md`, `restore.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
 
 Not in the backup, and how each comes back:
@@ -75,6 +76,7 @@ script = "$HOME/restore/unused.sh"
 dir = "$HOME/restore/unused"
 keep_local = 1
 keep = 14
+# signing_key_file is optional here: list and fetch don't sign, and fetch uses the pinned public key.
 [backup.s3]
 endpoint = "{{ENDPOINT}}"
 bucket = "{{BUCKET}}"

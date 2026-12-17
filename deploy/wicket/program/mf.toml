@@ -168,6 +168,11 @@ script = "/workspace/backup.sh"
 dir = "/volumes/mf/backups"
 keep_local = 2
 keep = 14
+# mf-9e8.1: each backup uploads <name>.manifest signed by this key (the vault secret mf.yaml mounts;
+# its public half is deploy/backup-signing.pub, key id 226381f7ea9af3d5, named in RESTORE.md).
+# Optional since the review: without it (or with a missing/wrong key) backups still upload, write
+# no manifest, and fail the run loudly; install the mf-backup-signing-key secret before deploying.
+signing_key_file = "/run/secrets/mf-backup-signing-key"
 [backup.s3]
 endpoint = "https://s3.eu-central-003.backblazeb2.com"
 bucket = "public-microforge"
