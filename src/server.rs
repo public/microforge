@@ -770,12 +770,17 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             // whole board's warm copy (accepted as all=1's cached form); ?issue= is one issue's branches.
             let all = query_param(query, "all").is_some_and(|v| v == "1" || v == "true");
             let known = query_param(query, "known").is_some_and(|v| v == "1" || v == "true");
+            let needs_review = query_param(query, "needs_review").is_some_and(|v| v == "1" || v == "true");
             let issue = query_param(query, "issue");
-            let mut q = match (all, issue.as_deref(), known) {
-                (_, Some(issue), _) => forge.queue_issue(only.as_deref(), issue)?,
-                (_, None, true) => forge.queue_known(only.as_deref())?,
-                (true, None, false) => forge.queue_fresh(only.as_deref())?,
-                (false, None, false) => forge.queue_for(only.as_deref(), &p.actor())?,
+            let mut q = if needs_review {
+                forge.queue_needs_review(only.as_deref())?
+            } else {
+                match (all, issue.as_deref(), known) {
+                    (_, Some(issue), _) => forge.queue_issue(only.as_deref(), issue)?,
+                    (_, None, true) => forge.queue_known(only.as_deref())?,
+                    (true, None, false) => forge.queue_fresh(only.as_deref())?,
+                    (false, None, false) => forge.queue_for(only.as_deref(), &p.actor())?,
+                }
             };
             if let Value::Array(items) = &mut q {
                 items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_read(r)));

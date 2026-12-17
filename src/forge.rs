@@ -1481,6 +1481,25 @@ impl Forge {
         self.queue_with(only, 8, Some(actor), None, false)
     }
 
+    /// The branches a reviewer should look at now (mf-dlf.3): current head green with no verdict,
+    /// plus branches whose review request is still unanswered, oldest first, drafts, queued and
+    /// merged branches left out. Built from `queue_fresh`'s cached board (mf-cv9), so a sweep never
+    /// starts an unguarded whole-board build; rows can be up to 30 s stale (`queue_age_s`).
+    pub fn queue_needs_review(&self, only: Option<&str>) -> Result<Value> {
+        let v = self.queue_fresh(only)?;
+        let mut items: Vec<Value> = v
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i["needs_review"] == true && i["merge_queue"].is_null())
+            .collect();
+        // Oldest wait first: an unanswered request since it was asked, a green unrequested head
+        // since its passing CI run started. Ties keep the queue's deterministic repo/ref order.
+        items.sort_by(|a, b| a["review_since"].as_str().unwrap_or("").cmp(b["review_since"].as_str().unwrap_or("")));
+        Ok(json!(items))
+    }
+
     /// The branches of one issue (or epic), for `mf resolve` (mf-cv9): no other branch's merge
     /// state is worked out, so resolving an id does not build the whole board.
     pub fn queue_issue(&self, only: Option<&str>, issue: &str) -> Result<Value> {
@@ -1833,6 +1852,15 @@ impl Forge {
                 // predecessor's a request named, and what the author added since it with merges of
                 // main apart; and the open branch this one is stacked on.
                 let req = requests.get(full.as_str());
+                // A draft head is work in progress (mf-wbi.3): not offered for review until an
+                // undraft or a review request on it ends it. A new head starts undrafted.
+                let draft = reviews.iter().rev().find(|r| matches!(r.verdict.as_str(), "draft" | "undraft" | "request")).is_some_and(|r| r.verdict == "draft");
+                // Wait for a reviewer: an unanswered request (whatever its CI), or a green head
+                // with no verdict yet. Merged branches never reach here (they are not unmerged
+                // refs), and a draft is left out.
+                let green_no_verdict = ci_status.as_deref() == Some("pass") && verdict.is_none();
+                let needs_review = !draft && entry.is_none() && (req.is_some() || green_no_verdict);
+                let review_since = req.map(|r| r.at.clone()).or_else(|| ci.as_ref().filter(|n| n.sha == sha && n.status == "pass").map(|n| n.started.clone()));
                 let last = newest.get(full.as_str()).and_then(|d| d.verdicts.iter().rev().find(|r| is_owner_verdict(r))).or_else(|| {
                     let pred = newest.get(full.as_str())?.verdicts.iter().rev().find(|r| r.verdict == "request")?.replaces.as_deref()?;
                     newest.get(pred)?.verdicts.iter().rev().find(|r| is_owner_verdict(r))
@@ -1895,6 +1923,9 @@ impl Forge {
                     "ci": run_status,
                     "verdict": verdict,
                     "requested": requested,
+                    "draft": draft,
+                    "needs_review": needs_review,
+                    "review_since": review_since,
                     // A --when-green request still waiting on this head (mf-6ub).
                     "when_green": when_green.get(&full).filter(|w| w.sha == sha).map(|w| json!({ "by": w.by, "sha": w.sha, "asked": w.at })),
                     // When the branch's unanswered request was made, for the reviewer's order (mf-a2w).
@@ -3292,6 +3323,114 @@ mod tests {
         assert_eq!(again, bob);
         assert_eq!(builds() - before, 2, "an unchanged poll reused the new snapshot");
         assert_eq!(sha_a.len(), 40);
+    }
+
+    #[test]
+    fn queue_needs_review_lists_green_no_verdict_and_unanswered_requests_oldest_first_without_drafts_or_merged() {
+        let f = crate::testfx::fx();
+        let green = f.commit("agent/mf-1-green", Some("main"), "green");
+        f.note_on(&green, "refs/heads/agent/mf-1-green", "pass", 1, "2026-12-09T10:00:00Z");
+        // Two unanswered requests with custom times: oldest first, whatever their CI.
+        let req_old = f.commit("agent/mf-1-req-old", Some("main"), "req-old");
+        let req_new = f.commit("agent/mf-1-req-new", Some("main"), "req-new");
+        for (branch, sha, at) in [
+            ("agent/mf-1-req-old", &req_old, "2026-12-07T10:00:00Z"),
+            ("agent/mf-1-req-new", &req_new, "2026-12-08T10:00:00Z"),
+        ] {
+            let full = format!("refs/heads/{branch}");
+            let r = crate::base::Review {
+                verdict: "request".into(),
+                actor: "dev".into(),
+                role: crate::config::Role::Agent,
+                on_behalf_of: None,
+                sha: sha.clone(),
+                at: at.into(),
+                comments: Some("please look".into()),
+                replaces: None,
+            };
+            f.forge.write_review_event(&f.owner, &f.bare, "r", &full, sha, &r).unwrap();
+        }
+        // Draft green head: left out. A draft ended by a request on the same head is included.
+        let draft = f.commit("agent/mf-1-draft", Some("main"), "draft");
+        f.note_on(&draft, "refs/heads/agent/mf-1-draft", "pass", 2, "2026-12-06T10:00:00Z");
+        f.forge.review_draft(&f.owner, "r", "agent/mf-1-draft", true).unwrap();
+        // Approved and changes heads have a verdict; failed CI has no verdict but isn't green.
+        let approved = f.commit("agent/mf-1-approved", Some("main"), "approved");
+        f.note_on(&approved, "refs/heads/agent/mf-1-approved", "pass", 3, "2026-12-06T11:00:00Z");
+        f.forge.review(&f.owner, "r", "agent/mf-1-approved", "approve", None).unwrap();
+        let changes = f.commit("agent/mf-1-changes", Some("main"), "changes");
+        f.note_on(&changes, "refs/heads/agent/mf-1-changes", "pass", 4, "2026-12-06T12:00:00Z");
+        f.forge.review(&f.owner, "r", "agent/mf-1-changes", "changes", Some("fix".into())).unwrap();
+        let fail = f.commit("agent/mf-1-fail", Some("main"), "fail");
+        f.note_on(&fail, "refs/heads/agent/mf-1-fail", "fail", 5, "2026-12-06T13:00:00Z");
+        // A merged branch is not live, even if its old head is green with no verdict.
+        let merged = f.commit("agent/mf-1-merged", Some("main"), "merged");
+        f.note_on(&merged, "refs/heads/agent/mf-1-merged", "pass", 6, "2026-12-06T14:00:00Z");
+        f.forge.merge(&f.owner, "r", "agent/mf-1-merged").unwrap();
+        // A green head forced into the merge queue is already queued, not the reviewer's sweep.
+        let forced = f.commit("agent/mf-1-forced", Some("main"), "forced");
+        f.note_on(&forced, "refs/heads/agent/mf-1-forced", "pass", 7, "2026-12-06T15:00:00Z");
+        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/mf-1-forced".to_string()], true).unwrap();
+
+        let v = f.forge.queue_needs_review(Some("r")).unwrap();
+        let got: Vec<String> = v.as_array().unwrap().iter().map(|i| i["ref"].as_str().unwrap().trim_start_matches("refs/heads/").to_string()).collect();
+        assert_eq!(got, ["agent/mf-1-req-old", "agent/mf-1-req-new", "agent/mf-1-green"], "{v}");
+        assert!(v.as_array().unwrap().iter().all(|i| i["needs_review"] == true && i["draft"] == false), "{v}");
+        let text = crate::client::queue::queue_needs_review(&v);
+        let old_at = text.find("agent/mf-1-req-old").unwrap();
+        let new_at = text.find("agent/mf-1-req-new").unwrap();
+        let green_at = text.find("agent/mf-1-green").unwrap();
+        assert!(old_at < new_at && new_at < green_at, "{text}");
+        assert!(!text.contains("agent/mf-1-draft") && !text.contains("agent/mf-1-approved") && !text.contains("agent/mf-1-changes") && !text.contains("agent/mf-1-fail") && !text.contains("agent/mf-1-merged") && !text.contains("agent/mf-1-forced"), "{text}");
+    }
+
+    #[test]
+    fn concurrent_needs_review_reads_share_one_background_board_build_and_return_the_last_copy() {
+        // mf-cv9 review: the reviewer's sweep uses the cached board, not an unguarded build per
+        // request. Two concurrent sweeps while the dirty board rebuild is slow return the last
+        // copy at once and start one background build, not one per request.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/mf-1-green", Some("main"), "green");
+        f.note_on(&sha, "refs/heads/agent/mf-1-green", "pass", 1, "2026-12-09T10:00:00Z");
+        let warm = f.forge.queue_needs_review(Some("r")).unwrap();
+        assert_eq!(warm.as_array().unwrap().len(), 1, "the first copy lists the green head: {warm}");
+        let path = f.forge.root.repo_path("r").unwrap();
+        board_test_reset(&path);
+        board_test_set_delay(&path, 500);
+        mark_queue_dirty(&f.forge.root.dir, "r");
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (v1, v2, worst) = std::thread::scope(|sc| {
+            let forge = &f.forge;
+            let mut hs = vec![];
+            for _ in 0..2 {
+                let gate = gate.clone();
+                hs.push(sc.spawn(move || {
+                    gate.wait();
+                    let t = std::time::Instant::now();
+                    let v = forge.queue_needs_review(Some("r")).unwrap();
+                    (v, t.elapsed())
+                }));
+            }
+            let (v1, e1) = hs.remove(0).join().unwrap();
+            let (v2, e2) = hs.remove(0).join().unwrap();
+            (v1, v2, e1.max(e2))
+        });
+        assert!(worst < std::time::Duration::from_millis(300), "a sweep waited {worst:?} for the delayed board");
+        for v in [&v1, &v2] {
+            let row = &v.as_array().unwrap()[0];
+            assert_eq!(row["ref"], "refs/heads/agent/mf-1-green", "{v}");
+            assert!(row["queue_age_s"].as_u64().is_some(), "the returned copy says its age: {row}");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let (now, peak, done) = board_test_snapshot(&path);
+            assert!(peak <= 1, "board builds overlapped: peak {peak}");
+            if done >= 1 && now == 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the dirty board was never rebuilt or did not finish: done {done}, in flight {now}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

@@ -476,8 +476,8 @@ mod tests {
         assert_eq!((v["user"].as_str(), v["agent"].as_str()), (Some("alex"), Some("builder")), "{v}");
         assert!(v["expires"].as_str().is_some(), "{v}");
         // It reaches its repo and no other.
-        s.queue(Some("wicket"), false, false).unwrap();
-        assert!(s.queue(Some("microforge"), false, false).is_err(), "a repo outside the scoped token's");
+        s.queue(Some("wicket"), false, false, false).unwrap();
+        assert!(s.queue(Some("microforge"), false, false, false).is_err(), "a repo outside the scoped token's");
         // It mints nothing wider than itself: other repos, a later or no expiry, another person, no agent.
         let refused = |r: Result<Value>, why: &str| {
             let e = format!("{:#}", r.unwrap_err());

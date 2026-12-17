@@ -381,6 +381,12 @@ enum Cmd {
         /// Grouped by what each branch waits on (review, merge, CI, the agent), not by issue.
         #[arg(long)]
         by_state: bool,
+        /// Only the branches a reviewer should look at now (green heads with no verdict, and
+        /// unanswered review requests; drafts, queued and merged branches left out), oldest
+        /// first. Answers from the cached board, so it can be up to 30 s stale (queue_age_s in
+        /// --json); the background rebuild keeps it fresh.
+        #[arg(long)]
+        needs_review: bool,
     },
     /// What a session needs first (mf-tj0.2): the repo's rules (.mf/prime.md on main), your
     /// claimed issues with their branches, CI and review, then the top of bd ready.
@@ -1406,11 +1412,11 @@ fn run(cli: Cli) -> Result<i32> {
             let r = repo()?;
             c.each(&r, targets, "merge", |b| c.merge(&r, b))?
         }
-        Cmd::Queue { all, by_state } => {
+        Cmd::Queue { all, by_state, needs_review } => {
             // This clone's repo (or -R's) unless --all: without --all, the merge queue plus this
             // token's own branches; --all is every repo's whole board, computed on request (mf-cv9).
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };
-            client()?.queue(one.as_deref(), *by_state, *all)?
+            client()?.queue(one.as_deref(), *by_state, *all, *needs_review)?
         }
         Cmd::Runner { profile, ssh, ssh_port, ssh_key, known_hosts, local, workdir, once, start_cmd, stop_cmd, idle_stop } => {
             let exec = match (ssh, local) {

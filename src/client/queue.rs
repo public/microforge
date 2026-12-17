@@ -325,14 +325,23 @@ impl Client {
         Ok(())
     }
 
-    pub fn queue(&self, repo: Option<&str>, by_state: bool, all: bool) -> Result<()> {
-        let path = match (repo, all) {
-            (Some(r), true) => format!("/api/queue?repo={}&all=1", enc(r)),
-            (Some(r), false) => format!("/api/queue?repo={}", enc(r)),
-            (None, true) => "/api/queue?all=1".to_string(),
-            (None, false) => "/api/queue".to_string(),
-        };
+    pub fn queue(&self, repo: Option<&str>, by_state: bool, all: bool, needs_review: bool) -> Result<()> {
+        let mut query: Vec<String> = vec![];
+        if let Some(r) = repo {
+            query.push(format!("repo={}", enc(r)));
+        }
+        if all {
+            query.push("all=1".into());
+        }
+        if needs_review {
+            query.push("needs_review=1".into());
+        }
+        let path = format!("/api/queue{}", if query.is_empty() { String::new() } else { format!("?{}", query.join("&")) });
         let v = self.get(&path)?;
+        if needs_review {
+            self.print(&v, queue_needs_review);
+            return Ok(());
+        }
         if !by_state {
             self.print(&v, queue_by_issue);
             return Ok(());
@@ -653,6 +662,34 @@ fn bd_json(args: &[&str]) -> std::result::Result<Value, String> {
         return Err(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("failed").to_string());
     }
     serde_json::from_slice(&o.stdout).map_err(|e| format!("unreadable output: {e}"))
+}
+
+/// The reviewer's sweep (mf-dlf.3): just the branches to look at now, oldest first (the server
+/// sorted them), with why each is there and the same reviewer extras as `--by-state`.
+pub fn queue_needs_review(v: &Value) -> String {
+    let items = v.as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        return "nothing needs review".to_string();
+    }
+    let mut out = vec!["Needs review:".to_string()];
+    for i in &items {
+        let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
+        let sha = i["sha"].as_str().unwrap_or("");
+        let why = match i["requested_at"].as_str() {
+            Some(at) => format!("review requested {at}"),
+            None if i["requested"] == true => "review requested".to_string(),
+            None => "green, no verdict".to_string(),
+        };
+        let extra = review_entry_notes(i);
+        out.push(format!(
+            "  {}/{branch} {} — {}{}",
+            i["repo"].as_str().unwrap_or(""),
+            &sha[..8.min(sha.len())],
+            why,
+            if extra.is_empty() { String::new() } else { format!("; {extra}") }
+        ));
+    }
+    out.join("\n")
 }
 
 pub fn queue_by_state(v: &Value) -> String {

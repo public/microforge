@@ -50,6 +50,7 @@ mf review request agent/mf-1-fix-thing -m "tested: cargo test --bin mf; not run:
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
 mf queue                                   # this clone's repo: the merge queue and your own branches (--all: every repo's whole board, on request)
 mf queue --by-state                        # the old view: grouped by what each branch waits on (review requests oldest first, the merge queue, merge, CI, the agent)
+mf queue --needs-review                    # a reviewer's sweep: green heads with no verdict and unanswered review requests, oldest first (drafts, queued and merged left out; cached board, up to 30 s stale)
 mf status agent/mf-1-fix-thing             # what the gate says, and why
 mf outcome agent/mf-1-fix-thing            # its whole history: every head and CI run, reviews, queue drops, the merge, a red main it broke (and the fix), later reverts (still there after the branch is deleted)
 mf outcome mf-7b2 --since 2026-12-01       # every bead branch merged since then (--json for footprint's mining)
