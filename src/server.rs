@@ -687,7 +687,7 @@ fn need(body: &Value, query: &str, key: &str) -> Result<String, Error> {
 /// CI avoids (mf-30k). One read of each repo's notes for every running run, not one per run
 /// (mf-jvr): the queue page and every deploy wait on this answer.
 fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> Result<Value, Error> {
-    let safe = crate::ci::restart_safe_many(forge, &running);
+    let safe = crate::ci_workers::restart_safe_many(forge, &running);
     let (mut on_runners, mut still_running) = (vec![], vec![]);
     for (run, safe) in running.into_iter().zip(safe) {
         if safe {

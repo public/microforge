@@ -6,6 +6,7 @@ mod base;
 mod change_requests;
 mod ci;
 mod ci_nodes;
+mod ci_workers;
 mod ci_drain;
 mod ci_results;
 mod ci_spawn;
@@ -984,7 +985,7 @@ fn run(cli: Cli) -> Result<i32> {
                 }
                 None => eprintln!("mf serve: no [retention]: nothing is expired, so logs and packages grow"),
             }
-            ci::spawn_worker(forge.clone(), ci.jobs);
+            ci_workers::spawn_worker(forge.clone(), ci.jobs);
             ci::spawn_scheduler(forge.clone());
             watch::spawn(forge.clone());
             merge_queue::spawn(forge.clone());
