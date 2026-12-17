@@ -1966,11 +1966,6 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     }
     if job.git_ref != MAIN {
         crate::issues::ci_finished(&forge.root, &job.repo, &job.git_ref, &note);
-        // And the agent working on it is woken (mf-7b2.4), instead of polling mf wait.
-        // A run stopped as unneeded (mf-b5a) says nothing: its branch moved on, and the new head's run will.
-        if note.status != "superseded" {
-            crate::wake::event(&forge.root, "ci", &job.repo, &job.git_ref, &note.sha, serde_json::json!({ "status": note.status, "summary": note.summary, "run": note.run }));
-        }
         // A reviewer's --when-green request queues the branch now, or lapses (mf-6ub).
         if let Err(e) = crate::merge_queue::when_green_ci(forge, &job.repo, &job.git_ref, &note.sha, &note.status) {
             eprintln!("mf ci: {}@{}: a --when-green request: {e:#}", job.repo, &note.sha[..12.min(note.sha.len())]);
@@ -2476,6 +2471,16 @@ fn settle_pending(forge: &Forge, repo_name: &str, repo: &Path, note: &mut CiNote
 fn concluded(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
     if matches!(note.status.as_str(), "queued" | "running" | "pending") {
         return;
+    }
+    if note.git_ref != MAIN {
+        // The branch's owner hears its CI result once per current head (mf-wbi.3), and a green
+        // head with no verdict becomes a review request itself when the repo has reviewers.
+        crate::wake::ci_finished(&forge.root, repo_name, &note.git_ref, note);
+        if note.status == "pass"
+            && let Err(e) = forge.auto_request_review(repo_name, &note.git_ref, &note.sha)
+        {
+            eprintln!("mf ci: {repo_name}@{}: requesting review for its green head: {e:#}", &note.sha[..12.min(note.sha.len())]);
+        }
     }
     release_held(forge, repo_name, repo, note);
     let Ok(c) = crate::store::open(&forge.root.dir) else { return };
@@ -6284,6 +6289,83 @@ right: 2</failure></testcase>
         assert_eq!(mean_memory_of(job_then_box), Some(812));
         let short_job = "mf-ci: mean memory 1 MiB (over 9 samples)\nmf-ci: mean memory unknown (no sample)\n";
         assert_eq!(mean_memory_of(short_job), None, "the box said it had no sample: the job's own line doesn't count");
+    }
+
+
+    #[test]
+    fn a_failing_branch_run_tells_its_owner_once_with_the_failing_job() {
+        // mf-wbi.3: when a run on the branch's current head concludes, its owner hears through
+        // wicket with the failing job, the failure's first lines and the log command.
+        drop(crate::ci_spawn::test_permit());
+        let f = crate::testfx::fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        std::fs::write(
+            &f.forge.root.config,
+            format!("[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n[wake]\ngateway = \"{url}\"\n"),
+        )
+        .unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", crate::wake::WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        let branch = "agent/mf-8-fail";
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: echo boom >&2; exit 3\n";
+        let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", workflow);
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "dev1").unwrap();
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let b = &sent[0]["body"];
+        assert_eq!(
+            (sent[0]["to"].as_str(), b["kind"].as_str(), b["status"].as_str(), b["sha"].as_str()),
+            (Some("spiffe://t/z/wicket-dev/a/dev1"), Some("ci_finished"), Some("fail"), Some(sha.as_str())),
+            "{sent:?}"
+        );
+        assert_eq!(b["jobs"][0]["job"], "ci/test", "{b}");
+        assert_eq!(b["jobs"][0]["summary"], "exit 3", "{b}");
+        assert!(b["log"].as_str().unwrap().starts_with("mf ci log "), "{b}");
+    }
+
+    #[test]
+    fn a_green_branch_run_requests_review_itself_and_a_draft_does_not() {
+        // mf-wbi.3: in a repo with reviewers, a passing head with no verdict records itself as
+        // requested and tells the reviewers, with the commit message as notes; a draft head
+        // tells nobody.
+        drop(crate::ci_spawn::test_permit());
+        let f = crate::testfx::fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        std::fs::write(
+            &f.forge.root.config,
+            format!("[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n[wake]\ngateway = \"{url}\"\n"),
+        )
+        .unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "rev1", crate::wake::WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        let branch = "agent/mf-9-green";
+        let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let b = &sent[0]["body"];
+        assert_eq!(
+            (sent[0]["to"].as_str(), b["kind"].as_str(), b["branch"].as_str(), b["sha"].as_str(), b["ci"].as_str()),
+            (Some("spiffe://t/z/wicket-review/a/rev1"), Some("review_requested"), Some(branch), Some(sha.as_str()), Some("pass")),
+            "{sent:?}"
+        );
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|r| r["ref"] == format!("refs/heads/{branch}")).cloned().unwrap();
+        assert_eq!((row["requested"].as_bool(), row["note"].as_str()), (Some(true), Some(".mf/workflows/ci.yml")), "{row}");
+
+        // A draft head whose CI passes asks nobody; a push starts a new head that does ask.
+        let draft = "agent/mf-10-draft";
+        let dsha = f.commit_file(draft, Some("main"), ".mf/workflows/ci.yml", workflow);
+        f.forge.review_draft(&f.owner, "r", draft, true).unwrap();
+        let djob = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{draft}"), sha: dsha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &djob, None).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(got.lock().unwrap().len(), 1, "a draft green head tells nobody: {:?}", got.lock().unwrap());
+        assert_ne!(f.forge.review_show("r", draft).unwrap()["requested"], true);
     }
 
 }

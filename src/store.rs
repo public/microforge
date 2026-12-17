@@ -68,6 +68,8 @@ pub fn open(root: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS run_times (repo TEXT NOT NULL, main INTEGER NOT NULL, wait_s INTEGER NOT NULL, run_s INTEGER NOT NULL, at INTEGER NOT NULL);
          -- Each job box's mean memory, MiB (mf-a0a): what the next box of the job reserves.
          CREATE TABLE IF NOT EXISTS job_memory (repo TEXT NOT NULL, job TEXT NOT NULL, mean_mb INTEGER NOT NULL, at INTEGER NOT NULL);
+         -- Each branch head told its CI result once (mf-wbi.3): the current head only, never a moved one.
+         CREATE TABLE IF NOT EXISTS ci_finished_seen (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref, sha));
          CREATE TABLE IF NOT EXISTS spool (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             repo         TEXT NOT NULL,
@@ -355,6 +357,26 @@ pub fn snapshot(root: &Path, out: &Path) -> Result<()> {
     }
     let c = open(root)?;
     c.execute("VACUUM INTO ?1", [out.to_string_lossy()])?;
+    Ok(())
+}
+
+/// Whether (repo, branch, head) has already been told its CI result (mf-wbi.3).
+pub fn ci_finished_told(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> Result<bool> {
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM ci_finished_seen WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3",
+        rusqlite::params![repo, git_ref, sha],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Mark (repo, branch, head) told its CI result, only after its message is queued for send (mf-wbi.3).
+pub fn mark_ci_finished_seen(c: &Connection, repo: &str, git_ref: &str, sha: &str, now: i64) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO ci_finished_seen (repo, git_ref, sha, at) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![repo, git_ref, sha, now],
+    )?;
+    c.execute("DELETE FROM ci_finished_seen WHERE at < ?1", [now - 30 * 86400])?;
     Ok(())
 }
 

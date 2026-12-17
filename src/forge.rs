@@ -2057,6 +2057,102 @@ impl Forge {
         Ok(json!(tags.into_iter().map(|(tag, sha, message)| json!({ "tag": tag, "sha": sha, "message": message })).collect::<Vec<_>>()))
     }
 
+    /// Append one review event to the commit's note and its branch's review ref, audit it, and
+    /// mark the queue's copy stale. The caller holds `write`.
+    fn write_review_event(&self, p: &Principal, repo: &Path, repo_name: &str, full: &str, sha: &str, review: &Review) -> Result<()> {
+        git::note_update(repo, REVIEW_NOTES, sha, |cur| {
+            let mut all: Vec<Review> = cur.as_deref().and_then(|c| serde_json::from_str(c).ok()).unwrap_or_default();
+            all.push(review.clone());
+            Some(serde_json::to_string(&all).unwrap())
+        })?;
+        if let Err(e) = crate::review::record(repo, full, review) {
+            eprintln!("mf: {repo_name}: recording the review on {full}'s review ref: {e:#}");
+        }
+        self.audit(repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": review.verdict }));
+        mark_queue_dirty(&self.root.dir, repo_name);
+        Ok(())
+    }
+
+    /// Mark the branch's head as a draft (work in progress) so a green head doesn't ask the
+    /// repo's reviewers by itself (mf-wbi.3); `draft = false` clears it. Pushing a new head
+    /// starts undrafted; `mf review request` ends a draft on the same head.
+    pub fn review_draft(&self, p: &Principal, repo_name: &str, branch: &str, draft: bool) -> Result<Value> {
+        let repo = self.repo(repo_name)?;
+        let (full, sha) = self.head(&repo, branch)?;
+        let _g = self.write.lock().unwrap();
+        let want = if draft { "draft" } else { "undraft" };
+        let reviews = self.reviews(&repo, &sha)?;
+        let already = reviews.iter().rev().find(|r| r.sha == sha).is_some_and(|r| r.verdict == want);
+        if already {
+            return Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "draft": draft, "already": true }));
+        }
+        let review = Review {
+            verdict: want.into(),
+            actor: p.actor(),
+            role: p.role,
+            on_behalf_of: p.on_behalf_of(),
+            sha: sha.clone(),
+            at: now(),
+            comments: None,
+            replaces: None,
+        };
+        self.write_review_event(p, &repo, repo_name, &full, &sha, &review)?;
+        Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "draft": draft, "already": false, "review": review }))
+    }
+
+    /// A branch head whose CI passed and that has no verdict is reviewable by itself (mf-wbi.3):
+    /// in a repo with reviewers, record it as requested once per head, with the head commit's
+    /// message as the notes, and tell the reviewers. A draft, an existing request or an owner's
+    /// verdict means it already has one; a head that has moved is left alone.
+    pub fn auto_request_review(&self, repo_name: &str, full_ref: &str, sha: &str) -> Result<bool> {
+        let repo = self.repo(repo_name)?;
+        let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
+        if conf.reviewers.is_empty() {
+            return Ok(false);
+        }
+        if git::resolve(&repo, full_ref)? != Some(sha.to_string()) {
+            return Ok(false);
+        }
+        let _g = self.write.lock().unwrap();
+        if git::resolve(&repo, full_ref)? != Some(sha.to_string()) {
+            return Ok(false);
+        }
+        let reviews = self.reviews(&repo, sha)?;
+        let on_head: Vec<&Review> = reviews.iter().filter(|r| r.sha == sha).collect();
+        let drafting = on_head.iter().rev().find(|r| matches!(r.verdict.as_str(), "draft" | "undraft")).is_some_and(|r| r.verdict == "draft");
+        if drafting || on_head.iter().any(|r| r.verdict == "request" || is_owner_verdict(r)) {
+            return Ok(false);
+        }
+        let at = now();
+        let message = git::commit_message(&repo, sha)?;
+        let review = Review {
+            verdict: "request".into(),
+            actor: "microforge".into(),
+            role: Role::Agent,
+            on_behalf_of: None,
+            sha: sha.to_string(),
+            at: at.clone(),
+            comments: (!message.trim().is_empty()).then_some(message),
+            replaces: None,
+        };
+        let mf = Principal { user: "mf".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        self.write_review_event(&mf, &repo, repo_name, full_ref, sha, &review)?;
+        let issue = issue_of(full_ref);
+        let branch = full_ref.trim_start_matches("refs/heads/");
+        crate::wake::review_requested(&self.root, repo_name, full_ref, sha, Some("pass"), &at);
+        crate::notify::send(&self.root, crate::notify::Event {
+            kind: "review_requested",
+            repo: repo_name,
+            git_ref: full_ref,
+            issue: issue.as_deref(),
+            message: format!(
+                "Review requested: {repo_name}/{branch}{}\nmf -R {repo_name} review show {branch}",
+                issue.as_ref().map(|i| format!(" ({i})")).unwrap_or_default()
+            ),
+        });
+        Ok(true)
+    }
+
     /// Say the branch head is ready for review, with the author's note if given (what was tested,
     /// what not, the evidence it fails without the fix) and the branch this one replaces
     /// (`--replaces`), whose last reviewed commit the reviewer diffs from (mf-nqs).
@@ -2079,49 +2175,59 @@ impl Forge {
         // Whatever the head's CI (mf-a2w): the reviewer decides whether it is worth a look, and
         // the request stands for the branch until a verdict answers it.
         let ci = self.ci_note(&repo, &sha)?;
-        let mut reviews = self.reviews(&repo, &sha)?;
+        let reviews = self.reviews(&repo, &sha)?;
         // Already requested only if no verdict came in since the last request:
         // asking again after "changes" on the same commit is a new request.
         let already = reviews.iter().rev().find(|r| r.sha == sha).is_some_and(|r| r.verdict == "request");
-        if !already {
-            reviews.push(Review {
-                verdict: "request".into(),
-                actor: p.actor(),
-                role: p.role,
-                on_behalf_of: p.on_behalf_of(),
-                sha: sha.clone(),
-                at: now(),
-                comments: note,
-                replaces,
-            });
-            let req = reviews.last().cloned().unwrap();
-            git::note_update(&repo, REVIEW_NOTES, &sha, |cur| {
-                let mut now_: Vec<Review> = cur.as_deref().and_then(|c| serde_json::from_str(c).ok()).unwrap_or_default();
-                now_.push(req.clone());
-                Some(serde_json::to_string(&now_).unwrap())
-            })?;
-            if let Err(e) = crate::review::record(&repo, &full, &req) {
-                eprintln!("mf: {repo_name}: recording the review request on {full}'s review ref: {e:#}");
+        if already {
+            // On a head already requested, -m only adds the notes: no second request or notice.
+            if (note.is_some() || replaces.is_some())
+                && let Some(mut req) = reviews.iter().rev().find(|r| r.sha == sha && r.verdict == "request").cloned()
+            {
+                let mut changed = false;
+                if let Some(n) = note
+                    && req.comments.as_deref() != Some(n.as_str())
+                {
+                    req.comments = Some(n);
+                    changed = true;
+                }
+                if replaces.is_some() && req.replaces != replaces {
+                    req.replaces = replaces;
+                    changed = true;
+                }
+                if changed {
+                    self.write_review_event(p, &repo, repo_name, &full, &sha, &req)?;
+                }
             }
-            self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": "request" }));
-            mark_queue_dirty(&self.root.dir, repo_name);
-            let issue = issue_of(&full);
-            let branch = full.trim_start_matches("refs/heads/");
-            // The repo's reviewers (`.mf/config.toml`), who pick their work from mf (mf-a2w).
-            crate::wake::review_requested(&self.root, repo_name, &full, &sha, ci.as_ref().map(|n| n.status.as_str()), &req.at);
-            crate::notify::send(&self.root, crate::notify::Event {
-                kind: "review_requested",
-                repo: repo_name,
-                git_ref: &full,
-                issue: issue.as_deref(),
-                message: format!(
-                    "Review requested: {repo_name}/{branch}{} by {}\nmf -R {repo_name} review show {branch}",
-                    issue.as_ref().map(|i| format!(" ({i})")).unwrap_or_default(),
-                    p.user
-                ),
-            });
+            return Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": true }));
         }
-        Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": already }))
+        let req = Review {
+            verdict: "request".into(),
+            actor: p.actor(),
+            role: p.role,
+            on_behalf_of: p.on_behalf_of(),
+            sha: sha.clone(),
+            at: now(),
+            comments: note,
+            replaces,
+        };
+        self.write_review_event(p, &repo, repo_name, &full, &sha, &req)?;
+        let issue = issue_of(&full);
+        let branch = full.trim_start_matches("refs/heads/");
+        // The repo's reviewers (`.mf/config.toml`), who pick their work from mf (mf-a2w).
+        crate::wake::review_requested(&self.root, repo_name, &full, &sha, ci.as_ref().map(|n| n.status.as_str()), &req.at);
+        crate::notify::send(&self.root, crate::notify::Event {
+            kind: "review_requested",
+            repo: repo_name,
+            git_ref: &full,
+            issue: issue.as_deref(),
+            message: format!(
+                "Review requested: {repo_name}/{branch}{} by {}\nmf -R {repo_name} review show {branch}",
+                issue.as_ref().map(|i| format!(" ({i})")).unwrap_or_default(),
+                p.user
+            ),
+        });
+        Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "requested": true, "already": false }))
     }
 
     /// A run's artifacts (mf-pvx.5): the files its jobs left in `$MF_OUT/artifacts/`. With a

@@ -94,10 +94,10 @@ branches, CI and reviews, then the top of `bd ready`. Start from what it says.
 |---|---|---|---|---|
 | ready | none | anyone | `bd update <id> --claim` | claimed by someone else: pick another from `bd ready` |
 | in progress (claimed) | none yet | you | `git checkout --no-track -b agent/<id>-<slug> origin/main` | a claim nobody works on comes back to `bd ready` by itself two hours after its session stops (mf prime and mf commands on the branch keep a live one's) |
-| in progress | pushed, CI queued or running | mf | `mf ci wait <branch>` | queued long: `mf queue` says who it waits on |
-| in progress | CI fail | you | `mf ci status`, then `mf ci summary <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <wf>/<job> --tail 200`; fix, push | a failure outside the commit (a box that died): `mf ci run <branch>` reruns it |
-| in progress | CI pass | you | read `git diff origin/main...HEAD` as a reviewer would | |
-| in progress | review requested (optional) | a reviewer | `mf wait <branch>` for the verdict or a thread (`mf review request` works whatever the CI; a repo's `reviewers` hear of it through wicket) | changes requested or threads to act on: `mf review show <branch>`, `mf review threads <branch> --open`; fix, push, reply on each thread and `mf review addressed <branch> <id>` |
+| in progress | pushed, CI queued or running | mf | hibernate or end your turn; mf messages the branch's owner when the head's CI finishes (`mf ci wait <branch>` only if you must block) | queued long: `mf queue` says who it waits on |
+| in progress | CI fail | you | the `ci_finished` notice names the failing job(s), first failure lines and `mf ci log <run>`; `mf ci status`, `mf ci summary <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <wf>/<job> --tail 200`; fix, push | a failure outside the commit (a box that died): `mf ci run <branch>` reruns it |
+| in progress | CI pass | you | read `git diff origin/main...HEAD` as a reviewer would; with reviewers in `.mf/config.toml`, mf records the green head as review requested and tells them itself, using the commit message as notes (`mf review draft <branch>` opts out) | |
+| in progress | review requested (optional) | a reviewer | wait for the verdict or a thread (`mf review request -m` adds/updates notes; a repo's `reviewers` hear of it through wicket) | changes requested or threads to act on: `mf review show <branch>`, `mf review threads <branch> --open`; fix, push, reply on each thread and `mf review addressed <branch> <id>` |
 | in progress | green, on main's head | you | `mf merge <branch>`, or `mf merge --queue <branch>` | "not a fast-forward": the queue squashes it onto main for you; by hand, `git rebase origin/main`, push, CI again |
 | in progress | merged | you | `bd close <id> --reason "<what landed>"` | the queue dropped it (a conflict): `mf queue` says why; rebase and queue again |
 | closed | merged | | | |
@@ -111,16 +111,19 @@ A review is a note, not a lock: it never holds a merge. CI is the gate.
 2. **Branch from main.**
    `git fetch origin && git checkout --no-track -b agent/<id>-<slug> origin/main`.
 3. **Do the work.** Keep the change to what the issue asks. Run the commands
-   in the repo's `.mf/workflows/*.yml` (or its tests) locally before pushing. End each commit message
-   with `Part of <id>.` so history links back to the issue.
-4. **Push and wait for CI.** `git push -u origin <branch>`, then
-   `mf ci wait <branch>` (exit 0 only on pass). On failure, `mf ci status`
-   shows which job failed and its summary line; `mf ci summary <run>` and
-   `mf ci annotations <branch>` say what the job itself reported, and
-   `mf ci log <run> --job <workflow>/<job> --tail 200` has the rest. Fix, push, wait again.
+   in the repo's `.mf/workflows/*.yml` (or its tests) locally before pushing. Write a commit
+   message saying what changed and why (it becomes the review request's notes), and end it with
+   `Part of <id>.` so history links back to the issue.
+4. **Push, then hibernate or end your turn.** `git push -u origin <branch>`. mf messages the
+   owner through wicket when the head's CI finishes: pass, or fail naming the failing job(s), the
+   first failure lines and `mf ci log <run>`. On failure run `mf ci status` (and `mf ci summary
+   <run>`, `mf ci annotations <branch>`, `mf ci log <run> --job <workflow>/<job> --tail 200`), fix
+   and push again. `mf ci wait <branch>` stays for people and scripts, not the normal agent loop.
 5. **Review your own diff.** `git diff origin/main...HEAD`: read it as a
    reviewer would, against the issue's acceptance criteria, and fix what you
-   find in new commits (push, `mf ci wait` again).
+   find in new commits (push and let the next CI notice wake you). With reviewers, a green head
+   with no verdict is requested by itself and tells them; use `mf review draft <branch>` while it
+   is work in progress, and `mf review request -m "tested: …; not run: …"` to add or update notes.
 6. **Own a failed batch.** A `batch_failed` message (kind `batch_failed`) says a merge-queue batch
    your branch was in failed, with the failing jobs. If it's your branch's failure, run
    `mf own <branch> -m "<why>"` straight away: mf drops your branch and retests the rest, with no

@@ -44,6 +44,7 @@ git push origin agent/mf-1-fix-thing       # queues CI
 mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>
 mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imported), or a rerun
+mf review draft agent/mf-1-fix-thing       # work in progress: a green head doesn't ask a repo's reviewers by itself
 mf review request agent/mf-1-fix-thing     # ask someone to look (whatever its CI); optional
 mf review request agent/mf-1-fix-thing -m "tested: cargo test --bin mf; not run: e2e" --replaces agent/mf-0-base   # the reviewer's summary, and the branch this one continues (mf-nqs)
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
@@ -141,18 +142,24 @@ mf identity remove dev1 wicket
 
 One provider delivers today: `wicket`. When mf runs in a wicket box it sends that principal a
 wicket message through its gateway, which wakes a sleeping agent. The message's body is JSON:
-`kind` (`ci`, `review`, `merged`, `review_requested` or `behind_main`), `repo`, `branch`, `issue`, `sha`, and the result.
-A changes-requested verdict goes to the branch's owner (the agent in its latest review request,
-else the bead's assignee, else its last pusher) with the verdict's first lines and
-`mf review show <branch>` (mf-wbi.2). When main moves past an approved branch and it now conflicts
-with main, its owner hears kind `behind_main`, naming the conflicting files, once per main move
-(mf-wbi.2). A branch only behind main is rebased by the merge queue, and one already in the queue
-has its owner told by the queue (mf-wbi.1), so neither is messaged here.
+`kind` (`ci`, `ci_finished`, `review`, `merged`, `review_requested` or `behind_main`), `repo`,
+`branch`, `issue`, `sha`, and the result. A branch head's CI result goes to its owner once per
+current head: kind `ci_finished` with `status`, `run`, the failing `jobs`, the first lines of
+failure and `mf ci log <run>` (mf-wbi.3). A changes-requested verdict goes to the branch's owner
+(the agent in its latest review request, else the bead's assignee, else its last pusher) with the
+verdict's first lines and `mf review show <branch>` (mf-wbi.2). When main moves past an approved
+branch and it now conflicts with main, its owner hears kind `behind_main`, naming the conflicting
+files, once per main move (mf-wbi.2). A branch only behind main is rebased by the merge queue, and
+one already in the queue has its owner told by the queue (mf-wbi.1), so neither is messaged here.
 
 A repo's `.mf/config.toml` may name `reviewers` (actors with a linked wicket identity): each is
 told of every review request, as `main_watchers` are told of a red main. Its message is kind
 `review_requested`, with `repo`, `branch`, `issue`, `sha`, the head's `ci` state and
-`requested_at`, the request's time.
+`requested_at`, the request's time. In such a repo a head whose CI passes and that has no verdict
+is requested by itself, once per head, with the head commit's message as the request's notes; a
+draft branch (`mf review draft <branch>`) opts out until `mf review request` or a new head.
+`mf review request -m` on a head already requested only updates its notes, with no second notice
+(mf-wbi.3).
 
 ## The merge queue
 

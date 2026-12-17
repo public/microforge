@@ -3255,10 +3255,10 @@ fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
     let b = "agent/mf-9-thing";
     push(b, "exit 1", "one");
     let e = messages(1);
-    assert_eq!((e[0]["kind"].as_str(), e[0]["work"].as_str(), e[0]["status"].as_str(), e[0]["branch"].as_str()), (Some("ci"), Some("wk#mf-9"), Some("fail"), Some(b)), "{e:?}");
+    assert_eq!((e[0]["kind"].as_str(), e[0]["work"].as_str(), e[0]["status"].as_str(), e[0]["branch"].as_str()), (Some("ci_finished"), Some("wk#mf-9"), Some("fail"), Some(b)), "{e:?}");
     push(b, "true", "two");
     let e = messages(2);
-    assert_eq!((e[1]["kind"].as_str(), e[1]["status"].as_str()), (Some("ci"), Some("pass")));
+    assert_eq!((e[1]["kind"].as_str(), e[1]["status"].as_str()), (Some("ci_finished"), Some("pass")));
     // The owner's review and merge go to the branch's owner, dev1, not to the one who acted.
     ok(&mf(&s, &owner, &["-R", "wk", "review", "changes", b, "-m", "say more"]));
     let e = messages(3);
@@ -3275,7 +3275,7 @@ fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
     ok(&git(&work, &["push", "-q", "-f", "origin", "agent/mf-11-clash"]));
     let _ = mf(&s, &owner, &["-R", "wk", "ci", "wait", "agent/mf-11-clash", "--timeout", "180"]);
     let e = messages(5);
-    assert_eq!(e[4]["kind"].as_str(), Some("ci"), "{e:?}");
+    assert_eq!(e[4]["kind"].as_str(), Some("ci_finished"), "{e:?}");
     ok(&mf(&s, &owner, &["-R", "wk", "merge", "--queue", "--force", "agent/mf-11-clash"]));
     let e = messages(6);
     assert_eq!((e[5]["kind"].as_str(), e[5]["work"].as_str()), (Some("queue_dropped"), Some("wk#mf-11")), "{e:?}");

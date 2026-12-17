@@ -38,6 +38,18 @@
    what to do next. The issue ID in a branch name (`agent/mf-a1b2-fix-login`)
    links branch, CI and review without a database.
 
+6. **Agents are woken, not polling.** A dev pushes a branch whose commit message says what and
+   why, then hibernates or ends its turn. mf tells the branch's owner through wicket: a
+   `ci_finished` notice once per current head with the failing jobs, first failure lines and the
+   log command (mf-wbi.3); a changes-requested verdict, or an approved branch that conflicts with
+   main when main moves, once per move (mf-wbi.2); and the queuer and owner on a merge-queue drop
+   or requeue (mf-wbi.1). In a repo with `reviewers` (`.mf/config.toml`), a head whose CI passes
+   and has no verdict counts as review requested by itself: mf records it once per head and tells
+   the reviewers, with the head commit's message as notes. `mf review request -m` still adds
+   notes (and only adds them on a head already requested), while `mf review draft <branch>` marks
+   work in progress so a green head asks nobody until requested or pushed again. `mf ci wait`
+   remains for people and scripts, not an agent's normal path.
+
 ## Micro version (the first build)
 
 One `mf` binary, one data root (`MF_ROOT`), no web UI:

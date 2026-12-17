@@ -9,10 +9,12 @@
 //! `send_message` tool), which wakes a hibernated agent. Outside wicket, or for an owner with no
 //! wicket identity, nothing is sent.
 //!
-//! Each message's body is a flat JSON object: `kind` (`ci`, `review` or `merged`), `repo`,
-//! `branch`, `issue`, `work` (`<repo>#<issue>`), `sha`, and per kind `status`, `summary` and `run`
-//! (ci), `verdict` and `by` (review), `by` (merged). Only branches naming an issue
-//! (`agent/<issue>-…`) are told, except a changes-requested verdict (mf-wbi.2), which goes to the
+//! Each message's body is a flat JSON object: `kind` (`ci`, `ci_finished`, `review`, `merged`,
+//! `review_requested` or `behind_main`), `repo`, `branch`, `issue`, `work` (`<repo>#<issue>`),
+//! `sha`, and per kind `status`, `summary` and `run` (ci), `status` and failing `jobs`
+//! (ci_finished), `verdict` and `by` (review), `by` (merged). Only branches naming an issue
+//! (`agent/<issue>-…`) are told; a review request (mf-wbi.3) also tells the repo's reviewers, and
+//! a branch head's CI result (mf-wbi.3) and a changes-requested verdict (mf-wbi.2) go to the
 //! branch's owner (the latest review request's agent, else the issue's assignee, else its last
 //! pusher) with the verdict's first lines and `mf review show <branch>`.
 //!
@@ -335,6 +337,102 @@ pub fn review_requested(root: &Root, repo: &str, full_ref: &str, sha: &str, ci: 
         "issue": crate::base::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
     });
     send_all(&gateway, repo, to, body, None, None);
+}
+
+/// Who a branch's owner is for notices (mf-wbi.1, mf-wbi.3): the agent in the branch's latest
+/// review request, else the issue's assignee in Beads, else whoever pushed it last.
+fn notice_owner(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str) -> Option<String> {
+    let issue = crate::base::issue_of(full_ref);
+    let from_review = crate::base::repo(root, repo)
+        .ok()
+        .and_then(|r| crate::review::of_branch(&r, full_ref).ok().flatten())
+        .and_then(|(_, _, d)| d.verdicts.iter().rev().find(|v| v.verdict == "request").map(|v| v.actor.clone()));
+    from_review
+        .or_else(|| {
+            let id = issue.as_deref()?;
+            let v = crate::issues::try_issue(root, repo, id).ok().flatten()?;
+            v["assignee"].as_str().filter(|a| !a.is_empty()).map(str::to_string)
+        })
+        .or_else(|| crate::store::branch_owner(c, repo, full_ref).ok().flatten())
+}
+
+/// A failure's first lines and characters, and whether anything was left out: enough to act on
+/// without flooding a wicket message, and the command to read the rest (mf-wbi.3).
+fn clip_lines(text: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut lines = 0usize;
+    let mut chars = 0usize;
+    for line in text.lines() {
+        if lines >= max_lines {
+            break;
+        }
+        let sep = usize::from(lines > 0);
+        let n = line.chars().count();
+        if chars + sep + n > max_chars {
+            if chars + sep < max_chars {
+                if sep == 1 {
+                    out.push('\n');
+                }
+                out.extend(line.chars().take(max_chars - chars - sep));
+            }
+            return (out, true);
+        }
+        if sep == 1 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        chars += sep + n;
+        lines += 1;
+    }
+    (out, text.lines().count() > lines)
+}
+
+/// A branch head's CI result (mf-wbi.3): tell its owner through wicket once per current head,
+/// with the failing jobs and first lines of failure and the command to read the log. Nothing
+/// for a superseded run or a head that has since moved.
+pub fn ci_finished(root: &Root, repo: &str, full_ref: &str, note: &crate::base::CiNote) {
+    if matches!(note.status.as_str(), "queued" | "running" | "pending" | "superseded") {
+        return;
+    }
+    if crate::base::issue_of(full_ref).is_none() {
+        return;
+    }
+    let Some(gateway) = gateway(root) else { return };
+    let (root, repo, full_ref, note) = (root.clone(), repo.to_string(), full_ref.to_string(), note.clone());
+    std::thread::spawn(move || {
+        let Ok(repo_dir) = crate::base::repo(&root, &repo) else { return };
+        if crate::git::resolve(&repo_dir, &full_ref).ok().flatten().as_deref() != Some(note.sha.as_str()) {
+            return;
+        }
+        let Ok(c) = crate::store::open(&root.dir) else { return };
+        if crate::store::ci_finished_told(&c, &repo, &full_ref, &note.sha).unwrap_or(true) {
+            return;
+        }
+        let Some(owner) = notice_owner(&root, &c, &repo, &full_ref) else { return };
+        let Some(to) = crate::store::identity(&c, &owner, WICKET).ok().flatten() else { return };
+        let branch = full_ref.trim_start_matches("refs/heads/");
+        let issue = crate::base::issue_of(&full_ref);
+        let (summary, truncated) = clip_lines(note.summary.as_deref().unwrap_or(""), 12, 2000);
+        let failed: Vec<serde_json::Value> = note
+            .jobs
+            .iter()
+            .filter(|j| !matches!(j.status.as_str(), "pass" | "skipped"))
+            .map(|j| {
+                let (text, cut) = clip_lines(j.summary.as_deref().unwrap_or(""), 8, 1200);
+                serde_json::json!({ "job": j.job, "status": j.status, "summary": text, "truncated": cut })
+            })
+            .collect();
+        let log = format!("mf ci log {}", note.run);
+        let body = serde_json::json!({
+            "kind": "ci_finished", "repo": repo, "branch": branch, "issue": issue,
+            "work": issue.as_ref().map(|i| format!("{repo}#{i}")), "sha": note.sha,
+            "status": note.status, "summary": summary, "truncated": truncated,
+            "run": note.run, "jobs": failed, "log": log, "read": log,
+            "owner": owner, "told": [{ "actor": owner, "as": "owner" }], "you": "owner",
+        });
+        send_each(&gateway, &format!("ci_finished on {branch}"), vec![(to, body)]);
+        let _ = crate::store::mark_ci_finished_seen(&c, &repo, &full_ref, &note.sha, chrono::Utc::now().timestamp());
+    });
 }
 
 /// A `--when-green` request lapsed (mf-6ub): its head's CI failed, or the head moved, so mf did not
@@ -1009,4 +1107,120 @@ mod tests {
         assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["sha"].as_str(), sent[0]["body"]["main"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some(head.as_str()), Some(main1.as_str())), "{sent:?}");
         assert_eq!(sent[0]["body"]["conflicts"], serde_json::json!(["clash"]), "{sent:?}");
     }
+    #[test]
+    fn a_failing_branch_run_tells_its_owner_with_the_failing_job_and_log_command_once_per_head() {
+        // mf-wbi.3: a branch head's CI result reaches its owner once, with the failing job, the
+        // first lines of failure, and the command to read the log; a moved head hears nothing.
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        let branch = "agent/mf-8-fail";
+        let sha = f.commit(branch, Some("main"), "work");
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "dev1").unwrap();
+        f.note_on(&sha, &format!("refs/heads/{branch}"), "fail", 5, "2026-12-17T10:00:00Z");
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        crate::wake::ci_finished(&f.forge.root, "r", &format!("refs/heads/{branch}"), &note);
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let m = &sent[0];
+        assert_eq!(m["to"], "spiffe://t/z/wicket-dev/a/dev1", "{m:?}");
+        let b = &m["body"];
+        assert_eq!(
+            (b["kind"].as_str(), b["repo"].as_str(), b["branch"].as_str(), b["issue"].as_str(), b["sha"].as_str(), b["status"].as_str()),
+            (Some("ci_finished"), Some("r"), Some(branch), Some("mf-8"), Some(sha.as_str()), Some("fail")),
+            "{b}"
+        );
+        assert_eq!(b["jobs"][0]["job"], "ci/test", "{b}");
+        assert!(b["jobs"][0]["summary"].as_str().unwrap().contains("step 3"), "{b}");
+        assert_eq!((b["log"].as_str(), b["read"].as_str()), (Some("mf ci log 5"), Some("mf ci log 5")), "{b}");
+        assert_eq!((b["owner"].as_str(), b["you"].as_str()), (Some("dev1"), Some("owner")), "{b}");
+        // Once per head: a second call for the same head says nothing.
+        crate::wake::ci_finished(&f.forge.root, "r", &format!("refs/heads/{branch}"), &note);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(got.lock().unwrap().len(), 1, "once per head: {:?}", got.lock().unwrap());
+        // A head that has since moved is not told about its old run.
+        let moved = "agent/mf-8-moved";
+        let old = f.commit(moved, Some("main"), "old");
+        let old_note: CiNote = serde_json::from_value(serde_json::json!({
+            "status": "pass", "run": 6, "sha": old, "ref": format!("refs/heads/{moved}"),
+            "started": "2026-12-17T10:00:00Z", "log": "mf ci log 6",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "summary": "" }],
+        }))
+        .unwrap();
+        f.commit_file(moved, None, "newer.txt", "moved on");
+        crate::wake::ci_finished(&f.forge.root, "r", &format!("refs/heads/{moved}"), &old_note);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(got.lock().unwrap().len(), 1, "a moved head is not told: {:?}", got.lock().unwrap());
+    }
+
+    #[test]
+    fn a_green_head_asks_the_reviewers_itself_once_and_draft_opts_out() {
+        // mf-wbi.3: a green head with no verdict is review requested itself, with the commit
+        // message as notes; a draft opts out; -m on an existing request only adds notes, no
+        // second message.
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "rev1", WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
+        let branch = "agent/mf-9-green";
+        f.commit_file(branch, Some("main"), "work.txt", "x");
+        f.git(&["commit", "--amend", "-q", "-m", "add the feature", "-m", "tested: unit"]);
+        let sha = f.publish(branch);
+        assert!(f.forge.auto_request_review("r", &format!("refs/heads/{branch}"), &sha).unwrap());
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let m = &sent[0];
+        assert_eq!(m["to"], "spiffe://t/z/wicket-review/a/rev1", "{m:?}");
+        let b = &m["body"];
+        assert_eq!(
+            (b["kind"].as_str(), b["branch"].as_str(), b["issue"].as_str(), b["sha"].as_str(), b["ci"].as_str()),
+            (Some("review_requested"), Some(branch), Some("mf-9"), Some(sha.as_str()), Some("pass")),
+            "{b}"
+        );
+        // It shows as requested, with the head commit's message as its notes.
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|r| r["ref"] == format!("refs/heads/{branch}")).cloned().unwrap();
+        assert_eq!((row["requested"].as_bool(), row["note"].as_str()), (Some(true), Some("add the feature\n\ntested: unit")), "{row}");
+        assert_eq!(f.forge.review_show("r", branch).unwrap()["requested"], true);
+        // Once per head: a rerun or sweep doesn't request again or message again.
+        assert!(!f.forge.auto_request_review("r", &format!("refs/heads/{branch}"), &sha).unwrap());
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(got.lock().unwrap().len(), 1, "once per head: {:?}", got.lock().unwrap());
+        // -m on an already requested head only updates its notes, with no second message.
+        let v = f.forge.request_review(&f.owner, "r", branch, Some("tested: full suite".into()), None).unwrap();
+        assert_eq!(v["already"], true, "{v}");
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|r| r["ref"] == format!("refs/heads/{branch}")).cloned().unwrap();
+        assert_eq!(row["note"], "tested: full suite", "{row}");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(got.lock().unwrap().len(), 1, "-m adds notes without another message: {:?}", got.lock().unwrap());
+        // A draft green head asks nobody; a new head (draft cleared) does; an explicit request
+        // ends a draft too.
+        let draft = "agent/mf-10-draft";
+        let draft_sha = f.commit_file(draft, Some("main"), "wip.txt", "wip");
+        let v = f.forge.review_draft(&f.owner, "r", draft, true).unwrap();
+        assert_eq!((v["draft"].as_bool(), v["sha"].as_str()), (Some(true), Some(draft_sha.as_str())), "{v}");
+        assert!(!f.forge.auto_request_review("r", &format!("refs/heads/{draft}"), &draft_sha).unwrap());
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(got.lock().unwrap().len(), 1, "a draft green head tells nobody: {:?}", got.lock().unwrap());
+        // Pushing a new head starts undrafted; its green CI requests review.
+        let next = f.commit_file(draft, None, "next.txt", "next");
+        assert!(f.forge.auto_request_review("r", &format!("refs/heads/{draft}"), &next).unwrap());
+        let sent = crate::testfx::messages(&got, 2);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!((sent[1]["body"]["branch"].as_str(), sent[1]["body"]["sha"].as_str()), (Some(draft), Some(next.as_str())), "{sent:?}");
+        // An explicit request on a draft head ends the draft and tells the reviewers.
+        let draft2 = "agent/mf-10-draft2";
+        let sha2 = f.commit_file(draft2, Some("main"), "wip2.txt", "wip");
+        f.forge.review_draft(&f.owner, "r", draft2, true).unwrap();
+        let v = f.forge.request_review(&f.owner, "r", draft2, None, None).unwrap();
+        assert_eq!(v["already"], false, "{v}");
+        let sent = crate::testfx::messages(&got, 3);
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[2]["body"]["sha"], sha2.as_str(), "{sent:?}");
+        assert_eq!(f.forge.review_show("r", draft2).unwrap()["requested"], true);
+    }
+
 }

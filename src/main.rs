@@ -589,6 +589,14 @@ enum ReviewCmd {
     },
     /// The newest review on the branch, with its comments (what agents read).
     Show { branch: String },
+    /// Mark the branch's head as a draft (work in progress), so a green head doesn't ask the
+    /// repo's reviewers by itself; --off clears the draft. A push starts a new head undrafted,
+    /// and `mf review request` ends the draft too.
+    Draft {
+        branch: String,
+        #[arg(long)]
+        off: bool,
+    },
     /// Say the branch head is ready for review, whatever its CI. A note (-m/-F) is the
     /// submission summary the reviewer reads: what was tested, what not, and the evidence it
     /// fails without the fix. --replaces names the branch this one continues, so the reviewer
@@ -1366,6 +1374,7 @@ fn run(cli: Cli) -> Result<i32> {
             client()?.review(&repo()?, branch, "changes", Some(text_of(message, file)?))?
         }
         Cmd::Review { cmd: ReviewCmd::Show { branch } } => client()?.review_show(&repo()?, branch)?,
+        Cmd::Review { cmd: ReviewCmd::Draft { branch, off } } => client()?.review_draft(&repo()?, branch, !off)?,
         Cmd::Review { cmd: ReviewCmd::Request { branch, message, file, replaces } } => {
             let note = if message.is_none() && file.is_none() { None } else { Some(text_of(message, file)?) };
             client()?.request_review(&repo()?, branch, note, replaces.clone())?

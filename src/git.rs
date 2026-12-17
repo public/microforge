@@ -232,6 +232,15 @@ pub fn delete_ref_if(repo: &Path, full_ref: &str, old: &str, msg: &str) -> Resul
     run(c).map(|_| ())
 }
 
+/// A commit's full message (subject and body), trimmed, for an automatic review request's notes.
+pub fn commit_message(repo: &Path, sha: &str) -> Result<String> {
+    let out = Command::new("git").arg("--git-dir").arg(repo).args(["log", "-1", "--format=%B", sha, "--"]).output().context("reading a commit's message")?;
+    if !out.status.success() {
+        bail!("git log {}: {}", &sha[..12.min(sha.len())], String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 pub fn note_show(repo: &Path, notes_ref: &str, sha: &str) -> Result<Option<String>> {
     let out = git(repo)
         .args(["notes", "--ref", notes_ref, "show", sha])

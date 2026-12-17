@@ -290,7 +290,7 @@ fn handle(forge: &Forge, mut req: Request) {
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
         let read = matches!(req.method(), Method::Get | Method::Head) && !path.ends_with("/git-receive-pack");
         let git = path.starts_with("/git/");
-        let allowed = *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"] | ["api", "repos", _, "request"]);
+        let allowed = *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"] | ["api", "repos", _, "request"] | ["api", "repos", _, "review", "draft"]);
         if !(read || git || allowed) {
             let why = format!("a developer's token (--no-merge) pushes, runs CI and asks for review, nothing more: not {} {path}", req.method());
             let _ = req.respond(error_resp(Error::Forbidden(why)));
@@ -872,6 +872,10 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Post, ["api", "repos", r, "review"]) => {
             let comments = body.get("comments").and_then(Value::as_str).map(str::to_string);
             json_resp(200, &forge.review(p, r, &need(body, query, "ref")?, &need(body, query, "verdict")?, comments)?)
+        }
+        (Post, ["api", "repos", r, "review", "draft"]) => {
+            let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(true);
+            json_resp(200, &forge.review_draft(p, r, &need(body, query, "ref")?, draft)?)
         }
         (Get, ["api", "repos", r, "review", "threads"]) => json_resp(200, &forge.review_threads(r, &need(body, query, "ref")?, query_param(query, "open").is_some_and(|v| v == "1" || v == "true"))?),
         (Post, ["api", "repos", r, "review", "threads"]) => {

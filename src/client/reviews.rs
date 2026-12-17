@@ -176,6 +176,16 @@ impl Client {
         Ok(())
     }
 
+    pub fn review_draft(&self, repo: &str, branch: &str, draft: bool) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/review/draft", enc(repo)), json!({ "ref": branch, "draft": draft }))?;
+        self.print(&v, |v| {
+            let sha = v["sha"].as_str().unwrap_or("");
+            let again = if v["already"] == true { " (already)" } else { "" };
+            format!("{} {} at {}{again}", if v["draft"] == true { "draft" } else { "undrafted" }, v["ref"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
+        });
+        Ok(())
+    }
+
     pub fn review_show(&self, repo: &str, branch: &str) -> Result<()> {
         let v = self.get(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)))?;
         self.print(&v, |v| {
