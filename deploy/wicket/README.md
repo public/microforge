@@ -10,7 +10,7 @@ own tasks.
 | `mf.yaml` | The program: `program/` as its source on an agent image, `MF_ROOT` on the kept volume `mf-data`, one run at a time, on the volume's node. |
 | `program/mf.toml` | mf's config in the box (`[serve]` with HTTPS on 443, `[ci]` in child boxes on the CI image), shipped and pinned with the program; `mf-spawn.toml` beside it is the one with CI in child boxes. |
 | `program/mf-start` | Makes a self-signed certificate for home1.local once (`/volumes/mf/tls/`) and prints its SHA-256; with `--public`, asks for the standing public name `mf` (port 443); then `exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 …`. |
-| `build.sh` | Puts the `mf` mf's CI built for one commit (package `mf-main`, built in the CI image so it links against the box image's glibc) into `program/mf`, checks its sha256, and prints the digest to pin as `program.digest`. |
+| `build.sh` | Puts the `mf` mf's CI built for one commit (package `mf-main`, built in the CI image so it links against the box image's glibc) into `program/mf`, checks its sha256, and prints the digest to pin as `program.digest`. When the workflow that built the version (main before the merge in `refs/mf/base/<sha>`, else the commit's own build.yml) declares `sign` for mf, it requires and verifies `mf.sig` against the pinned `deploy/release-signing.pub` (read from that commit: it guards an unsigned or tampered package, not a commit that swaps the pin, so pin changes need review). Older commits keep deploying with just their sha256. |
 
 No image is built: mf is static, so it runs on any agent image (it needs only bash and curl there),
 and building it needs no root and no glibc to match. `program.digest` pins the binary.

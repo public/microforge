@@ -17,7 +17,7 @@
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -68,6 +68,97 @@ impl ReleaseConfig {
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn unb64(s: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).with_context(|| format!("not base64url: {s:?}"))
+}
+
+/// DER prefix of an Ed25519 SubjectPublicKeyInfo, before its 32-byte public key.
+const ED25519_SPKI_PREFIX: &[u8] = &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+
+/// An Ed25519 public key as a PEM SubjectPublicKeyInfo (the format `openssl pkey -pubout` writes).
+#[cfg(test)]
+pub fn public_key_pem(raw: &[u8]) -> Result<String> {
+    if raw.len() != 32 {
+        bail!("an Ed25519 public key is 32 bytes, this is {}", raw.len());
+    }
+    let mut der = ED25519_SPKI_PREFIX.to_vec();
+    der.extend_from_slice(raw);
+    let body = base64::engine::general_purpose::STANDARD.encode(&der);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    Ok(pem)
+}
+
+/// Parses a pinned release public key: a SubjectPublicKeyInfo PEM (as `openssl pkey -pubout`
+/// writes it), or one line of base64url raw 32-byte Ed25519 public key (as `mf release pubkey`
+/// prints it).
+pub fn parse_public_key(text: &str) -> Result<Vec<u8>> {
+    let trimmed = text.trim();
+    if trimmed.contains("-----BEGIN PUBLIC KEY-----") {
+        let body: String = trimmed.lines().filter(|l| !l.trim_start().starts_with("-----")).map(str::trim).collect();
+        let der = base64::engine::general_purpose::STANDARD.decode(body.trim()).context("public key: not PEM base64")?;
+        if !der.starts_with(ED25519_SPKI_PREFIX) || der.len() != ED25519_SPKI_PREFIX.len() + 32 {
+            bail!("public key: not an Ed25519 SubjectPublicKeyInfo PEM");
+        }
+        return Ok(der[ED25519_SPKI_PREFIX.len()..].to_vec());
+    }
+    // A single line of base64url raw key (no whitespace inside).
+    let line = trimmed.lines().next().unwrap_or("").trim();
+    if line.is_empty() || trimmed.lines().count() != 1 {
+        bail!("public key: expected a PEM PUBLIC KEY or one base64url line");
+    }
+    let raw = unb64(line).context("public key: not base64url")?;
+    if raw.len() != 32 {
+        bail!("public key: an Ed25519 public key is 32 bytes, this is {}", raw.len());
+    }
+    Ok(raw)
+}
+
+/// Verifies `sig_text` (a CI release `.sig` JSON) over `bytes` as `artifact`, against the pinned
+/// raw 32-byte Ed25519 key, and returns its claims. Checks the signature's key, artifact sha256,
+/// the Ed25519 signature over DOMAIN ++ payload bytes (never re-serialised), and the claims'
+/// version, artifact name and sha256. A changed file, wrong key, changed signature or claims that
+/// disagree with the file are refused.
+pub fn verify(pinned_raw: &[u8], artifact: &str, bytes: &[u8], sig_text: &str) -> Result<serde_json::Value> {
+    if pinned_raw.len() != 32 {
+        bail!("release verify: an Ed25519 public key is 32 bytes, this is {}", pinned_raw.len());
+    }
+    let sig: serde_json::Value = serde_json::from_str(sig_text).context("release signature: not JSON")?;
+    if sig["alg"].as_str() != Some("ed25519") {
+        bail!("release signature: unsupported algorithm {}", sig["alg"]);
+    }
+    let expected_key = b64(pinned_raw);
+    let key = sig["key"].as_str().context("release signature: no key")?;
+    if key != expected_key {
+        bail!("release signature is by key {key}, not the pinned key {}", hex::encode(&Sha256::digest(pinned_raw)[..8]));
+    }
+    let actual = hex::encode(Sha256::digest(bytes));
+    let said_sum = sig["sha256"].as_str().context("release signature: no sha256")?;
+    if said_sum != actual {
+        bail!("{artifact}: sha256 {actual}, the release signature says {said_sum}");
+    }
+    let payload = unb64(sig["payload"].as_str().context("release signature: no payload")?).context("release signature: payload")?;
+    let sig_bytes = unb64(sig["sig"].as_str().context("release signature: no sig")?).context("release signature: sig")?;
+    let mut msg = DOMAIN.to_vec();
+    msg.extend_from_slice(&payload);
+    UnparsedPublicKey::new(&ED25519, pinned_raw).verify(&msg, &sig_bytes).map_err(|_| anyhow::anyhow!("release signature: the Ed25519 signature doesn't verify with the pinned key"))?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload).context("release signature: bad claims JSON")?;
+    if claims["v"].as_u64() != Some(1) {
+        bail!("release signature: unsupported claims version {}", claims["v"]);
+    }
+    if claims["artifact"].as_str() != Some(artifact) {
+        bail!("release signature is for artifact {:?}, not {artifact}", claims["artifact"]);
+    }
+    if claims["sha256"].as_str() != Some(actual.as_str()) {
+        bail!("{artifact}: the signature's claims say sha256 {:?}, the file is {actual}", claims["sha256"]);
+    }
+    Ok(claims)
 }
 
 /// Refuse a [release] key that CI jobs could read (mf-gah.6): "a key no job holds" holds only
@@ -223,6 +314,39 @@ mod tests {
     }
 
     #[test]
+    fn release_verify_checks_the_pinned_key_artifact_sha_and_claims() {
+        let d = tempfile::tempdir().unwrap();
+        let key = keygen(&d.path().join("k.pem")).unwrap();
+        let other = keygen(&d.path().join("other.pem")).unwrap();
+        let (raw_b64, _) = public(&key);
+        let raw = unb64(&raw_b64);
+        let bytes = b"#!/bin/sh\necho mf\n";
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        let p = Provenance { repo: "microforge", commit: &"c".repeat(40), git_ref: "refs/heads/main", workflow: ".mf/workflows/build.yml", run_id: 9, run_attempt: 1, environment: "mf-ci" };
+        let sig = sign(&key, "mf", &sha, &p, 1_800_000_000);
+        let claims = verify(&raw, "mf", bytes, &sig).unwrap();
+        assert_eq!((claims["artifact"].as_str(), claims["repo"].as_str(), claims["ref"].as_str(), claims["sha256"].as_str()), (Some("mf"), Some("microforge"), Some("refs/heads/main"), Some(sha.as_str())));
+        // A PEM SubjectPublicKeyInfo and a raw base64url line are the same pinned key.
+        let pem = public_key_pem(&raw).unwrap();
+        assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----\n"));
+        assert_eq!(parse_public_key(&pem).unwrap(), raw);
+        assert_eq!(parse_public_key(&raw_b64).unwrap(), raw);
+        // Another key, changed bytes, another artifact name or changed claims all refuse.
+        let (other_b64, _) = public(&other);
+        let e = format!("{:#}", verify(&unb64(&other_b64), "mf", bytes, &sig).unwrap_err());
+        assert!(e.contains("not the pinned key"), "{e}");
+        let e = format!("{:#}", verify(&raw, "mf", b"changed", &sig).unwrap_err());
+        assert!(e.contains("sha256"), "{e}");
+        let e = format!("{:#}", verify(&raw, "other", bytes, &sig).unwrap_err());
+        assert!(e.contains("artifact"), "{e}");
+        let mut v: serde_json::Value = serde_json::from_str(&sig).unwrap();
+        let payload = String::from_utf8(unb64(v["payload"].as_str().unwrap())).unwrap().replace("microforge", "evilforge");
+        v["payload"] = serde_json::Value::String(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload));
+        let e = format!("{:#}", verify(&raw, "mf", bytes, &v.to_string()).unwrap_err());
+        assert!(e.contains("signature"), "{e}");
+    }
+
+    #[test]
     fn keygen_never_overwrites_a_key() {
         let d = tempfile::tempdir().unwrap();
         keygen(&d.path().join("k.pem")).unwrap();
@@ -239,6 +363,20 @@ mod file_tests {
         let mut r = crate::config::Root::new(dir);
         r.config = dir.join("mf.toml");
         r
+    }
+
+    #[test]
+    fn the_release_public_key_is_pinned_once_and_is_the_ci_key() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let pinned = std::fs::read_to_string(dir.join("deploy/release-signing.pub")).unwrap();
+        let raw = parse_public_key(&pinned).unwrap();
+        assert_eq!(hex::encode(&Sha256::digest(&raw)[..8]), "f61351c279efc4b6");
+        let setup = std::fs::read_to_string(dir.join("deploy/cloud/setup.sh")).unwrap();
+        let marker = "<<'EOF_RELEASE_PUBKEY'\n";
+        let start = setup.find(marker).unwrap() + marker.len();
+        let end = setup[start..].find("EOF_RELEASE_PUBKEY").unwrap() + start;
+        assert_eq!(setup[start..end].trim(), pinned.trim(), "the cloud setup script pins the same release public key");
+        assert!(!setup.contains("{{RELEASE_PUBKEY_PEM}}"));
     }
 
     /// Alex, 2026-12-12: [release] lives in release.toml beside mf.toml, the one file a merge policy

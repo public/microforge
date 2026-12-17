@@ -92,6 +92,19 @@ enum ReleaseCmd {
         #[arg(long)]
         key: PathBuf,
     },
+    /// Verify a CI release signature (<artifact>.sig) against a pinned public key.
+    Verify {
+        /// The artifact file (e.g. mf).
+        artifact: PathBuf,
+        /// Its .sig file.
+        sig: PathBuf,
+        /// The pinned public key: PEM SubjectPublicKeyInfo or base64url raw (e.g. deploy/release-signing.pub).
+        #[arg(long)]
+        pubkey: PathBuf,
+        /// The artifact name the claims must name (default: the file's name).
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -971,6 +984,27 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Release { cmd: ReleaseCmd::Pubkey { key } } => {
             let (public, id) = release::public(&release::load_key(key)?);
             println!("public key {public}\nkey id {id}");
+        }
+        Cmd::Release { cmd: ReleaseCmd::Verify { artifact, sig, pubkey, name } } => {
+            let pinned = release::parse_public_key(&std::fs::read_to_string(pubkey).with_context(|| format!("reading public key {}", pubkey.display()))?)?;
+            let sig_text = std::fs::read_to_string(sig).with_context(|| format!("reading {}", sig.display()))?;
+            let bytes = std::fs::read(artifact).with_context(|| format!("reading {}", artifact.display()))?;
+            let want = name.clone().unwrap_or_else(|| artifact.file_name().unwrap_or_default().to_string_lossy().to_string());
+            let claims = release::verify(&pinned, &want, &bytes, &sig_text)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&claims)?);
+            } else {
+                println!(
+                    "verified {want}: sha256 {} from {} at {} (run {} attempt {}, environment {}, workflow {})",
+                    claims["sha256"].as_str().unwrap_or("?"),
+                    claims["repo"].as_str().unwrap_or("?"),
+                    claims["commit"].as_str().unwrap_or("?"),
+                    claims["run_id"].as_u64().unwrap_or(0),
+                    claims["run_attempt"].as_u64().unwrap_or(0),
+                    claims["environment"].as_str().unwrap_or("?"),
+                    claims["workflow"].as_str().unwrap_or("?"),
+                );
+            }
         }
         Cmd::Backup { cmd: BackupCmd::Fetch { into, name, root, config } } => {
             let mut root = default_root(root.clone())?;

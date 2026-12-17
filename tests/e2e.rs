@@ -1367,26 +1367,401 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
 
 #[test]
 #[allow(clippy::result_large_err)]
-fn the_mf_cli_downloads_with_no_token_and_nothing_else_does() {
-    // Alex, 2026-12-06: cloud sessions' setup scripts install mf with no token.
+fn the_mf_cli_falls_back_to_the_server_binary_until_a_signed_build_exists() {
+    // mf-smm: until a signed mf-main build exists (or with no [release] key), the no-token
+    // /api/cli/mf and mf.sha256 still install the server's own binary (streamed) for existing
+    // cloud setups, while /api/cli/mf.sig is 404 so the pinned setup refuses unsigned input.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let owner = token(&root, "alex", "owner");
     let s = start(&root);
     ok(&mf(&s, &owner, &["repo", "create", "priv"]));
     let get = |path: &str| ureq::get(&format!("{}{path}", s.url)).call();
+    let mut bin = vec![];
+    std::io::Read::read_to_end(&mut get("/api/cli/mf").unwrap().into_reader(), &mut bin).unwrap();
+    assert_eq!(bin, std::fs::read(MF).unwrap(), "the server's own binary while unsigned");
+    let own_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bin));
+    assert_eq!(get("/api/cli/mf.sha256").unwrap().into_string().unwrap(), format!("{own_sha}  mf\n"));
+    assert!(matches!(get("/api/cli/mf.sig"), Err(ureq::Error::Status(404, _))), "no signature until a signed build");
+    // Everything else still needs a token.
+    for path in ["/api/repos", "/api/repos/priv/packages", "/api/queue"] {
+        assert!(matches!(get(path), Err(ureq::Error::Status(401, _))), "{path} without a token");
+    }
+}
+
+#[test]
+#[allow(clippy::result_large_err)]
+fn the_signed_mf_cli_is_served_with_no_token_and_verifies_with_the_pinned_key_and_setup_script() {
+    use base64::Engine;
+    // mf-smm: CI publishes mf-main signed (sign: in build.yml); a no-token URL serves the latest
+    // signed package's mf and mf.sig (never the server's own binary), and deploy/cloud/setup.sh
+    // installs it with no token after checking the pinned key.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.host]\nrunner = true\nrepos = [\"microforge\"]\nworkflows = [\"build\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.host.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    let key = root.join("release.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let pubkey = ok(&Command::new(MF).args(["release", "pubkey", "--key"]).arg(&key).output().unwrap());
+    let field = |name: &str| pubkey.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").trim().to_string();
+    let raw = {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(field("public key ")).unwrap()
+    };
+    let pem = {
+        let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        der.extend_from_slice(&raw);
+        let body = base64::engine::general_purpose::STANDARD.encode(&der);
+        format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")
+    };
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display()));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "microforge"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/microforge.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(work.join("deploy/wicket")).unwrap();
+    std::fs::copy(repo_root.join("deploy/verify-release.sh"), work.join("deploy/verify-release.sh")).unwrap();
+    std::fs::copy(repo_root.join("deploy/backup.sh"), work.join("deploy/backup.sh")).unwrap();
+    std::fs::copy(repo_root.join("deploy/wicket/build.sh"), work.join("deploy/wicket/build.sh")).unwrap();
+    std::fs::write(work.join("deploy/release-signing.pub"), &pem).unwrap();
+    let deploy_fetched = tmp.path().join("deploy-fetched");
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  quick:\n    steps:\n      - run: 'true'\n").unwrap();
+    let signed_wf = format!(
+        "on:\n  push:\n    branches: [main]\njobs:\n  check:\n    steps:\n      - run: sleep 1\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho mf published build\\n' > dist/mf\n          chmod 755 dist/mf\n          (cd dist && sha256sum mf > mf.sha256)\n    publish:\n      package: mf-main\n      version: ${{MF_SHA}}\n      files: [dist/mf, dist/mf.sha256]\n      sign: [dist/mf]\n  deploy:\n    needs: build\n    steps:\n      - run: |\n          /usr/bin/curl -fsS {}/api/cli/mf -o \"{}\"\n",
+        s.url,
+        deploy_fetched.display()
+    );
+    std::fs::write(work.join(".mf/workflows/build.yml"), &signed_wf).unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-smm-build"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "signed cli build"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-smm-build"]));
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&mf(&s, &owner, &["-R", "microforge", "ci", "wait", "agent/mf-smm-build", "--timeout", "180"]));
+    ok(&mf(&s, &owner, &["-R", "microforge", "merge", "agent/mf-smm-build"]));
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let o = mf(&s, &owner, &["-R", "microforge", "package", "show", "mf-main", &sha, "--json"]);
+        if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("mf.sig") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "signed mf-main {sha} never published");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let pkg_file = |file: &str| -> Vec<u8> {
+        let r = ureq::get(&format!("{}/api/repos/microforge/packages/mf-main/{sha}/{file}", s.url))
+            .set("Authorization", &format!("Bearer {owner}"))
+            .call()
+            .unwrap_or_else(|e| panic!("package file {file}: {e}"));
+        let mut v = vec![];
+        std::io::Read::read_to_end(&mut r.into_reader(), &mut v).unwrap();
+        v
+    };
+    let published = pkg_file("mf");
+    let published_sig = String::from_utf8(pkg_file("mf.sig")).unwrap();
+    let get = |path: &str| ureq::get(&format!("{}{path}", s.url)).call();
     let bin = {
         let mut v = vec![];
         std::io::Read::read_to_end(&mut get("/api/cli/mf").unwrap().into_reader(), &mut v).unwrap();
         v
     };
-    assert_eq!(bin, std::fs::read(MF).unwrap(), "the server's own binary");
+    assert_eq!(bin, published, "the published signed CLI, not the server binary");
+    assert_ne!(bin, std::fs::read(MF).unwrap(), "not the running server's binary");
+    // The real workflow shape: a signed publish, an independent gating job, and a dependent job
+    // that fetches the signed package; the dependent sees it (no A-needs-B/B-waits-for-A deadlock).
+    let deadline_deploy = Instant::now() + Duration::from_secs(30);
+    while !deploy_fetched.exists() {
+        if Instant::now() >= deadline_deploy {
+            let note = String::from_utf8_lossy(&mf(&s, &owner, &["-R", "microforge", "commit", &sha, "--json"]).stdout).to_string();
+            let log = mf(&s, &owner, &["-R", "microforge", "ci", "log", &sha, "--job", "build/deploy"]).stdout;
+            panic!("the dependent deploy job never fetched the signed CLI; note: {note}; log: {}", String::from_utf8_lossy(&log));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read(&deploy_fetched).unwrap(), bin, "deploy fetched the signed published build");
+    let sig = get("/api/cli/mf.sig").unwrap().into_string().unwrap();
+    assert_eq!(sig, published_sig);
     let sum = get("/api/cli/mf.sha256").unwrap().into_string().unwrap();
     let want = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bin));
     assert_eq!(sum, format!("{want}  mf\n"));
-    // Everything else still needs a token.
-    for path in ["/api/repos", "/api/repos/priv/packages", "/api/queue"] {
-        assert!(matches!(get(path), Err(ureq::Error::Status(401, _))), "{path} without a token");
+    // deploy/wicket/build.sh accepts the signed build for its commit with the pinned key.
+    let built = Command::new("sh").arg(work.join("deploy/wicket/build.sh")).arg(&sha).env("MF_URL", &s.url).env("MF_TOKEN", &owner).env("PATH", "/usr/bin:/bin").output().unwrap();
+    let said_built = ok(&built);
+    assert!(said_built.contains("fetched program/mf"), "{said_built}");
+    assert_eq!(std::fs::read(work.join("deploy/wicket/program/mf")).unwrap(), bin);
+
+    // `mf release verify` and deploy/verify-release.sh both accept it with the pinned key and
+    // refuse a changed artifact or a wrong key.
+    let art = tmp.path().join("mf");
+    std::fs::write(&art, &bin).unwrap();
+    let sigfile = tmp.path().join("mf.sig");
+    std::fs::write(&sigfile, &sig).unwrap();
+    let pkfile = tmp.path().join("release-signing.pub");
+    std::fs::write(&pkfile, &pem).unwrap();
+    ok(&Command::new(MF).args(["release", "verify"]).arg(&art).arg(&sigfile).arg("--pubkey").arg(&pkfile).output().unwrap());
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
+    ok(&Command::new("sh").arg(scripts.join("verify-release.sh")).arg(&pkfile).arg(&art).arg(&sigfile).arg("mf").output().unwrap());
+    let wrong = tmp.path().join("wrong.pub");
+    std::fs::write(&wrong, format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", base64::engine::general_purpose::STANDARD.encode([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00].iter().copied().chain(std::iter::repeat_n(1u8, 32)).collect::<Vec<_>>()))).unwrap();
+    refused(&Command::new("sh").arg(scripts.join("verify-release.sh")).arg(&wrong).arg(&art).arg(&sigfile).arg("mf").output().unwrap(), "a wrong pinned key refuses the signature");
+    std::fs::write(&art, b"tampered").unwrap();
+    refused(&Command::new("sh").arg(scripts.join("verify-release.sh")).arg(&pkfile).arg(&art).arg(&sigfile).arg("mf").output().unwrap(), "a changed artifact refuses");
+    std::fs::write(&art, &bin).unwrap();
+
+    // deploy/cloud/setup.sh: a fresh session with no token installs and runs it, with the pinned
+    // key written into the script (the test substitutes its release key for the committed one).
+    let setup_script = std::fs::read_to_string(scripts.join("cloud/setup.sh")).unwrap();
+    let start = setup_script.find("<<'EOF_RELEASE_PUBKEY'\n").unwrap() + "<<'EOF_RELEASE_PUBKEY'\n".len();
+    let end = setup_script[start..].find("EOF_RELEASE_PUBKEY").unwrap() + start;
+    let script = format!("{}{}{}", &setup_script[..start], pem, &setup_script[end..]);
+    let setup = tmp.path().join("setup.sh");
+    std::fs::write(&setup, script).unwrap();
+    let home = tmp.path().join("cloud-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let o = Command::new("sh").arg(&setup).env("MF_URL", &s.url).env("HOME", &home).env_remove("MF_TOKEN").env_remove("MF_TOKEN_FILE").env_remove("MF_TOKEN_INJECTED").output().unwrap();
+    let said = ok(&o);
+    assert!(said.contains("installed mf") && said.contains("mf published build"), "{said}");
+    let installed = home.join(".local/bin/mf");
+    assert!(installed.is_file());
+    assert_eq!(std::fs::read(&installed).unwrap(), bin);
+
+    // A merge whose pre-merge main doesn't sign publishes an unsigned mf-main: a commit whose own
+    // build.yml declares no sign for mf (older/unsigned workflow) still deploys as before, and
+    // /api/cli still serves the newest build whose signature verifies.
+    const NO_SIGN: &str = "jobs:\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho mf published build\\n' > dist/mf\n          chmod 755 dist/mf\n          (cd dist && sha256sum mf > mf.sha256)\n    publish:\n      package: mf-main\n      version: ${MF_SHA}\n      files: [dist/mf, dist/mf.sha256]\n";
+    let merge_branch = |branch: &str, file: &[u8]| -> String {
+        ok(&git(&work, &["fetch", "-q", "origin"]));
+        ok(&git(&work, &["checkout", "-q", "-B", branch, "origin/main"]));
+        std::fs::write(work.join(".mf/workflows/build.yml"), file).unwrap();
+        ok(&git(&work, &["add", ".mf/workflows/build.yml"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let head = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+        ok(&mf(&s, &owner, &["-R", "microforge", "ci", "wait", branch, "--timeout", "180"]));
+        ok(&mf(&s, &owner, &["-R", "microforge", "merge", branch]));
+        head
+    };
+    let wait_files = |version: &str, signed: bool| -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let o = mf(&s, &owner, &["-R", "microforge", "package", "show", "mf-main", version, "--json"]);
+            if o.status.success() {
+                let v = json(&o);
+                let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+                if files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed {
+                    return v;
+                }
+            }
+            assert!(Instant::now() < deadline, "mf-main {version} never published (signed={signed})");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    // The merge that removes sign was built by main's still-signing workflow: signed.
+    let signed2 = merge_branch("agent/mf-smm-remove-sign", NO_SIGN.as_bytes());
+    wait_files(&signed2, true);
+    let unsigned = format!("{NO_SIGN}# no sign\n");
+    let unsigned_sha = merge_branch("agent/mf-smm-unsigned", unsigned.as_bytes());
+    let v = wait_files(&unsigned_sha, false);
+    let names: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+    assert!(names.contains(&"mf") && !names.contains(&"mf.sig"), "{v}");
+    let unsigned_build = Command::new("sh").arg(work.join("deploy/wicket/build.sh")).arg(&unsigned_sha).env("MF_URL", &s.url).env("MF_TOKEN", &owner).env("PATH", "/usr/bin:/bin").output().unwrap();
+    let said_unsigned = ok(&unsigned_build);
+    assert!(said_unsigned.contains("fetched program/mf"), "{said_unsigned}");
+    assert_eq!(std::fs::read(work.join("deploy/wicket/program/mf")).unwrap(), bin);
+    let mut again = vec![];
+    std::io::Read::read_to_end(&mut get("/api/cli/mf").unwrap().into_reader(), &mut again).unwrap();
+    assert_eq!(again, bin, "the newest signed build is still served");
+    let again_sig = get("/api/cli/mf.sig").unwrap().into_string().unwrap();
+    let sig_json: serde_json::Value = serde_json::from_str(&again_sig).unwrap();
+    let claims: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig_json["payload"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(claims["commit"], signed2.as_str(), "not the unsigned version's signature");
+}
+
+#[test]
+fn build_sh_requires_a_signature_only_when_the_commit_declares_one() {
+    use base64::Engine;
+    // mf-smm review: build.sh requires a signature according to the workflow that built the
+    // version (main before the merge, refs/mf/base/<sha>, else the commit's own build.yml): an
+    // old unsigned workflow deploys with just its sha256 as before, mf-smm's own merge built by
+    // main's pre-merge unsigned workflow still deploys, and once main's workflow signs, the next
+    // merge publishes a signed package which build.sh requires and accepts.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let ci = "sandbox = \"none\"\n[profile.host]\nrunner = true\nrepos = [\"microforge\"]\nworkflows = [\"build\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.host.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
+    let s = start_with(&root, ci, false);
+    let key = root.join("release.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let pubkey = ok(&Command::new(MF).args(["release", "pubkey", "--key"]).arg(&key).output().unwrap());
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display()));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    let raw = {
+        let line = pubkey.lines().find_map(|l| l.strip_prefix("public key ")).unwrap_or("").trim();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(line).unwrap()
+    };
+    let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    der.extend_from_slice(&raw);
+    let pem = format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", base64::engine::general_purpose::STANDARD.encode(&der));
+    ok(&mf(&s, &owner, &["repo", "create", "microforge"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/microforge.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::create_dir_all(work.join("deploy/wicket")).unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::copy(repo_root.join("deploy/verify-release.sh"), work.join("deploy/verify-release.sh")).unwrap();
+    std::fs::copy(repo_root.join("deploy/backup.sh"), work.join("deploy/backup.sh")).unwrap();
+    std::fs::copy(repo_root.join("deploy/wicket/build.sh"), work.join("deploy/wicket/build.sh")).unwrap();
+    std::fs::write(work.join("deploy/release-signing.pub"), &pem).unwrap();
+    const BODY: &str = "jobs:\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho mf build\\n' > dist/mf\n          chmod 755 dist/mf\n          (cd dist && sha256sum mf > mf.sha256)\n    publish:\n      package: mf-main\n      version: ${MF_SHA}\n      files: [dist/mf, dist/mf.sha256]\n";
+    const SIGN: &str = "jobs:\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho mf build\\n' > dist/mf\n          chmod 755 dist/mf\n          (cd dist && sha256sum mf > mf.sha256)\n    publish:\n      package: mf-main\n      version: ${MF_SHA}\n      files: [dist/mf, dist/mf.sha256]\n      sign: [dist/mf]\n";
+    let wait_pkg = |version: &str, signed: bool| {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let o = mf(&s, &owner, &["-R", "microforge", "package", "show", "mf-main", version, "--json"]);
+            if o.status.success() {
+                let v = json(&o);
+                let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+                if files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "mf-main {version} never published (signed={signed})");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    let merge_wf = |branch: &str, wf: &str, first: bool| -> String {
+        if first {
+            ok(&git(&work, &["checkout", "-q", "-b", branch]));
+        } else {
+            ok(&git(&work, &["fetch", "-q", "origin"]));
+            ok(&git(&work, &["checkout", "-q", "-B", branch, "origin/main"]));
+        }
+        std::fs::write(work.join(".mf/workflows/build.yml"), wf).unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", branch]));
+        ok(&git(&work, &["push", "-q", "origin", branch]));
+        let head = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+        ok(&mf(&s, &owner, &["-R", "microforge", "ci", "wait", branch, "--timeout", "180"]));
+        ok(&mf(&s, &owner, &["-R", "microforge", "merge", branch]));
+        head
+    };
+    let build_sh = |sha: &str| Command::new("sh").arg(work.join("deploy/wicket/build.sh")).arg(sha).env("MF_URL", &s.url).env("MF_TOKEN", &owner).env("PATH", "/usr/bin:/bin").output().unwrap();
+    // 1. Old workflow (no sign): unsigned package deploys as before.
+    let sha1 = merge_wf("agent/mf-old", BODY, true);
+    wait_pkg(&sha1, false);
+    let said = ok(&build_sh(&sha1));
+    assert!(said.contains("fetched program/mf"), "{said}");
+    assert_eq!(std::fs::read(work.join("deploy/wicket/program/mf")).unwrap(), b"#!/bin/sh\necho mf build\n");
+    // 2. Commit declares sign, but main before the merge was unsigned: its package is unsigned
+    //    and build.sh uses that pre-merge workflow, so mf-smm's own merge still deploys.
+    let sha2 = merge_wf("agent/mf-new", SIGN, false);
+    wait_pkg(&sha2, false);
+    let said = ok(&build_sh(&sha2));
+    assert!(said.contains("fetched program/mf"), "{said}");
+    assert_eq!(std::fs::read(work.join("deploy/wicket/program/mf")).unwrap(), b"#!/bin/sh\necho mf build\n");
+    // 3. Now main's workflow signs: the next merge publishes a signed package build.sh accepts.
+    let sha3 = merge_wf("agent/mf-live", &format!("# live\n{SIGN}"), false);
+    wait_pkg(&sha3, true);
+    let said = ok(&build_sh(&sha3));
+    assert!(said.contains("fetched program/mf"), "{said}");
+    assert_eq!(std::fs::read(work.join("deploy/wicket/program/mf")).unwrap(), b"#!/bin/sh\necho mf build\n");
+    // 4. Once the pre-merge workflow declares sign, a package whose mf.sig doesn't verify is
+    //    refused instead of deployed.
+    let sig_path = root.join("packages/microforge/mf-main").join(&sha3).join("mf.sig");
+    let sig_len = std::fs::metadata(&sig_path).unwrap().len() as usize;
+    std::fs::write(&sig_path, vec![b'x'; sig_len]).unwrap();
+    refused_says(&build_sh(&sha3), "not signed by the pinned release key");
+}
+
+#[test]
+fn a_rerun_of_main_deploys_against_the_signed_package_an_earlier_run_published() {
+    use base64::Engine;
+    // mf-smm review round 2: main run 1 publishes a signed mf-main and its deploy fails (e.g. the
+    // room probe); rerun the same sha with `mf ci run main`, keeping the passed build job. The
+    // dependent deploy must run again against the already-published package, not be skipped
+    // waiting for a release that cannot happen because the publisher is kept from the earlier run.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    let key = root.join("release.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let pubkey = ok(&Command::new(MF).args(["release", "pubkey", "--key"]).arg(&key).output().unwrap());
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display()));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    let _raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(pubkey.lines().find_map(|l| l.strip_prefix("public key ")).unwrap_or("").trim()).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "microforge"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/microforge.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  quick:\n    steps:\n      - run: 'true'\n").unwrap();
+    let fail = tmp.path().join("fail-deploy");
+    let fetched = tmp.path().join("fetched-mf");
+    std::fs::write(&fail, "1").unwrap();
+    let wf = format!(
+        "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho published mf\\n' > dist/mf\n    publish:\n      package: mf-main\n      version: ${{MF_SHA}}\n      files: [dist/mf]\n      sign: [dist/mf]\n  deploy:\n    needs: build\n    steps:\n      - run: |\n          if [ -f \"{}\" ]; then echo first deploy fails; exit 1; fi\n          /usr/bin/curl -fsS {}/api/cli/mf -o \"{}\"\n",
+        fail.display(),
+        s.url,
+        fetched.display()
+    );
+    std::fs::write(work.join(".mf/workflows/build.yml"), wf).unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-rerun-deploy"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "signed build and deploy"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-rerun-deploy"]));
+    let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&mf(&s, &owner, &["-R", "microforge", "ci", "wait", "agent/mf-rerun-deploy", "--timeout", "180"]));
+    ok(&mf(&s, &owner, &["-R", "microforge", "merge", "agent/mf-rerun-deploy"]));
+    let note = |sha: &str| json(&mf(&s, &owner, &["-R", "microforge", "commit", sha, "--json"]));
+    let job = |n: &serde_json::Value, id: &str| -> Option<serde_json::Value> {
+        n["ci"]["jobs"].as_array().and_then(|js| js.iter().find(|j| j["job"] == id).cloned())
+    };
+    let first = {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let n = note(&sha);
+            if n["ci"]["status"] == "fail"
+                && job(&n, "build/build").is_some_and(|j| j["status"] == "pass")
+                && job(&n, "build/deploy").is_some_and(|j| j["status"] == "fail")
+            {
+                break n;
+            }
+            assert!(Instant::now() < deadline, "main run 1 never failed at deploy: {n}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let first_run = first["ci"]["run"].as_u64().unwrap();
+    assert!(!fetched.exists(), "the failing deploy stopped before fetching");
+    let pkg = mf(&s, &owner, &["-R", "microforge", "package", "show", "mf-main", &sha, "--json"]);
+    assert!(pkg.status.success() && String::from_utf8_lossy(&pkg.stdout).contains("mf.sig"), "the signed package was published: {}", String::from_utf8_lossy(&pkg.stdout) + String::from_utf8_lossy(&pkg.stderr));
+    std::fs::remove_file(&fail).unwrap();
+    ok(&mf(&s, &owner, &["-R", "microforge", "ci", "run", "main"]));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let n = note(&sha);
+        let run = n["ci"]["run"].as_u64();
+        if run.is_some_and(|r| r > first_run) {
+            if n["ci"]["status"] == "fail" {
+                panic!("the rerun failed: {n}");
+            }
+            if n["ci"]["status"] == "pass" {
+                let deploy = job(&n, "build/deploy").unwrap_or(serde_json::Value::Null);
+                assert_eq!(deploy["status"], "pass", "the kept build's deploy reran and passed: {n}");
+                assert_eq!(std::fs::read(&fetched).unwrap_or_default(), b"#!/bin/sh\necho published mf\n", "deploy fetched the signed published package");
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "the main rerun never ran its deploy against the published package: {n}");
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

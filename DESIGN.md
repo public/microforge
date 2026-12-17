@@ -120,9 +120,9 @@ is still process-local, and why it's safe while there is one process:
 | `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |
 | `ci_spawn.rs` `ENDED` | ends of child boxes this process started | per process by design | per worker |
 | `http.rs` `RT` | the HTTP runtime | per process by design | none needed |
-| `server.rs` `SUM` | the sha256 of this process's own binary, for `/api/cli/mf.sha256` | per process by design: each serves its own binary | none needed |
 | `client.rs` `PROXIED`, `DIRECT` | the CLI's HTTP agents | the client, not the server | none needed |
 | `oidc.rs` `CACHE` | each trusted OIDC issuer's JWKS (and its jwks_uri), with when it was fetched and last tried, so a request's JWT is checked without a fetch and a refresh is at most one per `jwks_min_refresh_s` (mf-9o4) | each process fetches its own; keys are a cache of the issuer's published ones, not a decision | none needed |
+| `server.rs` `CLI_CACHE` | the verified signed mf-main CLI choice (root, release key, environment, newest version id, chosen version id/file sizes/sha256 from its immutable package record) and the fallback server binary's sha256, so no-token `/api/cli/mf*` requests neither read/verify the binary each time nor walk all older versions (mf-smm) | one server verifies its own package store and its own binary; a cache of verified files, not a decision | none needed: each process verifies its own |
 | `s3.rs` `CLIENTS` | this process's S3 client per distinct `[lfs.s3]` / `[backup.s3]` config, so its connection pool and its idle connections are reused across requests (mf-1l2.11) | each process builds its own; a client is a cache of connections, not a decision, so two processes' clients are interchangeable | none needed: each process keeps its own |
 | `forge.rs` `Forge::write` | read-check-write sequences on refs | one server writes; main moves by compare-and-swap | compare-and-swap everywhere (notes already are, mf-chb.2) |
 

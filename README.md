@@ -388,8 +388,43 @@ git config --global credential.https://home1.local:20000.helper \
   files are released, never its build, so a job that reads data produced by a `needs` job must
   not rely on that ordering on main. Its files wait until every gating job
   (not `continue-on-error`) passes before publishing (mf-1l4); when a gate fails, the held
-  files are dropped. An unsigned publish that another planned job needs waits for its `needs`
-  as usual and publishes as soon as it passes, so that job can fetch it.
+  files are dropped. A job that needs a signed publish's package (such as mf's deploy needing
+  the signed mf-main) waits for the release instead of starting as soon as its `needs` pass,
+  and isn't itself a gate holding that release — otherwise a dependent job would wait for a
+  package released only after it passed. An unsigned publish that another planned job needs
+  waits for its `needs` as usual and publishes as soon as it passes, so that job can fetch it.
+  `mf release verify <artifact> <artifact.sig> --pubkey
+  <pinned public key>` checks a signature against a pinned key (a PEM SubjectPublicKeyInfo or the
+  base64url line `mf release pubkey` prints) without the server, for an installer or deploy script.
+- **Signed mf CLI for a cloud session (mf-smm).** `deploy/cloud/setup.sh` is the setup script for
+  a Claude Code cloud environment, which can't send an mf token: it fetches `/api/cli/mf`,
+  `/api/cli/mf.sig` and `/api/cli/mf.sha256` with no token, verifies the Ed25519 signature against
+  the release key pinned in the script (the same PEM as `deploy/release-signing.pub`), checks the
+  claims name repo `microforge`, ref `refs/heads/main`, artifact `mf` and environment `mf-ci`, and
+  installs `mf` in `$HOME/.local/bin`. Once a signed build exists, the endpoint serves the
+  newest version of package `mf-main` in `microforge` whose `mf.sig` verifies with the server's
+  `[release]` key and names that repo, main and environment; an unsigned, tampered or skipped
+  version is not served, and `mf.sig` is 404 when none is published so the pinned setup script
+  refuses it. Until a signed build is published (and when no `[release]` key is configured),
+  `/api/cli/mf` and `/api/cli/mf.sha256` still serve the running server's own binary, streamed,
+  so existing cloud setups keep installing; the endpoint checks a version's signature once per
+  (root, key, environment, newest version id, chosen version id and its immutable record of file
+  sizes/sha256), checks at most the newest 8 versions on a miss, and streams the chosen file from
+  the package store rather than reading it per request. `.mf/workflows/build.yml` signs `dist/mf` with `sign: [dist/mf]`.
+  `deploy/wicket/build.sh` requires the pinned-key signature when the workflow that built the
+  version (main before the merge, `refs/mf/base/<sha>`, else the commit's own build.yml)
+  declares `sign` for mf, so older commits deploy with their sha256 as before and mf-smm's own
+  merge, built by main's pre-merge unsigned workflow, still deploys; the next merge is built and
+  signed by the new workflow and requires its signature. The pinned key is read from the commit
+  being verified (`git show $sha:deploy/release-signing.pub`): that guards against an unsigned or
+  tampered package, not against a commit that itself swaps the pin, so pin changes need normal
+  review (rotations update the server's `[release]` key and the pin together). **Rotation:**
+  `mf release keygen` makes a new key; update the server's
+  `[release]` key (vault secret `mf-release-key` here) and replace the pinned public key in both
+  `deploy/release-signing.pub` and the `EOF_RELEASE_PUBKEY` heredoc of `deploy/cloud/setup.sh`
+  (they are two copies; keep them identical) before the server signs with the new key. Existing
+  copies of the setup script pin the old key and will refuse builds signed by the new one until
+  updated; an unsigned or differently signed build is always refused.
 - **Runner profiles (mf-chb.9): jobs that need a whole machine.** A profile with `runner = true`
   (and the `repos`, `workflows` and `refs` it serves) isn't run in mf's sandbox: its jobs wait in
   mf.db for an outside runner, `mf runner --profile <name> --ssh user@host` (or `--local`), which

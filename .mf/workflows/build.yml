@@ -21,6 +21,7 @@ jobs:
       package: mf-main
       version: ${MF_SHA}
       files: [dist/mf, dist/mf.sha256]
+      sign: [dist/mf]
 
   # mf's own deploy (mf-7b2.24): a job like any other, after the build that published mf-main
   # <commit>, run by `mf runner` on home1 (deploy-home1, main only). deploy.sh takes its turn in

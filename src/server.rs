@@ -172,12 +172,15 @@ fn handle(forge: &Forge, mut req: Request) {
         return;
     }
 
-    // The mf CLI, with no token (Alex, 2026-12-06): this server's own binary, so a Claude Code
-    // cloud session's setup script, which can't send a token, installs the mf it talks to, and
-    // checks it against mf.sha256. Only the binary: repos and packages still need a token. Under
-    // /api/, which the edge passes without a browser sign-in.
-    if *req.method() == Method::Get && (path == "/api/cli/mf" || path == "/api/cli/mf.sha256") {
-        let _ = req.respond(cli_download(path.ends_with(".sha256")).unwrap_or_else(error_resp));
+    // The latest signed mf CLI, with no token (mf-smm; Alex, 2026-12-06): the newest version of
+    // mf-main in the microforge repo whose mf.sig verifies with the server's release key, its
+    // signature and its sha256. Until one is published, /api/cli/mf and mf.sha256 fall back to
+    // the running server's own binary (streamed, sha cached) so existing cloud sessions keep
+    // installing; mf.sig stays 404 then, so the pinned setup script refuses unsigned input.
+    // Only these files: repos and packages still need a token. Under /api/, which the edge passes
+    // without a browser sign-in.
+    if *req.method() == Method::Get && matches!(path.as_str(), "/api/cli/mf" | "/api/cli/mf.sig" | "/api/cli/mf.sha256") {
+        let _ = req.respond(cli_download(forge, &path).unwrap_or_else(error_resp));
         return;
     }
 
@@ -402,26 +405,182 @@ fn handle(forge: &Forge, mut req: Request) {
     let _ = req.respond(resp);
 }
 
-/// This server's binary, or its sha256 in sha256sum's format (`<hex>  mf`).
-fn cli_download(sum: bool) -> std::result::Result<Resp, Error> {
-    static SUM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let exe = std::env::current_exe().map_err(|e| Error::Internal(anyhow::anyhow!("finding mf's own binary: {e}")))?;
-    if sum {
-        let hex = match SUM.get() {
-            Some(h) => h.clone(),
-            None => {
-                let mut f = std::fs::File::open(&exe)?;
-                let mut h = <sha2::Sha256 as sha2::Digest>::new();
-                std::io::copy(&mut f, &mut h)?;
-                let hex = hex::encode(sha2::Digest::finalize(h));
-                SUM.get_or_init(|| hex).clone()
-            }
-        };
-        return Ok(text_resp(200, format!("{hex}  mf\n")));
+/// How many newest `mf-main` versions a cache miss verifies before falling back: a run of bad
+/// newest versions must not make every request walk (and read) all older ones.
+const CLI_CANDIDATES: usize = 8;
+
+#[derive(Clone)]
+struct CliFile {
+    version: String,
+    version_id: u64,
+    mf_len: u64,
+    sig_len: u64,
+    sha256: String,
+}
+
+#[derive(Clone)]
+struct SignedCache {
+    root: std::path::PathBuf,
+    key: Vec<u8>,
+    environment: String,
+    newest_id: u64,
+    chosen: Option<CliFile>,
+}
+
+#[derive(Clone)]
+struct OwnCli {
+    path: std::path::PathBuf,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    sha256: String,
+}
+
+/// The verified signed CLI selection and the fallback server binary's digest (mf-smm).
+struct CliCache {
+    signed: Option<SignedCache>,
+    own: Option<OwnCli>,
+}
+
+static CLI_CACHE: std::sync::Mutex<CliCache> = std::sync::Mutex::new(CliCache { signed: None, own: None });
+
+fn file_meta(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+fn cli_file_valid(forge: &Forge, f: Option<&CliFile>) -> bool {
+    let Some(f) = f else { return true };
+    match forge.package_version("microforge", "mf-main", &f.version) {
+        Ok(v) if v.id == f.version_id => {
+            let has = |name: &str, len: u64| v.files.iter().any(|x| x.name == name && x.size == len);
+            let sha = v.files.iter().any(|x| x.name == "mf" && x.sha256 == f.sha256);
+            has("mf", f.mf_len) && has("mf.sig", f.sig_len) && sha
+        }
+        _ => false,
     }
-    let f = std::fs::File::open(&exe)?;
-    let size = f.metadata()?.len();
-    Ok(Response::new(200, vec![header("Content-Type", "application/octet-stream"), header("Content-Disposition", "attachment; filename=mf")], Box::new(f), Some(size)))
+}
+
+/// Returns the newest signed `mf-main` build chosen for `(root, key, environment, newest version
+/// id)`, re-verifying only when that key, the newest version id, or the chosen version's
+/// immutable record (id, files' sizes and sha256) changes. A miss checks at most the newest
+/// CLI_CANDIDATES versions and remembers the result (including "none") for the newest version id.
+fn signed_cli(forge: &Forge, raw: &[u8], environment: &str) -> std::result::Result<Option<CliFile>, Error> {
+    let versions = forge.package_versions("microforge", "mf-main").map_err(|e| Error::Internal(anyhow::anyhow!("listing mf-main: {e:?}")))?;
+    let newest_id = versions.first().map(|v| v.id).unwrap_or(0);
+    let mut cache = CLI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let matches = cache.signed.as_ref().is_some_and(|c| {
+        c.root == forge.root.dir && c.key == raw && c.environment == environment && c.newest_id == newest_id && cli_file_valid(forge, c.chosen.as_ref())
+    });
+    if matches {
+        return Ok(cache.signed.as_ref().unwrap().chosen.clone());
+    }
+    let mut chosen = None;
+    for v in versions.iter().take(CLI_CANDIDATES) {
+        let (mut mf, mf_len) = match forge.package_file("microforge", "mf-main", &v.version, "mf") {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        let (mut sig_reader, sig_len) = match forge.package_file("microforge", "mf-main", &v.version, "mf.sig") {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        let mut bytes = Vec::new();
+        let mut sig = String::new();
+        if std::io::Read::read_to_end(&mut mf, &mut bytes).is_err() || std::io::Read::read_to_string(&mut sig_reader, &mut sig).is_err() {
+            continue;
+        }
+        if bytes.len() as u64 != mf_len {
+            continue;
+        }
+        let claims = match crate::release::verify(raw, "mf", &bytes, &sig) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if claims["repo"].as_str() != Some("microforge")
+            || claims["ref"].as_str() != Some("refs/heads/main")
+            || claims["environment"].as_str() != Some(environment)
+            || claims["commit"].as_str() != Some(v.version.as_str())
+        {
+            continue;
+        }
+        let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+        if !v.files.iter().any(|x| x.name == "mf" && x.size == mf_len && x.sha256 == sha256) {
+            continue;
+        }
+        chosen = Some(CliFile {
+            version: v.version.clone(),
+            version_id: v.id,
+            mf_len,
+            sig_len,
+            sha256,
+        });
+        break;
+    }
+    cache.signed = Some(SignedCache { root: forge.root.dir.clone(), key: raw.to_vec(), environment: environment.to_string(), newest_id, chosen: chosen.clone() });
+    Ok(chosen)
+}
+
+fn own_cli() -> std::result::Result<OwnCli, Error> {
+    let path = std::env::current_exe().map_err(|e| Error::Internal(anyhow::anyhow!("finding mf's own binary: {e}")))?;
+    let (len, mtime) = file_meta(&path).ok_or_else(|| Error::Internal(anyhow::anyhow!("reading mf's own binary metadata")))?;
+    let mut cache = CLI_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(o) = cache.own.as_ref().filter(|o| o.path == path && o.len == len && o.mtime == mtime) {
+        return Ok(o.clone());
+    }
+    let mut f = std::fs::File::open(&path)?;
+    let mut h = <sha2::Sha256 as sha2::Digest>::new();
+    std::io::copy(&mut f, &mut h)?;
+    let own = OwnCli { path, len, mtime, sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::finalize(h)) };
+    cache.own = Some(own.clone());
+    Ok(own)
+}
+
+/// The latest signed build of package `mf-main` in repo `microforge`: `mf`, its `mf.sig`, or
+/// its sha256 in sha256sum's format. Only a version whose `mf.sig` verifies against the server's
+/// configured release key and names artifact `mf`, repo `microforge`, commit equal to the
+/// version, ref `refs/heads/main` and the configured release environment is served; an unsigned,
+/// tampered or other version is skipped. The verification is cached per (root, key, environment,
+/// newest version id, chosen version's immutable record) and the files are served by streaming
+/// from the package store. Until a signed build exists (or with no [release] key configured), `/api/cli/mf` and
+/// `/api/cli/mf.sha256` serve the server's own binary (streamed; its sha256 cached) so existing
+/// cloud setups keep working, while `/api/cli/mf.sig` is 404 so the pinned setup refuses it.
+fn cli_download(forge: &Forge, path: &str) -> std::result::Result<Resp, Error> {
+    use ring::signature::KeyPair;
+    let chosen = match crate::release::ReleaseConfig::load(&forge.root).map_err(Error::Internal)? {
+        Some(rc) => {
+            let key = crate::release::load_key(&rc.key_file).map_err(Error::Internal)?;
+            let raw = key.public_key().as_ref().to_vec();
+            signed_cli(forge, &raw, &rc.environment)?
+        }
+        None => None,
+    };
+    if let Some(f) = chosen {
+        return match path {
+            "/api/cli/mf" => {
+                let (body, len) = forge.package_file("microforge", "mf-main", &f.version, "mf")?;
+                Ok(Response::new(200, vec![header("Content-Type", "application/octet-stream"), header("Content-Disposition", "attachment; filename=mf")], body, Some(len)))
+            }
+            "/api/cli/mf.sig" => {
+                let (body, len) = forge.package_file("microforge", "mf-main", &f.version, "mf.sig")?;
+                Ok(Response::new(200, vec![header("Content-Type", "text/plain; charset=utf-8"), header("Content-Disposition", "attachment; filename=mf.sig")], body, Some(len)))
+            }
+            "/api/cli/mf.sha256" => Ok(text_resp(200, format!("{}  mf\n", f.sha256))),
+            _ => Err(Error::NotFound("not an mf CLI file".into())),
+        };
+    }
+    match path {
+        "/api/cli/mf.sig" => Err(Error::NotFound("no signed mf-main build is published yet".into())),
+        "/api/cli/mf" => {
+            let own = own_cli()?;
+            let file = std::fs::File::open(&own.path)?;
+            Ok(Response::new(200, vec![header("Content-Type", "application/octet-stream"), header("Content-Disposition", "attachment; filename=mf")], Box::new(file), Some(own.len)))
+        }
+        "/api/cli/mf.sha256" => {
+            let own = own_cli()?;
+            Ok(text_resp(200, format!("{}  mf\n", own.sha256)))
+        }
+        _ => Err(Error::NotFound("not an mf CLI file".into())),
+    }
 }
 
 fn html_resp(s: String) -> Resp {

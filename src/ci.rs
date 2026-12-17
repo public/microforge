@@ -1303,9 +1303,51 @@ fn has_dependent(plan: &[PlannedJob], id: &str) -> bool {
     !seen.is_empty()
 }
 
+/// Whether any job in `plan` depends on `job`'s package (directly or through a chain of needs).
+fn depends_on(plan: &[PlannedJob], job: &str, ancestor: &str) -> bool {
+    let mut seen = vec![];
+    let mut todo = vec![job.to_string()];
+    while let Some(cur) = todo.pop() {
+        let Some(j) = plan.iter().find(|j| j.id == cur) else { continue };
+        for n in &j.needs {
+            if n == ancestor {
+                return true;
+            }
+            if !seen.contains(n) {
+                seen.push(n.clone());
+                todo.push(n.clone());
+            }
+        }
+    }
+    false
+}
+
 /// Whether a publishing job's files wait for the run's gating jobs: always when signed (mf-3mx),
 /// and when unsigned unless another planned job needs its package as soon as it passes (mf-1l4,
 /// as mf's own deploy needs mf-main from the run that builds it).
+/// Whether the signed publishers a consumer needs are already usable without waiting for this
+/// run's release: each is kept from an earlier run (status pass, `run` naming another run), or
+/// its package version is already in the store, or it passed in this run with nothing held to
+/// release (it published nothing, e.g. no [release] key). A publisher still queued/running, or
+/// whose files are held for release in this run, is not ready.
+fn signed_publish_ready(forge: &Forge, repo: &str, sha: &str, run: u64, n: &CiNote, plan: &[PlannedJob], publishers: &[usize]) -> bool {
+    publishers.iter().all(|&pi| {
+        let j = &plan[pi];
+        let Some(p) = &j.publish else { return true };
+        let Some(st) = n.jobs.iter().find(|r| r.job == j.id) else { return false };
+        if st.status == "pass" && st.run.is_some_and(|r| r != run) {
+            return true;
+        }
+        if forge.package_version(repo, &p.package, &p.version_for(sha)).is_ok() {
+            return true;
+        }
+        if held_dir(forge, repo, sha).join(j.id.replace('/', "__")).exists() {
+            return false;
+        }
+        st.status == "pass"
+    })
+}
+
 fn hold_publish(plan: &[PlannedJob], job: &PlannedJob) -> bool {
     job.publish.as_ref().is_some_and(|p| !p.sign.is_empty() || !has_dependent(plan, &job.id))
 }
@@ -1612,6 +1654,15 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     // is held: one another planned job needs waits for its needs, so it can't publish early
     // past its gate (mf-1l4 review).
     let builds_alongside: Vec<bool> = plan.iter().map(|j| may_publish && hold_publish(&plan, j)).collect();
+    // A job that needs a signed publish's package is its consumer (e.g. mf's deploy needs the
+    // signed mf-main the build job publishes). It waits for the signed publish to be released,
+    // and it cannot itself hold that release: holding it until the consumer passes would make
+    // the consumer wait for itself (A needs B, B is released only after A passes). The signed
+    // publish still waits for every other gating job (the tests, the build itself).
+    let signed_publisher_indices: Vec<usize> = plan.iter().enumerate().filter(|(_, j)| j.publish.as_ref().is_some_and(|p| !p.sign.is_empty())).map(|(i, _)| i).collect();
+    let consumer_publishers: Vec<Vec<usize>> = plan.iter().map(|j| signed_publisher_indices.iter().copied().filter(|&pi| depends_on(&plan, &j.id, &plan[pi].id)).collect()).collect();
+    let consumes_signed_publish: Vec<bool> = consumer_publishers.iter().map(|ps| !ps.is_empty()).collect();
+    let signed_consumers: Vec<String> = plan.iter().zip(&consumes_signed_publish).filter(|(_, c)| **c).map(|(j, _)| j.id.clone()).collect();
     // Each job runs once everything it needs has passed, in a thread of its
     // own, holding one of the server's job permits; one whose needs failed is
     // skipped. Jobs that passed before (kept) are already done.
@@ -1669,6 +1720,13 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     }
                     if !states.iter().all(|(_, st)| st.as_deref() == Some("pass")) {
                         continue; // waits on a need still queued or running
+                    }
+                    if may_publish
+                        && consumes_signed_publish[i]
+                        && !released
+                        && !signed_publish_ready(forge, &job.repo, &job.sha, run, &n, &plan, &consumer_publishers[i])
+                    {
+                        continue; // waits for the signed package it needs to be released
                     }
                     started[i] = true;
                     running += 1;
@@ -1839,7 +1897,11 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
             running -= 1;
             if !released && held_dir(forge, &job.repo, &job.sha).exists() {
                 let n = note_m.lock().unwrap().clone();
-                if n.jobs.iter().filter(|j| !not_gating.contains(&j.job)).all(|j| j.status == "pass") {
+                if n.jobs
+                    .iter()
+                    .filter(|j| !not_gating.contains(&j.job) && !(may_publish && signed_consumers.contains(&j.job)))
+                    .all(|j| j.status == "pass")
+                {
                     let mut gates = n;
                     gates.status = "pass".into();
                     release_held(forge, &job.repo, &repo, &gates);
@@ -5642,6 +5704,21 @@ right: 2</failure></testcase>
         let mut signed = b.clone();
         signed.publish = Some(publish(&["a"]));
         assert!(hold_publish(&[gate, signed.clone()], &signed), "a signed publish always waits");
+    }
+
+    #[test]
+    fn a_job_depends_on_a_signed_publisher_through_its_needs() {
+        let mut signed = job("site/build");
+        signed.publish = Some(workflow::Publish { package: "mf-main".into(), version: "${MF_SHA}".into(), files: vec!["a".into()], sign: vec!["a".into()] });
+        let mut deploy = job("site/deploy");
+        deploy.needs = vec!["site/build".into()];
+        let mut wrap = job("site/wrap");
+        wrap.needs = vec!["site/deploy".into()];
+        let gate = job("site/gate");
+        assert!(depends_on(&[signed.clone(), deploy.clone(), gate.clone()], &deploy.id, &signed.id));
+        assert!(depends_on(&[signed.clone(), deploy, wrap, gate.clone()], "site/wrap", &signed.id), "through a chain of needs");
+        assert!(!depends_on(&[signed.clone(), gate.clone()], &gate.id, &signed.id), "an independent gate does not depend on the publish");
+        assert!(!depends_on(&[signed, gate], "site/gate", "site/missing"), "a missing ancestor is no dependency");
     }
 
     #[test]
