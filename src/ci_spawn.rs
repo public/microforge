@@ -1177,6 +1177,45 @@ pub struct Child<'a> {
     /// The memory its node reserves for it (mf-a0a): its job's recent mean; `memory` stays its
     /// hard limit. None: it reserves its limit.
     pub memory_reserve: Option<u64>,
+    /// The directories its node keeps warm for it (mf-9yp, wicket's `zone.warm`); none: it builds cold.
+    pub warm: &'a [Warm],
+}
+
+/// One of a job box's warm directories (wicket wk-mb5un): a cache its box may fill and a later box
+/// of the same key starts from. `publish`: this run's copy becomes the key's next base when its
+/// box ends; set only for main's runs, whose output is trusted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Warm {
+    pub path: String,
+    pub key: String,
+    pub publish: bool,
+}
+
+/// Where a job box's cargo build directory is mounted.
+pub const WARM_TARGET: &str = "/workspace/target";
+
+/// A warm directory's key (mf-9yp): its repo, job, path, image and toolchain, so a kept build is
+/// only ever started from by a box that would have built the same thing. Not the lockfile: cargo reuses what
+/// a dependency bump leaves unchanged, and a hash here would make every bump a cold build.
+pub fn warm_key(repo: &str, job: &str, path: &str, image: Option<&str>, toolchain: Option<&str>) -> String {
+    format!("mf-ci/v1/{repo}/{job}/{path}/{}/{}", image.unwrap_or("default-image"), toolchain.unwrap_or("default-toolchain"))
+}
+
+/// The job box's warm directories (mf-9yp): its cargo build directory, published only by a run on
+/// main: `git_ref` is exactly `refs/heads/main`. A branch, a merge queue candidate
+/// (`refs/mf/queue/..`) and a lookalike (`refs/heads/main2`) read the base and write nothing.
+///
+/// Wicket saves a publishing box's layer when the box ends, whatever its exit status (nodesrv's
+/// teardown calls warmdir::box_ended unconditionally), so a main run that fails or is killed
+/// mid-build still becomes the next base. That is safe for a cargo target directory: cargo writes a
+/// unit's fingerprint only once the unit is built, and rebuilds what lacks a valid one.
+pub fn warm_dirs(repo: &str, job: &str, image: Option<&str>, toolchain: Option<&str>, git_ref: &str) -> Vec<Warm> {
+    vec![Warm { path: WARM_TARGET.into(), key: warm_key(repo, job, WARM_TARGET, image, toolchain), publish: git_ref == crate::base::MAIN }]
+}
+
+/// The `warm` list of a spawn's zone.
+fn warm_json(warm: &[Warm]) -> Value {
+    warm.iter().map(|w| json!({ "path": w.path, "key": w.key, "publish": w.publish })).collect()
 }
 
 /// A child box's limits: its memory and cpus as the hard caps, and what its node reserves for it
@@ -1512,7 +1551,7 @@ pub fn canary(r: &SpawnRunner, feed: &Feed, node: &str, image: Option<&str>, mem
     std::fs::write(dir.path().join("run.sh"), "# A canary box (mf-30k): it proves the node runs a job.\ntrue\n")?;
     let only = [node.to_string()];
     let avoid = avoid_or_empty(root, Some(node));
-    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, prefer: &[], only: &only }, git: None, memory_reserve: None };
+    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, prefer: &[], only: &only }, git: None, memory_reserve: None, warm: &[] };
     let end = run_bounded(r, feed, &child, dir.path(), &dir.path().join("log"), CANARY_TIMEOUT, None, None, CANARY_ROOM_WAIT)?;
     let pass = end.ended == Ended::Exited(0) && end.node.as_deref() == Some(node);
     if pass {
@@ -1733,6 +1772,9 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
     // the thread that started it, so it ends with its parent and the run is queued again.
     if child.job_box {
         args["survive_parent"] = json!({ "grace": "1h" });
+    }
+    if !child.warm.is_empty() {
+        args["zone"]["warm"] = warm_json(child.warm);
     }
     if !child.reach.is_empty() {
         args["zone"]["reach"] = child.reach.iter().map(|h| json!({ "host": h, "methods": ["GET", "HEAD"] })).collect();

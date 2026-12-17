@@ -497,6 +497,16 @@ git config --global credential.https://home1.local:20000.helper \
   has room; `only = [...]` allows those nodes and no others (wicket refuses the spawn when none of
   them fits). Both go with every job box and its retry, beside the nodes mf avoids. For a heavy
   job on the fast machine: mf's own tests take about 4 minutes on home1 and 25 on ovh.
+- **A warm cargo target directory (sandbox = "spawn", mf-9yp):** `warm_target = true` on a profile
+  asks wicket's warm directories (wk-mb5un) for `/workspace/target` in each of its job boxes and
+  sets `CARGO_TARGET_DIR` to it. The key is repo, job, path, image and toolchain (the profile's
+  `RUSTUP_TOOLCHAIN`), not the lockfile: cargo reuses what hasn't changed. Only a run on main of a
+  commit on main publishes; a branch or merge-queue run starts from main's base and its writes are
+  discarded. Wicket saves a publishing box's directory whatever its exit status, so a main run that
+  dies mid-build still becomes the base; cargo rebuilds any unit without a complete fingerprint. A
+  fetch box keeps nothing warm. mf's own zone must declare the same path and key (wicket refuses
+  a warm entry its parent doesn't declare): turn it on only once it does. A fresh checkout's new
+  mtimes make cargo rebuild the workspace's own crates, not the registry's.
 - **On main, only the newest commit's runner jobs run (mf-chb.9).** When a main commit queues a
   runner job, the same job still waiting for a runner for an older main commit of that repo is
   skipped ("superseded by a newer main commit"): the newer commit holds everything before it. The

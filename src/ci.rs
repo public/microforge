@@ -173,6 +173,9 @@ struct ProfileConfig {
     repos: Option<Vec<String>>,
     workflows: Option<Vec<String>>,
     refs: Option<Vec<String>>,
+    /// Its job boxes keep a warm cargo build directory on their node (mf-9yp, wicket's warm
+    /// directories), for sandbox = "spawn": a job starts from the last build main published.
+    warm_target: Option<bool>,
     /// On main, this profile's jobs go to this runner profile instead, whose machine keeps a warm
     /// build cache (mf-7b2.5); everywhere else they run here, cold.
     warm: Option<String>,
@@ -235,6 +238,8 @@ pub struct Profile {
     pub runner: Option<RunnerScope>,
     /// On main, run by this runner profile instead: a warm cache for trusted runs (mf-7b2.5).
     pub warm: Option<String>,
+    /// Whether its job boxes keep a warm cargo build directory (mf-9yp).
+    pub warm_target: bool,
     /// Where its job boxes go (sandbox = "spawn"): the nodes tried first, and the only ones allowed.
     pub prefer: Vec<String>,
     pub only: Vec<String>,
@@ -385,6 +390,7 @@ impl Settings {
             fetch: false,
             runner: None,
             warm: None,
+            warm_target: false,
             prefer: vec![],
             only: vec![],
         };
@@ -402,6 +408,12 @@ impl Settings {
             }
             let pc_env = pc.env.clone();
             p.warm = pc.warm.clone();
+            if pc.warm_target == Some(true) {
+                if !matches!(&sandbox, Sandbox::Spawn(_)) {
+                    bail!("mf.toml: [ci.profile.{name}] warm_target keeps a wicket warm directory: it needs sandbox = \"spawn\"");
+                }
+                p.warm_target = true;
+            }
             if !pc.prefer.is_empty() || !pc.only.is_empty() {
                 if !matches!(&sandbox, Sandbox::Spawn(_)) {
                     bail!("mf.toml: [ci.profile.{name}] prefer and only name wicket nodes: they need sandbox = \"spawn\"");
@@ -2923,7 +2935,7 @@ fn run_fetch_box(
         let script = std::fs::read_to_string(&run_sh)?;
         std::fs::write(&run_sh, git_lines_first(&script, &lines))?;
     }
-    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default(), git: git.as_ref(), memory_reserve: None };
+    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default(), git: git.as_ref(), memory_reserve: None, warm: &[] };
     // A box that failed for the network's sake, not the checkout's, runs again once elsewhere
     // (mf-30k): what is in the log says which, and whether its crates came back at all.
     let infra = |e: &ci_spawn::Ended, out: &str| ci_spawn::fetch_infrastructure(e, out, dest.is_file());
@@ -3448,6 +3460,11 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         GIT_READS.with(|g| *g.borrow_mut() = git_reads.clone());
         let mut prelude = box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays);
         prelude = git_lines_first(&prelude, &r.git.box_lines(git_reads.as_ref()));
+        // A warm cargo build directory (mf-9yp): wicket mounts the key's last published build at
+        // this path, so cargo rebuilds only what changed since.
+        if profile.warm_target {
+            prelude = git_lines_first(&prelude, &format!("export CARGO_TARGET_DIR={}\n", ci_spawn::WARM_TARGET));
+        }
         if let Some(p) = publish {
             prelude = with_publish_upload(&prelude, "\"$MF_BOX\"", &p.files);
         }
@@ -3475,7 +3492,13 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 None
             }
         };
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref(), memory_reserve };
+        // Only a run on main publishes a new base (never a branch's: its build scripts are untrusted).
+        let mut warm = if profile.warm_target { ci_spawn::warm_dirs(ctx.repo_name, &job.id, profile.boxed.image.as_deref(), env.get("RUSTUP_TOOLCHAIN").map(String::as_str), ctx.git_ref) } else { vec![] };
+        // And of a commit that is on main (mf-22u), as a publishing job's files are.
+        for w in &mut warm {
+            w.publish &= ctx.may_publish;
+        }
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref(), memory_reserve, warm: &warm };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
@@ -4188,7 +4211,7 @@ right: 2</failure></testcase>
         let (gw, asks) = box_gateway(&feed, t.path().join("boxes"), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default() };
         feed.offer_to_children(&r.gateway).unwrap();
-        let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, prefer: vec![], only: vec![] };
+        let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, warm_target: false, prefer: vec![], only: vec![] };
         let out = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", 7, &log, root.path()).unwrap();
         assert!(matches!(out, Some(Outcome::BoxFailed(-1))), "a second fetch box that ends too ends the job");
         let text = std::fs::read_to_string(&log).unwrap();
@@ -4242,7 +4265,7 @@ right: 2</failure></testcase>
         ci_spawn::crash_next_spawn(&sha);
         let h = std::thread::spawn(move || {
             let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default() };
-            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None, memory_reserve: None };
+            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None, memory_reserve: None, warm: &[] };
             ci_spawn::with_box_job(&root, "r", "refs/heads/agent/mf-vgm", &sha, run, "ci/test", || {
                 let _ = ci_spawn::run(&r, feed, &c, &boxdir, &log, Duration::from_secs(60), None, None);
             });
@@ -4729,9 +4752,52 @@ right: 2</failure></testcase>
         assert_eq!(a.last().map(|x| x.3.clone()), Some(Some("1024m".to_string())), "three means of 800: 1000 up to 1024: {a:?}");
     }
 
+    #[test]
+    fn warm_target_needs_spawn_and_defaults_off() {
+        let ok = parse("sandbox = \"spawn\"\n[profile.rust]\nwarm_target = true\n[profile.cold]\nwarm_target = false\n[profile.plain]\n").unwrap();
+        assert!(ok.profiles["rust"].warm_target);
+        assert!(!ok.profiles["cold"].warm_target && !ok.profiles["plain"].warm_target);
+        let e = parse("[profile.rust]\nwarm_target = true\n").unwrap_err().to_string();
+        assert!(e.contains("warm_target keeps a wicket warm directory: it needs sandbox = \"spawn\""), "{e}");
+        assert!(parse("[profile.rust]\nwarm_target = false\n").is_ok(), "false asks for nothing, so any sandbox");
+    }
+
+    #[test]
+    fn a_warm_target_profile_spawns_with_zone_warm_and_cargo_target_dir_and_another_does_not() {
+        // mf-9yp review: at execute's level. A branch's run reads the base and publishes nothing.
+        drop(crate::ci_spawn::test_permit());
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let boxes = f.d.path().join("boxes");
+        let (gw, asks) = crate::ci_spawn::box_gateway(feed, boxes.clone(), [plan(), plan()]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\nRUSTUP_TOOLCHAIN = \"1.90\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n[ci.profile.warm]\nwarm_target = true\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  a:\n    runs-on: warm\n    steps:\n      - run: 'true'\n  b:\n    runs-on: default\n    needs: a\n    steps:\n      - run: 'true'\n";
+        let sha = f.commit_file("agent/mf-9yp-warm", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-9yp-warm".into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        let a = asks.lock().unwrap().clone();
+        assert_eq!(a.len(), 2, "{a:?}");
+        let warm = a[0].4.as_array().unwrap_or_else(|| panic!("the warm profile's box asks for a warm directory: {a:?}"));
+        assert_eq!((warm.len(), warm[0]["path"].as_str(), warm[0]["publish"].as_bool()), (1, Some("/workspace/target"), Some(false)));
+        let key = warm[0]["key"].as_str().unwrap();
+        assert!(key.starts_with("mf-ci/v1/r/") && key.ends_with("//workspace/target/default-image/1.90"), "{key}");
+        assert!(a[1].4.is_null(), "a profile without warm_target asks for none: {:?}", a[1].4);
+        let run_sh = |i: usize| std::fs::read_to_string(boxes.join(format!("box{i}/run.sh"))).unwrap();
+        assert!(run_sh(0).contains("export CARGO_TARGET_DIR=/workspace/target"), "{}", run_sh(0));
+        assert!(!run_sh(1).contains("CARGO_TARGET_DIR"), "{}", run_sh(1));
+    }
+
     /// A profile with `fetch = true`, as `[ci]` and `[ci.profile.*]` give one.
     fn fetch_profile() -> Profile {
-        Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, prefer: vec![], only: vec![] }
+        Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, warm_target: false, prefer: vec![], only: vec![] }
     }
 
     /// Stand-ins for what a fetch box's npm does: puts one package in its cache, or fails as it
