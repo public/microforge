@@ -186,7 +186,7 @@ fn word_char(b: u8) -> bool {
 /// bounded by non-word characters and no trailing `-` (so a branch like `agent/mf-55v-split`
 /// isn't read as `mf-55v`). Words that look like ids (`utf-8`, `non-zero`) are returned too;
 /// the caller checks each against the repo's Beads, where they aren't issues.
-fn named_issues(text: &str) -> Vec<String> {
+pub(crate) fn named_issues(text: &str) -> Vec<String> {
     let b = text.as_bytes();
     let mut out = vec![];
     let mut i = 0;

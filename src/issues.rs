@@ -212,14 +212,53 @@ fn post(root: &Root, repo: &str, issue: &str, text: String) {
 
 /// A merge to main (mf-tj0.7): on its branch's issue, what merged, at which commit and by whom,
 /// and which other branches now lag main (those that conflict named).
-pub fn merged(root: &Root, repo_name: &str, full_ref: &str, sha: &str, by: &str) {
-    let Some(issue) = crate::base::issue_of(full_ref) else { return };
-    let (repo_name, full_ref, sha, by) = (repo_name.to_string(), full_ref.to_string(), sha.to_string(), by.to_string());
-    later(root, move |root| merged_now(root, &repo_name, &full_ref, &sha, &by, &issue));
+pub fn merged(root: &Root, repo_name: &str, full_ref: &str, sha: &str, by: &str, previous_main: Option<&str>) {
+    let (repo_name, full_ref, sha, by, previous_main) = (repo_name.to_string(), full_ref.to_string(), sha.to_string(), by.to_string(), previous_main.map(str::to_string));
+    later(root, move |root| merged_now(root, &repo_name, &full_ref, &sha, &by, previous_main.as_deref()));
 }
 
-fn merged_now(root: &Root, repo_name: &str, full_ref: &str, sha: &str, by: &str, issue: &str) {
+/// The Beads issue a merge closes: the one its branch name names, else the first one its new
+/// commits name (the same `<prefix>-<hash>` rule as the orphans report). None if neither names one.
+pub(crate) fn merge_issue(root: &Root, repo_name: &str, full_ref: &str, sha: &str, previous_main: Option<&str>) -> Option<String> {
+    if let Some(id) = crate::base::issue_of(full_ref) {
+        return Some(id);
+    }
+    let repo = crate::base::repo(root, repo_name).ok()?;
+    let range = match previous_main {
+        Some(m) => format!("{m}..{sha}"),
+        None => format!("{sha}^!"),
+    };
+    let out = std::process::Command::new("git").arg("--git-dir").arg(&repo).args(["log", "--reverse", "--format=%B", &range]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    crate::orphans::named_issues(&text).into_iter().next()
+}
+
+/// Whether `id` has any child issue in Beads that is not closed.
+fn has_open_children(root: &Root, repo: &str, id: &str) -> Result<bool> {
+    let v = bd(root, repo, "GET", &format!("/v0/beads/issues?parent={id}"), None)?;
+    Ok(v["items"].as_array().into_iter().flatten().any(|i| i["status"].as_str().unwrap_or("open") != "closed"))
+}
+
+/// Close `id` for a merge, unless it is an epic, already closed, or has open children. True if closed.
+fn close_merged_issue(root: &Root, repo: &str, id: &str, reason: &str) -> Result<bool> {
+    let Some(v) = try_issue(root, repo, id)? else { return Ok(false) };
+    let Some(status) = v["status"].as_str() else { bail!("{id}: issue has no status") };
+    if status == "closed" || v["issue_type"].as_str() == Some("epic") {
+        return Ok(false);
+    }
+    if has_open_children(root, repo, id)? {
+        return Ok(false);
+    }
+    bd(root, repo, "POST", &format!("/v0/beads/issues/{id}:close"), Some(serde_json::json!({ "actor": AUTHOR, "reason": reason })))?;
+    Ok(true)
+}
+
+fn merged_now(root: &Root, repo_name: &str, full_ref: &str, sha: &str, by: &str, previous_main: Option<&str>) {
     let Ok(repo) = crate::base::repo(root, repo_name) else { return };
+    let Some(issue) = merge_issue(root, repo_name, full_ref, sha, previous_main) else { return };
     let branch = full_ref.trim_start_matches("refs/heads/");
     let mut text = format!("Merged `{branch}` into main at `{}` (by {by}).", &sha[..12.min(sha.len())]);
     if let Ok(others) = crate::git::branches_not_merged(&repo, sha) {
@@ -238,7 +277,17 @@ fn merged_now(root: &Root, repo_name: &str, full_ref: &str, sha: &str, by: &str,
             }
         }
     }
-    post(root, repo_name, issue, text);
+    post(root, repo_name, &issue, text);
+    close_after_merge(root, repo_name, full_ref, sha, previous_main);
+}
+
+fn close_after_merge(root: &Root, repo_name: &str, full_ref: &str, sha: &str, previous_main: Option<&str>) {
+    let Some(id) = merge_issue(root, repo_name, full_ref, sha, previous_main) else { return };
+    let reason = format!("Merged to main at {sha}.");
+    match close_merged_issue(root, repo_name, &id, &reason) {
+        Ok(_) => {}
+        Err(e) => eprintln!("mf: closing {repo_name}'s {id} after {full_ref} merged: {e:#}"),
+    }
 }
 
 /// A branch's CI state as mf-pvx.6 compares it: `pass`, or the failing jobs.

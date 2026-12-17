@@ -2918,7 +2918,9 @@ fn fake_bd_serve() -> (String, Received) {
             if r.read_line(&mut first).is_err() {
                 continue;
             }
-            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut bits = first.split_whitespace();
+            let method = bits.next().unwrap_or("").to_string();
+            let path = bits.next().unwrap_or("").to_string();
             let mut len = 0;
             loop {
                 let mut h = String::new();
@@ -2931,11 +2933,144 @@ fn fake_bd_serve() -> (String, Received) {
             }
             let mut body = vec![0; len];
             let _ = r.read_exact(&mut body);
-            g.lock().unwrap().push((path, serde_json::from_slice(&body).unwrap_or_default()));
-            let _ = (&s).write_all(b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+            if method == "POST" {
+                g.lock().unwrap().push((path, serde_json::from_slice(&body).unwrap_or_default()));
+                let _ = (&s).write_all(b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+            } else {
+                let _ = (&s).write_all(b"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 21\r\nconnection: close\r\n\r\n{\"error\":\"not here\"}");
+            }
         }
     });
     (url, got)
+}
+
+#[test]
+fn a_merge_closes_its_issue_and_tells_its_owner_unless_it_is_an_epic_or_has_open_children() {
+    // mf-dlf.2: a merge closes the issue its branch or commits name in Beads with the merge's
+    // commit, leaves epics and issues with open children open, and tells the issue's owner
+    // (the latest request's agent, else the issue's assignee, else the last pusher) it merged.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    let (gateway, got) = fake_gateway();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let bd_url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let issues = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<String, serde_json::Value>::new()));
+    for (id, kind, assignee, status) in [
+        ("mf-9", "feature", "dev1", "open"),
+        ("mf-20", "epic", "dev1", "open"),
+        ("mf-21", "feature", "dev1", "open"),
+        ("mf-21.1", "task", "dev1", "open"),
+        ("mf-22", "feature", "dev2", "open"),
+        ("mf-23", "feature", "dev1", "open"),
+        ("mf-23.1", "task", "dev1", "closed"),
+    ] {
+        issues.lock().unwrap().insert(id.into(), serde_json::json!({ "id": id, "title": id, "status": status, "issue_type": kind, "assignee": assignee }));
+    }
+    let closes: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> = Default::default();
+    let (is, cl) = (issues.clone(), closes.clone());
+    std::thread::spawn(move || {
+        for mut r in server.incoming_requests() {
+            let method = r.method().as_str().to_string();
+            let path = r.url().to_string();
+            let mut body = String::new();
+            let _ = r.as_reader().read_to_string(&mut body);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+            let (code, answer) = {
+                let mut is = is.lock().unwrap();
+                if method == "GET" && path.starts_with("/v0/beads/issues?parent=") {
+                    let parent = path.split("parent=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
+                    let items: Vec<serde_json::Value> = is.iter().filter(|(id, _)| id.starts_with(&format!("{parent}."))).map(|(_, v)| v.clone()).collect();
+                    (200, serde_json::json!({ "items": items }))
+                } else if method == "GET" && path.starts_with("/v0/beads/issues/") {
+                    let id = path.trim_start_matches("/v0/beads/issues/");
+                    match is.get(id) {
+                        Some(v) => (200, v.clone()),
+                        None => (404, serde_json::json!({ "error": "not found" })),
+                    }
+                } else if method == "POST" && path.ends_with(":close") {
+                    let id = path.trim_start_matches("/v0/beads/issues/").trim_end_matches(":close").to_string();
+                    cl.lock().unwrap().push((id.clone(), body.clone()));
+                    if let Some(v) = is.get_mut(&id) {
+                        v["status"] = serde_json::json!("closed");
+                    }
+                    (200, serde_json::json!({ "id": id, "status": "closed" }))
+                } else if method == "POST" && path.ends_with("/comments") {
+                    (200, serde_json::json!({}))
+                } else {
+                    (404, serde_json::json!({ "error": "no route" }))
+                }
+            };
+            let a = answer.to_string();
+            let response = tiny_http::Response::from_string(a).with_status_code(code).with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+            let _ = r.respond(response);
+        }
+    });
+    let mut conf = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    conf.push_str(&format!("\n[beads]\nurl = \"{bd_url}\"\n[wake]\ngateway = \"{gateway}\"\n"));
+    std::fs::write(root.join("mf.toml"), conf).unwrap();
+    ok(&mf(&s, &owner, &["identity", "add", "dev1", "wicket", "spiffe://t/z/wicket-dev/a/dev1"]));
+    ok(&mf(&s, &owner, &["identity", "add", "dev2", "wicket", "spiffe://t/z/wicket-dev/a/dev2"]));
+    ok(&mf(&s, &owner, &["repo", "create", "cl"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/cl.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let base = |branch: &str, msg: &str| -> String {
+        write_ci(&work, "true");
+        std::fs::write(work.join(branch.replace('/', "-")), "x").unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", msg]));
+        ok(&git(&work, &["push", "-q", "-f", "origin", branch]));
+        assert!(mf(&s, &owner, &["-R", "cl", "ci", "wait", branch, "--timeout", "180"]).status.success());
+        let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+        ok(&mf(&s, &owner, &["-R", "cl", "merge", branch]));
+        ok(&git(&work, &["fetch", "-q", "origin"]));
+        sha
+    };
+    // Main's first commit from a branch that names no issue.
+    ok(&git(&work, &["checkout", "-q", "-b", "feature/base"]));
+    base("feature/base", "base");
+    let land = |branch: &str, msg: &str| -> String {
+        ok(&git(&work, &["checkout", "-q", "-B", branch, "origin/main"]));
+        base(branch, msg)
+    };
+    let sha9 = land("agent/mf-9-close", "close this issue");
+    let sha20 = land("agent/mf-20-epic", "leave the epic open");
+    let _sha21 = land("agent/mf-21-parent", "parent with an open child");
+    let sha22 = land("feature/plain", "work\n\nPart of mf-22.");
+    let sha23 = land("agent/mf-23-done", "child is already closed");
+    let close_for = |id: &str| closes.lock().unwrap().iter().find(|(i, _)| i == id).map(|(_, b)| b.clone());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while closes.lock().unwrap().len() < 3 {
+        assert!(Instant::now() < deadline, "closes so far: {:?}", closes.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let mut closed: Vec<String> = closes.lock().unwrap().iter().map(|(i, _)| i.clone()).collect();
+    closed.sort();
+    assert_eq!(closed, ["mf-22", "mf-23", "mf-9"], "the branch/commit issues closed; epic and open parent left open");
+    assert_eq!(close_for("mf-9").unwrap()["reason"], format!("Merged to main at {sha9}."));
+    assert_eq!(close_for("mf-22").unwrap()["reason"], format!("Merged to main at {sha22}."));
+    assert_eq!(close_for("mf-23").unwrap()["reason"], format!("Merged to main at {sha23}."));
+    assert_eq!(close_for("mf-9").unwrap()["actor"], "microforge");
+    assert!(close_for("mf-20").is_none(), "an epic stays open");
+    assert!(close_for("mf-21").is_none(), "an issue with an open child stays open");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while got.lock().unwrap().len() < 5 {
+        assert!(Instant::now() < deadline, "messages: {:?}", got.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let calls = got.lock().unwrap().clone();
+    let merged = |branch: &str| calls.iter().find(|(tool, a)| tool == "send_message" && a["body"]["kind"] == "merged" && a["body"]["branch"] == branch).cloned();
+    let m9 = merged("agent/mf-9-close").unwrap_or_else(|| panic!("no merged notice for mf-9: {calls:?}"));
+    assert_eq!((m9.1["to"].as_str(), m9.1["body"]["sha"].as_str(), m9.1["body"]["issue"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some(sha9.as_str()), Some("mf-9")));
+    assert_eq!(m9.1["body"]["message"], format!("merged: agent/mf-9-close at {sha9}; take your next bead"));
+    let m20 = merged("agent/mf-20-epic").unwrap_or_else(|| panic!("no merged notice for the epic branch: {calls:?}"));
+    assert_eq!(m20.1["to"], "spiffe://t/z/wicket-dev/a/dev1");
+    let _ = sha20;
+    let m22 = merged("feature/plain").unwrap_or_else(|| panic!("no merged notice for the commit-named issue: {calls:?}"));
+    assert_eq!((m22.1["to"].as_str(), m22.1["body"]["issue"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev2"), Some("mf-22")));
 }
 
 #[test]
@@ -3420,7 +3555,7 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
     assert_eq!(comments("is-1"), 3);
     let last = calls.lock().unwrap().iter().rev().find(|(_, p, _)| p == "/v0/beads/issues/is-1/comments").unwrap().2.clone();
     assert!(last["text"].as_str().unwrap().contains("passes on main"), "{last}");
-    assert!(!calls.lock().unwrap().iter().any(|(m, p, _)| m != "POST" && m != "GET" || p.contains("close")), "nothing closes it");
+    assert!(!calls.lock().unwrap().iter().any(|(_, p, _)| p.ends_with(":close") && p.starts_with("/v0/beads/issues/is-")), "nothing closes the filed bug");
     // Once its owner closed it, a new failure is a new bug.
     closed.lock().unwrap().push("is-1".into());
     ok(&git(&work, &["fetch", "-q", "origin"]));
@@ -3438,7 +3573,7 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
     until("the new bug commented on", &|| comments("is-2") >= 1);
     // A whole landing later, nothing more came of the steps before: no stray bug, comment or close.
     assert_eq!((creates(), comments("is-1"), comments("is-2")), (2, 3, 1), "{:?}", calls.lock().unwrap());
-    assert!(!calls.lock().unwrap().iter().any(|(m, p, _)| m != "POST" && m != "GET" || p.contains("close")), "nothing closes it");
+    assert!(!calls.lock().unwrap().iter().any(|(_, p, _)| p.ends_with(":close") && p.starts_with("/v0/beads/issues/is-")), "nothing closes the filed bug");
 }
 
 #[test]

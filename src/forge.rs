@@ -910,13 +910,13 @@ impl Forge {
         let issue = issue_of(&full);
         // On its issue (mf-tj0.7): what merged and what now needs main. Closing stays the
         // coordinator's, against the done-when.
-        crate::issues::merged(&self.root, repo_name, &full, &sha, &p.actor());
+        crate::issues::merged(&self.root, repo_name, &full, &sha, &p.actor(), main.as_deref());
         // The branch's review is closed: its name's next review starts a new one (mf-t50.1).
         let change = crate::change_requests::Change { repo: repo_name.to_string(), git_ref: full.clone(), sha: sha.clone(), actor: p.actor(), queued_by: None };
         if let Err(e) = changes.landed(&change, &sha) {
             eprintln!("mf: {repo_name}: closing {full}'s review ref: {e:#}");
         }
-        crate::wake::event(&self.root, "merged", repo_name, &full, &sha, json!({ "by": p.actor() }));
+        crate::wake::merged(&self.root, repo_name, &full, &sha, &p.actor(), main.as_deref());
         // An approved branch main just moved past hears from its owner wake-up (mf-wbi.2).
         crate::wake::main_moved(&self.root, repo_name, &sha, main.as_deref());
         // Mirrors configured with on_merge push off the merge's path (mf-msg): the merge never

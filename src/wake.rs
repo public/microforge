@@ -133,17 +133,38 @@ pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fie
     });
 }
 
+/// A merge landed (mf-dlf.2): tell the branch's owner (mf-wbi.1's owner rule: the agent in the
+/// latest review request, else the issue's assignee in Beads, else the last pusher) through wicket,
+/// with the branch, its commit and what to do next. Best effort, off the merge's thread.
+pub fn merged(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &str, previous_main: Option<&str>) {
+    let Some(gateway) = gateway(root) else { return };
+    let (root, repo, full_ref, sha, by, previous_main) = (root.clone(), repo.to_string(), full_ref.to_string(), sha.to_string(), by.to_string(), previous_main.map(str::to_string));
+    std::thread::spawn(move || {
+        let Some(issue) = crate::issues::merge_issue(&root, &repo, &full_ref, &sha, previous_main.as_deref()) else { return };
+        let Ok(c) = crate::store::open(&root.dir) else { return };
+        let Some(owner) = owner_of(&root, &c, &repo, &full_ref, Some(&issue)) else { return };
+        let Some(to) = crate::store::identity(&c, &owner, WICKET).ok().flatten() else { return };
+        let branch = full_ref.trim_start_matches("refs/heads/");
+        let message = format!("merged: {branch} at {sha}; take your next bead");
+        let body = serde_json::json!({
+            "kind": "merged", "repo": repo, "branch": branch, "issue": issue,
+            "work": format!("{repo}#{issue}"), "sha": sha, "by": by, "owner": owner,
+            "message": message, "next": "take your next bead",
+        });
+        send_each(&gateway, &format!("merged on {branch}"), vec![(to, body)]);
+    });
+}
+
 /// Who a branch's owner is for mf-wbi.1's notices and these (mf-wbi.2): the agent in the branch's
 /// latest review request, else the issue's assignee in Beads, else whoever pushed it last.
-fn owner_of(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str) -> Option<String> {
-    let issue = crate::base::issue_of(full_ref);
+fn owner_of(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str, issue: Option<&str>) -> Option<String> {
     let from_review = crate::base::repo(root, repo)
         .ok()
         .and_then(|r| crate::review::of_branch(&r, full_ref).ok().flatten())
         .and_then(|(_, _, d)| d.verdicts.iter().rev().find(|v| v.verdict == "request").map(|v| v.actor.clone()));
     from_review
         .or_else(|| {
-            let id = issue.as_deref()?;
+            let id = issue?;
             let v = crate::issues::try_issue(root, repo, id).ok().flatten()?;
             v["assignee"].as_str().filter(|a| !a.is_empty()).map(str::to_string)
         })
@@ -190,10 +211,10 @@ pub fn review_changes(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &s
     let (root, repo, full_ref, sha, by, comments) = (root.clone(), repo.to_string(), full_ref.to_string(), sha.to_string(), by.to_string(), comments.to_string());
     std::thread::spawn(move || {
         let Ok(c) = crate::store::open(&root.dir) else { return };
-        let Some(owner) = owner_of(&root, &c, &repo, &full_ref) else { return };
+        let issue = crate::base::issue_of(&full_ref);
+        let Some(owner) = owner_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { return };
         let Some(to) = crate::store::identity(&c, &owner, WICKET).ok().flatten() else { return };
         let branch = full_ref.trim_start_matches("refs/heads/");
-        let issue = crate::base::issue_of(&full_ref);
         let (text, truncated) = first_lines(&comments, 12, 2000);
         let read = format!("mf review show {branch}");
         let body = serde_json::json!({
@@ -245,10 +266,10 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
             if crate::store::behind_main_told(&c, &repo, &full_ref, &head, &main).unwrap_or(true) {
                 continue;
             }
-            let Some(owner) = owner_of(&root, &c, &repo, &full_ref) else { continue };
+            let issue = crate::base::issue_of(&full_ref);
+            let Some(owner) = owner_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { continue };
             let Some(to) = crate::store::identity(&c, &owner, WICKET).ok().flatten() else { continue };
             let branch = full_ref.trim_start_matches("refs/heads/");
-            let issue = crate::base::issue_of(&full_ref);
             let main12 = &main[..12.min(main.len())];
             let why = format!("main moved to {main12}; {branch} conflicts with it in {} and can no longer merge as is", state.conflicts.join(", "));
             let body = serde_json::json!({
@@ -284,7 +305,7 @@ pub fn queue_notice(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &s
     std::thread::spawn(move || {
         let issue = crate::base::issue_of(&full_ref);
         let Ok(c) = crate::store::open(&root.dir) else { return };
-        let owner = owner_of(&root, &c, &repo, &full_ref);
+        let owner = owner_of(&root, &c, &repo, &full_ref, issue.as_deref());
         // (actor, role), the owner and the queuer, each at its wicket identity once.
         let mut who: Vec<(String, &str)> = vec![(queued_by.clone(), "queuer")];
         if let Some(o) = &owner {
