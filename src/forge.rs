@@ -805,7 +805,7 @@ impl Forge {
     }
 
     pub fn approve(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
-        self.review(p, repo_name, branch, "approve", None)
+        self.review_with_queue(p, repo_name, branch, "approve", None, false)
     }
 
     /// Record a verdict on the branch's head commit. The latest verdict from
@@ -817,6 +817,20 @@ impl Forge {
         branch: &str,
         verdict: &str,
         comments: Option<String>,
+    ) -> Result<Value> {
+        self.review_with_queue(p, repo_name, branch, verdict, comments, false)
+    }
+
+    /// A verdict, with `no_queue`: an approve in a repo that names reviewers also asks the merge
+    /// queue to queue the approved head when its own CI passes (mf-wbi.4), unless opted out.
+    pub(crate) fn review_with_queue(
+        &self,
+        p: &Principal,
+        repo_name: &str,
+        branch: &str,
+        verdict: &str,
+        comments: Option<String>,
+        no_queue: bool,
     ) -> Result<Value> {
         if !matches!(verdict, "approve" | "changes") {
             return Err(Error::BadRequest("verdict must be approve or changes".into()));
@@ -862,6 +876,21 @@ impl Forge {
         }
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
         mark_queue_dirty(&self.root.dir, repo_name);
+        // Do not hold the write lock across the merge queue's own lock (mf-wbi.4).
+        drop(_g);
+        if verdict == "approve" && !no_queue {
+            let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
+            if !conf.reviewers.is_empty() {
+                // A branch whose merge changes human-only paths needs a passkey, not a queue
+                // entry that would drop at the merge (mf-wbi.4 review): leave it to the
+                // needs-a-passkey notice.
+                let main = git::resolve(&repo, MAIN).ok().flatten();
+                let plain = matches!(crate::policy::human_only_changes(&repo, main.as_deref(), &sha), Ok(found) if found.is_empty());
+                if plain && let Err(e) = crate::merge_queue::add_when_green(self, p, repo_name, std::slice::from_ref(&full)) {
+                    eprintln!("mf: {repo_name}: approving {full}: queueing when green: {e:#}");
+                }
+            }
+        }
         if verdict == "changes" {
             crate::wake::review_changes(&self.root, repo_name, &full, &sha, &p.actor(), review.comments.as_deref().unwrap_or(""));
         } else {
@@ -1712,6 +1741,9 @@ impl Forge {
             if let Err(e) = crate::merge_queue::sweep_when_green(self, &name, &heads) {
                 eprintln!("mf queue: {name}: a --when-green request: {e:#}");
             }
+            if let Err(e) = crate::merge_queue::sweep_merge_ready(self, &name, &repo, main.as_deref(), &conf, &base.branches, &base.ci_notes, &base.review_notes) {
+                eprintln!("mf queue: {name}: an approved green branch: {e:#}");
+            }
             // `mf queue` without --all shows the merge queue plus the asker's own branches, and
             // works out a branch's merge state only for those (mf-cv9). The whole board is only
             // built for an explicit --all caller (actor is None).
@@ -1806,13 +1838,20 @@ impl Forge {
                     }
                 };
                 let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
+                // A green branch whose merge changes human-only paths waits for a passkey
+                // (mf-wbi.4): show that as its reason when it is otherwise ready to merge.
+                let human_only = if check && reasons.is_empty() && (approved(&reviews, &sha) || !needs_review) {
+                    crate::policy::human_only_changes(&repo, main.as_deref(), &sha).unwrap_or_default()
+                } else {
+                    vec![]
+                };
                 // A branch in the merge queue is nobody's work (mf-a2w), and one with an unanswered
                 // request waits on its reviewer, whatever its CI: both come before the CI arms.
                 let entry = places.iter().find(|(r, f, ..)| r == &name && f == &full).map(|(_, _, n, e)| (n, e));
                 let (waiting_on, why) = if let Some((n, _)) = entry {
                     ("queue", format!("in the merge queue, place {n}"))
                 } else if let Some(w) = when_green.get(&full).filter(|w| w.sha == sha) {
-                    ("ci", format!("queues when its CI passes (asked by {} at {})", w.by, w.at))
+                    ("ci", format!("queues when green (asked by {} at {})", w.by, w.at))
                 } else if let Some(req) = requests.get(full.as_str()) {
                     ("review", format!("review requested {}", req.at))
                 } else {
@@ -1826,6 +1865,7 @@ impl Forge {
                         _ if verdict.as_deref() == Some("changes") => ("agent", if needs_review { "changes requested" } else { "address requested changes" }),
                         _ if pending => ("pending", "working out where it stands against main"),
                         _ if reasons.is_empty() && needs_review && !approved(&reviews, &sha) => ("review", "green, needs review"),
+                        _ if reasons.is_empty() && !human_only.is_empty() => ("merge", "needs a passkey"),
                         _ if reasons.is_empty() => ("merge", "green: ready to merge"),
                         _ => ("agent", "rebase onto main"),
                     };
@@ -1939,6 +1979,7 @@ impl Forge {
                     "since": since_reviewed.map(|(commits, merges)| json!({ "commits": commits, "merges": merges })),
                     // Review threads still to act on (open or addressed), from the review's own count.
                     "threads_open": threads_open.get(&full).copied().unwrap_or(0),
+                    "human_only": human_only,
                     "waiting_on": waiting_on,
                     "why": why,
                 });
@@ -3224,7 +3265,7 @@ mod tests {
     fn a_green_branch_with_reviewers_needs_an_approve_on_its_head() {
         // mf-5k5: with reviewers, green and clean is not "ready to merge": someone must approve
         // the head. A request says when it was asked for, a request for changes is the author's,
-        // and only an approve makes it ready.
+        // and an approve makes it ready (--no-queue keeps the auto-queue of mf-wbi.4 out of it).
         let f = crate::testfx::fx();
         f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"mf-reviewer\"]\n");
         let sha = f.commit("agent/rv", Some("main"), "rv");
@@ -3239,7 +3280,7 @@ mod tests {
         f.forge.review(&f.owner, "r", "agent/rv", "changes", Some("1. no".to_string())).unwrap();
         let b = row(&f, "agent/rv");
         assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("agent"), Some("changes requested")), "{b}");
-        f.forge.review(&f.owner, "r", "agent/rv", "approve", None).unwrap();
+        f.forge.review_with_queue(&f.owner, "r", "agent/rv", "approve", None, true).unwrap();
         let b = row(&f, "agent/rv");
         assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("merge"), Some("green: ready to merge")), "approved on its head: {b}");
         // The approve is of that head, not of the branch: a new head needs a new one.

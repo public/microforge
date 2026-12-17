@@ -528,9 +528,16 @@ async function drawBranches() {
   const agent = live.filter(b => b.waiting_on === 'agent').length;
   const pending = live.filter(b => b.waiting_on === 'pending').length;
   const out = [];
+  // The server's reason says "queues when green" or "needs a passkey" when that is what waits.
+  const whyCell = b => b.why ? el('span', b.why, 'when') : '';
+  const greenEnd = b => {
+    const span = el('span', 'ready to merge', 's pass');
+    if (b.why === 'needs a passkey') span.textContent = 'needs a passkey';
+    return span;
+  };
   out.push(mfSection('Waiting for CI', ci.map(b => ({
     key: [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.threads_open || 0)],
-    name: branchLink(b), end: status(b.ci, b.warning_count), sub: [issueCell(b), timing(b)],
+    name: branchLink(b), end: status(b.ci, b.warning_count), sub: [issueCell(b), whyCell(b), timing(b)],
   }))));
   out.push(mfSection('Review requested', review.map(b => ({
     key: [b.repo + ' ' + b.ref, (b.why || '') + ' ' + (b.threads_open || 0)],
@@ -538,7 +545,7 @@ async function drawBranches() {
   }))));
   const greenBox = mfSection('CI passed, not queued', green.map(b => ({
     key: [b.repo + ' ' + b.ref, 'ready to merge ' + (b.threads_open || 0)],
-    name: branchLink(b), end: el('span', 'ready to merge', 's pass'), sub: [issueCell(b)],
+    name: branchLink(b), end: greenEnd(b), sub: [issueCell(b), whyCell(b)],
   })));
   const note = el('p', 'Branches whose CI passed that nobody has queued. Their agent runs mf merge --queue <branch>, or deletes them.', 'dim');
   greenBox.querySelector('.ma-section-head').after(note);

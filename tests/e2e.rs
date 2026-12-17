@@ -5742,9 +5742,9 @@ fn a_when_green_request_queues_the_branch_the_moment_its_own_ci_passes() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let said = ok(&mf(&s, &owner, &["-R", "wg", "merge", "--queue", "--when-green", "agent/mf-6-wg"]));
-    assert!(said.contains("queues when its CI passes"), "{said}");
+    assert!(said.contains("queues when green"), "{said}");
     let text = ok(&mf(&s, &owner, &["-R", "wg", "queue"]));
-    assert!(text.contains("queues when its CI passes"), "the queue says it waits for green: {text}");
+    assert!(text.contains("queues when green"), "the queue says it waits for green: {text}");
     // Let the job finish: its own CI passes, and mf queues the branch without another request.
     std::fs::write(&release, "").unwrap();
     ok(&a(&["ci", "wait", "agent/mf-6-wg", "--timeout", "120"]));

@@ -47,8 +47,9 @@ mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imp
 mf review draft agent/mf-1-fix-thing       # work in progress: a green head doesn't ask a repo's reviewers by itself
 mf review request agent/mf-1-fix-thing     # ask someone to look (whatever its CI); optional
 mf review request agent/mf-1-fix-thing -m "tested: cargo test --bin mf; not run: e2e" --replaces agent/mf-0-base   # the reviewer's summary, and the branch this one continues (mf-nqs)
+mf review approve agent/mf-1-fix-thing     # in a repo with reviewers, also queues it when green (--no-queue opts out)
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
-mf queue                                   # this clone's repo: the merge queue and your own branches (--all: every repo's whole board, on request)
+mf queue                                   # this clone's repo: the merge queue and your own branches (--all: every repo's whole board, on request); shows queues when green / needs a passkey
 mf queue --by-state                        # the old view: grouped by what each branch waits on (review requests oldest first, the merge queue, merge, CI, the agent)
 mf queue --needs-review                    # a reviewer's sweep: green heads with no verdict and unanswered review requests, oldest first (drafts, queued and merged left out; cached board, up to 30 s stale)
 mf status agent/mf-1-fix-thing             # what the gate says, and why
@@ -208,6 +209,16 @@ box couldn't start or get room), and the retest sends a `queue_requeued` notice 
 A drop sends `queue_dropped` through wicket to the agent that queued the branch and to its owner
 (the agent in its latest review request, else the issue's assignee in Beads, else its last pusher),
 not to the token's user; the message says who both are and which the receiver is. A push to a queued branch rebuilds its candidate.
+In a repo that names `reviewers`, `mf review approve` also records a `--when-green` request for
+the approved head (and immediately queues it when its CI already passed); `--no-queue` opts out.
+A branch whose merge changes human-only paths is not auto-queued (it would drop at the merge
+without a passkey): the passkey notice below is the whole story for it.
+On the queue read's reconcile tick, an approved head that has been green and neither queued nor
+waiting on `--when-green` for 15 minutes tells the repo's reviewers once per head (`approved and
+green, not queued: <branch>`); if its merge changes human-only paths, it instead tells the repo's
+`main_watchers` and mf.toml's `[wake] owners` once per head (`needs your passkey to merge: <branch>
+<link>`). The queue row and branches page say `queues when green` and `needs a passkey` while those
+are why the branch waits.
 When a repo's queue drops three candidates in a row on the same failure line (no merge between,
 with runs, shas, times and ids in paths ignored), the cause is more likely mf's or main's than
 each candidate's own: mf tells the repo's `main_watchers` (kind `queue_stuck`) and the owner

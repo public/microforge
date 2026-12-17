@@ -63,6 +63,9 @@ pub fn open(root: &Path) -> Result<Connection> {
          -- Each approved branch main has moved past, once per (ref, head, main) (mf-wbi.2): the
          -- owner is told once per main move, never again on every poll or restart.
          CREATE TABLE IF NOT EXISTS behind_main_seen (repo TEXT NOT NULL, git_ref TEXT NOT NULL, head TEXT NOT NULL, main TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref, head, main));
+         -- Each approved green branch that was not queued and has been told (mf-wbi.4): the
+         -- reviewers (or the passkey owners) hear once per head, never on every queue tick.
+         CREATE TABLE IF NOT EXISTS merge_ready_seen (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref, sha));
          -- How long each passed run waited and then ran, apart (Alex, 2026-12-06): the queue page's
          -- estimates, from the repo's recent runs. main's runs (main = 1) are kept apart.
          CREATE TABLE IF NOT EXISTS run_times (repo TEXT NOT NULL, main INTEGER NOT NULL, wait_s INTEGER NOT NULL, run_s INTEGER NOT NULL, at INTEGER NOT NULL);
@@ -1015,6 +1018,28 @@ pub fn mark_behind_main_seen(c: &Connection, repo: &str, git_ref: &str, head: &s
         rusqlite::params![repo, git_ref, head, main, now],
     )?;
     c.execute("DELETE FROM behind_main_seen WHERE at < ?1", [now - 30 * 86400])?;
+    Ok(())
+}
+
+/// Whether an approved green unqueued head has already had its merge-ready notice sent
+/// (mf-wbi.4). Kept a month, across restarts.
+pub fn merge_ready_told(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> Result<bool> {
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM merge_ready_seen WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3",
+        rusqlite::params![repo, git_ref, sha],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Mark an approved green unqueued head as told, only after its message is queued for send
+/// (mf-wbi.4): a missing gateway or unlinked reviewer/owner leaves it to be retried on the next tick.
+pub fn mark_merge_ready_seen(c: &Connection, repo: &str, git_ref: &str, sha: &str, now: i64) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO merge_ready_seen (repo, git_ref, sha, at) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![repo, git_ref, sha, now],
+    )?;
+    c.execute("DELETE FROM merge_ready_seen WHERE at < ?1", [now - 30 * 86400])?;
     Ok(())
 }
 

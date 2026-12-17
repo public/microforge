@@ -877,7 +877,11 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Get, ["api", "repos", r, "review"]) => json_resp(200, &forge.review_show(r, &need(body, query, "ref")?)?),
         (Post, ["api", "repos", r, "review"]) => {
             let comments = body.get("comments").and_then(Value::as_str).map(str::to_string);
-            json_resp(200, &forge.review(p, r, &need(body, query, "ref")?, &need(body, query, "verdict")?, comments)?)
+            let no_queue = body.get("no_queue").and_then(Value::as_bool).unwrap_or(false);
+            let git_ref = need(body, query, "ref")?;
+            let verdict = need(body, query, "verdict")?;
+            let v = if no_queue { forge.review_with_queue(p, r, &git_ref, &verdict, comments, true)? } else { forge.review(p, r, &git_ref, &verdict, comments)? };
+            json_resp(200, &v)
         }
         (Post, ["api", "repos", r, "review", "draft"]) => {
             let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(true);
@@ -914,7 +918,12 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
             json_resp(200, &forge.request_review(p, r, &need(body, query, "ref")?, s("note"), s("replaces").filter(|x| !x.trim().is_empty()))?)
         }
-        (Post, ["api", "repos", r, "approve"]) => json_resp(200, &forge.approve(p, r, &need(body, query, "ref")?)?),
+        (Post, ["api", "repos", r, "approve"]) => {
+            let git_ref = need(body, query, "ref")?;
+            let no_queue = body.get("no_queue").and_then(Value::as_bool).unwrap_or(false);
+            let v = if no_queue { forge.review_with_queue(p, r, &git_ref, "approve", None, true)? } else { forge.approve(p, r, &git_ref)? };
+            json_resp(200, &v)
+        }
         (Post, ["api", "repos", r, "merge"]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "audit"]) => json_resp(200, &forge.audit_show(r)?),
         (Get, ["api", "repos", r, "tags"]) => json_resp(200, &forge.tag_list(r)?),

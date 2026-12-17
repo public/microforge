@@ -480,6 +480,9 @@ enum Cmd {
     Approve {
         #[arg(required = true)]
         targets: Vec<String>,
+        /// Don't record a --when-green queue request (in a repo with reviewers).
+        #[arg(long)]
+        no_queue: bool,
     },
     /// Review verdicts and comments.
     Review {
@@ -632,6 +635,9 @@ enum ReviewCmd {
         /// Optional note.
         #[arg(short, long)]
         message: Option<String>,
+        /// Don't record a --when-green queue request (in a repo with reviewers).
+        #[arg(long)]
+        no_queue: bool,
     },
     /// Request changes on the head commit (owner). Comments from -m, -F or stdin.
     Changes {
@@ -1392,10 +1398,10 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Annotations { branch } } => client()?.ci_annotations(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Summary { run, job } } => client()?.ci_summary(&repo()?, *run, job.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
-        Cmd::Approve { targets } => {
+        Cmd::Approve { targets, no_queue } => {
             let c = client()?;
             let r = repo()?;
-            c.each(&r, targets, "approve", |b| c.approve(&r, b))?
+            c.each(&r, targets, "approve", |b| if *no_queue { c.approve_with(&r, b, true) } else { c.approve(&r, b) })?
         }
         Cmd::Merge { targets, queue: true, first, force, when_green } => {
             let c = client()?;
@@ -1464,8 +1470,8 @@ fn run(cli: Cli) -> Result<i32> {
             return Ok(if happened { 0 } else { 2 });
         }
         Cmd::Watch { branch, all } => client()?.watch(&repo()?, branch.as_deref(), *all)?,
-        Cmd::Review { cmd: ReviewCmd::Approve { branch, message } } => {
-            client()?.review(&repo()?, branch, "approve", message.clone())?
+        Cmd::Review { cmd: ReviewCmd::Approve { branch, message, no_queue } } => {
+            client()?.review_with(&repo()?, branch, "approve", message.clone(), *no_queue)?
         }
         Cmd::Review { cmd: ReviewCmd::Changes { branch, message, file } } => {
             client()?.review(&repo()?, branch, "changes", Some(text_of(message, file)?))?

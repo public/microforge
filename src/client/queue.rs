@@ -504,7 +504,7 @@ impl Client {
                 format!("#{} {} — {}", q["place"], e["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/"), e["why"].as_str().unwrap_or(""))
             }).collect();
             said.extend(v["when_green"].as_array().into_iter().flatten().map(|w| {
-                format!("{} — queues when its CI passes (asked by {} at {})", w["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/"), w["by"].as_str().unwrap_or("?"), w["at"].as_str().unwrap_or("?"))
+                format!("{} — queues when green (asked by {} at {})", w["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/"), w["by"].as_str().unwrap_or("?"), w["at"].as_str().unwrap_or("?"))
             }));
             said.join("\n")
         });

@@ -65,15 +65,23 @@ impl Client {
     }
 
     pub fn approve(&self, repo: &str, branch: &str) -> Result<()> {
-        let v = self.post(&format!("/api/repos/{}/approve", enc(repo)), json!({ "ref": branch }))?;
+        self.approve_with(repo, branch, false)
+    }
+
+    pub fn approve_with(&self, repo: &str, branch: &str, no_queue: bool) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/approve", enc(repo)), json!({ "ref": branch, "no_queue": no_queue }))?;
         self.print(&v, |v| format!("approved {} at {}", v["ref"].as_str().unwrap_or(""), v["sha"].as_str().unwrap_or("")));
         Ok(())
     }
 
     pub fn review(&self, repo: &str, branch: &str, verdict: &str, comments: Option<String>) -> Result<()> {
+        self.review_with(repo, branch, verdict, comments, false)
+    }
+
+    pub fn review_with(&self, repo: &str, branch: &str, verdict: &str, comments: Option<String>, no_queue: bool) -> Result<()> {
         let v = self.post(
             &format!("/api/repos/{}/review", enc(repo)),
-            json!({ "ref": branch, "verdict": verdict, "comments": comments }),
+            json!({ "ref": branch, "verdict": verdict, "comments": comments, "no_queue": no_queue }),
         )?;
         self.print(&v, |v| {
             let what = if verdict == "approve" { "approved" } else { "requested changes on" };

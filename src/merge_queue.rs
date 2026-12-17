@@ -97,6 +97,13 @@ pub struct WhenGreen {
 
 static FILE: Mutex<()> = Mutex::new(());
 
+/// When a merge-ready notice was last attempted, per (root, repo, ref, sha) (mf-wbi.4): a failed
+/// attempt (no gateway, an unlinked reviewer/owner) is remembered too, for a few minutes, so queue
+/// reads do not repeat its git work on every request.
+type MergeReadyTried = std::collections::HashMap<(String, String, String, String), std::time::Instant>;
+static MERGE_READY_TRIED: Mutex<Option<MergeReadyTried>> = Mutex::new(None);
+const MERGE_READY_RETRY: Duration = Duration::from_secs(5 * 60);
+
 fn db(forge: &Forge) -> Result<rusqlite::Connection> {
     db_root(&forge.root)
 }
@@ -424,7 +431,7 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
             continue;
         }
         // Its CI concluded while the request was being recorded (or no run's verdict path reached
-        // it): apply that verdict now, rather than show "queues when its CI passes" under green.
+        // it): apply that verdict now, rather than show "queues when green" under it.
         if let Ok(Some(n)) = ci.result(&w.sha)
             && n.sha == w.sha
             && matches!(n.status.as_str(), "pass" | "fail" | "error")
@@ -432,6 +439,103 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
         {
                     eprintln!("mf queue: {repo}: applying a --when-green request: {e:#}");
                 }
+    }
+    Ok(())
+}
+
+fn rfc3339_time(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp())
+}
+
+fn human_only_changes_for_sweep(repo_dir: &Path, main: Option<&str>, sha: &str) -> Vec<String> {
+    #[cfg(test)]
+    tests::note_human_only_check();
+    crate::policy::human_only_changes(repo_dir, main, sha).unwrap_or_default()
+}
+
+/// The queue read's sweep of approved green branches that are neither queued nor waiting on a
+/// `--when-green` request (mf-wbi.4): once the branch has been approved and green for 15 minutes,
+/// tell its reviewers (or, when the merge changes human-only paths, the repo's main_watchers and
+/// `[wake]` owners so whoever has a passkey can approve), once per head. Best effort and off the
+/// read's thread: a missing gateway or linked identity leaves the head to be retried on the next
+/// tick, and only a queued message is marked.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_merge_ready(
+    forge: &Forge,
+    repo: &str,
+    repo_dir: &std::path::Path,
+    main: Option<&str>,
+    _conf: &crate::repoconf::RepoConfig,
+    branches: &[(String, String)],
+    ci_notes: &std::collections::HashMap<String, crate::base::CiNote>,
+    review_notes: &std::collections::HashMap<String, Vec<crate::base::Review>>,
+) -> Result<()> {
+    // No FILE lock (mf-wbi.4 review): these are reads and one sqlite row, and step holds that
+    // lock for its whole pass over every repo. A stale read costs at most a notice for a branch
+    // queued a moment ago.
+    let Ok(c) = crate::store::open(&forge.root.dir) else { return Ok(()) };
+    let queued = queued_refs(&forge.root, repo);
+    let waiting: std::collections::HashSet<String> = when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo).map(|w| w.git_ref).collect();
+    let now = chrono::Utc::now().timestamp();
+    const WAIT_S: i64 = 15 * 60;
+    for (full, sha) in branches {
+        if full == MAIN || queued.contains(full) || waiting.contains(full) {
+            continue;
+        }
+        let Some(note) = ci_notes.get(sha).filter(|n| n.sha == *sha && n.status == "pass") else { continue };
+        let reviews = review_notes.get(sha).cloned().unwrap_or_default();
+        if !crate::base::approved(&reviews, sha) {
+            continue;
+        }
+        if crate::store::merge_ready_told(&c, repo, full, sha).unwrap_or(true) {
+            continue;
+        }
+        // Approved and green for 15 minutes. Use whichever time is available so a fixture with
+        // an old note or verdict is testable; with both, the earlier one marks how long it has
+        // been waiting (neither the approval nor the pass is newer than it).
+        let approved_at = reviews.iter().rev().find(|r| r.sha == *sha && matches!(r.verdict.as_str(), "approve" | "changes")).and_then(|r| rfc3339_time(&r.at));
+        let ci_at = rfc3339_time(&note.started).map(|t| {
+            let spent = note
+                .duration_s
+                .or_else(|| match (note.waited_s, note.ran_s) {
+                    (Some(w), Some(r)) => w.checked_add(r),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            t + spent as i64
+        });
+        let ready_at = match (approved_at, ci_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(ready_at) = ready_at else { continue };
+        if now - ready_at < WAIT_S {
+            continue;
+        }
+        // Remember the attempt before doing the git work: a notice that cannot be sent (no
+        // gateway, no linked identity) waits a few minutes before trying again (mf-wbi.4 review).
+        let key = (forge.root.dir.to_string_lossy().into_owned(), repo.to_string(), full.clone(), sha.clone());
+        {
+            let mut seen = MERGE_READY_TRIED.lock().unwrap();
+            let tried = seen.get_or_insert_with(Default::default);
+            tried.retain(|_, at: &mut std::time::Instant| at.elapsed() < Duration::from_secs(86400));
+            if tried.get(&key).is_some_and(|at| at.elapsed() < MERGE_READY_RETRY) {
+                continue;
+            }
+            tried.insert(key.clone(), std::time::Instant::now());
+        }
+        let human_only = human_only_changes_for_sweep(repo_dir, main, sha);
+        let sent = if human_only.is_empty() {
+            crate::wake::review_merge_ready(&forge.root, repo, full, sha)
+        } else {
+            crate::wake::needs_passkey(&forge.root, repo, full, sha, &human_only)
+        };
+        if sent {
+            let _ = crate::store::mark_merge_ready_seen(&c, repo, full, sha, now);
+            if let Some(tried) = MERGE_READY_TRIED.lock().unwrap().as_mut() {
+                tried.remove(&key);
+            }
+        }
     }
     Ok(())
 }

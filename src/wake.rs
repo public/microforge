@@ -76,10 +76,16 @@ fn wake_config(root: &crate::config::Root) -> toml::Value {
     crate::config::serve::optional_section(&root.config, "wake").ok().flatten().unwrap_or(toml::Value::Table(Default::default()))
 }
 
+/// The actors named in mf.toml's `[wake] owners`: people mf tells of its own trouble and of a
+/// branch that needs their passkey (mf-wbi.4).
+fn owner_names(root: &crate::config::Root) -> Vec<String> {
+    wake_config(root).get("owners").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
 /// Who mf tells of its own trouble: `[wake] owners`, actors whose wicket identity is linked (mf
 /// identity add). With none mf only logs.
 fn owners(root: &crate::config::Root) -> Vec<String> {
-    let named: Vec<String> = wake_config(root).get("owners").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let named = owner_names(root);
     if named.is_empty() {
         return vec![];
     }
@@ -358,6 +364,82 @@ pub fn review_requested(root: &Root, repo: &str, full_ref: &str, sha: &str, ci: 
         "issue": crate::base::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
     });
     send_all(&gateway, repo, to, body, None, None);
+}
+
+/// Where a person reads a branch's review: the configured web origin when mf has one, else the
+/// page's own path (mf-wbi.4).
+fn branch_link(root: &Root, repo: &str, full_ref: &str) -> String {
+    let branch = full_ref.trim_start_matches("refs/heads/");
+    let path = format!("/ui/review/{repo}/{branch}");
+    match crate::passkeys::WebConfig::load(root).ok().flatten() {
+        Some(w) => format!("{}{}", w.origin.trim_end_matches('/'), path),
+        None => path,
+    }
+}
+
+/// An approved green branch nobody queued (mf-wbi.4): tell the repo's reviewers, through the same
+/// reviewer identities and gateway as `review_requested`, so a reviewer can queue it. Returns
+/// whether at least one message was queued for send (so the sweep only marks heads that were told).
+pub fn review_merge_ready(root: &Root, repo: &str, full_ref: &str, sha: &str) -> bool {
+    let Ok(repo_dir) = crate::base::repo(root, repo) else { return false };
+    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    if config.reviewers.is_empty() {
+        return false;
+    }
+    let Some(gateway) = gateway(root) else { return false };
+    let Ok(c) = crate::store::open(&root.dir) else { return false };
+    let mut to: Vec<String> = config.reviewers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
+    to.sort();
+    to.dedup();
+    if to.is_empty() {
+        return false;
+    }
+    let branch = full_ref.trim_start_matches("refs/heads/");
+    let issue = crate::base::issue_of(full_ref);
+    let text = format!("approved and green, not queued: {branch}");
+    let read = format!("mf merge --queue {branch}");
+    let body = serde_json::json!({
+        "kind": "merge_ready", "repo": repo, "branch": branch, "issue": issue,
+        "work": issue.as_ref().map(|i| format!("{repo}#{i}")), "sha": sha,
+        "why": text, "text": text, "message": text, "read": read,
+    });
+    send_all(&gateway, repo, to, body, None, None);
+    true
+}
+
+/// An approved green branch whose merge changes human-only paths (mf-wbi.4): instead of reviewers,
+/// tell the repo's `main_watchers` and mf.toml's `[wake] owners`, with a link to the branch, so
+/// whoever holds a passkey can approve. Returns whether at least one message was queued.
+pub fn needs_passkey(root: &Root, repo: &str, full_ref: &str, sha: &str, human_only: &[String]) -> bool {
+    let Ok(repo_dir) = crate::base::repo(root, repo) else { return false };
+    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    let mut actors = config.main_watchers.clone();
+    actors.extend(owner_names(root));
+    actors.sort();
+    actors.dedup();
+    if actors.is_empty() {
+        return false;
+    }
+    let Some(gateway) = gateway(root) else { return false };
+    let Ok(c) = crate::store::open(&root.dir) else { return false };
+    let mut to: Vec<String> = actors.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
+    to.sort();
+    to.dedup();
+    if to.is_empty() {
+        return false;
+    }
+    let branch = full_ref.trim_start_matches("refs/heads/");
+    let issue = crate::base::issue_of(full_ref);
+    let link = branch_link(root, repo, full_ref);
+    let text = format!("needs your passkey to merge: {branch} {link}");
+    let body = serde_json::json!({
+        "kind": "needs_passkey", "needs": "passkey", "repo": repo, "branch": branch, "issue": issue,
+        "work": issue.as_ref().map(|i| format!("{repo}#{i}")), "sha": sha,
+        "human_only": human_only, "why": text, "text": text, "message": text, "link": link,
+        "read": format!("mf merge {branch}"),
+    });
+    send_all(&gateway, repo, to, body, None, None);
+    true
 }
 
 /// Who a branch's owner is for notices (mf-wbi.1, mf-wbi.3): the agent in the branch's latest

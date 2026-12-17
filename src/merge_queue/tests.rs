@@ -1,6 +1,18 @@
     use super::*;
     use sha2::Digest;
 
+    thread_local! {
+        static HUMAN_ONLY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn note_human_only_check() {
+        HUMAN_ONLY_CHECKS.with(|c| c.set(c.get() + 1));
+    }
+
+    fn human_only_checks() -> usize {
+        HUMAN_ONLY_CHECKS.with(|c| c.get())
+    }
+
     #[test]
     fn a_squash_is_titled_by_its_last_commit_and_leaves_out_what_main_has() {
         // mf-cu4: a branch carrying a copy of a commit main already has (by content) lists it no more.
@@ -1290,9 +1302,9 @@
         let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/wg").cloned().unwrap();
         assert_eq!(row["waiting_on"].as_str(), Some("ci"), "the queue says it waits for green: {row}");
         let why = row["why"].as_str().unwrap_or("");
-        assert!(why.starts_with("queues when its CI passes (asked by alex at ") && why.ends_with(')'), "{row}");
+        assert!(why.starts_with("queues when green (asked by alex at ") && why.ends_with(')'), "{row}");
         let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
-        assert!(text.contains("queues when its CI passes"), "the text queue says it too: {text}");
+        assert!(text.contains("queues when green"), "the text queue says it too: {text}");
         // A run stopped as unneeded (mf-b5a) is no verdict: the request neither queues nor errors
         // (the queue read's sweep lapses it once the head has moved).
         assert!(when_green_ci(&f.forge, "r", "refs/heads/agent/wg", &sha, "superseded").unwrap().is_none());
@@ -1360,3 +1372,179 @@
         assert_eq!((e.git_ref.as_str(), e.state.as_str()), ("refs/heads/agent/wg", "queued"), "the passed head was queued: {e:?}");
         assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != "refs/heads/agent/wg-fail"), "the failed head was not queued");
     }
+
+    #[test]
+    fn an_approve_in_a_reviewer_repo_queues_a_running_head_when_ci_passes() {
+        // mf-wbi.4: in a repo with reviewers, an approve also records a --when-green request for
+        // the approved head; the branch queues the moment that head's own CI passes. --no-queue
+        // opts out. The queue says "queues when green" while it waits.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let sha = f.commit("agent/mf-40-wg", Some("main"), "work");
+        f.forge.review(&f.owner, "r", "agent/mf-40-wg", "approve", None).unwrap();
+        let reqs = when_green_requests(&f.forge).unwrap();
+        assert_eq!(reqs.len(), 1, "approve recorded a --when-green request: {reqs:?}");
+        assert_eq!((reqs[0].git_ref.as_str(), reqs[0].sha.as_str(), reqs[0].by.as_str()), ("refs/heads/agent/mf-40-wg", sha.as_str(), "alex"), "{reqs:?}");
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/mf-40-wg").cloned().unwrap();
+        assert_eq!(row["waiting_on"].as_str(), Some("ci"), "{row}");
+        let why = row["why"].as_str().unwrap_or("");
+        assert!(why.starts_with("queues when green (asked by alex at ") && why.ends_with(')'), "{row}");
+        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        assert!(text.contains("queues when green"), "the text queue says it too: {text}");
+        // Its CI passes: the queue read's sweep applies the request and queues the branch.
+        f.note_on(&sha, "refs/heads/agent/mf-40-wg", "pass", 20, "2026-12-17T10:00:00Z");
+        let _ = f.forge.queue(Some("r")).unwrap();
+        assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request is done");
+        let e = f.entry("agent/mf-40-wg");
+        assert_eq!((e.git_ref.as_str(), e.state.as_str()), ("refs/heads/agent/mf-40-wg", "queued"), "{e:?}");
+        // --no-queue records no request (here its CI is still unrun) and queues nothing.
+        let noq = f.commit("agent/mf-41-noq", Some("main"), "noq");
+        f.forge.review_with_queue(&f.owner, "r", "agent/mf-41-noq", "approve", None, true).unwrap();
+        assert!(when_green_requests(&f.forge).unwrap().iter().all(|w| w.git_ref != "refs/heads/agent/mf-41-noq"), "no request with --no-queue");
+        f.note_on(&noq, "refs/heads/agent/mf-41-noq", "pass", 21, "2026-12-17T10:05:00Z");
+        let _ = f.forge.queue(Some("r")).unwrap();
+        assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != "refs/heads/agent/mf-41-noq"), "no --no-queue branch was queued");
+    }
+
+    #[test]
+    fn an_approved_green_unqueued_branch_tells_its_reviewers_once_after_the_wait() {
+        // mf-wbi.4: the sweep tells the repo's reviewers once per head after an approved branch
+        // has been green and unqueued for 15 minutes, and never on every queue tick; a fresh one
+        // waits.
+        let f = fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "rev1", crate::wake::WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
+        let branch = "agent/mf-42-green";
+        let sha = f.commit(branch, Some("main"), "work");
+        f.note_on(&sha, "refs/heads/agent/mf-42-green", "pass", 22, "2026-12-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        // A fresh approved green unqueued branch is not told yet.
+        let fresh_branch = "agent/mf-42-fresh";
+        let fresh = f.commit(fresh_branch, Some("main"), "fresh");
+        f.note_on(&fresh, "refs/heads/agent/mf-42-fresh", "pass", 23, &crate::base::now());
+        f.forge.review_with_queue(&f.owner, "r", fresh_branch, "approve", None, true).unwrap();
+        let _ = f.forge.queue(Some("r")).unwrap();
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "only the old branch was told: {sent:?}");
+        assert_eq!(sent[0]["to"], "spiffe://t/z/wicket-review/a/rev1", "{sent:?}");
+        let b = &sent[0]["body"];
+        assert_eq!((b["repo"].as_str(), b["branch"].as_str(), b["sha"].as_str()), (Some("r"), Some(branch), Some(sha.as_str())), "{b}");
+        assert_eq!(b["kind"].as_str(), Some("merge_ready"), "{b}");
+        let why = b["why"].as_str().unwrap_or("");
+        assert_eq!(why, format!("approved and green, not queued: {branch}"), "{b}");
+        assert!(b["text"].as_str().unwrap_or("").contains(&format!("approved and green, not queued: {branch}")), "{b}");
+        // Every later tick stays quiet for that head.
+        let _ = f.forge.queue(Some("r")).unwrap();
+        let _ = f.forge.queue(Some("r")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(got.lock().unwrap().len(), 1, "once per head, not every tick: {:?}", got.lock().unwrap());
+    }
+
+    #[test]
+    fn an_approved_green_passkey_branch_tells_the_repo_watchers_and_mf_owners_once() {
+        // mf-wbi.4: instead of the reviewers, a branch whose merge changes human-only paths tells
+        // main_watchers and [wake] owners, with a branch link; the queue page/text says "needs a
+        // passkey"; it is told once per head and the branch row explains the wait.
+        let f = fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\nowners = [\"alex\"]\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\nmain_watchers = [\"watcher\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        for (actor, id) in [
+            ("rev1", "spiffe://t/z/wicket-review/a/rev1"),
+            ("watcher", "spiffe://t/z/wicket-watch/a/watcher"),
+            ("alex", "spiffe://t/z/wicket-owner/a/alex"),
+        ] {
+            crate::store::identity_set(&c, actor, crate::wake::WICKET, id).unwrap();
+        }
+        let branch = "agent/mf-43-key";
+        let sha = f.commit_file(branch, Some("main"), ".mf/policy.toml", "human_only = [\".mf/workflows/**\"]\n");
+        f.note_on(&sha, "refs/heads/agent/mf-43-key", "pass", 24, "2026-12-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        let _ = f.forge.queue(Some("r")).unwrap();
+        let sent = crate::testfx::messages(&got, 2);
+        let mut to: Vec<&str> = sent.iter().filter_map(|m| m["to"].as_str()).collect();
+        to.sort();
+        assert_eq!(to, ["spiffe://t/z/wicket-owner/a/alex", "spiffe://t/z/wicket-watch/a/watcher"], "the watchers and mf owners, not the reviewer: {sent:?}");
+        for m in &sent {
+            let b = &m["body"];
+            assert_eq!((b["kind"].as_str(), b["needs"].as_str(), b["branch"].as_str(), b["sha"].as_str()), (Some("needs_passkey"), Some("passkey"), Some(branch), Some(sha.as_str())), "{b}");
+            let why = b["why"].as_str().unwrap_or("");
+            assert!(why.starts_with(&format!("needs your passkey to merge: {branch} ")), "{b}");
+            let link = b["link"].as_str().unwrap_or("");
+            assert!(link.contains(&format!("/ui/review/r/{branch}")), "{b}");
+            assert!(why.ends_with(link), "{b}");
+            assert_eq!(b["human_only"], serde_json::json!([".mf/policy.toml"]), "{b}");
+        }
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/mf-43-key").cloned().unwrap();
+        assert_eq!((row["waiting_on"].as_str(), row["why"].as_str()), (Some("merge"), Some("needs a passkey")), "{row}");
+        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
+        assert!(text.contains("needs a passkey"), "the text queue says it too: {text}");
+        let _ = f.forge.queue(Some("r")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(got.lock().unwrap().len(), 2, "once per head: {:?}", got.lock().unwrap());
+    }
+
+    #[test]
+    fn a_queue_read_does_not_wait_for_the_merge_queues_step_lock() {
+        // mf-wbi.4 review: sweep_merge_ready took FILE, which step holds for its whole pass, so
+        // every queue read queued behind it. A queue read must return while FILE is held.
+        let f = fx();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _g = FILE.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let ok = f.forge.queue_for(Some("r"), "alex").is_ok() && f.forge.queue(Some("r")).is_ok();
+                done_tx.send(ok).unwrap();
+            });
+            let waited = done_rx.recv_timeout(Duration::from_secs(5));
+            release_tx.send(()).unwrap();
+            match waited {
+                Ok(true) => {}
+                Ok(false) => panic!("a queue read failed"),
+                Err(_) => panic!("a queue read waited for the merge queue's step lock"),
+            }
+        });
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_merge_ready_notice_that_cannot_be_sent_is_not_retried_on_every_read() {
+        // mf-wbi.4 review: with no gateway the notice cannot be sent; without remembering the
+        // attempt, every later queue read repeats human_only_changes and a send for that head.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let branch = "agent/mf-44-nogw";
+        let sha = f.commit(branch, Some("main"), "work");
+        f.note_on(&sha, "refs/heads/agent/mf-44-nogw", "pass", 25, "2026-12-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        let _ = f.forge.queue(Some("r")).unwrap();
+        assert_eq!(human_only_checks(), 1, "the first read tried the head");
+        let _ = f.forge.queue(Some("r")).unwrap();
+        let _ = f.forge.queue_for(Some("r"), "alex").unwrap();
+        assert_eq!(human_only_checks(), 1, "an unsent notice is not retried on every read");
+    }
+
+    #[test]
+    fn an_approve_of_a_human_only_branch_does_not_ask_to_queue_when_green() {
+        // mf-wbi.4 review: approving a branch that needs a passkey must not record a --when-green
+        // request (which would queue it and drop it at the merge); the passkey notice is the story.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let branch = "agent/mf-45-key";
+        let sha = f.commit_file(branch, Some("main"), ".mf/policy.toml", "human_only = [\".mf/workflows/**\"]\n");
+        f.forge.review(&f.owner, "r", branch, "approve", None).unwrap();
+        assert!(when_green_requests(&f.forge).unwrap().iter().all(|w| w.git_ref != format!("refs/heads/{branch}")), "no when-green request for a human-only branch");
+        assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != format!("refs/heads/{branch}")), "not queued either: {sha}");
+    }
+

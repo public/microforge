@@ -112,6 +112,17 @@ One `mf` binary, one data root (`MF_ROOT`), no web UI:
 Not in the micro version: web UI, passkeys, policy files, Beads integration
 inside `mf` beyond `mf prime`.
 
+## Merge-ready work reaches someone (mf-wbi.4)
+
+In a repo with `reviewers`, comparing evidence is one step: `mf review approve` also records a
+`--when-green` queue request for that head (`--no-queue` opts out), so the queue joins the branch
+when its own CI passes instead of waiting for another command. A branch whose merge changes
+human-only paths is not auto-queued (it needs a passkey instead). The queue read's reconcile tick
+catches an approved green branch that stayed unqueued and not waiting on `--when-green` for 15
+minutes: once per head it wakes the repo's reviewers, or, when the merge changes human-only paths
+and needs a passkey, the repo's `main_watchers` and mf's `[wake] owners` with a branch link. The
+queue row and page say `queues when green` and `needs a passkey` for those waits.
+
 ## A restart adopts running CI boxes (mf-vgm)
 
 With `sandbox = "spawn"` a deploy used to lose every CI job in a child box: the old mf's job feed
@@ -143,6 +154,7 @@ is still process-local, and why it's safe while there is one process:
 | `serve_lock.rs` `LEADER` | whether this process leads the root | only the lock's holder sets it | a lease row in the database (mf-chb.5's `is_leader()`) |
 | `serve_lock.rs` `HOLDER` | this process's serve.lock identity, which its CI workers record | one holder at a time | the same lease row |
 | `merge_queue.rs` `FILE` | serialises queue steps and adds | only the leader steps; adds are one transaction each | the queue's rows, claimed by transaction |
+| `merge_queue.rs` `MERGE_READY_TRIED` | (mf-wbi.4) when each merge-ready notice was last attempted, so an unsent one waits minutes instead of repeating git work on every queue read | one process serves the root; only a throttle on retries, not a decision | each process may retry once per its own interval |
 | `ci_spawn.rs` `PERMITS` | this process's job slots (`[ci] jobs`) | a per-process cap | per-worker caps, with a worker id (mf-chb.3) |
 | `ci_spawn.rs` `ROOM_QUEUE` `ROOM_TICKET` | jobs waiting for room, per box size, oldest first (mf-c4s) | one process asks for every box | a shared queue in mf.db, if two processes ever spawn boxes |
 | `ci_spawn.rs` `RUN_STOP` | the stop flag of the merge-queue run a job thread belongs to (mf-b5a): set at its first failed job, so its other jobs ask for no box and their boxes are told to stop | a run's jobs are threads of one process | the flag in the run's note, if a run's jobs ever span processes |
