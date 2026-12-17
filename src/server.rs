@@ -357,16 +357,15 @@ fn handle(forge: &Forge, mut req: Request) {
         let _ = req.respond(resp.unwrap_or_else(error_resp));
         return;
     }
-    // Package files stream: uploads to disk, downloads from it.
+    // Package files stream through the package store (mf-chb.6).
     let segs: Vec<String> = path.trim_matches('/').split('/').map(str::to_string).collect();
     if let ["api", "repos", r, "packages", pkg, ver, file] = segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         let resp = match method {
             Method::Put => forge
                 .package_upload(&principal, r, pkg, ver, file, req.as_reader())
                 .map(|info| json_resp(201, &json!(info))),
-            Method::Get => forge.package_file(r, pkg, ver, file).and_then(|(path, size)| {
-                let f = std::fs::File::open(&path)?;
-                Ok(Response::new(200, vec![header("Content-Type", "application/octet-stream")], Box::new(f), Some(size)))
+            Method::Get => forge.package_file(r, pkg, ver, file).map(|(body, size)| {
+                Response::new(200, vec![header("Content-Type", "application/octet-stream")], body, Some(size))
             }),
             _ => Err(Error::NotFound(format!("no route {method} {path}"))),
         };

@@ -84,12 +84,12 @@ pub fn run_once(forge: &Forge, c: &RetentionConfig, now: SystemTime) -> Result<S
     // Package versions.
     let who = retention_principal();
     let mut expired = vec![];
-    for (repo, rdir) in dirs(&forge.root.dir.join("packages")) {
+    for repo in forge.packages.repos().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         if forge.repo(&repo).is_err() {
             continue;
         }
         let pins = forge.package_pins(&repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        for (package, _) in dirs(&rdir) {
+        for package in forge.packages.packages(&repo).map_err(|e| anyhow::anyhow!("{e:?}"))? {
             let versions = forge.package_versions(&repo, &package).map_err(|e| anyhow::anyhow!("{e:?}"))?;
             for v in versions.iter().skip(c.versions) {
                 if pins.iter().any(|p| p.package == package && p.version == v.version) {

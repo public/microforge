@@ -14,7 +14,6 @@ use crate::forge::Forge;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 
 /// The most one file may be.
 pub const MAX_FILE: u64 = 2 << 30;
@@ -60,67 +59,43 @@ fn check(what: &str, s: &str) -> Result<()> {
     }
 }
 
-fn read_version(dir: &Path) -> Result<Option<VersionInfo>> {
-    match std::fs::read(dir.join("version.json")) {
-        Ok(b) => Ok(Some(serde_json::from_slice(&b).map_err(|e| Error::Internal(e.into()))?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
 pub(crate) fn files_json(v: &VersionInfo) -> Vec<serde_json::Value> {
     v.files.iter().map(|f| serde_json::json!({ "file": f.name, "sha256": f.sha256 })).collect()
 }
 
-fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(v).map_err(|e| Error::Internal(e.into()))?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 impl Forge {
-    fn packages_dir(&self, repo: &str) -> Result<PathBuf> {
+    /// The package store owns every file and version record under packages/ (mf-chb.6).
+    fn check_package(&self, repo: &str, package: Option<&str>, version: Option<&str>) -> Result<()> {
         self.repo(repo)?;
-        Ok(self.root.dir.join("packages").join(repo))
-    }
-
-    fn version_dir(&self, repo: &str, package: &str, version: &str) -> Result<PathBuf> {
-        check("package", package)?;
-        check("version", version)?;
-        Ok(self.packages_dir(repo)?.join(package).join(version))
+        if let Some(package) = package {
+            check("package", package)?;
+        }
+        if let Some(version) = version {
+            check("version", version)?;
+        }
+        Ok(())
     }
 
     /// The repo's packages: how many versions each has, its newest, and how many are pinned
     /// (mf-2wg's package page).
     pub fn package_list(&self, repo: &str) -> Result<serde_json::Value> {
-        let dir = self.packages_dir(repo)?;
+        self.check_package(repo, None, None)?;
         let pins = self.package_pins(repo).unwrap_or_default();
         let mut out = vec![];
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if !valid_name(&name) {
-                    continue;
-                }
-                let mut versions = vec![];
-                if let Ok(vd) = std::fs::read_dir(e.path()) {
-                    for v in vd.flatten() {
-                        if let Ok(Some(info)) = read_version(&v.path()) {
-                            versions.push(info);
-                        }
-                    }
-                }
-                versions.sort_by_key(|a| std::cmp::Reverse(a.id));
-                let pinned = pins.iter().filter(|p| p.package == name).count();
-                out.push(serde_json::json!({
-                    "package": name,
-                    "versions": versions.len(),
-                    "newest": versions.first().map(|v| v.version.clone()),
-                    "newest_created": versions.first().map(|v| v.created.clone()),
-                    "pinned": pinned,
-                }));
+        for name in self.packages.packages(repo)? {
+            if !valid_name(&name) {
+                continue;
             }
+            let mut versions = self.packages.versions(repo, &name)?;
+            versions.sort_by_key(|a| std::cmp::Reverse(a.id));
+            let pinned = pins.iter().filter(|p| p.package == name).count();
+            out.push(serde_json::json!({
+                "package": name,
+                "versions": versions.len(),
+                "newest": versions.first().map(|v| v.version.clone()),
+                "newest_created": versions.first().map(|v| v.created.clone()),
+                "pinned": pinned,
+            }));
         }
         out.sort_by(|a, b| a["package"].as_str().cmp(&b["package"].as_str()));
         Ok(serde_json::Value::Array(out))
@@ -128,23 +103,15 @@ impl Forge {
 
     /// A package's versions, newest first.
     pub fn package_versions(&self, repo: &str, package: &str) -> Result<Vec<VersionInfo>> {
-        check("package", package)?;
-        let dir = self.packages_dir(repo)?.join(package);
-        let mut out = vec![];
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                if let Some(v) = read_version(&e.path())? {
-                    out.push(v);
-                }
-            }
-        }
+        self.check_package(repo, Some(package), None)?;
+        let mut out = self.packages.versions(repo, package)?;
         out.sort_by_key(|a| std::cmp::Reverse(a.id));
         Ok(out)
     }
 
     pub fn package_version(&self, repo: &str, package: &str, version: &str) -> Result<VersionInfo> {
-        read_version(&self.version_dir(repo, package, version)?)?
-            .ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))
+        self.check_package(repo, Some(package), Some(version))?;
+        self.packages.version(repo, package, version)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))
     }
 
     /// A version as the packages page reads it (mf-2wg): its own record, whether it is pinned,
@@ -173,16 +140,16 @@ impl Forge {
         Ok(j)
     }
 
-    /// A file to download: its path and size.
-    pub fn package_file(&self, repo: &str, package: &str, version: &str, file: &str) -> Result<(PathBuf, u64)> {
+    /// A file to download: its reader and size.
+    pub fn package_file(&self, repo: &str, package: &str, version: &str, file: &str) -> Result<(Box<dyn Read + Send>, u64)> {
         check("file", file)?;
         let v = self.package_version(repo, package, version)?;
         let f = v.files.iter().find(|f| f.name == file).ok_or_else(|| Error::NotFound(format!("{package} {version} has no file {file}")))?;
-        Ok((self.version_dir(repo, package, version)?.join(file), f.size))
+        Ok((self.packages.open_file(repo, package, version, file)?, f.size))
     }
 
     /// Store an uploaded file. The body goes to a temporary file first, so the
-    /// forge's lock is held only to check and rename, not while it arrives.
+    /// forge's lock is held only to check and move into place, not while it arrives.
     pub fn package_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read) -> Result<FileInfo> {
         self.package_upload_meta(p, repo, package, version, file, body, None, None)
     }
@@ -195,10 +162,8 @@ impl Forge {
         if file == "version.json" {
             return Err(Error::BadRequest("version.json is microforge's own".into()));
         }
-        let dir = self.version_dir(repo, package, version)?;
-        let tmp_dir = self.packages_dir(repo)?.join(".uploads");
-        std::fs::create_dir_all(&tmp_dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)?;
+        self.check_package(repo, Some(package), Some(version))?;
+        let mut tmp = self.packages.stage(repo)?;
         let mut hash = Sha256::new();
         let mut size = 0u64;
         let mut buf = vec![0u8; 1 << 16];
@@ -218,10 +183,8 @@ impl Forge {
         let info = FileInfo { name: file.into(), size, sha256: hex::encode(hash.finalize()) };
 
         let _g = self.write.lock().unwrap();
-        // Every process on the host shares version.json: hold its lock across the read and write.
-        let lockf = self.packages_dir(repo)?.join(".lock");
-        let info = crate::store::with_file_lock(&lockf, || Ok(self.record_upload(p, repo, &dir, package, version, file, info, tmp, run, commit)))
-            .map_err(Error::Internal)??;
+        let _lock = self.packages.lock_repo(repo)?;
+        let info = self.record_upload(p, repo, package, version, file, info, tmp.path(), run, commit)?;
         let details = serde_json::json!({ "package": package, "version": version, "file": file, "size": info.size, "sha256": info.sha256 });
         self.audit(&self.repo(repo)?, p, "package_upload", details);
         Ok(info)
@@ -230,8 +193,8 @@ impl Forge {
     /// Add an uploaded file to its version's version.json, the file put in place: called with
     /// the packages' lock held.
     #[allow(clippy::too_many_arguments)]
-    fn record_upload(&self, p: &Principal, repo: &str, dir: &std::path::Path, package: &str, version: &str, file: &str, info: FileInfo, tmp: tempfile::NamedTempFile, run: Option<u64>, commit: Option<&str>) -> Result<FileInfo> {
-        let mut v = match read_version(dir)? {
+    fn record_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, info: FileInfo, staged: &std::path::Path, run: Option<u64>, commit: Option<&str>) -> Result<FileInfo> {
+        let mut v = match self.packages.version(repo, package, version)? {
             // A version is its creator's (mf-gah.2): no one else adds a file to it, a signed build included.
             Some(v) if v.created_by != p.actor() => {
                 return Err(Error::Refused(serde_json::json!({
@@ -267,17 +230,16 @@ impl Forge {
                 "error": format!("{package} {version} already has {file}: files never change (delete the version to publish it again)")
             })));
         }
-        std::fs::create_dir_all(dir)?;
-        tmp.persist(dir.join(file)).map_err(|e| Error::Internal(e.error.into()))?;
+        self.packages.put_file(repo, package, version, file, staged)?;
         v.files.push(info.clone());
-        write_json(&dir.join("version.json"), &v)?;
+        self.packages.save_version(repo, package, version, &v)?;
         Ok(info)
     }
 
     /// Delete a whole version (an upload cut short, a wrong build). A pinned one stays until
     /// it's unpinned.
     pub fn package_delete(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
-        self.version_dir(repo, package, version)?;
+        self.check_package(repo, Some(package), Some(version))?;
         if let Some(pin) = self.pin_of(repo, package, version)? {
             return Err(Error::Refused(serde_json::json!({
                 "error": format!("{package} {version} is pinned (by {}, {}): unpin it first (mf package unpin)", pin.by, pin.at),
@@ -288,24 +250,18 @@ impl Forge {
         Ok(serde_json::json!({ "deleted": v }))
     }
 
-    /// Remove a version's directory, under the packages lock, and list its files for the next
-    /// backup to remove from the store.
+    /// Remove a version's files and record, under the packages lock, and list its files for the
+    /// next backup to remove from the store.
     pub(crate) fn remove_version(&self, repo: &str, package: &str, version: &str) -> Result<VersionInfo> {
-        let dir = self.version_dir(repo, package, version)?;
+        self.check_package(repo, Some(package), Some(version))?;
         let _g = self.write.lock().unwrap();
-        let lockf = self.packages_dir(repo)?.join(".lock");
-        let v = crate::store::with_file_lock(&lockf, || {
-            Ok((|| -> Result<VersionInfo> {
-                let v = read_version(&dir)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;
-                let mut rels: Vec<String> = v.files.iter().map(|f| format!("{repo}/{package}/{version}/{}", f.name)).collect();
-                rels.push(format!("{repo}/{package}/{version}/version.json"));
-                let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
-                crate::store::gone_add(&c, &rels).map_err(Error::Internal)?;
-                std::fs::remove_dir_all(&dir)?;
-                Ok(v)
-            })())
-        })
-        .map_err(Error::Internal)??;
+        let _lock = self.packages.lock_repo(repo)?;
+        let v = self.packages.version(repo, package, version)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;
+        let mut rels: Vec<String> = v.files.iter().map(|f| format!("{repo}/{package}/{version}/{}", f.name)).collect();
+        rels.push(format!("{repo}/{package}/{version}/version.json"));
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::gone_add(&c, &rels).map_err(Error::Internal)?;
+        self.packages.remove_version(repo, package, version)?;
         Ok(v)
     }
 
@@ -326,7 +282,7 @@ impl Forge {
     }
 
     pub fn package_unpin(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
-        self.version_dir(repo, package, version)?;
+        self.check_package(repo, Some(package), Some(version))?;
         let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
         if !crate::store::unpin(&c, repo, package, version).map_err(Error::Internal)? {
             return Err(Error::NotFound(format!("{package} {version} isn't pinned")));
@@ -377,6 +333,43 @@ mod tests {
         let vs = f.forge.package_versions_view("r", "builds").unwrap();
         assert_eq!(vs[0]["version"], "v2", "newest first: {vs}");
         assert!(vs[0]["run"].is_null() && vs[0]["commit"].is_null(), "{vs}");
+    }
+
+    #[test]
+    fn package_storage_uses_only_the_store() {
+        // mf-chb.6: packages.rs keeps no files itself; backup's package upload reads packages/
+        // through the store too.
+        let packages = include_str!("packages.rs");
+        assert!(!packages.contains(concat!("std::fs", "::")), "packages.rs touches the filesystem directly");
+        let backup = include_str!("backup.rs");
+        let live = backup.split("#[cfg(test)]").next().unwrap_or(backup);
+        assert!(!live.contains(concat!("root.dir.join(\"pack", "ages\")")), "backup scans packages/ directly");
+    }
+
+    #[test]
+    fn package_upload_download_and_delete_go_through_the_injected_store() {
+        use crate::package_store::CountingStore;
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::config::Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let store = std::sync::Arc::new(CountingStore::new(&d.path().join("store")));
+        let forge = Forge::with_package_store(root.clone(), store.clone());
+        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        forge.repo_create(&owner, "r").unwrap();
+        let mut body = &b"built"[..];
+        let info = forge.package_upload(&owner, "r", "builds", "v1", "app.tar.gz", &mut body).unwrap();
+        assert_eq!(info.size, 5);
+        assert_eq!(info.sha256.len(), 64);
+        let (mut r, size) = forge.package_file("r", "builds", "v1", "app.tar.gz").unwrap();
+        let mut got = String::new();
+        r.read_to_string(&mut got).unwrap();
+        assert_eq!((got.as_str(), size), ("built", 5));
+        forge.package_delete(&owner, "r", "builds", "v1").unwrap();
+        assert!(!root.dir.join("packages").exists(), "the root's own packages/ was never touched: {:?}", store.calls());
+        let calls = store.calls();
+        for need in ["stage", "put_file", "save_version", "version", "open_file", "lock_repo", "remove_version"] {
+            assert!(calls.iter().any(|c| c == need), "{need} not called: {calls:?}");
+        }
     }
 
     #[test]

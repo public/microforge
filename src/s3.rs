@@ -169,6 +169,14 @@ impl Client {
         Ok(())
     }
 
+    /// Upload a reader to `key` with its length and sha256 known: no local path or second read
+    /// (mf-chb.6: a backup uploading package files from the package store).
+    pub fn put_reader(&self, key: &str, len: u64, sha: &str, body: Box<dyn Read + Send>) -> Result<()> {
+        let (r, url) = self.request("PUT", key, &[], sha)?;
+        Self::check(r.set("content-length", &len.to_string()).send(body), &format!("PUT {url}"))?;
+        Ok(())
+    }
+
     /// Download `key` into `dest` (through `<dest>.part`, renamed once complete). Returns its size.
     pub fn get_file(&self, key: &str, dest: &Path) -> Result<u64> {
         let (r, url) = self.request("GET", key, &[], EMPTY_SHA256)?;

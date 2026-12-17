@@ -94,7 +94,9 @@ mf package pin builds <commit>        # kept from [retention], e.g. the build an
 mf package pins                       # unpin with mf package unpin builds <commit>
 ```
 
-Packages live in `MF_ROOT/packages/<repo>/<package>/<version>/`. With `[retention]` in mf.toml
+Packages live in `MF_ROOT/packages/<repo>/<package>/<version>/`, behind the package store
+interface (`package_store.rs`, mf-chb.6): the local directory is its only implementation today,
+so an object store or a replica can serve the same files later. With `[retention]` in mf.toml
 (`log_days`, `versions`), mf serve removes CI logs older than `log_days` and every version of a
 package but the newest `versions` and the pinned ones, auditing each (`package_expire`); the
 next backup removes their files' copies from the store. Without it nothing is removed.

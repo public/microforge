@@ -3958,6 +3958,41 @@ mod tests {
     }
 
     #[test]
+    fn publish_files_puts_a_jobs_files_through_the_package_store() {
+        // mf-chb.6: CI's publish path writes the package through the store seam too.
+        use crate::ci_worker::{InProcess, PublishRequest, Worker};
+        use crate::config::Principal;
+        use crate::package_store::CountingStore;
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::config::Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let store = std::sync::Arc::new(CountingStore::new(&d.path().join("store")));
+        let forge = Forge::with_package_store(root.clone(), store.clone());
+        let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        forge.repo_create(&owner, "r").unwrap();
+        let dir = d.path().join("job");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("dist/site"), b"site").unwrap();
+        let sha = "a".repeat(40);
+        let p = workflow::Publish { package: "site".into(), version: "${MF_SHA}".into(), files: vec!["dist/site".into()], sign: vec![] };
+        let log = d.path().join("job.log");
+        let repo = forge.repo("r").unwrap();
+        let worker = InProcess::new(&forge);
+        let req = PublishRequest { repo: "r", repo_path: &repo, run: 7, attempt: 1, sha: &sha, git_ref: MAIN, job_id: "site/publish", publish: &p, dir: &dir, log_path: &log };
+        worker.publish_files(&req).unwrap();
+        let (mut r, size) = forge.package_file("r", "site", &sha, "site").unwrap();
+        let mut got = String::new();
+        r.read_to_string(&mut got).unwrap();
+        assert_eq!((got.as_str(), size), ("site", 4));
+        assert!(!root.dir.join("packages").exists(), "the root's own packages/ was never touched: {:?}", store.calls());
+        let calls = store.calls();
+        for need in ["stage", "put_file", "save_version", "version"] {
+            assert!(calls.iter().any(|c| c == need), "{need} not called: {calls:?}");
+        }
+        assert!(std::fs::read_to_string(&log).unwrap().contains("published site"), "{:?}", std::fs::read_to_string(&log));
+    }
+
+    #[test]
     fn a_publishing_job_on_main_follows_main_before_the_merge_or_publishes_nothing() {
         let t = tempfile::tempdir().unwrap();
         let repo = t.path().join("r.git");

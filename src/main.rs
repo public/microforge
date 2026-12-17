@@ -26,6 +26,7 @@ mod notify;
 mod oidc;
 mod outcome;
 mod packages;
+mod package_store;
 mod release;
 mod restart;
 mod retention;

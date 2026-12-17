@@ -11,6 +11,7 @@
 //! a failure stays a line on stderr.
 
 use crate::config::Root;
+use crate::package_store::{LocalPackageStore, PackageStore};
 use crate::s3::{Client, S3Config};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,11 @@ impl BackupConfig {
 /// One backup: the tarball, uploaded; new package files, uploaded; old tarballs in the store, removed.
 /// Returns what it did, for the log.
 pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
+    let store = LocalPackageStore::new(&root.dir);
+    run_once_using(root, c, &store)
+}
+
+fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Result<String> {
     std::fs::create_dir_all(&c.dir)?;
     let out = Command::new("sh")
         .arg(&c.script)
@@ -94,10 +100,10 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
         crate::store::gone_done(&db, &rel)?;
     }
     let mut sent = 0;
-    for (rel, path) in package_files(&root.dir.join("packages"))? {
+    for rel in store.files().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let key = format!("{pk_prefix}{rel}");
         if !have.contains(&key) {
-            s3.put_file(&key, &path)?;
+            upload_stored_file(&s3, &key, store, &rel)?;
             sent += 1;
         }
     }
@@ -227,28 +233,26 @@ fn newest_tarball(dir: &Path) -> Result<Option<PathBuf>> {
     Ok(v.pop())
 }
 
-/// Every published file under MF_ROOT/packages (relative path, full path), skipping uploads in progress.
-fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut out = vec![];
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            let n = e.file_name().to_string_lossy().to_string();
-            // mf's own working files beside the packages: uploads in progress, locks, imported counters.
-            if n.starts_with('.') || n.ends_with(".tmp") || n.ends_with(".imported") {
-                continue;
-            }
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Ok(rel) = p.strip_prefix(dir) {
-                out.push((rel.to_string_lossy().to_string(), p));
-            }
+/// Upload one package file from the package store to the backup bucket: its length and sha256
+/// are read through the store, then its bytes are sent through the store again (mf-chb.6).
+fn upload_stored_file(s3: &Client, key: &str, store: &dyn crate::package_store::PackageStore, rel: &str) -> Result<()> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut h = sha2::Sha256::new();
+    let mut len = 0u64;
+    let mut buf = vec![0u8; 1 << 16];
+    let mut r = store.open_rel(rel).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
+        len += n as u64;
+        h.update(&buf[..n]);
     }
-    out.sort();
-    Ok(out)
+    let sha = hex::encode(h.finalize());
+    s3.put_reader(key, len, &sha, store.open_rel(rel).map_err(|e| anyhow::anyhow!("{e:?}"))?)?;
+    Ok(())
 }
 
 /// mf serve's schedule: one backup every `every_hours`, counted from the last
@@ -609,6 +613,28 @@ mod tests {
         let b = BackupConfig::load(&fetch_root).unwrap().expect("its [backup]");
         let said = fetch(&b, None, &home.join("restore/fetched")).unwrap();
         assert!(home.join("restore/fetched/mf-backup-20261130T000000Z.tar.gz").is_file(), "{said}");
+    }
+
+    #[test]
+    fn a_backup_uploads_package_files_through_the_store() {
+        use crate::package_store::CountingStore;
+        stand_in_mf();
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        let store_root = d.path().join("store");
+        let dir = store_root.join("packages/proj/builds/v1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mf"), b"from the store").unwrap();
+        let store = CountingStore::new(&store_root);
+        let said = run_once_using(&root, &c, &store).unwrap();
+        assert!(said.contains("1 package file(s) uploaded"), "{said}");
+        assert_eq!(objects.lock().unwrap()["mf/packages/proj/builds/v1/mf"], b"from the store");
+        assert!(!root.dir.join("packages").exists(), "the root's own packages/ was never touched: {:?}", store.calls());
+        let calls = store.calls();
+        assert!(calls.iter().any(|c| c == "files") && calls.iter().filter(|c| *c == "open_rel").count() >= 2, "{calls:?}");
     }
 
     #[test]

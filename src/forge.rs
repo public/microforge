@@ -428,6 +428,9 @@ struct Request {
 
 pub struct Forge {
     pub root: Root,
+    /// Where package files and version records live (mf-chb.6): the local directory under
+    /// MF_ROOT/packages today, behind the store trait.
+    pub(crate) packages: Arc<dyn crate::package_store::PackageStore>,
     /// Serialises the server's own writes (notes, main). Pushes are guarded
     /// by git's ref locking; this covers read-check-write sequences.
     pub(crate) write: Mutex<()>,
@@ -452,7 +455,14 @@ struct TagRelease {
 
 impl Forge {
     pub fn new(root: Root) -> Forge {
-        Forge { root, write: Mutex::new(()), limits: Default::default(), busy: Default::default() }
+        let packages = Arc::new(crate::package_store::LocalPackageStore::new(&root.dir));
+        Forge { root, packages, write: Mutex::new(()), limits: Default::default(), busy: Default::default() }
+    }
+
+    /// A Forge on `root` with a store other than the local directory, for tests of the seam (mf-chb.6).
+    #[cfg(test)]
+    pub(crate) fn with_package_store(root: Root, packages: Arc<dyn crate::package_store::PackageStore>) -> Forge {
+        Forge { root, packages, write: Mutex::new(()), limits: Default::default(), busy: Default::default() }
     }
 
     pub fn repo(&self, name: &str) -> Result<PathBuf> {
@@ -1105,7 +1115,7 @@ impl Forge {
     /// A detached handle for a background board build: shares the data root, not this `Forge`'s
     /// write lock or request counter.
     fn detached(&self) -> Forge {
-        Forge { root: Root { dir: self.root.dir.clone(), config: self.root.config.clone() }, write: Mutex::new(()), limits: self.limits, busy: Default::default() }
+        Forge { root: Root { dir: self.root.dir.clone(), config: self.root.config.clone() }, packages: self.packages.clone(), write: Mutex::new(()), limits: self.limits, busy: Default::default() }
     }
 
     /// Builds one repo's whole board into its cache. Takes its dirty mark before building so a
@@ -2006,8 +2016,8 @@ impl Forge {
         let mut released = vec![];
         for r in &plan.releases {
             for f in &r.version.files {
-                let (path, _) = self.package_file(repo_name, &r.package, &r.built, &f.name)?;
-                let info = self.package_upload(&ci, repo_name, &r.release, name, &f.name, &mut std::fs::File::open(&path)?)?;
+                let (mut body, _) = self.package_file(repo_name, &r.package, &r.built, &f.name)?;
+                let info = self.package_upload(&ci, repo_name, &r.release, name, &f.name, &mut *body)?;
                 if info.sha256 != f.sha256 {
                     return Err(Error::Internal(anyhow::anyhow!("releasing {name}: {} changed on the way ({} != {})", f.name, info.sha256, f.sha256)));
                 }
