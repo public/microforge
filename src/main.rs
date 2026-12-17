@@ -1,5 +1,6 @@
 mod adapters;
 mod approvals;
+mod archive;
 mod audit;
 mod backup;
 mod base;
@@ -287,6 +288,14 @@ enum Cmd {
     },
     /// Post the open issues commits on main name on each repo's standing Beads bead now (mf-qqn).
     Orphans {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// One-time pass: archive branches mf's audit says landed under refs/mf/merged/, leaving
+    /// unmerged branches and branches pushed to since alone (mf-dlf.6).
+    Archive {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
@@ -1045,6 +1054,24 @@ fn run(cli: Cli) -> Result<i32> {
                 root.config = c.clone();
             }
             println!("{}", orphans::run_once(&root)?);
+        }
+        Cmd::Archive { root, config } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let done = archive::archive_recorded(&root)?;
+            if cli.json {
+                let rows: Vec<_> = done.iter().map(|(repo, git_ref, archived)| serde_json::json!({ "repo": repo, "ref": git_ref, "archived": archived })).collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else if done.is_empty() {
+                println!("no merged branches to archive");
+            } else {
+                for (repo, git_ref, archived) in &done {
+                    println!("{repo}: {git_ref} -> {archived}");
+                }
+                println!("archived {} branch(es)", done.len());
+            }
         }
         Cmd::Release { cmd: ReleaseCmd::Keygen { out } } => {
             let key = release::keygen(out)?;

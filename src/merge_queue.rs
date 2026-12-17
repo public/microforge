@@ -1513,7 +1513,7 @@ fn merge_passing_batch(
             refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
         }
         let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
-        match forge.merge_with(&p, &e.repo, &e.git_ref, approvals, changes) {
+        match forge.merge_with(&p, &e.repo, &e.git_ref, approvals, changes, refs) {
             Ok(_) => {
                 set_ref(refs, &cand_ref(e), None);
                 e.state = "merged".into();

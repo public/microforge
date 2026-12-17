@@ -690,6 +690,19 @@ impl Forge {
         }
     }
 
+    /// Read-only review lookups also find a merged branch under its archive ref, so its closed
+    /// review stays readable after mf moves the live branch out of `refs/heads/` (mf-dlf.6).
+    fn review_head(&self, repo: &std::path::Path, branch: &str) -> Result<(String, String)> {
+        let full = git::branch_ref(branch).map_err(|e| Error::BadRequest(e.to_string()))?;
+        if let Some(sha) = git::resolve(repo, &full)? {
+            return Ok((full, sha));
+        }
+        match crate::archive::archived_head(repo, &full)? {
+            Some(sha) => Ok((full, sha)),
+            None => Err(Error::NotFound(format!("no branch {branch:?}"))),
+        }
+    }
+
     /// One commit's CI as people should read it (queued while it waits in the spool).
     pub fn ci_of(&self, repo_name: &str, sha: &str) -> Result<Option<CiNote>> {
         let repo = self.repo(repo_name)?;
@@ -762,7 +775,7 @@ impl Forge {
     /// Everything the gate looks at for a branch, and whether it would pass.
     pub fn status(&self, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
-        let (full, sha) = self.head(&repo, branch)?;
+        let (full, sha) = self.review_head(&repo, branch)?;
         let ci = self.ci_seen(repo_name, self.ci_note(&repo, &sha)?, &sha, &self.spooled()?);
         let reviews = self.reviews(&repo, &sha)?;
         let main = git::resolve(&repo, MAIN)?;
@@ -924,12 +937,13 @@ impl Forge {
         let repo = self.repo(repo_name)?;
         let approvals = crate::approvals::MfApprovals::new(&self.root);
         let changes = crate::change_requests::MfChangeRequests::new(self, repo_name, &repo);
-        self.merge_with(p, repo_name, branch, &approvals, &changes)
+        let refs = crate::refs::BareRefs::new(&repo);
+        self.merge_with(p, repo_name, branch, &approvals, &changes, &refs)
     }
 
     /// `merge` through the given approvals and change-request adapters (the merge queue passes
-    /// its own, so tests can drive it with fakes).
-    pub(crate) fn merge_with(&self, p: &Principal, repo_name: &str, branch: &str, approvals: &dyn crate::approvals::Approvals, changes: &dyn crate::change_requests::ChangeRequests) -> Result<Value> {
+    /// its own, so tests can drive it with fakes). The branch is archived through `refs` (mf-dlf.6).
+    pub(crate) fn merge_with(&self, p: &Principal, repo_name: &str, branch: &str, approvals: &dyn crate::approvals::Approvals, changes: &dyn crate::change_requests::ChangeRequests, refs: &dyn crate::refs::Refs) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         if full == MAIN {
@@ -1018,7 +1032,14 @@ impl Forge {
         {
             eprintln!("mf merge: recording main before {}: {e:#}", &sha[..12]);
         }
-        let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main, "human_only": human_only, "approval": approval }));
+        let archived = match crate::archive::archive_landed(refs, &full, &sha) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("mf: archiving {full} after merge: {e:#}");
+                None
+            }
+        };
+        let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main, "human_only": human_only, "approval": approval, "archived": archived }));
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
         let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![] };
@@ -1090,7 +1111,7 @@ impl Forge {
     /// since main (what an agent reads after pushing fixes).
     pub fn review_show(&self, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
-        let (full, head) = self.head(&repo, branch)?;
+        let (full, head) = self.review_head(&repo, branch)?;
         let main = git::resolve(&repo, MAIN)?;
         let mut commits = git::rev_list(&repo, &head, main.as_deref(), 500)?;
         // A merged branch has no commits beyond main; its head still has its reviews.
@@ -1171,7 +1192,7 @@ impl Forge {
     /// still to act on (open and addressed).
     pub fn review_threads(&self, repo_name: &str, branch: &str, open_only: bool) -> Result<Value> {
         let repo = self.repo(repo_name)?;
-        let (full, head) = self.head(&repo, branch)?;
+        let (full, head) = self.review_head(&repo, branch)?;
         let Some((n, at, doc)) = crate::review::of_branch(&repo, &full)? else {
             return Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": [] }));
         };

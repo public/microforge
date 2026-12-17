@@ -4,6 +4,15 @@
    bare repo (`main`, branches, `refs/notes/ci`, `refs/mf/reviews/<n>`). The server's
    own bookkeeping (tokens, the CI spool, the merge queue, pins) is in `mf.db`.
 
+   Merged branches are archived, not kept live or deleted: when a branch lands and still
+   points at the commit that landed, mf moves it to `refs/mf/merged/<name>/<sha12>` in the
+   same compare-and-swap step after the merge (an unmerged branch, or one pushed to since,
+   is never touched), and records the archived ref in the merge's outcome. Nothing reads
+   `refs/mf/merged/` for CI, the queue or the page. Restore one with plain git:
+   `git push origin refs/mf/merged/<name>/<sha12>:refs/heads/<name>`. `mf archive` (and the
+   maintenance pass) makes the same move for branches mf's audit already records as landed,
+   at the head that landed.
+
 2. **One binary.** `mf` (Rust) serves git over HTTP and a JSON API, and the CLI
    calls the same core. Every command has `--json`, so agents never need a browser.
 

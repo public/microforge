@@ -163,7 +163,7 @@ pub fn merged(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &str, prev
 
 /// Who a branch's owner is for mf-wbi.1's notices and these (mf-wbi.2): the agent in the branch's
 /// latest review request, else the issue's assignee in Beads, else whoever pushed it last.
-fn owner_of(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str, issue: Option<&str>) -> Option<String> {
+pub(crate) fn owner_of(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str, issue: Option<&str>) -> Option<String> {
     let from_review = crate::base::repo(root, repo)
         .ok()
         .and_then(|r| crate::review::of_branch(&r, full_ref).ok().flatten())

@@ -172,6 +172,22 @@ draft branch (`mf review draft <branch>`) opts out until `mf review request` or 
 `mf review request -m` on a head already requested only updates its notes, with no second notice
 (mf-wbi.3).
 
+## Archived merged branches
+
+When a branch lands on `main`, mf moves it from `refs/heads/<name>` to
+`refs/mf/merged/<name>/<sha12>` if it still points at the commit that landed; a branch pushed
+to since, or never merged, is untouched. The merge's outcome and `mf outcome` record the
+archived ref. Restore one with plain git:
+
+```sh
+git push origin refs/mf/merged/<name>/<sha12>:refs/heads/<name>
+```
+
+`mf archive` is the one-time pass for branches mf's audit already records as merged (it takes
+`--root`/`--config` like `mf orphans`; the maintenance pass runs it too). Nothing reads
+`refs/mf/merged/` for CI, the queue or the page, and the nightly orphans report lists unmerged
+branches idle over 14 days with their owners.
+
 ## The merge queue
 
 `mf merge --queue` works as GitHub's merge queue does (mf-grr.6). Each queued branch is tested as

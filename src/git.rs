@@ -141,6 +141,24 @@ pub fn branches_not_merged(repo: &Path, main: &str) -> Result<Vec<(String, Strin
     Ok(run(c)?.lines().filter_map(|l| l.split_once(' ').map(|(r, s)| (r.to_string(), s.to_string()))).collect())
 }
 
+/// Unmerged branches with their heads and commit dates (author, committer; unix seconds), for the
+/// nightly idle-branch report (mf-dlf.6).
+pub fn unmerged_branch_activity(repo: &Path, main: &str) -> Result<Vec<(String, String, i64, i64)>> {
+    let mut c = git(repo);
+    c.args(["for-each-ref", "--format=%(refname)%09%(objectname)%09%(authordate:unix)%09%(committerdate:unix)", &format!("--no-merged={main}"), "refs/heads/"]);
+    Ok(run(c)?
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() < 2 || f[0].is_empty() || f[1].is_empty() {
+                return None;
+            }
+            let date = |i: usize| f.get(i).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            Some((f[0].to_string(), f[1].to_string(), date(2), date(3)))
+        })
+        .collect())
+}
+
 /// Each branch's nearest other branch whose head is in its history, from one `rev-list` of the
 /// repo's open branches (mf-nqs): the branch it is stacked on, as full ref -> full ref. Breadth
 /// first from each head, so the one with the fewest commits between wins; heads on `main` are not

@@ -121,6 +121,15 @@ fn report_repo(root: &Root, db: &Connection, repo: &str, path: &Path) -> Result<
             text.push_str(&format!("- `{id}` — {title} ({status}) — latest commit `{sha}`: {subject}\n"));
         }
     }
+    let idle = idle_branches(root, db, repo, path)?;
+    text.push_str(&format!("\n## Unmerged branches idle over 14 days: {}\n\n", idle.len()));
+    if idle.is_empty() {
+        text.push_str("No unmerged branch has been idle over 14 days.\n");
+    } else {
+        for (branch, head, owner, days) in &idle {
+            text.push_str(&format!("- `{branch}` — owner `{owner}` — idle {days} days (head `{head}`)\n"));
+        }
+    }
     let key = format!("orphans_bead:{repo}");
     let standing = match crate::store::meta_get(db, &key)? {
         Some(id) => crate::issues::try_issue(root, repo, &id)?.map(|_| id),
@@ -147,6 +156,29 @@ fn report_repo(root: &Root, db: &Connection, repo: &str, path: &Path) -> Result<
     };
     crate::issues::comment(root, repo, &bead, text).with_context(|| format!("commenting on {repo}'s {bead}"))?;
     Ok(open.len())
+}
+
+/// Unmerged branches (not on main) whose head commit has been idle for more than 14 days, with
+/// their owners (the same owner rule the wake notices use: latest review requester, then the
+/// branch's issue assignee, then the last pusher).
+fn idle_branches(root: &Root, db: &Connection, repo: &str, path: &Path) -> Result<Vec<(String, String, String, i64)>> {
+    let Some(main) = crate::git::resolve(path, crate::base::MAIN)? else { return Ok(vec![]) };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let cutoff = now - 14 * 24 * 3600;
+    let mut out = vec![];
+    for (full, head, author, committer) in crate::git::unmerged_branch_activity(path, &main)? {
+        let dates: Vec<i64> = [author, committer].into_iter().filter(|d| *d > 0).collect();
+        let Some(&at) = dates.iter().min() else { continue };
+        if at >= cutoff {
+            continue;
+        }
+        let issue = crate::base::issue_of(&full);
+        let owner = crate::wake::owner_of(root, db, repo, &full, issue.as_deref()).unwrap_or_else(|| "unknown".into());
+        let branch = full.strip_prefix("refs/heads/").unwrap_or(&full).to_string();
+        out.push((branch, head, owner, (now - at) / (24 * 3600)));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
 }
 
 /// Commits reachable from `refs/heads/main` (newest first): (full sha, subject, full message).
@@ -407,6 +439,45 @@ mod tests {
             assert_eq!((st.creates.len(), st.comments.len()), (2, 3), "{:?}", st.comments);
             assert_eq!(st.comments[2].0, "orphans-bead-2");
         }
+    }
+
+
+    #[test]
+    fn the_report_lists_idle_unmerged_branches_with_their_owners_but_not_fresh_or_archived_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        let bd = fake_bd(&[]);
+        write_config(&root, &bd.url);
+        repo_with_main(d.path(), &root, "r", &["initial commit"], &[]);
+        let repo = root.repos_dir().join("r.git");
+        let work = d.path().join("work-r");
+        // A branch whose head commit was authored and committed 30 days ago, last pushed by dev1.
+        sh(&work, &["checkout", "-q", "-b", "agent/mf-55v-old"]);
+        std::fs::write(work.join("old"), "old").unwrap();
+        sh(&work, &["add", "-A"]);
+        let old = std::process::Command::new("git").current_dir(&work).args(["commit", "-q", "-m", "old work (mf-55v)"]).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z").env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z").status().unwrap();
+        assert!(old.success());
+        sh(&work, &["push", "-q", repo.to_str().unwrap(), "agent/mf-55v-old:refs/heads/agent/mf-55v-old"]);
+        // A fresh unmerged branch is not idle; an archived merged branch is not in refs/heads.
+        sh(&work, &["checkout", "-q", "-b", "agent/mf-66v-fresh", "main"]);
+        std::fs::write(work.join("fresh"), "fresh").unwrap();
+        sh(&work, &["add", "-A"]);
+        sh(&work, &["commit", "-q", "-m", "fresh work (mf-66v)"]);
+        sh(&work, &["push", "-q", repo.to_str().unwrap(), "agent/mf-66v-fresh:refs/heads/agent/mf-66v-fresh"]);
+        let head = sh(&work, &["rev-parse", "agent/mf-66v-fresh"]);
+        sh(&repo, &["update-ref", &format!("refs/mf/merged/agent/mf-77v-archived/{}", &head[..12]), &head]);
+        {
+            let c = crate::store::open(&root.dir).unwrap();
+            crate::store::set_branch_owner(&c, "r", "refs/heads/agent/mf-55v-old", "dev1").unwrap();
+        }
+        let out = run_once(&root).unwrap();
+        assert!(out.contains("r (0 open)"), "{out}");
+        let st = bd.state.lock().unwrap();
+        let text = st.comments[0].1["text"].as_str().unwrap();
+        assert!(text.contains("`agent/mf-55v-old` — owner `dev1` — idle"), "{text}");
+        assert!(!text.contains("agent/mf-66v-fresh"), "a fresh branch is not idle:\n{text}");
+        assert!(!text.contains("mf-77v-archived"), "archived branches are not live:\n{text}");
     }
 
     #[test]

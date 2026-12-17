@@ -5673,7 +5673,12 @@ fn a_restart_during_a_queued_branchs_test_doesnt_drop_it_from_the_queue() {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let main = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "main"]).output().unwrap());
-        let b = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "agent/mf-91-b"]).output().unwrap());
+        let b = Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "--verify", "--quiet", "agent/mf-91-b"]).output().unwrap();
+        // A merged branch is archived out of refs/heads/ (mf-dlf.6); a dropped branch stays.
+        if !b.status.success() {
+            break;
+        }
+        let b = String::from_utf8_lossy(&b.stdout);
         let merged = Command::new("git").arg("--git-dir").arg(&bare).args(["merge-base", "--is-ancestor", b.trim(), main.trim()]).status().unwrap().success();
         if merged {
             break;
@@ -6534,7 +6539,7 @@ fn a_branchs_outcome_over_http_still_reads_after_the_branch_is_deleted() {
     // No main run to replace the branch's CI note, so the head's own run stays the record.
     ok(&mf(&s, &tok, &["ci", "drain"]));
     ok(&a(&["merge", "agent/mf-em5-e"]));
-    ok(&git(&work, &["push", "-q", "origin", "--delete", "agent/mf-em5-e"]));
+    // The merge archived the branch out of refs/heads/, so it is gone before outcome is asked.
 
     let v = json(&a(&["outcome", "agent/mf-em5-e", "--json"]));
     assert_eq!(v["branches"].as_array().unwrap().len(), 1, "{v}");

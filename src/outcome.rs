@@ -147,7 +147,8 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
                 h.merges.push(json!({
                     "sha": l["sha"], "at": l["at"], "previous_main": l["previous_main"],
                     "by": l["actor"], "on_behalf_of": l["on_behalf_of"], "role": l["role"],
-                    "human_only": l["human_only"], "approval": l["approval"], "seq": l["seq"],
+                    "human_only": l["human_only"], "approval": l["approval"], "archived": l["archived"],
+                    "seq": l["seq"],
                 }));
             }
             // A review event carries the branch and commit even when the branch is gone; it also
@@ -168,6 +169,11 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
                     "how": l["how"], "range": l["range"], "suspects": l["suspects"],
                     "unattributed": l["unattributed"], "at": l["at"], "seq": l["seq"],
                 }));
+            }
+            "archive" => {
+                if let Some(m) = h.merges.iter_mut().rev().find(|m| m["sha"] == l["sha"]) {
+                    m["archived"] = l["archived"].clone();
+                }
             }
             "merge_queue_drop" => {
                 let why = l["why"].as_str().unwrap_or("");

@@ -65,12 +65,24 @@ pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
             None
         }
     };
+    // The one-time archive pass runs with maintenance too (mf-dlf.6): only branches mf's audit
+    // already records as merged, and only while they still point at the landed head.
+    let archived = match crate::archive::archive_recorded(root) {
+        Ok(v) => v.len(),
+        Err(e) => {
+            failed.push(format!("archive ({e:#})"));
+            0
+        }
+    };
     if !failed.is_empty() {
         bail!("gc'd {}; failed: {}", done.join(", "), failed.join("; "));
     }
     let mut said = format!("gc'd {} repo(s), pruning objects unreachable since {prune}", done.len());
     if let Some(r) = lfs {
         said.push_str(&format!("; lfs: {}", r.summary()));
+    }
+    if archived > 0 {
+        said.push_str(&format!("; archived {archived} merged branch(es)"));
     }
     Ok(said)
 }
