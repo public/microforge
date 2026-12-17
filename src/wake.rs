@@ -162,19 +162,36 @@ pub fn merged(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &str, prev
 }
 
 /// Who a branch's owner is for mf-wbi.1's notices and these (mf-wbi.2): the agent in the branch's
-/// latest review request, else the issue's assignee in Beads, else whoever pushed it last.
+/// latest review request, else the issue's assignee in Beads, else whoever pushed it last. The
+/// first of those that has a wicket identity wins: agents that share a token (mf's pi and Sonnet
+/// devs all request review as `mf-dev`) are not live agents, so a notice to one would be dropped
+/// while the bead's assignee, who is, never hears (2026-12-17). With none reachable, the first
+/// named, so a report can still say who it is.
 pub(crate) fn owner_of(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str, issue: Option<&str>) -> Option<String> {
     let from_review = crate::base::repo(root, repo)
         .ok()
         .and_then(|r| crate::review::of_branch(&r, full_ref).ok().flatten())
         .and_then(|(_, _, d)| d.verdicts.iter().rev().find(|v| v.verdict == "request").map(|v| v.actor.clone()));
-    from_review
-        .or_else(|| {
-            let id = issue?;
-            let v = crate::issues::try_issue(root, repo, id).ok().flatten()?;
-            v["assignee"].as_str().filter(|a| !a.is_empty()).map(str::to_string)
-        })
-        .or_else(|| crate::store::branch_owner(c, repo, full_ref).ok().flatten())
+    let reachable = |a: &String| crate::store::identity(c, a, WICKET).ok().flatten().is_some();
+    if let Some(a) = from_review.as_ref().filter(|a| reachable(a)) {
+        return Some(a.clone());
+    }
+    let assignee = issue.and_then(|id| {
+        let v = crate::issues::try_issue(root, repo, id).ok().flatten()?;
+        v["assignee"].as_str().filter(|a| !a.is_empty()).map(str::to_string)
+    });
+    if let Some(a) = assignee.as_ref().filter(|a| reachable(a)) {
+        return Some(a.clone());
+    }
+    let pusher = crate::store::branch_owner(c, repo, full_ref).ok().flatten();
+    if let Some(a) = pusher.as_ref().filter(|a| reachable(a)) {
+        return Some(a.clone());
+    }
+    let first = from_review.or(assignee).or(pusher);
+    if let Some(a) = &first {
+        eprintln!("mf: {repo}: {full_ref}'s owner {a} has no wicket identity (mf identity add {a} wicket <spiffe id>): its notices go nowhere");
+    }
+    first
 }
 
 /// A message's first lines and characters, and whether anything was left out (mf-wbi.2): enough of
@@ -1096,6 +1113,28 @@ mod tests {
         assert!(comments.starts_with("1. line 1\n2. line 2") && !comments.contains("15. line 15"), "the first lines, not all of it: {b}");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(got.lock().unwrap().len(), 1, "nobody else was told: {:?}", got.lock().unwrap());
+    }
+
+    #[test]
+    fn a_requester_with_no_wicket_identity_passes_the_notice_to_the_next_owner_who_has_one() {
+        // 2026-12-17: mf's devs share the mf-dev token, so the review requester (the first owner
+        // candidate) is mf-dev, which is no live agent. Its changes verdict went nowhere while the
+        // branch's real owner, reachable further down the rule, never heard.
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "mfpi1", WICKET, "spiffe://t/z/mf-dev-pi/a/mfpi1").unwrap();
+        let shared = Principal { user: "mf-dev".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let branch = "feature/shared-token";
+        f.commit(branch, Some("main"), "work");
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "mfpi1").unwrap();
+        f.forge.request_review(&shared, "r", branch, None, None).unwrap();
+        f.forge.review(&f.owner, "r", branch, "changes", Some("1. fix it".into())).unwrap();
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "the notice reaches someone: {sent:?}");
+        assert_eq!(sent[0]["to"], "spiffe://t/z/mf-dev-pi/a/mfpi1", "{:?}", sent[0]);
+        assert_eq!(sent[0]["body"]["owner"], "mfpi1", "{:?}", sent[0]);
     }
 
     #[test]
