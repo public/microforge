@@ -84,20 +84,59 @@ fn queue_board_dirty_marker(root: &Path, repo: &str) -> PathBuf {
 /// Says a repo's cached board answer is out of date; the merge queue view has its own mark.
 fn mark_board_dirty(root: &Path, repo: &str) {
     let p = queue_board_dirty_marker(root, repo);
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Some(dir) = p.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        eprintln!("mf queue: marking {repo}'s board dirty: creating {}: {e}", dir.display());
     }
-    let _ = std::fs::write(&p, b"");
+    if let Err(e) = std::fs::write(&p, b"") {
+        eprintln!("mf queue: marking {repo}'s board dirty: writing {}: {e}", p.display());
+    }
 }
 
 /// Says a repo's cached queue answers are out of date (mf-g5o). Cheap enough for every write path.
 pub fn mark_queue_dirty(root: &Path, repo: &str) {
     for p in [queue_dirty_marker(root, repo), queue_board_dirty_marker(root, repo)] {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        if let Some(dir) = p.parent()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            eprintln!("mf queue: marking {repo} dirty: creating {}: {e}", dir.display());
         }
-        let _ = std::fs::write(&p, b"");
+        if let Err(e) = std::fs::write(&p, b"") {
+            eprintln!("mf queue: marking {repo} dirty: writing {}: {e}", p.display());
+        }
     }
+}
+
+/// Removes scratch space; a leftover path does not change the caller's result.
+fn remove_dir_best_effort(path: &Path) {
+    // best effort because this only clears scratch space, never state a caller relies on.
+    if let Err(e) = std::fs::remove_dir_all(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("mf: removing scratch directory {}: {e}", path.display());
+    }
+}
+
+/// Lists a run's log directory; a missing directory is simply empty, and other read errors are
+/// logged because a run whose logs cannot be read must not fail the read itself.
+fn log_dir_entries(dir: &Path, what: &str) -> Vec<std::fs::DirEntry> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
+        Err(e) => {
+            eprintln!("mf: {what}: reading {}: {e}", dir.display());
+            return vec![];
+        }
+    };
+    rd.filter_map(|e| match e {
+        Ok(e) => Some(e),
+        Err(e) => {
+            eprintln!("mf: {what}: reading {}: {e}", dir.display());
+            None
+        }
+    })
+    .collect()
 }
 
 /// Takes the merge queue view's flag, so a write that happens during the build marks the repo again.
@@ -145,7 +184,7 @@ fn queue_build_once<T>(repo: &Path, wait: std::time::Duration, build: impl FnOnc
     if !mine {
         let (done, cv) = &*slot;
         let g = done.lock().unwrap();
-        let _ = cv.wait_timeout_while(g, wait, |d| !*d).unwrap();
+        let (_guard, _timed_out) = cv.wait_timeout_while(g, wait, |d| !*d).unwrap();
         return None;
     }
     // Ends the build for waiters however `build` ends.
@@ -257,18 +296,17 @@ impl Drop for BoardBuildGauge {
 
 /// Runs a board build closure with the tests' in-flight gauge and delay hook. The caller must
 /// own the board's build slot (board_build_once or a BuildClaim).
-fn board_build_now<T>(repo: &Path, build: impl FnOnce() -> T) -> T {
-    let key = board_build_key(repo);
+fn board_build_now<T>(_repo: &Path, build: impl FnOnce() -> T) -> T {
     #[cfg(test)]
-    let _gauge = BoardBuildGauge::enter(&key);
+    let _gauge = BoardBuildGauge::enter(&board_build_key(_repo));
     #[cfg(test)]
     {
+        let key = board_build_key(_repo);
         let delay = BOARD_BUILD_TEST.lock().unwrap().as_ref().and_then(|m| m.get(&key)).map_or(0, |b| b.delay_ms);
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay));
         }
     }
-    let _ = &key;
     build()
 }
 
@@ -343,7 +381,9 @@ fn fill_against(repo: &std::path::Path, main: &str, shas: &[String], threads: us
             sc.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let Some(sha) = todo.get(i) else { break };
-                let _ = against(repo, main, sha);
+                if let Err(e) = against(repo, main, sha) {
+                    eprintln!("mf queue: working out {} against {main} in {}: {e:#}", sha, repo.display());
+                }
             });
         }
     });
@@ -351,7 +391,14 @@ fn fill_against(repo: &std::path::Path, main: &str, shas: &[String], threads: us
 
 /// One pass of the merge-queue view warmer over every repo.
 fn warm_merge_views(forge: &Forge) {
-    for name in forge.repo_list().unwrap_or_default() {
+    let names = match forge.repo_list() {
+        Ok(names) => names,
+        Err(e) => {
+            eprintln!("mf queue: listing repos to warm: {e:#}");
+            return;
+        }
+    };
+    for name in names {
         if let Err(e) = forge.warm_queue(&name) {
             eprintln!("mf queue: warming {name}: {e:?}");
         }
@@ -360,7 +407,14 @@ fn warm_merge_views(forge: &Forge) {
 
 /// One pass of the whole-board warmer over every repo.
 fn warm_boards(forge: &Forge) {
-    for name in forge.repo_list().unwrap_or_default() {
+    let names = match forge.repo_list() {
+        Ok(names) => names,
+        Err(e) => {
+            eprintln!("mf queue: listing repos to warm: {e:#}");
+            return;
+        }
+    };
+    for name in names {
         if let Err(e) = forge.warm_board(&name) {
             eprintln!("mf queue: warming {name}'s board: {e:?}");
         }
@@ -397,7 +451,14 @@ fn against(repo: &std::path::Path, main: &str, sha: &str) -> Result<Against> {
         return Ok(a.clone());
     }
     let all_in = git::patches_all_in(repo, main, sha)?;
-    let a = Against { all_in, merge: if all_in { json!({}) } else { merge_json(repo, Some(main), sha) }, ahead: git::count_between(repo, main, sha).ok() };
+    let ahead = match git::count_between(repo, main, sha) {
+        Ok(n) => Some(n),
+        Err(e) => {
+            eprintln!("mf queue: counting commits between {main} and {sha} in {}: {e:#}", repo.display());
+            None
+        }
+    };
+    let a = Against { all_in, merge: if all_in { json!({}) } else { merge_json(repo, Some(main), sha) }, ahead };
     let mut g = AGAINST.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     if m.len() > 20_000 {
@@ -470,8 +531,15 @@ impl Forge {
     }
 
     pub fn repo_list(&self) -> Result<Vec<String>> {
-        let mut names: Vec<String> = std::fs::read_dir(self.root.repos_dir())?
-            .filter_map(|e| e.ok())
+        let repos_dir = self.root.repos_dir();
+        let mut names: Vec<String> = std::fs::read_dir(&repos_dir)?
+            .filter_map(|e| match e {
+                Ok(e) => Some(e),
+                Err(e) => {
+                    eprintln!("mf repo list: reading {}: {e}", repos_dir.display());
+                    None
+                }
+            })
             .filter_map(|e| e.file_name().to_str()?.strip_suffix(".git").map(str::to_string))
             .filter(|n| !n.starts_with('.')) // imports in progress
             .collect();
@@ -496,7 +564,16 @@ impl Forge {
     pub fn audit_show(&self, repo_name: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (text, head) = crate::audit::read(&repo)?;
-        let lines: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let lines: Vec<Value> = text
+            .lines()
+            .filter_map(|l| match serde_json::from_str(l) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("mf audit: {}: unreadable line: {e}", repo.display());
+                    None
+                }
+            })
+            .collect();
         let (verified, line_head) = match crate::audit::verify_repo(&repo, None) {
             Ok(c) => (json!(true), json!(c.head)),
             Err(e) => (json!(format!("{e:#}")), Value::Null),
@@ -557,7 +634,7 @@ impl Forge {
         // Build it out of sight, then move it into place, so a failed or
         // half-done import never shows up as a repo.
         let tmp = self.root.repos_dir().join(format!(".import-{name}-{}.git", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        remove_dir_best_effort(&tmp);
         let mut lfs = crate::lfs::Imported::default();
         let mut landed = false;
         let result = (|| -> anyhow::Result<()> {
@@ -579,9 +656,9 @@ impl Forge {
             Ok(())
         })();
         if let Err(e) = result {
-            let _ = std::fs::remove_dir_all(&tmp);
+            remove_dir_best_effort(&tmp);
             if landed {
-                let _ = std::fs::remove_dir_all(&path);
+                remove_dir_best_effort(&path);
             }
             return Err(Error::BadRequest(format!("import failed: {e:#}")));
         }
@@ -629,8 +706,20 @@ impl Forge {
         } else {
             crate::store::RUN_BRANCH
         };
-        let c = crate::store::open(&self.root.dir).ok()?;
-        crate::store::run_time_typical(&c).ok()?.get(&(repo_name.to_string(), kind)).copied()
+        let c = match crate::store::open(&self.root.dir) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("mf: run timing for {repo_name}: opening the store: {e:#}");
+                return None;
+            }
+        };
+        match crate::store::run_time_typical(&c) {
+            Ok(typical) => typical.get(&(repo_name.to_string(), kind)).copied(),
+            Err(e) => {
+                eprintln!("mf: run timing for {repo_name}: {e:#}");
+                None
+            }
+        }
     }
 
     pub fn ci_note(&self, repo: &std::path::Path, sha: &str) -> Result<Option<CiNote>> {
@@ -1081,7 +1170,16 @@ impl Forge {
         // A merge ask that no longer stands is left out: its commit is on main already (an
         // approval of an earlier commit carried over, mf-1ta), or its branch is gone or has moved
         // on (a merge of the new head asks, or carries over, anew).
-        let approvals: Vec<Value> = crate::passkeys::waiting_for(&self.root, &p.user).unwrap_or_default().into_iter().filter(|a| self.merge_ask_stands(a["action"].as_str().unwrap_or(""))).collect();
+        let approvals: Vec<Value> = match crate::passkeys::waiting_for(&self.root, &p.user) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("mf: reading waiting approvals for {}: {e:#}; showing none", p.user);
+                Vec::new()
+            }
+        }
+        .into_iter()
+        .filter(|a| self.merge_ask_stands(a["action"].as_str().unwrap_or("")))
+        .collect();
         let mut mains = vec![];
         for name in self.repo_list()?.into_iter().filter(|r| p.may_use(r)) {
             let repo = self.repo(&name)?;
@@ -1108,8 +1206,27 @@ impl Forge {
         let Some((sha, rest)) = rest.split_once(" into main of ") else { return true };
         let repo_name = rest.split(',').next().unwrap_or("");
         let Ok(repo) = self.repo(repo_name) else { return false };
-        let head = git::resolve(&repo, git_ref).ok().flatten();
-        let on_main = git::resolve(&repo, MAIN).ok().flatten().is_some_and(|m| git::is_ancestor(&repo, sha, &m).unwrap_or(false));
+        let head = match git::resolve(&repo, git_ref) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("mf: checking merge ask in {repo_name}: resolving {git_ref}: {e:#}");
+                None
+            }
+        };
+        let on_main = match git::resolve(&repo, MAIN) {
+            Ok(Some(m)) => match git::is_ancestor(&repo, sha, &m) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("mf: checking merge ask in {repo_name}: is {sha} on {m}: {e:#}");
+                    false
+                }
+            },
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("mf: checking merge ask in {repo_name}: resolving {MAIN}: {e:#}");
+                false
+            }
+        };
         head.as_deref() == Some(sha) && !on_main
     }
 
@@ -1128,7 +1245,8 @@ impl Forge {
     /// Builds one repo's whole board into its cache. Takes its dirty mark before building so a
     /// write during the build marks it again.
     fn build_board(&self, name: &str, path: &Path, fill_threads: usize) -> Result<Vec<Value>> {
-        let _ = take_board_dirty(&self.root.dir, name);
+        // best effort because taking the mark only controls when the cache next rebuilds.
+        take_board_dirty(&self.root.dir, name);
         let started = chrono::Utc::now();
         let items = self.queue_with(Some(name), fill_threads, None, None, false)?.as_array().cloned().unwrap_or_default();
         board_cache_put(path, items.clone(), started, chrono::Utc::now());
@@ -1148,7 +1266,9 @@ impl Forge {
         std::thread::spawn(move || {
             let _claim = claim;
             let built = board_build_now(&path, || forge.build_board(&name, &path, fill_threads).map(|_| ()).inspect_err(|_| mark_board_dirty(&forge.root.dir, &name)));
-            let _ = built;
+            if let Err(e) = built {
+                eprintln!("mf queue: building {name}'s board: {e}");
+            }
         });
     }
 
@@ -1269,9 +1389,9 @@ impl Forge {
         cached(&fingerprint).ok_or_else(|| Error::Unavailable(format!("{name}'s queue inputs are still being built: retry shortly")))
     }
 
-    fn build_queue_base(&self, name: &str, repo: &Path) -> Result<QueueBase> {
+    fn build_queue_base(&self, _name: &str, repo: &Path) -> Result<QueueBase> {
         let main = crate::git::resolve(repo, MAIN)?;
-        let conf = crate::repoconf::RepoConfig::load(repo).unwrap_or_default();
+        let conf = crate::repoconf::RepoConfig::load_or_default(repo);
         let all_branches: Vec<(String, String)> = match &main {
             Some(m) => crate::git::branches_not_merged(repo, m)?,
             None => crate::git::branches(repo)?,
@@ -1313,7 +1433,6 @@ impl Forge {
             Some(m) if all_branches.len() > 1 => crate::git::stacked_heads(repo, m, &all_branches)?,
             _ => Default::default(),
         };
-        let _ = name;
         Ok(QueueBase { main, branches: all_branches, conf, all_reviews, requests, requested_refs, review_notes, threads_open, newest, ci_notes, stacked })
     }
 
@@ -1378,11 +1497,18 @@ impl Forge {
             true => Default::default(),
             false => git::notes_for(&repo, CI_NOTES, &shas)?
                 .into_iter()
-                .filter_map(|(s, n)| serde_json::from_str::<CiNote>(&n).ok().filter(|n| n.sha == s).map(|n| (s, n)))
+                .filter_map(|(s, n)| match serde_json::from_str::<CiNote>(&n) {
+                    Ok(note) if note.sha == s => Some((s, note)),
+                    Ok(_) => None,
+                    Err(e) => {
+                        eprintln!("mf queue: {name}: unreadable CI note for {s}: {e}");
+                        None
+                    }
+                })
                 .collect(),
         };
         let batch = crate::merge_queue::batch_block(name, &entries, &notes_map, crate::merge_queue::batch_size(self, name));
-        let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
+        let conf = crate::repoconf::RepoConfig::load_or_default(&repo);
         let all_reviews = crate::review::if_migrated(&repo)?;
         let threads_open = all_reviews.as_deref().map(crate::review::threads_open_of).unwrap_or_default();
         let mut places = vec![];
@@ -1506,8 +1632,20 @@ impl Forge {
         let mut items = vec![];
         let spooled = self.spooled()?;
         // When each waiting commit was queued, and when a running one started: the queue page's timing.
-        let since = crate::store::open(&self.root.dir).and_then(|c| crate::store::spool_since(&c)).unwrap_or_default();
-        let typical = crate::store::open(&self.root.dir).and_then(|c| crate::store::run_time_typical(&c)).unwrap_or_default();
+        let since = match crate::store::open(&self.root.dir).and_then(|c| crate::store::spool_since(&c)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("mf queue: reading spool timing: {e:#}");
+                Default::default()
+            }
+        };
+        let typical = match crate::store::open(&self.root.dir).and_then(|c| crate::store::run_time_typical(&c)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("mf queue: reading run timing: {e:#}");
+                Default::default()
+            }
+        };
         let typical_of = |name: &str, kind: i64| typical.get(&(name.to_string(), kind)).copied();
         let places = crate::merge_queue::places(self);
         let drops = crate::merge_queue::drops(self);
@@ -1524,7 +1662,14 @@ impl Forge {
                 true => Default::default(),
                 false => git::notes_for(&repo, CI_NOTES, &cand_shas)?
                     .into_iter()
-                    .filter_map(|(s, n)| serde_json::from_str::<CiNote>(&n).ok().filter(|n| n.sha == s).map(|n| (s, n)))
+                    .filter_map(|(s, n)| match serde_json::from_str::<CiNote>(&n) {
+                        Ok(note) if note.sha == s => Some((s, note)),
+                        Ok(_) => None,
+                        Err(e) => {
+                            eprintln!("mf queue: {name}: unreadable CI note for {s}: {e}");
+                            None
+                        }
+                    })
                     .collect(),
             };
             let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci, crate::merge_queue::batch_size(self, &name));
@@ -1552,7 +1697,13 @@ impl Forge {
             // works out a branch's merge state only for those (mf-cv9). The whole board is only
             // built for an explicit --all caller (actor is None).
             let owned: Option<std::collections::HashSet<String>> = actor.map(|actor| {
-                let owners = crate::store::open(&self.root.dir).and_then(|c| crate::store::branch_owners(&c, &name)).unwrap_or_default();
+                let owners = match crate::store::open(&self.root.dir).and_then(|c| crate::store::branch_owners(&c, &name)) {
+                    Ok(owners) => owners,
+                    Err(e) => {
+                        eprintln!("mf queue: {name}: reading branch owners: {e:#}");
+                        Default::default()
+                    }
+                };
                 all_branches.iter().filter(|(full, _)| owners.get(full).is_some_and(|a| a == actor)).map(|(full, _)| full.clone()).collect()
             });
             let entry_refs: std::collections::HashSet<&str> = repo_places.iter().map(|(_, full, ..)| full.as_str()).collect();
@@ -1562,12 +1713,17 @@ impl Forge {
                 Some(mine) => all_branches.into_iter().filter(|(full, _)| mine.contains(full) || entry_refs.contains(full.as_str()) || requested_refs.contains(full) || all_reviews.is_none()).collect(),
                 None => all_branches,
             };
-            let when_green: std::collections::HashMap<String, crate::merge_queue::WhenGreen> = crate::merge_queue::when_green_requests(self)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|w| w.repo == name)
-                .map(|w| (w.git_ref.clone(), w))
-                .collect();
+            let when_green: std::collections::HashMap<String, crate::merge_queue::WhenGreen> = match crate::merge_queue::when_green_requests(self) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("mf queue: {name}: reading when-green requests: {e:#}; showing none");
+                    Vec::new()
+                }
+            }
+            .into_iter()
+            .filter(|w| w.repo == name)
+            .map(|w| (w.git_ref.clone(), w))
+            .collect();
             let check_shas: Vec<String> = branches.iter().filter(|(full, _)| owned.as_ref().is_none_or(|mine| mine.contains(full))).map(|(_, s)| s.clone()).collect();
             // Only the branches this caller may see in full need their merge state worked out.
             if !known_only
@@ -1817,7 +1973,13 @@ impl Forge {
         let mut rows: Vec<(String, String, Option<CiNote>, bool)> = branches
             .into_iter()
             .map(|(r, sha)| {
-                let note = notes.get(&sha).and_then(|n| serde_json::from_str::<CiNote>(n).ok());
+                let note = notes.get(&sha).and_then(|n| match serde_json::from_str::<CiNote>(n) {
+                    Ok(note) => Some(note),
+                    Err(e) => {
+                        eprintln!("mf branches: {repo_name}: unreadable CI note for {sha}: {e}");
+                        None
+                    }
+                });
                 let ci = self.ci_seen(repo_name, note, &sha, &spooled);
                 let key = (repo_name.to_string(), sha.clone());
                 let waiting_first = ci.is_none() && (spooled.contains(&key) || taken.contains(&key));
@@ -2066,7 +2228,16 @@ impl Forge {
     /// mark the queue's copy stale. The caller holds `write`.
     fn write_review_event(&self, p: &Principal, repo: &Path, repo_name: &str, full: &str, sha: &str, review: &Review) -> Result<()> {
         git::note_update(repo, REVIEW_NOTES, sha, |cur| {
-            let mut all: Vec<Review> = cur.as_deref().and_then(|c| serde_json::from_str(c).ok()).unwrap_or_default();
+            let mut all: Vec<Review> = match cur.as_deref() {
+                None => vec![],
+                Some(c) => match serde_json::from_str(c) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("mf: {repo_name}: unreadable review note for {sha}: {e}");
+                        vec![]
+                    }
+                },
+            };
             all.push(review.clone());
             Some(serde_json::to_string(&all).unwrap())
         })?;
@@ -2111,7 +2282,7 @@ impl Forge {
     /// verdict means it already has one; a head that has moved is left alone.
     pub fn auto_request_review(&self, repo_name: &str, full_ref: &str, sha: &str) -> Result<bool> {
         let repo = self.repo(repo_name)?;
-        let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
+        let conf = crate::repoconf::RepoConfig::load_or_default(&repo);
         if conf.reviewers.is_empty() {
             return Ok(false);
         }
@@ -2252,18 +2423,15 @@ impl Forge {
         }
         // Each job of the run that kept artifacts: (job, its artifacts directory).
         let prefix = format!("{run}-");
-        let mut jobs: Vec<(String, PathBuf)> = std::fs::read_dir(&logs)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .filter_map(|e| {
-                        let name = e.file_name().to_str()?.to_string();
-                        let j = name.strip_prefix(&prefix)?.strip_suffix(".out")?.replacen('.', "/", 1);
-                        let d = e.path().join("artifacts");
-                        d.is_dir().then_some((j, d))
-                    })
-                    .collect()
+        let mut jobs: Vec<(String, PathBuf)> = log_dir_entries(&logs, "artifacts")
+            .into_iter()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                let j = name.strip_prefix(&prefix)?.strip_suffix(".out")?.replacen('.', "/", 1);
+                let d = e.path().join("artifacts");
+                d.is_dir().then_some((j, d))
             })
-            .unwrap_or_default();
+            .collect();
         jobs.retain(|(j, _)| job.is_none_or(|want| want == j));
         jobs.sort();
         match path {
@@ -2305,7 +2473,16 @@ impl Forge {
             Err(_) => self.rev(&repo, rev)?.ok_or_else(|| Error::NotFound(format!("no branch or commit {rev}")))?,
         };
         let note = git::note_show(&repo, crate::ci::ANNOTATION_NOTES, &sha)?;
-        let all: Value = note.and_then(|n| serde_json::from_str(&n).ok()).unwrap_or_else(|| json!({}));
+        let all: Value = match note {
+            None => json!({}),
+            Some(n) => match serde_json::from_str(&n) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("mf annotations: {repo_name} at {sha}: unreadable note: {e}");
+                    json!({})
+                }
+            },
+        };
         Ok(json!({ "sha": sha, "jobs": all }))
     }
 
@@ -2322,18 +2499,15 @@ impl Forge {
             return std::fs::read_to_string(p).map_err(|_| Error::NotFound(format!("job {j} of run {run} left no summary")));
         }
         let prefix = format!("{run}-");
-        let mut parts: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .filter_map(|e| {
-                        let name = e.file_name().to_str()?.to_string();
-                        let job = name.strip_prefix(&prefix)?.strip_suffix(".out")?.replacen('.', "/", 1);
-                        let p = e.path().join("summary.md");
-                        p.is_file().then_some((job, p))
-                    })
-                    .collect()
+        let mut parts: Vec<(String, PathBuf)> = log_dir_entries(&dir, "summaries")
+            .into_iter()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                let job = name.strip_prefix(&prefix)?.strip_suffix(".out")?.replacen('.', "/", 1);
+                let p = e.path().join("summary.md");
+                p.is_file().then_some((job, p))
             })
-            .unwrap_or_default();
+            .collect();
         parts.sort();
         if parts.is_empty() {
             return Err(Error::NotFound(format!("no job of run {run} left a summary")));
@@ -2341,7 +2515,7 @@ impl Forge {
         let mut out = String::new();
         for (job, path) in parts {
             out.push_str(&format!("===== {job}\n"));
-            out.push_str(&std::fs::read_to_string(path).unwrap_or_default());
+            out.push_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?);
             if !out.ends_with('\n') {
                 out.push('\n');
             }
@@ -2362,22 +2536,24 @@ impl Forge {
                 .map_err(|_| Error::NotFound(format!("no log for job {j} of run {run}")));
         }
         let prefix = format!("{run}-");
-        let mut parts: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .filter_map(|e| {
-                        let name = e.file_name().to_str()?.to_string();
-                        let job = name.strip_prefix(&prefix)?.strip_suffix(".log")?.replacen('.', "/", 1);
-                        Some((job, e.path()))
-                    })
-                    .collect()
+        let mut parts: Vec<(String, PathBuf)> = log_dir_entries(&dir, "logs")
+            .into_iter()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                let job = name.strip_prefix(&prefix)?.strip_suffix(".log")?.replacen('.', "/", 1);
+                Some((job, e.path()))
             })
-            .unwrap_or_default();
+            .collect();
         parts.sort();
-        let mut out = std::fs::read_to_string(crate::ci::log_file(&dir, run, None)).unwrap_or_default();
+        let combined = crate::ci::log_file(&dir, run, None);
+        let mut out = match std::fs::read_to_string(&combined) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(Error::Internal(anyhow::Error::new(e).context(format!("reading {}", combined.display())))),
+        };
         for (job, path) in parts {
             out.push_str(&format!("===== {job}\n"));
-            out.push_str(&std::fs::read_to_string(path).unwrap_or_default());
+            out.push_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?);
         }
         if out.is_empty() {
             return Err(Error::NotFound(format!("no log for run {run}")));
@@ -3144,5 +3320,13 @@ mod tests {
         assert!(all.as_array().unwrap().iter().any(|r| r["ref"] == "refs/heads/agent/a"), "{all}");
     }
 
+    #[test]
+    fn a_malformed_repo_config_falls_back_to_the_defaults_in_the_queue() {
+        // mf-b38.3 review: a broken .mf/config.toml on main must not fail the queue view.
+        let f = crate::testfx::fx();
+        f.commit_file("main", None, ".mf/config.toml", "not = [valid");
+        assert!(crate::repoconf::RepoConfig::load(&f.bare).is_err());
+        assert!(f.forge.queue(Some("r")).is_ok(), "the queue view still answers with the defaults");
+    }
 
 }

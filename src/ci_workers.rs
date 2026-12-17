@@ -149,7 +149,9 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             // A config change away from spawn leaves no feed to adopt or stop boxes on: the runs
             // are queued again as any restart's were, and their records go.
             for b in &records {
-                crate::store::spawn_box_remove(&c, &b.secret).ok();
+                if let Err(e) = crate::store::spawn_box_remove(&c, &b.secret) {
+                    eprintln!("mf ci: forgetting box {} of run {} {}: {e:#}", b.run_id, b.run, b.job);
+                }
             }
             return (adoptions, keep);
         }
@@ -161,7 +163,9 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             // No feed to answer 410 on: just forget the records, without gateway calls that can't
             // stop anything when the feed itself didn't start.
             for b in &records {
-                crate::store::spawn_box_remove(&c, &b.secret).ok();
+                if let Err(e) = crate::store::spawn_box_remove(&c, &b.secret) {
+                    eprintln!("mf ci: forgetting box {} of run {} {}: {e:#}", b.run_id, b.run, b.job);
+                }
             }
             return (adoptions, keep);
         }
@@ -312,7 +316,9 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
     }
     if let Ok(c) = crate::store::open(&forge.root.dir) {
         for g in &gone {
-            let _ = crate::store::worker_forget(&c, g);
+            if let Err(e) = crate::store::worker_forget(&c, g) {
+                eprintln!("mf ci: forgetting stopped worker {g}: {e:#}");
+            }
         }
     }
 }
@@ -409,7 +415,15 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
     let mut n = 0;
     let mut adopted = vec![];
     // Commits already waiting in the spool: a run queued again by an earlier restart isn't twice.
-    let waiting: std::collections::HashSet<(String, String)> = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_waiting(&c)).map(|v| v.into_iter().map(|j| (j.repo, j.sha)).collect()).unwrap_or_default();
+    // Recovery still runs if the spool can't be read: treat none as waiting rather than skip
+    // marking interrupted notes (a run requeued by an earlier restart may be queued once more).
+    let waiting: std::collections::HashSet<(String, String)> = match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_waiting(&c)) {
+        Ok(v) => v.into_iter().map(|j| (j.repo, j.sha)).collect(),
+        Err(e) => {
+            eprintln!("mf ci: reading the spool for interrupted runs: {e:#}; treating none as waiting");
+            Default::default()
+        }
+    };
     for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let repo = forge.repo(&name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         for sha in git::note_list(&repo, crate::base::CI_NOTES)? {
@@ -501,7 +515,13 @@ pub fn restart_safe_many(forge: &Forge, running: &[(String, String)]) -> Vec<boo
         let Ok(c) = crate::store::open(&forge.root.dir) else { continue };
         let now = chrono::Utc::now().timestamp();
         for i in idx {
-            let Some(note) = notes.get(&running[i].1).and_then(|n| serde_json::from_str::<CiNote>(n).ok()) else { continue };
+            let Some(note) = notes.get(&running[i].1).and_then(|n| match serde_json::from_str::<CiNote>(n) {
+                Ok(note) => Some(note),
+                Err(e) => {
+                    eprintln!("mf ci: {name}@{}: unreadable CI note: {e}", running[i].1);
+                    None
+                }
+            }) else { continue };
             if note.sha != running[i].1 {
                 continue;
             }
@@ -550,8 +570,10 @@ pub(crate) fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
         let outcome = await_remote(&c, r.id, &r.profile, Duration::from_secs(r.timeout_s.max(0) as u64), adopted_at);
         // As execute() does: after what the job (or its runner) logged, how it ended, so a
         // skipped job's log doesn't end on "waiting for a runner".
-        if let Err(e) = &outcome {
-            let _ = crate::ci_worker::append_log(Path::new(&r.log), format!("microforge: {e:#}\n").as_bytes());
+        if let Err(e) = &outcome
+            && let Err(log_err) = crate::ci_worker::append_log(Path::new(&r.log), format!("microforge: {e:#}\n").as_bytes())
+        {
+            eprintln!("mf ci: writing {}: {log_err:#}", r.log);
         }
         let (status, summary) = match outcome {
             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
@@ -574,7 +596,13 @@ pub(crate) fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
     let (status, summary) = verdict(&note, &continue_on_error_jobs(&repo, sha, &note.git_ref));
     note.status = status.into();
     note.summary = Some(format!("{summary} (finished after a restart)"));
-    note.duration_s = chrono::DateTime::parse_from_rfc3339(&note.started).ok().map(|t| (chrono::Utc::now().timestamp() - t.timestamp()).max(0) as u64);
+    note.duration_s = match chrono::DateTime::parse_from_rfc3339(&note.started) {
+        Ok(t) => Some((chrono::Utc::now().timestamp() - t.timestamp()).max(0) as u64),
+        Err(e) => {
+            eprintln!("mf ci: {repo_name}@{}: unreadable run start time {:?}: {e}", &sha[..12.min(sha.len())], note.started);
+            None
+        }
+    };
     crate::ci_worker::InProcess::new(forge).post_result(repo_name, &note)?;
     eprintln!("mf ci: {repo_name}@{}: run {} taken over after a restart: {status}", &sha[..12.min(sha.len())], note.run);
     concluded(forge, repo_name, &repo, &note);

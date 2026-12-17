@@ -53,9 +53,13 @@ const CANDIDATE_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else {
 /// it stopped.
 pub fn cancel_unneeded(forge: &Forge) -> usize {
     let mut n = 0;
-    let candidates: Vec<(String, String)> = crate::merge_queue::load(forge)
-        .map(|v| v.into_iter().filter(|e| e.open() && e.state == "rebased").filter_map(|e| e.sha.map(|s| (e.repo, s))).collect())
-        .unwrap_or_default();
+    let candidates: Vec<(String, String)> = match crate::merge_queue::load(forge) {
+        Ok(v) => v.into_iter().filter(|e| e.open() && e.state == "rebased").filter_map(|e| e.sha.map(|s| (e.repo, s))).collect(),
+        Err(e) => {
+            eprintln!("mf ci: cancelling unneeded runs: reading the merge queue: {e}");
+            vec![]
+        }
+    };
     // Read before the lock: a repo read under it would hold up every run starting or ending.
     let live: Vec<(String, String, String, bool, Instant)> = LIVE.lock().unwrap().iter().filter(|l| l.git_ref != MAIN && !l.stop.load(std::sync::atomic::Ordering::SeqCst)).map(|l| (l.repo.clone(), l.sha.clone(), l.git_ref.clone(), l.queue, l.since)).collect();
     for (repo_name, sha, git_ref, queue, since) in live {

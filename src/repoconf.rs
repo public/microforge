@@ -75,6 +75,31 @@ impl RepoConfig {
         }
     }
 
+    /// `load`, but a broken config logs once per distinct error and falls back to the defaults
+    /// instead of failing the queue view, warmer or gate: a bad `.mf/config.toml` must not make
+    /// the repo unusable (mf-b38.3 review).
+    pub fn load_or_default(repo: &Path) -> RepoConfig {
+        use std::sync::{Mutex, OnceLock};
+        static LOGGED: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, String>>> = OnceLock::new();
+        match Self::load(repo) {
+            Ok(c) => {
+                if let Some(all) = LOGGED.get() {
+                    all.lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
+                }
+                c
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let mut all = LOGGED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+                if all.get(repo).map(String::as_str) != Some(msg.as_str()) {
+                    eprintln!("mf: {}: reading {}: {msg}; using the defaults", repo.display(), PATH);
+                    all.insert(repo.to_path_buf(), msg);
+                }
+                RepoConfig::default()
+            }
+        }
+    }
+
     pub fn parse(s: &str) -> Result<RepoConfig> {
         toml::from_str(s).with_context(|| format!("{PATH} on main"))
     }

@@ -170,7 +170,13 @@ fn permits() -> &'static Permits {
 }
 
 pub(crate) fn set_permits(jobs: usize) {
-    let _ = PERMITS.set(Permits::new(jobs));
+    match PERMITS.set(Permits::new(jobs)) {
+        Ok(()) => {}
+        Err(_) => {
+            // best effort because the permit pool is a process-wide singleton; a later setup keeps the first.
+            eprintln!("mf ci: job permits are already set; keeping the existing pool");
+        }
+    }
 }
 
 pub(crate) fn take_permit() -> impl Drop {
@@ -721,6 +727,32 @@ fn find<'a>(slots: &'a HashMap<String, Slot>, secret: &str) -> Option<&'a Slot> 
     slots.iter().find(|(k, _)| same(k, secret)).map(|(_, v)| v)
 }
 
+/// Sends a feed answer; the box may already have closed its connection.
+fn respond_best_effort(req: crate::http::Request, resp: crate::http::Response) {
+    // best effort because the box may have closed the connection before reading the answer.
+    if let Err(e) = req.respond(resp) {
+        eprintln!("mf ci: answering a box's feed request: {e}");
+    }
+}
+
+/// Removes a scratch or marker file; a leftover one is harmless.
+fn remove_file_best_effort(path: &Path) {
+    // best effort because a leftover scratch or marker file does not change the result.
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("mf ci: removing {}: {e}", path.display());
+    }
+}
+
+/// Appends to a box's log; a failed write must not stop the box or its wait.
+fn append_log_best_effort(f: &mut File, text: &str) {
+    // best effort because a box log write failing must not stop the job or its bookkeeping.
+    if let Err(e) = f.write_all(text.as_bytes()) {
+        eprintln!("mf ci: writing to a box's log: {e}");
+    }
+}
+
 /// Notes that a job's box has asked for its payload.
 fn mark_fetched(slots: &Mutex<HashMap<String, Slot>>, secret: &str) {
     let mut g = slots.lock().unwrap();
@@ -736,7 +768,7 @@ fn mark_fetched(slots: &Mutex<HashMap<String, Slot>>, secret: &str) {
 fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut req: crate::http::Request) {
     use std::io::{BufRead, Read as _};
     let refuse = |req: crate::http::Request, code: u16, why: &str| {
-        let _ = req.respond(crate::http::Response::from_string(format!("{why}\n")).with_status_code(code));
+        respond_best_effort(req, crate::http::Response::from_string(format!("{why}\n")).with_status_code(code));
     };
     let Some(git) = git else {
         return refuse(req, 403, "this job may fetch none of this forge's repos ([ci.spawn.git_reads])");
@@ -765,7 +797,16 @@ fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut re
     let mut cmd = std::process::Command::new("git");
     cmd.arg("http-backend")
         .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env(
+            "PATH",
+            match std::env::var("PATH") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("mf ci: reading PATH for git http-backend: {e}; using an empty PATH");
+                    String::new()
+                }
+            },
+        )
         .env("GIT_PROJECT_ROOT", &git.repos_dir)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("PATH_INFO", format!("/{repo}/{rest}"))
@@ -790,15 +831,19 @@ fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut re
     };
     let mut stdin = child.stdin.take().unwrap();
     std::thread::spawn(move || {
-        let _ = stdin.write_all(&body);
+        if let Err(e) = stdin.write_all(&body) {
+            eprintln!("mf ci: writing a git fetch's request body to git http-backend: {e}");
+        }
     });
     let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
     // CGI: headers, a blank line, then the body.
     let (mut code, mut headers) = (200u16, vec![]);
     loop {
         let mut line = String::new();
-        if out.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        match out.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return refuse(req, 500, &format!("reading git http-backend's headers: {e}")),
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -806,16 +851,25 @@ fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut re
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("Status") {
-                code = v.split_whitespace().next().and_then(|c| c.parse().ok()).unwrap_or(500);
+                code = match v.split_whitespace().next().map(str::parse::<u16>) {
+                    Some(Ok(c)) => c,
+                    Some(Err(e)) => {
+                        eprintln!("mf ci: git http-backend gave an unreadable Status line {v:?}: {e}");
+                        500
+                    }
+                    None => 500,
+                };
             } else {
                 headers.push((k.trim().to_string(), v.trim().to_string()));
             }
         }
     }
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if let Err(e) = child.wait() {
+            eprintln!("mf ci: waiting for git http-backend: {e}");
+        }
     });
-    let _ = req.respond(crate::http::Response::new(code, headers, Box::new(out), None));
+    respond_best_effort(req, crate::http::Response::new(code, headers, Box::new(out), None));
 }
 
 fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
@@ -828,7 +882,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
         let git = find(&slots.lock().unwrap(), secret).map(|s| s.git.clone());
         match git {
             None => {
-                let _ = req.respond(not_found());
+                respond_best_effort(req, not_found());
             }
             Some(git) => serve_git(git.as_deref(), repo, &rest.join("/"), query, req),
         }
@@ -837,7 +891,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
     let (secret, what) = match parts.as_slice() {
         ["job", s, w] => (s.to_string(), w.to_string()),
         _ => {
-            let _ = req.respond(not_found());
+            respond_best_effort(req, not_found());
             return;
         }
     };
@@ -846,7 +900,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
         find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone(), s.stop.clone()))
     };
     let Some((payload, log, result, received, out, stop)) = found else {
-        let _ = req.respond(not_found());
+        respond_best_effort(req, not_found());
         return;
     };
     if what == "payload" {
@@ -855,10 +909,11 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
     match what.as_str() {
         "payload" => match File::open(payload.as_path()) {
             Ok(f) => {
-                let _ = req.respond(crate::http::Response::from_file(f));
+                respond_best_effort(req, crate::http::Response::from_file(f));
             }
-            Err(_) => {
-                let _ = req.respond(not_found());
+            Err(e) => {
+                eprintln!("mf ci: opening a box's payload {}: {e}", payload.display());
+                respond_best_effort(req, not_found());
             }
         },
         "log" => {
@@ -869,28 +924,32 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let mut f = log.lock().unwrap();
-                        let _ = f.write_all(&buf[..n]);
-                        let _ = f.flush();
+                        if let Err(e) = f.write_all(&buf[..n]) {
+                            eprintln!("mf ci: writing a box's log: {e}");
+                        }
+                        if let Err(e) = f.flush() {
+                            eprintln!("mf ci: flushing a box's log: {e}");
+                        }
                         received.fetch_add(n as u64, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
             }
-            let _ = req.respond(crate::http::Response::from_string("ok\n"));
+            respond_best_effort(req, crate::http::Response::from_string("ok\n"));
         }
         // How much of its log the box has sent: after a broken stream it sends the rest.
         // Whether its run still wants it (mf-b5a): 410 once a merge queue run has failed.
         "alive" => {
             let stopped = stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
-            let _ = req.respond(if stopped { crate::http::Response::from_string("its run is decided\n").with_status_code(410) } else { crate::http::Response::from_string("ok\n") });
+            respond_best_effort(req, if stopped { crate::http::Response::from_string("its run is decided\n").with_status_code(410) } else { crate::http::Response::from_string("ok\n") });
         }
         "logsize" => {
-            let _ = req.respond(crate::http::Response::from_string(received.load(std::sync::atomic::Ordering::SeqCst).to_string()));
+            respond_best_effort(req, crate::http::Response::from_string(received.load(std::sync::atomic::Ordering::SeqCst).to_string()));
         }
         // A job's $MF_OUT, as a tarball (mf-pvx.1). Past the cap (with room for tar's headers)
         // none of it is kept, and a `.toobig` beside it says so.
         "out" => {
             let Some(dest) = out else {
-                let _ = req.respond(not_found());
+                respond_best_effort(req, not_found());
                 return;
             };
             let cap = OUT_MAX_BYTES + OUT_MAX_FILES as u64 * 1024 + (1 << 20);
@@ -898,8 +957,10 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
             let ok = File::create(&part).and_then(|mut f| std::io::copy(&mut std::io::Read::take(req.as_reader(), cap + 1), &mut f));
             let resp = match ok {
                 Ok(n) if n > cap => {
-                    let _ = std::fs::remove_file(&part);
-                    let _ = File::create(dest.with_extension("toobig"));
+                    remove_file_best_effort(&part);
+                    if let Err(e) = File::create(dest.with_extension("toobig")) {
+                        eprintln!("mf ci: marking {} too big: {e}", dest.display());
+                    }
                     crate::http::Response::from_string("too big\n").with_status_code(413)
                 }
                 Ok(_) => match std::fs::rename(&part, dest.as_path()) {
@@ -908,33 +969,43 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
                 },
                 Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
             };
-            let _ = req.respond(resp);
+            respond_best_effort(req, resp);
         }
         "result" => {
             let Some(dest) = result else {
-                let _ = req.respond(not_found());
+                respond_best_effort(req, not_found());
                 return;
             };
             let part = dest.with_extension("part");
             let ok = File::create(&part).and_then(|mut f| std::io::copy(req.as_reader(), &mut f)).and_then(|_| std::fs::rename(&part, dest.as_path()));
-            let _ = req.respond(match ok {
+            respond_best_effort(req, match ok {
                 Ok(()) => crate::http::Response::from_string("ok\n"),
                 Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
             });
         }
         "exit" => {
             let mut body = String::new();
-            let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
-            let code = body.trim().parse::<i32>().ok();
+            if let Err(e) = std::io::Read::read_to_string(req.as_reader(), &mut body) {
+                eprintln!("mf ci: reading a box's exit report: {e}");
+            }
+            let code = match body.trim().parse::<i32>() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    if !body.trim().is_empty() {
+                        eprintln!("mf ci: unreadable exit code {:?}: {e}", body.trim());
+                    }
+                    None
+                }
+            };
             let mut g = slots.lock().unwrap();
             let key = g.keys().find(|k| same(k, &secret)).cloned();
             if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
                 s.exit = s.exit.or(code);
             }
-            let _ = req.respond(crate::http::Response::from_string("ok\n"));
+            respond_best_effort(req, crate::http::Response::from_string("ok\n"));
         }
         _ => {
-            let _ = req.respond(not_found());
+            respond_best_effort(req, not_found());
         }
     }
 }
@@ -950,7 +1021,10 @@ pub fn call(gateway: &str, tool: &str, args: Value, timeout: Duration) -> Result
         .send_string(&body.to_string());
     let text = match resp {
         Ok(r) => r.into_string()?,
-        Err(ureq::Error::Status(code, r)) => bail!("gateway {tool}: HTTP {code}: {}", r.into_string().unwrap_or_default()),
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_else(|e| format!("(reading the error body: {e})"));
+            bail!("gateway {tool}: HTTP {code}: {body}")
+        }
         Err(e) => return Err(e).with_context(|| format!("gateway {tool} ({gateway})")),
     };
     // A JSON answer, or a server-sent event stream whose last data line is it.
@@ -1029,7 +1103,14 @@ fn end_str(v: &Value, k: &str) -> Option<String> {
 
 /// The node a child's run_finished names, if this wicket names one (mf-30k).
 fn node_of_end(m: &str) -> Option<String> {
-    end_str(&serde_json::from_str(m).ok()?, "node")
+    match serde_json::from_str(m) {
+        Ok(v) => end_str(&v, "node"),
+        Err(e) => {
+            // best effort because an older wicket or a plain message may not be JSON.
+            eprintln!("mf ci: a box's end message is not JSON: {e}");
+            None
+        }
+    }
 }
 
 /// A box's end in a few words for the job log: the status, cause and note wicket gave, rather
@@ -1164,7 +1245,7 @@ fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: 
     }
     let node = feed.node(&secret);
     feed.slots.lock().unwrap().remove(&secret);
-    std::fs::remove_file(&tarball).ok();
+    remove_file_best_effort(&tarball);
     ended.map(|ended| BoxEnd { ended, node })
 }
 
@@ -1184,6 +1265,18 @@ fn pack(boxdir: &Path, tarball: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Nodes to avoid are placement advice: if the database can't be read, log it and start with
+/// none rather than fail a job's box start (mf-b38.3 review).
+fn avoid_or_empty(root: &Path, except: Option<&str>) -> Vec<String> {
+    match crate::ci_nodes::avoid(root, except) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("mf ci: reading nodes to avoid: {e:#}; starting with none");
+            Vec::new()
+        }
+    }
+}
+
 /// Runs a box, and a box that ends for an infrastructure reason (not the job's own) once more,
 /// with the node it failed on avoided (mf-30k). `infra` says why an end is the infrastructure's
 /// (None: the job's own). Both ends are counted against the node they ran on, and the job's log
@@ -1195,7 +1288,7 @@ pub fn run_retrying<F>(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Pat
 where
     F: Fn(&Ended, &str) -> Option<String>,
 {
-    let mut avoid = crate::ci_nodes::avoid(root, None).unwrap_or_default();
+    let mut avoid = avoid_or_empty(root, None);
     for n in child.nodes.avoid {
         if !avoid.contains(n) {
             avoid.push(n.clone());
@@ -1212,8 +1305,9 @@ where
             Err(e) if is_setup_failure(&e) && !retried_setup => {
                 retried_setup = true;
                 let line = format!("microforge: retried: mf's own setup failed: {e:#}\n");
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
-                    let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+                match std::fs::OpenOptions::new().create(true).append(true).open(log) {
+                    Ok(mut f) => append_log_best_effort(&mut f, &line),
+                    Err(e) => eprintln!("mf ci: opening {} to log a retry: {e}", log.display()),
                 }
             }
             Err(e) => return Err(e),
@@ -1231,15 +1325,16 @@ where
         Some(n) => format!("microforge: retried on {n}: {why}\n"),
         None => format!("microforge: retried: {why}\n"),
     };
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
-        let _ = std::io::Write::write_all(&mut f, line.as_bytes());
+    match std::fs::OpenOptions::new().append(true).open(log) {
+        Ok(mut f) => append_log_best_effort(&mut f, &line),
+        Err(e) => eprintln!("mf ci: opening {} to log a retry: {e}", log.display()),
     }
     // The failed node too, and any node that became suspect since the first spawn.
     if let Some(n) = &node
         && !avoid.contains(n) {
             avoid.push(n.clone());
         }
-    for n in crate::ci_nodes::avoid(root, None).unwrap_or_default() {
+    for n in avoid_or_empty(root, None) {
         if !avoid.contains(&n) {
             avoid.push(n);
         }
@@ -1247,8 +1342,8 @@ where
     // What the failed box sent is not the retried box's: an out or publish tar from the box that
     // ended, or its "too big" mark, would otherwise be read as the box that ran now.
     for p in [result, mf_out].into_iter().flatten() {
-        std::fs::remove_file(p).ok();
-        std::fs::remove_file(p.with_extension("toobig")).ok();
+        remove_file_best_effort(p);
+        remove_file_best_effort(&p.with_extension("toobig"));
     }
     let asked = Nodes { avoid: &avoid, prefer: child.nodes.prefer, only: child.nodes.only };
     let from = log_len(log);
@@ -1260,7 +1355,14 @@ where
 }
 
 fn log_len(log: &Path) -> u64 {
-    std::fs::metadata(log).map(|m| m.len()).unwrap_or(0)
+    match std::fs::metadata(log) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            eprintln!("mf ci: reading log size {}: {e}", log.display());
+            0
+        }
+    }
 }
 
 /// What one attempt wrote to the job's log: the log is shared with the job's notices and an
@@ -1268,8 +1370,14 @@ fn log_len(log: &Path) -> u64 {
 fn log_since(log: &Path, from: u64) -> String {
     use std::io::{Read, Seek};
     let mut s = Vec::new();
-    if let Ok(mut f) = std::fs::File::open(log) {
-        let _ = f.seek(std::io::SeekFrom::Start(from)).and_then(|_| f.read_to_end(&mut s));
+    match std::fs::File::open(log) {
+        Ok(mut f) => {
+            if let Err(e) = f.seek(std::io::SeekFrom::Start(from)).and_then(|_| f.read_to_end(&mut s)) {
+                eprintln!("mf ci: reading log since byte {from} from {}: {e}", log.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("mf ci: opening log {}: {e}", log.display()),
     }
     String::from_utf8_lossy(&s).into_owned()
 }
@@ -1323,7 +1431,10 @@ fn under_its_limit(cause: &str) -> bool {
     let size = |key: &str| -> Option<f64> {
         let rest = &cause[cause.find(key)? + key.len()..];
         let mut it = rest.trim_start().split([',', ')']).next()?.split_whitespace();
-        let n: f64 = it.next()?.parse().ok()?;
+        let n: f64 = match it.next()?.parse() {
+            Ok(n) => n,
+            Err(_) => return None,
+        };
         let unit = it.next().unwrap_or("b").to_ascii_lowercase();
         Some(n * match unit.trim_end_matches('b').trim_end_matches('i') { "k" => 1024.0, "m" => 1048576.0, "g" => 1073741824.0, _ => 1.0 })
     };
@@ -1378,7 +1489,7 @@ pub fn canary(r: &SpawnRunner, feed: &Feed, node: &str, image: Option<&str>, mem
     let dir = tempfile::Builder::new().prefix("mf-canary-").tempdir_in(root)?;
     std::fs::write(dir.path().join("run.sh"), "# A canary box (mf-30k): it proves the node runs a job.\ntrue\n")?;
     let only = [node.to_string()];
-    let avoid = crate::ci_nodes::avoid(root, Some(node)).unwrap_or_default();
+    let avoid = avoid_or_empty(root, Some(node));
     let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, prefer: &[], only: &only }, git: None, memory_reserve: None };
     let end = run_bounded(r, feed, &child, dir.path(), &dir.path().join("log"), CANARY_TIMEOUT, None, None, CANARY_ROOM_WAIT)?;
     let pass = end.ended == Ended::Exited(0) && end.node.as_deref() == Some(node);
@@ -1513,7 +1624,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     // The job log says when it began waiting for room, so a long wait reads as one (mf-og6).
     {
         let mut f = log.lock().unwrap();
-        let _ = writeln!(f, "microforge: {kind} box waiting for room since {}", crate::base::now());
+        append_log_best_effort(&mut f, &format!("microforge: {kind} box waiting for room since {}\n", crate::base::now()));
     }
     let priority = job_priority();
     // The last refusal said, and when: say it again only when it changes or ten minutes pass.
@@ -1563,7 +1674,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
                 let say = no_room_said.as_ref().is_none_or(|(last, at)| last != &detail || at.elapsed() >= NO_ROOM_DETAIL_EVERY);
                 if say {
                     let mut f = log.lock().unwrap();
-                    let _ = writeln!(f, "microforge: no room on the node for the job's box yet; asking again every {}s until one has room; its timeout starts with its box ({detail})", NO_ROOM_RETRY.as_secs());
+                    append_log_best_effort(&mut f, &format!("microforge: no room on the node for the job's box yet; asking again every {}s until one has room; its timeout starts with its box ({detail})\n", NO_ROOM_RETRY.as_secs()));
                     no_room_said = Some((detail, Instant::now()));
                 }
                 wait_for_room(NO_ROOM_RETRY);
@@ -1626,7 +1737,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
             Err(e) if child.job_box && child.memory_reserve.is_some() && memory_reserve_refused(&format!("{e:#}")) => {
                 let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
                 let mut f = log.lock().unwrap();
-                let _ = writeln!(f, "microforge: wicket refused its job box's memory_reserve ({detail}); asking again once without a reserve");
+                append_log_best_effort(&mut f, &format!("microforge: wicket refused its job box's memory_reserve ({detail}); asking again once without a reserve\n"));
                 child.memory_reserve = None;
                 args["zone"]["limits"] = child_limits(child, box_timeout);
             }
@@ -1647,7 +1758,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
     {
         let mut f = log.lock().unwrap();
         let on = feed.node(secret).map(|n| format!(" on node {n}")).unwrap_or_default();
-        let _ = writeln!(f, "microforge: got room for its {kind} box at {} after waiting {}s: {kind} box {}{on}", crate::base::now(), room_since.elapsed().as_secs(), run.as_deref().unwrap_or("(no run id in the answer)"));
+        append_log_best_effort(&mut f, &format!("microforge: got room for its {kind} box at {} after waiting {}s: {kind} box {}{on}\n", crate::base::now(), room_since.elapsed().as_secs(), run.as_deref().unwrap_or("(no run id in the answer)")));
     }
     let start_by = Instant::now() + r.start_timeout;
     let mut ended_at: Option<(Instant, String)> = None;
@@ -1662,7 +1773,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
             started = true;
             {
                 let mut f = log.lock().unwrap();
-                let _ = writeln!(f, "microforge: {kind} box fetched its payload at {}: it runs from here", crate::base::now());
+                append_log_best_effort(&mut f, &format!("microforge: {kind} box fetched its payload at {}: it runs from here\n", crate::base::now()));
             }
             if child.job_box {
                 box_started_now();
@@ -1775,10 +1886,9 @@ pub fn adopt_child(r: &SpawnRunner, feed: &Feed, b: &crate::store::SpawnBox, roo
         // fetches again, and if it does it is refused, not given more.
         git: None,
     });
-    {
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log_path) {
-            let _ = writeln!(f, "microforge: adopted its job's box {} after a restart at {}: it is still running", b.run_id, crate::base::now());
-        }
+    match std::fs::OpenOptions::new().append(true).open(&log_path) {
+        Ok(mut f) => append_log_best_effort(&mut f, &format!("microforge: adopted its job's box {} after a restart at {}: it is still running\n", b.run_id, crate::base::now())),
+        Err(e) => eprintln!("mf ci: opening {} for an adopted box's log: {e}", log_path.display()),
     }
     let ended = wait_adopted(r, feed, &b.secret, &b.run_id, Duration::from_secs(b.timeout_s.max(0) as u64));
     let node = feed.node(&b.secret);
