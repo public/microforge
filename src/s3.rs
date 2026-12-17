@@ -177,6 +177,34 @@ impl Client {
         Ok(())
     }
 
+    /// Download `key`'s bytes as a UTF-8 string (for small files like a backup manifest).
+    pub fn get_string(&self, key: &str) -> Result<String> {
+        let (r, url) = self.request("GET", key, &[], EMPTY_SHA256)?;
+        Self::check(r.call(), &format!("GET {url}"))?
+            .into_string()
+            .with_context(|| format!("reading GET {url}"))
+    }
+
+    /// Stream `key` into sha256, writing nothing to disk: its size and lowercase hex sha256
+    /// (mf-9e8.3's scrub checks the store's files without a scratch copy).
+    pub fn get_digest(&self, key: &str) -> Result<(u64, String)> {
+        let (r, url) = self.request("GET", key, &[], EMPTY_SHA256)?;
+        let resp = Self::check(r.call(), &format!("GET {url}"))?;
+        let mut reader = resp.into_reader();
+        let mut h = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = reader.read(&mut buf).with_context(|| format!("reading GET {url}"))?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            size += n as u64;
+        }
+        Ok((size, hex::encode(h.finalize())))
+    }
+
     /// Download `key` into `dest` (through `<dest>.part`, renamed once complete). Returns its size.
     pub fn get_file(&self, key: &str, dest: &Path) -> Result<u64> {
         let (r, url) = self.request("GET", key, &[], EMPTY_SHA256)?;

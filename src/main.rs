@@ -34,6 +34,7 @@ mod package_store;
 mod release;
 mod restart;
 mod retention;
+mod scrub;
 mod runner;
 mod runner_api;
 mod repoconf;
@@ -156,6 +157,20 @@ enum BackupCmd {
     },
     /// What the S3 store holds: each tarball's name, size and time, and the package files' count and size.
     List {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Check the newest backup's signed manifest and files and a random sample of LFS objects now.
+    Scrub {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// The backup schedule, last upload, and the last scrub's result.
+    Status {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
@@ -951,8 +966,9 @@ fn run(cli: Cli) -> Result<i32> {
             // is ours: two servers starting at once would tell of each other.
             restart::on_start(&root);
             if let Some(b) = backup::BackupConfig::load(&root)? {
-                eprintln!("mf serve: backing up every {}h to {} (bucket {})", b.every_hours, b.s3.endpoint, b.s3.bucket);
-                backup::spawn(root.clone(), b);
+                eprintln!("mf serve: backing up every {}h to {} (bucket {}), scrubbing weekly", b.every_hours, b.s3.endpoint, b.s3.bucket);
+                backup::spawn(root.clone(), b.clone());
+                scrub::spawn(root.clone(), b);
             }
             let mirrors = mirror::MirrorEntry::load(&root)?;
             if !mirrors.is_empty() {
@@ -1071,6 +1087,35 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
             print!("{}", backup::list(&b)?);
+        }
+        Cmd::Backup { cmd: BackupCmd::Scrub { root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
+            let report = scrub::attempt(&root, &b);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.text());
+            }
+            if !report.ok {
+                bail!("scrub found {} failure(s)", report.failures.len());
+            }
+        }
+        Cmd::Backup { cmd: BackupCmd::Status { root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
+            let st = scrub::status(&root, &b)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                print!("{}", st.text());
+            }
         }
         Cmd::Mirror { cmd: MirrorCmd::Push { root, config } } => {
             let mut root = default_root(root.clone())?;

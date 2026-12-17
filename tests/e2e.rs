@@ -6401,6 +6401,116 @@ fn backups_go_to_s3_and_restore() {
     std::fs::write(&manifest, good).unwrap();
 }
 
+/// mf-9e8.3: `mf backup scrub` re-checks the newest backup's manifest and files and a sample of
+/// LFS objects; a clean store is clean, an altered tarball and chunk are both reported and alerted
+/// through notify.toml, and the report is in `mf backup status` and `mf lfs status`.
+#[test]
+fn scrub_rechecks_the_newest_backup_and_an_lfs_sample_and_reports_changes() {
+    use sha2::Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "scr"]));
+    let (s3url, store) = fake_s3();
+    let secret = tmp.path().join("secret");
+    std::fs::write(&secret, "the-secret\n").unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh");
+    let key = tmp.path().join("backup-signing-key.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let pubkey = ok(&Command::new(MF).args(["release", "pubkey", "--key"]).arg(&key).output().unwrap());
+    let field = |name: &str| pubkey.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").trim().to_string();
+    let public = tmp.path().join("backup-signing.pub");
+    {
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(field("public key ")).unwrap();
+        let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        der.extend_from_slice(&raw);
+        let body = base64::engine::general_purpose::STANDARD.encode(&der);
+        std::fs::write(&public, format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")).unwrap();
+    }
+    let cfg = std::fs::read_to_string(root.join("mf.toml")).unwrap();
+    std::fs::write(
+        root.join("mf.toml"),
+        format!(
+            "{cfg}\n[backup]\nevery_hours = 24\nscript = \"{}\"\ndir = \"{}\"\nkeep_local = 1\nkeep = 2\nsigning_key_file = \"{}\"\nsigning_public_key_file = \"{}\"\n[backup.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"mf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"lf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
+            script.display(),
+            root.join("backups").display(),
+            key.display(),
+            public.display(),
+            secret.display(),
+            secret.display()
+        ),
+    )
+    .unwrap();
+    // One LFS object in the same fake store, in its chunk form.
+    let lfs_body = b"an LFS object the scrub rebuilds and checks\n".repeat(30);
+    let oid = hex::encode(sha2::Sha256::digest(&lfs_body));
+    let chunk_key = format!("lf/lfs/chunks/{}/{}/{}", &oid[..2], &oid[2..4], oid);
+    let lfs_manifest = serde_json::json!({
+        "oid": oid, "size": lfs_body.len(),
+        "chunks": [{ "hash": oid, "size": lfs_body.len(), "zstd": false }],
+    });
+    {
+        let mut o = store.lock().unwrap();
+        o.insert(chunk_key.clone(), lfs_body.clone());
+        o.insert(format!("lf/lfs/manifests/{oid}"), serde_json::to_vec(&lfs_manifest).unwrap());
+    }
+    // notify.toml records alerts in a file.
+    let notify_out = tmp.path().join("notify.out");
+    let notify_script = tmp.path().join("notify.sh");
+    std::fs::write(&notify_script, "#!/bin/sh\nprintf '[%s]\\n' \"$MF_EVENT\" >> \"$1\"\ncat >> \"$1\"\n").unwrap();
+    std::fs::write(root.join("notify.toml"), format!("command = [\"sh\", {:?}, {:?}]\n", notify_script.to_str().unwrap(), notify_out.to_str().unwrap())).unwrap();
+
+    let now = Command::new(MF).args(["backup", "now", "--root"]).arg(&root).output().unwrap();
+    ok(&now);
+
+    // Clean: the newest backup and the one LFS object verify; no alert.
+    let out = Command::new(MF).args(["backup", "scrub", "--root"]).arg(&root).arg("--json").output().unwrap();
+    assert!(out.status.success(), "clean scrub: stdout {} stderr {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(report["newest_backup"].as_str().unwrap_or("").contains("mf-backup-"), "{report}");
+    assert_eq!((report["lfs_objects"].as_u64(), report["lfs_sampled"].as_u64(), report["lfs_verified"].as_u64()), (Some(1), Some(1), Some(1)), "{report}");
+    assert!(!notify_out.exists(), "a clean scrub sends no alert");
+
+    let st = Command::new(MF).args(["backup", "status", "--root"]).arg(&root).arg("--json").output().unwrap();
+    let st: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st["last_scrub"]["ok"], true, "{st}");
+    let lfs_st = Command::new(MF).args(["lfs", "status", "--root"]).arg(&root).arg("--json").output().unwrap();
+    let lfs_st: serde_json::Value = serde_json::from_slice(&lfs_st.stdout).unwrap();
+    assert_eq!(lfs_st["last_scrub"]["ok"], true, "{lfs_st}");
+    let lfs_text = Command::new(MF).args(["lfs", "status", "--root"]).arg(&root).output().unwrap();
+    assert!(String::from_utf8_lossy(&lfs_text.stdout).contains("last scrub: clean at"), "{}", String::from_utf8_lossy(&lfs_text.stdout));
+
+    // Altered in the store: the newest tarball and the LFS chunk.
+    let backup_key = store.lock().unwrap().keys().find(|k| k.starts_with("mf/mf-backup-") && !k.ends_with(".manifest")).cloned().unwrap();
+    {
+        let mut o = store.lock().unwrap();
+        o.get_mut(&backup_key).unwrap().push(b'x');
+        let c = o.get_mut(&chunk_key).unwrap();
+        c[0] ^= 0xff;
+    }
+    let out = Command::new(MF).args(["backup", "scrub", "--root"]).arg(&root).arg("--json").output().unwrap();
+    assert!(!out.status.success(), "a changed store fails the scrub");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false, "{report}");
+    let failures = report["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{report}");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains(&backup_key) && text.contains("sha256") && text.contains(&oid) && text.contains("sha256"), "{text}");
+    let heard = std::fs::read_to_string(&notify_out).unwrap_or_default();
+    assert!(heard.contains("[scrub_failed]") && heard.contains(&backup_key) && heard.contains(&oid), "notify.toml alert: {heard:?}");
+
+    // Both status commands show the failure.
+    let st = Command::new(MF).args(["backup", "status", "--root"]).arg(&root).output().unwrap();
+    let st = String::from_utf8_lossy(&st.stdout).to_string();
+    assert!(st.contains("last scrub: FAILED") && st.contains(&backup_key) && st.contains(&oid), "{st}");
+    let lfs_st = Command::new(MF).args(["lfs", "status", "--root"]).arg(&root).output().unwrap();
+    let lfs_st = String::from_utf8_lossy(&lfs_st.stdout).to_string();
+    assert!(lfs_st.contains("last scrub: FAILED") && lfs_st.contains(&backup_key) && lfs_st.contains(&oid), "{lfs_st}");
+}
+
 #[test]
 fn a_branchs_outcome_over_http_still_reads_after_the_branch_is_deleted() {
     // mf-em5: the whole history, not the gate's answer now. The branch ref is gone before it is asked.

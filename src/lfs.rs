@@ -705,18 +705,33 @@ impl Lfs {
         Ok((f, size))
     }
 
-    /// Rebuild an object from the store into a temporary file, checking every chunk's sha256 and
-    /// the whole's size and sha256 as they arrive.
-    fn fetch_object(&self, oid: &str, size: u64) -> Result<tempfile::NamedTempFile, Error> {
+    /// Read an object's manifest from the store, without downloading any of the object's bytes.
+    fn fetch_manifest(&self, oid: &str) -> Result<Manifest, Error> {
         let mtmp = self.tmp()?;
         self.s3
             .get_file(&self.s3.key(&format!("lfs/manifests/{oid}")), mtmp.path())
             .map_err(|e| Error::Internal(e.context(format!("getting the manifest of {oid} from the store"))))?;
         let manifest: Manifest = serde_json::from_reader(std::fs::File::open(mtmp.path())?)
             .map_err(|e: serde_json::Error| Error::Internal(anyhow::Error::from(e).context(format!("the store's manifest of {oid}"))))?;
-        if manifest.oid != oid || manifest.size != size {
+        if manifest.oid != oid {
             return Err(Error::Internal(anyhow::anyhow!("the store's manifest of {oid} names {} at {} bytes", manifest.oid, manifest.size)));
         }
+        Ok(manifest)
+    }
+
+    /// Rebuild an object from the store into a temporary file, checking every chunk's sha256 and
+    /// the whole's size and sha256 as they arrive.
+    fn fetch_object(&self, oid: &str, size: u64) -> Result<tempfile::NamedTempFile, Error> {
+        let manifest = self.fetch_manifest(oid)?;
+        if manifest.size != size {
+            return Err(Error::Internal(anyhow::anyhow!("the store's manifest of {oid} names {} at {} bytes", manifest.oid, manifest.size)));
+        }
+        self.rebuild_object(oid, size, &manifest)
+    }
+
+    /// Rebuild an object from its manifest (whose oid and size the caller checked) and verify its
+    /// chunks' hashes and sizes and the whole object's size and sha256 against the oid.
+    fn rebuild_object(&self, oid: &str, size: u64, manifest: &Manifest) -> Result<tempfile::NamedTempFile, Error> {
         let mut out = self.tmp()?;
         let mut whole = Sha256::new();
         let mut total = 0u64;
@@ -772,6 +787,41 @@ impl Lfs {
         }
         out.as_file().sync_all()?;
         Ok(out)
+    }
+
+    /// Rebuild a random sample of the store's LFS objects from their manifests and chunks and
+    /// check each chunk and the whole object against its oid (mf-9e8.3). Downloads only the
+    /// sample, not the whole store.
+    pub fn scrub(&self, sample: usize) -> anyhow::Result<LfsScrub> {
+        let prefix = self.s3.key("lfs/manifests/");
+        let mut oids: Vec<String> = self
+            .s3
+            .list(&prefix)?
+            .into_iter()
+            .filter_map(|k| k.strip_prefix(&prefix).map(str::to_string))
+            .filter(|o| valid_oid(o))
+            .collect();
+        oids.sort();
+        oids.dedup();
+        let objects = oids.len() as u64;
+        use rand::seq::SliceRandom;
+        oids.shuffle(&mut rand::thread_rng());
+        let chosen: Vec<String> = oids.into_iter().take(sample).collect();
+        let mut verified = 0u64;
+        let mut failures = vec![];
+        for oid in &chosen {
+            let checked = (|| -> Result<(), Error> {
+                let manifest = self.fetch_manifest(oid)?;
+                let out = self.rebuild_object(oid, manifest.size, &manifest)?;
+                drop(out);
+                Ok(())
+            })();
+            match checked {
+                Ok(()) => verified += 1,
+                Err(e) => failures.push(LfsScrubFailure { oid: oid.clone(), error: format!("{e}") }),
+            }
+        }
+        Ok(LfsScrub { objects, sampled: chosen.len() as u64, verified, failures })
     }
 
     /// Put a whole object in the cache, evicting the least recently used to stay under the cap. An
@@ -903,7 +953,8 @@ impl Lfs {
             Some(s) => Some(s),
             None => crate::store::meta_get(&c, UPLOAD_META)?.and_then(|v| serde_json::from_str(&v).ok()),
         };
-        Ok(Status { cache, store: StoreTotals { objects: store.len() as u64, bytes: store.values().sum() }, last_gc: crate::store::lfs_gc_last(&c)?, uploads })
+        let last_scrub = crate::scrub::stored(&c)?;
+        Ok(Status { cache, store: StoreTotals { objects: store.len() as u64, bytes: store.values().sum() }, last_gc: crate::store::lfs_gc_last(&c)?, uploads, last_scrub })
     }
 
     /// One GC pass at this machine's clock (mf-1l2.6).
@@ -1415,6 +1466,25 @@ pub struct Status {
     /// The last uploads' step times: this process's window, or the last summary another process
     /// (the server) announced. None until an upload has been measured.
     pub uploads: Option<UploadSummary>,
+    /// The last weekly scrub's report (mf-9e8.3), from mf.db: the newest backup and the LFS
+    /// sample it re-checked, and any failures. None until a scrub has run.
+    pub last_scrub: Option<crate::scrub::ScrubReport>,
+}
+
+/// One LFS scrub sample's outcome (mf-9e8.3): objects in the store, how many were sampled,
+/// verified, and each failure's oid with what failed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LfsScrub {
+    pub objects: u64,
+    pub sampled: u64,
+    pub verified: u64,
+    pub failures: Vec<LfsScrubFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LfsScrubFailure {
+    pub oid: String,
+    pub error: String,
 }
 
 /// The whole objects the cache holds and their bytes, and the cap it keeps them under.
@@ -1457,6 +1527,10 @@ impl Status {
                     out.push_str(&format!("  {name}: {} ms median, {} ms p90\n", s.median_ms, s.p90_ms));
                 }
             }
+        }
+        match &self.last_scrub {
+            None => out.push_str("last scrub: never\n"),
+            Some(r) => out.push_str(&format!("last scrub: {}\n", r.summary())),
         }
         out
     }

@@ -103,9 +103,19 @@ fn answer(req: &mut tiny_http::Request, o: &Arc<Mutex<std::collections::BTreeMap
     let mut m = o.lock().unwrap();
     match req.method() {
         tiny_http::Method::Get if query.contains("list-type=2") => {
-            let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
-            let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>", v.len(), chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))).collect();
-            tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
+            let q = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name)).map(crate::server::percent_decode);
+            let prefix = q("prefix=").unwrap_or_default();
+            let token = q("continuation-token=").unwrap_or_default();
+            let max_keys: usize = q("max-keys=").and_then(|v| v.parse().ok()).unwrap_or(1000);
+            let all: Vec<(&String, &Vec<u8>)> = m
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix) && (token.is_empty() || k.as_str() > token.as_str()))
+                .collect();
+            let truncated = all.len() > max_keys;
+            let page = &all[..all.len().min(max_keys)];
+            let items: String = page.iter().map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>", v.len(), chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))).collect();
+            let next = if truncated { format!("<NextContinuationToken>{}</NextContinuationToken>", page.last().unwrap().0) } else { String::new() };
+            tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>{truncated}</IsTruncated>{next}{items}</ListBucketResult>"))
         }
         tiny_http::Method::Get => match m.get(&key) {
             Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),

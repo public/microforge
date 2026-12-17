@@ -598,6 +598,16 @@ tarball with no manifest is refused unless `--unverified` is given; local copies
 `MF_BACKUP_DIR` have no manifest). `RESTORE.md`'s first step likewise verifies the manifest with
 the pinned key and checks `tools/mf` and `restore.sh` before running either, and its commands are
 run as a test against the fake S3 store.
+Once a week `mf serve` runs `mf backup scrub` (also runnable by hand): it picks the newest
+tarball that has a signed manifest, re-checks the manifest's signature and every file it lists
+(its tarball, every package file in the store and the restore kit) streaming each from S3 into
+sha256 with nothing written to disk, and rebuilds a random sample of 8 LFS objects from their
+manifests and chunks, checking each chunk and the whole object against its oid. The report's
+`backup_bytes` is the size of every manifest-listed file downloaded (the LFS sample's manifests
+and chunks are extra), and a signed backup older than `every_hours` plus 24 hours fails the scrub.
+A failure alerts the owner through `notify.toml` (`MF_EVENT=scrub_failed`, the report on stdin)
+and `[wake] owners`, and is kept in mf.db: `mf backup status` and `mf lfs status` show the last
+scrub's report (and `mf backup status` the backup schedule and last upload stamp).
 
 A backup that fails is told, not just logged (mf-5y9; 2026-12-09: every retry failed for four days
 with only a line on mf's stderr). mf tells its owner on the first failure of a streak, and once a

@@ -450,7 +450,7 @@ fn digest_file(path: &Path) -> Result<(u64, String)> {
 }
 
 /// A backup tarball's key in the store, not a `.manifest` beside it.
-fn is_tarball_key(key: &str) -> bool {
+pub(crate) fn is_tarball_key(key: &str) -> bool {
     let name = key.rsplit('/').next().unwrap_or(key);
     name.starts_with("mf-backup-") && (name.ends_with(".tar.gz") || name.ends_with(".tar.zst"))
 }
@@ -677,12 +677,71 @@ pub fn list(c: &BackupConfig) -> Result<String> {
     Ok(out)
 }
 
+/// What one fetch downloaded and verified.
+#[derive(Debug, Clone)]
+pub(crate) struct Fetched {
+    pub files: u64,
+    pub bytes: u64,
+    pub summary: String,
+}
+
 /// Downloads the newest backup (or `name`): its signed manifest, then every file the manifest
 /// lists (its tarball, package files and restore kit) into `into`. The manifest's signature is
 /// checked against the pinned backup key, or `key_fingerprint` when given; each downloaded file's
 /// size and sha256 are checked against the manifest. Any mismatch refuses the fetch, naming what
 /// failed. The manifest is left beside the tarball as `<name>.manifest` for restore.sh.
 pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path, key_fingerprint: Option<&str>) -> Result<String> {
+    Ok(fetch_with(c, name, into, |text| expected_key_for(text, key_fingerprint))?.summary)
+}
+
+/// Verifies the backup `name` already in `s3` without writing any of it to disk (mf-9e8.3's
+/// scrub): the manifest is fetched into memory and checked against the backup command's own key
+/// (the committed public key in production, or a test's signing_public_key_file), then every file
+/// it lists is streamed into sha256 and checked against its size and sha256. Returns how many
+/// files were checked and their total bytes.
+pub(crate) fn verify_for_scrub(c: &BackupConfig, s3: &Client, name: &str) -> Result<Fetched> {
+    let expected = expected_public_key(c)?;
+    let key = if name.starts_with(&c.s3.prefix) { name.to_string() } else { s3.key(name) };
+    let file = key.rsplit('/').next().unwrap_or(&key).to_string();
+    let manifest_key = format!("{key}.manifest");
+    let text = s3.get_string(&manifest_key).with_context(|| format!("fetching {manifest_key}: this backup has no signed manifest to verify"))?;
+    let m = verify_manifest(&text, &expected).with_context(|| format!("verifying {manifest_key}"))?;
+    if m.backup != file {
+        bail!("{manifest_key}: its manifest names {} it is for {}, not {file}", m.backup, manifest_key);
+    }
+    let prefix = manifest_prefix(&m)?;
+    if prefix != c.s3.prefix {
+        bail!("{manifest_key}: its files are under {prefix:?}, not this store's prefix {:?}", c.s3.prefix);
+    }
+    let mut files = 0u64;
+    let mut total_bytes = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    for f in &m.files {
+        if !seen.insert(f.key.as_str()) {
+            bail!("{manifest_key}: lists {} twice", f.key);
+        }
+        relative_key(&f.key, &prefix)?;
+        let (size, sha256) = s3.get_digest(&f.key).with_context(|| format!("fetching {} for {}", f.key, m.backup))?;
+        if size != f.size || sha256 != f.sha256 {
+            bail!(
+                "{}: size {size} (the manifest says {}), sha256 {sha256} (the manifest says {})",
+                f.key, f.size, f.sha256
+            );
+        }
+        files += 1;
+        total_bytes += f.size;
+    }
+    Ok(Fetched {
+        files,
+        bytes: total_bytes,
+        summary: format!("{} verified with key {} ({files} file(s), {total_bytes} bytes)", key, expected.key_id),
+    })
+}
+
+fn fetch_with<F>(c: &BackupConfig, name: Option<&str>, into: &Path, expected_for: F) -> Result<Fetched>
+where
+    F: FnOnce(&str) -> Result<PublicKey>,
+{
     let s3 = Client::shared(c.s3.clone())?;
     let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
     tarballs.sort();
@@ -701,7 +760,7 @@ pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path, key_fingerprint:
     let manifest_path = into.join(format!("{file}.manifest"));
     s3.get_file(&manifest_key, &manifest_path).with_context(|| format!("fetching {manifest_key}: this backup has no signed manifest to verify"))?;
     let text = std::fs::read_to_string(&manifest_path)?;
-    let expected = expected_key_for(&text, key_fingerprint)?;
+    let expected = expected_for(&text)?;
     let m = verify_manifest(&text, &expected).with_context(|| format!("verifying {manifest_key}"))?;
     if m.backup != file {
         bail!("{manifest_key}: its manifest names {} it is for {}, not {file}", m.backup, manifest_key);
@@ -710,9 +769,11 @@ pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path, key_fingerprint:
     if prefix != c.s3.prefix {
         bail!("{manifest_key}: its files are under {prefix:?}, not this store's prefix {:?}", c.s3.prefix);
     }
-    let mut size = 0u64;
-    let mut n = 0;
-    let mut bytes = 0;
+    let mut tarball_size = 0u64;
+    let mut files = 0u64;
+    let mut total_bytes = 0u64;
+    let mut packages = 0u64;
+    let mut packages_bytes = 0u64;
     let mut seen = std::collections::HashSet::new();
     for f in &m.files {
         if !seen.insert(f.key.as_str()) {
@@ -725,19 +786,22 @@ pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path, key_fingerprint:
             std::fs::remove_file(&dest).ok();
             return Err(e).with_context(|| format!("verifying downloaded {}", f.key));
         }
+        files += 1;
+        total_bytes += f.size;
         if f.key == key {
-            size = f.size;
+            tarball_size = f.size;
         } else if f.key.strip_prefix(&format!("{prefix}packages/")).is_some() {
-            n += 1;
-            bytes += f.size;
+            packages += 1;
+            packages_bytes += f.size;
         }
     }
-    Ok(format!(
-        "{} ({size} bytes), manifest verified with key {}, and {n} package file(s) ({bytes} bytes) in {}",
+    let summary = format!(
+        "{} ({tarball_size} bytes), manifest verified with key {}, and {packages} package file(s) ({packages_bytes} bytes) in {}",
         into.join(&file).display(),
         expected.key_id,
         into.display()
-    ))
+    );
+    Ok(Fetched { files, bytes: total_bytes, summary })
 }
 
 fn newest_tarball(dir: &Path) -> Result<Option<PathBuf>> {
