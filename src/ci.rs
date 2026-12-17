@@ -9,6 +9,7 @@
 //! profiles, and a job's `runs-on` picks one. It is re-read for every run and is
 //! never read from the branch under test.
 
+use crate::ci_drain::{DRAINING, IN_FLIGHT, InFlight, LiveRun, Stage, cancel_unneeded, flight_done, in_flight_stage, live_turn};
 use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, take_box_started, without_permit};
 pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_FILES, job_box_started, running_since};
 #[cfg(test)]
@@ -445,225 +446,6 @@ impl Settings {
     }
 }
 
-
-/// A run in progress that the sweep may cancel (mf-b5a).
-pub(crate) struct LiveRun {
-    repo: String,
-    sha: String,
-    git_ref: String,
-    /// A merge queue candidate's run, not a branch's.
-    queue: bool,
-    since: Instant,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    /// Why it was cancelled, once it has been.
-    cancelled: Arc<Mutex<Option<String>>>,
-}
-
-static LIVE: Mutex<Vec<LiveRun>> = Mutex::new(Vec::new());
-
-/// Keeps a run in LIVE while it runs.
-pub(crate) struct LiveGuard(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for LiveGuard {
-    fn drop(&mut self) {
-        LIVE.lock().unwrap().retain(|l| !Arc::ptr_eq(&l.stop, &self.0));
-    }
-}
-
-impl LiveRun {
-    pub(crate) fn add(repo: &str, sha: &str, git_ref: &str, queue: bool, stop: &Arc<std::sync::atomic::AtomicBool>, cancelled: &Arc<Mutex<Option<String>>>) -> LiveGuard {
-        LIVE.lock().unwrap().push(LiveRun { repo: repo.into(), sha: sha.into(), git_ref: git_ref.into(), queue, since: Instant::now(), stop: Arc::clone(stop), cancelled: Arc::clone(cancelled) });
-        LiveGuard(Arc::clone(stop))
-    }
-}
-
-/// How long a merge queue candidate's run is left alone before the sweep may call it replaced: the
-/// queue saves its candidate before it spools the run, but a step may be mid-way.
-const CANDIDATE_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
-
-/// Stops the runs nobody needs (mf-b5a): a branch's run of a commit its branch no longer points at
-/// (pushed again, or deleted), and a merge queue run of a commit that is no open entry's current
-/// candidate (replaced, or dropped). Never main's, and never a queue's current candidate. A
-/// stopped run's boxes end, its unstarted jobs ask for none, and it ends `superseded`. How many
-/// it stopped.
-pub fn cancel_unneeded(forge: &Forge) -> usize {
-    let mut n = 0;
-    let candidates: Vec<(String, String)> = crate::merge_queue::load(forge)
-        .map(|v| v.into_iter().filter(|e| e.open() && e.state == "rebased").filter_map(|e| e.sha.map(|s| (e.repo, s))).collect())
-        .unwrap_or_default();
-    // Read before the lock: a repo read under it would hold up every run starting or ending.
-    let live: Vec<(String, String, String, bool, Instant)> = LIVE.lock().unwrap().iter().filter(|l| l.git_ref != MAIN && !l.stop.load(std::sync::atomic::Ordering::SeqCst)).map(|l| (l.repo.clone(), l.sha.clone(), l.git_ref.clone(), l.queue, l.since)).collect();
-    for (repo_name, sha, git_ref, queue, since) in live {
-        let why = if queue {
-            if since.elapsed() < CANDIDATE_GRACE || candidates.iter().any(|(r, s)| *r == repo_name && *s == sha) {
-                continue;
-            }
-            format!("superseded: {} is no longer a merge queue candidate", &sha[..12.min(sha.len())])
-        } else {
-            let Ok(repo) = forge.repo(&repo_name) else { continue };
-            // A read that fails is not a branch that moved.
-            let Ok(head) = git::resolve(&repo, &git_ref) else { continue };
-            if head.as_deref() == Some(sha.as_str()) {
-                continue;
-            }
-            format!("superseded: {} no longer points at {}", git_ref.trim_start_matches("refs/heads/"), &sha[..12.min(sha.len())])
-        };
-        for l in LIVE.lock().unwrap().iter().filter(|l| l.repo == repo_name && l.sha == sha && l.git_ref == git_ref && l.queue == queue) {
-            *l.cancelled.lock().unwrap() = Some(why.clone());
-            l.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            eprintln!("mf ci: {repo_name}@{}: {why}: its run is stopped", &sha[..12.min(sha.len())]);
-            n += 1;
-        }
-    }
-    n
-}
-
-/// How far a worker has got with a commit it took from the spool (mf-gc2).
-#[derive(Clone, Copy, Debug)]
-enum Stage {
-    /// Taken, and it will run: until it writes its running note, the commit's note is its run before's.
-    Planning,
-    /// Writing the note of run n: until it has, that note is the run before it.
-    Run(u64),
-    /// Taken, and it will run nothing (a merge spools main's head, which usually adds no job): no
-    /// note of the commit's changes.
-    Nothing,
-}
-
-/// A commit a worker has taken from the spool, and how far it has got: a second push of the same
-/// commit waits in the spool rather than run beside the first (they share a note).
-struct InFlight {
-    repo: String,
-    sha: String,
-    stage: Stage,
-    /// The spool row it took, so only that worker removes this flight: a newer take of the same
-    /// commit (a merge spools main's head while its branch run ends) pushes its own. None for a
-    /// run adopted after a restart, which took no row.
-    spool: Option<i64>,
-}
-
-static IN_FLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
-
-/// Done with spool row `id`: its flight goes, and only its own.
-fn flight_done(id: i64) {
-    IN_FLIGHT.lock().unwrap().retain(|f| f.spool != Some(id));
-}
-
-/// Move the flight for (repo, sha), if a worker has one, to `stage`: the newest one, which the
-/// worker that just took the commit pushed.
-fn in_flight_stage(repo: &str, sha: &str, stage: Stage) {
-    if let Some(f) = IN_FLIGHT.lock().unwrap().iter_mut().rev().find(|f| f.repo == repo && f.sha == sha) {
-        f.stage = stage;
-    }
-}
-
-/// The repos with a run a worker has taken and not finished (adopted after a restart too): runs
-/// that may yet queue a runner's job (mf-nfh).
-pub fn in_flight_repos() -> Vec<String> {
-    let mut v: Vec<String> = IN_FLIGHT.lock().unwrap().iter().map(|f| f.repo.clone()).collect();
-    v.sort();
-    v.dedup();
-    v
-}
-
-/// Whether a worker's flight on (repo, sha) may still change the commit's note, whose latest run is
-/// `run`: a job taken and not planned yet may; one that will run nothing won't; and a flight
-/// writing run `run` has already written its note (it keeps the commit in flight until it has
-/// cleared the spool row too, so that window is a finished run, not one waiting for a worker).
-/// Any flight of it may: the same commit can be taken again as the first finishes clearing up.
-pub fn in_flight_waits(repo: &str, sha: &str, run: u64) -> bool {
-    IN_FLIGHT
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|f| f.repo == repo && f.sha == sha)
-        .any(|f| match f.stage {
-            Stage::Nothing => false,
-            Stage::Run(own) => own != run,
-            Stage::Planning => true,
-        })
-}
-
-/// Draining (mf-ils): no worker takes a new job; queued ones wait in the spool, and a restart
-/// (which starts undrained) picks them up. Running ones finish.
-static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// A queued drain's turn (mf-ils): workers still take commits spooled up to this id, none after.
-/// i64::MAX: none.
-static TURN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MAX);
-/// When its holder last asked for the turn (unix seconds). A turn nobody keeps asking for lapses
-/// after TURN_LEASE (mf-ils): a deploy that died or lost mf mid-wait can't hold CI back.
-static TURN_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-pub const TURN_LEASE: i64 = if cfg!(test) { 3 } else { 120 };
-/// When the turn in force was taken (unix seconds), and until when none may be taken again after
-/// one hit TURN_MAX (mf-7b2.28): however its holder renews it, a turn holds CI back at most
-/// TURN_MAX, and then CI runs freely for TURN_COOLDOWN, whatever waits on it.
-static TURN_SINCE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-static TURN_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-pub const TURN_MAX: i64 = if cfg!(test) { 6 } else { 90 * 60 };
-pub const TURN_COOLDOWN: i64 = if cfg!(test) { 6 } else { 10 * 60 };
-
-/// The turn in force: i64::MAX when there's none or it lapsed (and then it's dropped).
-fn live_turn() -> i64 {
-    use std::sync::atomic::Ordering::SeqCst;
-    let t = TURN.load(SeqCst);
-    let now = chrono::Utc::now().timestamp();
-    if t != i64::MAX && now - TURN_SEEN.load(SeqCst) > TURN_LEASE {
-        if TURN.compare_exchange(t, i64::MAX, SeqCst, SeqCst).is_ok() {
-            eprintln!("mf ci: a drain in turn lapsed (its holder stopped asking for {TURN_LEASE}s); CI goes on");
-        }
-        return i64::MAX;
-    }
-    if t != i64::MAX && now - TURN_SINCE.load(SeqCst) > TURN_MAX {
-        if TURN.compare_exchange(t, i64::MAX, SeqCst, SeqCst).is_ok() {
-            TURN_COOLDOWN_UNTIL.store(now + TURN_COOLDOWN, SeqCst);
-            eprintln!("mf ci: a drain in turn held CI for {TURN_MAX}s, its most: dropped, and none taken for {TURN_COOLDOWN}s");
-        }
-        return i64::MAX;
-    }
-    t
-}
-
-/// Start or stop draining; then whether draining, and the (repo, commit) of every run still going.
-/// Stopping also drops a queued drain's turn.
-pub fn drain(on: Option<bool>) -> (bool, Vec<(String, String)>) {
-    if let Some(on) = on {
-        DRAINING.store(on, std::sync::atomic::Ordering::SeqCst);
-        if !on {
-            TURN.store(i64::MAX, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    let running = IN_FLIGHT.lock().unwrap().iter().map(|f| (f.repo.clone(), f.sha.clone())).collect();
-    (DRAINING.load(std::sync::atomic::Ordering::SeqCst), running)
-}
-
-/// Drain in turn, as a deploy waits (mf-ils): the commits spooled now still run, in their order;
-/// those spooled from now on wait for the restarted server. A turn already taken stays where it
-/// is. Returns it.
-pub fn drain_in_turn(forge: &Forge) -> anyhow::Result<i64> {
-    use std::sync::atomic::Ordering::SeqCst;
-    live_turn();
-    let now = chrono::Utc::now().timestamp();
-    TURN_SEEN.store(now, SeqCst);
-    // Just after a turn hit TURN_MAX, none is taken: CI runs (the waiter keeps waiting, untaken).
-    if now < TURN_COOLDOWN_UNTIL.load(SeqCst) {
-        return Ok(i64::MAX);
-    }
-    let last = crate::store::spool_last_id(&crate::store::open(&forge.root.dir)?)?;
-    if TURN.compare_exchange(i64::MAX, last, SeqCst, SeqCst).is_ok() {
-        TURN_SINCE.store(now, SeqCst);
-    }
-    Ok(TURN.load(SeqCst))
-}
-
-/// A queued drain's turn, and how many commits before it no worker has taken yet; None: no turn.
-pub fn turn(forge: &Forge) -> anyhow::Result<Option<(i64, usize)>> {
-    let t = live_turn();
-    if t == i64::MAX {
-        return Ok(None);
-    }
-    Ok(Some((t, crate::store::spool_unclaimed_upto(&crate::store::open(&forge.root.dir)?, t)?)))
-}
 
 /// The worker: as many runs at once as [ci] jobs allows (each run's
 /// jobs share the same `jobs` permits), each taking the next commit from the
@@ -5627,37 +5409,6 @@ right: 2</failure></testcase>
         assert!(e.contains("only for runner = true"), "{e}");
     }
 
-    /// The turn is process-wide: its tests take turns.
-    static TURN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn a_turn_holds_ci_at_most_turn_max_however_renewed() {
-        let _g = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        use std::sync::atomic::Ordering::SeqCst;
-        let now = chrono::Utc::now().timestamp();
-        TURN_COOLDOWN_UNTIL.store(0, SeqCst);
-        TURN.store(9, SeqCst);
-        TURN_SEEN.store(now, SeqCst); // renewed just now
-        TURN_SINCE.store(now - TURN_MAX - 1, SeqCst); // but taken longer ago than its most
-        assert_eq!(live_turn(), i64::MAX, "dropped at TURN_MAX though renewed");
-        assert!(TURN_COOLDOWN_UNTIL.load(SeqCst) > now, "and a cooldown starts");
-        TURN_COOLDOWN_UNTIL.store(0, SeqCst);
-    }
-
-    #[test]
-    fn a_turn_nobody_asks_for_lapses() {
-        let _g = TURN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        use std::sync::atomic::Ordering::SeqCst;
-        let now = chrono::Utc::now().timestamp();
-        TURN.store(7, SeqCst);
-        TURN_SINCE.store(now, SeqCst);
-        TURN_SEEN.store(now, SeqCst);
-        assert_eq!(live_turn(), 7, "asked for just now: in force");
-        TURN_SEEN.store(now - TURN_LEASE - 1, SeqCst);
-        assert_eq!(live_turn(), i64::MAX, "its holder stopped asking: lapsed");
-        assert_eq!(TURN.load(SeqCst), i64::MAX, "and dropped");
-    }
-
     #[test]
     fn a_profile_names_the_nodes_its_jobs_prefer_and_may_use_only_with_spawn() {
         let ok = parse("sandbox = \"spawn\"\n[profile.rust]\nprefer = [\"local\"]\nonly = [\"local\", \"ovh\"]\n").unwrap();
@@ -5692,6 +5443,7 @@ right: 2</failure></testcase>
     }
 
     use super::*;
+    use crate::ci_drain::{drain, in_flight_waits};
 
     /// A `[ci]` body, with the required keys a test doesn't name filled in.
     fn parse(s: &str) -> Result<Settings> {

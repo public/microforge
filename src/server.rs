@@ -698,7 +698,7 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
     }
     let running = still_running;
     let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
-    let turn = crate::ci::turn(forge)?;
+    let turn = crate::ci_drain::turn(forge)?;
     let nodes = crate::ci_nodes::suspects_json(&forge.root.dir);
     Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"] }))
 }
@@ -837,9 +837,9 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             // In turn (mf-ils): what's queued now still runs; later commits wait.
             let in_turn = on == Some(true) && body.get("in_turn").and_then(Value::as_bool).unwrap_or(false);
             if in_turn {
-                crate::ci::drain_in_turn(forge)?;
+                crate::ci_drain::drain_in_turn(forge)?;
             }
-            let (draining, running) = crate::ci::drain(if in_turn { None } else { on });
+            let (draining, running) = crate::ci_drain::drain(if in_turn { None } else { on });
             json_resp(200, &drain_view(forge, draining, running)?)
         }
         (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),

@@ -6,6 +6,7 @@ mod base;
 mod change_requests;
 mod ci;
 mod ci_nodes;
+mod ci_drain;
 mod ci_results;
 mod ci_spawn;
 mod ci_worker;

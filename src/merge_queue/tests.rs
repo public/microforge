@@ -789,15 +789,15 @@
         let sha = |i: usize| f.entry(names[i]).sha.unwrap();
         let (a, b, top) = (sha(0), sha(1), sha(3));
         let stale = "0123456789abcdef0123456789abcdef01234567".to_string();
-        type Live = (crate::ci::LiveGuard, std::sync::Arc<std::sync::atomic::AtomicBool>);
+        type Live = (crate::ci_drain::LiveGuard, std::sync::Arc<std::sync::atomic::AtomicBool>);
         let live = |sha: &str, name: &str| -> Live {
             let (stop, why) = (std::sync::Arc::default(), std::sync::Arc::default());
-            (crate::ci::LiveRun::add("r", sha, &format!("refs/heads/{name}"), true, &stop, &why), stop)
+            (crate::ci_drain::LiveRun::add("r", sha, &format!("refs/heads/{name}"), true, &stop, &why), stop)
         };
         let stopped = |l: &Live| l.1.load(std::sync::atomic::Ordering::SeqCst);
         // A batch of 4: the top's run goes; the three below hold their candidates too.
         let runs = [live(&a, names[0]), live(&b, names[1]), live(&top, names[3]), live(&stale, names[3])];
-        crate::ci::cancel_unneeded(&f.forge);
+        crate::ci_drain::cancel_unneeded(&f.forge);
         assert_eq!(runs.each_ref().map(stopped), [false, false, false, true], "a batch's candidates are all current; the stale one is not");
         // The top fails: the search runs the first half (b), and a's and the top's old runs are
         // whatever the queue now holds.
@@ -806,7 +806,7 @@
         assert_eq!(f.spooled(&b), 1, "the search starts with the first half");
         let held: Vec<String> = names.iter().filter_map(|n| f.entry(n).sha).collect();
         let runs = [live(&a, names[0]), live(&b, names[1]), live(&top, names[3])];
-        crate::ci::cancel_unneeded(&f.forge);
+        crate::ci_drain::cancel_unneeded(&f.forge);
         assert!(!stopped(&runs[1]), "the bisect half's run is never stopped");
         for (r, s) in runs.iter().zip([&a, &b, &top]) {
             assert_eq!(stopped(r), !held.contains(s), "{s} is stopped only when no entry holds it as its candidate: {held:?}");
@@ -824,14 +824,14 @@
         let cand = f.entry("agent/a").sha.unwrap();
         let live = |sha: &str, git_ref: &str| {
             let (stop, why) = (std::sync::Arc::default(), std::sync::Arc::default());
-            let guard = crate::ci::LiveRun::add("r", sha, git_ref, git_ref != "refs/heads/main", &stop, &why);
+            let guard = crate::ci_drain::LiveRun::add("r", sha, git_ref, git_ref != "refs/heads/main", &stop, &why);
             (guard, stop, why)
         };
         let current = live(&cand, "refs/heads/agent/a");
         let old = live("0123456789abcdef0123456789abcdef01234567", "refs/heads/agent/a");
         let main = live("fedcba9876543210fedcba9876543210fedcba98", "refs/heads/main");
-        assert_eq!(crate::ci::cancel_unneeded(&f.forge), 1);
-        let stopped = |l: &(crate::ci::LiveGuard, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::Mutex<Option<String>>>)| l.1.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(crate::ci_drain::cancel_unneeded(&f.forge), 1);
+        let stopped = |l: &(crate::ci_drain::LiveGuard, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::Mutex<Option<String>>>)| l.1.load(std::sync::atomic::Ordering::SeqCst);
         assert!(stopped(&old) && old.2.lock().unwrap().as_deref().is_some_and(|w| w.starts_with("superseded:")));
         assert!(!stopped(&current) && !stopped(&main));
     }

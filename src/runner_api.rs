@@ -37,7 +37,7 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection, Error> {
 fn pending(forge: &Forge, profile: &str) -> bool {
     let Ok(settings) = crate::ci::Settings::load(&forge.root) else { return false };
     let Some(scope) = settings.profiles.get(profile).and_then(|p| p.runner.as_ref()) else { return false };
-    let mut repos = crate::ci::in_flight_repos();
+    let mut repos = crate::ci_drain::in_flight_repos();
     if let Ok(c) = db(forge)
         && let Ok(spooled) = crate::store::spool_repos(&c)
     {
