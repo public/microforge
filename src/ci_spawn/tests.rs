@@ -1,0 +1,1731 @@
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A run id no other test's box answers to. mf files a box's end under the run ids its message
+    /// names, in one map for the whole test process, and each job looks for its own: two mocks
+    /// naming their boxes alike let one test's box end reach another test's job (mf-j9m, run 2662).
+    fn test_run_id() -> String {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!("run_01testchild{}", N.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Makes the next spawned box of commit `sha` stop its mf as a restart does, right after its
+    /// record is in the store (mf-vgm's test): the box is already wicket's, and goes on without
+    /// its parent. By commit, so another test spawning at the same time isn't stopped.
+    static CRASH_AFTER_SPAWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn crash_next_spawn(sha: &str) {
+        CRASH_AFTER_SPAWN.lock().unwrap().push(sha.to_string());
+    }
+
+    pub(crate) fn crash_after_spawn(sha: &str) -> bool {
+        let mut g = CRASH_AFTER_SPAWN.lock().unwrap();
+        match g.iter().position(|s| s == sha) {
+            Some(i) => {
+                g.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A gateway for a box that outlives its mf (mf-vgm): it runs the real bootstrap here, and
+    /// `children` says whether that box still runs. `done` is set when its process exits.
+    pub(crate) fn restart_gateway(feed: &Feed, dir: std::path::PathBuf) -> (String, String, Arc<AtomicBool>) {
+        let feed_port = feed.port;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let run = test_run_id();
+        let done = Arc::new(AtomicBool::new(false));
+        let (r, d) = (run.clone(), done.clone());
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        assert_eq!(&cmd[..3], ["bash", "-c", BOOT]);
+                        assert_eq!(v["params"]["arguments"]["survive_parent"], json!({ "grace": "1h" }), "a job's box outlives mf's run, so its next run can adopt it (mf-vgm)");
+                        let mut args = cmd[3..].to_vec();
+                        args[4] = dir.display().to_string();
+                        let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let d = d.clone();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                            d.store(true, Ordering::SeqCst);
+                        });
+                        format!("started {r} on node local")
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "children" => {
+                        if d.load(Ordering::SeqCst) {
+                            format!(r#"[{{"run":"{r}","name":"mf-ci-test","kind":"program","state":"ended","detail":"exit status: 0","adopted_from":null}}]"#)
+                        } else {
+                            format!(r#"[{{"run":"{r}","name":"mf-ci-test","kind":"program","state":"running","adopted_from":null}}]"#)
+                        }
+                    }
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if d.load(Ordering::SeqCst) {
+                            format!(r#"{{"kind":"run_finished","run":"{r}","node":"local","status":"failed","cause":"oom"}}"#)
+                        } else {
+                            "no message".into()
+                        }
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), run, done)
+    }
+
+    /// A stand-in gateway: `spawn` runs the bootstrap here as a process,
+    /// `connect` answers with the feed's loopback address, and `await_message`
+    /// reports the child's end once its process has exited and its status is in.
+    fn mock_gateway(feed: &Feed, dir: std::path::PathBuf, post_status: bool) -> (String, Arc<AtomicBool>) {
+        mock_gateway_with(feed, dir, post_status, false)
+    }
+
+    /// `break_stream`: the link drops as the job streams its log (mf-5nu), so the first upload fails.
+    /// A box dir with a `.post-url` script sends the exit post where that says (a test's refused or
+    /// unanswered first post).
+    fn mock_gateway_with(feed: &Feed, dir: std::path::PathBuf, post_status: bool, break_stream: bool) -> (String, Arc<AtomicBool>) {
+        let (feed_port, slots) = (feed.port, feed.slots.clone());
+        let run = test_run_id();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        assert_eq!(&cmd[..3], ["bash", "-c", BOOT]);
+                        assert!(v["params"]["arguments"]["zone"].get("reach").is_none(), "a job's zone has no reach");
+                        assert_eq!(v["params"]["arguments"]["placement"], json!({ "any": true }), "a job's box goes wherever there's room (mf-7b2.25)");
+                        assert_eq!(v["params"]["arguments"]["files_retention"], "1h", "a job's run files go an hour after it ends");
+                        let mut args = cmd[3..].to_vec();
+                        args[4] = dir.display().to_string();
+                        let mut boot = BOOT.to_string();
+                        if !post_status {
+                            let silent = boot.replace("curl -sSf --max-time 5 --noproxy '*' --data \"$code\" \"$u/exit\" >/dev/null", "true");
+                            assert_ne!(silent, boot, "the status post is what this test takes out");
+                            boot = silent;
+                        }
+                        if dir.join(".post-url").exists() {
+                            let routed = boot.replace("\"$u/exit\"", "\"$(bash \"$dir/.post-url\" \"$u\")\"");
+                            assert_ne!(routed, boot, "the exit post's URL is where a .post-url test routes it");
+                            boot = routed;
+                        }
+                        if break_stream {
+                            let broken = boot.replace("{ curl -sS --noproxy '*' -H 'Expect:' -T - \"$u/log\" >/dev/null ||", "{ false ||");
+                            assert_ne!(broken, boot, "the stream's upload is where the test breaks it");
+                            boot = broken;
+                        }
+                        let d = d.clone();
+                        // Its own words stay out of the test's output: a bootstrap's "log stream
+                        // broke" (the break this mock makes on purpose) read, in CI's log, as the
+                        // job's own stream breaking (mf-ezc).
+                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                            d.store(true, Ordering::SeqCst);
+                        });
+                        format!("started {run} on node local")
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => {
+                        assert_eq!(v["params"]["arguments"]["to"], "children", "the feed is offered to children only");
+                        format!("exposed {}", v["params"]["arguments"]["port"])
+                    }
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        // wicket reports a box's end when its program exits, and the bootstrap
+                        // posts its status before exiting; mf waits only 5 s for the status after
+                        // the end (mf-j9m). Reporting the end before the post has reached the feed
+                        // is a race between two threads that a box which does post its status
+                        // can't have, so this mock doesn't either; a box that never posts one is
+                        // over when its process is.
+                        let posted = !post_status || slots.lock().unwrap().values().any(|s| s.exit.is_some());
+                        if d.load(Ordering::SeqCst) && posted { format!(r#"{{"kind":"run_finished","run":"{run}","node":"local","status":"failed","cause":"oom"}}"#) } else { "no message".into() }
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).unwrap();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), done)
+    }
+
+    /// A gateway with room for `cap` boxes at once (mf-26g): a spawn past that is refused for want
+    /// of room, as wicket refuses one. Each box runs the bootstrap here, in its own directory.
+    /// It counts how many boxes started after the first refusal ran at once, at most.
+    struct Capacity {
+        running: std::sync::atomic::AtomicUsize,
+        refused: AtomicBool,
+        late_running: std::sync::atomic::AtomicUsize,
+        late_max: std::sync::atomic::AtomicUsize,
+        started: std::sync::atomic::AtomicUsize,
+    }
+
+    fn capacity_gateway(feed_port: u16, cap: usize, base: std::path::PathBuf) -> (String, Arc<Capacity>) {
+        use std::sync::atomic::AtomicUsize;
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let st = Arc::new(Capacity { running: AtomicUsize::new(0), refused: AtomicBool::new(false), late_running: AtomicUsize::new(0), late_max: AtomicUsize::new(0), started: AtomicUsize::new(0) });
+        let (srv, st2) = (server.clone(), st.clone());
+        std::thread::spawn(move || {
+            for mut req in srv.incoming_requests() {
+                let (st, base) = (st2.clone(), base.clone());
+                std::thread::spawn(move || {
+                    let mut body = String::new();
+                    std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    let (err, text) = match v["params"]["name"].as_str().unwrap() {
+                        "spawn" => {
+                            // Taken or refused in one step, as wicket's scheduler does.
+                            let took = st.running.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < cap).then_some(n + 1)).is_ok();
+                            if !took {
+                                st.refused.store(true, Ordering::SeqCst);
+                                (true, "not started: no room on this node for the box: memory".to_string())
+                            } else {
+                                let late = st.refused.load(Ordering::SeqCst);
+                                if late {
+                                    let now = st.late_running.fetch_add(1, Ordering::SeqCst) + 1;
+                                    st.late_max.fetch_max(now, Ordering::SeqCst);
+                                }
+                                let i = st.started.fetch_add(1, Ordering::SeqCst);
+                                let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                                let mut args = cmd[3..].to_vec();
+                                let dir = base.join(format!("box{i}"));
+                                std::fs::create_dir_all(&dir).unwrap();
+                                args[4] = dir.display().to_string();
+                                let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                                let st = st.clone();
+                                std::thread::spawn(move || {
+                                    child.wait().unwrap();
+                                    if late {
+                                        st.late_running.fetch_sub(1, Ordering::SeqCst);
+                                    }
+                                    st.running.fetch_sub(1, Ordering::SeqCst);
+                                });
+                                (false, format!("started run_01cap{i}"))
+                            }
+                        }
+                        "connect" => (false, format!("linked: parent at 127.0.0.1:{feed_port}")),
+                        "expose" => (false, format!("exposed {}", v["params"]["arguments"]["port"])),
+                        "await_message" => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            (false, "no message".to_string())
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                    req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), st)
+    }
+
+    #[test]
+    fn jobs_of_one_size_use_all_the_room_there_is_even_after_a_refusal() {
+        // mf-26g, the property both of 2026-12-05's CI jams broke: a job waiting for room starts
+        // as soon as there is room, so with room for K boxes, K run at once, before and after a
+        // refusal. (mf-c4s let one box of a size run at a time once one was refused.)
+        let (cap, n) = (2, 4);
+        let feed = Feed::start(0).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let (gw, st) = capacity_gateway(feed.port, cap, base.path().to_path_buf());
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        // A size no other test uses: the room queue is shared by the tests running at once.
+        let c = Child { name: "mf-ci-test", image: None, memory: "444m", cpus: 4, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let jobs: Vec<_> = (0..n).map(|_| job_dir("sleep 0.6; exit 0")).collect();
+        let logs = tempfile::tempdir().unwrap();
+        let ended: Vec<Ended> = std::thread::scope(|sc| {
+            let hs: Vec<_> = jobs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let (r, feed, c, log) = (&r, &feed, &c, logs.path().join(format!("log{i}")));
+                    sc.spawn(move || run(r, feed, c, d.path(), &log, Duration::from_secs(30), None, None).unwrap().ended)
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(ended.iter().all(|e| *e == Ended::Exited(0)), "every job ran: {ended:?}");
+        assert!(st.refused.load(Ordering::SeqCst), "the test needs a refusal: {n} jobs for room for {cap}");
+        assert_eq!(st.late_max.load(Ordering::SeqCst), cap, "after a refusal, the waiting jobs filled all the room at once");
+        assert!(!RoomTicket::anyone_waiting(&c), "no job left waiting");
+    }
+
+    #[test]
+    fn a_job_waiting_for_room_keeps_no_other_job_out_of_its_slot() {
+        // mf-26g, the morning of 2026-12-05: jobs waiting for room for big boxes held every CI
+        // slot, and small jobs, with room enough, waited behind them. One slot here: the big job
+        // never gets room (and gives up after the test's 10 s room wait); the small job must run
+        // in the slot meanwhile.
+        let feed = Feed::start(0).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let (no_room, _) = capacity_gateway(feed.port, 0, base.path().join("big"));
+        let (room, _) = capacity_gateway(feed.port, 1, base.path().join("small"));
+        feed.offer_to_children(&room).unwrap();
+        let big = Child { name: "mf-ci-big", image: None, memory: "666m", cpus: 6, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let small = Child { name: "mf-ci-small", image: None, memory: "222m", cpus: 2, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let (bd, sd, logs) = (job_dir("exit 0"), job_dir("exit 0"), tempfile::tempdir().unwrap());
+        let t0 = Instant::now();
+        let (big_end, small_end) = std::thread::scope(|sc| {
+            let b = sc.spawn(|| {
+                let _slot = test_permit();
+                let r = SpawnRunner { gateway: no_room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+                let e = run(&r, &feed, &big, bd.path(), &logs.path().join("big"), Duration::from_secs(30), None, None);
+                assert!(format!("{:#}", e.unwrap_err()).contains("not run: no node had room"));
+                t0.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let s = sc.spawn(|| {
+                let _slot = test_permit();
+                let r = SpawnRunner { gateway: room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+                assert_eq!(run(&r, &feed, &small, sd.path(), &logs.path().join("small"), Duration::from_secs(30), None, None).unwrap().ended, Ended::Exited(0));
+                t0.elapsed()
+            });
+            (b.join().unwrap(), s.join().unwrap())
+        });
+        assert!(small_end < big_end, "the small job ran while the big one waited ({small_end:?}), not after it gave up ({big_end:?})");
+    }
+
+    /// A stand-in for a link through wicket (2026-12-05): forwards to `to` until cut, then drops
+    /// every connection and refuses new ones, as a link does when wicket re-executes.
+    fn cuttable_link(to: u16) -> (u16, Arc<AtomicBool>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        l.set_nonblocking(true).unwrap();
+        let cut = Arc::new(AtomicBool::new(false));
+        let c = cut.clone();
+        std::thread::spawn(move || {
+            let mut open: Vec<std::net::TcpStream> = vec![];
+            loop {
+                if c.load(Ordering::SeqCst) {
+                    for s in &open {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                    return; // the listener goes: connecting is refused
+                }
+                match l.accept() {
+                    Ok((a, _)) => {
+                        a.set_nonblocking(false).unwrap();
+                        let b = std::net::TcpStream::connect(("127.0.0.1", to)).unwrap();
+                        open.push(a.try_clone().unwrap());
+                        open.push(b.try_clone().unwrap());
+                        let (mut a2, mut b2) = (a.try_clone().unwrap(), b.try_clone().unwrap());
+                        let (mut a, mut b) = (a, b);
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut a, &mut b);
+                            let _ = b.shutdown(std::net::Shutdown::Write);
+                        });
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut b2, &mut a2);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        (port, cut)
+    }
+
+    #[test]
+    fn a_job_whose_link_is_cut_links_again_and_its_log_and_status_arrive() {
+        // 2026-12-05: a wicket update cut every CI box's link to mf; each ran to its end, then
+        // couldn't send the rest of its log or its status, and the run was thrown away.
+        let feed = Feed::start(0).unwrap();
+        let (link, cut) = cuttable_link(feed.port);
+        let boxdir = job_dir("echo before; touch \"$MF_BOX/cut-now\"; sleep 2; for i in $(seq 50); do echo after-$i; done; exit 3");
+        let childdir = tempfile::tempdir().unwrap();
+        let logdir = tempfile::tempdir().unwrap();
+        let logp = logdir.path().join("log");
+        // A gateway whose first connect gives the link that will be cut, later ones the feed itself.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+        let (feed_port, dir, connects) = (feed.port, childdir.path().to_path_buf(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let n = connects.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        let mut args = cmd[3..].to_vec();
+                        args[4] = dir.display().to_string();
+                        let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let d = d.clone();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                            d.store(true, Ordering::SeqCst);
+                        });
+                        "started run_01relink".to_string()
+                    }
+                    "connect" => match n.fetch_add(1, Ordering::SeqCst) {
+                        0 => format!("linked: parent at 127.0.0.1:{link}"),
+                        _ => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    },
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        "no message".to_string()
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let ended = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let t0 = Instant::now();
+                while !childdir.path().join("cut-now").exists() && t0.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                cut.store(true, Ordering::SeqCst);
+            });
+            run(&r, &feed, &c, boxdir.path(), &logp, Duration::from_secs(60), None, None).unwrap()
+        });
+        let log = std::fs::read_to_string(&logp).unwrap();
+        assert_eq!(ended.ended, Ended::Exited(3), "its status arrived over a new link: {log}");
+        assert!(log.contains("before") && log.contains("after-50\n"), "its whole log arrived: {log}");
+        assert!(connects.load(Ordering::SeqCst) >= 2, "it linked again");
+    }
+
+    fn job_dir(script: &str) -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("work")).unwrap();
+        std::fs::write(t.path().join("work/file.txt"), "from the checkout\n").unwrap();
+        std::fs::write(t.path().join("run.sh"), format!("cd \"$MF_BOX/work\"\n{script}\n")).unwrap();
+        t
+    }
+
+    fn go(script: &str, post_status: bool) -> (Ended, String) {
+        go_with(script, post_status, false)
+    }
+
+    fn go_with(script: &str, post_status: bool, break_stream: bool) -> (Ended, String) {
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir(script);
+        let childdir = tempfile::tempdir().unwrap();
+        let (gw, _) = mock_gateway_with(&feed, childdir.path().to_path_buf(), post_status, break_stream);
+        let logdir = tempfile::tempdir().unwrap();
+        let logp = logdir.path().join("log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logp, Duration::from_secs(20), None, None).unwrap().ended;
+        (ended, std::fs::read_to_string(&logp).unwrap())
+    }
+
+    #[test]
+    fn a_box_whose_image_never_arrived_is_asked_for_again() {
+        assert!(no_room("its box didn't start: getting image sha256:2b77 to node ovh: reading the image archive: the image delivery was cut off"));
+        assert!(no_room("no room on this node for the box: memory"));
+        assert!(!no_room("its box didn't start: the zone was refused"));
+    }
+
+    #[test]
+    fn a_job_whose_log_stream_breaks_carries_on_and_its_log_arrives_after() {
+        let (ended, log) = go_with("for i in $(seq 200); do echo line-$i; done; exit 4", true, true);
+        assert_eq!(ended, Ended::Exited(4), "the job ran to its own end, not SIGPIPE: {log}");
+        assert!(log.contains("line-1\n") && log.contains("line-200\n"), "the whole log arrived: {log}");
+        assert_eq!(log.matches("line-100\n").count(), 1, "nothing sent twice");
+    }
+
+    #[test]
+    fn a_job_long_enough_to_sample_reports_its_peak_memory() {
+        let (ended, log) = go("sleep 3; exit 0", true);
+        assert_eq!(ended, Ended::Exited(0));
+        assert!(log.lines().any(|l| l.starts_with("mf-ci: peak memory ") && l.contains(" MiB (")), "{log}");
+        assert!(log.lines().any(|l| l.starts_with("mf-ci: mean memory ") && l.contains(" MiB (over ")), "the mean a later box of the job reserves (mf-a0a): {log}");
+    }
+
+    #[test]
+    fn a_job_leaves_its_checkout_but_not_its_build_output() {
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("mkdir -p target/debug \"$MF_BOX/.cargo/registry\" \"$MF_BOX/.tmp\"; touch target/CACHEDIR.TAG target/debug/big; exit 1");
+        let childdir = tempfile::tempdir().unwrap();
+        let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
+        let logdir = tempfile::tempdir().unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(20), None, None).unwrap().ended;
+        assert_eq!(ended, Ended::Exited(1), "a failed job is cleaned too, and its status kept");
+        let d = childdir.path();
+        assert!(d.join("work/file.txt").exists(), "the checkout stays");
+        for gone in ["work/target", ".cargo", ".tmp"] {
+            assert!(!d.join(gone).exists(), "{gone} is left behind");
+        }
+    }
+
+    #[test]
+    fn a_job_runs_in_its_child_and_its_output_and_status_come_back() {
+        let (ended, log) = go("cat file.txt; echo to-stderr >&2; exit 3", true);
+        assert_eq!(ended, Ended::Exited(3));
+        assert!(log.contains("job box run_01testchild"), "{log}");
+        assert!(log.contains("from the checkout"), "{log}");
+        assert!(log.contains("to-stderr"), "{log}");
+        // The box's peak memory follows the job's output, where the box exposes it (mf-dzc).
+        if std::fs::read_to_string("/sys/fs/cgroup/memory.peak").is_ok() {
+            assert!(log.contains("mf-ci: peak memory ") && log.contains(" MiB"), "{log}");
+        }
+    }
+
+    #[test]
+    fn a_passing_job_exits_zero() {
+        let (ended, _) = go("true", true);
+        assert_eq!(ended, Ended::Exited(0));
+    }
+
+    /// A link that takes a connection and never answers it, as a half-open one does: the other
+    /// end is gone, but nothing closes the socket.
+    fn unanswered() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut open: Vec<std::net::TcpStream> = vec![];
+            for s in l.incoming() {
+                match s {
+                    Ok(s) => open.push(s), // held open, unanswered
+                    Err(_) => return,
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn an_exit_post_that_fails_the_first_time_is_tried_again_and_the_status_arrives() {
+        // mf-j9m: under load a job's status was lost and the job read as a box failure. The first
+        // post here goes into a half-open link, which never answers it: without a bound on each try
+        // the box sat there until mf stopped waiting for it.
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("true");
+        let childdir = tempfile::tempdir().unwrap();
+        // The first exit post goes to the unanswered link, later ones where they should go; each
+        // is counted, so a test that never lost one can't pass for the wrong reason.
+        std::fs::write(
+            childdir.path().join(".post-url"),
+            format!(
+                "#!/bin/bash\n# $1 is the job feed: the first post is the one lost to the half-open link.\necho post >> \"$MF_BOX/posts\"\nif [ -e \"$MF_BOX/.posted-once\" ]; then echo \"$1/exit\"; else : > \"$MF_BOX/.posted-once\"; echo \"http://127.0.0.1:{}/exit\"; fi\n",
+                unanswered()
+            ),
+        )
+        .unwrap();
+        let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
+        let logdir = tempfile::tempdir().unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(20), None, None).unwrap().ended;
+        assert_eq!(ended, Ended::Exited(0), "the status arrived on the post after the one that went unanswered");
+        let posts = std::fs::read_to_string(childdir.path().join("posts")).unwrap_or_default();
+        assert!(posts.lines().count() >= 2, "the first post failed and another was made: {posts:?}");
+    }
+
+    #[test]
+    fn a_box_that_ends_without_a_status_is_its_boxs_end() {
+        let (ended, log) = go("echo partial", false);
+        match ended {
+            Ended::Box(why) => assert!(why.contains("oom"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(log.contains("partial"), "{log}");
+    }
+
+    /// mf-zpy: a box fetches the repos its job may read (ma's CI installing pen) through the feed,
+    /// with git's own URL for this forge rewritten to it, and nothing else: no other repo, no push.
+    #[test]
+    fn a_box_fetches_only_the_repos_its_job_may_read_through_the_feed() {
+        let feed = Feed::start(0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let repos = dir.path().join("repos");
+        let git = |args: &[&str], cwd: &std::path::Path| {
+            let out = Command::new("git").args(args).current_dir(cwd).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        };
+        std::fs::create_dir_all(&repos).unwrap();
+        for name in ["pen", "secret"] {
+            let src = dir.path().join(format!("src-{name}"));
+            std::fs::create_dir_all(&src).unwrap();
+            assert!(git(&["init", "-q", "-b", "main"], &src).0);
+            std::fs::write(src.join("README"), name).unwrap();
+            assert!(git(&["add", "."], &src).0 && git(&["commit", "-qm", "a"], &src).0);
+            assert!(git(&["clone", "-q", "--bare", src.to_str().unwrap(), repos.join(format!("{name}.git")).to_str().unwrap()], dir.path()).0);
+        }
+        let logdir = tempfile::tempdir().unwrap();
+        feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            payload: Arc::new(logdir.path().join("p.tar")),
+            log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            exit: None,
+            fetched: false,
+            result: None,
+            out: None,
+            node: None,
+            received: Default::default(),
+            git: Some(Arc::new(GitReads { repos_dir: repos.clone(), allowed: vec!["pen".into()] })),
+            stop: None,
+        });
+        // As a box's run.sh sets it up: the forge's own URL goes to the feed.
+        let cfg = GitConfig { urls: vec!["https://home1.local:20000/git/".into()], reads: [("ma".to_string(), vec!["pen".to_string()])].into() };
+        let reads = cfg.for_repo("ma", &repos).unwrap();
+        assert!(cfg.for_repo("wicket", &repos).is_none(), "a repo not listed fetches nothing");
+        let lines = cfg.box_lines(Some(&reads));
+        let feed_url = format!("http://127.0.0.1:{}/job/s3cret", feed.port);
+        let clone = |url: &str, to: &str| {
+            let out = Command::new("bash").arg("-c").arg(format!("{lines}git clone -q {url} {to}")).current_dir(dir.path()).env("MF_FEED", &feed_url).env("GIT_TERMINAL_PROMPT", "0").output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).to_string())
+        };
+        let (ok, err) = clone("https://home1.local:20000/git/pen.git", "pen");
+        assert!(ok, "{err}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("pen/README")).unwrap(), "pen");
+        let (ok, err) = clone("https://home1.local:20000/git/secret.git", "secret");
+        assert!(!ok && err.contains("403"), "another repo is refused: {err}");
+        let (ok, _) = clone(&format!("{feed_url}/git/pen.git").replace("s3cret", "wrong"), "wrong");
+        assert!(!ok, "another secret gets nothing");
+        // No push, whatever the box tries.
+        std::fs::write(dir.path().join("pen/x"), "x").unwrap();
+        let pen = dir.path().join("pen");
+        assert!(git(&["add", "x"], &pen).0 && git(&["commit", "-qm", "x"], &pen).0);
+        let (ok, err) = git(&["push", "-q", &format!("{feed_url}/git/pen.git"), "HEAD:refs/heads/main"], &pen);
+        assert!(!ok, "a push is refused: {err}");
+        assert!(git(&["--git-dir", repos.join("pen.git").to_str().unwrap(), "log", "--oneline"], dir.path()).1.lines().count() == 1, "pen is unchanged");
+    }
+
+    #[test]
+    fn a_box_reserves_its_jobs_mean_and_keeps_its_memory_as_the_limit() {
+        // mf-a0a (Alex 2026-12-13: "reserve mean, limit to worst case").
+        let c = Child { name: "j", image: None, memory: "7g", cpus: 4, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: Some(4608) };
+        assert_eq!(child_limits(&c, Duration::from_secs(60)), json!({ "memory": "7g", "cpus": 4, "timeout": "60s", "memory_reserve": "4608m" }));
+        let cold = Child { memory_reserve: None, ..c };
+        assert!(child_limits(&cold, Duration::from_secs(60)).get("memory_reserve").is_none(), "no history: it reserves its limit, as before");
+    }
+
+    #[test]
+    fn a_box_killed_for_memory_under_its_own_limit_is_the_nodes_not_the_jobs() {
+        // mf-a0a review: with boxes reserving below their peak, wicket kills one under node memory
+        // pressure; that is infrastructure (run again elsewhere), not the job's own failure.
+        let end = |cause: &str| json!({ "status": "failed (exit status: 137)", "cause": cause }).to_string();
+        assert!(jobs_own_end(&end("killed: out of memory (limit 3 GiB, peak 3 GiB)")), "at its limit: the job's own");
+        assert!(!jobs_own_end(&end("killed: out of memory (limit 7 GiB, peak 4.2 GiB)")), "well under its limit: the node's");
+        assert!(jobs_own_end(&end("killed: out of memory")), "no sizes: as before, the job's");
+        // wicket's exact words (wicket-home/src/exitcause.rs's own tests, deployed fad557d).
+        assert!(!jobs_own_end(&end("killed: out of memory (limit 5 GiB, peak 1.2 GiB): its node ran out of memory, not the box (boxes there may use more than they reserve)")), "wicket's node-pressure wording");
+        assert!(jobs_own_end(&end("killed: out of memory (limit 512 MiB, peak 600 MiB)")), "over its limit: the job's");
+        assert!(jobs_own_end(&json!({ "status": "timeout" }).to_string()));
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn the_feed_serves_only_the_current_jobs_secret() {
+        let feed = Feed::start(0).unwrap();
+        let logdir = tempfile::tempdir().unwrap();
+        feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            payload: Arc::new({
+                let p = logdir.path().join("p.tar");
+                std::fs::write(&p, "payload").unwrap();
+                p
+            }),
+            log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            exit: None,
+            fetched: false,
+            result: None,
+            out: None,
+            node: None,
+            received: Default::default(),
+            stop: None,
+            git: None,
+        });
+        let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
+        assert_eq!(get("/job/s3cret/payload").unwrap().into_string().unwrap(), "payload");
+        assert!(matches!(get("/job/wrong/payload"), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(get("/job/s3cre/payload"), Err(ureq::Error::Status(404, _))));
+        assert!(matches!(get("/"), Err(ureq::Error::Status(404, _))));
+        feed.slots.lock().unwrap().clear();
+        assert!(matches!(get("/job/s3cret/payload"), Err(ureq::Error::Status(404, _))));
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn a_box_is_told_its_run_no_longer_wants_it_once_the_run_stops() {
+        // mf-b5a: a merge-queue run stops at its first failed job; the boxes of its other jobs ask
+        // `alive` every 10 s and stop themselves on a 410.
+        let feed = Feed::start(0).unwrap();
+        let logdir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            payload: Arc::new(logdir.path().join("p.tar")),
+            log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            exit: None,
+            fetched: false,
+            result: None,
+            out: None,
+            node: None,
+            received: Default::default(),
+            stop: Some(Arc::clone(&stop)),
+            git: None,
+        });
+        let alive = || ureq::get(&format!("http://127.0.0.1:{}/job/s3cret/alive", feed.port)).call();
+        assert_eq!(alive().unwrap().status(), 200, "a run that still wants its box");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(alive(), Err(ureq::Error::Status(410, _))), "a stopped run's box is told to stop");
+        // A run that isn't a merge queue's has no stop flag: always alive.
+        set_run_stop(None);
+        assert!(!run_stopped());
+        set_run_stop(Some(Arc::clone(&stop)));
+        assert!(run_stopped(), "a job of a stopped run asks for no box");
+        set_run_stop(None);
+    }
+
+    #[test]
+    fn a_freed_slot_goes_to_main_then_a_queue_candidate_then_a_branch_job_each_oldest_first() {
+        // mf-h19: slots were taken in no order, so a branch job could take the slot a main job
+        // waited for.
+        let p: &'static Permits = Box::leak(Box::new(Permits::new(1)));
+        let held = p.take();
+        let order = Arc::new(Mutex::new(Vec::<&str>::new()));
+        let mut threads = vec![];
+        for (name, class) in [("branch1", 2u8), ("branch2", 2), ("queue", 1), ("main", 0)] {
+            let order = order.clone();
+            threads.push(std::thread::spawn(move || {
+                set_job_class(class);
+                let g = p.take();
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(30));
+                drop(g);
+            }));
+            // Each joins the line after the one before it.
+            let until = Instant::now() + Duration::from_secs(5);
+            while p.state.lock().unwrap().waiting.len() < threads.len() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        drop(held);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["main", "queue", "branch1", "branch2"]);
+    }
+
+    #[test]
+    fn a_branch_job_that_has_waited_long_ranks_with_the_queue_and_jobs_sharing_a_fetch_all_finish() {
+        // mf-h19 review: (1) strict order must not starve a branch job without bound; (2) a slot
+        // per job sharing one fetch, with main and queue jobs arriving while the waiters wait.
+        let p: &'static Permits = Box::leak(Box::new(Permits::new(1)));
+        let held = p.take();
+        let order = Arc::new(Mutex::new(Vec::<&str>::new()));
+        let mut threads = vec![];
+        let mut join = |name: &'static str, class: u8, order: Arc<Mutex<Vec<&'static str>>>| {
+            threads.push(std::thread::spawn(move || {
+                set_job_class(class);
+                let g = p.take();
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+                drop(g);
+            }));
+            let n = threads.len();
+            let until = Instant::now() + Duration::from_secs(5);
+            while p.state.lock().unwrap().waiting.len() < n && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        join("branch", 2, order.clone());
+        std::thread::sleep(BRANCH_AGE + Duration::from_millis(200));
+        join("queue1", 1, order.clone());
+        join("queue2", 1, order.clone());
+        join("main", 0, order.clone());
+        drop(held);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), ["main", "branch", "queue1", "queue2"], "the old branch job goes after main, ahead of the later queue jobs");
+
+        // One slot per job sharing a fetch: a leader and two waiters hold all three; the waiters
+        // give theirs back while they wait, so main's and the queue's jobs get them.
+        let p: &'static Permits = Box::leak(Box::new(Permits::new(3)));
+        let fetched = Arc::new((Mutex::new(false), Condvar::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
+        let mut handles = vec![];
+        for name in ["leader", "waiter1", "waiter2"] {
+            let (fetched, done_tx) = (fetched.clone(), done_tx.clone());
+            handles.push(std::thread::spawn(move || {
+                set_job_class(2);
+                let g = p.take();
+                if name == "leader" {
+                    let (m, c) = &*fetched;
+                    // The fetch ends once the arrivals below have all run.
+                    let mut ok = m.lock().unwrap();
+                    while !*ok {
+                        ok = c.wait(ok).unwrap();
+                    }
+                } else {
+                    let (m, c) = &*fetched;
+                    without_permit_in(p, || {
+                        let mut ok = m.lock().unwrap();
+                        while !*ok {
+                            ok = c.wait(ok).unwrap();
+                        }
+                    });
+                }
+                drop(g);
+                done_tx.send(name).unwrap();
+            }));
+        }
+        // All three hold a slot; then the waiters release theirs. Main's and queue jobs arrive.
+        let until = Instant::now() + Duration::from_secs(5);
+        while p.state.lock().unwrap().free != 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for (name, class) in [("main", 0u8), ("queue", 1)] {
+            let done_tx = done_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                set_job_class(class);
+                drop(p.take());
+                done_tx.send(name).unwrap();
+            }));
+        }
+        let mut done = vec![];
+        for _ in 0..2 {
+            done.push(done_rx.recv_timeout(Duration::from_secs(10)).expect("main's and the queue's jobs get the slots the waiters gave back"));
+        }
+        done.sort();
+        assert_eq!(done, ["main", "queue"]);
+        *fetched.0.lock().unwrap() = true;
+        fetched.1.notify_all();
+        for _ in 0..3 {
+            done.push(done_rx.recv_timeout(Duration::from_secs(10)).expect("the leader and its waiters all finish"));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_refused_offer_fails_with_wickets_answer_and_is_asked_again() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a = asked.clone();
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                let n = a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (err, text) = if n == 0 { (true, "unknown argument: to") } else { (false, "exposed 0") };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                r.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        let feed = Feed::start(0).unwrap();
+        let e = format!("{:#}", feed.offer_to_children(&gw).unwrap_err());
+        assert!(e.contains("unknown argument: to") && e.contains("child boxes"), "{e}");
+        feed.offer_to_children(&gw).unwrap();
+        feed.offer_to_children(&gw).unwrap();
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "asked again after a refusal, then not again");
+    }
+
+    #[test]
+    fn a_childs_end_reaches_its_own_job_whoever_reads_it() {
+        file_ended(r#"{"kind":"run_finished","from":{"run":"run_01aaa"},"status":"failed"}"#);
+        assert_eq!(ended_message("run_01bbb"), None);
+        assert!(ended_message("run_01aaa").unwrap().contains("failed"));
+        assert_eq!(ended_message("run_01aaa"), None, "taken once");
+        assert_eq!(run_ids("x run_01a y run_02b run_ z"), ["run_01a", "run_02b"]);
+    }
+
+    #[test]
+    fn only_the_job_boxs_payload_marks_when_the_job_started_running() {
+        // mf-og6: a job's fetch box fetches its payload before its job box does, under the same
+        // job thread. Only the job box's fetch starts the job's running time; the fetch box and
+        // the wait for room are waiting.
+        let (repo, run_no, job) = ("mf-og6-box", 99001, "ci/test");
+        let feed = Feed::start(0).unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let fetch_log = logs.path().join("fetch.log");
+        let fetch_dir = job_dir("true");
+        let fetch_children = tempfile::tempdir().unwrap();
+        let (fetch_gw, _) = mock_gateway(&feed, fetch_children.path().to_path_buf(), true);
+        let r = SpawnRunner { gateway: fetch_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let fetch = Child { name: "mf-ci-test-fetch", image: None, memory: "1g", cpus: 1, reach: &[], job_box: false, nodes: Nodes::default(), git: None, memory_reserve: None };
+        with_current_job(repo, run_no, job, || {
+            run(&r, &feed, &fetch, fetch_dir.path(), &fetch_log, Duration::from_secs(20), None, None).unwrap()
+        });
+        assert!(running_since(repo, run_no).is_none(), "the fetch box's payload is not the job running");
+        let text = std::fs::read_to_string(&fetch_log).unwrap();
+        assert!(text.contains("fetch box waiting for room since") && text.contains("got room for its fetch box at") && text.contains("fetch box fetched its payload at"), "{text}");
+        assert!(!text.contains("job box"), "a fetch box logs as a fetch box: {text}");
+
+        // The job box, in the same job thread, is what starts it.
+        let job_log = logs.path().join("job.log");
+        let job_boxdir = job_dir("true");
+        let job_children = tempfile::tempdir().unwrap();
+        let (job_gw, _) = mock_gateway(&feed, job_children.path().to_path_buf(), true);
+        let r = SpawnRunner { gateway: job_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let child = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        with_current_job(repo, run_no, job, || {
+            run(&r, &feed, &child, job_boxdir.path(), &job_log, Duration::from_secs(20), None, None).unwrap()
+        });
+        assert!(running_since(repo, run_no).is_some(), "the job box's payload starts the job's running time");
+        let text = std::fs::read_to_string(&job_log).unwrap();
+        assert!(text.contains("job box waiting for room since") && text.contains("got room for its job box at") && text.contains("job box fetched its payload at"), "{text}");
+        box_started_forget_for_test(repo, run_no, job);
+    }
+
+    #[test]
+    fn children_says_which_boxes_still_run() {
+        // wicket's answer as JSON, in either the list or the `children` member, and the older
+        // line form: only a run that is running and not ended is one mf can adopt.
+        let m = parse_children(r#"[{"run":"run_01a","state":"running"},{"run":"run_01b","state":"ended","detail":"exit status: 0"},{"run":"run_01c","state":"running","ended_at":5}]"#);
+        assert_eq!((m.get("run_01a"), m.get("run_01b"), m.get("run_01c")), (Some(&true), Some(&false), Some(&false)));
+        let m = parse_children(r#"{"children":[{"run_id":"run_02a","status":"running"}]}"#);
+        assert_eq!(m.get("run_02a"), Some(&true));
+        let m = parse_children("run_03a: running\nrun_03b: ended with exit 0");
+        assert_eq!((m.get("run_03a"), m.get("run_03b")), (Some(&true), Some(&false)));
+    }
+
+    #[test]
+    fn run_ids_are_read_from_spawns_answer() {
+        assert_eq!(first_run_id("started program mf-ci-x: run run_01m8abc, zone z").as_deref(), Some("run_01m8abc"));
+        assert_eq!(first_run_id("no id"), None);
+    }
+    /// A gateway whose children never run: `spawn` answers with a run id (and
+    /// `first_spawn` for the first one), `await_message` with `message(i, run)` for the i'th and
+    /// latest spawn or nothing. Its run ids are its own, as a test's box end must not reach
+    /// another test's job (mf-j9m).
+    fn idle_gateway(first_spawn: Option<&'static str>, message: fn(usize, &str) -> Option<String>) -> (String, Arc<std::sync::atomic::AtomicUsize>, String) {
+        let run = test_run_id();
+        let base = run.clone();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = spawns.clone();
+        std::thread::spawn(move || {
+            let mut last = (0, String::new());
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let (err, text) = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        last = (i, format!("{run}i{i}"));
+                        match (i, first_spawn) {
+                            (0, Some(t)) => (true, t.to_string()),
+                            _ => (false, format!("started {}", last.1)),
+                        }
+                    }
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        (false, message(last.0, &last.1).unwrap_or_else(|| "no message".into()))
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (gw, spawns, base)
+    }
+
+    fn go_idle(gw: String, start_timeout: Duration, timeout: Duration) -> (BoxEnd, String, Duration) {
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("true");
+        let logdir = tempfile::tempdir().unwrap();
+        let logp = logdir.path().join("log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None, git: Default::default() };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let t0 = Instant::now();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logp, timeout, None, None).unwrap();
+        (ended, std::fs::read_to_string(&logp).unwrap(), t0.elapsed())
+    }
+
+    #[test]
+    fn a_box_that_never_fetches_ends_the_job_at_the_start_deadline() {
+        let (gw, _, run) = idle_gateway(None, |_, _| None);
+        let (ended, _, took) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        match ended.ended {
+            Ended::Box(why) => assert!(why.contains("never fetched its payload") && why.contains(&format!("{run}i0")), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(took < Duration::from_secs(10), "waited {took:?}, not the start deadline");
+    }
+
+    #[test]
+    fn a_branch_job_asks_for_no_room_while_a_main_or_queue_job_waits_for_it() {
+        // mf-126, 2026-12-12: wicket main's 4-CPU build waited 40 min while smaller branch jobs took
+        // each freed slot. While a job of main or a merge-queue candidate waits for room, any size,
+        // a branch job doesn't ask; once it has its room, the branch job goes on.
+        let held = std::thread::spawn(|| {
+            set_job_priority(true);
+            let main_job = Child { name: "m", image: None, memory: "888m", cpus: 8, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+            let t = RoomTicket::new(&main_job);
+            std::thread::sleep(Duration::from_millis(800));
+            drop(t);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(RoomTicket::priority_waiting());
+        let (gw, spawns, _) = idle_gateway(None, |_, _| None);
+        let branch = std::thread::spawn(move || go_idle(gw, Duration::from_secs(1), Duration::from_secs(600)));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 0, "the branch job asked for a box while main's waited for room");
+        held.join().unwrap();
+        let _ = branch.join().unwrap();
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 1, "once main's job had its room, the branch job asked");
+    }
+
+    #[test]
+    fn a_main_or_queue_job_doesnt_wait_behind_an_older_branch_job_of_its_size() {
+        // 2026-12-12: the branch job waited for the queue's job (mf-126), the queue's job waited
+        // behind the older branch job, and mf started no box for 50 min, every node idle.
+        let c = Child { name: "d", image: None, memory: "777m", cpus: 7, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let branch = RoomTicket::new(&c);
+        let queue_job = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                set_job_priority(true);
+                let t = RoomTicket::new(&c);
+                let first = t.first();
+                set_job_priority(false);
+                first
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(queue_job, "the queue's job waited behind an older branch job of its size");
+        let older_branch = branch.first();
+        assert!(older_branch);
+        drop(branch);
+    }
+
+    #[test]
+    fn a_main_or_queue_job_holds_branch_jobs_back_only_so_long() {
+        // 2026-12-13: wicket's queue test box (7 GB) fit no node while n2 was down, and as it waited
+        // no branch job of any size asked for room: CI started nothing for 15 min with room on home1.
+        let held = std::thread::spawn(|| {
+            set_job_priority(true);
+            let big = Child { name: "q", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+            let t = RoomTicket::new(&big);
+            std::thread::sleep(PRIORITY_HOLD * 3);
+            drop(t);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(RoomTicket::priority_waiting(), "a queue job that just began waiting holds branch jobs back");
+        std::thread::sleep(PRIORITY_HOLD);
+        assert!(!RoomTicket::priority_waiting(), "past PRIORITY_HOLD it no longer does");
+        held.join().unwrap();
+    }
+
+    #[test]
+    fn jobs_of_one_size_get_room_oldest_first_and_other_sizes_dont_wait() {
+        // mf-c4s: a size no other test uses, as the queue is shared by tests running at once.
+        let big = Child { name: "a", image: None, memory: "777m", cpus: 7, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let small = Child { name: "b", image: None, memory: "333m", cpus: 3, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        assert!(!RoomTicket::anyone_waiting(&big));
+        let first = RoomTicket::new(&big);
+        let second = RoomTicket::new(&big);
+        let other = RoomTicket::new(&small);
+        assert!(RoomTicket::anyone_waiting(&big));
+        assert!(first.first() && !second.first(), "the later one of a size waits behind the earlier");
+        assert!(other.first(), "another size isn't held up");
+        drop(first);
+        assert!(second.first(), "the next in line goes once the first has room (or gives up)");
+        drop(second);
+        drop(other);
+        assert!(!RoomTicket::anyone_waiting(&big) && !RoomTicket::anyone_waiting(&small));
+    }
+
+    #[test]
+    fn a_job_gives_up_its_place_in_the_room_queue_once_its_box_has_its_job() {
+        // 2026-12-05: held to the job's end, the place let one job of a size run at a time while
+        // the rest of its size waited behind it, nodes idle.
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("sleep 4; exit 0");
+        let childdir = tempfile::tempdir().unwrap();
+        let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
+        let logdir = tempfile::tempdir().unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        // A size of its own: the room queue is shared by tests running at once.
+        let c = Child { name: "mf-ci-test", image: None, memory: "555m", cpus: 5, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        feed.offer_to_children(&r.gateway).unwrap();
+        // An older job of its size waits for room, so this one queues behind it.
+        let older = RoomTicket::new(&c);
+        let ended = std::thread::scope(|sc| {
+            let job = sc.spawn(|| run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(30), None, None).unwrap().ended);
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(childdir.path().read_dir().unwrap().next().is_none(), "it waited behind the older job");
+            drop(older);
+            let t0 = Instant::now();
+            while RoomTicket::anyone_waiting(&c) {
+                assert!(t0.elapsed() < Duration::from_secs(3), "its place was kept while its job ran");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!job.is_finished(), "the place went while the job still ran, not at its end");
+            job.join().unwrap()
+        });
+        assert_eq!(ended, Ended::Exited(0));
+    }
+
+    #[test]
+    fn no_room_on_the_node_asks_again_instead_of_failing() {
+        // The first box's run ends at once for want of room; the second is refused at spawn; the third starts (and never fetches).
+        let (gw, spawns, _) = idle_gateway(None, |i, run| {
+            (i == 0).then(|| format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#))
+        });
+        let (ended, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(log.contains("no room on the node for the job's box yet"), "{log}");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again");
+        match ended.ended {
+            Ended::Box(why) => assert!(why.contains("never fetched"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+
+        let (gw, spawns, _) = idle_gateway(Some("no room on this node for the box: memory: its limit is 8192 MiB"), |_, _| None);
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(log.contains("no room on the node"), "{log}");
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a refusal at spawn is asked again too");
+
+        // All of this box's child slots taken: asked again too, as one frees when a child ends.
+        let (gw, spawns, _) = idle_gateway(Some("not started: this box may start at most 4 boxes (theirs included), and has used 4"), |_, _| None);
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(log.contains("no room on the node"), "{log}");
+        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a full set of child slots is asked again");
+    }
+
+    #[test]
+    fn a_wait_for_room_is_one_line_per_reason_and_says_how_long_it_was() {
+        // mf-7n5: wicket refused the box for want of room every 30 s, and each refusal was a line
+        // in the job's log. Now the phase is one line carrying the reason, said again only when the
+        // reason changes (a node's free memory, a revoked node) or ten minutes pass; the line that
+        // says it got room says how long it waited.
+        let gateway = |run: String, refusals: Vec<&'static str>| {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+            let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let n = spawns.clone();
+            std::thread::spawn(move || {
+                for mut req in server.incoming_requests() {
+                    let mut body = String::new();
+                    std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    let (err, text) = match v["params"]["name"].as_str().unwrap() {
+                        "spawn" => {
+                            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            match refusals.get(i) {
+                                Some(why) => (true, format!("error: {why}")),
+                                None => (false, format!("started {run}i{i}")),
+                            }
+                        }
+                        "await_message" => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            (false, "no message".to_string())
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                    req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                }
+            });
+            (gw, spawns)
+        };
+        // The reason changing says a second line, with each refusal's own detail.
+        let (gw, spawns) = gateway(test_run_id(), vec!["no room on this node wicket-n2 for a 1g box: 2 GB free", "no room on this node wicket-n3 for a 1g box: the build nodes were revoked"]);
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 3, "the test needs two refusals before room");
+        assert_eq!(log.matches("no room on the node for the job's box yet").count(), 2, "one line per reason, not one per refusal: {log}");
+        assert!(log.contains("2 GB free") && log.contains("the build nodes were revoked"), "each refusal's detail is visible: {log}");
+        assert!(log.contains("got room for its job box at ") && log.contains("after waiting "), "the line that says it got room says how long it waited: {log}");
+        // The same refusal again is not a new line.
+        let same = "no room on this node wicket-n2 for a 1g box: 2 GB free";
+        let (gw, spawns) = gateway(test_run_id(), vec![same, same, same]);
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 4, "the test needs three refusals before room");
+        assert_eq!(log.matches("no room on the node for the job's box yet").count(), 1, "one line while the reason is unchanged: {log}");
+        assert!(log.contains("2 GB free"), "the unchanged reason is still visible: {log}");
+    }
+
+    #[test]
+    fn no_room_is_seen_however_long_the_end_message() {
+        // As wicket sends it: the cause after a long "from" block.
+        let (gw, spawns, _) = idle_gateway(None, |i, run| {
+            (i == 0).then(|| {
+                let pad = "x".repeat(900);
+                format!(r#"{{"message_id":"m-1","kind":"run_finished","from":{{"agent":"mf-ci-ci-rust","run":"{run}","pad":"{pad}"}},"status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#)
+            })
+        });
+        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(log.contains("no room on the node for the job's box yet"), "{log}");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again");
+    }
+
+    #[test]
+    fn the_schedulers_refusal_is_no_room_too() {
+        // As wicket answers a spawn with {"any": true} when no node may take the box (run 1307).
+        assert!(no_room("starting the job's box: gateway spawn: not started: no node of this tenant may take this box now: local (5.0 vCPU, 6477 MiB free), ovh (no label ci (wanted ci=true))"));
+        assert!(!no_room("starting the job's box: gateway spawn: not started: image not allowed"));
+        assert!(no_room("starting the job's box: gateway spawn: not started: the ledger is busy: another wicket process (wicketd, the console, the reconciler or a run) held its write lock for longer than this one waits (5 s); try again (sqlite: database is locked)"), "wicket's busy ledger is asked again, not a failure");
+        assert!(no_room("starting the job's box: gateway spawn: the control host is unreachable (the control host is unreachable): this needs it. Retry this call in a minute; if it was a wait (await_grant, await_message), call it again."), "wicket's unreachable control host is asked again, not a failure (run 4384)");
+    }
+
+    #[test]
+    fn no_room_when_the_room_is_held_for_waiting_wakes() {
+        // As wicket refused run 4650's box: the room is held for wakes that asked first, and
+        // asks again once they have started.
+        let refusal = "starting the job's box: gateway spawn: not started: the room that would take this box is held for 2 waiting wake(s) that asked for it first (...): ask again once they have started";
+        assert!(no_room(refusal), "wicket's room held for waiting wakes is no room, not a job failure: {refusal}");
+    }
+
+    #[test]
+    fn no_room_takes_none_of_the_jobs_time_and_too_long_a_wait_is_not_run_not_a_failure() {
+        // mf-1t0: a 1 s job whose node never has room keeps asking (its time starts with its box),
+        // and past the room wait (10 s in tests; 2 s was too short for a busy CI box, run 2308) it ends as an error, never as the job failing.
+        let (gw, spawns, _) = idle_gateway(None, |_, run| {
+            Some(format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"no room on this node for the box"}}"#))
+        });
+        let feed = Feed::start(0).unwrap();
+        let boxdir = job_dir("true");
+        let logdir = tempfile::tempdir().unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(200), fetch: None, git: Default::default() };
+        // A size of its own: jobs of one size queue for room together, and other tests use 1g/1.
+        let c = Child { name: "mf-ci-test", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let e = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(1), None, None).unwrap_err();
+        assert!(format!("{e:#}").contains("not run: no node had room"), "{e:#}");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "it asked again past its own 1 s timeout");
+    }
+
+    /// What one spawn of a test's gateway does: the node its answer names (None: an older
+    /// wicket, naming none), the node its run_finished names, and whether its box ends without
+    /// posting a status (an infrastructure failure, mf-30k).
+    type BoxAsk = (Vec<String>, Vec<String>, Vec<String>, Option<String>);
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct BoxPlan {
+        pub(crate) spawn: Option<&'static str>,
+        pub(crate) end: Option<&'static str>,
+        pub(crate) fails: bool,
+    }
+
+    /// A gateway for the boxes one run starts: each spawn runs the bootstrap here, in a directory
+    /// of its own, as its plan says. Every spawn's `avoid` and `only` are kept, so a test sees
+    /// what mf asked for.
+    pub(crate) fn box_gateway(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2]) -> (String, Arc<Mutex<Vec<BoxAsk>>>) {
+        box_gateway_refusing(feed, base, plans, None)
+    }
+
+    /// `box_gateway`, with its first spawn refused with `refusal` (mf-a0a's reserve fallback test).
+    fn box_gateway_refusing(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2], refusal: Option<&'static str>) -> (String, Arc<Mutex<Vec<BoxAsk>>>) {
+        let mut refusal = refusal;
+        let feed_port = feed.port;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let asks: Arc<Mutex<Vec<BoxAsk>>> = Arc::new(Mutex::new(vec![]));
+        let a = asks.clone();
+        let run_base = test_run_id();
+        std::thread::spawn(move || {
+            let (mut i, mut last, mut done) = (0usize, String::new(), Arc::new(AtomicBool::new(false)));
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let args = &v["params"]["arguments"];
+                        let names = |k: &str| -> Vec<String> { args[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect() };
+                        a.lock().unwrap().push((names("avoid"), names("only"), names("prefer"), args["zone"]["limits"]["memory_reserve"].as_str().map(str::to_string)));
+                        if let Some(why) = refusal.take() {
+                            let text = format!("error: {why}");
+                            let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": true, "content": [{ "type": "text", "text": text }] } });
+                            req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                            continue;
+                        }
+                        let run = format!("{run_base}b{i}");
+                        last = run.clone();
+                        let cmd: Vec<String> = args["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        let mut boot = BOOT.to_string();
+                        if plans[i].fails {
+                            let silent = boot.replace("curl -sSf --max-time 5 --noproxy '*' --data \"$code\" \"$u/exit\" >/dev/null", "true");
+                            assert_ne!(silent, boot, "the status post is what a failing box leaves out");
+                            boot = silent;
+                        }
+                        let mut argv = cmd[3..].to_vec();
+                        let dir = base.join(format!("box{i}"));
+                        std::fs::create_dir_all(&dir).unwrap();
+                        argv[4] = dir.display().to_string();
+                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&argv).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let d = Arc::new(AtomicBool::new(false));
+                        let d2 = d.clone();
+                        std::thread::spawn(move || {
+                            child.wait().unwrap();
+                            d2.store(true, Ordering::SeqCst);
+                        });
+                        done = d;
+                        let on = plans[i].spawn.map(|n| format!(" on node {n}")).unwrap_or_default();
+                        i += 1;
+                        format!("started {run}{on}")
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        let at = i.saturating_sub(1);
+                        if plans[at].fails && done.load(Ordering::SeqCst) {
+                            let node = plans[at].end.map(|n| format!(",\"node\":\"{n}\"")).unwrap_or_default();
+                            format!(r#"{{"kind":"run_finished","run":"{last}"{node},"status":"failed","cause":"its box didn't start: node lost"}}"#)
+                        } else {
+                            "no message".into()
+                        }
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), asks)
+    }
+
+    fn run_job(gw: String, feed: &Feed, root: &Path, dir: &Path, log: &Path) -> BoxEnd {
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        run_retrying(&r, feed, &c, dir, log, Duration::from_secs(30), None, None, root, |e, _| job_infrastructure(e)).unwrap()
+    }
+
+    /// One box, with no retry after it: how a box alone records its node (mf-30k).
+    fn run_one(gw: String, feed: &Feed, dir: &Path, log: &Path) -> BoxEnd {
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        run(&r, feed, &c, dir, log, Duration::from_secs(30), None, None).unwrap()
+    }
+
+    #[test]
+    fn a_boxs_node_is_kept_from_spawns_answer_or_its_end() {
+        // spawn's answer names it (and then its run_finished need not).
+        let feed = Feed::start(0).unwrap();
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let end = run_one(gw, &feed, dir.path(), &log);
+        assert_eq!(end.node.as_deref(), Some("n2"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("job box ") && text.contains(" on node n2"), "{text}");
+
+        // An answer that names none (an older wicket): its run_finished does.
+        let feed = Feed::start(0).unwrap();
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: Some("n3"), fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let end = run_one(gw, &feed, dir.path(), &log);
+        assert_eq!(end.node.as_deref(), Some("n3"));
+
+        // Neither does: mf has no node to score or avoid.
+        let feed = Feed::start(0).unwrap();
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let end = run_one(gw, &feed, dir.path(), &root.path().join("job.log"));
+        assert_eq!(end.node, None);
+    }
+
+    #[test]
+    fn a_fetch_that_exited_0_and_sent_its_crates_is_no_failure_whatever_cargo_retried() {
+        // 2026-12-10 07:39: cargo retried past a "spurious network error", exited 0 and sent its
+        // crates, and the box was counted against its node and run again.
+        let out = "warning: spurious network error (3 tries remaining): connection reset\n  Downloaded serde v1";
+        assert_eq!(fetch_infrastructure(&Ended::Exited(0), out, true), None);
+        assert!(fetch_infrastructure(&Ended::Exited(101), out, true).unwrap().contains("network errors"));
+    }
+
+    #[test]
+    fn an_attempt_is_judged_on_what_it_wrote_not_the_attempt_before() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("job.log");
+        std::fs::write(&log, "microforge: fetching\nerror: failed to download: connection refused\n").unwrap();
+        let from = log_len(&log);
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"error: lockfile needs updating\n").unwrap();
+        let second = log_since(&log, from);
+        assert_eq!(second, "error: lockfile needs updating\n");
+        assert_eq!(fetch_infrastructure(&Ended::Exited(101), &second, false).filter(|w| w.contains("network")), None, "the first attempt's network error isn't the second's");
+    }
+
+    #[test]
+    fn a_run_finished_is_read_from_its_body_as_wicket_sends_it() {
+        let m = |body: &str| format!(r#"{{"message_id":"m-01","kind":"run_finished","from":{{"agent":"mf-ci-x","zone":"mf.mf-ci-x.01","run":"run_01abc","id":"spiffe://wicket/t/t0/z/mf.mf-ci-x.01/{}"}},"body":{body}}}"#, "a".repeat(200));
+        let oom = m(r#"{"status":"failed","cause":"oom","node":"n2"}"#);
+        assert_eq!(job_infrastructure(&Ended::Box(oom.clone())), None, "an OOM under body is the job's own");
+        assert_eq!(node_of_end(&oom).as_deref(), Some("n2"));
+        assert_eq!(job_infrastructure(&Ended::Box(m(r#"{"status":"timeout","cause":null,"node":"n2"}"#))), None);
+        let lost = m(r#"{"status":"failed","cause":"its box didn't start: node lost","node":"n2"}"#);
+        let why = job_infrastructure(&Ended::Box(lost)).unwrap();
+        assert_eq!(why, "its box ended without a status: status failed, cause its box didn't start: node lost", "the log line names the status and cause, not the sender's record");
+    }
+
+    #[test]
+    fn only_a_boxs_own_end_is_infrastructure_a_failing_step_is_the_jobs() {
+        assert_eq!(job_infrastructure(&Ended::Exited(3)), None, "a real exit code is the job's own");
+        assert_eq!(job_infrastructure(&Ended::TimedOut), None, "the job's own timeout");
+        assert!(job_infrastructure(&Ended::Exited(97)).unwrap().contains("job feed"), "mf's bootstrap couldn't reach the feed");
+        assert_eq!(job_infrastructure(&Ended::Box("its box (run_01x) never fetched its payload within 30s of starting".into())).as_deref(), Some("its box never fetched its payload"));
+        assert!(job_infrastructure(&Ended::Box("lost".into())).unwrap().contains("without a status"));
+        // The job's own memory or time: the same anywhere, and not the node's fault.
+        assert_eq!(job_infrastructure(&Ended::Box(r#"{"status":"failed","cause":"oom","exit_status":137}"#.into())), None);
+        assert_eq!(job_infrastructure(&Ended::Box(r#"{"kind":"run_finished","node":"n1","status":"timeout","cause":null}"#.into())), None);
+        assert!(job_infrastructure(&Ended::Box(r#"{"status":"failed","cause":"its box didn't start: no image"}"#.into())).is_some());
+
+        assert_eq!(fetch_infrastructure(&Ended::Exited(0), "", true), None, "its crates came back");
+        assert!(fetch_infrastructure(&Ended::Exited(0), "", false).unwrap().contains("sent no output"));
+        let net = "error: failed to download from `https://index.crates.io/in/de/index`: spurious network error (2 tries)";
+        assert!(fetch_infrastructure(&Ended::Exited(1), net, false).unwrap().contains("network errors"));
+        assert_eq!(fetch_infrastructure(&Ended::Exited(101), "error: the lock file at Cargo.lock needs to be updated", false), None, "a bad lockfile is the checkout's");
+        assert_eq!(fetch_infrastructure(&Ended::TimedOut, "connection timed out", false), None, "its own timeout, not an end without a status");
+        assert!(fetch_infrastructure(&Ended::Box("lost".into()), "", false).unwrap().contains("without a status"));
+        assert_eq!(fetch_infrastructure(&Ended::Box(r#"{"status":"failed","cause":"oom"}"#.into()), "", false), None);
+    }
+
+    #[test]
+    fn an_infrastructure_failure_runs_the_job_once_more_on_another_node() {
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: None, fails: false }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        // What the failed box (or a test) left where its outputs go isn't the retry's.
+        let (sent, out) = (root.path().join("publish.tar"), root.path().join("out.tar"));
+        std::fs::write(&sent, "from the failed box").unwrap();
+        std::fs::write(out.with_extension("toobig"), "").unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let end = run_retrying(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), Some(&sent), Some(&out), root.path(), |e, _| job_infrastructure(e)).unwrap();
+        assert_eq!(end.ended, Ended::Exited(0), "the retry ran, and its status came back");
+        assert!(!sent.exists() && !out.with_extension("toobig").exists(), "the failed box's outputs and marks went before the retry");
+        assert_eq!(end.node.as_deref(), Some("n2"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("retried on n1: its box ended without a status"), "{text}");
+        assert!(text.contains(" on node n1") && text.contains(" on node n2"), "both boxes' nodes are in the log: {text}");
+        let a = asks.lock().unwrap();
+        assert_eq!(a.len(), 2, "one retry, not more");
+        assert!(a[0].0.is_empty(), "the first box had nothing to avoid: {:?}", a[0]);
+        assert!(a[1].0.iter().any(|n| n == "n1"), "the retry avoids the node it failed on: {:?}", a[1]);
+        assert!(crate::ci_nodes::suspects(root.path()).unwrap().is_empty(), "one failure isn't a suspect node");
+    }
+
+    #[test]
+    fn a_packing_failure_is_mfs_own_setup_so_the_job_is_retried_once_and_then_runs() {
+        // mf-cgr: "packing the job: tar: ./.mf-fetched.tar: file changed as we read it" ended the
+        // job as its own failure, and the merge queue dropped 69 wicket candidates on it. Packing
+        // is mf's setup, before the box starts: it is tried once more, and the log says so.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        fail_packing(dir.path(), 1, "tar: ./.mf-fetched.tar: file changed as we read it");
+        let log = root.path().join("job.log");
+        let end = run_job(gw, &feed, root.path(), dir.path(), &log);
+        assert_eq!(end.ended, Ended::Exited(0), "the job ran on the retry, and passed");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("microforge: retried: mf's own setup failed: packing the job: tar: ./.mf-fetched.tar: file changed as we read it"), "{text}");
+        assert_eq!(text.matches("microforge: retried").count(), 1, "retried once: {text}");
+        assert_eq!(asks.lock().unwrap().len(), 1, "the one box that started was the retry's");
+    }
+
+    #[test]
+    fn a_second_setup_failure_is_mfs_and_no_box_ever_starts() {
+        // Its one retry went on mf's setup: a second failure is still mf's (mf-cgr), not the job's,
+        // and is reported as it is. No box ever started, so there is no job to have failed.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        fail_packing(dir.path(), 2, "tar: ./.mf-fetched.tar: file changed as we read it");
+        let log = root.path().join("job.log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None };
+        let e = run_retrying(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None, root.path(), |e, _| job_infrastructure(e)).unwrap_err();
+        assert!(is_setup_failure(&e), "mf's own, not the job's: {e:#}");
+        assert!(format!("{e:#}").starts_with("packing the job: tar: "), "{e:#}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {text}");
+        assert!(asks.lock().unwrap().is_empty(), "no box was ever spawned");
+    }
+
+    #[test]
+    fn a_retry_with_no_node_to_avoid_says_so_and_a_second_failure_is_reported_as_any() {
+        // An older wicket names no node: the retry can't avoid one, and says just why.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let end = run_job(gw, &feed, root.path(), dir.path(), &log);
+        assert_eq!(end.ended, Ended::Exited(0));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("microforge: retried: its box ended without a status"), "{text}");
+        assert!(!text.contains("retried on"), "{text}");
+        assert!(asks.lock().unwrap()[1].0.is_empty(), "nothing to avoid without a node");
+
+        // Its second box fails the same way: that is the job's result, after one retry only.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let end = run_job(gw, &feed, root.path(), dir.path(), &log);
+        assert!(matches!(end.ended, Ended::Box(_)), "{:?}", end.ended);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("microforge: retried").count(), 1, "retried once, then reported: {text}");
+        assert!(text.contains("retried on n1:"), "{text}");
+    }
+
+    #[test]
+    fn a_profiles_prefer_and_only_go_with_the_job_box_and_its_retry() {
+        // A heavy job on the fast node (mf's own tests on home1, Alex 2026-12-10): wicket is asked
+        // for it on the first box and on the retry after an infrastructure failure.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("local"), end: None, fails: false }]);
+        let dir = job_dir("true");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let (prefer, only) = (vec!["local".to_string()], vec!["local".to_string(), "ovh".to_string()]);
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes { prefer: &prefer, only: &only, ..Default::default() }, git: None, memory_reserve: None };
+        let end = run_retrying(&r, &feed, &c, dir.path(), &root.path().join("job.log"), Duration::from_secs(30), None, None, root.path(), |e, _| job_infrastructure(e)).unwrap();
+        assert_eq!(end.ended, Ended::Exited(0));
+        let asks = asks.lock().unwrap().clone();
+        assert_eq!(asks.len(), 2, "{asks:?}");
+        for (avoid, o, p, _) in &asks {
+            assert_eq!((o, p), (&only, &prefer), "{asks:?}");
+            let _ = avoid;
+        }
+        assert_eq!(asks[1].0, ["n1"], "the retry still avoids the node that failed");
+    }
+
+    #[test]
+    fn a_refused_memory_reserve_spawns_again_once_without_a_reserve() {
+        // mf-a0a: run 4418's text. If mf's zone reserves more than a job's remembered mean, wicket
+        // refuses the child before it starts. One line in the job log, then the box starts without
+        // a reserve; a second refusal is not swallowed.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let refusal = "starting the job's box: gateway spawn: not started: survive_parent is only for a child within your zone, and this one isn't: - memory_reserve 512m: less than this zone's 8g (a child reserves at least what its parent does, up to its own memory)";
+        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: Some(512) };
+        let end = run(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None).unwrap();
+        assert_eq!(end.ended, Ended::Exited(0));
+        let a = asks.lock().unwrap().clone();
+        assert_eq!(a.len(), 2, "the refused spawn then the retry: {a:?}");
+        assert_eq!(a[0].3.as_deref(), Some("512m"), "the first spawn asked for the job's reserve: {a:?}");
+        assert_eq!(a[1].3, None, "the retry carried no memory_reserve: {a:?}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let said: Vec<&str> = text.lines().filter(|l| l.contains("memory_reserve")).collect();
+        assert_eq!(said.len(), 1, "one log line for the refusal: {text}");
+        assert!(said[0].contains("less than this zone's 8g") && said[0].contains("without a reserve"), "{text}");
+    }
+
+    #[test]
+    fn every_spawn_avoids_the_nodes_that_are_suspect() {
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..3 {
+            crate::ci_nodes::record_failure(root.path(), "n7", now - i).unwrap();
+        }
+        let (base, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let dir = job_dir("true");
+        let end = run_job(gw, &feed, root.path(), dir.path(), &logs.path().join("job.log"));
+        assert_eq!(end.ended, Ended::Exited(0));
+        assert!(asks.lock().unwrap()[0].0.iter().any(|n| n == "n7"), "the suspect node is avoided");
+    }
+
+    #[test]
+    fn a_canary_asks_only_for_its_node_and_a_pass_clears_it() {
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for (node, i) in [("n2", 0), ("m2", 1)] {
+            for k in 0..3 {
+                crate::ci_nodes::record_failure(root.path(), node, now - i - k).unwrap();
+            }
+        }
+        let (base, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        assert!(canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap(), "the canary passed on n2");
+        let left = crate::ci_nodes::suspects(root.path()).unwrap();
+        assert!(left.iter().all(|s| s.node != "n2"), "n2 is back in CI: {left:?}");
+        assert!(left.iter().any(|s| s.node == "m2"), "the other suspect is still avoided: {left:?}");
+        let a = asks.lock().unwrap();
+        assert_eq!(a[0].1, ["n2"], "the box may only be placed on the node under test");
+        assert!(a[0].0.iter().any(|n| n == "m2") && !a[0].0.iter().any(|n| n == "n2"), "the others are avoided, not its own: {:?}", a[0]);
+        let _ = logs;
+    }
+
+    #[test]
+    fn a_canary_waits_its_own_time_for_room_not_a_jobs() {
+        // A node with no room refuses every spawn; a canary mustn't then wait a job's room time
+        // (12 hours on a server) before the next suspect is tried.
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..3 {
+            crate::ci_nodes::record_failure(root.path(), "n2", now - i).unwrap();
+        }
+        let base = tempfile::tempdir().unwrap();
+        let feed = Feed::start(0).unwrap();
+        let (gw, _) = capacity_gateway(feed.port, 0, base.path().to_path_buf());
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let t0 = Instant::now();
+        let e = canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("not run: no node had room"), "{e:#}");
+        assert!(t0.elapsed() < Duration::from_secs(6), "a canary's wait for room is its own, not a job's: {:?}", t0.elapsed());
+        assert_eq!(crate::ci_nodes::suspects(root.path()).unwrap().len(), 1, "a canary that never started doesn't clear the node");
+    }
+
+    #[test]
+    fn a_canary_that_lands_on_another_node_does_not_clear_it() {
+        let root = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..3 {
+            crate::ci_nodes::record_failure(root.path(), "n2", now - i).unwrap();
+        }
+        let (base, _logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        // An older wicket (it ignores `only`) placed it on n3, and says so.
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n3"), end: Some("n3"), fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        assert!(!canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap(), "a box on n3 didn't test n2");
+        assert_eq!(crate::ci_nodes::suspects(root.path()).unwrap().len(), 1, "n2 is still avoided");
+    }
+
+    /// A gate a test opens to hold a spawned box's answer: the spawn is recorded, then waits until
+    /// the test has the other job where it wants it (mf-3i7's shared-fetch tests).
+    pub(crate) struct SpawnGate {
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl SpawnGate {
+        pub(crate) fn shut() -> SpawnGate {
+            SpawnGate { open: Mutex::new(false), opened: std::sync::Condvar::new() }
+        }
+        pub(crate) fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+        fn wait(&self) {
+            let mut o = self.open.lock().unwrap();
+            while !*o {
+                o = self.opened.wait(o).unwrap();
+            }
+        }
+    }
+
+    /// A gateway for boxes that pass, each spawn counted: the real bootstrap runs as the box, with
+    /// `bin` first on its PATH (a test's stand-ins for cargo or npm), so what comes back is what its
+    /// script sends. `gate`, when a test gives one, holds each spawn's answer until it opens it.
+    pub(crate) fn passing_gateway(feed: &Feed, base: std::path::PathBuf, bin: &Path, gate: Option<Arc<SpawnGate>>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let feed_port = feed.port;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let spawns: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let s = spawns.clone();
+        let run_base = test_run_id();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        std::thread::spawn(move || {
+            let mut i = 0usize;
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let args = &v["params"]["arguments"];
+                        let run = format!("{run_base}b{i}");
+                        s.lock().unwrap().push(run.clone());
+                        let cmd: Vec<String> = args["command"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+                        let mut argv = cmd[3..].to_vec();
+                        let dir = base.join(format!("box{i}"));
+                        std::fs::create_dir_all(&dir).unwrap();
+                        argv[4] = dir.display().to_string();
+                        // Started off this thread, so another spawn can be answered while a gate
+                        // holds this box: a second box a test didn't want shows up as a second spawn.
+                        let (path, gate) = (path.clone(), gate.clone());
+                        std::thread::spawn(move || {
+                            if let Some(g) = &gate {
+                                g.wait();
+                            }
+                            let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&argv).env("PATH", &path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                            child.wait().unwrap();
+                        });
+                        i += 1;
+                        format!("started {run} on node n1")
+                    }
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        "no message".into()
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), spawns)
+    }
+
+    /// Box directories whose packing a test makes fail, with how many times and why (mf-cgr): no
+    /// test can make tar say "file changed as we read it" on purpose, so this stands in for it.
+    static PACK_FAILS: Mutex<Vec<(std::path::PathBuf, usize, String)>> = Mutex::new(Vec::new());
+
+    /// Makes packing fail the next `times` times for a box directory under `under` (a test's box,
+    /// or the data root's work directory a job's box is made under).
+    pub(crate) fn fail_packing(under: &std::path::Path, times: usize, why: &str) {
+        PACK_FAILS.lock().unwrap().push((under.to_path_buf(), times, why.to_string()));
+    }
+
+    /// Whether a test made this box directory's packing fail, and why (mf-cgr).
+    pub(crate) fn pack_refused(boxdir: &std::path::Path) -> Option<String> {
+        let mut g = PACK_FAILS.lock().unwrap();
+        let i = g.iter().position(|(under, n, _)| *n > 0 && boxdir.starts_with(under))?;
+        g[i].1 -= 1;
+        Some(g[i].2.clone())
+    }
+
+    #[test]
+    fn ci_spawn_does_not_depend_on_ci() {
+        let src = include_str!("../ci_spawn.rs");
+        let needle = concat!("crate::ci", "::");
+        assert!(!src.contains(needle), "ci_spawn.rs must not reach back into ci.rs (mf-3s4)");
+    }
