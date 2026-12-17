@@ -482,59 +482,85 @@ pub fn places(forge: &Forge) -> Vec<(String, String, usize, Entry)> {
 /// branch stacked on another in one batch always conflicted, because the lower branch's original
 /// commits and its squashed candidate brought the same changes twice).
 fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
-    let git = |args: &[&str]| std::process::Command::new("git").arg("--git-dir").arg(repo).args(args).output().context("running git");
     let below = below.filter(|b| git::is_ancestor(repo, b, head).unwrap_or(false));
-    // Stacked: merge onto a throwaway commit holding `base`'s files whose only parent is `below`,
-    // so the merge base git finds is `below` (merge-tree's --merge-base needs git 2.40, newer than
-    // the git mf runs with). The candidate is made on `base` itself afterwards, from the tree.
-    let onto = match below {
-        Some(b) => {
-            let o = std::process::Command::new("git")
-                .arg("--git-dir")
-                .arg(repo)
-                .args(["commit-tree", &format!("{base}^{{tree}}"), "-p", b, "-m", "mf merge queue: the candidate below, on its branch"])
-                .env("GIT_AUTHOR_NAME", "microforge")
-                .env("GIT_AUTHOR_EMAIL", "mf@localhost")
-                .env("GIT_COMMITTER_NAME", "microforge")
-                .env("GIT_COMMITTER_EMAIL", "mf@localhost")
-                .output()
-                .context("running git commit-tree")?;
-            if !o.status.success() {
-                bail!("git commit-tree: {}", String::from_utf8_lossy(&o.stderr).trim());
-            }
-            String::from_utf8_lossy(&o.stdout).trim().to_string()
-        }
-        None => base.to_string(),
+    let onto = stacked_onto(repo, base, below)?;
+    let tree = match merge_tree(repo, &onto, head)? {
+        Ok(tree) => tree,
+        Err(files) => return Ok(Err(files)),
     };
-    let o = git(&["merge-tree", "--write-tree", "--name-only", "--no-messages", &onto, head])?;
+    let commits = branch_commits(repo, head, main, below)?;
+    let (msg, authors) = squash_message(repo, &commits, head)?;
+    Ok(Ok(commit_squashed(repo, &tree, base, &authors, &msg)?))
+}
+
+/// Runs one git command in `repo` and returns its output.
+fn git_output(repo: &Path, args: &[&str]) -> Result<std::process::Output> {
+    std::process::Command::new("git").arg("--git-dir").arg(repo).args(args).output().context("running git")
+}
+
+/// The commit the stack's merge is made onto: `base` itself, or for a stacked branch a throwaway
+/// commit holding `base`'s files whose only parent is `below`, so git's merge base is `below`
+/// (merge-tree's --merge-base needs git 2.40, newer than the git mf runs with).
+fn stacked_onto(repo: &Path, base: &str, below: Option<&str>) -> Result<String> {
+    let Some(b) = below else { return Ok(base.to_string()) };
+    let o = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["commit-tree", &format!("{base}^{{tree}}"), "-p", b, "-m", "mf merge queue: the candidate below, on its branch"])
+        .env("GIT_AUTHOR_NAME", "microforge")
+        .env("GIT_AUTHOR_EMAIL", "mf@localhost")
+        .env("GIT_COMMITTER_NAME", "microforge")
+        .env("GIT_COMMITTER_EMAIL", "mf@localhost")
+        .output()
+        .context("running git commit-tree")?;
+    if !o.status.success() {
+        bail!("git commit-tree: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Merges `head` onto `onto` in the object database: the tree, or the conflicting files.
+fn merge_tree(repo: &Path, onto: &str, head: &str) -> Result<std::result::Result<String, Vec<String>>> {
+    let o = git_output(repo, &["merge-tree", "--write-tree", "--name-only", "--no-messages", onto, head])?;
     let out = String::from_utf8_lossy(&o.stdout).to_string();
     let mut lines = out.lines();
     let tree = lines.next().unwrap_or("").trim().to_string();
     match o.status.code() {
-        Some(0) => {}
-        Some(1) => return Ok(Err(lines.filter(|l| !l.is_empty()).map(str::to_string).collect())),
+        Some(0) => Ok(Ok(tree)),
+        Some(1) => Ok(Err(lines.filter(|l| !l.is_empty()).map(str::to_string).collect())),
         _ => bail!("git merge-tree: {}", String::from_utf8_lossy(&o.stderr).trim()),
     }
-    // The branch's own commits, leaving out any main already has by content (a branch that carried
-    // copies of commits since squashed onto main listed them again, mf-cu4).
-    // Stacked: only its own commits; the lower branch's are in its own candidate's message.
+}
+
+/// The branch's own commits, leaving out any main already has by content (a branch that carried
+/// copies of commits since squashed onto main listed them again, mf-cu4). Stacked: only its own
+/// commits; the lower branch's are in its own candidate's message.
+fn branch_commits(repo: &Path, head: &str, main: Option<&str>, below: Option<&str>) -> Result<Vec<String>> {
     let o = match (below, main) {
-        (Some(b), _) => git(&["log", "--reverse", "--no-merges", "--format=%H", &format!("{b}..{head}")])?,
-        (None, Some(m)) => git(&["log", "--reverse", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", &format!("{m}...{head}")])?,
-        (None, None) => git(&["log", "--reverse", "--no-merges", "--format=%H", head])?,
+        (Some(b), _) => git_output(repo, &["log", "--reverse", "--no-merges", "--format=%H", &format!("{b}..{head}")])?,
+        (None, Some(m)) => git_output(repo, &["log", "--reverse", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", &format!("{m}...{head}")])?,
+        (None, None) => git_output(repo, &["log", "--reverse", "--no-merges", "--format=%H", head])?,
     };
-    let commits: Vec<String> = String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect();
-    let field = |c: &str, f: &str| -> Result<String> { Ok(String::from_utf8_lossy(&git(&["log", "-1", &format!("--format={f}"), c])?.stdout).trim_end().to_string()) };
+    Ok(String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect())
+}
+
+/// One field of a commit's log record.
+fn commit_field(repo: &Path, commit: &str, field: &str) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_output(repo, &["log", "-1", &format!("--format={field}"), commit])?.stdout).trim_end().to_string())
+}
+
+/// The squashed commit's message, and the authors to credit, in commit order. The subject is the
+/// last commit's title, which says what the branch ended as (Alex, mf-cu4: a first commit's
+/// "protocol 37" landed though a later one renumbered it to 36).
+fn squash_message(repo: &Path, commits: &[String], head: &str) -> Result<(String, Vec<(String, String)>)> {
     let mut msg = String::new();
     let mut authors: Vec<(String, String)> = vec![];
-    // The subject is the last commit's title, which says what the branch ended as (Alex, mf-cu4: a
-    // first commit's "protocol 37" landed though a later one renumbered it to 36).
     let last = match commits.last() {
-        Some(c) => field(c, "%s")?,
+        Some(c) => commit_field(repo, c, "%s")?,
         None => String::new(),
     };
     for (k, c) in commits.iter().enumerate() {
-        let (subject, body) = (field(c, "%s")?, field(c, "%b")?);
+        let (subject, body) = (commit_field(repo, c, "%s")?, commit_field(repo, c, "%b")?);
         if k == 0 {
             msg.push_str(&last);
             msg.push('\n');
@@ -548,7 +574,7 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option
         if !body.is_empty() {
             msg.push_str(&format!("\n{body}\n"));
         }
-        let a = (field(c, "%an")?, field(c, "%ae")?);
+        let a = (commit_field(repo, c, "%an")?, commit_field(repo, c, "%ae")?);
         if !authors.contains(&a) {
             authors.push(a);
         }
@@ -561,9 +587,15 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option
             msg.push_str(&format!("\nCo-authored-by: {n} <{e}>"));
         }
     }
+    Ok((msg, authors))
+}
+
+/// Commits `tree` onto `base` as microforge, crediting `authors` (the first as author, the rest as
+/// Co-authored-by in the message).
+fn commit_squashed(repo: &Path, tree: &str, base: &str, authors: &[(String, String)], msg: &str) -> Result<String> {
     let (an, ae) = authors.first().cloned().unwrap_or_else(|| ("microforge".into(), "mf@localhost".into()));
     let mut c = std::process::Command::new("git");
-    c.arg("--git-dir").arg(repo).args(["commit-tree", &tree, "-p", base, "-F", "-"]);
+    c.arg("--git-dir").arg(repo).args(["commit-tree", tree, "-p", base, "-F", "-"]);
     c.env("GIT_AUTHOR_NAME", an).env("GIT_AUTHOR_EMAIL", ae).env("GIT_COMMITTER_NAME", "microforge").env("GIT_COMMITTER_EMAIL", "mf@localhost");
     c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = c.spawn().context("running git commit-tree")?;
@@ -572,7 +604,7 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option
     if !o.status.success() {
         bail!("git commit-tree: {}", String::from_utf8_lossy(&o.stderr).trim());
     }
-    Ok(Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 /// Whether `head` is already one commit on `base`: then it's its own squash, and its CI counts.
@@ -1284,138 +1316,215 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
     step_repo_with(forge, name, &seams, q, idx)
 }
 
-fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry], idx: &[usize]) -> Result<()> {
-    let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
-    let refs = seams.refs;
-    let ci = seams.ci;
-    let changes = seams.changes;
-    let approvals = seams.approvals;
-    refs.sync()?;
+/// A candidate's CI as the queue counts it. A failure from a run that started before the entry
+/// was queued is no verdict on it (mf-hss, 2026-12-06: a branch requeued after its run died of an
+/// infrastructure fault, on a main that hadn't moved, got the same candidate and was dropped
+/// again at once): it is run again, as if it had none.
+fn ci_status_of(ci: &dyn CiResults, sha: &str, added: &str) -> Result<Option<String>> {
+    let n = ci.result(sha)?;
+    Ok(n.filter(|n| n.sha == sha).filter(|n| n.status != "superseded").filter(|n| !(matches!(n.status.as_str(), "fail" | "error") && started_before(&n.started, added))).map(|n| n.status))
+}
+
+/// Loads the batch size, keeping one whose candidates a restart left in flight.
+fn start_batch(forge: &Forge, name: &str, q: &[Entry], idx: &[usize]) -> Result<BatchSize> {
     let mut batch = load_batch_size(forge, name)?;
-    // Candidates left from a step before a restart are still that batch's: keep its size.
     if batch.current.is_none() && idx.iter().any(|&i| q[i].open() && q[i].state == "rebased") {
         batch.current = Some(batch.size);
         batch.failed = false;
         save_batch_size(forge, name, &batch)?;
     }
-    // A candidate's CI as the queue counts it. A failure from a run that started before the entry
-    // was queued is no verdict on it (mf-hss, 2026-12-06: a branch requeued after its run died of an
-    // infrastructure fault, on a main that hadn't moved, got the same candidate and was dropped
-    // again at once): it is run again, as if it had none.
-    let ci_of = |sha: &str, added: &str| -> Result<Option<String>> {
-        let n = ci.result(sha)?;
-        Ok(n.filter(|n| n.sha == sha).filter(|n| n.status != "superseded").filter(|n| !(matches!(n.status.as_str(), "fail" | "error") && started_before(&n.started, added))).map(|n| n.status))
-    };
-    let mut main = refs.resolve(MAIN)?;
-    // 1. The batch as it stands: from the front, the entries whose candidates stack on main and
-    //    on each other, with what CI said of each.
+    Ok(batch)
+}
+
+/// The batch as it stands: from the front, the entries whose candidates stack on main and on each
+/// other, with what CI said of each. Drops entries whose branch is gone or already on main.
+fn standing_chain(
+    forge: &Forge,
+    name: &str,
+    seams: &QueueSeams,
+    repo: &Path,
+    q: &mut [Entry],
+    idx: &[usize],
+    main: Option<&str>,
+) -> Result<Vec<(usize, String, Option<String>)>> {
+    let refs = seams.refs;
     let mut chain: Vec<(usize, String, Option<String>)> = vec![];
-    let mut below = main.clone();
+    let mut below = main.map(str::to_string);
     for &i in idx {
         let e = &mut q[i];
         if !e.open() {
             continue;
         }
         let Some(head) = refs.resolve(&e.git_ref)? else {
-            drop_entry(forge, name, seams, &repo, e, "the branch is gone".into());
+            drop_entry(forge, name, seams, repo, e, "the branch is gone".into());
             continue;
         };
-        if let Some(m) = &main
-            && git::is_ancestor(&repo, &head, m)?
+        if let Some(m) = main
+            && git::is_ancestor(repo, &head, m)?
         {
             set_ref(refs, &cand_ref(e), None);
-                e.state = "merged".into();
-                e.why = "already on main".into();
-                continue;
-            }
+            e.state = "merged".into();
+            e.why = "already on main".into();
+            continue;
+        }
         let stacked = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == below;
         let Some(cand) = e.sha.clone().filter(|_| stacked) else { break };
-        chain.push((i, cand.clone(), ci_of(&cand, &e.added)?));
+        chain.push((i, cand.clone(), ci_status_of(seams.ci, &cand, &e.added)?));
         below = Some(cand);
     }
-    // 2. A pass covers everything below it (it holds them): merge the front up to the highest pass.
-    let passed = chain.iter().rposition(|(_, _, st)| st.as_deref() == Some("pass"));
+    Ok(chain)
+}
+
+/// A pass covers everything below it (it holds them): merges the front up to the highest pass.
+/// Returns how many merged, updating `main`.
+#[allow(clippy::too_many_arguments)]
+fn merge_passing_batch(
+    forge: &Forge,
+    name: &str,
+    seams: &QueueSeams,
+    repo: &Path,
+    q: &mut [Entry],
+    chain: &[(usize, String, Option<String>)],
+    top: usize,
+    main: &mut Option<String>,
+) -> Result<usize> {
+    let (refs, ci, changes, approvals) = (seams.refs, seams.ci, seams.changes, seams.approvals);
+    let covering = ci.result(&chain[top].1)?;
     let mut merged = 0;
-    if let Some(top) = passed {
-        let covering = ci.result(&chain[top].1)?;
-        for (i, cand, st) in &chain[..=top] {
-            let e = &mut q[*i];
-            // Covered by the batch's passing run: the gate reads each commit's own note, so it
-            // gets one saying which run passed with it in.
-            if st.as_deref() != Some("pass")
-                && let Some(n) = &covering {
-                    let mut own = n.clone();
-                    own.sha = cand.clone();
-                    own.git_ref = e.git_ref.clone();
-                    own.summary = Some(format!("passed with its batch: run {} tested {}, which holds it", n.run, &chain[top].1[..12]));
-                    ci.write(&own)?;
-                }
-            let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
-            if *cand != head {
-                refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
+    for (i, cand, st) in &chain[..=top] {
+        let e = &mut q[*i];
+        // Covered by the batch's passing run: the gate reads each commit's own note, so it
+        // gets one saying which run passed with it in.
+        if st.as_deref() != Some("pass")
+            && let Some(n) = &covering
+        {
+            let mut own = n.clone();
+            own.sha = cand.clone();
+            own.git_ref = e.git_ref.clone();
+            own.summary = Some(format!("passed with its batch: run {} tested {}, which holds it", n.run, &chain[top].1[..12]));
+            ci.write(&own)?;
+        }
+        let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
+        if *cand != head {
+            refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
+        }
+        let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        match forge.merge_with(&p, &e.repo, &e.git_ref, approvals, changes) {
+            Ok(_) => {
+                set_ref(refs, &cand_ref(e), None);
+                e.state = "merged".into();
+                e.why = format!("merged {}", &cand[..12]);
+                *main = Some(cand.clone());
+                merged += 1;
+                clear_streak(forge, name);
             }
-            let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
-            match forge.merge_with(&p, &e.repo, &e.git_ref, approvals, changes) {
-                Ok(_) => {
-                    set_ref(refs, &cand_ref(e), None);
-                    e.state = "merged".into();
-                    e.why = format!("merged {}", &cand[..12]);
-                    main = Some(cand.clone());
-                    merged += 1;
-                    clear_streak(forge, name);
-                }
-                Err(x) => {
-                    drop_entry(forge, name, seams, &repo, e, format!("the merge was refused: {x:?}"));
-                    break;
-                }
+            Err(x) => {
+                drop_entry(forge, name, seams, repo, e, format!("the merge was refused: {x:?}"));
+                break;
             }
         }
     }
-    // A whole batch that passed: the next one grows by half (mf-dd7), and may start this step.
-    if !chain.is_empty() && passed == Some(chain.len() - 1) && merged == chain.len() {
-        let failed = batch.failed;
-        finish_batch_size(forge, name, &mut batch, failed)?;
-    }
-    // 3. A failure directly on a pass (or on main) is that branch's own: drop it alone. The ones
-    //    above it are rebuilt without it below. A run that failed only on mf's own setup (mf-cgr) is
-    //    no verdict on the candidate: it is tested once more before it is dropped, saying why.
+    Ok(merged)
+}
+
+/// A failure directly on a pass (or on main) is that branch's own: drops it alone. A run that
+/// failed only on mf's own setup (mf-cgr) is no verdict on the candidate: it is tested once more
+/// before it is dropped, saying why. Returns the index being retested, if any.
+fn drop_failed_front(
+    forge: &Forge,
+    name: &str,
+    seams: &QueueSeams,
+    repo: &Path,
+    q: &mut [Entry],
+    chain: &[(usize, String, Option<String>)],
+    merged: usize,
+) -> Result<Option<usize>> {
     let mut retesting: Option<usize> = None;
     let rest = &chain[merged.min(chain.len())..];
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error")))
-        && f == 0 {
-            let (i, cand, _) = &rest[0];
-            let note = ci.result(cand)?.filter(|n| &n.sha == cand);
-            let (why, more) = failed_run(cand, note.as_ref());
-            let e = &mut q[*i];
-            let mf_only = note.as_ref().is_some_and(mf_setup_only);
-            if mf_only && e.retests == 0 {
-                e.retests = 1;
-                e.why = format!("{why}; that is mf's own setup, so its candidate is tested again once");
-                spool_candidate(forge, e)?;
-                // Said once to the queuer and the owner: it is requeued by itself, nothing to do yet.
-                let sha = e.head.clone().or(e.sha.clone()).unwrap_or_default();
-                let mut body = more.clone();
-                body["why"] = serde_json::json!(e.why);
-                body["requeued"] = serde_json::json!(true);
-                crate::wake::queue_notice(&forge.root, "queue_requeued", name, &e.git_ref, &sha, &e.by, body);
+        && f == 0
+    {
+        let (i, cand, _) = &rest[0];
+        let note = seams.ci.result(cand)?.filter(|n| &n.sha == cand);
+        let (why, more) = failed_run(cand, note.as_ref());
+        let e = &mut q[*i];
+        let mf_only = note.as_ref().is_some_and(mf_setup_only);
+        if mf_only && e.retests == 0 {
+            e.retests = 1;
+            e.why = format!("{why}; that is mf's own setup, so its candidate is tested again once");
+            spool_candidate(forge, e)?;
+            // Said once to the queuer and the owner: it is requeued by itself, nothing to do yet.
+            let sha = e.head.clone().or(e.sha.clone()).unwrap_or_default();
+            let mut body = more.clone();
+            body["why"] = serde_json::json!(e.why);
+            body["requeued"] = serde_json::json!(true);
+            crate::wake::queue_notice(&forge.root, "queue_requeued", name, &e.git_ref, &sha, &e.by, body);
+            retesting = Some(*i);
+        } else if mf_only {
+            // Its retest hasn't run yet (its row is still in the spool, or a worker has it):
+            // wait for that run's verdict, not the old failure's.
+            let c = crate::store::open(&forge.root.dir)?;
+            if crate::store::spool_holds(&c, &e.repo, cand)? {
+                e.why = format!("{why}; that is mf's own setup, and its retest waits for a worker");
                 retesting = Some(*i);
-            } else if mf_only {
-                // Its retest hasn't run yet (its row is still in the spool, or a worker has it):
-                // wait for that run's verdict, not the old failure's.
-                let c = crate::store::open(&forge.root.dir)?;
-                if crate::store::spool_holds(&c, &e.repo, cand)? {
-                    e.why = format!("{why}; that is mf's own setup, and its retest waits for a worker");
-                    retesting = Some(*i);
-                } else {
-                    drop_with(forge, name, seams, &repo, e, format!("{why}; mf's own setup again after a retest"), more);
-                }
             } else {
-                drop_with(forge, name, seams, &repo, e, why, more);
+                drop_with(forge, name, seams, repo, e, format!("{why}; mf's own setup again after a retest"), more);
             }
+        } else {
+            drop_with(forge, name, seams, repo, e, why, more);
         }
-    // 4. The open entries' candidates, stacked on main and each other: kept while they still
-    //    stand on that, rebuilt where they don't (no CI yet: step 5 decides which run).
-    let mut base = main.clone();
+    }
+    Ok(retesting)
+}
+
+/// One open entry's candidate: kept while it still stands on `base`, rebuilt where it doesn't.
+/// Returns `Err(files)` when the branch conflicts with main.
+fn rebuild_candidate(
+    repo: &Path,
+    refs: &dyn Refs,
+    e: &mut Entry,
+    head: &str,
+    base: &Option<String>,
+    main: Option<&str>,
+    below: Option<&str>,
+) -> Result<std::result::Result<String, Vec<String>>> {
+    let kept = e.state == "rebased" && e.head.as_deref() == Some(head) && e.base == *base && e.sha.is_some();
+    if kept {
+        return Ok(Ok(e.sha.clone().unwrap_or_default()));
+    }
+    let cand = match base {
+        None => head.to_string(),
+        // Already one commit on its base: its own commit, and its CI counts, unless the repo
+        // has `on: merge_queue` workflows its branch runs didn't run.
+        Some(b) if one_commit_on(repo, head, b) && !crate::ci::workflow_files(repo, head).is_ok_and(|f| crate::workflow::has_merge_queue(&f)) => head.to_string(),
+        Some(b) => match squash(repo, head, b, main, below)? {
+            Ok(new) => new,
+            Err(files) => return Ok(Err(files)),
+        },
+    };
+    set_ref(refs, &cand_ref(e), Some(&cand));
+    e.state = "rebased".into();
+    e.head = Some(head.to_string());
+    e.base = base.clone();
+    e.sha = Some(cand.clone());
+    Ok(Ok(cand))
+}
+
+/// The open entries' candidates, stacked on main and each other: kept while they still stand on
+/// that, rebuilt where they don't (no CI yet: pick_ci_state decides which run).
+#[allow(clippy::too_many_arguments)]
+fn rebuild_open_candidates(
+    forge: &Forge,
+    name: &str,
+    seams: &QueueSeams,
+    repo: &Path,
+    q: &mut [Entry],
+    idx: &[usize],
+    main: Option<&str>,
+    batch: &mut BatchSize,
+) -> Result<Vec<usize>> {
+    let refs = seams.refs;
+    let mut base = main.map(str::to_string);
     // The heads of the entries stacked below, nearest last. A branch may be stacked on any of them,
     // not only the one directly below it (mf-gxe, 2026-12-09: mf-7ki sat on mf-em5 with mf-gc2 and
     // mf-j9m queued between them, and was dropped "conflicts with main"): with only the entry
@@ -1441,61 +1550,69 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
             continue;
         }
         let Some(head) = refs.resolve(&e.git_ref)? else {
-            drop_entry(forge, name, seams, &repo, e, "the branch is gone".into());
+            drop_entry(forge, name, seams, repo, e, "the branch is gone".into());
             continue;
         };
         // The nearest entry below whose head this branch holds: its head is the merge base its
         // squash needs, since everything between is already in `base`'s tree.
-        let below = heads.iter().rev().find(|h| git::is_ancestor(&repo, h, &head).unwrap_or(false));
-        let kept = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base == base && e.sha.is_some();
-        if !kept {
-            let cand = match &base {
-                None => head.clone(),
-                // Already one commit on its base: its own commit, and its CI counts, unless the repo
-                // has `on: merge_queue` workflows its branch runs didn't run.
-                Some(b) if one_commit_on(&repo, &head, b) && !crate::ci::workflow_files(&repo, &head).is_ok_and(|f| crate::workflow::has_merge_queue(&f)) => head.clone(),
-                Some(b) => match squash(&repo, &head, b, main.as_deref(), below.map(String::as_str))? {
-                    Ok(new) => new,
-                    Err(files) => {
-                        let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
-                        drop_entry(forge, name, seams, &repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
-                        continue;
-                    }
-                },
-            };
-            set_ref(refs, &cand_ref(e), Some(&cand));
-            e.state = "rebased".into();
-            e.head = Some(head.clone());
-            e.base = base.clone();
-            e.sha = Some(cand);
-        }
-        let cand = e.sha.clone().unwrap_or_default();
-        reuse_head_ci(ci, &repo, e, &head, &cand)?;
-        base = e.sha.clone();
+        let below = heads.iter().rev().find(|h| git::is_ancestor(repo, h, &head).unwrap_or(false));
+        let cand = match rebuild_candidate(repo, refs, e, &head, &base, main, below.map(String::as_str))? {
+            Ok(cand) => cand,
+            Err(files) => {
+                let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
+                drop_entry(forge, name, seams, repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
+                continue;
+            }
+        };
+        reuse_head_ci(seams.ci, repo, e, &head, &cand)?;
+        base = Some(cand);
         if let Some(c) = e.sha.as_deref() {
-            in_flight |= matches!(ci_of(c, &e.added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, c)?;
+            in_flight |= matches!(ci_status_of(seams.ci, c, &e.added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, c)?;
         }
         heads.push(head);
         ahead += 1;
         stack.push(i);
     }
-    // 5. Which candidate runs CI: the top of the stack; after a failure, halfway between the
-    //    highest known pass (or main) and the lowest known failure, until they meet (step 3).
-    let st: Vec<Option<String>> = stack.iter().map(|&i| ci_of(q[i].sha.as_deref().unwrap_or_default(), &q[i].added)).collect::<Result<_>>()?;
+    Ok(stack)
+}
+
+/// Which of the stack's candidates has CI pending/failing, where the last known pass is, and the
+/// failure to search for (step 5).
+fn pick_ci_state(ci: &dyn CiResults, q: &[Entry], stack: &[usize]) -> Result<(Vec<Option<String>>, usize, Option<usize>)> {
+    let st: Vec<Option<String>> = stack.iter().map(|&i| ci_status_of(ci, q[i].sha.as_deref().unwrap_or_default(), &q[i].added)).collect::<Result<_>>()?;
     let lo = st.iter().rposition(|s| s.as_deref() == Some("pass")).map_or(0, |p| p + 1);
     // The top decides (mf-49m): a run below that fails while one above it is still going starts no
     // search; the run above's verdict does. A run below that passes still merges (step 2).
     let pending = |s: &Option<String>| matches!(s.as_deref(), Some("queued") | Some("running"));
     let fail = st.iter().enumerate().skip(lo).find(|(k, s)| matches!(s.as_deref(), Some("fail") | Some("error")) && !st[k + 1..].iter().any(pending)).map(|(k, _)| k);
-    let run = match fail {
+    Ok((st, lo, fail))
+}
+
+/// Which stack index should run CI now: the top, or the middle of the unproven range when
+/// searching for a failure.
+fn choose_run(lo: usize, fail: Option<usize>, stack_len: usize) -> Option<usize> {
+    match fail {
         // The unproven ones are lo..f: test their middle.
         Some(f) if f > lo => Some(lo + (f - lo - 1) / 2),
-        Some(_) => None, // the failure sits on a pass: step 3 drops it next time round
-        None => stack.len().checked_sub(1),
-    };
-    // A failed batch is its authors' to own first (mf-26o, Alex 2026-12-12): each branch's owner
-    // hears once which run failed, on what, and how to own it (mf own); the search waits
-    // claim_wait_s for that before it starts. An owned branch is dropped and the rest retested.
+        Some(_) => None, // the failure sits on a pass: drop_failed_front drops it next time round
+        None => stack_len.checked_sub(1),
+    }
+}
+
+/// A failed batch is its authors' to own first (mf-26o, Alex 2026-12-12): each branch's owner
+/// hears once which run failed, on what, and how to own it (mf own); the search waits
+/// claim_wait_s for that before it starts. Returns how long it still waits, if at all.
+#[allow(clippy::too_many_arguments)]
+fn tell_batch_failure(
+    forge: &Forge,
+    name: &str,
+    seams: &QueueSeams,
+    repo: &Path,
+    q: &[Entry],
+    stack: &[usize],
+    lo: usize,
+    fail: Option<usize>,
+) -> Result<Option<u64>> {
     let mut claiming: Option<u64> = None;
     // Only the top run's failure: the search's own steps below it are no new failure to hear of
     // or to wait on (review of mf-26o).
@@ -1504,7 +1621,7 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
         // Kept in mf.db, so a restart neither tells again nor waits again.
         let first = crate::store::queue_failure_seen(&crate::store::open(&forge.root.dir)?, name, &cand, chrono::Utc::now().timestamp())?;
         if first.0 {
-            let note = ci.result(&cand)?.filter(|n| n.sha == cand);
+            let note = seams.ci.result(&cand)?.filter(|n| n.sha == cand);
             let (said, more) = failed_run(&cand, note.as_ref());
             let branches: Vec<String> = stack[lo..=f].iter().map(|&i| q[i].git_ref.trim_start_matches("refs/heads/").to_string()).collect();
             for &i in &stack[lo..=f] {
@@ -1514,56 +1631,100 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
                 if let (Some(b), Some(m)) = (body.as_object_mut(), more.as_object()) {
                     b.extend(m.clone());
                 }
-                let head = refs.resolve(&e.git_ref).ok().flatten().unwrap_or_default();
+                let head = seams.refs.resolve(&e.git_ref).ok().flatten().unwrap_or_default();
                 crate::wake::event(&forge.root, "batch_failed", name, &e.git_ref, &head, body);
             }
         }
-        let wait = crate::repoconf::RepoConfig::load(&repo).map(|c| c.claim_wait_s).unwrap_or(0);
+        let wait = crate::repoconf::RepoConfig::load(repo).map(|c| c.claim_wait_s).unwrap_or(0);
         let age = (chrono::Utc::now().timestamp() - first.1).max(0) as u64;
         if age < wait {
             claiming = Some(wait - age);
         }
     }
-    let run = if claiming.is_some() { None } else { run };
-    // The linger (mf-49m): a batch's first run waits batch_linger_s after its newest branch joined,
-    // so branches queued together share one run. --first skips it.
-    let linger = crate::repoconf::RepoConfig::load(&repo).map(|c| c.batch_linger_s).unwrap_or(0);
-    let lingering: Option<u64> = (linger > 0 && fail.is_none() && !stack.iter().any(|&i| q[i].first))
+    Ok(claiming)
+}
+
+/// The linger (mf-49m): a batch's first run waits batch_linger_s after its newest branch joined,
+/// so branches queued together share one run. --first skips it.
+fn batch_linger(repo: &Path, q: &[Entry], stack: &[usize], fail: Option<usize>) -> Option<u64> {
+    let linger = crate::repoconf::RepoConfig::load(repo).map(|c| c.batch_linger_s).unwrap_or(0);
+    (linger > 0 && fail.is_none() && !stack.iter().any(|&i| q[i].first))
         .then(|| stack.iter().filter_map(|&i| chrono::DateTime::parse_from_rfc3339(&q[i].added).ok()).max())
         .flatten()
         .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds().max(0) as u64)
         .filter(|&age| age < linger)
-        .map(|age| linger - age);
+        .map(|age| linger - age)
+}
+
+/// The reason text for one queued branch in its batch, and whether its candidate must be spooled.
+#[allow(clippy::too_many_arguments)]
+fn entry_reason(
+    k: usize,
+    n: usize,
+    st: Option<&str>,
+    lo: usize,
+    fail: Option<usize>,
+    retesting: Option<usize>,
+    i: usize,
+    run: Option<usize>,
+    claiming: Option<u64>,
+    lingering: Option<u64>,
+    old: &str,
+) -> (String, bool) {
+    let bisecting = fail.is_some();
+    match st {
+        _ if claiming.is_some() && fail.is_some_and(|f| k >= lo && k <= f) => (format!("the batch of {n} failed; its branches' authors have {}s to own the failure (mf own <branch> -m <why>) before the search for it starts", claiming.unwrap_or(0)), false),
+        Some("pass") => ("passed with its batch; merging".to_string(), false),
+        Some("fail") | Some("error") if retesting == Some(i) => (old.to_string(), false),
+        Some("fail") | Some("error") => (format!("the batch of {n} failed; finding which branch broke it"), false),
+        Some(_) if bisecting => (format!("retesting the first {} of {n} to find which branch broke the batch", k + 1), false),
+        Some(_) => (format!("testing the batch of {n}"), false),
+        None if Some(k) == run && !bisecting && lingering.is_some() => (format!("the batch of {n}: its test starts in {}s, once more branches have had a moment to join it", lingering.unwrap_or(0)), false),
+        // Once: it has no CI note until a worker starts it, and the queue steps every few seconds
+        // (2026-12-06: 459 copies of two candidates piled up, and every page that lists the spool
+        // took a minute).
+        None if Some(k) == run => (if bisecting { format!("retesting the first {} of {n}: waiting for a CI slot", k + 1) } else { format!("the batch of {n}: its test is waiting for a CI slot") }, true),
+        None if run.is_some_and(|r| k < r) => (format!("in the batch of {n} under test"), false),
+        None if bisecting => ("waiting while the batch is searched for the branch that broke it".to_string(), false),
+        None => (format!("in the batch of {n} under test"), false),
+    }
+}
+
+/// Says in each queued branch's row what its batch is doing: testing, searching for the branch
+/// that broke it, waiting to own a failure, or lingering for more branches.
+#[allow(clippy::too_many_arguments)]
+fn set_batch_wordings(
+    forge: &Forge,
+    stack: &[usize],
+    q: &mut [Entry],
+    st: &[Option<String>],
+    lo: usize,
+    fail: Option<usize>,
+    retesting: Option<usize>,
+    run: Option<usize>,
+    claiming: Option<u64>,
+    lingering: Option<u64>,
+) -> Result<()> {
+    let n = stack.len();
     for (k, &i) in stack.iter().enumerate() {
-        let n = stack.len();
         let e = &mut q[i];
         // In words about the branch and its batch, never commits or "candidates" (Alex,
         // 2026-12-12: "this copy is just total nonsense"), and short for any size of batch: the
         // batch block on the page lists its branches once.
-        let bisecting = fail.is_some();
-        e.why = match st[k].as_deref() {
-            _ if claiming.is_some() && fail.is_some_and(|f| k >= lo && k <= f) => format!("the batch of {n} failed; its branches' authors have {}s to own the failure (mf own <branch> -m <why>) before the search for it starts", claiming.unwrap_or(0)),
-            Some("pass") => "passed with its batch; merging".to_string(),
-            Some("fail") | Some("error") if retesting == Some(i) => e.why.clone(),
-            Some("fail") | Some("error") => format!("the batch of {n} failed; finding which branch broke it"),
-            Some(_) if bisecting => format!("retesting the first {} of {n} to find which branch broke the batch", k + 1),
-            Some(_) => format!("testing the batch of {n}"),
-            None if Some(k) == run && !bisecting && lingering.is_some() => format!("the batch of {n}: its test starts in {}s, once more branches have had a moment to join it", lingering.unwrap_or(0)),
-            None if Some(k) == run => {
-                // Once: it has no CI note until a worker starts it, and the queue steps every few
-                // seconds (2026-12-06: 459 copies of two candidates piled up, and every page that
-                // lists the spool took a minute).
-                spool_candidate(forge, e)?;
-                if bisecting { format!("retesting the first {} of {n}: waiting for a CI slot", k + 1) } else { format!("the batch of {n}: its test is waiting for a CI slot") }
-            }
-            None if run.is_some_and(|r| k < r) => format!("in the batch of {n} under test"),
-            None if bisecting => "waiting while the batch is searched for the branch that broke it".to_string(),
-            None => format!("in the batch of {n} under test"),
-        };
+        let old = e.why.clone();
+        let (why, spool) = entry_reason(k, n, st[k].as_deref(), lo, fail, retesting, i, run, claiming, lingering, &old);
+        if spool {
+            spool_candidate(forge, e)?;
+        }
+        e.why = why;
     }
-    // The batch is over once none of its candidates is left and no run of it is queued or
-    // running: record its pass or failure, and set the next batch's size. While a failure is
-    // searched its current size stays.
+    Ok(())
+}
+
+/// The batch is over once none of its candidates is left and no run of it is queued or running:
+/// records its pass or failure, and sets the next batch's size. While a failure is searched its
+/// current size stays.
+fn finish_batch(forge: &Forge, name: &str, ci: &dyn CiResults, q: &[Entry], idx: &[usize], batch: &mut BatchSize) -> Result<()> {
     let failed = batch.failed || idx.iter().any(|&i| q[i].state == "dropped");
     let spool = crate::store::open(&forge.root.dir)?;
     let mut in_flight = false;
@@ -1572,18 +1733,46 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
             continue;
         }
         let Some(cand) = q[i].sha.as_deref() else { continue };
-        if matches!(ci_of(cand, &q[i].added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, cand)? {
+        if matches!(ci_status_of(ci, cand, &q[i].added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, cand)? {
             in_flight = true;
             break;
         }
     }
     let rebased_open = idx.iter().any(|&i| q[i].open() && q[i].state == "rebased");
     if batch.current.is_some() && !rebased_open && !in_flight {
-        finish_batch_size(forge, name, &mut batch, failed)?;
+        finish_batch_size(forge, name, batch, failed)?;
     } else {
         batch.failed = failed;
-        save_batch_size(forge, name, &batch)?;
+        save_batch_size(forge, name, batch)?;
     }
+    Ok(())
+}
+
+fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry], idx: &[usize]) -> Result<()> {
+    let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
+    seams.refs.sync()?;
+    let mut batch = start_batch(forge, name, q, idx)?;
+    let mut main = seams.refs.resolve(MAIN)?;
+    let chain = standing_chain(forge, name, seams, &repo, q, idx, main.as_deref())?;
+    let passed = chain.iter().rposition(|(_, _, st)| st.as_deref() == Some("pass"));
+    let merged = match passed {
+        Some(top) => merge_passing_batch(forge, name, seams, &repo, q, &chain, top, &mut main)?,
+        None => 0,
+    };
+    // A whole batch that passed: the next one grows by half (mf-dd7), and may start this step.
+    if !chain.is_empty() && passed == Some(chain.len() - 1) && merged == chain.len() {
+        let failed = batch.failed;
+        finish_batch_size(forge, name, &mut batch, failed)?;
+    }
+    let retesting = drop_failed_front(forge, name, seams, &repo, q, &chain, merged)?;
+    let stack = rebuild_open_candidates(forge, name, seams, &repo, q, idx, main.as_deref(), &mut batch)?;
+    let (st, lo, fail) = pick_ci_state(seams.ci, q, &stack)?;
+    let run = choose_run(lo, fail, stack.len());
+    let claiming = tell_batch_failure(forge, name, seams, &repo, q, &stack, lo, fail)?;
+    let run = if claiming.is_some() { None } else { run };
+    let lingering = batch_linger(&repo, q, &stack, fail);
+    set_batch_wordings(forge, &stack, q, &st, lo, fail, retesting, run, claiming, lingering)?;
+    finish_batch(forge, name, seams.ci, q, idx, &mut batch)?;
     Ok(())
 }
 
