@@ -357,6 +357,26 @@ fn handle(forge: &Forge, mut req: Request) {
         let _ = req.respond(resp.unwrap_or_else(error_resp));
         return;
     }
+    // Branch events for `mf watch` (mf-83s), as Server-Sent Events.
+    if path == "/api/watch" {
+        let resp = (|| -> std::result::Result<Response, Error> {
+            if method != Method::Get {
+                return Err(Error::NotFound(format!("no route {method} {path}")));
+            }
+            let repo = query_param(&query, "repo").ok_or_else(|| Error::BadRequest("repo: which repo to watch".into()))?;
+            if !principal.may_use(&repo) {
+                return Err(Error::Forbidden(format!("this token may not use the repo {repo:?}")));
+            }
+            let branch = query_param(&query, "branch").filter(|b| !b.is_empty());
+            let all = query_param(&query, "all").is_some_and(|v| v == "1" || v == "true");
+            // A reconnecting client says where it got to; a fresh one starts at the newest event.
+            let from = req.header("Last-Event-ID").and_then(|v| v.trim().parse::<i64>().ok()).or_else(|| query_param(&query, "from").and_then(|v| v.parse().ok()));
+            let stream = crate::watch::open(forge, &repo, branch.as_deref(), all, &principal.actor(), from)?;
+            Ok(Response::new(200, vec![header("Content-Type", "text/event-stream"), header("Cache-Control", "no-cache"), header("X-Accel-Buffering", "no")], Box::new(stream), None))
+        })();
+        let _ = req.respond(resp.unwrap_or_else(error_resp));
+        return;
+    }
     // Package files stream through the package store (mf-chb.6).
     let segs: Vec<String> = path.trim_matches('/').split('/').map(str::to_string).collect();
     if let ["api", "repos", r, "packages", pkg, ver, file] = segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {

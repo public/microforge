@@ -188,6 +188,10 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "first_at", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS main_failure (repo TEXT NOT NULL, key TEXT NOT NULL, issue TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, key))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS issue_ci (repo TEXT NOT NULL, git_ref TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
+    // Branch events for `mf watch` (mf-83s): stored in id order so a watcher that dropped
+    // resumes from its Last-Event-ID and gets what it missed in between.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS watch_events (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL)")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| c.execute_batch("CREATE INDEX IF NOT EXISTS watch_events_repo ON watch_events (repo, id)")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // The LFS objects each repo holds (mf-1l2.1): the store has them all, its own copies are
@@ -1282,6 +1286,32 @@ pub fn main_failure(c: &Connection, repo: &str, key: &str) -> Result<Option<(Str
 pub fn set_main_failure(c: &Connection, repo: &str, key: &str, issue: &str, state: &str) -> Result<()> {
     c.execute("INSERT INTO main_failure (repo, key, issue, state) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(repo, key) DO UPDATE SET issue = excluded.issue, state = excluded.state", params![repo, key, issue, state])?;
     Ok(())
+}
+
+/// Records a branch event for `mf watch` (mf-83s) and returns its id. The newest 5000 are kept.
+pub fn watch_event_add(c: &Connection, repo: &str, git_ref: &str, kind: &str, data: &str, at: &str) -> Result<i64> {
+    c.execute("INSERT INTO watch_events (repo, git_ref, kind, data, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![repo, git_ref, kind, data, at])?;
+    let id = c.last_insert_rowid();
+    if id % 200 == 0 {
+        c.execute("DELETE FROM watch_events WHERE id <= ?1", [id - 5000])?;
+    }
+    crate::watch::events_changed();
+    Ok(id)
+}
+
+/// One watch event row: its id, branch ref, kind, JSON data and timestamp (mf-83s).
+pub type WatchEventRow = (i64, String, String, String, String);
+
+/// `repo`'s watch events after `after`, oldest first, at most `limit`.
+pub fn watch_events_after(c: &Connection, repo: &str, after: i64, limit: usize) -> Result<Vec<WatchEventRow>> {
+    let mut st = c.prepare("SELECT id, git_ref, kind, data, at FROM watch_events WHERE repo = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3")?;
+    let rows = st.query_map(params![repo, after, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The newest watch event's id, or 0 when there are none.
+pub fn watch_last_id(c: &Connection) -> Result<i64> {
+    Ok(c.query_row("SELECT COALESCE(MAX(id), 0) FROM watch_events", [], |r| r.get(0))?)
 }
 
 /// The CI state mf last wrote on a branch's issue (mf-pvx.6): `pass` or `fail:<jobs>`.

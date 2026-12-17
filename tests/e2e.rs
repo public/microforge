@@ -3186,6 +3186,172 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
 }
 
 #[test]
+fn watch_streams_a_branchs_ci_end_queue_and_merge_as_three_lines_on_one_connection() {
+    // mf-83s: `mf watch` for the asker's branches prints one line per event over one connection:
+    // CI ended, queued and merged, in that order.
+    use std::io::{BufRead, BufReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "w"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/w.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    // Main needs a base for the queue to squash onto; merge one branch first, then let the hub
+    // settle before watch starts.
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-base"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-base"]));
+    assert!(mf(&s, &owner, &["-R", "w", "ci", "wait", "agent/mf-1-base", "--timeout", "120"]).status.success());
+    ok(&mf(&s, &owner, &["-R", "w", "merge", "agent/mf-1-base"]));
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    std::thread::sleep(Duration::from_secs(4));
+    // Slow enough that watch connects before the CI run ends.
+    write_ci(&work, "sleep 5");
+    ok(&git(&work, &["checkout", "-q", "-B", "agent/mf-9-watch", "origin/main"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "slow"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-9-watch"]));
+    let mut child = Command::new(MF)
+        .args(["-R", "w", "watch"])
+        .env("MF_URL", &s.url)
+        .env("MF_TOKEN", &owner)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let out = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next = |want: &str| -> String {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx.recv_timeout(left).unwrap_or_else(|_| panic!("no {want} line from mf watch"));
+            if !line.trim().is_empty() {
+                return line;
+            }
+        }
+    };
+    let l1 = next("CI ended");
+    assert!(l1.starts_with("ci: agent/mf-9-watch CI pass at "), "{l1}");
+    ok(&mf(&s, &owner, &["-R", "w", "merge", "--queue", "agent/mf-9-watch"]));
+    let l2 = next("queued");
+    assert!(l2.starts_with("queued: agent/mf-9-watch "), "{l2}");
+    let l3 = next("merged");
+    assert!(l3.starts_with("merged: agent/mf-9-watch merged at "), "{l3}");
+    // Exactly one connection, three lines.
+    let extra = rx.recv_timeout(Duration::from_secs(2)).ok();
+    assert!(extra.is_none(), "unexpected extra line: {extra:?}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn watch_resumes_from_the_last_event_id_after_a_drop() {
+    // mf-83s: a reconnect with Last-Event-ID gets the events it missed while disconnected, in
+    // order, and not the one it already saw.
+    use std::io::{BufRead, BufReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "rs"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/rs.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-base"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-1-base"]));
+    assert!(mf(&s, &owner, &["-R", "rs", "ci", "wait", "agent/mf-1-base", "--timeout", "120"]).status.success());
+    ok(&mf(&s, &owner, &["-R", "rs", "merge", "agent/mf-1-base"]));
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    write_ci(&work, "sleep 4");
+    ok(&git(&work, &["checkout", "-q", "-B", "agent/mf-8-resume", "origin/main"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "slow"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-8-resume"]));
+    let open = |last: Option<u64>| -> ureq::Response {
+        let mut req = ureq::get(&format!("{}/api/watch?repo=rs&branch=agent/mf-8-resume", s.url))
+            .set("Authorization", &format!("Bearer {owner}"))
+            .timeout(Duration::from_secs(60));
+        if let Some(id) = last {
+            req = req.set("Last-Event-ID", &id.to_string());
+        }
+        req.call().unwrap()
+    };
+    let read_event = |r: &mut dyn std::io::Read| -> (u64, String, serde_json::Value) {
+        let mut br = BufReader::new(r);
+        let (mut id, mut name, mut data) = (None, String::new(), String::new());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = br.read_line(&mut line).unwrap();
+            assert!(n > 0, "the stream ended before an event");
+            let l = line.trim_end_matches(['\r', '\n']);
+            if l.is_empty() {
+                if !data.is_empty() {
+                    return (id.unwrap(), name, serde_json::from_str(&data).unwrap());
+                }
+                continue;
+            }
+            if let Some(v) = l.strip_prefix("id: ") {
+                id = v.parse().ok();
+            } else if let Some(v) = l.strip_prefix("event: ") {
+                name = v.to_string();
+            } else if let Some(v) = l.strip_prefix("data: ") {
+                data.push_str(v);
+            }
+        }
+    };
+    let r = open(None);
+    assert_eq!(r.header("Content-Type"), Some("text/event-stream"));
+    let mut body = r.into_reader();
+    let first = read_event(&mut body);
+    assert_eq!((first.1.as_str(), first.2["event"].as_str(), first.2["status"].as_str()), ("ci", Some("ci"), Some("pass")), "{:?}", first);
+    drop(body); // the connection drops after the first event
+    // Queue and merge while nobody is listening.
+    ok(&mf(&s, &owner, &["-R", "rs", "merge", "--queue", "agent/mf-8-resume"]));
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let q = json(&mf(&s, &owner, &["-R", "rs", "queue", "--json"]));
+        if q.as_array().is_some_and(|a| a.iter().all(|r| r["ref"] != "refs/heads/agent/mf-8-resume")) {
+            let bare = root.join("repos/rs.git");
+            let log = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["log", "-1", "--format=%s", "main"]).output().unwrap());
+            if log.trim() == "slow" {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "never merged: {}", ok(&mf(&s, &owner, &["-R", "rs", "queue"])));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let r = open(Some(first.0));
+    let mut body = r.into_reader();
+    let second = read_event(&mut body);
+    let third = read_event(&mut body);
+    assert!(second.0 > first.0 && third.0 > second.0, "ids increase: {} {} {}", first.0, second.0, third.0);
+    assert_eq!((second.1.as_str(), third.1.as_str()), ("queued", "merged"), "{:?} {:?}", second, third);
+    assert_eq!(second.2["event"].as_str(), Some("queued"));
+    assert_eq!(third.2["event"].as_str(), Some("merged"));
+    // branch and all together are refused.
+    let bad = ureq::get(&format!("{}/api/watch?repo=rs&branch=agent/mf-8-resume&all=1", s.url)).set("Authorization", &format!("Bearer {owner}")).call();
+    assert!(matches!(bad, Err(ureq::Error::Status(400, _))), "branch and all conflict");
+}
+
+#[test]
 fn orphans_reports_open_issues_named_by_main_commits_on_the_standing_bead() {
     // mf-qqn: mf orphans (and mf serve's [orphans] schedule) posts the issues commits on main name
     // that are still open on one standing bead per repo, creating it if missing and leaving closed

@@ -20,6 +20,7 @@ mod http;
 mod lfs;
 mod issues;
 mod logstream;
+mod watch;
 mod wake;
 mod merge_queue;
 mod mirror;
@@ -394,6 +395,17 @@ enum Cmd {
         /// Seconds to wait (default 4 hours).
         #[arg(long, default_value_t = 14400)]
         timeout: u64,
+    },
+    /// Stream one line per event on branches (CI ended, review, queued, queue place changed,
+    /// dropped, merged, needs rebase) over one long-lived connection (mf-83s). Without flags:
+    /// the branches you pushed; reconnects resume from the last event id.
+    Watch {
+        /// Watch this branch only.
+        #[arg(long, conflicts_with = "all")]
+        branch: Option<String>,
+        /// Watch every branch in the repo (coordinator, reviewer).
+        #[arg(long)]
+        all: bool,
     },
     /// Approve a branch's head commit (owner). Same as `mf review approve`.
     /// Each a branch, or an issue or epic id, as for merge.
@@ -920,6 +932,7 @@ fn run(cli: Cli) -> Result<i32> {
             }
             ci::spawn_worker(forge.clone(), ci.jobs);
             ci::spawn_scheduler(forge.clone());
+            watch::spawn(forge.clone());
             merge_queue::spawn(forge.clone());
             forge::spawn_queue_warmer(forge.clone());
             // Copies review notes into review refs, once per repo (mf-t50.1), off the start's path.
@@ -1311,6 +1324,7 @@ fn run(cli: Cli) -> Result<i32> {
             let happened = client()?.wait(&repo()?, branch, Duration::from_secs(*timeout))?;
             return Ok(if happened { 0 } else { 2 });
         }
+        Cmd::Watch { branch, all } => client()?.watch(&repo()?, branch.as_deref(), *all)?,
         Cmd::Review { cmd: ReviewCmd::Approve { branch, message } } => {
             client()?.review(&repo()?, branch, "approve", message.clone())?
         }

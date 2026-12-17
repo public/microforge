@@ -3,7 +3,8 @@
 //!
 //! The transport is here; the commands that change on their own live in
 //! submodules: `queue` (queue, merge and waiting), `packages`, `reviews`,
-//! `tags` and `tokens` (tokens, identities, passkeys, repos and the audit log).
+//! `tags`, `tokens` (tokens, identities, passkeys, repos and the audit log) and
+//! `watch` (branch event streams).
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -14,6 +15,7 @@ pub(crate) mod queue;
 mod reviews;
 mod tags;
 mod tokens;
+mod watch;
 
 pub use queue::PRIME_PATH;
 
@@ -367,7 +369,7 @@ mod tests {
         }
         // And no doc comment is left stranded: every `///` line is followed directly by code
         // or another doc line, never a blank line (mf-55v review: the split duplicated doc blocks).
-        for file in ["src/client.rs", "src/client/queue.rs", "src/client/packages.rs", "src/client/reviews.rs", "src/client/tags.rs", "src/client/tokens.rs"] {
+        for file in ["src/client.rs", "src/client/queue.rs", "src/client/packages.rs", "src/client/reviews.rs", "src/client/tags.rs", "src/client/tokens.rs", "src/client/watch.rs"] {
             let text = std::fs::read_to_string(dir.join(file)).unwrap();
             let lines: Vec<&str> = text.lines().collect();
             for (i, line) in lines.iter().enumerate() {
