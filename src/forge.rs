@@ -773,7 +773,11 @@ impl Forge {
         }
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
         mark_queue_dirty(&self.root.dir, repo_name);
-        crate::wake::event(&self.root, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
+        if verdict == "changes" {
+            crate::wake::review_changes(&self.root, repo_name, &full, &sha, &p.actor(), review.comments.as_deref().unwrap_or(""));
+        } else {
+            crate::wake::event(&self.root, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
+        }
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
     }
 
@@ -913,6 +917,8 @@ impl Forge {
             eprintln!("mf: {repo_name}: closing {full}'s review ref: {e:#}");
         }
         crate::wake::event(&self.root, "merged", repo_name, &full, &sha, json!({ "by": p.actor() }));
+        // An approved branch main just moved past hears from its owner wake-up (mf-wbi.2).
+        crate::wake::main_moved(&self.root, repo_name, &sha, main.as_deref());
         // Mirrors configured with on_merge push off the merge's path (mf-msg): the merge never
         // waits for a remote, and a failed push is recorded and retried on the schedule.
         crate::mirror::after_merge(&self.root, repo_name);
@@ -2312,8 +2318,7 @@ fn owner_verdict(reviews: &[Review], sha: &str) -> Option<String> {
 /// A human approval: some owner's latest verdict is approve, and no owner's
 /// latest verdict asks for changes.
 fn approved(reviews: &[Review], sha: &str) -> bool {
-    let v = owner_verdicts(reviews, sha);
-    v.iter().any(|r| r.verdict == "approve") && !v.iter().any(|r| r.verdict == "changes")
+    crate::base::approved(reviews, sha)
 }
 
 /// Why main may not move to `sha`. Empty means it may.

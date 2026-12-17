@@ -20,7 +20,7 @@
 
 use crate::approvals::Approvals;
 use crate::change_requests::ChangeRequests;
-use crate::config::{Principal, Role};
+use crate::config::{Principal, Role, Root};
 use crate::base::{CiNote, MAIN};
 use crate::ci_results::CiResults;
 use crate::forge::Forge;
@@ -98,7 +98,11 @@ pub struct WhenGreen {
 static FILE: Mutex<()> = Mutex::new(());
 
 fn db(forge: &Forge) -> Result<rusqlite::Connection> {
-    let c = crate::store::open(&forge.root.dir)?;
+    db_root(&forge.root)
+}
+
+fn db_root(root: &Root) -> Result<rusqlite::Connection> {
+    let c = crate::store::open(&root.dir)?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS merge_queue (
             id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, by TEXT NOT NULL,
@@ -135,7 +139,7 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
         )",
     )?;
     // The file an older mf kept, once.
-    let old = forge.root.dir.join("merge-queue.json");
+    let old = root.dir.join("merge-queue.json");
     if old.exists() {
         let s = std::fs::read_to_string(&old).with_context(|| format!("reading {}", old.display()))?;
         let q: Vec<Entry> = serde_json::from_str(&s).with_context(|| format!("parsing {}", old.display()))?;
@@ -144,7 +148,7 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
             insert(&tx, e)?;
         }
         tx.commit()?;
-        std::fs::rename(&old, forge.root.dir.join("merge-queue.json.imported"))?;
+        std::fs::rename(&old, root.dir.join("merge-queue.json.imported"))?;
     }
     Ok(c)
 }
@@ -155,6 +159,18 @@ fn insert(c: &rusqlite::Connection, e: &Entry) -> Result<i64> {
         rusqlite::params![e.repo, e.git_ref, e.by, e.on_behalf_of, e.added, e.state, e.why, e.sha, e.retests],
     )?;
     Ok(c.last_insert_rowid())
+}
+
+/// The branch refs of `repo` with an open queue entry (mf-wbi.2): the queue owns rebasing them,
+/// and tells their owners itself when it drops or retests one (mf-wbi.1).
+pub fn queued_refs(root: &Root, repo: &str) -> std::collections::HashSet<String> {
+    let Ok(c) = db_root(root) else { return Default::default() };
+    let Ok(mut st) = c.prepare("SELECT git_ref FROM merge_queue WHERE repo = ?1 AND state IN ('queued', 'rebased')") else { return Default::default() };
+    let rows = match st.query_map([repo], |r| r.get::<_, String>(0)) {
+        Ok(rows) => rows,
+        Err(_) => return Default::default(),
+    };
+    rows.filter_map(|r| r.ok()).collect()
 }
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {

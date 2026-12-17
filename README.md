@@ -141,7 +141,13 @@ mf identity remove dev1 wicket
 
 One provider delivers today: `wicket`. When mf runs in a wicket box it sends that principal a
 wicket message through its gateway, which wakes a sleeping agent. The message's body is JSON:
-`kind` (`ci`, `review`, `merged` or `review_requested`), `repo`, `branch`, `issue`, `sha`, and the result.
+`kind` (`ci`, `review`, `merged`, `review_requested` or `behind_main`), `repo`, `branch`, `issue`, `sha`, and the result.
+A changes-requested verdict goes to the branch's owner (the agent in its latest review request,
+else the bead's assignee, else its last pusher) with the verdict's first lines and
+`mf review show <branch>` (mf-wbi.2). When main moves past an approved branch and it now conflicts
+with main, its owner hears kind `behind_main`, naming the conflicting files, once per main move
+(mf-wbi.2). A branch only behind main is rebased by the merge queue, and one already in the queue
+has its owner told by the queue (mf-wbi.1), so neither is messaged here.
 
 A repo's `.mf/config.toml` may name `reviewers` (actors with a linked wicket identity): each is
 told of every review request, as `main_watchers` are told of a red main. Its message is kind

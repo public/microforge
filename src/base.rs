@@ -163,6 +163,17 @@ impl std::fmt::Display for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A human approval: some owner's latest verdict on `sha` is approve, and no owner's latest
+/// verdict on it asks for changes.
+pub fn approved(reviews: &[Review], sha: &str) -> bool {
+    let mut latest: Vec<&Review> = vec![];
+    for r in reviews.iter().filter(|r| matches!(r.verdict.as_str(), "approve" | "changes") && r.sha == sha) {
+        latest.retain(|x| x.actor != r.actor);
+        latest.push(r);
+    }
+    latest.iter().any(|r| r.verdict == "approve") && !latest.iter().any(|r| r.verdict == "changes")
+}
+
 /// The epic an issue belongs to: its id up to the first `.` (mf-7b2.13's is mf-7b2), or
 /// none for a top-level issue (mf-grr.1).
 pub fn epic_of(issue: &str) -> Option<String> {

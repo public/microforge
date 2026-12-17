@@ -60,6 +60,9 @@ pub fn open(root: &Path) -> Result<Connection> {
          -- When the merge queue first saw each failed batch run (mf-26o): its authors are told once,
          -- and the search waits claim_wait_s from then, across restarts.
          CREATE TABLE IF NOT EXISTS queue_failure_seen (repo TEXT NOT NULL, sha TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, sha));
+         -- Each approved branch main has moved past, once per (ref, head, main) (mf-wbi.2): the
+         -- owner is told once per main move, never again on every poll or restart.
+         CREATE TABLE IF NOT EXISTS behind_main_seen (repo TEXT NOT NULL, git_ref TEXT NOT NULL, head TEXT NOT NULL, main TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref, head, main));
          -- How long each passed run waited and then ran, apart (Alex, 2026-12-06): the queue page's
          -- estimates, from the repo's recent runs. main's runs (main = 1) are kept apart.
          CREATE TABLE IF NOT EXISTS run_times (repo TEXT NOT NULL, main INTEGER NOT NULL, wait_s INTEGER NOT NULL, run_s INTEGER NOT NULL, at INTEGER NOT NULL);
@@ -926,6 +929,28 @@ pub fn queue_failure_seen(c: &Connection, repo: &str, sha: &str, now: i64) -> Re
     let at: i64 = c.query_row("SELECT at FROM queue_failure_seen WHERE repo = ?1 AND sha = ?2", rusqlite::params![repo, sha], |r| r.get(0))?;
     c.execute("DELETE FROM queue_failure_seen WHERE at < ?1", [now - 7 * 86400])?;
     Ok((fresh, at))
+}
+
+/// Whether (repo, branch, head, main) has already been told its approved branch conflicts with
+/// main (mf-wbi.2). Kept a month, across restarts.
+pub fn behind_main_told(c: &Connection, repo: &str, git_ref: &str, head: &str, main: &str) -> Result<bool> {
+    let n: i64 = c.query_row(
+        "SELECT COUNT(*) FROM behind_main_seen WHERE repo = ?1 AND git_ref = ?2 AND head = ?3 AND main = ?4",
+        rusqlite::params![repo, git_ref, head, main],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Mark (repo, branch, head, main) as told, only after its message is queued for send (mf-wbi.2):
+/// a missing owner or wicket identity must leave it to be retried for the same main move.
+pub fn mark_behind_main_seen(c: &Connection, repo: &str, git_ref: &str, head: &str, main: &str, now: i64) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO behind_main_seen (repo, git_ref, head, main, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![repo, git_ref, head, main, now],
+    )?;
+    c.execute("DELETE FROM behind_main_seen WHERE at < ?1", [now - 30 * 86400])?;
+    Ok(())
 }
 
 /// A branch's own run, as pushed.
