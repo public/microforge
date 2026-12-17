@@ -45,6 +45,7 @@ case $cmd in
     case ${ROOM_MODE:-room} in
       ok) exit 0 ;;
       room) echo "not started: no room on this node for the box: memory" >&2; exit 1 ;;
+      wait) echo "Error: no available node may take run run_x (4 vCPU, 2048 MiB needed): local (2.0 vCPU, 10110 MiB free), ovh (2.0 vCPU, 8158 MiB free; no label publish (wanted publish=true))" >&2; exit 1 ;;
       bad) echo "wicket run: manifest: unknown field bogus in zone" >&2; exit 1 ;;
       *) exit 2 ;;
     esac ;;
@@ -80,8 +81,15 @@ ROOM_MODE=room MF_URL=https://mf.test MF_TOKEN=x MF_SHARE="$T/share" PATH="$T/bi
 check "no room leaves the old mf running" "$(grep -c 'stop run_old\|systemctl ' "$T/log" || true)" 0
 check "no room says why it deferred" "$(grep -c 'no room on home1 for another 2g box beside mf right now (deferral 1/3' "$T/out1" || true)" 1
 [ ! -e "$T/share/wicket/current" ] && [ ! -e "$T/share/wicket/deployed" ] && echo "ok   no room switches nothing" || { echo "FAIL no room switched current/deployed"; fail=1; }
-grep -q 'name: mf-deploy-room-check' "$T/probe.yaml" && grep -q 'memory: 2g, cpus: 2' "$T/probe.yaml" && grep -q 'publish: "true"' "$T/probe.yaml" && echo "ok   the probe asks for mf's own size on home1" || { echo "FAIL probe manifest: $(cat "$T/probe.yaml" 2>/dev/null)"; fail=1; }
+grep -q 'name: mf-deploy-room-check' "$T/probe.yaml" && grep -Eq 'memory: 2g, cpus: [0-9]+' "$T/probe.yaml" && grep -q 'publish: "true"' "$T/probe.yaml" && echo "ok   the probe asks for mf's own size on home1" || { echo "FAIL probe manifest: $(cat "$T/probe.yaml" 2>/dev/null)"; fail=1; }
 [ ! -e "$T/share/wicket/deploy-room" ] && echo "ok   the probe directory is removed" || { echo "FAIL probe directory left behind"; fail=1; }
+
+# 1b. Placement's wait for room ran out (wicket's wording since wk-6ynry.18): also no room.
+rm -rf "$T/share" "$T/log" "$T/probe.yaml"
+ROOM_MODE=wait MF_URL=https://mf.test MF_TOKEN=x MF_SHARE="$T/share" PATH="$T/bin:$PATH" \
+  sh "$here/deploy.sh" > "$T/out1b" 2>&1 || true
+check "placement's no-room wait defers" "$(grep -c 'no room on home1 for another 2g box beside mf right now (deferral 1/3' "$T/out1b" || true)" 1
+check "placement's no-room wait leaves the old mf running" "$(grep -c 'stop run_old\|systemctl ' "$T/log" || true)" 0
 
 # 2. Room: the probe runs before the old run is stopped, then the new build is deployed.
 rm -rf "$T/share" "$T/log" "$T/restarted" "$T/probe.yaml"

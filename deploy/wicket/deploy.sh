@@ -131,7 +131,7 @@ timeout 180 sg wicket-operators -c "wicket run --workdir '$room' '$room/check.ya
 if [ "$rc" != 0 ]; then
   # Wicket's scheduler refusals for want of room are the only deferral: any other failure (a
   # manifest wicket rejects, a down node, sg, the timeout) is a broken deploy and must show as one.
-  if grep -Eqi 'no room (on this node|for the box)|no node of this tenant may take this box|may start at most [0-9]+ boxes' "$room/log"; then
+  if grep -Eqi 'no room (on this node|for the box)|no node of this tenant may take this box|no available node may take run|may start at most [0-9]+ boxes' "$room/log"; then
     max=${MF_DEPLOY_ROOM_DEFER_MAX:-3}
     n=$(cat "$SHARE/deploy-room-deferred" 2>/dev/null || echo 0)
     n=$((n + 1))
