@@ -1,3 +1,4 @@
+mod adapters;
 mod approvals;
 mod audit;
 mod backup;
@@ -859,6 +860,7 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
             let file = config::serve::Serve::load(&root.config)?;
+            let repo_adapters = adapters::load(&root, &adapters::Catalog::mf())?;
             oidc::load(&root)?;
             let listen = listen.clone().unwrap_or_else(|| file.listen.clone());
             let tls = match (tls_listen, tls_cert, tls_key) {
@@ -900,6 +902,11 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(w) = passkeys::WebConfig::load(&root)? {
                 eprintln!("mf serve: passkeys for {} (pages at {})", w.rp_id, w.origin);
+            }
+            for r in &repo_adapters {
+                if !r.losses.is_empty() {
+                    eprintln!("mf serve: repo {} loses: {}", r.repo, r.losses.join(", "));
+                }
             }
             let mut forge = forge::Forge::new(root);
             forge.limits = file.limits();
@@ -1076,7 +1083,13 @@ fn run(cli: Cli) -> Result<i32> {
             oidc::load(&root)?;
             // [release], in release.toml beside it or in it (both is refused).
             release::ReleaseConfig::load(&root)?;
+            let repo_adapters = adapters::load(&root, &adapters::Catalog::mf())?;
             println!("{}: ok", config.display());
+            for r in &repo_adapters {
+                if !r.losses.is_empty() {
+                    println!("  repo {}: loses {}", r.repo, r.losses.join(", "));
+                }
+            }
         }
         Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, read_repos, expires, read_only, push, no_merge, root: None, .. } } => {
             let agent = agent.as_deref().context("over the API a token is an agent's: give --agent <name>")?;

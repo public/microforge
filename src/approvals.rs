@@ -3,6 +3,7 @@
 //! `mf merge` asks through this trait whether a merge of human-only paths was approved. mf's
 //! passkeys (the WebAuthn signature kept as proof) are the first adapter.
 
+use crate::adapters::Capabilities;
 use crate::base::Result;
 use crate::config::Root;
 
@@ -36,6 +37,9 @@ pub enum Approval {
 }
 
 pub trait Approvals {
+    /// What this adapter guarantees about approvals (mf-01i.3).
+    fn capabilities() -> Capabilities where Self: Sized;
+
     /// Ask for `action`, or find the approval already given or waiting for it.
     fn ask(&self, action: &Action) -> Result<Ask>;
     /// The approval's state now.
@@ -57,6 +61,10 @@ impl<'a> MfApprovals<'a> {
 }
 
 impl Approvals for MfApprovals<'_> {
+    fn capabilities() -> Capabilities {
+        Capabilities { proof: true, ..Default::default() }
+    }
+
     fn ask(&self, action: &Action) -> Result<Ask> {
         match crate::passkeys::approval_for(self.root, &action.user, &action.asked_by, &action.text)? {
             Ok(id) => Ok(Ask { id, url: String::new(), user: action.user.clone(), action: action.text.clone() }),
@@ -113,6 +121,10 @@ pub(crate) mod testing {
     }
 
     impl Approvals for MemoryApprovals {
+    fn capabilities() -> Capabilities {
+        Capabilities { proof: true, ..Default::default() }
+    }
+
         fn ask(&self, action: &Action) -> Result<Ask> {
             self.asks.borrow_mut().push(action.clone());
             let n = self.next.get() + 1;

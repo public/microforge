@@ -3,11 +3,15 @@
 //! The queue and status read a commit's requests and verdicts through this trait. mf's review
 //! refs (and, in an unmigrated repo, its review notes) are the first adapter.
 
+use crate::adapters::Capabilities;
 use crate::base::{REVIEW_NOTES, Review};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 pub trait Reviews {
+    /// What this adapter guarantees about reviews (mf-01i.3).
+    fn capabilities() -> Capabilities where Self: Sized;
+
     /// The commit's review requests and verdicts, in the order they were given.
     fn verdicts(&self, head: &str) -> Result<Vec<Review>>;
 }
@@ -25,6 +29,10 @@ impl RepoReviews {
 }
 
 impl Reviews for RepoReviews {
+    fn capabilities() -> Capabilities {
+        Capabilities::default()
+    }
+
     fn verdicts(&self, head: &str) -> Result<Vec<Review>> {
         if let Some(v) = crate::review::for_commit(&self.repo, head)? {
             return Ok(v);
@@ -60,6 +68,10 @@ pub(crate) mod testing {
     }
 
     impl Reviews for MemoryReviews {
+    fn capabilities() -> Capabilities {
+        Capabilities::default()
+    }
+
         fn verdicts(&self, head: &str) -> Result<Vec<Review>> {
             self.reads.set(self.reads.get() + 1);
             Ok(self.verdicts.borrow().get(head).cloned().unwrap_or_default())

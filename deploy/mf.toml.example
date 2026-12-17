@@ -111,6 +111,18 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # log_days = 30
 # versions = 20
 
+# [repo.<name>]: one repo's seam adapters (mf-01i.3). Omitted, mf's own are used for every seam:
+# refs = "mf", ci = "mf", reviews = "mf", changes = "mf", approvals = "mf-passkey".
+# mf lists the checks an adapter can't keep; it refuses an approvals adapter that gives no proof
+# while main has human-only paths unless click_is_enough = true says a click is enough.
+# [repo.wicket]
+# refs = "mf"
+# ci = "mf"
+# reviews = "mf"
+# changes = "mf"
+# approvals = "mf-passkey"
+# click_is_enough = false
+
 # [mirror] / [[mirror]]: push selected refs of a repo to an external git remote (mf-msg). The
 # default refs are main and tags; notes/reviews/audit send review text, CI notes and the audit log
 # to the external host, and branches includes agent/* branches. A credential_file token is only

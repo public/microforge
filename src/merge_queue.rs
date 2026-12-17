@@ -1694,6 +1694,30 @@ mod tests {
         assert_eq!(refs.get("refs/heads/agent/fake").as_deref(), Some(head.as_str()), "the branch was left where it was");
     }
 
+    #[test]
+    fn a_plain_fake_refs_adapter_drives_the_queue_and_its_config_lists_the_lost_checks() {
+        use crate::adapters::{AdapterSpec, Catalog, RepoAdaptersConfig, resolve};
+        use crate::ci_results::testing::MemoryCi;
+        use crate::refs::testing::PlainRefs;
+        let f = fx();
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let head = f.commit("agent/plain", Some("main"), "plain");
+        f.queue("agent/plain");
+        let refs = PlainRefs::new();
+        refs.put(MAIN, &main);
+        refs.put("refs/heads/agent/plain", &head);
+        let ci = MemoryCi::new();
+        step_with_seams(&f, &refs, &ci);
+        let e = f.entry("agent/plain");
+        assert_eq!(e.state, "rebased", "{e:?}");
+        assert_eq!(refs.get(&cand_ref(&e)).as_deref(), e.sha.as_deref(), "the plain fake drove the queue step");
+        let mut catalog = Catalog::mf();
+        catalog.refs = vec![AdapterSpec::new("plain", <PlainRefs as Refs>::capabilities())];
+        let cfg = RepoAdaptersConfig { refs: Some("plain".into()), ..Default::default() };
+        let r = resolve("r", &cfg, &catalog).unwrap();
+        assert_eq!(r.losses, vec!["push-time branch scopes", "LFS pointer check at push", "only mf lands to main"]);
+    }
+
     /// Run one queue step for repo "r" through all four seam adapters.
     fn step_with_queue_seams(f: &crate::testfx::Fx, refs: &dyn Refs, ci: &dyn CiResults, changes: &dyn ChangeRequests, approvals: &dyn Approvals) {
         let _g = FILE.lock().unwrap();

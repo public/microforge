@@ -3,12 +3,16 @@
 //! The merge queue reads a sha's CI result and writes one when a passing run covers another
 //! candidate through this trait. mf's notes in `refs/notes/ci` are the first adapter.
 
+use crate::adapters::Capabilities;
 use crate::base::CiNote;
 use crate::forge::Forge;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 pub trait CiResults {
+    /// What this adapter guarantees about CI results (mf-01i.3).
+    fn capabilities() -> Capabilities where Self: Sized;
+
     /// The commit's CI note, if it has one.
     fn result(&self, sha: &str) -> Result<Option<CiNote>>;
 
@@ -30,6 +34,10 @@ impl<'a> CiNotes<'a> {
 }
 
 impl CiResults for CiNotes<'_> {
+    fn capabilities() -> Capabilities {
+        Capabilities::default()
+    }
+
     fn result(&self, sha: &str) -> Result<Option<CiNote>> {
         self.forge.ci_note(&self.repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))
     }
@@ -68,6 +76,10 @@ pub(crate) mod testing {
     }
 
     impl CiResults for MemoryCi {
+    fn capabilities() -> Capabilities {
+        Capabilities::default()
+    }
+
         fn result(&self, sha: &str) -> Result<Option<CiNote>> {
             self.reads.set(self.reads.get() + 1);
             Ok(self.get(sha))

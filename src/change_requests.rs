@@ -3,6 +3,7 @@
 //! A change request can be listed while open, told when it lands, and told a message (as the
 //! GitHub adapter comments on a PR it drops). mf's branches and open reviews are the first adapter.
 
+use crate::adapters::Capabilities;
 use crate::forge::Forge;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,9 @@ pub struct Change {
 }
 
 pub trait ChangeRequests {
+    /// What this adapter guarantees about change requests (mf-01i.3).
+    fn capabilities() -> Capabilities where Self: Sized;
+
     /// The open change requests.
     #[allow(dead_code)]
     fn open(&self) -> Result<Vec<Change>>;
@@ -43,6 +47,10 @@ impl<'a> MfChangeRequests<'a> {
 }
 
 impl ChangeRequests for MfChangeRequests<'_> {
+    fn capabilities() -> Capabilities {
+        Capabilities::default()
+    }
+
     fn open(&self) -> Result<Vec<Change>> {
         let Some(all) = crate::review::if_migrated(&self.repo)? else { return Ok(vec![]) };
         let mut out = vec![];
@@ -99,6 +107,10 @@ pub(crate) mod testing {
     }
 
     impl ChangeRequests for MemoryChanges {
+    fn capabilities() -> Capabilities {
+        Capabilities::default()
+    }
+
         fn open(&self) -> Result<Vec<Change>> {
             Ok(self.open.borrow().clone())
         }

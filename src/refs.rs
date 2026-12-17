@@ -5,11 +5,15 @@
 //! live, so syncing it changes nothing. A host whose refs live elsewhere keeps the local bare
 //! repo's objects and refs in step in `sync`.
 
+use crate::adapters::Capabilities;
 use crate::git;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 pub trait Refs {
+    /// What this adapter guarantees about refs and pushes (mf-01i.3).
+    fn capabilities() -> Capabilities where Self: Sized;
+
     /// The commit a full ref points at, or None when it does not exist. A read that failed for
     /// another reason is an error, not a missing ref (mf-7y6).
     fn resolve(&self, full_ref: &str) -> Result<Option<String>>;
@@ -36,6 +40,10 @@ impl BareRefs {
 }
 
 impl Refs for BareRefs {
+    fn capabilities() -> Capabilities {
+        Capabilities { gates_pushes: true, only_we_land: true, ..Default::default() }
+    }
+
     fn resolve(&self, full_ref: &str) -> Result<Option<String>> {
         git::resolve(&self.repo, full_ref)
     }
@@ -84,7 +92,46 @@ pub(crate) mod testing {
         }
     }
 
+    /// An in-memory `Refs` for tests replacing a host with no push gate (mf-01i.3).
+    pub struct PlainRefs(pub MemoryRefs);
+
+    impl PlainRefs {
+        pub fn new() -> Self {
+            Self(MemoryRefs::new())
+        }
+
+        pub fn put(&self, full_ref: &str, sha: &str) {
+            self.0.put(full_ref, sha);
+        }
+
+        pub fn get(&self, full_ref: &str) -> Option<String> {
+            self.0.get(full_ref)
+        }
+    }
+
+    impl Refs for PlainRefs {
+        fn capabilities() -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn resolve(&self, full_ref: &str) -> Result<Option<String>> {
+            self.0.resolve(full_ref)
+        }
+
+        fn swap(&self, full_ref: &str, new: Option<&str>, old: Option<&str>, msg: &str) -> Result<()> {
+            self.0.swap(full_ref, new, old, msg)
+        }
+
+        fn sync(&self) -> Result<()> {
+            self.0.sync()
+        }
+    }
+
     impl Refs for MemoryRefs {
+    fn capabilities() -> Capabilities {
+        Capabilities { gates_pushes: true, only_we_land: true, ..Default::default() }
+    }
+
         fn resolve(&self, full_ref: &str) -> Result<Option<String>> {
             Ok(self.get(full_ref))
         }
