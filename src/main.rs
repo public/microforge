@@ -124,10 +124,33 @@ enum BackupCmd {
         /// A tarball's file name, as mf backup list shows it (without the prefix).
         #[arg(long)]
         name: Option<String>,
+        /// The backup key's full fingerprint (64 hex digits: sha256 of its raw 32-byte public key), when it isn't the committed backup-signing.pub key.
+        #[arg(long, alias = "fingerprint")]
+        key_fingerprint: Option<String>,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
+    },
+    /// Verify a backup manifest's signature and every file it lists (size and sha256).
+    Verify {
+        /// The manifest file, beside the backup's downloaded files.
+        manifest: PathBuf,
+        /// Where the backup's files are (default: the manifest's directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The backup key's full fingerprint (64 hex digits: sha256 of its raw 32-byte public key), when it isn't the committed backup-signing.pub key.
+        #[arg(long, alias = "fingerprint")]
+        key_fingerprint: Option<String>,
+        /// Require the manifest to be for this tarball's file name.
+        #[arg(long)]
+        backup: Option<String>,
+        /// Verify only what restore.sh uses: the tarball in --dir and the package files in --packages-dir.
+        #[arg(long)]
+        restore: bool,
+        /// Where the package files are for --restore, by their paths below packages/.
+        #[arg(long)]
+        packages_dir: Option<PathBuf>,
     },
     /// What the S3 store holds: each tarball's name, size and time, and the package files' count and size.
     List {
@@ -1023,13 +1046,21 @@ fn run(cli: Cli) -> Result<i32> {
                 );
             }
         }
-        Cmd::Backup { cmd: BackupCmd::Fetch { into, name, root, config } } => {
+        Cmd::Backup { cmd: BackupCmd::Fetch { into, name, key_fingerprint, root, config } } => {
             let mut root = default_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
             let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
-            println!("{}", backup::fetch(&b, name.as_deref(), into)?);
+            println!("{}", backup::fetch(&b, name.as_deref(), into, key_fingerprint.as_deref())?);
+        }
+        Cmd::Backup { cmd: BackupCmd::Verify { manifest, dir, key_fingerprint, backup, restore, packages_dir } } => {
+            let dir = dir.clone().unwrap_or_else(|| manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new(".")).to_path_buf());
+            if *restore {
+                println!("{}", backup::verify_restore(manifest, &dir, key_fingerprint.as_deref(), backup.as_deref(), packages_dir.as_deref())?);
+            } else {
+                println!("{}", backup::verify_files(manifest, &dir, key_fingerprint.as_deref(), backup.as_deref())?);
+            }
         }
         Cmd::Backup { cmd: BackupCmd::List { root, config } } => {
             let mut root = default_root(root.clone())?;

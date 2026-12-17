@@ -2648,7 +2648,8 @@ mod tests {
         assert!(names.lines().any(|n| n.ends_with("/repos/r.bundle")), "{names}");
         assert!(!names.lines().any(|n| n.contains("/lfs")), "neither an object nor the cache is in it: {names}");
         let restored = f.d.path().join("restored");
-        let out = std::process::Command::new("sh").arg(deploy_script("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", &bin).output().unwrap();
+        // A local backup.sh tarball has no signed manifest in the store; restore it as unverified.
+        let out = std::process::Command::new("sh").arg(deploy_script("restore.sh")).arg("--unverified").arg(&tarball).arg(&restored).env("MF_BIN", &bin).output().unwrap();
         assert!(out.status.success(), "restore.sh: {}", String::from_utf8_lossy(&out.stderr));
         let l2 = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), restored.clone());
         assert!(!l2.cache_path(&oid).exists(), "the restored root's cache is empty");

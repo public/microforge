@@ -1,16 +1,44 @@
 #!/bin/sh
 # Restore a backup made by backup.sh into a new, empty MF_ROOT.
-#   deploy/restore.sh <mf-backup-....tar.zst> <new-root> [<packages-dir>]
+#   deploy/restore.sh [--key-fingerprint <64 hex>] [--unverified] <mf-backup-....tar.zst> <new-root> [<packages-dir>]
 # <packages-dir> is a copy of MF_BACKUP_DEST/packages (builds, releases).
+# Verifies <backup>.manifest (its signature with the pinned backup key, or the full 64-hex
+# fingerprint given, the size and sha256 of the tarball beside it, and - if <packages-dir> is
+# given - every package file under it) before extracting; --unverified restores a backup that
+# has no manifest (local copies in MF_BACKUP_DIR have none).
 # Then point mf serve at <new-root>. Refuses to touch a non-empty directory.
 set -eu
 umask 077
-[ $# -eq 2 ] || [ $# -eq 3 ] || { echo "usage: $0 <backup.tar.zst|.tar.gz> <new-root> [<packages-dir>]" >&2; exit 2; }
+usage="usage: $0 [--key-fingerprint <64 hex>] [--unverified] <backup.tar.zst|.tar.gz> <new-root> [<packages-dir>]"
+unverified= fp=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --unverified) unverified=1; shift ;;
+    --key-fingerprint) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; fp=$2; shift 2 ;;
+    --) shift; break ;;
+    -*) echo "restore: unknown option $1" >&2; echo "$usage" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -eq 2 ] || [ $# -eq 3 ] || { echo "$usage" >&2; exit 2; }
 backup=$1 root=$2 packages=${3:-}
 MF=${MF_BIN:-mf}
 if [ -e "$root" ] && [ -n "$(ls -A "$root")" ]; then
   echo "restore: $root is not empty" >&2
   exit 1
+fi
+if [ -z "$unverified" ]; then
+  manifest="$backup.manifest"
+  if [ ! -f "$manifest" ]; then
+    echo "restore: $backup has no manifest beside it ($manifest) to verify; pass --unverified to restore it anyway" >&2
+    exit 1
+  fi
+  bdir=$(dirname "$backup")
+  set -- --restore --dir "$bdir" --backup "$(basename "$backup")"
+  [ -z "$packages" ] || set -- "$@" --packages-dir "$packages"
+  [ -z "$fp" ] || set -- "$@" --key-fingerprint "$fp"
+  "$MF" backup verify "$manifest" "$@" >/dev/null || {
+    echo "restore: refusing $backup: its manifest did not verify" >&2; exit 1; }
 fi
 
 tmp=$(mktemp -d)

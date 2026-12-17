@@ -15,7 +15,7 @@ this store, and it ends with a forge that serves every repository it held.
 | `restore.sh` | Rebuilds a data root from a backup tarball (below). |
 | `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. |
 | `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds a git bundle of every repository (every ref: branches, tags, CI and review notes, reviews, the audit log, Beads' `refs/dolt`), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl` and the CI logs. |
-| `mf-backup-<UTC time>.tar.gz.manifest` (or `.tar.zst.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): the sha256 and size of its tarball, of every package file in the store, and of `RESTORE.md`, `restore.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository. |
+| `mf-backup-<UTC time>.tar.gz.manifest` (or `.tar.zst.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): the sha256 and size of its tarball, of every package file in the store, and of `RESTORE.md`, `restore.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
 
 Not in the backup, and how each comes back:
@@ -36,7 +36,8 @@ Not in the backup, and how each comes back:
   the secret `backblaze-microforge` in wicket's vault. **Never print the secret, put it in a command
   line, a commit or a log**: keep it in a file only you can read (`chmod 600`), as below.
 - A Linux x86-64 machine with glibc (Debian 12 or newer), `git` (2.39 or newer), `curl` (7.75 or newer),
-  `tar` with `gzip` or `zstd`, and free disk of about four times the newest tarball's size.
+  `openssl` (1.1.1 or newer), standard coreutils (`sha256sum`, `base64`), `tar` with `gzip` or `zstd`, and
+  free disk of about four times the newest tarball's size.
 - Put scratch space on a real disk, not a small `/tmp`: `export TMPDIR=$HOME/restore/tmp`.
 
 ## 1. Get mf, restore.sh and the store's key into place
@@ -48,11 +49,35 @@ export TMPDIR=$HOME/restore/tmp
 printf 'user = "%s:%s"\n' '<key ID>' '<secret>' > s3.curl      # type the values in; don't echo them elsewhere
 printf '%s' '<secret>' > s3.secret
 S3='{{ENDPOINT}}/{{BUCKET}}/{{PREFIX}}'
-for f in tools/mf tools/mf.sha256 restore.sh; do
+for f in tools/mf restore.sh; do
   curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "$S3$f" -o "$(basename "$f")"
 done
-sha256sum -c mf.sha256 && chmod 755 mf
+curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "${S3}{{BACKUP_NAME}}.manifest" -o newest.manifest
+# The pinned public key (deploy/backup-signing.pub in the microforge repository).
+cat > backup-signing.pub <<'EOF_PUBKEY'
+{{BACKUP_PUBKEY_PEM}}
+EOF_PUBKEY
+[ "$(openssl pkey -pubin -in backup-signing.pub -outform DER | tail -c 32 | sha256sum | cut -c1-16)" = "{{BACKUP_KEY_ID}}" ] || {
+  echo "backup-signing.pub is not the pinned backup key {{BACKUP_KEY_ID}}" >&2; exit 1; }
+# Verify newest.manifest's Ed25519 signature over "mf-backup-manifest-v1\0" and its payload.
+b64url() { s=$(tr '_-' '/+'); case $(( ${#s} % 4 )) in 2) s="$s==";; 3) s="$s=";; esac; printf '%s' "$s" | base64 -d; }
+sed -n 's/^  "payload": "\([^"]*\)".*$/\1/p' newest.manifest | b64url > manifest.payload
+sed -n 's/^  "sig": "\([^"]*\)".*$/\1/p' newest.manifest | b64url > manifest.sig
+{ printf 'mf-backup-manifest-v1\0'; cat manifest.payload; } > manifest.msg
+openssl pkeyutl -verify -pubin -inkey backup-signing.pub -rawin -in manifest.msg -sigfile manifest.sig
+# Expected output of the line above: Signature Verified Successfully
+# The first 16 hex digits of the key's sha256 are its display key id ({{BACKUP_KEY_ID}}); the full
+# 64 hex digits below are --key-fingerprint for another key: {{BACKUP_FINGERPRINT}}
+# Check mf and restore.sh against the signed manifest before running either.
+want() { grep -o "\"key\":\"{{PREFIX}}$1\",\"size\":[0-9]*,\"sha256\":\"[0-9a-f]*\"" manifest.payload | sed 's/.*"sha256":"\([0-9a-f]*\)".*/\1/'; }
+check() { got=$(sha256sum "$1" | cut -d' ' -f1); [ "$got" = "$2" ] || {
+  echo "$1: sha256 $got, the signed manifest says $2" >&2; exit 1; }; }
+check mf "$(want tools/mf)"
+check restore.sh "$(want restore.sh)"
+chmod 755 mf
 ./mf --version
+# Expected output: the openssl line prints "Signature Verified Successfully", and ./mf --version prints
+# e.g. "mf 0.1.0" (any version beginning "mf " means the checked binary runs).
 ```
 
 If `curl` is older than 7.75 (no `--aws-sigv4`), any S3 client works the same way, e.g.
@@ -89,12 +114,22 @@ EOF
 ./mf backup fetch --config fetch.toml --into ~/restore/fetched      # the newest; --name <file> for another
 ```
 
-`fetch` downloads the tarball and every package file into `~/restore/fetched/`.
+`fetch` downloads the manifest, checks its signature against the pinned key built into mf (or
+`--key-fingerprint <64 hex digits>` names another key; the full sha256 of its raw 32-byte public
+key, e.g. `{{BACKUP_FINGERPRINT}}` for the pinned one), then downloads the tarball, every package
+file and the restore kit the manifest lists into `~/restore/fetched/`, checking each file's size and
+sha256. It refuses on any mismatch and names what failed. The manifest is left beside the tarball
+for `restore.sh`.
 
 ## 3. Rebuild the data root
 
-`restore.sh` refuses a directory that isn't empty, and installs mf's git hooks in every repository
-with the `mf` named by `MF_BIN`:
+`restore.sh` verifies the manifest beside the tarball before extracting: its signature with the
+pinned key (or `--key-fingerprint <64 hex digits>` for another key), the tarball's size and sha256,
+and - when `<packages-dir>` is given - the size and sha256 of the package files under it, by their
+paths below `packages/`. A tarball with no manifest beside it is refused unless `--unverified` is
+given; the local copies a box keeps in `MF_BACKUP_DIR` have no manifest, so restoring one of those
+passes `--unverified`. It refuses a directory that isn't empty, and installs mf's git hooks in every
+repository with the `mf` named by `MF_BIN`:
 
 ```sh
 MF_BIN=$HOME/restore/mf sh restore.sh ~/restore/fetched/mf-backup-<time>.tar.gz ~/restore/root ~/restore/fetched/packages

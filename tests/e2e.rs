@@ -1991,7 +1991,7 @@ fn backup_and_restore_keep_the_gate_state() {
     assert_eq!(std::fs::read_to_string(dest.join("packages/keep/builds/v1/build.tar.gz")).unwrap(), "a build");
 
     let restored = tmp.path().join("restored");
-    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).arg(dest.join("packages")).env("MF_BIN", MF).output().unwrap());
+    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg("--unverified").arg(&tarball).arg(&restored).arg(dest.join("packages")).env("MF_BIN", MF).output().unwrap());
     refused(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", MF).output().unwrap(), "restoring over a non-empty root");
     assert_eq!(std::fs::read_to_string(restored.join("mf.toml")).unwrap(), std::fs::read_to_string(root.join("mf.toml")).unwrap());
 
@@ -6121,27 +6121,34 @@ fn fake_s3() -> (String, FakeStore) {
         for mut r in server.incoming_requests() {
             let h = |n: &str| r.headers().iter().find(|x| x.field.as_str().as_str().eq_ignore_ascii_case(n)).map(|x| x.value.as_str().to_string());
             let auth = h("authorization").unwrap_or_default();
-            assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=key-id/") && auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"), "{auth}");
-            let signed_sha = h("x-amz-content-sha256").unwrap_or_default();
             let url = r.url().to_string();
             let (path, query) = url.split_once('?').unwrap_or((&url, ""));
             let key = path.trim_start_matches("/bkt/").to_string();
             let method = r.method().as_str().to_string();
+            assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=key-id/"), "{auth}");
             let resp = match method.as_str() {
                 "PUT" => {
+                    // mf signs the payload hash; curl's --aws-sigv4 (the guide's step 1) signs only the host and date.
+                    assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date") || auth.contains("SignedHeaders=host;x-amz-date"), "{auth}");
+                    let signed_sha = h("x-amz-content-sha256").unwrap_or_default();
                     let mut body = vec![];
                     std::io::Read::read_to_end(r.as_reader(), &mut body).unwrap();
-                    assert_eq!(hex::encode(sha2::Sha256::digest(&body)), signed_sha, "the body is what was signed");
+                    if !signed_sha.is_empty() {
+                        assert_eq!(hex::encode(sha2::Sha256::digest(&body)), signed_sha, "the body is what was signed");
+                    }
                     st.lock().unwrap().insert(key, body);
                     vec![]
                 }
-                "GET" if !query.contains("list-type") => match st.lock().unwrap().get(&key) {
+                "GET" if !query.contains("list-type") => {
+                    assert!(auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date") || auth.contains("SignedHeaders=host;x-amz-date"), "{auth}");
+                    match st.lock().unwrap().get(&key) {
                     Some(v) => v.clone(),
                     None => {
                         r.respond(tiny_http::Response::from_string("NoSuchKey").with_status_code(404)).ok();
                         continue;
                     }
-                },
+                    }
+                }
                 "GET" => {
                     let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).unwrap_or("").replace("%2F", "/");
                     let keys: String = st.lock().unwrap().iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><LastModified>2026-11-28T00:00:00.000Z</LastModified><Size>{}</Size></Contents>", v.len())).collect();
@@ -6179,10 +6186,15 @@ fn backups_go_to_s3_and_restore() {
     ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
     let pubkey = ok(&Command::new(MF).args(["release", "pubkey", "--key"]).arg(&key).output().unwrap());
     let field = |name: &str| pubkey.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").trim().to_string();
+    let key_id = field("key id ");
     let public = tmp.path().join("backup-signing.pub");
+    let key_fingerprint;
     {
         use base64::Engine;
         let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(field("public key ")).unwrap();
+        key_fingerprint = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&raw));
+        assert_eq!(key_fingerprint.len(), 64);
+        assert!(key_fingerprint.starts_with(&key_id));
         let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
         der.extend_from_slice(&raw);
         let body = base64::engine::general_purpose::STANDARD.encode(&der);
@@ -6240,21 +6252,153 @@ fn backups_go_to_s3_and_restore() {
     assert!(tarballs.iter().all(|t| listed.contains(t.as_str())), "{listed}");
     assert!(std::fs::read_dir(root.join("backups")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-backup-")).count() == 1, "keep_local");
 
-    // mf backup fetch brings the newest tarball and the package files back, and they restore
-    // (restore.sh takes zstd or gzip).
+    // mf backup fetch checks the pinned key or a fingerprint given on the command line, and every
+    // file's size and sha256 against the signed manifest (mf-9e8.2).
     let newest = tarballs.last().unwrap().to_string();
+    let file = newest.trim_start_matches("mf/").to_string();
     let into = tmp.path().join("fetched");
     let o = Command::new(MF).args(["backup", "fetch", "--root"]).arg(&root).arg("--into").arg(&into).output().unwrap();
+    assert!(!o.status.success(), "fetch without the test key's fingerprint refuses the manifest");
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(err.contains("not the pinned key") && err.contains(&key_id), "{err}");
+    assert!(!into.join(&file).exists(), "no tarball downloaded before the signature verified");
+    let o = Command::new(MF).args(["backup", "fetch", "--root"]).arg(&root).arg("--into").arg(tmp.path().join("short-id")).args(["--key-fingerprint", &key_id]).output().unwrap();
+    assert!(!o.status.success(), "the 16-hex display id is not a trust anchor");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("full 64 hex digits"));
+    let o = Command::new(MF).args(["backup", "fetch", "--root"]).arg(&root).arg("--into").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("1 package file(s)"), "{}", String::from_utf8_lossy(&o.stdout));
-    let fetched = into.join(newest.trim_start_matches("mf/"));
+    let said = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(said.contains("1 package file(s)") && said.contains("manifest verified with key"), "{said}");
+    let fetched = into.join(&file);
+    let manifest = into.join(format!("{file}.manifest"));
+    assert!(manifest.is_file());
     assert_eq!(std::fs::read(&fetched).unwrap(), store.lock().unwrap()[&newest], "fetched byte for byte");
     assert!(into.join("packages/bk/builds/v1/app.tar.gz").is_file());
+    let o = Command::new(MF).args(["backup", "verify"]).arg(&manifest).arg("--dir").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    // An intact backup restores (restore.sh takes zstd or gzip, and verifies the manifest).
     let restored = tmp.path().join("restored");
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
-    ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&fetched).arg(&restored).arg(into.join("packages")).env("MF_BIN", MF).output().unwrap());
+    let restore = |args: Vec<std::ffi::OsString>| {
+        Command::new("sh").arg(scripts.join("restore.sh")).args(args).env("MF_BIN", MF).output().unwrap()
+    };
+    let os = std::ffi::OsString::from;
+    ok(&restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), restored.clone().into(), into.join("packages").into()]));
     assert!(restored.join("packages/bk/builds/v1/app.tar.gz").is_file(), "packages restored");
     assert!(restored.join("repos/bk.git").is_dir() && restored.join("mf.toml").is_file());
+
+    // A tarball with no manifest beside it is refused before anything is extracted, unless
+    // --unverified is given.
+    let bare_dir = tmp.path().join("bare");
+    std::fs::create_dir_all(&bare_dir).unwrap();
+    let bare = bare_dir.join(&file);
+    std::fs::copy(&fetched, &bare).unwrap();
+    let nope = tmp.path().join("bare-refused");
+    let o = restore(vec![bare.clone().into(), nope.clone().into()]);
+    assert!(!o.status.success(), "a tarball without its manifest is refused");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("has no manifest beside it") && err.contains("--unverified"), "{err}");
+    assert!(!nope.exists(), "nothing extracted before verification");
+    let unverified = tmp.path().join("bare-unverified");
+    ok(&restore(vec![os("--unverified"), bare.into(), unverified.clone().into()]));
+    assert!(unverified.join("repos/bk.git").is_dir());
+
+    // Tampered downloaded files and a tampered manifest are refused with what failed, before
+    // restore.sh touches the new root.
+    let pkg = into.join("packages/bk/builds/v1/app.tar.gz");
+    let good = std::fs::read(&pkg).unwrap();
+    std::fs::write(&pkg, b"tampered package").unwrap();
+    let r = tmp.path().join("tampered-package-refused");
+    let o = restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), r.clone().into(), into.join("packages").into()]);
+    assert!(!o.status.success(), "a tampered package file is refused");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("mf/packages/bk/builds/v1/app.tar.gz") && err.contains("sha256"), "{err}");
+    assert!(!r.exists(), "nothing extracted for a tampered package");
+    std::fs::write(&pkg, good).unwrap();
+
+    let good = std::fs::read(&fetched).unwrap();
+    let mut tampered = good.clone();
+    tampered.extend_from_slice(b"x");
+    std::fs::write(&fetched, &tampered).unwrap();
+    let r = tmp.path().join("tampered-tarball-refused");
+    let o = restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), r.clone().into(), into.join("packages").into()]);
+    assert!(!o.status.success(), "a tampered tarball is refused");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains(&newest) && err.contains("sha256"), "{err}");
+    assert!(!r.exists());
+    std::fs::write(&fetched, good).unwrap();
+
+    // restore.sh verifies what it uses, not the restore kit: a tarball and its manifest beside
+    // each other with packages in another directory restore, and a tampered package there is
+    // refused. (The fetched restore.sh is checked by mf backup verify, below.)
+    let sep_bak = tmp.path().join("sep-bak");
+    let sep_pkgs = tmp.path().join("sep-packages");
+    std::fs::create_dir_all(&sep_bak).unwrap();
+    std::fs::create_dir_all(sep_pkgs.join("bk/builds/v1")).unwrap();
+    std::fs::copy(&fetched, sep_bak.join(&file)).unwrap();
+    std::fs::copy(&manifest, sep_bak.join(format!("{file}.manifest"))).unwrap();
+    std::fs::copy(into.join("packages/bk/builds/v1/app.tar.gz"), sep_pkgs.join("bk/builds/v1/app.tar.gz")).unwrap();
+    let sep_root = tmp.path().join("sep-restored");
+    ok(&restore(vec![os("--key-fingerprint"), os(&key_fingerprint), sep_bak.join(&file).into(), sep_root.clone().into(), sep_pkgs.clone().into()]));
+    assert!(sep_root.join("packages/bk/builds/v1/app.tar.gz").is_file(), "separate packages restored");
+    assert!(sep_root.join("repos/bk.git").is_dir());
+    std::fs::write(sep_pkgs.join("bk/builds/v1/extra"), b"not in the manifest").unwrap();
+    let sep_bad_root = tmp.path().join("sep-extra-refused");
+    let o = restore(vec![os("--key-fingerprint"), os(&key_fingerprint), sep_bak.join(&file).into(), sep_bad_root.clone().into(), sep_pkgs.clone().into()]);
+    assert!(!o.status.success(), "an extra package file not in the manifest is refused");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("extra") && err.contains("signed manifest"), "{err}");
+    assert!(!sep_bad_root.exists());
+    std::fs::remove_file(sep_pkgs.join("bk/builds/v1/extra")).unwrap();
+
+    let fetched_restore_sh = into.join("restore.sh");
+    let good = std::fs::read(&fetched_restore_sh).unwrap();
+    std::fs::write(&fetched_restore_sh, b"#!/bin/sh\necho tampered\n").unwrap();
+    let o = Command::new(MF).args(["backup", "verify"]).arg(&manifest).arg("--dir").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
+    assert!(!o.status.success(), "a tampered restore.sh is refused by mf backup verify");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("mf/restore.sh") && err.contains("sha256"), "{err}");
+    std::fs::write(&fetched_restore_sh, good).unwrap();
+
+    // Run step 1 of deploy/RESTORE.md verbatim (with this test store's values and test key) over
+    // the fake S3 store, so the guide's hand verification stays in step with the manifest format.
+    let guide = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/RESTORE.md")).unwrap();
+    let step1 = guide.split("## 1. Get mf, restore.sh and the store's key into place").nth(1).unwrap();
+    let step1 = step1.split("\n```sh\n").nth(1).unwrap().split("\n```").next().unwrap();
+    let test_pub = std::fs::read_to_string(&public).unwrap();
+    let step1 = step1
+        .replace("{{ENDPOINT}}", &s3url)
+        .replace("{{BUCKET}}", "bkt")
+        .replace("{{PREFIX}}", "mf/")
+        .replace("{{REGION}}", "r1")
+        .replace("{{BACKUP_NAME}}", &file)
+        .replace("{{BACKUP_KEY_ID}}", &key_id)
+        .replace("{{BACKUP_FINGERPRINT}}", &key_fingerprint)
+        .replace("{{BACKUP_PUBKEY_PEM}}", test_pub.trim_end())
+        .replace("<key ID>", "key-id")
+        .replace("<secret>", "the-secret");
+    let home = tmp.path().join("guide-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let o = Command::new("sh").args(["-eu", "-c", &step1]).env("HOME", &home).output().unwrap();
+    assert!(o.status.success(), "RESTORE.md step 1 failed:\n{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(out.contains("Signature Verified Successfully"), "the guide's openssl step prints its expected output: {out}");
+    assert!(out.contains("mf 0.1.0") || out.lines().any(|l| l.starts_with("mf ")), "the guide's ./mf --version runs: {out}");
+    assert!(home.join("restore/backup-signing.pub").is_file() && home.join("restore/mf").is_file() && home.join("restore/restore.sh").is_file());
+    assert!(home.join("restore/manifest.payload").is_file() && home.join("restore/manifest.msg").is_file());
+
+    let good = std::fs::read_to_string(&manifest).unwrap();
+    let mut bad: serde_json::Value = serde_json::from_str(&good).unwrap();
+    bad["sig"] = serde_json::Value::String("A".repeat(86));
+    std::fs::write(&manifest, serde_json::to_string_pretty(&bad).unwrap()).unwrap();
+    let r = tmp.path().join("tampered-manifest-refused");
+    let o = restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), r.clone().into(), into.join("packages").into()]);
+    assert!(!o.status.success(), "a tampered manifest is refused");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("signature") || err.contains("sig"), "{err}");
+    assert!(!r.exists());
+    std::fs::write(&manifest, good).unwrap();
 }
 
 #[test]

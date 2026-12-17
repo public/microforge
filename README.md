@@ -588,7 +588,16 @@ first hashed: a later backup neither re-hashes local package copies nor download
 the store. `[backup] signing_key_file` is optional and checked by `mf config check`; if it is
 unset, missing, unreadable or not the pinned key, the backup still uploads the tarball, packages
 and restore kit, without a manifest, and the run fails loudly (status, notify) rather than
-losing the data.
+losing the data. `mf backup fetch` checks that signature against the pinned key built into mf (or
+a `--key-fingerprint` given on the command line: the full 64-hex sha256 of the key's raw 32 bytes,
+never just the key the bucket's manifest names), then checks the size and sha256 of every file it
+downloads; `mf backup verify --manifest <file> --dir <dir>` checks the manifest and files again;
+and `restore.sh` checks the manifest beside the tarball before extracting: its signature, the
+tarball's size and sha256, and - when given `<packages-dir>` - every package file under it (a
+tarball with no manifest is refused unless `--unverified` is given; local copies in
+`MF_BACKUP_DIR` have no manifest). `RESTORE.md`'s first step likewise verifies the manifest with
+the pinned key and checks `tools/mf` and `restore.sh` before running either, and its commands are
+run as a test against the fake S3 store.
 
 A backup that fails is told, not just logged (mf-5y9; 2026-12-09: every retry failed for four days
 with only a line on mf's stderr). mf tells its owner on the first failure of a streak, and once a
