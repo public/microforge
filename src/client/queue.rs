@@ -17,7 +17,7 @@ impl Client {
                 Value::Null => "none".to_string(),
                 c => {
                     let timing = timed(c);
-                    format!("{} (run {}){}", c["status"].as_str().unwrap_or("?"), c["run"], if timing.is_empty() { String::new() } else { format!(" — {timing}") })
+                    format!("{} (run {}){}", status_label(c), c["run"], if timing.is_empty() { String::new() } else { format!(" — {timing}") })
                 }
             };
             let issue = v["issue"].as_str().map(|i| format!(" (issue {i})")).unwrap_or_default();
@@ -70,7 +70,7 @@ impl Client {
                 format!(
                     "{}: {} (run {}, {}){}",
                     &sha[..12.min(sha.len())],
-                    c["status"].as_str().unwrap_or("?"),
+                    status_label(c),
                     c["run"],
                     c["summary"].as_str().unwrap_or("in progress"),
                     if timing.is_empty() { String::new() } else { format!(" — {timing}") }
@@ -97,13 +97,30 @@ impl Client {
                 let timing = timed(j);
                 s.push_str(&format!(
                     "\n  {:<9} {} ({}){}{}{}",
-                    j["status"].as_str().unwrap_or("?"),
+                    status_label(j),
                     j["job"].as_str().unwrap_or("?"),
                     j["runs_on"].as_str().unwrap_or("?"),
                     j["summary"].as_str().map(|x| format!(" — {x}")).unwrap_or_default(),
                     j["run"].as_u64().map(|r| format!(" [run {r}]")).unwrap_or_default(),
                     if timing.is_empty() { String::new() } else { format!(" — {timing}") }
                 ));
+                // Warnings on a passed job: the flaky test, where, and how often it has done this.
+                for w in j["warnings"].as_array().into_iter().flatten() {
+                    let place = match (w["file"].as_str(), w["line"].as_u64()) {
+                        (Some(f), Some(l)) => format!(" at {f}:{l}"),
+                        (Some(f), None) => format!(" at {f}"),
+                        _ => String::new(),
+                    };
+                    let count = w["count"].as_u64().map(|c| format!("; {c} run(s) so far")).unwrap_or_default();
+                    let retries = w["retries"].as_u64().unwrap_or(1);
+                    s.push_str(&format!(
+                        "\n      warning: test {} passed only on retry after {} failed attempt(s){}{}",
+                        w["test"].as_str().unwrap_or("?"),
+                        retries,
+                        place,
+                        count
+                    ));
+                }
                 // A job that failed lists its steps: which failed, and what never ran.
                 if j["status"] == "fail" {
                     for (i, st) in j["steps"].as_array().into_iter().flatten().enumerate() {
@@ -524,6 +541,24 @@ fn timed(v: &Value) -> String {
     timed_parts(v["waited_s"].as_u64(), v["ran_s"].as_u64(), v["duration_s"].as_u64())
 }
 
+/// How many test warnings a run or job carries (mf-wqy.1): summary rows give warning_count,
+/// notes give each job's warnings, and a note's count sums its jobs.
+fn warning_count(v: &Value) -> usize {
+    if let Some(n) = v["warning_count"].as_u64() {
+        return n as usize;
+    }
+    if let Some(a) = v["warnings"].as_array() {
+        return a.len();
+    }
+    v["jobs"].as_array().map(|jobs| jobs.iter().map(warning_count).sum()).unwrap_or(0)
+}
+
+/// The status word people read: a passing run or job with warnings says so.
+fn status_label(v: &Value) -> String {
+    let s = v["status"].as_str().unwrap_or("?");
+    if s == "pass" && warning_count(v) > 0 { "pass with warnings".into() } else { s.into() }
+}
+
 /// How long a queued branch has waited and run so far, never as one total: a finished run from
 /// its note's split, a running one from its queued/started time to its job box's start and then
 /// to now.
@@ -652,8 +687,10 @@ pub fn queue_by_state(v: &Value) -> String {
             let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
             let sha = i["sha"].as_str().unwrap_or("");
             let extra = review_entry_notes(i);
+            let warnings = i["warning_count"].as_u64().unwrap_or(0);
+            let warn = if warnings > 0 { format!("; pass with warnings ({warnings} flaky test(s))") } else { String::new() };
             out.push(format!(
-                "  {}/{branch} {} — {}{}",
+                "  {}/{branch} {} — {}{}{warn}",
                 i["repo"].as_str().unwrap_or(""),
                 &sha[..8.min(sha.len())],
                 i["why"].as_str().unwrap_or(""),
@@ -754,6 +791,10 @@ pub fn queue_by_issue(v: &Value) -> String {
                         if !timing.is_empty() {
                             said = format!("{said}; {timing}");
                         }
+                        let warnings = i["warning_count"].as_u64().unwrap_or(0);
+                        if warnings > 0 {
+                            said.push_str(&format!("; pass with warnings ({warnings} flaky test(s))"));
+                        }
                         out.push(format!("{indent}{branch} {} — {said}", &sha[..8.min(sha.len())]));
                     }
                 }
@@ -786,7 +827,7 @@ fn outcome_text(v: &Value) -> String {
                 out.push(format!(
                     "    CI run {} {} (started {}){}{}{}",
                     r["run"],
-                    r["status"].as_str().unwrap_or("?"),
+                    status_label(r),
                     r["started"].as_str().unwrap_or("?"),
                     r["summary"].as_str().map(|s| format!(": {s}")).unwrap_or_default(),
                     if timing.is_empty() { String::new() } else { format!("; {timing}") },
@@ -881,6 +922,35 @@ mod tests {
         let s = super::queue_by_issue(&v);
         assert!(s.contains("ran 1m1") && s.contains("after waiting 9m3"), "{s}");
         assert!(s.contains("; ran ") && !s.contains("; took "), "{s}");
+    }
+
+    #[test]
+    fn a_pass_with_warnings_run_and_job_say_so() {
+        // mf-wqy.1: it is still "pass" in the API for gates, and people read "pass with warnings".
+        let v = json!({"sha": "abcdef012345", "ci": {
+            "status": "pass", "run": 3, "summary": "1 job(s) passed with warnings", "duration_s": 645,
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "duration_s": 645,
+                "warnings": [{ "kind": "flaky", "test": "tests::flaky", "file": "src/lib.rs", "line": 8, "retries": 1, "count": 2 }] }]
+        }});
+        let s = super::Client::ci_line(&v);
+        assert!(s.contains("pass with warnings") && s.contains("1 job(s) passed with warnings"), "{s}");
+        let j = &v["ci"]["jobs"][0];
+        assert_eq!(super::status_label(j), "pass with warnings");
+        assert_eq!(super::warning_count(j), 1);
+        let row = json!({"status": "pass", "warning_count": 1});
+        assert_eq!(super::status_label(&row), "pass with warnings");
+        assert_eq!(super::status_label(&json!({"status": "pass", "warning_count": 0})), "pass");
+        let q = json!([{ "repo": "r", "ref": "refs/heads/agent/x", "sha": "abcdef012345", "waiting_on": "merge", "why": "green: ready to merge", "warning_count": 1 }]);
+        let s = super::queue_by_state(&q);
+        assert!(s.contains("pass with warnings") && s.contains("1 flaky test(s)"), "{s}");
+        let s = super::queue_by_issue(&q);
+        assert!(s.contains("pass with warnings") && s.contains("1 flaky test(s)"), "{s}");
+        let o = json!({"branches": [{"ref": "refs/heads/agent/x", "heads": [{"sha": "abcdef012345", "at": "2026-12-17T10:00:00Z", "runs": [{
+            "run": 3, "status": "pass", "started": "2026-12-17T10:00:00Z", "summary": "1 job(s) passed with warnings",
+            "warning_count": 1, "warnings": [{"test": "tests::flaky", "count": 2}],
+        }], "reviews": []}], "queue": [], "merges": [], "reverts": [], "main_broken_by": []}]});
+        let s = super::outcome_text(&o);
+        assert!(s.contains("CI run 3 pass with warnings"), "{s}");
     }
 
     #[test]

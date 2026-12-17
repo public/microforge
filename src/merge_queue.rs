@@ -783,6 +783,7 @@ pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes
             "ref": full,
             "candidate": cand,
             "ci": st(k),
+            "warning_count": note.map(|n| n.warning_count()).unwrap_or(0),
             "run": note.map(|n| n.run),
             "state": state,
             "jobs": jobs,
@@ -812,6 +813,7 @@ pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes
 fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
     let box_started = j.box_started.clone().or_else(|| crate::ci::job_box_started(repo, note.run, &j.job));
     let state = match j.status.as_str() {
+        "pass" if !j.warnings.is_empty() => "passed with warnings",
         "pass" => "passed",
         "fail" | "error" => "failed",
         "running" if box_started.is_none() => "queued for room",
@@ -822,6 +824,7 @@ fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
     json!({
         "job": j.job,
         "status": j.status,
+        "warning_count": if j.status == "pass" { j.warnings.len() } else { 0 },
         "state": state,
         "summary": j.summary,
         "started": j.started,

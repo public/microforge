@@ -15,7 +15,7 @@ pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_FILES, job_box_started, running
 pub use crate::ci_spawn::box_started_for_test;
 #[cfg(test)]
 use crate::ci_spawn::test_permit;
-use crate::base::{CiNote, JobResult, MAIN, now};
+use crate::base::{CiNote, JobResult, JobWarning, MAIN, now};
 use crate::config::Root;
 use crate::forge::Forge;
 use crate::git;
@@ -1639,6 +1639,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     steps: vec![],
                     box_started: None,
                     mf_setup: None,
+                    warnings: vec![],
                 },
             })
             .collect();
@@ -1847,19 +1848,40 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                                 false => format!("step {n} ({}) failed: {summary}", steps[i].name),
                             }
                         });
-                        let summary = match (status, summary.starts_with("exit ")) {
+                        let mut summary = match (status, summary.starts_with("exit ")) {
                             ("pass" | "fail", true) => job_summary(&log).or(failed_step).unwrap_or(summary),
                             _ => summary,
                         };
                         // Its annotations (mf-pvx.2), checked, on the commit; what was wrong, in its log.
-                        let (list, wrong) = job_annotations(&log);
+                        // A test that passed only on retry is a warning on the passed job (mf-wqy.1),
+                        // counted per test over time; it does not make the job or run fail.
+                        let (list, mut warnings, wrong) = job_annotations_with_warnings(&log);
                         let mut said = vec![];
                         if !list.is_empty() {
                             said.push(format!("microforge: {} annotation(s) kept (mf ci annotations)", list.len()));
                         }
                         said.extend(wrong.iter().map(|w| format!("microforge: annotations.jsonl: {w}")));
+                        if !warnings.is_empty() {
+                            match crate::store::open(&forge.root.dir) {
+                                Ok(c) => {
+                                    let at = chrono::Utc::now().timestamp();
+                                    for w in warnings.iter_mut() {
+                                        match crate::store::flaky_test_record(&c, &job.repo, &w.test, w.file.as_deref(), w.line, w.retries, run, &pj.id, at) {
+                                            Ok(n) => w.count = Some(n),
+                                            Err(e) => said.push(format!("microforge: counting flaky test {}: {e:#}", w.test)),
+                                        }
+                                    }
+                                }
+                                Err(e) => said.push(format!("microforge: counting flaky tests: {e:#}")),
+                            }
+                        }
                         if let Err(e) = crate::ci_worker::store_annotations(repo, &job.sha, &pj.id, run, &list) {
                             said.push(format!("microforge: storing the annotations failed: {e:#}"));
+                        }
+                        if status == "pass" && !warnings.is_empty() {
+                            let names: Vec<&str> = warnings.iter().map(|w| w.test.as_str()).collect();
+                            let note = format!("pass with warnings: {} flaky test(s) passed only on retry ({})", warnings.len(), names.join(", "));
+                            summary = if summary == "exit 0" { note } else { format!("{summary}; {note}") };
                         }
                         if !said.is_empty() {
                             let _ = crate::ci_worker::append_log(&log, format!("{}\n", said.join("\n")).as_bytes());
@@ -1869,6 +1891,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         n.jobs[i].summary = Some(summary);
                         n.jobs[i].steps = steps;
                         n.jobs[i].mf_setup = mf_setup.then_some(true);
+                        n.jobs[i].warnings = warnings;
                         let total = jt.elapsed().as_secs();
                         let (waited_s, ran_s) = split_seconds(total, n.jobs[i].started.as_deref(), box_started.as_deref());
                         n.jobs[i].duration_s = Some(total);
@@ -2410,12 +2433,16 @@ fn verdict(note: &CiNote, allowed: &[String]) -> (&'static str, String) {
     let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
     let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass" && j.status != "pending").map(|j| j.job.as_str()).collect();
     let pending: Vec<&str> = counted.iter().filter(|j| j.status == "pending").map(|j| j.job.as_str()).collect();
+    let warned = counted.iter().filter(|j| j.status == "pass" && !j.warnings.is_empty()).count();
+    let warning_count: usize = counted.iter().filter(|j| j.status == "pass").map(|j| j.warnings.len()).sum();
     let (status, mut summary) = if count("error") > 0 {
         ("error", format!("{} of {} jobs errored", count("error"), counted.len()))
     } else if !failed.is_empty() {
         ("fail", format!("not passed: {}", failed.join(", ")))
     } else if !pending.is_empty() {
         ("pending", format!("waiting for the newer main run that runs {} for it", pending.join(", ")))
+    } else if warning_count > 0 {
+        ("pass", format!("{} job(s) passed with warnings ({}: {} flaky test(s) passed only on retry)", counted.len(), warned, warning_count))
     } else {
         ("pass", format!("{} job(s) passed", counted.len()))
     };
@@ -2461,6 +2488,11 @@ fn settle_pending(forge: &Forge, repo_name: &str, repo: &Path, note: &mut CiNote
             _ => "error",
         }
         .into();
+        if by_note.status == "pass"
+            && let Some(src) = by_note.jobs.iter().find(|x| x.job == j.job)
+        {
+            j.warnings = src.warnings.clone();
+        }
         j.summary = Some(format!("{SUPERSEDED}: {by} ran it, and its run {} ended {}", by_note.run, by_note.status));
     }
     Ok(())
@@ -2690,7 +2722,15 @@ const MESSAGE_MAX: usize = 8 << 10;
 /// The annotations a job left in `$MF_OUT/annotations.jsonl`, checked, and what was wrong with
 /// the rest (for its log). One JSON object per line: `level` (error, warning or notice),
 /// `message` (Markdown), and optionally `gate`, `file`, `line` and `title` (plain text).
+#[cfg(test)]
 pub fn job_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>) {
+    let (kept, _, wrong) = job_annotations_with_warnings(log_path);
+    (kept, wrong)
+}
+
+/// As `job_annotations`, also returning the tests that passed only on a retry (mf-wqy.1): they
+/// are warnings on a passing job, not failure annotations.
+pub fn job_annotations_with_warnings(log_path: &Path) -> (Vec<serde_json::Value>, Vec<JobWarning>, Vec<String>) {
     let mut kept = vec![];
     let mut wrong = vec![];
     if let Ok(text) = std::fs::read_to_string(out_dir(log_path).join("annotations.jsonl")) {
@@ -2706,8 +2746,9 @@ pub fn job_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>)
             }
         }
     }
-    // A job's JUnit report becomes annotations itself (mf-i1t), so no per-repo script has to.
-    let (junit, mut junit_wrong) = junit_annotations(log_path);
+    // A job's JUnit report becomes annotations itself (mf-i1t), so no per-repo script has to;
+    // its tests passed only on retry become warnings (mf-wqy.1).
+    let (junit, warnings, mut junit_wrong) = junit_annotations_and_warnings(log_path);
     wrong.append(&mut junit_wrong);
     for a in junit {
         if kept.len() == ANNOTATIONS_MAX {
@@ -2716,14 +2757,21 @@ pub fn job_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>)
         }
         kept.push(a);
     }
-    (kept, wrong)
+    (kept, warnings, wrong)
 }
 
 /// A job's JUnit report(s), as failure annotations (mf-i1t): each failed test says its name, the
 /// file and line the report has, and the first lines of why. Reads `$MF_OUT/junit.xml` and any
 /// `junit.xml` under `$MF_OUT` (nextest, cargo2junit, any JUnit writer), and names what it can't.
+#[cfg(test)]
 fn junit_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>) {
+    let (kept, _, wrong) = junit_annotations_and_warnings(log_path);
+    (kept, wrong)
+}
+
+fn junit_annotations_and_warnings(log_path: &Path) -> (Vec<serde_json::Value>, Vec<JobWarning>, Vec<String>) {
     let mut kept = vec![];
+    let mut warnings = vec![];
     let mut wrong = vec![];
     let mut files = vec![];
     junit_files(&out_dir(log_path), 0, &mut files);
@@ -2736,11 +2784,14 @@ fn junit_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>) {
             }
         };
         match junit_report(&text) {
-            Ok(mut a) => kept.append(&mut a),
+            Ok((mut a, mut w)) => {
+                kept.append(&mut a);
+                warnings.append(&mut w);
+            }
             Err(e) => wrong.push(format!("{}: {e}", path.display())),
         }
     }
-    (kept, wrong)
+    (kept, warnings, wrong)
 }
 
 fn junit_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -2758,10 +2809,12 @@ fn junit_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// One JUnit document's failed testcases as annotations. A tiny XML reader: testcase/failure tags,
-/// attributes, and the text between them (reports are machine-written, not arbitrary HTML).
-fn junit_report(text: &str) -> std::result::Result<Vec<serde_json::Value>, String> {
+/// One JUnit document's failed testcases as annotations and its passed-on-retry testcases as
+/// warnings (mf-wqy.1). A tiny XML reader: testcase/failure/flakyFailure tags, attributes, and
+/// the text between them (reports are machine-written, not arbitrary HTML).
+fn junit_report(text: &str) -> std::result::Result<(Vec<serde_json::Value>, Vec<JobWarning>), String> {
     let mut out = vec![];
+    let mut warnings = vec![];
     let mut at = 0;
     while let Some(open) = text[at..].find("<testcase") {
         let start = at + open;
@@ -2811,11 +2864,28 @@ fn junit_report(text: &str) -> std::result::Result<Vec<serde_json::Value>, Strin
                 if let Some(f) = file { a["file"] = serde_json::json!(f); }
                 if let Some(l) = line { a["line"] = serde_json::json!(l); }
                 out.push(a);
+            } else {
+                // Nextest writes a <flakyFailure> for each failed attempt of a test that later
+                // passed; a testcase with that and no failure/error is a warning, not a failure.
+                let retries = body.matches("<flakyFailure").count();
+                if retries > 0 {
+                    let cleaned = xml_text(body);
+                    let test = attrs.get("name").cloned().unwrap_or_else(|| "a test".into());
+                    let mut file = attrs.get("file").cloned().filter(|f| !f.starts_with('/') && !f.split('/').any(|p| p == ".."));
+                    let mut line = attrs.get("line").and_then(|l| l.parse::<u64>().ok()).filter(|n| *n >= 1);
+                    if (file.is_none() || line.is_none())
+                        && let Some((f, l)) = file_line(&cleaned)
+                    {
+                        file.get_or_insert(f);
+                        line.get_or_insert(l);
+                    }
+                    warnings.push(JobWarning { kind: "flaky".into(), test, file, line, retries: retries as u64, count: None });
+                }
             }
         }
         at = close + "</testcase>".len();
     }
-    Ok(out)
+    Ok((out, warnings))
 }
 
 fn xml_attrs(tag: &str) -> std::collections::HashMap<String, String> {
@@ -2867,7 +2937,7 @@ fn xml_text(s: &str) -> String {
 /// `file.rs:42` in a failure's text, when the report has no file attributes.
 fn file_line(text: &str) -> Option<(String, u64)> {
     for word in text.split(|c: char| c.is_whitespace() || "()[]{}\"',;`".contains(c)) {
-        for (i, _) in word.match_indices(':').rev() {
+        for (i, _) in word.match_indices(':') {
             let f = &word[..i];
             let digits: String = word[i + 1..].chars().take_while(char::is_ascii_digit).collect();
             let Ok(n) = digits.parse::<u64>() else { continue };
@@ -4166,6 +4236,34 @@ mod tests {
         store_annotations(&repo, &sha, "ci/lint", 2, &[]).unwrap();
         let note: serde_json::Value = serde_json::from_str(&git::note_show(&repo, ANNOTATION_NOTES, &sha).unwrap().unwrap()).unwrap();
         assert_eq!(note.as_object().unwrap().keys().collect::<Vec<_>>(), ["ci/test"]);
+    }
+
+    #[test]
+    fn a_nextest_flaky_testcase_becomes_a_warning_not_a_failure_annotation() {
+        // mf-wqy.1: nextest's <flakyFailure> on a testcase that finally passed is a warning,
+        // with the test, its file:line and failed attempts; it is not a failure annotation.
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("1-ci.test.log");
+        std::fs::create_dir_all(out_dir(&log)).unwrap();
+        std::fs::write(out_dir(&log).join("junit.xml"), r#"<?xml version="1.0"?>
+<testsuite name="pkg"><testcase name="tests::flaky" classname="pkg" timestamp="2026-12-17T09:05:06Z" time="0.03">
+<flakyFailure message="panicked" type="test failure with exit code 101">thread &apos;tests::flaky&apos; panicked at src/lib.rs:8:9:
+first attempt fails</flakyFailure></testcase>
+<testcase name="tests::passes" classname="pkg" time="0.01"/></testsuite>"#).unwrap();
+        let (ann, warnings, wrong) = job_annotations_with_warnings(&log);
+        assert!(ann.is_empty(), "a passed-on-retry test is not a failure annotation: {ann:?}");
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let w = &warnings[0];
+        assert_eq!((w.kind.as_str(), w.test.as_str(), w.retries, w.count), ("flaky", "tests::flaky", 1, None));
+        assert_eq!((w.file.as_deref(), w.line), (Some("src/lib.rs"), Some(8)), "file:line, not the column: {w:?}");
+        // A testcase with a failure and a flaky attempt is still a failure, not a warning.
+        let log2 = t.path().join("2-ci.test.log");
+        std::fs::create_dir_all(out_dir(&log2)).unwrap();
+        std::fs::write(out_dir(&log2).join("junit.xml"), r#"<testsuite><testcase name="tests::still_fails"><flakyFailure>x</flakyFailure><failure message="no">failed</failure></testcase></testsuite>"#).unwrap();
+        let (ann, warnings, _) = job_annotations_with_warnings(&log2);
+        assert_eq!(ann.len(), 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -6187,6 +6285,36 @@ right: 2</failure></testcase>
         let err = setup_retrying(&log, || Err::<(), _>(anyhow::anyhow!("copying the fetched archive into the box: input/output error"))).unwrap_err();
         assert!(ci_spawn::is_setup_failure(&err), "a second failure is still mf's: {err:#}");
         assert!(format!("{err:#}").starts_with("copying the fetched archive into the box"), "{err:#}");
+    }
+
+    #[test]
+    fn a_job_passing_only_after_a_retry_is_pass_with_warnings_and_counts_over_time() {
+        // mf-wqy.1: a nextest flaky test keeps the job/run pass so gates and queues go on, says
+        // "pass with warnings" on the job and run, and is counted per test across runs.
+        drop(crate::ci_spawn::test_permit());
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let workflow = |tag: &str| {
+            format!(
+                "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite><testcase name=\"tests::flaky\" classname=\"pkg\"><flakyFailure message=\"panicked\">thread &apos;tests::flaky&apos; panicked at src/lib.rs:8:9: first attempt fails</flakyFailure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n"
+            )
+        };
+        let note = run_ci_job(&f, "agent/mf-wqy-flaky-a", "", &workflow("one"));
+        assert_eq!(note.status, "pass", "warnings do not fail the run: {note:?}");
+        let j = &note.jobs[0];
+        assert_eq!(j.status, "pass");
+        assert_eq!(j.warnings.len(), 1, "{j:?}");
+        let w = &j.warnings[0];
+        assert_eq!((w.kind.as_str(), w.test.as_str(), w.file.as_deref(), w.line, w.retries, w.count), ("flaky", "tests::flaky", Some("src/lib.rs"), Some(8), 1, Some(1)));
+        assert!(j.summary.as_deref().unwrap_or("").contains("pass with warnings"), "{j:?}");
+        assert!(note.summary.as_deref().unwrap_or("").contains("passed with warnings"), "{note:?}");
+        // A second run on another commit with the same test counts it again for the repo.
+        let note2 = run_ci_job(&f, "agent/mf-wqy-flaky-b", "", &workflow("two"));
+        let w2 = &note2.jobs[0].warnings[0];
+        assert_eq!(w2.count, Some(2), "{note2:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let n: i64 = c.query_row("SELECT count FROM flaky_tests WHERE repo = 'r' AND test = 'tests::flaky'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
     }
 
     /// The fixture's mf.toml with CI that runs on this host, plus [lfs] when `lfs` is given.

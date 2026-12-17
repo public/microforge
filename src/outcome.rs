@@ -360,10 +360,17 @@ fn run_json(n: &CiNote) -> Value {
         .filter(|j| !matches!(j.status.as_str(), "pass" | "skipped"))
         .map(|j| json!({ "job": j.job, "status": j.status, "summary": j.summary, "run": j.run, "waited_s": j.waited_s, "ran_s": j.ran_s, "duration_s": j.duration_s }))
         .collect();
+    let warnings: Vec<Value> = n
+        .jobs
+        .iter()
+        .filter(|j| j.status == "pass")
+        .flat_map(|j| j.warnings.iter().map(move |w| json!({ "job": j.job, "kind": w.kind, "test": w.test, "file": w.file, "line": w.line, "retries": w.retries, "count": w.count })))
+        .collect();
     json!({
         "run": n.run, "status": n.status, "started": n.started, "duration_s": n.duration_s,
         "waited_s": n.waited_s, "ran_s": n.ran_s,
         "summary": n.summary, "log": n.log, "failed_jobs": failed,
+        "warning_count": n.warning_count(), "warnings": warnings,
     })
 }
 
@@ -544,7 +551,8 @@ mod tests {
         let n: CiNote = serde_json::from_value(json!({
             "status": "pass", "run": 9, "sha": sha, "ref": b, "started": "2026-12-09T19:00:00Z",
             "duration_s": 645, "waited_s": 574, "ran_s": 71, "log": "mf ci log 9",
-            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "duration_s": 645, "waited_s": 574, "ran_s": 71 }],
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "duration_s": 645, "waited_s": 574, "ran_s": 71,
+                "warnings": [{ "kind": "flaky", "test": "tests::flaky", "file": "src/lib.rs", "line": 8, "retries": 1, "count": 2 }] }],
         }))
         .unwrap();
         f.forge.write_ci_note(&f.bare, &n).unwrap();
@@ -552,6 +560,8 @@ mod tests {
         let r = &branch(&o, b)["heads"][0]["runs"][0];
         assert_eq!((r["waited_s"].as_u64(), r["ran_s"].as_u64()), (Some(574), Some(71)), "{o}");
         assert_eq!(r["failed_jobs"].as_array().unwrap().len(), 0);
+        assert_eq!(r["warning_count"].as_u64(), Some(1), "warnings don't make a failed job: {r}");
+        assert_eq!((r["warnings"][0]["test"].as_str(), r["warnings"][0]["count"].as_u64()), (Some("tests::flaky"), Some(2)), "{r}");
     }
 
     #[test]

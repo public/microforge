@@ -193,6 +193,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "first_at", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS main_failure (repo TEXT NOT NULL, key TEXT NOT NULL, issue TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, key))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS issue_ci (repo TEXT NOT NULL, git_ref TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
+    // Flaky tests counted over time (mf-wqy.1): one row per test per repo, how many runs it
+    // passed only on retry, its total retries, and where/when it was last seen.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS flaky_tests (repo TEXT NOT NULL, test TEXT NOT NULL, file TEXT, line INTEGER, count INTEGER NOT NULL, retries INTEGER NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, last_run INTEGER NOT NULL, last_job TEXT NOT NULL, PRIMARY KEY (repo, test))")).with_context(|| format!("setting up {}", path.display()))?;
     // Branch events for `mf watch` (mf-83s): stored in id order so a watcher that dropped
     // resumes from its Last-Event-ID and gets what it missed in between.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS watch_events (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL)")).with_context(|| format!("setting up {}", path.display()))?;
@@ -627,6 +630,24 @@ mod tests {
     }
 
     #[test]
+    fn flaky_tests_are_counted_per_test_over_time() {
+        // mf-wqy.1: a test that passes only on retry is counted per repo and test, keeping its
+        // last file/line and total retries across runs and reopens.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        assert_eq!(flaky_test_record(&c, "r", "tests::flaky", None, None, 1, 10, "ci/test", 100).unwrap(), 1);
+        assert_eq!(flaky_test_record(&c, "r", "tests::flaky", Some("src/lib.rs"), Some(8), 2, 11, "ci/test", 200).unwrap(), 2);
+        assert_eq!(flaky_test_record(&c, "r", "tests::other", None, None, 1, 11, "ci/test", 200).unwrap(), 1);
+        assert_eq!(flaky_test_record(&c, "other", "tests::flaky", None, None, 1, 1, "ci/test", 300).unwrap(), 1, "per repo");
+        drop(c);
+        let c = open(d.path()).unwrap();
+        let (count, retries, file, line): (i64, i64, Option<String>, Option<i64>) = c
+            .query_row("SELECT count, retries, file, line FROM flaky_tests WHERE repo = 'r' AND test = 'tests::flaky'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap();
+        assert_eq!((count, retries, file.as_deref(), line), (2, 3, Some("src/lib.rs"), Some(8)));
+    }
+
+    #[test]
     fn workers_beat_and_are_forgotten() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path()).unwrap();
@@ -905,6 +926,28 @@ pub fn spool_since(c: &Connection) -> Result<std::collections::HashMap<(String, 
     let mut st = c.prepare("SELECT repo, sha, MIN(added) FROM spool GROUP BY repo, sha")?;
     let v = st.query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
+}
+
+/// Record one test that passed only on retry in a run, returning its count in this repo over
+/// time (mf-wqy.1).
+#[allow(clippy::too_many_arguments)]
+pub fn flaky_test_record(c: &Connection, repo: &str, test: &str, file: Option<&str>, line: Option<u64>, retries: u64, run: u64, job: &str, at: i64) -> Result<u64> {
+    let n: i64 = c.query_row(
+        "INSERT INTO flaky_tests (repo, test, file, line, count, retries, first_at, last_at, last_run, last_job)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?6, ?7, ?8)
+         ON CONFLICT(repo, test) DO UPDATE SET
+           file = COALESCE(excluded.file, flaky_tests.file),
+           line = COALESCE(excluded.line, flaky_tests.line),
+           count = flaky_tests.count + 1,
+           retries = flaky_tests.retries + excluded.retries,
+           last_at = excluded.last_at,
+           last_run = excluded.last_run,
+           last_job = excluded.last_job
+         RETURNING count",
+        rusqlite::params![repo, test, file, line.map(|l| l as i64), retries as i64, at, run as i64, job],
+        |r| r.get(0),
+    )?;
+    Ok(n as u64)
 }
 
 /// A passed run's waiting and running times, seconds, for estimates (never as one total, Alex

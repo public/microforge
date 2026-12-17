@@ -43,6 +43,7 @@ a { color: var(--ma-fg); text-underline-offset: .2em; }
 .s { display: inline-flex; align-items: baseline; gap: .4em; font: var(--ma-weight-strong) var(--ma-size-micro) / 1 var(--ma-sans); white-space: nowrap; color: var(--ma-fg-2); }
 .s::before { content: ""; flex: none; align-self: center; width: .62em; height: .62em; box-sizing: border-box; border: 1.5px solid currentColor; border-radius: 50%; }
 .s.pass { color: var(--ma-b-text); } .s.pass::before { background: currentColor; }
+.s.warn { color: var(--ma-a-text); } .s.warn::before { border: 0; border-radius: 0; background: currentColor; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
 .s.fail, .s.error { color: var(--ma-a-text); } .s.fail::before, .s.error::before { border: 0; border-radius: 0; background: currentColor; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
 .s.running { color: var(--ma-live-text); } .s.running::before { border-width: .14em; border-right-color: transparent; animation: mf-spin var(--ma-spin) linear infinite; }
 .s.batch::before { border-style: dashed; }

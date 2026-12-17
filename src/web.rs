@@ -54,7 +54,8 @@ const nav = document.getElementById('nav'), body = document.getElementById('body
 const here = link('/ui/ci', 'CI'); here.setAttribute('aria-current', 'page');
 nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/packages', 'Packages'), here);
 if (repo) nav.append(link('/ui/ci/' + encodeURIComponent(repo), repo));
-function status(s) {{ return el('span', s || 'none', 's ' + (s || '')); }}
+const warnCount = c => ((c && c.jobs) || []).reduce((n, j) => n + ((j.warnings || []).length), 0);
+function status(s, warnings) {{ const warn = s === 'pass' && (warnings || 0) > 0; return el('span', warn ? 'pass with warnings' : (s || 'none'), 's ' + (warn ? 'warn' : (s || ''))); }}
 // A job's waiting and running apart, never one total (mf-og6); an old note has only its duration.
 // A running job and the run say what is left from the run's own medians (mf-lhk), as the queue page does.
 const secsSince = iso => Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
@@ -103,7 +104,7 @@ async function branches() {{
   const rows = bs.map(b => ({{
     key: [b.ref, (b.status || '') + ' ' + (b.sha || '')],
     name: link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(b.ref)), short(b.ref)),
-    end: status(b.status),
+    end: status(b.status, b.warning_count),
     sub: [b.summary, b.started ? when(b.started) : ''],
   }}));
   body.replaceChildren(mfSection('Branches', rows));
@@ -180,7 +181,7 @@ async function run() {{
     get('/api/repos/' + encodeURIComponent(repo) + '/ci/annotations?ref=' + encodeURIComponent(only || branch))
   ]);
   ci = st.ci; sha = st.sha || '';
-  const parts = [st.sha ? mfId((st.sha || '').slice(0, 12), st.sha) : '', ' ', status(ci && ci.status), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
+  const parts = [st.sha ? mfId((st.sha || '').slice(0, 12), st.sha) : '', ' ', status(ci && ci.status, ci ? warnCount(ci) : 0), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
   if (ci && ci.status === 'running' && ci.started) {{
     const left = leftOf(ci.started, st.typical);
     parts.push(' · ', el('span', 'running ' + took(secsSince(ci.started)) + (left ? ' · ' + left : ''), 'when'));
@@ -190,7 +191,7 @@ async function run() {{
   const jobs = ((ci && ci.jobs) || []).map(j => ({{
     cls: 'mf-job', on: job === j.job, click: () => {{ job = j.job; stopStream(); run(); }},
     key: [j.job, (j.status || '') + ' ' + (j.started || j.box_started || '')],
-    id: j.job, name: j.summary || j.job, end: status(j.status),
+    id: j.job, name: j.summary || j.job, end: status(j.status, (j.warnings || []).length),
     sub: [el('span', jobTiming(j, st.typical), 'when')],
   }}));
   const t = mfSection('Jobs', jobs, {{ count: jobs.length, empty: 'No jobs.' }});
@@ -311,7 +312,7 @@ const link = (href, text) => { const a = el('a', text); a.href = href; return a;
 const enc = s => s.split('/').map(encodeURIComponent).join('/');
 const short = r => r.replace(/^refs\/heads\//, '');
 async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
-const status = s => el('span', s || 'waiting', 's ' + (s || 'waiting'));
+const status = (s, warnings) => { const warn = s === 'pass' && (warnings || 0) > 0; return el('span', warn ? 'pass with warnings' : (s || 'waiting'), 's ' + (warn ? 'warn' : (s || 'waiting'))); };
 // The queue's short states, each with its shape as the page's other states have one (mf-gs3).
 const stateWord = s => s === 'testing' || s === 'running' ? 'testing' : s === 'passed' || s === 'pass' ? 'passed' : s === 'failed' || s === 'fail' || s === 'error' ? 'failed' : s === 'in the batch' || s === 'rebased' ? 'in the batch' : 'waiting';
 const stateClass = s => { const w = stateWord(s); return w === 'testing' ? 'running' : w === 'passed' ? 'pass' : w === 'failed' ? 'fail' : w === 'in the batch' ? 'batch' : 'waiting'; };
@@ -327,9 +328,9 @@ const branchLink = b => {
 };
 // A queue entry's CI is its candidate's run: linked there, and merging once it has passed.
 const ciOf = b => {
-  if (!b.candidate) return status(b.ci);
+  if (!b.candidate) return status(b.ci, b.warning_count);
   const a = link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)) + '?sha=' + b.candidate, '');
-  a.append(b.ci === 'pass' ? el('span', 'merging', 's running') : status(b.ci)); a.title = 'the merge queue\'s run of ' + b.candidate.slice(0, 12); return a;
+  a.append(b.ci === 'pass' && b.warning_count > 0 ? el('span', 'pass with warnings', 's warn') : b.ci === 'pass' ? el('span', 'merging', 's running') : status(b.ci)); a.title = 'the merge queue\'s run of ' + b.candidate.slice(0, 12); return a;
 };
 const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '') + ' ' + (b.threads_open || 0)];
 // Each job of a candidate's run: its own state (a running job whose box hasn't started is queued
@@ -484,7 +485,7 @@ const link = (href, text) => { const a = el('a', text); a.href = href; return a;
 const enc = s => s.split('/').map(encodeURIComponent).join('/');
 const short = r => r.replace(/^refs\/heads\//, '');
 async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
-const status = s => el('span', s || 'waiting', 's ' + (s || 'waiting'));
+const status = (s, warnings) => { const warn = s === 'pass' && (warnings || 0) > 0; return el('span', warn ? 'pass with warnings' : (s || 'waiting'), 's ' + (warn ? 'warn' : (s || 'waiting'))); };
 const issueCell = b => b.issue ? (b.issue_url ? link(b.issue_url, b.issue) : b.issue) : '';
 const branchLink = b => {
   const a = link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)), short(b.ref));
@@ -529,7 +530,7 @@ async function drawBranches() {
   const out = [];
   out.push(mfSection('Waiting for CI', ci.map(b => ({
     key: [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.threads_open || 0)],
-    name: branchLink(b), end: status(b.ci), sub: [issueCell(b), timing(b)],
+    name: branchLink(b), end: status(b.ci, b.warning_count), sub: [issueCell(b), timing(b)],
   }))));
   out.push(mfSection('Review requested', review.map(b => ({
     key: [b.repo + ' ' + b.ref, (b.why || '') + ' ' + (b.threads_open || 0)],
@@ -567,7 +568,7 @@ pub fn needs_page() -> String {
 const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
 const link = (href, text) => { const a = el('a', text); a.href = href; return a; };
 async function get(path) { const r = await fetch(path); if (r.status === 401) { location.href = '/ui/signin?next=' + encodeURIComponent(location.pathname); throw new Error('signed out'); } if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (_) {} throw new Error(m); } return r.json(); }
-const status = s => el('span', s || 'none', 's ' + (s || ''));
+const status = (s, warnings) => { const warn = s === 'pass' && (warnings || 0) > 0; return el('span', warn ? 'pass with warnings' : (s || 'none'), 's ' + (warn ? 'warn' : (s || ''))); };
 async function draw() {
   const needs = await get('/api/needs');
   const approve = needs.approvals.map(a => {
@@ -576,7 +577,7 @@ async function draw() {
   });
   const red = needs.mains.filter(m => m.status === 'fail' || m.status === 'error').map(m => ({
     name: link('/ui/ci/' + encodeURIComponent(m.repo) + '/main', m.repo + ' main'),
-    end: status(m.status),
+    end: status(m.status, m.warning_count),
     sub: [m.summary || '', m.run != null ? 'run ' + m.run : ''],
   }));
   const n = approve.length + red.length;
@@ -949,6 +950,20 @@ mod tests {
         assert!(page.contains("mfHead('Annotations', rows.length)") && page.contains("if (a.file)"), "each annotation says its test and place");
         assert!(page.contains("'#' + encodeURIComponent(a.file) + (a.line ? ':L' + a.line : '')"), "its place deep-links to the review");
         assert!(page.contains("[notes, t]") && page.contains(".filter(x => x)"), "the annotations lead the body, before the jobs");
+    }
+
+    #[test]
+    fn the_pages_show_a_passing_run_with_warnings_as_pass_with_warnings() {
+        // mf-wqy.1: branches, queue and main need the count to label it, never treat it as a fail.
+        for page in [super::ci_page(), super::queue_page(), super::branches_page()] {
+            assert!(page.contains("pass with warnings"), "a page names the warning state");
+            assert!(page.contains("warning_count"), "a page reads warning_count");
+            assert!(page.contains("'s ' + (warn ? 'warn'"), "the warning word keeps a state shape");
+        }
+        let needs = super::needs_page();
+        assert!(needs.contains("status(m.status, m.warning_count)"), "{needs}");
+        let css = super::asset("mf.css").unwrap().0;
+        assert!(String::from_utf8_lossy(css).contains(".s.warn"));
     }
 
     #[test]

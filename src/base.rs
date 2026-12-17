@@ -47,6 +47,13 @@ pub struct CiNote {
     pub worker: Option<String>,
 }
 
+impl CiNote {
+    /// How many test warnings its passed jobs carry (mf-wqy.1).
+    pub fn warning_count(&self) -> usize {
+        self.jobs.iter().filter(|j| j.status == "pass").map(|j| j.warnings.len()).sum()
+    }
+}
+
 /// One job of a commit's CI run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JobResult {
@@ -86,6 +93,27 @@ pub struct JobResult {
     /// "mf:", and the merge queue reads this to test a candidate again rather than drop it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mf_setup: Option<bool>,
+    /// Flaky tests that passed only on a retry (mf-wqy.1): the job still passes, and these warn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<JobWarning>,
+}
+
+/// A warning on a passed job (mf-wqy.1): a test that passed only after a retry, with how many
+/// times it has done that in this repo over time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct JobWarning {
+    /// "flaky" for a test passed only on retry.
+    pub kind: String,
+    pub test: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    /// Failed attempts before it passed in this run.
+    pub retries: u64,
+    /// How many CI runs this test has passed only on retry in this repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
 }
 
 /// One step of a job: its name, pass | fail | skipped, and how long it took.

@@ -1091,6 +1091,7 @@ impl Forge {
                 "repo": name,
                 "sha": sha,
                 "status": ci.as_ref().map(|n| n.status.clone()),
+                "warning_count": ci.as_ref().map(|n| n.warning_count()).unwrap_or(0),
                 "summary": ci.as_ref().and_then(|n| n.summary.clone()),
                 "run": ci.as_ref().map(|n| n.run),
             }));
@@ -1390,6 +1391,7 @@ impl Forge {
             let issue_url = issue.as_deref().and_then(|i| conf.issue_link(i));
             let cand = e.sha.clone().filter(|_| e.state == "rebased");
             let ci = e.sha.as_ref().and_then(|s| notes_map.get(s)).map(|n| n.status.clone());
+            let warning_count = e.sha.as_ref().and_then(|s| notes_map.get(s)).map(|n| n.warning_count()).unwrap_or(0);
             places.push(json!({
                 "repo": name,
                 "ref": full,
@@ -1399,6 +1401,7 @@ impl Forge {
                 "sha": e.sha,
                 "candidate": cand,
                 "ci": ci,
+                "warning_count": warning_count,
                 "merge_queue": { "place": place, "state": e.state, "why": e.why },
                 "issue": issue,
                 "issue_url": issue_url,
@@ -1720,6 +1723,7 @@ impl Forge {
                     "ci_waited_s": run_note.as_ref().and_then(|n| n.waited_s),
                     "ci_ran_s": run_note.as_ref().and_then(|n| n.ran_s),
                     "ci_duration_s": run_note.as_ref().and_then(|n| n.duration_s),
+                    "warning_count": run_note.as_ref().map(|n| n.warning_count()).unwrap_or(0),
                     // Why the queue dropped it, while it's where it was then (mf-ab8).
                     "dropped": drops.iter().find(|(r, f, _, at)| r == &name && f == &full && at == &sha && queued.is_none()).map(|(_, _, why, _)| why.clone()),
                     "ahead": ahead,
@@ -1834,6 +1838,7 @@ impl Forge {
                     "ref": r,
                     "sha": sha,
                     "status": if first { Some("queued".to_string()) } else { ci.as_ref().map(|n| n.status.clone()) },
+                    "warning_count": ci.as_ref().map(|n| n.warning_count()).unwrap_or(0),
                     "summary": if first { Some("waiting for a free CI worker".to_string()) } else { ci.as_ref().and_then(|n| n.summary.clone()) },
                     "run": ci.as_ref().map(|n| n.run),
                     "started": ci.as_ref().map(|n| n.started.clone()),
@@ -2734,6 +2739,35 @@ mod tests {
         let bs = f.forge.ci_branches("r").unwrap();
         let b = bs.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/t").unwrap_or_else(|| panic!("no branch in {bs}"));
         assert_eq!((b["waited_s"].as_u64(), b["ran_s"].as_u64()), (Some(574), Some(71)), "{b}");
+    }
+
+    #[test]
+    fn pass_with_warnings_shows_on_branch_queue_and_main() {
+        // mf-wqy.1: the API keeps status "pass" for gates, and carries warning_count on the
+        // branch list, queue row and main so the pages show "pass with warnings".
+        let f = crate::testfx::fx();
+        let bsha = f.commit("agent/warn", Some("main"), "w");
+        let note = |sha: &str, git_ref: &str, run: u64| -> CiNote {
+            serde_json::from_value(json!({
+                "status": "pass", "run": run, "sha": sha, "ref": git_ref, "started": "2026-12-17T10:00:00Z",
+                "summary": "1 job(s) passed with warnings (1: 1 flaky test(s) passed only on retry)", "log": format!("mf ci log {run}"),
+                "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "summary": "pass with warnings: 1 flaky test(s) passed only on retry (tests::flaky)",
+                    "warnings": [{ "kind": "flaky", "test": "tests::flaky", "file": "src/lib.rs", "line": 8, "retries": 1, "count": 1 }] }],
+            }))
+            .unwrap()
+        };
+        f.forge.write_ci_note(&f.bare, &note(&bsha, "refs/heads/agent/warn", 1)).unwrap();
+        let bs = f.forge.ci_branches("r").unwrap();
+        let row = bs.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/warn").unwrap_or_else(|| panic!("no branch: {bs}"));
+        assert_eq!((row["status"].as_str(), row["warning_count"].as_u64()), (Some("pass"), Some(1)), "{row}");
+        let q = f.forge.queue(Some("r")).unwrap();
+        let row = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/warn").unwrap_or_else(|| panic!("no queue row: {q}"));
+        assert_eq!((row["ci"].as_str(), row["warning_count"].as_u64(), row["waiting_on"].as_str()), (Some("pass"), Some(1), Some("merge")), "{row}");
+        let msha = f.commit("main", Some("main"), "m");
+        f.forge.write_ci_note(&f.bare, &note(&msha, "refs/heads/main", 2)).unwrap();
+        let needs = f.forge.needs(&f.owner).unwrap();
+        let main = needs["mains"].as_array().unwrap().iter().find(|m| m["repo"] == "r").unwrap();
+        assert_eq!((main["status"].as_str(), main["warning_count"].as_u64()), (Some("pass"), Some(1)), "{main}");
     }
 
     #[test]
