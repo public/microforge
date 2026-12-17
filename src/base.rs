@@ -230,6 +230,33 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// Where a repo's "its queue answer is out of date" flag lives. A file, not only a static: a push
+/// arrives in the `mf hook post-receive` process, whose memory this server's does not share.
+pub(crate) fn queue_dirty_marker(root: &std::path::Path, repo: &str) -> PathBuf {
+    root.join("queue-dirty").join(repo)
+}
+
+/// The whole-board cache's own dirty mark, beside the merge queue view's (mf-cv9): a write marks
+/// both, and each build takes only its own, so one cache consuming a mark never hides a write from
+/// the other.
+pub(crate) fn queue_board_dirty_marker(root: &std::path::Path, repo: &str) -> PathBuf {
+    root.join("queue-dirty").join(format!("{repo}.board"))
+}
+
+/// Says a repo's cached queue answers are out of date (mf-g5o). Cheap enough for every write path.
+pub fn mark_queue_dirty(root: &std::path::Path, repo: &str) {
+    for p in [queue_dirty_marker(root, repo), queue_board_dirty_marker(root, repo)] {
+        if let Some(dir) = p.parent()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            eprintln!("mf queue: marking {repo} dirty: creating {}: {e}", dir.display());
+        }
+        if let Err(e) = std::fs::write(&p, b"") {
+            eprintln!("mf queue: marking {repo} dirty: writing {}: {e}", p.display());
+        }
+    }
+}
+
 /// A repo by name under a data root, as every module that works on one checks it.
 pub fn repo(root: &Root, name: &str) -> Result<PathBuf> {
     let p = root.repo_path(name).map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -246,11 +273,13 @@ mod tests {
     #[test]
     fn shared_modules_do_not_depend_on_forge() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for file in ["audit.rs", "policy.rs", "repoconf.rs", "diff.rs", "client.rs", "client/queue.rs", "client/reviews.rs", "ci_spawn.rs", "passkeys.rs", "issues.rs", "wake.rs", "orphans.rs"] {
+        for file in ["audit.rs", "policy.rs", "repoconf.rs", "diff.rs", "client.rs", "client/queue.rs", "client/reviews.rs", "ci_spawn.rs", "passkeys.rs", "issues.rs", "wake.rs", "orphans.rs", "change_requests.rs", "review.rs", "outcome.rs", "packages.rs", "lfs.rs", "hooks.rs", "ci_worker.rs"] {
             let src = std::fs::read_to_string(root.join(file)).unwrap();
             let live = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(&src);
             let needle = concat!("crate::", "forge");
             assert!(!live.contains(needle), "{file} (non-test code) still reaches into forge");
         }
+        let forge = std::fs::read_to_string(root.join("forge.rs")).unwrap();
+        assert!(!forge.contains(concat!("crate::", "testfx")), "forge.rs reaches into the test fixture (mf-b38.5)");
     }
 }

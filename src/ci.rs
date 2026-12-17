@@ -507,7 +507,7 @@ impl Settings {
 /// ended before writing a verdict. Two workers still never run one commit at once: until the
 /// verdict is written its row stays claimed.
 pub(crate) fn spool_finished(forge: &Forge, id: i64) {
-    if let Err(e) = crate::ci_worker::InProcess::new(forge).finish_claim(id) {
+    if let Err(e) = crate::forge::InProcess::new(forge).finish_claim(id) {
         eprintln!("mf ci: removing finished job {id} from the spool: {e:#}");
     }
 }
@@ -727,7 +727,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     let branch = job.git_ref.trim_start_matches("refs/heads/");
     let logs = forge.root.logs_dir().join(&job.repo);
     std::fs::create_dir_all(&logs)?;
-    let write = |n: &CiNote| crate::ci_worker::InProcess::new(forge).post_result(&job.repo, n);
+    let write = |n: &CiNote| crate::forge::InProcess::new(forge).post_result(&job.repo, n);
     // The commit's note before this run's (read once, before this run writes its own over it):
     // what passed is kept and each job's attempt counts on from it. None when resuming.
     let mut before: Option<(Option<CiNote>, Vec<JobResult>)> = None;
@@ -1905,7 +1905,7 @@ pub(crate) fn concluded(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNo
         let (status, summary) = verdict(&dep, &continue_on_error_jobs(repo, &r.sha, &dep.git_ref));
         dep.status = status.into();
         dep.summary = Some(summary);
-        if let Err(e) = crate::ci_worker::InProcess::new(forge).post_result(repo_name, &dep) {
+        if let Err(e) = crate::forge::InProcess::new(forge).post_result(repo_name, &dep) {
             eprintln!("mf ci: {repo_name}@{}: {e:?}", &r.sha[..12]);
             continue;
         }
@@ -1975,7 +1975,7 @@ pub fn fire_schedules(forge: &Forge, t: chrono::DateTime<chrono::Utc>) -> Result
         }
         eprintln!("mf ci: {name}@{}: scheduled {} for {minute}", &main[..12], fired.join(", "));
         let job = Job { repo: name, git_ref: MAIN.into(), sha: main, pushed_by: "schedule".into(), on_behalf_of: None, scheduled: fired };
-        crate::ci_worker::enqueue(forge, &job)?;
+        crate::forge::enqueue(forge, &job)?;
         queued += 1;
     }
     Ok(queued)
@@ -2507,7 +2507,7 @@ fi
 /// them or drops them. An unsigned publish that another planned job needs publishes at once, as
 /// before, so that job can fetch it (mf's own deploy installs mf-main from the run that builds it).
 fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publish, dir: &Path, log_path: &Path) -> Result<()> {
-    let worker = crate::ci_worker::InProcess::new(ctx.forge);
+    let worker = crate::forge::InProcess::new(ctx.forge);
     let req = crate::ci_worker::PublishRequest { repo: ctx.repo_name, repo_path: ctx.repo, run: ctx.run, attempt: ctx.attempt, sha: ctx.sha, git_ref: ctx.git_ref, job_id: &job.id, publish: p, dir, log_path };
     if !ctx.hold_publish && p.sign.is_empty() {
         return worker.publish_files(&req);
@@ -2542,7 +2542,7 @@ fn held_dir(forge: &Forge, repo_name: &str, sha: &str) -> PathBuf {
 fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
     let dir = held_dir(forge, repo_name, &note.sha);
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
-    let worker = crate::ci_worker::InProcess::new(forge);
+    let worker = crate::forge::InProcess::new(forge);
     if note.status == "pass" {
         for e in entries.flatten() {
             let held = e.path();
@@ -3253,7 +3253,7 @@ fn forge_error_text(e: crate::base::Error) -> String {
 /// This runs after the checkout and before the job's box or process starts, so every sandbox sees
 /// the real files as ordinary checkout contents and neither it nor mf needs git-lfs.
 fn materialize_lfs(ctx: &JobCtx, job: &PlannedJob, work: &Path) -> Result<()> {
-    let lfs = crate::lfs::Lfs::for_forge(ctx.forge).map_err(|e| anyhow::anyhow!("reading [lfs]: {e:?}"))?;
+    let lfs = crate::lfs::Lfs::for_root(&ctx.forge.root).map_err(|e| anyhow::anyhow!("reading [lfs]: {e:?}"))?;
     let Some(lfs) = lfs else {
         bail!("job {}: lfs: true, but LFS isn't enabled on this server (mf.toml has no [lfs])", job.id);
     };
@@ -3648,7 +3648,8 @@ mod tests {
     #[test]
     fn publish_files_puts_a_jobs_files_through_the_package_store() {
         // mf-chb.6: CI's publish path writes the package through the store seam too.
-        use crate::ci_worker::{InProcess, PublishRequest, Worker};
+        use crate::forge::InProcess;
+        use crate::ci_worker::{PublishRequest, Worker};
         use crate::config::Principal;
         use crate::package_store::CountingStore;
         let d = tempfile::tempdir().unwrap();
@@ -5920,7 +5921,7 @@ right: 2</failure></testcase>
     fn upload_lfs(f: &crate::testfx::Fx, body: &[u8]) -> String {
         use sha2::Digest;
         let oid = hex::encode(sha2::Sha256::digest(body));
-        let lfs = crate::lfs::Lfs::for_forge(&f.forge).unwrap().unwrap();
+        let lfs = crate::lfs::Lfs::for_root(&f.forge.root).unwrap().unwrap();
         lfs.upload("r", &oid, body.len() as u64, &mut std::io::Cursor::new(body)).unwrap();
         oid
     }

@@ -4,7 +4,7 @@
 //! GitHub adapter comments on a PR it drops). mf's branches and open reviews are the first adapter.
 
 use crate::adapters::Capabilities;
-use crate::forge::Forge;
+use crate::config::Root;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -35,14 +35,14 @@ pub trait ChangeRequests {
 
 /// mf's own adapter: a branch and its open review ref (if it has one).
 pub struct MfChangeRequests<'a> {
-    forge: &'a Forge,
+    root: &'a Root,
     repo_name: String,
     repo: PathBuf,
 }
 
 impl<'a> MfChangeRequests<'a> {
-    pub fn new(forge: &'a Forge, repo_name: &str, repo: &Path) -> Self {
-        Self { forge, repo_name: repo_name.to_string(), repo: repo.to_path_buf() }
+    pub fn new(root: &'a Root, repo_name: &str, repo: &Path) -> Self {
+        Self { root, repo_name: repo_name.to_string(), repo: repo.to_path_buf() }
     }
 }
 
@@ -77,10 +77,10 @@ impl ChangeRequests for MfChangeRequests<'_> {
             Ok(body) if body.is_object() => {
                 // The agent that queued it and its owner, not the token's user (mf-wbi.1).
                 let queued_by = c.queued_by.as_deref().unwrap_or(&c.actor);
-                crate::wake::queue_notice(&self.forge.root, "queue_dropped", &self.repo_name, &c.git_ref, &c.sha, queued_by, body);
+                crate::wake::queue_notice(self.root, "queue_dropped", &self.repo_name, &c.git_ref, &c.sha, queued_by, body);
             }
             _ => {
-                crate::wake::event(&self.forge.root, "change_request_note", &self.repo_name, &c.git_ref, &c.sha, serde_json::json!({ "message": msg }));
+                crate::wake::event(self.root, "change_request_note", &self.repo_name, &c.git_ref, &c.sha, serde_json::json!({ "message": msg }));
             }
         }
         Ok(())
@@ -128,29 +128,4 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn memory_changes_lists_says_and_records_landing() {
-        let c = testing::MemoryChanges::new();
-        let change = Change { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: "abc".into(), actor: "alex".into(), queued_by: Some("queuer".into()) };
-        c.open.borrow_mut().push(change.clone());
-        assert_eq!(c.open().unwrap(), vec![change.clone()]);
-        c.say(&change, "why").unwrap();
-        c.landed(&change, "def").unwrap();
-        assert_eq!(c.said.borrow().as_slice(), &[("refs/heads/agent/x".to_string(), "why".to_string())]);
-        assert_eq!(c.landed.borrow().as_slice(), &[("refs/heads/agent/x".to_string(), "def".to_string(), "alex".to_string())]);
-    }
-
-    #[test]
-    fn the_mf_adapter_reads_open_change_requests_from_open_review_refs() {
-        let f = crate::testfx::fx();
-        f.commit("agent/x", Some("main"), "x");
-        f.forge.request_review(&f.owner, "r", "agent/x", None, None).unwrap();
-        let changes = MfChangeRequests::new(&f.forge, "r", &f.bare);
-        let open = changes.open().unwrap();
-        assert_eq!(open.len(), 1, "{open:?}");
-        assert_eq!((open[0].repo.as_str(), open[0].git_ref.as_str()), ("r", "refs/heads/agent/x"));
-    }
-}
+mod tests;

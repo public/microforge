@@ -211,7 +211,7 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
     tx.commit()?;
     if !changed.is_empty() {
         for name in changed.iter().map(|e| e.repo.as_str()).collect::<std::collections::HashSet<_>>() {
-            crate::forge::mark_queue_dirty(&forge.root.dir, name);
+            crate::base::mark_queue_dirty(&forge.root.dir, name);
         }
     }
     Ok(())
@@ -325,7 +325,7 @@ fn add_inner(forge: &Forge, repo: &str, branches: &[String], force: bool, by: &s
     }
     tx.commit()?;
     if !added.is_empty() || !pending.is_empty() {
-        crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+        crate::base::mark_queue_dirty(&forge.root.dir, repo);
     }
     Ok((added, pending))
 }
@@ -380,7 +380,7 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
         return Ok(None);
     }
     let Some(w) = take_when_green(forge, repo, git_ref, sha)? else { return Ok(None) };
-    crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+    crate::base::mark_queue_dirty(&forge.root.dir, repo);
     match status {
         "pass" => {
             let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -392,7 +392,7 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
             }
             match add_inner(forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false) {
                 Ok((mut added, _)) => {
-                    crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+                    crate::base::mark_queue_dirty(&forge.root.dir, repo);
                     Ok(added.pop())
                 }
                 Err(e) => {
@@ -419,14 +419,14 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
         let Some(head) = heads.get(&w.git_ref) else {
             if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
                 crate::wake::when_green_lapsed(&forge.root, &w, "its branch is gone; the request lapses");
-                crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+                crate::base::mark_queue_dirty(&forge.root.dir, repo);
             }
             continue;
         };
         if head != &w.sha {
             if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
                 crate::wake::when_green_lapsed(&forge.root, &w, &format!("its head moved to {}; ask again on the new head", &head[..12.min(head.len())]));
-                crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+                crate::base::mark_queue_dirty(&forge.root.dir, repo);
             }
             continue;
         }
@@ -558,7 +558,7 @@ pub fn first(forge: &Forge, p: &Principal, repo: &str, refs: &[String]) -> Resul
         }
     }
     if !moved.is_empty() {
-        crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+        crate::base::mark_queue_dirty(&forge.root.dir, repo);
     }
     Ok(moved)
 }
@@ -1084,13 +1084,13 @@ pub fn own(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) ->
     }
     let refs = crate::refs::BareRefs::new(&r);
     let ci = crate::ci_results::CiNotes::new(forge, &r);
-    let changes = crate::change_requests::MfChangeRequests::new(forge, repo, &r);
+    let changes = crate::change_requests::MfChangeRequests::new(&forge.root, repo, &r);
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
     let seams = QueueSeams { refs: &refs, ci: &ci, changes: &changes, approvals: &approvals };
     drop_entry(forge, repo, &seams, &r, e, format!("its author owned the batch's failure: {why}"));
     let e = e.clone();
     save_changed(forge, &[&e])?;
-    crate::forge::mark_queue_dirty(&forge.root.dir, repo);
+    crate::base::mark_queue_dirty(&forge.root.dir, repo);
     Ok(e)
 }
 
@@ -1414,7 +1414,7 @@ fn started_before(started: &str, added: &str) -> bool {
 
 fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: &mut [Entry], idx: &[usize]) -> Result<()> {
     let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
-    let changes = crate::change_requests::MfChangeRequests::new(forge, name, &repo);
+    let changes = crate::change_requests::MfChangeRequests::new(&forge.root, name, &repo);
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
     let seams = QueueSeams { refs, ci, changes: &changes, approvals: &approvals };
     step_repo_with(forge, name, &seams, q, idx)

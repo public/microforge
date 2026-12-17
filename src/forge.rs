@@ -2,11 +2,16 @@
 //! Business rules (who may do what, when main may move) live here and in
 //! the push hook, nowhere else.
 
-use crate::base::{CI_NOTES, CiNote, Error, MAIN, REVIEW_NOTES, Result, Review, epic_of, issue_of, now};
+use crate::base::{CI_NOTES, CiNote, Error, MAIN, REVIEW_NOTES, Result, Review, epic_of, issue_of, mark_queue_dirty, now, queue_board_dirty_marker, queue_dirty_marker};
 use crate::config::{Principal, Role, Root};
+use crate::ci_worker::{CI_PUBLISHER, PublishRequest, Worker, append_log, publish_matches};
 use crate::git;
-use anyhow::Context;
+use crate::hooks::Job;
+use crate::packages::{FileInfo, MAX_FILE, VersionInfo, check, files_json, valid_name};
+use anyhow::{Context, bail};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -66,21 +71,6 @@ type QueueBaseMap = std::collections::HashMap<PathBuf, (String, Arc<QueueBase>)>
 
 static QUEUE_BASE: Mutex<Option<QueueBaseMap>> = Mutex::new(None);
 
-/// Where a repo's "its queue answer is out of date" flag lives. A file, not only a static: a push
-/// arrives in the `mf hook post-receive` process, whose memory this server's does not share.
-fn queue_dirty_marker(root: &Path, repo: &str) -> PathBuf {
-    root.join("queue-dirty").join(repo)
-}
-
-/// The whole-board cache's own dirty mark, beside the merge queue view's (mf-cv9): a write marks
-/// both, and each build takes only its own, so one cache consuming a mark never hides a write from
-/// the other.
-fn queue_board_dirty_marker(root: &Path, repo: &str) -> PathBuf {
-    root.join("queue-dirty").join(format!("{repo}.board"))
-}
-
-
-
 /// Says a repo's cached board answer is out of date; the merge queue view has its own mark.
 fn mark_board_dirty(root: &Path, repo: &str) {
     let p = queue_board_dirty_marker(root, repo);
@@ -91,20 +81,6 @@ fn mark_board_dirty(root: &Path, repo: &str) {
     }
     if let Err(e) = std::fs::write(&p, b"") {
         eprintln!("mf queue: marking {repo}'s board dirty: writing {}: {e}", p.display());
-    }
-}
-
-/// Says a repo's cached queue answers are out of date (mf-g5o). Cheap enough for every write path.
-pub fn mark_queue_dirty(root: &Path, repo: &str) {
-    for p in [queue_dirty_marker(root, repo), queue_board_dirty_marker(root, repo)] {
-        if let Some(dir) = p.parent()
-            && let Err(e) = std::fs::create_dir_all(dir)
-        {
-            eprintln!("mf queue: marking {repo} dirty: creating {}: {e}", dir.display());
-        }
-        if let Err(e) = std::fs::write(&p, b"") {
-            eprintln!("mf queue: marking {repo} dirty: writing {}: {e}", p.display());
-        }
     }
 }
 
@@ -138,7 +114,6 @@ fn log_dir_entries(dir: &Path, what: &str) -> Vec<std::fs::DirEntry> {
     })
     .collect()
 }
-
 /// Takes the merge queue view's flag, so a write that happens during the build marks the repo again.
 fn take_queue_dirty(root: &Path, repo: &str) -> bool {
     std::fs::remove_file(queue_dirty_marker(root, repo)).is_ok()
@@ -646,13 +621,13 @@ impl Forge {
             // The source's LFS objects come with its refs (mf-1l2.8): fetched into the store here,
             // while the repo is out of sight, and recorded for `name` once it is in place (a claim
             // for a repo the data root doesn't list yet is one a GC pass drops as a gone repo's).
-            lfs = crate::lfs::import_objects(self, name, from, &tmp)?;
+            lfs = crate::lfs::import_objects(&self.root, name, from, &tmp)?;
             crate::hooks::install(&tmp)?;
             // Marked as on review refs, with any review notes it brought copied in (mf-t50.2).
             crate::review::migrate(&tmp)?;
             std::fs::rename(&tmp, &path)?;
             landed = true;
-            crate::lfs::record_imported(self, name, &lfs)?;
+            crate::lfs::record_imported(&self.root, name, &lfs)?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -769,7 +744,9 @@ impl Forge {
     /// A branch's (or bead's) whole outcome history (mf-em5): heads, CI runs, reviews, queue
     /// entries and drops, merges, main failures and later reverts, from refs and mf.db.
     pub fn outcome(&self, repo_name: &str, target: Option<&str>, since: Option<&str>) -> Result<Value> {
-        crate::outcome::of(self, repo_name, target, since)
+        let repo = self.repo(repo_name)?;
+        let queue = crate::merge_queue::load(self).unwrap_or_default();
+        crate::outcome::of(&repo, repo_name, queue, target, since)
     }
 
     /// Everything the gate looks at for a branch, and whether it would pass.
@@ -936,7 +913,7 @@ impl Forge {
     pub fn merge(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let approvals = crate::approvals::MfApprovals::new(&self.root);
-        let changes = crate::change_requests::MfChangeRequests::new(self, repo_name, &repo);
+        let changes = crate::change_requests::MfChangeRequests::new(&self.root, repo_name, &repo);
         let refs = crate::refs::BareRefs::new(&repo);
         self.merge_with(p, repo_name, branch, &approvals, &changes, &refs)
     }
@@ -2859,841 +2836,382 @@ fn import_transports(root: &crate::config::Root) -> anyhow::Result<Vec<String>> 
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn queue_for_shows_the_merge_queue_and_only_the_askers_branches() {
-        // mf-cv9: mf queue without --all shows the merge queue plus the branches owned by the
-        // asker, and computes merge checks only for the owned branches.
-        let f = crate::testfx::fx();
-        for (branch, owner) in [("agent/a", "alice"), ("agent/b", "bob"), ("agent/q", "bob")] {
-            f.commit(branch, Some("main"), branch.rsplit('/').next().unwrap());
-            let sha = crate::git::resolve(&f.bare, &format!("refs/heads/{branch}")).unwrap().unwrap();
-            f.note_on(&sha, &format!("refs/heads/{branch}"), "pass", 1, "2026-12-09T20:00:00Z");
-            let c = crate::store::open(&f.forge.root.dir).unwrap();
-            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), owner).unwrap();
-        }
-        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/q".to_string()], true).unwrap();
-        let rows = |v: serde_json::Value| -> Vec<String> {
-            v.as_array().unwrap().iter().map(|i| i["ref"].as_str().unwrap().trim_start_matches("refs/heads/").to_string()).collect()
-        };
-        let alice = rows(f.forge.queue_for(Some("r"), "alice").unwrap());
-        assert!(alice.contains(&"agent/a".to_string()) && alice.contains(&"agent/q".to_string()), "{alice:?}");
-        assert!(!alice.contains(&"agent/b".to_string()), "another asker's branch is not shown: {alice:?}");
-        let bob = rows(f.forge.queue_for(Some("r"), "bob").unwrap());
-        assert!(bob.contains(&"agent/b".to_string()) && bob.contains(&"agent/q".to_string()), "{bob:?}");
-        assert!(!bob.contains(&"agent/a".to_string()), "another asker's branch is not shown: {bob:?}");
-        // The non-owned queued row is there for its place only: no merge state against main.
-        let q = f.forge.queue_for(Some("r"), "alice").unwrap();
-        let queued = q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/q").unwrap();
-        assert!(queued["merge_queue"].is_object() && queued["merge"].is_null(), "no merge check for a queue entry owned by someone else: {queued}");
-        let mine = q.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/a").unwrap();
-        assert_eq!(mine["merge"].as_str(), Some("ready"), "the asker's branch has its merge state: {mine}");
-        // --all is the whole board.
-        let all = rows(f.forge.queue(Some("r")).unwrap());
-        assert!(all.contains(&"agent/a".to_string()) && all.contains(&"agent/b".to_string()) && all.contains(&"agent/q".to_string()), "{all:?}");
-        // Another author's open review request is kept in every asker's default view (mf-cv9).
-        f.forge.request_review(&f.owner, "r", "agent/a", Some("look".into()), None).unwrap();
-        let bob_review = f.forge.queue_for(Some("r"), "bob").unwrap();
-        let review_row = bob_review.as_array().unwrap().iter().find(|i| i["ref"] == "refs/heads/agent/a").cloned().expect("bob sees alice's review request");
-        assert_eq!(review_row["waiting_on"].as_str(), Some("review"), "{review_row}");
-        assert!(review_row["merge"].is_null(), "no merge check for another author's branch: {review_row}");
-        // An issue's branches only, for mf resolve: no whole board built.
-        for b in ["agent/mf-9-a", "agent/mf-9-b"] {
-            f.commit(b, Some("main"), b);
-        }
-        let issue = rows(f.forge.queue_issue(Some("r"), "mf-9").unwrap());
-        assert_eq!(issue, vec!["agent/mf-9-a".to_string(), "agent/mf-9-b".to_string()], "only the issue's branches: {issue:?}");
-    }
-
-    #[test]
-    fn concurrent_all_board_reads_share_one_build() {
-        // mf-cv9 review: ?all=1 must not let concurrent readers each build the whole board.
-        let f = crate::testfx::fx();
-        for i in 0..10 {
-            f.commit(&format!("agent/b{i}"), Some("main"), &format!("b{i}"));
-        }
-        let path = f.forge.root.repo_path("r").unwrap();
-        let before = board_test_snapshot(&path).2;
-        let rows: Vec<usize> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..2).map(|_| sc.spawn(|| f.forge.queue_fresh(Some("r")).unwrap().as_array().unwrap().len())).collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert!(rows.iter().all(|&n| n == rows[0] && n >= 10), "both reads got the whole board: {rows:?}");
-        let (_, peak, done) = board_test_snapshot(&path);
-        assert_eq!(done - before, 1, "two concurrent all reads did one build");
-        assert_eq!(peak, 1, "the cold board build never overlapped another");
-    }
-
-    #[test]
-    fn a_dirty_board_read_returns_the_last_copy_and_never_waits_for_a_build() {
-        // mf-cv9 review: the branches page (a ?all=1 read) serves the last copy at once and
-        // says how old it is; a dirty board is rebuilt behind the read, one build at a time.
-        let f = crate::testfx::fx();
-        f.commit("agent/a", Some("main"), "a");
-        let path = f.forge.root.repo_path("r").unwrap();
-        let cold = f.forge.queue_fresh(Some("r")).unwrap();
-        assert_eq!(cold.as_array().unwrap().len(), 1);
-        assert!(cold.as_array().unwrap().iter().all(|r| r["queue_age_s"].as_u64().is_some()), "the copy carries its age: {cold}");
-        mark_queue_dirty(&f.forge.root.dir, "r");
-        board_test_set_delay(&path, 400);
-        let before = board_test_snapshot(&path);
-        let t = std::time::Instant::now();
-        let first = f.forge.queue_fresh(Some("r")).unwrap();
-        let elapsed = t.elapsed();
-        assert!(elapsed < std::time::Duration::from_millis(150), "a dirty read waited {elapsed:?} for a build");
-        assert_eq!(first.as_array().unwrap().len(), 1, "the last copy was served: {first}");
-        assert!(first.as_array().unwrap().iter().all(|r| r["queue_age_s"].as_u64().is_some()), "old copy has its age: {first}");
-        // A second reader while that background build runs is served too, and starts none.
-        let t = std::time::Instant::now();
-        let second = f.forge.queue_fresh(Some("r")).unwrap();
-        assert!(t.elapsed() < std::time::Duration::from_millis(150), "a reader waited behind the background build");
-        assert_eq!(second.as_array().unwrap().len(), 1);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while board_test_snapshot(&path).2 == before.2 || board_test_snapshot(&path).0 != 0 {
-            assert!(std::time::Instant::now() < deadline, "the background build did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let (_, peak, done) = board_test_snapshot(&path);
-        assert_eq!((peak, done - before.2), (1, 1), "one background build, never overlapping");
-        // The refreshed copy is served next without another build.
-        board_test_set_delay(&path, 400);
-        let after = f.forge.queue_fresh(Some("r")).unwrap();
-        assert_eq!(after.as_array().unwrap().len(), 1);
-        assert_eq!(board_test_snapshot(&path).2, done, "the fresh copy was served, not rebuilt");
-    }
-
-    #[test]
-    fn churning_board_reads_return_fast_and_never_overlap_builds() {
-        // mf-cv9 review: N=16 concurrent readers while writes re-mark dirty every 100 ms; the
-        // board builds in the background, at most one at a time, and every read returns the
-        // cached copy instead of waiting for or starting another build.
-        let f = crate::testfx::fx();
-        for i in 0..10 {
-            f.commit(&format!("agent/c{i}"), Some("main"), &format!("c{i}"));
-        }
-        let path = f.forge.root.repo_path("r").unwrap();
-        let warm = f.forge.queue_fresh(Some("r")).unwrap();
-        assert_eq!(warm.as_array().unwrap().len(), 10);
-        board_test_reset(&path);
-        board_test_set_delay(&path, 80);
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let marker = {
-            let stop = stop.clone();
-            let root = f.forge.root.dir.clone();
-            std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    mark_queue_dirty(&root, "r");
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-            })
-        };
-        let worst = std::sync::Arc::new(Mutex::new(std::time::Duration::ZERO));
-        std::thread::scope(|sc| {
-            let mut hs = vec![];
-            for _ in 0..16 {
-                let stop = stop.clone();
-                let worst = worst.clone();
-                let forge = &f.forge;
-                hs.push(sc.spawn(move || {
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let t = std::time::Instant::now();
-                        let rows = forge.queue_fresh(Some("r")).unwrap();
-                        let elapsed = t.elapsed();
-                        assert!(rows.as_array().unwrap().len() >= 10, "a reader got fewer rows: {rows}");
-                        assert!(rows.as_array().unwrap().iter().all(|r| r["queue_age_s"].as_u64().is_some()), "no age: {rows}");
-                        let mut w = worst.lock().unwrap();
-                        *w = (*w).max(elapsed);
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                }));
+/// Migrates every repo's review notes, under the write lock (so no verdict lands between reading
+/// the notes and creating the refs). Logged; a repo that fails is tried again on the next start.
+pub fn migrate_all(forge: &Forge) {
+    let _g = forge.write.lock().unwrap();
+    for name in forge.repo_list().unwrap_or_default() {
+        let Ok(repo) = forge.repo(&name) else { continue };
+        match crate::review::migrate(&repo) {
+            Ok(0) => {}
+            Ok(n) => {
+                eprintln!("mf: {name}: review notes copied into {n} review ref(s) under {}", crate::review::REVIEWS);
+                // The queue's copy reads the refs now: rebuild it (mf-g5o).
+                mark_queue_dirty(&forge.root.dir, &name);
             }
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            for h in hs {
-                h.join().unwrap();
-            }
-        });
-        marker.join().unwrap();
-        let elapsed = *worst.lock().unwrap();
-        assert!(elapsed < std::time::Duration::from_millis(300), "a board read waited {elapsed:?} under churn");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let (now, peak, done) = board_test_snapshot(&path);
-            assert!(peak <= 1, "board builds overlapped: peak {peak}");
-            assert!(done >= 1, "the dirty marker never rebuilt the board");
-            if now == 0 {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "background builds did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            Err(e) => eprintln!("mf: {name}: copying review notes into review refs: {e:#}"),
         }
     }
-
-    #[test]
-    fn the_merge_queue_view_refreshes_while_the_board_build_runs() {
-        // mf-cv9 review: the board has its own warmer loop; a delayed board build never holds
-        // back the merge queue view's refresh (the queue page Alex watches).
-        let f = crate::testfx::fx();
-        f.commit("agent/c", Some("main"), "c");
-        let path = f.forge.root.repo_path("r").unwrap();
-        assert!(f.forge.warm_queue("r").unwrap(), "initial merge queue copy");
-        assert!(f.forge.warm_board("r").unwrap(), "initial board copy");
-        mark_queue_dirty(&f.forge.root.dir, "r");
-        board_test_set_delay(&path, 500);
-        std::thread::scope(|sc| {
-            let forge = &f.forge;
-            let board_thread = sc.spawn(move || {
-                let t = std::time::Instant::now();
-                warm_boards(forge);
-                t.elapsed()
-            });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !board_is_building(&path) {
-                assert!(std::time::Instant::now() < deadline, "the board build never started");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            let before = queue_cached(&path).unwrap().built;
-            let t = std::time::Instant::now();
-            warm_merge_views(&f.forge);
-            let elapsed = t.elapsed();
-            assert!(elapsed < std::time::Duration::from_millis(300), "the merge queue view waited {elapsed:?} behind the board build");
-            assert!(queue_cached(&path).unwrap().built > before, "the merge queue view refreshed during the board build");
-            assert!(board_is_building(&path), "the delayed board build should still be running");
-            let board_elapsed = board_thread.join().unwrap();
-            assert!(board_elapsed >= std::time::Duration::from_millis(500), "the board build's delay elapsed: {board_elapsed:?}");
-        });
-    }
-
-    #[test]
-    fn the_queue_page_answers_from_the_merge_queue_copy_built_in_the_background_without_touching_git() {
-        // mf-cv9: the warmer keeps only the merge queue's view; once built, the page's read is a
-        // copy (no git or database work, even with the repo unreadable), and a write marks it
-        // dirty until the next warm pass.
-        let f = crate::testfx::fx();
-        f.commit("agent/c", Some("main"), "c");
-        f.commit("agent/plain", Some("main"), "plain");
-        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/c".to_string()], true).unwrap();
-        let places = |v: serde_json::Value| v["places"].as_array().map(Vec::len).unwrap_or(0);
-        // Not built yet: the view is worked out once from the merge queue's own state, with no
-        // per-branch board rows and no age.
-        let v = f.forge.merge_queue_known(Some("r")).unwrap();
-        assert_eq!((places(v.clone()), v["queue_age_s"].is_null()), (1, true), "{v}");
-        assert!(v["batch"].is_object() && v["next"].is_array() && v.get("run").is_some(), "places, batch, its run and next: {v}");
-        assert!(!v["places"].to_string().contains("agent/plain"), "the view only carries the merge queue: {v}");
-        assert!(f.forge.warm_queue("r").unwrap(), "the warmer builds the first copy");
-        let v = f.forge.merge_queue_known(Some("r")).unwrap();
-        assert_eq!(places(v.clone()), 1);
-        assert!(v["queue_age_s"].as_u64().is_some(), "the copy says how old it is: {v}");
-        // No git work on the read: the repo could not be read at all.
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&f.bare).unwrap().permissions().mode();
-        std::fs::set_permissions(&f.bare, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let v = f.forge.merge_queue_known(Some("r")).unwrap();
-        std::fs::set_permissions(&f.bare, std::fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(places(v.clone()), 1, "the copy answered: {v}");
-        // A queue write marks the repo dirty; until the next build the page keeps the copy.
-        f.commit("agent/d", Some("main"), "d");
-        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/d".to_string()], true).unwrap();
-        assert_eq!(places(f.forge.merge_queue_known(Some("r")).unwrap()), 1, "still the old copy");
-        assert!(f.forge.warm_queue("r").unwrap(), "the write marked it dirty");
-        assert_eq!(places(f.forge.merge_queue_known(Some("r")).unwrap()), 2, "the next build has both places");
-        assert!(!f.forge.warm_queue("r").unwrap(), "an unchanged repo is not rebuilt");
-    }
-
-    #[test]
-    fn the_queue_and_ci_json_carry_a_runs_waiting_and_running_apart() {
-        // mf-og6: the API hands the new fields on, never only their sum.
-        let f = crate::testfx::fx();
-        let sha = f.commit("agent/t", Some("main"), "t");
-        let n: CiNote = serde_json::from_value(json!({
-            "status": "pass", "run": 7, "sha": sha, "ref": "refs/heads/agent/t", "started": "2026-12-09T19:00:00Z",
-            "duration_s": 645, "waited_s": 574, "ran_s": 71, "log": "mf ci log 7",
-            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "duration_s": 645, "waited_s": 574, "ran_s": 71 }],
-        }))
-        .unwrap();
-        f.forge.write_ci_note(&f.bare, &n).unwrap();
-        let q = f.forge.queue(Some("r")).unwrap();
-        let b = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/t").unwrap_or_else(|| panic!("no branch in {q}"));
-        assert_eq!((b["ci_waited_s"].as_u64(), b["ci_ran_s"].as_u64()), (Some(574), Some(71)), "{b}");
-        let bs = f.forge.ci_branches("r").unwrap();
-        let b = bs.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/t").unwrap_or_else(|| panic!("no branch in {bs}"));
-        assert_eq!((b["waited_s"].as_u64(), b["ran_s"].as_u64()), (Some(574), Some(71)), "{b}");
-    }
-
-    #[test]
-    fn pass_with_warnings_shows_on_branch_queue_and_main() {
-        // mf-wqy.1: the API keeps status "pass" for gates, and carries warning_count on the
-        // branch list, queue row and main so the pages show "pass with warnings".
-        let f = crate::testfx::fx();
-        let bsha = f.commit("agent/warn", Some("main"), "w");
-        let note = |sha: &str, git_ref: &str, run: u64| -> CiNote {
-            serde_json::from_value(json!({
-                "status": "pass", "run": run, "sha": sha, "ref": git_ref, "started": "2026-12-17T10:00:00Z",
-                "summary": "1 job(s) passed with warnings (1: 1 flaky test(s) passed only on retry)", "log": format!("mf ci log {run}"),
-                "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass", "summary": "pass with warnings: 1 flaky test(s) passed only on retry (tests::flaky)",
-                    "warnings": [{ "kind": "flaky", "test": "tests::flaky", "file": "src/lib.rs", "line": 8, "retries": 1, "count": 1 }] }],
-            }))
-            .unwrap()
-        };
-        f.forge.write_ci_note(&f.bare, &note(&bsha, "refs/heads/agent/warn", 1)).unwrap();
-        let bs = f.forge.ci_branches("r").unwrap();
-        let row = bs.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/warn").unwrap_or_else(|| panic!("no branch: {bs}"));
-        assert_eq!((row["status"].as_str(), row["warning_count"].as_u64()), (Some("pass"), Some(1)), "{row}");
-        let q = f.forge.queue(Some("r")).unwrap();
-        let row = q.as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/warn").unwrap_or_else(|| panic!("no queue row: {q}"));
-        assert_eq!((row["ci"].as_str(), row["warning_count"].as_u64(), row["waiting_on"].as_str()), (Some("pass"), Some(1), Some("merge")), "{row}");
-        let msha = f.commit("main", Some("main"), "m");
-        f.forge.write_ci_note(&f.bare, &note(&msha, "refs/heads/main", 2)).unwrap();
-        let needs = f.forge.needs(&f.owner).unwrap();
-        let main = needs["mains"].as_array().unwrap().iter().find(|m| m["repo"] == "r").unwrap();
-        assert_eq!((main["status"].as_str(), main["warning_count"].as_u64()), (Some("pass"), Some(1)), "{main}");
-    }
-
-    #[test]
-    fn the_queue_says_since_when_a_branch_waits_and_runs_and_how_long_its_runs_usually_take() {
-        // Alex, 2026-12-06: waiting and running shown apart, never as one total, with estimates.
-        let f = crate::testfx::fx();
-        let sha = f.commit("agent/w", Some("main"), "w");
-        let row = |f: &crate::testfx::Fx| f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/w").cloned().unwrap();
-        // Waiting: since it was spooled, with no run started.
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/w".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
-        crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
-        let b = row(&f);
-        assert_eq!(b["waiting_on"], "ci", "{b}");
-        assert!(b["queued_at"].as_str().is_some_and(|t| t.contains('T')) && b["ci_started"].is_null() && b["ci_running_since"].is_null(), "{b}");
-        // Running: since its run started, and since its first box did (after waiting for room).
-        f.note(&sha, "running", 41, "2026-12-06T10:00:00Z");
-        assert!(row(&f)["ci_running_since"].is_null(), "no box has started yet");
-        crate::ci::box_started_for_test("r", 41, "ci/test");
-        let b = row(&f);
-        assert_eq!((b["ci"].as_str(), b["ci_started"].as_str()), (Some("running"), Some("2026-12-06T10:00:00Z")), "{b}");
-        assert!(b["ci_running_since"].as_str().is_some_and(|t| t.contains('T')), "{b}");
-        // Three passed runs make a typical wait and run, each a median of its own, for branch runs.
-        assert!(b["ci_typical_run_s"].is_null(), "{b}");
-        let c = crate::store::open(&f.forge.root.dir).unwrap();
-        for (w, r, at) in [(10, 100, 1), (900, 300, 2), (30, 200, 3)] {
-            crate::store::run_time_add(&c, "r", crate::store::RUN_BRANCH, w, r, at).unwrap();
-        }
-        let b = row(&f);
-        assert_eq!((b["ci_typical_wait_s"].as_u64(), b["ci_typical_run_s"].as_u64()), (Some(30), Some(200)), "{b}");
-    }
-
-    use super::*;
-
-    /// One branch's row from a repo's queue.
-    fn row(f: &crate::testfx::Fx, branch: &str) -> serde_json::Value {
-        let full = format!("refs/heads/{branch}");
-        f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == full.as_str()).cloned().unwrap_or_else(|| panic!("no row for {branch}: {}", f.forge.queue(Some("r")).unwrap()))
-    }
-
-    #[test]
-    fn a_runs_typical_times_are_the_medians_of_its_own_kind_for_the_run_page() {
-        // mf-lhk: the CI run page says what is left from the same medians the queue page uses,
-        // keeping a branch's run, main's and a merge queue candidate's apart.
-        let f = crate::testfx::fx();
-        let c = crate::store::open(&f.forge.root.dir).unwrap();
-        for (w, r, at) in [(10, 100, 1), (900, 300, 2), (30, 200, 3)] {
-            crate::store::run_time_add(&c, "r", crate::store::RUN_BRANCH, w, r, at).unwrap();
-        }
-        for (w, r, at) in [(20, 400, 4), (40, 500, 5), (60, 600, 6)] {
-            crate::store::run_time_add(&c, "r", crate::store::RUN_QUEUE, w, r, at).unwrap();
-        }
-        assert_eq!(f.forge.run_typical("r", "refs/heads/agent/x", false), Some((30, 200)));
-        assert_eq!(f.forge.run_typical("r", "refs/heads/agent/x", true), Some((40, 500)), "a candidate is a queue run");
-        assert_eq!(f.forge.run_typical("r", "refs/heads/main", false), None, "main's are counted apart");
-    }
-
-    #[test]
-    fn the_queue_links_an_issue_when_the_repos_config_names_where_its_issues_live() {
-        // mf-gs3: the issue id stays parsed from the branch name; .mf/config.toml's issue_url (on
-        // main) says where it links, and mf knows nothing more of the tracker.
-        let f = crate::testfx::fx();
-        f.commit_file("main", Some("main"), ".mf/config.toml", "issue_url = \"https://beads.example/microforge/{issue}\"\n");
-        let sha = f.commit("agent/mf-7b2-x", Some("main"), "x");
-        f.note_on(&sha, "refs/heads/agent/mf-7b2-x", "pass", 1, "2026-12-09T20:00:00Z");
-        let b = row(&f, "agent/mf-7b2-x");
-        assert_eq!((b["issue"].as_str(), b["issue_url"].as_str()), (Some("mf-7b2"), Some("https://beads.example/microforge/mf-7b2")), "{b}");
-        // A branch with no issue in its name has nothing to link, and no template means no link.
-        let plain = f.commit("agent/plain", Some("main"), "plain");
-        f.note_on(&plain, "refs/heads/agent/plain", "pass", 2, "2026-12-09T20:00:00Z");
-        let b = row(&f, "agent/plain");
-        assert!(b["issue"].is_null() && b["issue_url"].is_null(), "{b}");
-        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = []\n");
-        mark_queue_dirty(&f.forge.root.dir, "r");
-        let b = row(&f, "agent/mf-7b2-x");
-        assert!(b["issue_url"].is_null(), "no template, no link: {b}");
-    }
-
-    #[test]
-    fn a_branch_behind_main_without_conflicts_is_the_queues_not_the_agents() {
-        // mf-a2w: the queue rebases a branch behind main on the server, so only a real conflict
-        // is the agent's to rebase; behind but clean is classed by its CI, as a fast-forward is.
-        let f = crate::testfx::fx();
-        let clean = f.commit("agent/clean", Some("main"), "clean");
-        f.note_on(&clean, "refs/heads/agent/clean", "pass", 1, "2026-12-09T20:00:00Z");
-        let clash = f.commit("agent/clash", Some("main"), "clash");
-        f.note_on(&clash, "refs/heads/agent/clash", "pass", 2, "2026-12-09T20:00:00Z");
-        // Main moves on, changing the file the clashing branch changes too.
-        f.commit_file("main", Some("main"), "clash", "main's side\n");
-        let b = row(&f, "agent/clean");
-        assert_eq!((b["merge"].as_str(), b["behind"].as_u64(), b["waiting_on"].as_str(), b["why"].as_str()), (Some("behind"), Some(1), Some("merge"), Some("green: ready to merge")), "behind but clean is no one's work: {b}");
-        let b = row(&f, "agent/clash");
-        assert_eq!((b["merge"].as_str(), b["waiting_on"].as_str(), b["why"].as_str()), (Some("conflicts"), Some("agent"), Some("rebase onto main")), "a real conflict is: {b}");
-        assert_eq!(b["conflicts"], json!(["clash"]), "{b}");
-    }
-
-    #[test]
-    fn a_branch_in_the_merge_queue_waits_on_the_queue_with_its_place() {
-        // mf-a2w: a queued branch is nobody's work, before the CI and review arms both.
-        let f = crate::testfx::fx();
-        for (branch, file, run) in [("agent/one", "one", 1), ("agent/two", "two", 2)] {
-            let sha = f.commit(branch, Some("main"), file);
-            f.note_on(&sha, &format!("refs/heads/{branch}"), "pass", run, "2026-12-09T20:00:00Z");
-        }
-        // The first is also asked for review: the queue still comes first.
-        f.forge.request_review(&f.owner, "r", "agent/one", None, None).unwrap();
-        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/one".to_string(), "agent/two".to_string()], true).unwrap();
-        let b = row(&f, "agent/one");
-        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str(), b["merge_queue"]["place"].as_u64()), (Some("queue"), Some("in the merge queue, place 1"), Some(1)), "{b}");
-        let b = row(&f, "agent/two");
-        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("queue"), Some("in the merge queue, place 2")), "{b}");
-    }
-
-    #[test]
-    fn an_unanswered_request_stands_for_the_branch_until_a_verdict_answers_it() {
-        // mf-a2w: the request is of the branch, not of the commit, so a push doesn't clear it; an
-        // owner's verdict answers it whatever commit that verdict was on.
-        let f = crate::testfx::fx();
-        let a = f.commit("agent/req", Some("main"), "a");
-        f.note_on(&a, "refs/heads/agent/req", "pass", 1, "2026-12-09T20:00:00Z");
-        f.forge.request_review(&f.owner, "r", "agent/req", None, None).unwrap();
-        let at = crate::review::of_branch(&f.bare, "refs/heads/agent/req").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
-        // A new push with red CI: still the reviewer's, not the agent's.
-        let b = f.commit("agent/req", None, "b");
-        f.note_on(&b, "refs/heads/agent/req", "fail", 2, "2026-12-09T20:05:00Z");
-        let r = row(&f, "agent/req");
-        assert_eq!((r["waiting_on"].as_str(), r["why"].as_str()), (Some("review"), Some(format!("review requested {at}").as_str())), "{r}");
-        assert_eq!(r["requested_at"], at, "{r}");
-        // A verdict on the new head answers the request on the old one.
-        f.forge.review(&f.owner, "r", "agent/req", "changes", Some("say why".to_string())).unwrap();
-        let r = row(&f, "agent/req");
-        assert_ne!(r["waiting_on"], "review", "{r}");
-        assert!(r["requested_at"].is_null(), "{r}");
-    }
-
-    #[test]
-    fn a_green_branch_with_reviewers_needs_an_approve_on_its_head() {
-        // mf-5k5: with reviewers, green and clean is not "ready to merge": someone must approve
-        // the head. A request says when it was asked for, a request for changes is the author's,
-        // and an approve makes it ready (--no-queue keeps the auto-queue of mf-wbi.4 out of it).
-        let f = crate::testfx::fx();
-        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"mf-reviewer\"]\n");
-        let sha = f.commit("agent/rv", Some("main"), "rv");
-        f.note_on(&sha, "refs/heads/agent/rv", "pass", 1, "2026-12-13T20:00:00Z");
-        let b = row(&f, "agent/rv");
-        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("review"), Some("green, needs review")), "{b}");
-        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
-        assert!(text.contains("Needs your review:") && text.contains("green, needs review"), "the text queue says it too: {text}");
-        f.forge.request_review(&f.owner, "r", "agent/rv", None, None).unwrap();
-        let b = row(&f, "agent/rv");
-        assert!(b["why"].as_str().is_some_and(|w| w.starts_with("review requested ")), "{b}");
-        f.forge.review(&f.owner, "r", "agent/rv", "changes", Some("1. no".to_string())).unwrap();
-        let b = row(&f, "agent/rv");
-        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("agent"), Some("changes requested")), "{b}");
-        f.forge.review_with_queue(&f.owner, "r", "agent/rv", "approve", None, true).unwrap();
-        let b = row(&f, "agent/rv");
-        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("merge"), Some("green: ready to merge")), "approved on its head: {b}");
-        // The approve is of that head, not of the branch: a new head needs a new one.
-        let next = f.commit("agent/rv", None, "rv again");
-        f.note_on(&next, "refs/heads/agent/rv", "pass", 2, "2026-12-13T20:10:00Z");
-        let b = row(&f, "agent/rv");
-        assert_eq!((b["waiting_on"].as_str(), b["why"].as_str()), (Some("review"), Some("green, needs review")), "a new head without an approve: {b}");
-    }
-
-    #[test]
-    fn a_review_can_be_asked_for_whatever_the_ci() {
-        // mf-a2w: the request is recorded whatever the head's CI; the reviewer decides.
-        let f = crate::testfx::fx();
-        let sha = f.commit("agent/red", Some("main"), "red");
-        f.note_on(&sha, "refs/heads/agent/red", "fail", 7, "2026-12-09T20:00:00Z");
-        let v = f.forge.request_review(&f.owner, "r", "agent/red", None, None).unwrap();
-        assert_eq!((v["requested"].as_bool(), v["already"].as_bool()), (Some(true), Some(false)), "{v}");
-        // Asking again with no verdict since is the same request.
-        let v = f.forge.request_review(&f.owner, "r", "agent/red", None, None).unwrap();
-        assert_eq!(v["already"], true, "{v}");
-        let st = f.forge.status("r", "agent/red").unwrap();
-        assert_eq!((st["requested"].as_bool(), st["approved"].as_bool()), (Some(true), Some(false)), "{st}");
-    }
-
-    #[test]
-    fn a_reviews_request_carries_its_note_and_says_when_the_branch_has_moved() {
-        // mf-nqs (a, d): the reviewer reads the author's submission summary on the pending entry,
-        // whole in --json and its first line in the by-state view, and sees whether the branch
-        // moved since the request (the entry still stands for the branch).
-        let f = crate::testfx::fx();
-        let a = f.commit("agent/n", Some("main"), "n");
-        f.note_on(&a, "refs/heads/agent/n", "pass", 1, "2026-12-09T20:00:00Z");
-        let note = "tested: cargo test --bin mf\nnot run: the e2e suite\nfail-without-fix: the new test times out";
-        f.forge.request_review(&f.owner, "r", "agent/n", Some(note.into()), None).unwrap();
-        let r = row(&f, "agent/n");
-        assert_eq!(r["note"].as_str(), Some(note), "the whole note for --json: {r}");
-        assert_eq!((r["sha"].as_str(), r["pushed_since_request"].as_bool()), (Some(a.as_str()), Some(false)), "{r}");
-        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
-        assert!(text.contains("note: tested: cargo test --bin mf"), "the note's first line: {text}");
-        assert!(!text.contains("not run:"), "a row is one line: {text}");
-        assert!(!text.contains("pushed since request"), "nothing pushed yet: {text}");
-        // A push since the request: the entry keeps the note and says the branch moved, and its
-        // sha is the head the reviewer is asked about.
-        let b = f.commit("agent/n", None, "moved");
-        let r = row(&f, "agent/n");
-        assert_eq!((r["sha"].as_str(), r["pushed_since_request"].as_bool()), (Some(b.as_str()), Some(true)), "{r}");
-        assert_eq!(r["note"].as_str(), Some(note), "the request still stands for the branch: {r}");
-        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
-        assert!(text.contains("pushed since request") && text.contains("note: tested: cargo test --bin mf"), "{text}");
-    }
-
-    #[test]
-    fn the_last_verdict_and_what_came_since_it_are_on_the_entry() {
-        // mf-nqs (b): a reviewer diffs from the last reviewed sha; the entry says what that
-        // verdict was and how much the author added since, with merges of main counted apart.
-        let f = crate::testfx::fx();
-        let a = f.commit("agent/v", Some("main"), "v");
-        f.note_on(&a, "refs/heads/agent/v", "pass", 1, "2026-12-09T20:00:00Z");
-        f.forge.request_review(&f.owner, "r", "agent/v", None, None).unwrap();
-        f.forge.review(&f.owner, "r", "agent/v", "changes", Some("1. say why".into())).unwrap();
-        let at = crate::review::of_branch(&f.bare, "refs/heads/agent/v").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
-        // The author pushes a fix, then brings main in with a merge: two commits, one of them main's.
-        let b = f.commit("agent/v", None, "w");
-        f.note_on(&b, "refs/heads/agent/v", "pass", 2, "2026-12-09T20:05:00Z");
-        f.commit("main", Some("main"), "m");
-        let c = f.merge_main("agent/v");
-        let r = row(&f, "agent/v");
-        assert_eq!(r["last_verdict"], json!({ "sha": a, "kind": "changes", "at": at }), "the verdict is the one on the branch, whatever commit it was on: {r}");
-        assert_eq!(r["since"], json!({ "commits": 2, "merges": 1 }), "the commit since and main's merge apart: {r}");
-        assert_eq!(r["sha"], c, "the entry is the current head: {r}");
-        let text = crate::client::queue::queue_by_state(&f.forge.queue(Some("r")).unwrap());
-        assert!(text.contains(&format!("since changes on {}: 2 commits (1 merge of main)", &a[..12])), "{text}");
-    }
-
-    #[test]
-    fn a_request_can_name_the_branch_it_replaces_for_the_last_verdict() {
-        // mf-nqs (b): a branch that continues another names it with --replaces, so the reviewer
-        // starts from the last commit reviewed there, with the author's commits since counted.
-        let f = crate::testfx::fx();
-        let a = f.commit("agent/a", Some("main"), "a");
-        f.note_on(&a, "refs/heads/agent/a", "pass", 1, "2026-12-09T20:00:00Z");
-        f.forge.request_review(&f.owner, "r", "agent/a", None, None).unwrap();
-        f.forge.review(&f.owner, "r", "agent/a", "changes", Some("1. no".into())).unwrap();
-        let at = crate::review::of_branch(&f.bare, "refs/heads/agent/a").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
-        let b = f.commit("agent/b", Some("agent/a"), "b");
-        f.note_on(&b, "refs/heads/agent/b", "pass", 2, "2026-12-09T20:05:00Z");
-        f.forge.request_review(&f.owner, "r", "agent/b", Some("tested: cargo test --bin mf".into()), Some("agent/a".into())).unwrap();
-        let r = row(&f, "agent/b");
-        assert_eq!(r["last_verdict"], json!({ "sha": a, "kind": "changes", "at": at }), "the predecessor's last verdict: {r}");
-        assert_eq!(r["since"], json!({ "commits": 1, "merges": 0 }), "only this branch's own commit since: {r}");
-        assert_eq!(r["stacked_on"], "agent/a", "{r}");
-    }
-
-    #[test]
-    fn a_branch_below_another_names_the_nearest_open_branch_it_is_stacked_on() {
-        // mf-nqs (c): a stack is reviewed from the bottom up, so an entry names the branch whose
-        // head it holds -- the nearest, and never one main's config says mf ignores.
-        let f = crate::testfx::fx();
-        f.commit_file("main", Some("main"), crate::repoconf::PATH, "ignore_branches = [\"__dolt_*\"]\n");
-        let a = f.commit("agent/a", Some("main"), "a");
-        f.note_on(&a, "refs/heads/agent/a", "pass", 1, "2026-12-09T20:00:00Z");
-        // An ignored branch between two of them: nearer than the branch that is right to name.
-        f.commit("__dolt_skip", Some("agent/a"), "skip");
-        let b = f.commit("agent/b", Some("__dolt_skip"), "b");
-        f.note_on(&b, "refs/heads/agent/b", "pass", 2, "2026-12-09T20:00:00Z");
-        f.commit("agent/c", Some("agent/b"), "c");
-        assert!(row(&f, "agent/a")["stacked_on"].is_null(), "main holds nothing below it: {}", row(&f, "agent/a"));
-        assert_eq!(row(&f, "agent/b")["stacked_on"], "agent/a", "the ignored branch, nearer but not mf's, doesn't count: {}", row(&f, "agent/b"));
-        assert_eq!(row(&f, "agent/c")["stacked_on"], "agent/b", "the nearest, not every ancestor: {}", row(&f, "agent/c"));
-    }
-
-    fn r(actor: &str, role: Role, verdict: &str) -> Review {
-        Review { verdict: verdict.into(), actor: actor.into(), role, on_behalf_of: None, sha: "s".into(), at: String::new(), comments: None, replaces: None }
-    }
-
-    #[test]
-    fn latest_verdict_per_owner_counts() {
-        let o = Role::Owner;
-        assert!(approved(&[r("alex", o, "approve")], "s"));
-        assert!(!approved(&[r("alex", o, "approve"), r("alex", o, "changes")], "s"));
-        assert!(approved(&[r("alex", o, "changes"), r("alex", o, "approve")], "s"));
-        assert!(!approved(&[r("alex", o, "approve"), r("sam", o, "changes")], "s"));
-        assert!(!approved(&[r("alex", o, "approve")], "other-sha"));
-    }
-
-    #[test]
-    fn issue_ids_from_branch_names() {
-        let i = |b: &str| issue_of(&format!("refs/heads/{b}"));
-        assert_eq!(i("agent/mf-8xx.1-review-verdicts").as_deref(), Some("mf-8xx.1"));
-        assert_eq!(i("agent/mf-ev4.5-bootstrap").as_deref(), Some("mf-ev4.5"));
-        assert_eq!(i("agent/mf-1-demo").as_deref(), Some("mf-1"));
-        assert_eq!(i("agent/bd-a1b2").as_deref(), Some("bd-a1b2"));
-        assert_eq!(i("agent/mf-8xx.1.2-deep").as_deref(), Some("mf-8xx.1.2"));
-        assert_eq!(i("agent/nodash"), None);
-        assert_eq!(i("agent/MF-1-x"), None);
-        assert_eq!(i("agent/mf-8xx.-x"), None);
-        assert_eq!(i("agent/mf-8xx.a-x"), None);
-        assert_eq!(i("feature/mf-1-x"), None);
-    }
-
-    #[test]
-    fn a_request_is_not_a_verdict() {
-        let o = Role::Owner;
-        assert!(approved(&[r("alex", o, "approve"), r("alex", o, "request")], "s"));
-        assert_eq!(owner_verdict(&[r("alex", o, "request")], "s"), None);
-    }
-
-    #[test]
-    fn any_tokens_verdict_counts() {
-        // Roles are labels only (mf-8n4): an agent token's verdict is a verdict.
-        assert!(approved(&[r("bot", Role::Agent, "approve")], "s"));
-        assert_eq!(owner_verdict(&[r("bot", Role::Agent, "changes")], "s").as_deref(), Some("changes"));
-    }
-    #[test]
-    fn default_queue_views_share_repo_inputs_until_a_write_or_ref_moves() {
-        // mf-cv9 review: the default view of every actor reuses one read-only snapshot of the
-        // repo's branches, notes, reviews and config; a ref moving or a write stamp rebuilds it.
-        // DB state (ownership) and merge checks stay per call.
-        let f = crate::testfx::fx();
-        let sha_a = f.commit("agent/a", Some("main"), "a");
-        let c = crate::store::open(&f.forge.root.dir).unwrap();
-        crate::store::set_branch_owner(&c, "r", "refs/heads/agent/a", "alice").unwrap();
-        let path = f.forge.root.repo_path("r").unwrap();
-        let key = path.join(".queue-base");
-        let builds = || QUEUE_BUILDS.lock().unwrap().as_ref().and_then(|m| m.get(&key).copied()).unwrap_or(0);
-        let before = builds();
-        let alice = f.forge.queue_for(Some("r"), "alice").unwrap();
-        assert!(alice.as_array().unwrap().iter().any(|r| r["ref"] == "refs/heads/agent/a"), "{alice}");
-        assert_eq!(builds() - before, 1, "the first view built the repo inputs once");
-        let bob = f.forge.queue_for(Some("r"), "bob").unwrap();
-        assert!(bob.as_array().unwrap().is_empty(), "bob owns nothing: {bob}");
-        assert_eq!(builds() - before, 1, "another actor's view reused the repo inputs");
-        // DB state (ownership) is read per call, so transferring an existing branch to bob shows
-        // without rebuilding the git inputs; moving a ref (a new branch) rebuilds them once.
-        {
-            let c = crate::store::open(&f.forge.root.dir).unwrap();
-            crate::store::set_branch_owner(&c, "r", "refs/heads/agent/a", "bob").unwrap();
-        }
-        let bob = f.forge.queue_for(Some("r"), "bob").unwrap();
-        assert!(bob.as_array().unwrap().iter().any(|r| r["ref"] == "refs/heads/agent/a"), "{bob}");
-        assert_eq!(builds() - before, 1, "DB-only ownership stayed out of the git-input snapshot");
-        let sha_b = f.commit("agent/b", Some("main"), "b");
-        {
-            let c = crate::store::open(&f.forge.root.dir).unwrap();
-            crate::store::set_branch_owner(&c, "r", "refs/heads/agent/b", "bob").unwrap();
-        }
-        let bob = f.forge.queue_for(Some("r"), "bob").unwrap();
-        assert!(bob.as_array().unwrap().iter().any(|r| r["ref"] == "refs/heads/agent/b"), "{bob}");
-        assert_eq!(builds() - before, 2, "the moved ref rebuilt the inputs once");
-        assert_eq!(sha_b.len(), 40);
-        let again = f.forge.queue_for(Some("r"), "bob").unwrap();
-        assert_eq!(again, bob);
-        assert_eq!(builds() - before, 2, "an unchanged poll reused the new snapshot");
-        assert_eq!(sha_a.len(), 40);
-    }
-
-    #[test]
-    fn queue_needs_review_lists_green_no_verdict_and_unanswered_requests_oldest_first_without_drafts_or_merged() {
-        let f = crate::testfx::fx();
-        let green = f.commit("agent/mf-1-green", Some("main"), "green");
-        f.note_on(&green, "refs/heads/agent/mf-1-green", "pass", 1, "2026-12-09T10:00:00Z");
-        // Two unanswered requests with custom times: oldest first, whatever their CI.
-        let req_old = f.commit("agent/mf-1-req-old", Some("main"), "req-old");
-        let req_new = f.commit("agent/mf-1-req-new", Some("main"), "req-new");
-        for (branch, sha, at) in [
-            ("agent/mf-1-req-old", &req_old, "2026-12-07T10:00:00Z"),
-            ("agent/mf-1-req-new", &req_new, "2026-12-08T10:00:00Z"),
-        ] {
-            let full = format!("refs/heads/{branch}");
-            let r = crate::base::Review {
-                verdict: "request".into(),
-                actor: "dev".into(),
-                role: crate::config::Role::Agent,
-                on_behalf_of: None,
-                sha: sha.clone(),
-                at: at.into(),
-                comments: Some("please look".into()),
-                replaces: None,
-            };
-            f.forge.write_review_event(&f.owner, &f.bare, "r", &full, sha, &r).unwrap();
-        }
-        // Draft green head: left out. A draft ended by a request on the same head is included.
-        let draft = f.commit("agent/mf-1-draft", Some("main"), "draft");
-        f.note_on(&draft, "refs/heads/agent/mf-1-draft", "pass", 2, "2026-12-06T10:00:00Z");
-        f.forge.review_draft(&f.owner, "r", "agent/mf-1-draft", true).unwrap();
-        // Approved and changes heads have a verdict; failed CI has no verdict but isn't green.
-        let approved = f.commit("agent/mf-1-approved", Some("main"), "approved");
-        f.note_on(&approved, "refs/heads/agent/mf-1-approved", "pass", 3, "2026-12-06T11:00:00Z");
-        f.forge.review(&f.owner, "r", "agent/mf-1-approved", "approve", None).unwrap();
-        let changes = f.commit("agent/mf-1-changes", Some("main"), "changes");
-        f.note_on(&changes, "refs/heads/agent/mf-1-changes", "pass", 4, "2026-12-06T12:00:00Z");
-        f.forge.review(&f.owner, "r", "agent/mf-1-changes", "changes", Some("fix".into())).unwrap();
-        let fail = f.commit("agent/mf-1-fail", Some("main"), "fail");
-        f.note_on(&fail, "refs/heads/agent/mf-1-fail", "fail", 5, "2026-12-06T13:00:00Z");
-        // A merged branch is not live, even if its old head is green with no verdict.
-        let merged = f.commit("agent/mf-1-merged", Some("main"), "merged");
-        f.note_on(&merged, "refs/heads/agent/mf-1-merged", "pass", 6, "2026-12-06T14:00:00Z");
-        f.forge.merge(&f.owner, "r", "agent/mf-1-merged").unwrap();
-        // A green head forced into the merge queue is already queued, not the reviewer's sweep.
-        let forced = f.commit("agent/mf-1-forced", Some("main"), "forced");
-        f.note_on(&forced, "refs/heads/agent/mf-1-forced", "pass", 7, "2026-12-06T15:00:00Z");
-        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/mf-1-forced".to_string()], true).unwrap();
-
-        let v = f.forge.queue_needs_review(Some("r")).unwrap();
-        let got: Vec<String> = v.as_array().unwrap().iter().map(|i| i["ref"].as_str().unwrap().trim_start_matches("refs/heads/").to_string()).collect();
-        assert_eq!(got, ["agent/mf-1-req-old", "agent/mf-1-req-new", "agent/mf-1-green"], "{v}");
-        assert!(v.as_array().unwrap().iter().all(|i| i["needs_review"] == true && i["draft"] == false), "{v}");
-        let text = crate::client::queue::queue_needs_review(&v);
-        let old_at = text.find("agent/mf-1-req-old").unwrap();
-        let new_at = text.find("agent/mf-1-req-new").unwrap();
-        let green_at = text.find("agent/mf-1-green").unwrap();
-        assert!(old_at < new_at && new_at < green_at, "{text}");
-        assert!(!text.contains("agent/mf-1-draft") && !text.contains("agent/mf-1-approved") && !text.contains("agent/mf-1-changes") && !text.contains("agent/mf-1-fail") && !text.contains("agent/mf-1-merged") && !text.contains("agent/mf-1-forced"), "{text}");
-    }
-
-    #[test]
-    fn concurrent_needs_review_reads_share_one_background_board_build_and_return_the_last_copy() {
-        // mf-cv9 review: the reviewer's sweep uses the cached board, not an unguarded build per
-        // request. Two concurrent sweeps while the dirty board rebuild is slow return the last
-        // copy at once and start one background build, not one per request.
-        let f = crate::testfx::fx();
-        let sha = f.commit("agent/mf-1-green", Some("main"), "green");
-        f.note_on(&sha, "refs/heads/agent/mf-1-green", "pass", 1, "2026-12-09T10:00:00Z");
-        let warm = f.forge.queue_needs_review(Some("r")).unwrap();
-        assert_eq!(warm.as_array().unwrap().len(), 1, "the first copy lists the green head: {warm}");
-        let path = f.forge.root.repo_path("r").unwrap();
-        board_test_reset(&path);
-        board_test_set_delay(&path, 500);
-        mark_queue_dirty(&f.forge.root.dir, "r");
-        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let (v1, v2, worst) = std::thread::scope(|sc| {
-            let forge = &f.forge;
-            let mut hs = vec![];
-            for _ in 0..2 {
-                let gate = gate.clone();
-                hs.push(sc.spawn(move || {
-                    gate.wait();
-                    let t = std::time::Instant::now();
-                    let v = forge.queue_needs_review(Some("r")).unwrap();
-                    (v, t.elapsed())
-                }));
-            }
-            let (v1, e1) = hs.remove(0).join().unwrap();
-            let (v2, e2) = hs.remove(0).join().unwrap();
-            (v1, v2, e1.max(e2))
-        });
-        assert!(worst < std::time::Duration::from_millis(300), "a sweep waited {worst:?} for the delayed board");
-        for v in [&v1, &v2] {
-            let row = &v.as_array().unwrap()[0];
-            assert_eq!(row["ref"], "refs/heads/agent/mf-1-green", "{v}");
-            assert!(row["queue_age_s"].as_u64().is_some(), "the returned copy says its age: {row}");
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let (now, peak, done) = board_test_snapshot(&path);
-            assert!(peak <= 1, "board builds overlapped: peak {peak}");
-            if done >= 1 && now == 0 {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "the dirty board was never rebuilt or did not finish: done {done}, in flight {now}");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-    }
-
-    #[test]
-    fn queue_known_serves_the_warm_board_and_a_cold_answer_is_pending_with_a_null_age() {
-        // mf-cv9 review: the watch hub's source stays queue_known: a warm whole-board copy (the
-        // warmer now builds it at low priority) answers with numeric queue_age_s; before that a
-        // cold known-only answer says pending with a null age, as mf-83s expects.
-        let f = crate::testfx::fx();
-        let sha = f.commit("agent/a", Some("main"), "a");
-        f.note_on(&sha, "refs/heads/agent/a", "pass", 1, "2026-12-15T10:00:00Z");
-        let cold = f.forge.queue_known(Some("r")).unwrap();
-        let row = cold.as_array().unwrap().iter().find(|r| r["ref"] == "refs/heads/agent/a").expect("cold known-only row");
-        assert!(row["queue_age_s"].is_null(), "{row}");
-        assert_eq!(row["waiting_on"].as_str(), Some("pending"), "{row}");
-        assert!(row["merge"].is_null(), "no merge check in a cold known-only answer: {row}");
-        // The board copy built (normally by the warmer) is what queue_known serves next.
-        let board = f.forge.queue_fresh(Some("r")).unwrap();
-        assert!(board.as_array().unwrap().iter().any(|r| r["ref"] == "refs/heads/agent/a"), "{board}");
-        let warm = f.forge.queue_known(Some("r")).unwrap();
-        let row = warm.as_array().unwrap().iter().find(|r| r["ref"] == "refs/heads/agent/a").expect("warm row");
-        assert!(row["queue_age_s"].as_u64().is_some(), "{row}");
-        assert_ne!(row["waiting_on"].as_str(), Some("pending"), "{row}");
-        assert_eq!(row["merge"].as_str(), Some("ready"), "{row}");
-        // ?known=1 is the cached whole-board form, not the asker's default view.
-        let all = f.forge.queue_known(None).unwrap();
-        assert!(all.as_array().unwrap().iter().any(|r| r["ref"] == "refs/heads/agent/a"), "{all}");
-    }
-
-    #[test]
-    fn a_malformed_repo_config_falls_back_to_the_defaults_in_the_queue() {
-        // mf-b38.3 review: a broken .mf/config.toml on main must not fail the queue view.
-        let f = crate::testfx::fx();
-        f.commit_file("main", None, ".mf/config.toml", "not = [valid");
-        assert!(crate::repoconf::RepoConfig::load(&f.bare).is_err());
-        assert!(f.forge.queue(Some("r")).is_ok(), "the queue view still answers with the defaults");
-    }
-
-    #[test]
-    fn a_runs_log_streams_file_by_file_with_its_headers() {
-        // mf-ni4: run logs are streamed as files are read, not loaded whole per request.
-        let f = crate::testfx::fx();
-        let dir = f.forge.root.logs_dir().join("r");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(crate::ci::log_file(&dir, 9, Some("ci/test")), "test out\n").unwrap();
-        std::fs::write(crate::ci::log_file(&dir, 9, Some("build/job")), "build out\n").unwrap();
-        std::fs::write(crate::ci::log_file(&dir, 9, None), "run notice\n").unwrap();
-        use std::io::Read as _;
-        let (mut s, len) = f.forge.run_log_stream("r", 9, None).unwrap();
-        let mut got = String::new();
-        s.read_to_string(&mut got).unwrap();
-        let want = "run notice\n===== build/job\nbuild out\n===== ci/test\ntest out\n";
-        assert_eq!((got.as_str(), len), (want, want.len() as u64));
-        let (mut one, len) = f.forge.run_log_stream("r", 9, Some("ci/test")).unwrap();
-        let mut got = String::new();
-        one.read_to_string(&mut got).unwrap();
-        assert_eq!((got.as_str(), len), ("test out\n", 9), "one job's log has no header");
-        assert!(f.forge.run_log_stream("r", 9, Some("ci/none")).is_err());
-        assert!(f.forge.run_log_stream("r", 10, None).is_err());
-    }
-
-    #[test]
-    fn a_run_log_that_grows_is_cut_at_its_opened_size_and_a_shrinking_one_is_padded_and_says_so() {
-        // mf-ni4 review: each file keeps its own opened size, so a live log growing after open
-        // can't eat the later jobs' bytes, and a shrunk log still writes its promised length.
-        let f = crate::testfx::fx();
-        let dir = f.forge.root.logs_dir().join("r");
-        std::fs::create_dir_all(&dir).unwrap();
-        let first = crate::ci::log_file(&dir, 28, Some("build/job"));
-        let second = crate::ci::log_file(&dir, 28, Some("ci/test"));
-        std::fs::write(&first, "build out\n").unwrap();
-        std::fs::write(&second, "test out\n").unwrap();
-        use std::io::{Read as _, Write as _};
-        let (mut s, len) = f.forge.run_log_stream("r", 28, None).unwrap();
-        std::fs::OpenOptions::new().append(true).open(&first).unwrap().write_all(b"MORE\n").unwrap();
-        let mut got = String::new();
-        s.read_to_string(&mut got).unwrap();
-        let want = "===== build/job\nbuild out\n===== ci/test\ntest out\n";
-        assert_eq!((got.as_str(), len), (want, want.len() as u64), "growth doesn't take the next job's bytes");
-
-        let third = crate::ci::log_file(&dir, 29, Some("build/job"));
-        let fourth = crate::ci::log_file(&dir, 29, Some("ci/test"));
-        std::fs::write(&third, format!("old log\n{}", "x".repeat(1024))).unwrap();
-        std::fs::write(&fourth, "test out\n").unwrap();
-        let (mut s, len) = f.forge.run_log_stream("r", 29, None).unwrap();
-        std::fs::write(&third, "x\n").unwrap();
-        let mut got = String::new();
-        s.read_to_string(&mut got).unwrap();
-        assert_eq!(got.len() as u64, len, "the short file is padded to the promised length");
-        assert!(got.contains("shrank while streaming"), "{got}");
-        assert!(got.ends_with("===== ci/test\ntest out\n"), "later files still follow: {got}");
-    }
-
 }
+
+impl Forge {
+    /// The package store owns every file and version record under packages/ (mf-chb.6).
+    fn check_package(&self, repo: &str, package: Option<&str>, version: Option<&str>) -> Result<()> {
+        self.repo(repo)?;
+        if let Some(package) = package {
+            check("package", package)?;
+        }
+        if let Some(version) = version {
+            check("version", version)?;
+        }
+        Ok(())
+    }
+
+    /// The repo's packages: how many versions each has, its newest, and how many are pinned
+    /// (mf-2wg's package page).
+    pub fn package_list(&self, repo: &str) -> Result<serde_json::Value> {
+        self.check_package(repo, None, None)?;
+        let pins = self.package_pins(repo).unwrap_or_default();
+        let mut out = vec![];
+        for name in self.packages.packages(repo)? {
+            if !valid_name(&name) {
+                continue;
+            }
+            let mut versions = self.packages.versions(repo, &name)?;
+            versions.sort_by_key(|a| std::cmp::Reverse(a.id));
+            let pinned = pins.iter().filter(|p| p.package == name).count();
+            out.push(serde_json::json!({
+                "package": name,
+                "versions": versions.len(),
+                "newest": versions.first().map(|v| v.version.clone()),
+                "newest_created": versions.first().map(|v| v.created.clone()),
+                "pinned": pinned,
+            }));
+        }
+        out.sort_by(|a, b| a["package"].as_str().cmp(&b["package"].as_str()));
+        Ok(serde_json::Value::Array(out))
+    }
+
+    /// A package's versions, newest first.
+    pub fn package_versions(&self, repo: &str, package: &str) -> Result<Vec<VersionInfo>> {
+        self.check_package(repo, Some(package), None)?;
+        let mut out = self.packages.versions(repo, package)?;
+        out.sort_by_key(|a| std::cmp::Reverse(a.id));
+        Ok(out)
+    }
+
+    pub fn package_version(&self, repo: &str, package: &str, version: &str) -> Result<VersionInfo> {
+        self.check_package(repo, Some(package), Some(version))?;
+        self.packages.version(repo, package, version)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))
+    }
+
+    /// A version as the packages page reads it (mf-2wg): its own record, whether it is pinned,
+    /// and whether it carries a signature. Old CI versions get their commit from a 40-hex version.
+    pub fn package_version_view(&self, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        let v = self.package_version(repo, package, version)?;
+        self.version_view(repo, v)
+    }
+
+    /// A package's versions, newest first, each as the page reads it (mf-2wg).
+    pub fn package_versions_view(&self, repo: &str, package: &str) -> Result<serde_json::Value> {
+        let versions = self.package_versions(repo, package)?;
+        versions.into_iter().map(|v| self.version_view(repo, v)).collect::<Result<Vec<_>>>().map(serde_json::Value::Array)
+    }
+
+    fn version_view(&self, repo: &str, v: VersionInfo) -> Result<serde_json::Value> {
+        let pinned = self.pin_of(repo, &v.package, &v.version)?.is_some();
+        let signed = v.files.iter().any(|f| f.name.ends_with(".sig"));
+        let commit = v.commit.clone().or_else(|| {
+            (v.version.len() == 40 && v.version.bytes().all(|b| b.is_ascii_hexdigit())).then(|| v.version.clone())
+        });
+        let mut j = serde_json::to_value(&v).map_err(|e| Error::Internal(e.into()))?;
+        j["pinned"] = serde_json::json!(pinned);
+        j["signed"] = serde_json::json!(signed);
+        j["commit"] = serde_json::json!(commit);
+        Ok(j)
+    }
+
+    /// A file to download: its reader and size.
+    pub fn package_file(&self, repo: &str, package: &str, version: &str, file: &str) -> Result<(Box<dyn Read + Send>, u64)> {
+        check("file", file)?;
+        let v = self.package_version(repo, package, version)?;
+        let f = v.files.iter().find(|f| f.name == file).ok_or_else(|| Error::NotFound(format!("{package} {version} has no file {file}")))?;
+        Ok((self.packages.open_file(repo, package, version, file)?, f.size))
+    }
+
+    /// Store an uploaded file. The body goes to a temporary file first, so the
+    /// forge's lock is held only to check and move into place, not while it arrives.
+    pub fn package_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read) -> Result<FileInfo> {
+        self.package_upload_meta(p, repo, package, version, file, body, None, None)
+    }
+
+    /// An upload that records the CI run and commit that published it (mf-2wg), for the packages
+    /// page's "by which run and commit". A token's upload names neither.
+    #[allow(clippy::too_many_arguments)]
+    pub fn package_upload_meta(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read, run: Option<u64>, commit: Option<&str>) -> Result<FileInfo> {
+        check("file", file)?;
+        if file == "version.json" {
+            return Err(Error::BadRequest("version.json is microforge's own".into()));
+        }
+        self.check_package(repo, Some(package), Some(version))?;
+        let mut tmp = self.packages.stage(repo)?;
+        let mut hash = Sha256::new();
+        let mut size = 0u64;
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = body.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            if size > MAX_FILE {
+                return Err(Error::BadRequest(format!("{file} is larger than {MAX_FILE} bytes")));
+            }
+            hash.update(&buf[..n]);
+            tmp.write_all(&buf[..n])?;
+        }
+        tmp.as_file().sync_all()?;
+        let info = FileInfo { name: file.into(), size, sha256: hex::encode(hash.finalize()) };
+
+        let _g = self.write.lock().unwrap();
+        let _lock = self.packages.lock_repo(repo)?;
+        let info = self.record_upload(p, repo, package, version, file, info, tmp.path(), run, commit)?;
+        let details = serde_json::json!({ "package": package, "version": version, "file": file, "size": info.size, "sha256": info.sha256 });
+        self.audit(&self.repo(repo)?, p, "package_upload", details);
+        Ok(info)
+    }
+
+    /// Add an uploaded file to its version's version.json, the file put in place: called with
+    /// the packages' lock held.
+    #[allow(clippy::too_many_arguments)]
+    fn record_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, info: FileInfo, staged: &std::path::Path, run: Option<u64>, commit: Option<&str>) -> Result<FileInfo> {
+        let mut v = match self.packages.version(repo, package, version)? {
+            // A version is its creator's (mf-gah.2): no one else adds a file to it, a signed build included.
+            Some(v) if v.created_by != p.actor() => {
+                return Err(Error::Refused(serde_json::json!({
+                    "error": format!("{package} {version} was made by {}: only it adds files to it", v.created_by)
+                })));
+            }
+            Some(v) => v,
+            // A package main's workflows publish is CI's: a token can't create a version in it, so
+            // none can take a version (a commit id) before CI's run publishes it.
+            // So is a release package (mf-wgx.13): only a tag makes its versions, from a signed build.
+            None if p.user != crate::ci::CI_PUBLISHER && {
+                let r = self.repo(repo)?;
+                crate::ci::ci_packages(&r).iter().any(|c| c == package) || crate::ci::signed_publishes(&r).iter().any(|s| crate::ci::release_package(&s.package) == package)
+            } => {
+                return Err(Error::Refused(serde_json::json!({
+                    "error": format!("{package} is published by CI from main's workflows: only CI creates its versions")
+                })));
+            }
+            None => VersionInfo {
+                package: package.into(),
+                version: version.into(),
+                id: self.next_package_id()?,
+                created: now(),
+                created_by: p.actor(),
+                on_behalf_of: p.on_behalf_of(),
+                run,
+                commit: commit.map(str::to_string),
+                files: vec![],
+            },
+        };
+        if v.files.iter().any(|f| f.name == file) {
+            return Err(Error::Refused(serde_json::json!({
+                "error": format!("{package} {version} already has {file}: files never change (delete the version to publish it again)")
+            })));
+        }
+        self.packages.put_file(repo, package, version, file, staged)?;
+        v.files.push(info.clone());
+        self.packages.save_version(repo, package, version, &v)?;
+        Ok(info)
+    }
+
+    /// Delete a whole version (an upload cut short, a wrong build). A pinned one stays until
+    /// it's unpinned.
+    pub fn package_delete(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.check_package(repo, Some(package), Some(version))?;
+        if let Some(pin) = self.pin_of(repo, package, version)? {
+            return Err(Error::Refused(serde_json::json!({
+                "error": format!("{package} {version} is pinned (by {}, {}): unpin it first (mf package unpin)", pin.by, pin.at),
+            })));
+        }
+        let v = self.remove_version(repo, package, version)?;
+        self.audit(&self.repo(repo)?, p, "package_delete", serde_json::json!({ "package": package, "version": version, "files": files_json(&v) }));
+        Ok(serde_json::json!({ "deleted": v }))
+    }
+
+    /// Remove a version's files and record, under the packages lock, and list its files for the
+    /// next backup to remove from the store.
+    pub(crate) fn remove_version(&self, repo: &str, package: &str, version: &str) -> Result<VersionInfo> {
+        self.check_package(repo, Some(package), Some(version))?;
+        let _g = self.write.lock().unwrap();
+        let _lock = self.packages.lock_repo(repo)?;
+        let v = self.packages.version(repo, package, version)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;
+        let mut rels: Vec<String> = v.files.iter().map(|f| format!("{repo}/{package}/{version}/{}", f.name)).collect();
+        rels.push(format!("{repo}/{package}/{version}/version.json"));
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::gone_add(&c, &rels).map_err(Error::Internal)?;
+        self.packages.remove_version(repo, package, version)?;
+        Ok(v)
+    }
+
+    pub fn pin_of(&self, repo: &str, package: &str, version: &str) -> Result<Option<crate::store::Pin>> {
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        let pins = crate::store::pins(&c, repo).map_err(Error::Internal)?;
+        Ok(pins.into_iter().find(|p| p.package == package && p.version == version))
+    }
+
+    /// Keep a version from retention, e.g. the build an installation runs (mf-gah.7).
+    pub fn package_pin(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.package_version(repo, package, version)?;
+        let pin = crate::store::Pin { repo: repo.into(), package: package.into(), version: version.into(), by: p.actor(), at: now() };
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::pin(&c, &pin).map_err(Error::Internal)?;
+        self.audit(&self.repo(repo)?, p, "package_pin", serde_json::json!({ "package": package, "version": version }));
+        Ok(serde_json::json!(pin))
+    }
+
+    pub fn package_unpin(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.check_package(repo, Some(package), Some(version))?;
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        if !crate::store::unpin(&c, repo, package, version).map_err(Error::Internal)? {
+            return Err(Error::NotFound(format!("{package} {version} isn't pinned")));
+        }
+        self.audit(&self.repo(repo)?, p, "package_unpin", serde_json::json!({ "package": package, "version": version }));
+        Ok(serde_json::json!({ "unpinned": { "package": package, "version": version } }))
+    }
+
+    pub fn package_pins(&self, repo: &str) -> Result<Vec<crate::store::Pin>> {
+        self.repo(repo)?;
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::pins(&c, repo).map_err(Error::Internal)
+    }
+
+    /// The next package id, from mf.db's counter (mf-chb.1): never handed out twice.
+    fn next_package_id(&self) -> Result<u64> {
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::next_package_id(&c, &self.root.dir).map_err(Error::Internal)
+    }
+}
+
+/// The in-process forge implementation of [`Worker`] (mf-chb.4).
+#[derive(Clone, Copy)]
+pub struct InProcess<'a> {
+    forge: &'a Forge,
+}
+
+impl<'a> InProcess<'a> {
+    pub fn new(forge: &'a Forge) -> Self {
+        Self { forge }
+    }
+}
+
+impl Worker for InProcess<'_> {
+    fn claim_job(&self, worker: &str, upto: i64) -> anyhow::Result<Option<(i64, Job)>> {
+        let c = crate::store::open(&self.forge.root.dir)?;
+        crate::store::spool_claim(&c, worker, upto)
+    }
+
+    fn finish_claim(&self, id: i64) -> anyhow::Result<()> {
+        finish_claim(self.forge, id)
+    }
+
+    fn append_log(&self, log: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        append_log(log, bytes)
+    }
+
+    fn post_result(&self, repo: &str, note: &CiNote) -> anyhow::Result<()> {
+        let path = self.forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        self.forge.write_ci_note(&path, note).map_err(|e| anyhow::anyhow!("{e:?}"))
+    }
+
+    fn publish_files(&self, req: &PublishRequest<'_>) -> anyhow::Result<()> {
+        publish_files(self, req)
+    }
+}
+
+/// Drop a finished claim's spool row.
+pub fn finish_claim(forge: &Forge, id: i64) -> anyhow::Result<()> {
+    let c = crate::store::open(&forge.root.dir)?;
+    crate::store::spool_done(&c, id)?;
+    Ok(())
+}
+
+/// Reassign a recovered run's spool claim to this worker (mf-chb.3).
+pub fn reassign_claim(forge: &Forge, repo: &str, sha: &str, worker: &str) -> anyhow::Result<Option<i64>> {
+    let c = crate::store::open(&forge.root.dir)?;
+    crate::store::spool_reassign(&c, repo, sha, worker)
+}
+
+/// Drop the claims of workers that are no longer alive (mf-chb.3).
+pub fn drop_claims_but(forge: &Forge, alive: &[String]) -> anyhow::Result<usize> {
+    let c = crate::store::open(&forge.root.dir)?;
+    crate::store::spool_drop_claims_but(&c, alive)
+}
+
+/// Queue a CI run (a rescheduled or interrupted run): the forge side writes the spool.
+pub fn enqueue(forge: &Forge, job: &Job) -> anyhow::Result<()> {
+    crate::hooks::spool_job(&forge.root.dir, job)
+}
+
+/// Publish a passed job's files on main as a package version (mf-22u), signing the files `sign`
+/// names with [release]'s key, signatures last. Called by the forge side of [`Worker`].
+fn publish_files(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> anyhow::Result<()> {
+    let forge = worker.forge;
+    let p = req.publish;
+    let say = |s: String| {
+        let _ = worker.append_log(req.log_path, format!("microforge: {s}\n").as_bytes());
+    };
+    let files = publish_matches(req.dir, &p.files)?;
+    let signing: Vec<&(String, PathBuf)> = files.iter().filter(|(r, _)| p.sign.iter().any(|s| crate::workflow::path_match(s, r))).collect();
+    let key = if signing.is_empty() {
+        None
+    } else {
+        match crate::release::ReleaseConfig::load(&forge.root)? {
+            // No signing set up on this server yet: publish nothing, rather than a version with
+            // files and no .sig (which installers take for an upload cut short), and pass.
+            None => {
+                say(format!("publish: {} would be signed, but this server has no [release] (its key) yet: published nothing", p.package));
+                return Ok(());
+            }
+            // Set up but its key unreadable: a real fault, so the job errors.
+            Some(rc) => Some((crate::release::load_key(&rc.key_file)?, rc.environment)),
+        }
+    };
+    let version = p.version_for(req.sha);
+    if forge.package_version(req.repo, &p.package, &version).is_ok() {
+        bail!("publish: {} {version} exists already (versions never change: delete it to publish again)", p.package);
+    }
+    let ci = Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    let up = |name: &str, body: &mut dyn Read| forge.package_upload_meta(&ci, req.repo, &p.package, &version, name, body, Some(req.run), Some(req.sha)).map_err(|e| anyhow::anyhow!("publish: {name}: {e:?}"));
+    let mut sums = vec![];
+    for (rel, path) in &files {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let info = up(name, &mut std::fs::File::open(path)?)?;
+        say(format!("published {} {version}: {name} ({} bytes, sha256 {})", p.package, info.size, info.sha256));
+        sums.push((rel.clone(), name.to_string(), info.sha256));
+    }
+    if let Some((key, environment)) = key {
+        let stem = req.job_id.split('/').next().unwrap_or("");
+        let workflow = [".yml", ".yaml"]
+            .iter()
+            .map(|ext| format!("{}/{stem}{ext}", crate::workflow::DIR))
+            .find(|f| crate::git::read_blob(req.repo_path, &format!("{}:{f}", req.sha)).ok().flatten().is_some())
+            .unwrap_or_else(|| format!("{}/{stem}.yml", crate::workflow::DIR));
+        let prov = crate::release::Provenance { repo: req.repo, commit: req.sha, git_ref: req.git_ref, workflow: &workflow, run_id: req.run, run_attempt: req.attempt, environment: &environment };
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        for (rel, name, sha) in &sums {
+            if !signing.iter().any(|(r, _)| r == rel) {
+                continue;
+            }
+            let sig = crate::release::sign(&key, name, sha, &prov, at);
+            up(&format!("{name}.sig"), &mut sig.as_bytes())?;
+            say(format!("signed {name}: {name}.sig (key {})", crate::release::public(&key).1));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

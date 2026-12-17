@@ -1005,7 +1005,7 @@ fn lfs_route(forge: &Forge, p: &Principal, req: &mut Request, path: &str, query:
     if let Err(e) = forge.repo(repo) {
         return Some(lfs_error(e));
     }
-    let lfs = match crate::lfs::Lfs::for_forge(forge) {
+    let lfs = match crate::lfs::Lfs::for_root(&forge.root) {
         Ok(Some(l)) => l,
         // No [lfs] in mf.toml: LFS is off, and the batch API says so.
         Ok(None) => return Some(lfs_json(501, &json!({ "message": "Git LFS is not enabled on this server" }))),

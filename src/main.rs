@@ -18,6 +18,7 @@ mod diff;
 mod forge;
 mod git;
 mod hooks;
+mod hook_commands;
 mod identity_api;
 mod http;
 mod lfs;
@@ -1029,7 +1030,7 @@ fn run(cli: Cli) -> Result<i32> {
             forge::spawn_queue_warmer(forge.clone());
             // Copies review notes into review refs, once per repo (mf-t50.1), off the start's path.
             let f = forge.clone();
-            std::thread::spawn(move || review::migrate_all(&f));
+            std::thread::spawn(move || forge::migrate_all(&f));
             let tls = match tls {
                 Some((tl, c, k)) => Some((tl, tls::config(&c, &k)?)),
                 None => None,
@@ -1546,8 +1547,8 @@ fn run(cli: Cli) -> Result<i32> {
             client()?.review_thread(&repo()?, serde_json::json!({ "ref": branch, "act": "reopen", "thread": thread, "body": message }))?
         }
         Cmd::Review { cmd: ReviewCmd::Threads { branch, open } } => client()?.review_threads(&repo()?, branch, *open)?,
-        Cmd::Hook { cmd: HookCmd::Update { refname, old, new } } => return Ok(hooks::run_update(refname, old, new)),
-        Cmd::Hook { cmd: HookCmd::PostReceive } => hooks::run_post_receive()?,
+        Cmd::Hook { cmd: HookCmd::Update { refname, old, new } } => return Ok(hook_commands::run_update(refname, old, new)),
+        Cmd::Hook { cmd: HookCmd::PostReceive } => hook_commands::run_post_receive()?,
         Cmd::Hook { cmd: HookCmd::Install { path } } => hooks::install(path)?,
         Cmd::GitCredential { action, token_file } => {
             // git sends key=value lines; drain them so it never blocks writing.

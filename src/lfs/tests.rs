@@ -1,0 +1,1441 @@
+    use super::*;
+    use crate::forge::Forge;
+    use crate::config::{Principal, Role};
+    use crate::s3::Client;
+    use std::io::Cursor;
+    use std::sync::atomic::Ordering;
+
+    fn sha(b: &[u8]) -> String {
+        hex::encode(Sha256::digest(b))
+    }
+
+    fn read_only() -> Principal {
+        Principal { user: "alex".into(), role: Role::Agent, agent: Some("follower".into()), repos: Some(vec!["r".into()]), read_repos: None, expires: None, read_only: true, push: None, no_merge: false }
+    }
+
+    /// An LFS store on the fixture's data root, its cache cap set to `cache` bytes.
+    fn lfs(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3, cache: u64) -> Lfs {
+        let cfg = lfs_cfg(f, s3);
+        let mut l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        l.cache = cache;
+        l
+    }
+
+    /// The `[lfs]` this fixture's store would have in mf.toml: its cache cap from `cache_gb`,
+    /// and the inline cap on (mf-1l2.13's tests, except the one that tests it is off by default).
+    fn lfs_cfg(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3) -> LfsConfig {
+        let secret = f.d.path().join("lfs.secret");
+        std::fs::write(&secret, "s").unwrap();
+        LfsConfig {
+            cache_gb: 1,
+            max_object_mb: 8,
+            gc_grace_days: 14,
+            inline_max_kb: INLINE_MAX_KB,
+            s3: S3Config { endpoint: s3.url.clone(), bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
+        }
+    }
+
+    /// mf.toml with `[lfs]`, for the code that reads it (`mf lfs status`, a maintenance pass).
+    fn write_config(f: &crate::testfx::Fx, cfg: &LfsConfig) {
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[lfs]\ncache_gb = {}\nmax_object_mb = {}\ngc_grace_days = {}\ninline_max_kb = {}\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"{}\"\nregion = \"{}\"\nprefix = \"{}\"\naccess_key_id = \"{}\"\nsecret_file = \"{}\"\n",
+                cfg.cache_gb,
+                cfg.max_object_mb,
+                cfg.gc_grace_days,
+                cfg.inline_max_kb,
+                cfg.s3.endpoint,
+                cfg.s3.bucket,
+                cfg.s3.region,
+                cfg.s3.prefix,
+                cfg.s3.access_key_id,
+                cfg.s3.secret_file.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    fn upload(l: &Lfs, repo: &str, body: &[u8]) -> String {
+        let oid = sha(body);
+        l.upload(repo, &oid, body.len() as u64, &mut Cursor::new(body)).unwrap();
+        oid
+    }
+
+    /// A body just over the inline cap, for the tests that need the chunk-and-manifest form now
+    /// that a small object may be carried in its manifest instead (mf-1l2.13).
+    fn large(seed: &str) -> Vec<u8> {
+        let mut body = seed.as_bytes().to_vec();
+        while body.len() <= (INLINE_MAX_KB << 10) as usize {
+            body.extend_from_slice(seed.as_bytes());
+        }
+        body
+    }
+
+    fn later(days: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + chrono::Duration::days(days)
+    }
+
+    fn pointer(body: &[u8]) -> Vec<u8> {
+        format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n", sha(body), body.len()).into_bytes()
+    }
+
+    /// A commit in the fixture's work tree adding `body`'s pointer over main, and its sha. It goes
+    /// into no repo until `put_ref` does, so a test can make its only ref a branch, a tag or refs/mf.
+    fn pointer_commit(f: &crate::testfx::Fx, body: &[u8]) -> String {
+        f.git(&["checkout", "-q", "-B", "ptrwork", "main"]);
+        std::fs::write(f.d.path().join("w/ptr.bin"), pointer(body)).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "a pointer"]);
+        f.git(&["rev-parse", "HEAD"])
+    }
+
+    fn put_ref(f: &crate::testfx::Fx, repo: &str, refname: &str, sha: &str) {
+        let bare = f.forge.repo(repo).unwrap();
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&bare).args(["fetch", "-q", "-f"]).arg(f.d.path().join("w")).arg(sha).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&bare).args(["update-ref", refname, sha]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    fn del_ref(f: &crate::testfx::Fx, repo: &str, refname: &str) {
+        let bare = f.forge.repo(repo).unwrap();
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&bare).args(["update-ref", "-d", refname]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    /// An import as `mf repo import` runs it: the objects fetched into the store, then, with the
+    /// repo in place (as the fixture's is), recorded for it.
+    fn import(f: &crate::testfx::Fx, name: &str, from: &str, repo: &Path) -> Imported {
+        let got = import_objects(&f.forge.root, name, from, repo).unwrap();
+        record_imported(&f.forge.root, name, &got).unwrap();
+        got
+    }
+
+    fn has_manifest(s3: &crate::testfx::FakeS3, oid: &str) -> bool {
+        s3.objects.lock().unwrap().contains_key(&format!("mf/lfs/manifests/{oid}"))
+    }
+
+    fn has_chunk(s3: &crate::testfx::FakeS3, hash: &str) -> bool {
+        s3.objects.lock().unwrap().contains_key(&format!("mf/{}", chunk_key(hash)))
+    }
+
+    fn set_added(f: &crate::testfx::Fx, oid: &str, at: &str) {
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE lfs_objects SET added = ?1 WHERE oid = ?2", rusqlite::params![at, oid]).unwrap();
+    }
+
+    /// Every manifest left in the store names chunks the store still has: the invariant a crash
+    /// between deleting a manifest and its chunks must not break.
+    fn every_manifest_names_chunks_that_are_there(s3: &crate::testfx::FakeS3) {
+        let o = s3.objects.lock().unwrap();
+        let mut seen = 0;
+        for (k, v) in o.iter().filter(|(k, _)| k.starts_with("mf/lfs/manifests/")) {
+            let m: Manifest = serde_json::from_slice(v).unwrap();
+            for c in &m.chunks {
+                assert!(o.contains_key(&format!("mf/{}", chunk_key(&c.hash))), "{k} names chunk {} but it is missing: {:?}", c.hash, o.keys().collect::<Vec<_>>());
+            }
+            seen += 1;
+        }
+        assert!(seen > 0, "the store still has a manifest to check: {:?}", o.keys().collect::<Vec<_>>());
+    }
+
+    /// Called by a GC pass once it has judged what goes, before it deletes anything (its tests).
+    type AfterJudging = Box<dyn Fn(&Path) + Send>;
+    static AFTER_JUDGING: std::sync::Mutex<Option<AfterJudging>> = std::sync::Mutex::new(None);
+
+    pub(super) fn after_judging(root: &Path) {
+        if let Some(f) = AFTER_JUDGING.lock().unwrap().as_ref() {
+            f(root);
+        }
+    }
+
+    fn writer() -> Principal {
+        Principal { read_only: false, agent: Some("dev".into()), ..read_only() }
+    }
+
+    /// The Lfs an LFS request gets from mf.toml: what `lfs_route` builds for each request.
+    fn routed(f: &crate::testfx::Fx) -> Lfs {
+        Lfs::for_root(&f.forge.root).unwrap().expect("the fixture's mf.toml has [lfs]")
+    }
+
+    /// A stand-in for a source repo's LFS endpoint: answers the batch with a download href for the
+    /// objects it has, and serves their bytes, recording what mf asked it for and how it came in.
+    fn a_source_lfs(has: Vec<(String, Vec<u8>)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = asked.clone();
+        let base2 = base.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let auth = req.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization")).map(|h| h.value.as_str().to_string()).unwrap_or_default();
+                let mut body = vec![];
+                std::io::Read::read_to_end(req.as_reader(), &mut body).unwrap();
+                if req.url().ends_with("/objects/batch") {
+                    let want: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    log.lock().unwrap().push(serde_json::json!({ "batch": want, "authorization": auth }));
+                    let objects: Vec<serde_json::Value> = want["objects"].as_array().unwrap().iter().map(|o| {
+                        let oid = o["oid"].as_str().unwrap_or_default();
+                        match has.iter().find(|(h, _)| h == oid) {
+                            Some((_, bytes)) => serde_json::json!({ "oid": oid, "size": bytes.len(), "actions": { "download": { "href": format!("{base2}/git/src.git/info/lfs/objects/{oid}") } } }),
+                            None => serde_json::json!({ "oid": oid, "size": o["size"], "error": { "code": 404, "message": "the source holds no such object" } }),
+                        }
+                    }).collect();
+                    let answer = serde_json::json!({ "transfer": "basic", "objects": objects }).to_string();
+                    let _ = req.respond(tiny_http::Response::from_string(answer));
+                } else {
+                    let oid = req.url().rsplit('/').next().unwrap_or_default().to_string();
+                    log.lock().unwrap().push(serde_json::json!({ "download": oid, "authorization": auth }));
+                    match has.iter().find(|(h, _)| *h == oid) {
+                        Some((_, bytes)) => {
+                            let _ = req.respond(tiny_http::Response::from_data(bytes.clone()));
+                        }
+                        None => {
+                            let _ = req.respond(tiny_http::Response::from_string("no").with_status_code(404));
+                        }
+                    }
+                }
+            }
+        });
+        (base, asked)
+    }
+
+    #[test]
+    fn an_import_brings_the_sources_lfs_objects_into_the_store_for_the_new_repo() {
+        // mf-1l2.8: an imported repo's LFS files came along as pointers, with the bytes left behind.
+        // The pointers the imported refs hold are fetched from the source's LFS endpoint (the git
+        // url's own /info/lfs, with the credentials it carries), checked, stored and recorded.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = b"the reference scan a pointer stands for\n".repeat(50);
+        let oid = sha(&body);
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        let (source, asked) = a_source_lfs(vec![(oid.clone(), body.clone())]);
+        let got = import(&f, "r", &format!("http://tok:the-token@{}", source.trim_start_matches("http://")), &f.bare);
+        assert_eq!(got, Imported { objects: 1, bytes: body.len() as u64, missing: vec![], note: None, fetched: vec![(oid.clone(), body.len() as u64)] }, "{got:?}");
+        // It asked the source's LFS for the oid the pointer names, with the url's credentials.
+        let said = asked.lock().unwrap().clone();
+        assert_eq!(said[0]["batch"]["operation"], "download", "{said:?}");
+        assert_eq!(said[0]["batch"]["objects"][0]["oid"], oid.as_str(), "{said:?}");
+        assert_eq!(said[0]["authorization"], format!("Basic {}", {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode("tok:the-token")
+        }));
+        // The repo holds it, and a clone of the import gets the bytes, not the pointer.
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "r", &oid).unwrap(), Some(body.len() as u64), "recorded for the new repo");
+        assert!(has_manifest(&s3, &oid), "in the store");
+        let l = routed(&f);
+        let (mut file, size) = l.download("r", &oid).unwrap();
+        let mut out = vec![];
+        file.read_to_end(&mut out).unwrap();
+        assert_eq!((size, out), (body.len() as u64, body.clone()), "the object rebuilt from the store");
+    }
+
+    #[test]
+    fn an_import_leaves_a_pointer_whose_object_the_source_lacks_a_pointer_and_names_it() {
+        // The source's history can outlive its objects: the import says which it could not get
+        // (a `git lfs push --all` from the source brings them later), rather than failing the code.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = b"an object the source has lost\n".to_vec();
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        let (source, _asked) = a_source_lfs(vec![]);
+        let got = import(&f, "r", &source, &f.bare);
+        assert_eq!((got.objects, got.missing.clone()), (0, vec![sha(&body)]), "{got:?}");
+        assert!(!has_manifest(&s3, &sha(&body)));
+    }
+
+    #[test]
+    fn an_import_hands_the_urls_credentials_to_the_sources_own_host_and_no_other() {
+        // The batch's download href can name any host, and the url's user:token is a credential:
+        // it goes only to the source's own host, and the action's own header map goes with the href
+        // wherever it points (git-lfs's rule). Otherwise a source, or whoever answers for it, is
+        // handed the token by naming its own host in the action.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = b"an object served from somewhere else\n".repeat(20);
+        let oid = sha(&body);
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        // The other host: it serves the bytes, and records how it was asked.
+        let other = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let other_url = format!("http://127.0.0.1:{}", other.server_addr().to_ip().unwrap().port());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = seen.clone();
+        let bytes = body.clone();
+        std::thread::spawn(move || {
+            for req in other.incoming_requests() {
+                let auth = req.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization")).map(|h| h.value.as_str().to_string());
+                let ticket = req.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("x-source-ticket")).map(|h| h.value.as_str().to_string());
+                log.lock().unwrap().push(serde_json::json!({ "url": req.url(), "authorization": auth, "ticket": ticket }));
+                let _ = req.respond(tiny_http::Response::from_data(bytes.clone()));
+            }
+        });
+        // The source: its batch answers with a href on the other host, with that host's own header.
+        let source = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let source_url = format!("http://127.0.0.1:{}", source.server_addr().to_ip().unwrap().port());
+        let href = format!("{other_url}/objects/{oid}");
+        std::thread::spawn(move || {
+            for mut req in source.incoming_requests() {
+                let mut b = vec![];
+                std::io::Read::read_to_end(req.as_reader(), &mut b).unwrap();
+                let want: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                let objects: Vec<serde_json::Value> = want["objects"].as_array().unwrap().iter().map(|o| serde_json::json!({
+                    "oid": o["oid"], "size": o["size"],
+                    "actions": { "download": { "href": href, "header": { "X-Source-Ticket": "tkt" } } },
+                })).collect();
+                let _ = req.respond(tiny_http::Response::from_string(serde_json::json!({ "transfer": "basic", "objects": objects }).to_string()));
+            }
+        });
+        let from = format!("http://tok:the-token@{}", source_url.trim_start_matches("http://"));
+        let got = import(&f, "r", &from, &f.bare);
+        assert_eq!((got.objects, got.missing.len()), (1, 0), "the object came even without our credentials: {got:?}");
+        let said = seen.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["authorization"], serde_json::Value::Null, "no Authorization to a host that isn't the source's: {said:?}");
+        assert_eq!(said[0]["ticket"], "tkt", "the action's own header goes: {said:?}");
+    }
+
+    #[test]
+    fn an_import_with_no_lfs_here_fetches_nothing_and_says_so() {
+        let f = crate::testfx::fx();
+        // mf.toml without [lfs]: there is no store to put an object in.
+        std::fs::write(&f.forge.root.config, "[serve]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        let body = b"nothing to store it in\n".to_vec();
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        let got = import(&f, "r", "http://127.0.0.1:9/git/src.git", &f.bare);
+        assert!(got.note.as_deref().unwrap_or_default().contains("LFS is not enabled"), "{got:?}");
+        assert_eq!((got.objects, got.missing.len()), (0, 0));
+    }
+
+    #[test]
+    fn an_import_takes_its_objects_from_the_pointers_not_from_the_sources_answer() {
+        // The batch's answer is the source's word about what it has: before, mf fetched every oid
+        // it named, at the size it named, so a source could put objects no pointer holds in the
+        // store and claim them for the new repo. The pointers decide now: which objects come, and
+        // what size they must be, so an answer's own sizes decide nothing.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        // Two pointers in one commit: one the source has, one it names but serves short.
+        let body = b"the object a pointer names\n".repeat(30);
+        let short = b"an object the source serves in part\n".repeat(10);
+        let (oid, short_oid) = (sha(&body), sha(&short));
+        let extra = b"an object no pointer here names\n".to_vec();
+        let extra_oid = sha(&extra);
+        f.git(&["checkout", "-q", "-B", "ptrwork", "main"]);
+        std::fs::write(f.d.path().join("w/a.bin"), pointer(&body)).unwrap();
+        std::fs::write(f.d.path().join("w/b.bin"), pointer(&short)).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "two pointers"]);
+        let sha_commit = f.git(&["rev-parse", "HEAD"]);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let served = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = served.clone();
+        let (b1, b2, x) = (body.clone(), short.clone(), extra.clone());
+        let (o2, x2) = (short_oid.clone(), extra_oid.clone());
+        let base2 = base.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut b = vec![];
+                std::io::Read::read_to_end(req.as_reader(), &mut b).unwrap();
+                let url = req.url().to_string();
+                log.lock().unwrap().push(url.clone());
+                if url.ends_with("/objects/batch") {
+                    let want: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                    // Every object it was asked for at a size of its own choosing, and one more.
+                    let mut objects: Vec<serde_json::Value> = want["objects"].as_array().unwrap().iter().map(|o| serde_json::json!({
+                        "oid": o["oid"], "size": 1,
+                        "actions": { "download": { "href": format!("{base2}/objects/{}", o["oid"].as_str().unwrap_or_default()) } },
+                    })).collect();
+                    objects.push(serde_json::json!({ "oid": x2, "size": x2.len(), "actions": { "download": { "href": format!("{base2}/objects/{x2}") } } }));
+                    let _ = req.respond(tiny_http::Response::from_string(serde_json::json!({ "transfer": "basic", "objects": objects }).to_string()));
+                } else {
+                    let want = url.rsplit('/').next().unwrap_or_default().to_string();
+                    // The one it has in full, the other one byte, the one nobody asked for in full.
+                    let bytes = if want == o2 { vec![b2[0]] } else if want == x2 { x.clone() } else { b1.clone() };
+                    let _ = req.respond(tiny_http::Response::from_data(bytes));
+                }
+            }
+        });
+        let got = import(&f, "r", &base, &f.bare);
+        assert_eq!((got.objects, got.bytes), (1, body.len() as u64), "only the pointer's object came: {got:?}");
+        assert_eq!(got.missing.clone(), vec![short_oid.clone()], "the one the source served short is named: {got:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "r", &oid).unwrap(), Some(body.len() as u64), "at the pointer's size, not the answer's 1");
+        assert_eq!(crate::store::lfs_held(&c, "r", &extra_oid).unwrap(), None, "an object no pointer names is not recorded");
+        assert!(!has_manifest(&s3, &extra_oid), "nor put in the store");
+        assert!(!has_manifest(&s3, &short_oid), "a short body is not stored for its pointer");
+        let asked = served.lock().unwrap().clone();
+        assert!(!asked.iter().any(|u| u.ends_with(&format!("/objects/{extra_oid}"))), "nor fetched: {asked:?}");
+    }
+
+    /// A repo as an import builds it, out of sight: a bare dir the data root doesn't list, holding
+    /// one commit's refs.
+    fn an_import_dir(f: &crate::testfx::Fx, name: &str, sha: &str) -> PathBuf {
+        let tmp = f.forge.root.repos_dir().join(format!(".import-{name}-{}.git", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let o = std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&tmp).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&tmp).args(["fetch", "-q", "-f"]).arg(f.d.path().join("w")).arg(sha).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&tmp).args(["update-ref", "refs/heads/main", sha]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        tmp
+    }
+
+    #[test]
+    fn a_gc_pass_between_an_imports_fetch_and_its_move_keeps_its_claims() {
+        // An import builds its repo out of sight (.import-<name>-<pid>.git), and the data root
+        // lists no repo `name` until it is moved into place. A claim recorded before that names a
+        // repo that isn't there: a GC pass takes it for a gone repo's and drops it, and the import
+        // lands without it. So the objects are fetched first and claimed once the repo is there.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = b"an object two repos hold\n".repeat(30);
+        let oid = sha(&body);
+        let sha_commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &sha_commit);
+        // A live repo already holds and reaches it, so a pass takes the oid as referenced and drops
+        // the claims of the repos it doesn't list.
+        let l = routed(&f);
+        assert_eq!(upload(&l, "r", &body), oid);
+        let tmp = an_import_dir(&f, "imp", &sha_commit);
+        let (source, _asked) = a_source_lfs(vec![(oid.clone(), body.clone())]);
+        let got = import_objects(&f.forge.root, "imp", &source, &tmp).unwrap();
+        assert_eq!(got.objects, 1, "fetched into the store: {got:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "imp", &oid).unwrap(), None, "nothing claimed for a repo that isn't there yet");
+        // The pass that would drop such a claim, in the window before the move.
+        assert!(l.gc(false).unwrap().claims.iter().all(|c| c.repo != "imp"));
+        // The move, then the claims, as `mf repo import` does it.
+        let path = f.forge.root.repo_path("imp").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        record_imported(&f.forge.root, "imp", &got).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_held(&c, "imp", &oid).unwrap(), Some(body.len() as u64), "recorded once the repo is in place");
+        // And a pass now keeps it: the repo is there and its main reaches the pointer.
+        let report = l.gc(false).unwrap();
+        assert!(report.claims.is_empty(), "no claim dropped: {report:?}");
+        assert_eq!(crate::store::lfs_held(&c, "imp", &oid).unwrap(), Some(body.len() as u64), "the claim is still there after a pass");
+    }
+
+    #[test]
+    fn the_sources_lfs_url_is_its_own_info_lfs_with_the_urls_credentials() {
+        assert_eq!(source_lfs("https://home1.local:20000/git/x.git"), ("https://home1.local:20000/git/x.git/info/lfs/objects/batch".into(), None));
+        assert_eq!(source_lfs("https://home1.local:20000/git/x.git/"), ("https://home1.local:20000/git/x.git/info/lfs/objects/batch".into(), None));
+        let (url, auth) = source_lfs("https://alex:abc@example.test/git/x.git");
+        assert_eq!(url, "https://example.test/git/x.git/info/lfs/objects/batch");
+        use base64::Engine;
+        assert_eq!(auth, Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("alex:abc"))), "the token is basic's password, as mf's own endpoint takes it");
+        assert_eq!(origin_of("https://h:1/git/x.git/info/lfs/objects/batch"), "https://h:1");
+    }
+
+    #[test]
+    fn two_uploads_in_a_row_reuse_one_connection_to_the_store() {
+        // mf-1l2.11: each request builds an Lfs, and the client behind it is this process's for
+        // the config, so its keeping-alive connection carries the next request's PUTs too, rather
+        // than a new TCP connection (and, against B2, a new TLS handshake) for every object.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::counting_fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        for body in [b"the first object".as_slice(), b"the second object".as_slice()] {
+            upload(&routed(&f), "r", body);
+        }
+        assert_eq!(s3.puts.load(Ordering::SeqCst), 2, "each small object is one PUT, its manifest carrying it (mf-1l2.13)");
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 1, "one connection carried every PUT; a client per request would have opened one for each");
+    }
+
+    #[test]
+    fn a_changed_store_config_builds_a_new_client() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::counting_fake_s3();
+        let mut cfg = lfs_cfg(&f, &s3);
+        write_config(&f, &cfg);
+        upload(&routed(&f), "r", b"before the change");
+        upload(&routed(&f), "r", b"still before the change");
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 1, "the same config's client was reused");
+        // mf.toml is re-read per request: a changed [lfs.s3] names a different store namespace,
+        // and must not keep being served by the old config's client and pool.
+        cfg.s3.prefix = "changed/".into();
+        write_config(&f, &cfg);
+        let body = b"after the change";
+        upload(&routed(&f), "r", body);
+        let manifest = format!("changed/lfs/manifests/{}", sha(body));
+        let keys: Vec<String> = s3.objects.lock().unwrap().keys().cloned().collect();
+        assert!(keys.iter().any(|k| k == &manifest), "written under the changed prefix: {keys:?}");
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 2, "the changed config built a client, not reused the old one: its pool starts empty, so the PUTs need a connection");
+    }
+
+    #[test]
+    fn twelve_parallel_uploads_keep_their_connections_for_the_next_batch() {
+        // ureq keeps one idle connection per host by default: after twelve uploads at once, the
+        // next twelve would handshake eleven times more. The store's client keeps 32, and this
+        // store answers only when all twelve requests of a batch wait, so every connection is
+        // checked out at once and the count shows what the pool kept (mf-1l2.11).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::holding_fake_s3(12);
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let batch = |start: usize| {
+            let root = f.forge.root.clone();
+            let hs: Vec<_> = (0..12)
+                .map(|i| {
+                    let root = root.clone();
+                    std::thread::spawn(move || {
+                        let body = format!("object {start} of the batch: {i}");
+                        let forge = Forge::new(root);
+                        upload(&Lfs::for_root(&forge.root).unwrap().unwrap(), "r", body.as_bytes());
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
+            }
+        };
+        batch(0);
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 12, "twelve uploads at once opened twelve connections");
+        batch(12);
+        assert_eq!(s3.connections.load(Ordering::SeqCst), 12, "the second batch reused all twelve; one idle per host would have opened eleven more");
+    }
+
+    #[test]
+    fn an_object_a_push_brings_back_while_a_pass_runs_is_kept() {
+        // A pass judges an object unreferenced past the grace; before it deletes it, a batch for
+        // a push that brings it back finds it held (so sends nothing). It must stay: the pushed
+        // pointer would otherwise name an object the store just lost (mf-1l2.6).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("brought back by a push\n");
+        let oid = upload(&l, "r", &body);
+        let mine = f.forge.root.dir.clone();
+        let (oid2, size) = (oid.clone(), body.len());
+        let l2 = lfs(&f, &s3, 1 << 20);
+        *AFTER_JUDGING.lock().unwrap() = Some(Box::new(move |root| {
+            if root == mine.as_path() {
+                let b = serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid2, "size": size }] });
+                let v = l2.batch(&writer(), "r", "http://mf", &b).unwrap();
+                assert!(v["objects"][0]["actions"].is_null(), "held: nothing to send: {v}");
+            }
+        }));
+        let r = l.gc_at(later(15), false);
+        *AFTER_JUDGING.lock().unwrap() = None;
+        let r = r.unwrap();
+        assert!(r.objects.is_empty(), "kept: {}", r.text());
+        assert!(has_manifest(&s3, &oid) && has_chunk(&s3, &oid), "still in the store");
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64), "still the repo's");
+        let (mut f2, n) = l.download("r", &oid).unwrap();
+        let mut got = vec![];
+        std::io::Read::read_to_end(&mut f2, &mut got).unwrap();
+        assert_eq!((got, n), (body.clone(), body.len() as u64));
+    }
+
+    #[test]
+    fn uploading_an_object_the_repo_holds_marks_it_seen() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"uploaded twice\n".to_vec();
+        let oid = upload(&l, "r", &body);
+        let seen = || crate::store::lfs_objects(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap().into_iter().find(|r| r.oid == oid).unwrap().seen;
+        assert_eq!(seen(), None);
+        upload(&l, "r", &body);
+        assert!(seen().is_some(), "a second upload means a push of it is coming");
+    }
+
+    #[test]
+    fn a_record_changed_since_it_was_judged_is_not_dropped() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let oid = upload(&l, "r", b"judged, then seen\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let judged: Vec<(String, String, Option<String>)> = crate::store::lfs_objects(&c).unwrap().into_iter().filter(|r| r.oid == oid).map(|r| (r.repo, r.added, r.seen)).collect();
+        crate::store::lfs_touch(&c, &oid, "2026-12-11T00:00:00Z").unwrap();
+        assert!(!crate::store::lfs_forget_if_unchanged(&c, &oid, &judged).unwrap(), "changed: kept");
+        let now: Vec<(String, String, Option<String>)> = crate::store::lfs_objects(&c).unwrap().into_iter().filter(|r| r.oid == oid).map(|r| (r.repo, r.added, r.seen)).collect();
+        assert!(crate::store::lfs_forget_if_unchanged(&c, &oid, &now).unwrap(), "unchanged: dropped");
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn uploads_write_the_store_outside_the_gc_lock() {
+        // Under the lock they went one at a time (0.9 MB/s for pen's references, 2026-12-11): an
+        // upload's chunk and manifest reach the store while another holds the lock, and only its
+        // record waits for it.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("written while the lock is held\n");
+        let oid = sha(&body);
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let lock = l.gc_lock();
+        std::thread::scope(|sc| {
+            sc.spawn(move || {
+                crate::store::with_file_lock(&lock, || -> anyhow::Result<()> {
+                    held_tx.send(()).unwrap();
+                    let _ = go_rx.recv_timeout(std::time::Duration::from_secs(30));
+                    Ok(())
+                })
+                .unwrap();
+            });
+            held_rx.recv().unwrap();
+            let up = sc.spawn(|| l.upload("r", &oid, body.len() as u64, &mut Cursor::new(&body)).unwrap());
+            let t = std::time::Instant::now();
+            while !has_manifest(&s3, &oid) {
+                assert!(t.elapsed() < std::time::Duration::from_secs(10), "the store was written while the lock was held");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(has_chunk(&s3, &oid));
+            assert_eq!(l.held("r", &oid).unwrap(), None, "the record waits for the lock");
+            go_tx.send(()).unwrap();
+            up.join().unwrap();
+        });
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64));
+    }
+
+    #[test]
+    fn a_chunk_no_manifest_names_yet_survives_a_pass_while_it_is_young() {
+        // An upload puts its chunk, then its manifest, outside the lock: a pass between them must
+        // not take the chunk.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let key = "mf/lfs/chunks/ab/cd/abcdef-a-chunk-on-its-way";
+        s3.objects.lock().unwrap().insert(key.into(), b"bytes".to_vec());
+        let r = l.gc_at(chrono::Utc::now(), false).unwrap();
+        assert!(r.chunks.is_empty() && s3.objects.lock().unwrap().contains_key(key), "young: kept ({})", r.text());
+        let r = l.gc_at(later(2), false).unwrap();
+        assert_eq!(r.chunks.len(), 1, "a day on, still named by nothing: swept");
+        assert!(!s3.objects.lock().unwrap().contains_key(key));
+    }
+
+    #[test]
+    fn an_unreferenced_object_past_the_grace_goes_completely() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("nobody refers to these bytes\n");
+        let oid = upload(&l, "r", &body);
+        assert!(l.cache_path(&oid).exists());
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [oid.as_str()], "{}", r.text());
+        assert!(!has_manifest(&s3, &oid), "the manifest went");
+        assert!(!has_chunk(&s3, &oid), "its only chunk went");
+        assert!(!l.cache_path(&oid).exists(), "the cache copy went");
+        assert_eq!(l.held("r", &oid).unwrap(), None, "the repo's record went");
+    }
+
+    #[test]
+    fn an_object_on_any_ref_stays() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kinds = ["refs/heads/live", "refs/tags/v1", "refs/mf/reviews/1", "refs/notes/ci"];
+        let bodies: Vec<Vec<u8>> = kinds.iter().map(|kind| large(&format!("on {kind}\n"))).collect();
+        let oids: Vec<String> = kinds.iter().copied().zip(&bodies).map(|(kind, body)| {
+            let oid = upload(&l, "r", body);
+            let sha = pointer_commit(&f, body);
+            put_ref(&f, "r", kind, &sha);
+            if kind != "refs/heads/live" {
+                // The commit is reachable only from the ref under test, not also a branch.
+                del_ref(&f, "r", "refs/heads/ptrwork");
+            }
+            oid
+        }).collect();
+        let at = later(15);
+        let r = l.gc_at(at, false).unwrap();
+        assert!(r.objects.is_empty(), "nothing goes while a ref reaches it: {}", r.text());
+        for oid in &oids {
+            assert!(has_manifest(&s3, oid), "{oid} stayed");
+            assert!(has_chunk(&s3, oid), "{oid}'s chunk stayed");
+            assert!(l.cache_path(oid).exists(), "{oid} stayed cached");
+            assert_eq!(l.held("r", oid).unwrap(), Some(bodies[oids.iter().position(|x| x == oid).unwrap()].len() as u64));
+        }
+        // Each pass that found a ref records it, so the grace runs from then.
+        let seen = crate::store::lfs_objects(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap();
+        assert!(seen.iter().all(|r| r.seen.as_deref() == Some(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true).as_str())), "{seen:?}");
+    }
+
+    #[test]
+    fn an_upload_within_the_grace_stays_though_unreferenced() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("too new to delete\n");
+        let oid = upload(&l, "r", &body);
+        let r = l.gc_at(chrono::Utc::now(), false).unwrap();
+        assert!(r.objects.is_empty() && r.chunks.is_empty(), "{}", r.text());
+        assert!(has_manifest(&s3, &oid) && has_chunk(&s3, &oid) && l.cache_path(&oid).exists());
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64));
+        // The same object, after its grace, does go: the upload time is what held it.
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.len(), 1, "{}", r.text());
+        assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid));
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn two_repos_keep_an_object_until_neither_references_it() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        let body = large("shared by two repos\n");
+        let oid = upload(&l, "r", &body);
+        upload(&l, "other", &body);
+        // Old enough that the grace would allow it, but one repo's ref is enough to keep it.
+        set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "other", "refs/heads/main", &sha);
+        let at = chrono::Utc::now();
+        assert!(l.gc_at(at, false).unwrap().objects.is_empty(), "other holds it, though r does not");
+        put_ref(&f, "r", "refs/heads/hold", &sha);
+        del_ref(&f, "other", "refs/heads/main");
+        assert!(l.gc_at(at + chrono::Duration::days(15), false).unwrap().objects.is_empty(), "r holds it, though other does not");
+        del_ref(&f, "r", "refs/heads/hold");
+        let r = l.gc_at(at + chrono::Duration::days(30), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [oid.as_str()], "{}", r.text());
+        assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid));
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+        assert_eq!(l.held("other", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn a_deleted_repo_drops_its_claim() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        let body = b"claimed by a repo that goes\n".repeat(20);
+        let oid = upload(&l, "r", &body);
+        upload(&l, "other", &body);
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        std::fs::remove_dir_all(f.forge.root.repo_path("other").unwrap()).unwrap();
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.claims.iter().map(|c| (c.repo.as_str(), c.oid.as_str())).collect::<Vec<_>>(), [("other", oid.as_str())], "{}", r.text());
+        assert!(r.objects.is_empty(), "r still references it");
+        let rows = crate::store::lfs_objects(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.repo.as_str(), r.oid.as_str())).collect::<Vec<_>>(), [("r", oid.as_str())], "the missing repo's claim went");
+    }
+
+    #[test]
+    fn a_chunk_shared_by_two_manifests_stays_when_one_goes() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = large("the object that stays\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let commit = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &commit);
+        // A second manifest naming the first object's chunk, as FastCDC's later shared chunks will.
+        let gone_oid = sha(b"the object that goes");
+        let m: Manifest = serde_json::from_slice(&s3.objects.lock().unwrap()[&format!("mf/lfs/manifests/{kept_oid}")]).unwrap();
+        let other = Manifest { oid: gone_oid.clone(), size: m.size, chunks: m.chunks.clone(), inline: None };
+        s3.objects.lock().unwrap().insert(format!("mf/lfs/manifests/{gone_oid}"), serde_json::to_vec(&other).unwrap());
+        set_added(&f, &gone_oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
+        crate::store::lfs_record(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &gone_oid, m.size, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339()).unwrap();
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", r.text());
+        assert!(!has_manifest(&s3, &gone_oid), "the unreferenced manifest went");
+        assert!(has_manifest(&s3, &kept_oid), "the referenced one stayed");
+        assert!(has_chunk(&s3, &kept_oid), "the chunk both named stayed for the one that remains");
+        assert!(r.chunks.is_empty(), "no chunk left alone: {}", r.text());
+        assert_eq!(l.held("r", &kept_oid).unwrap(), Some(kept.len() as u64));
+        assert_eq!(l.held("r", &gone_oid).unwrap(), None);
+    }
+
+    #[test]
+    fn a_dry_run_lists_what_the_real_pass_deletes_and_deletes_nothing() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = large("still on a branch\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("nothing reaches this\n");
+        let gone_oid = upload(&l, "r", &gone);
+        let at = later(15);
+        let would = l.gc_at(at, true).unwrap();
+        assert_eq!(would.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", would.text());
+        assert_eq!(would.chunks.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", would.text());
+        assert!(would.text().contains("would delete object") && would.text().contains("nothing was deleted"), "{}", would.text());
+        // Nothing moved: manifest, chunk, cache and the claim are all still there.
+        assert!(has_manifest(&s3, &gone_oid) && has_chunk(&s3, &gone_oid) && l.cache_path(&gone_oid).exists());
+        assert_eq!(l.held("r", &gone_oid).unwrap(), Some(gone.len() as u64));
+        let did = l.gc_at(at, false).unwrap();
+        assert_eq!(would.objects, did.objects, "the dry run listed the same objects");
+        assert_eq!(would.chunks, did.chunks, "and the same chunks");
+        assert!(!has_manifest(&s3, &gone_oid) && !has_chunk(&s3, &gone_oid) && !l.cache_path(&gone_oid).exists());
+        assert_eq!(l.held("r", &gone_oid).unwrap(), None);
+        assert!(has_manifest(&s3, &kept_oid) && has_chunk(&s3, &kept_oid) && l.cache_path(&kept_oid).exists());
+        assert_eq!(l.held("r", &kept_oid).unwrap(), Some(kept.len() as u64));
+    }
+
+    #[test]
+    fn a_crash_between_the_manifest_and_its_chunks_leaves_no_manifest_naming_a_missing_chunk() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = large("the object that stays\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("the object whose chunks cannot go\n");
+        let gone_oid = upload(&l, "r", &gone);
+        let at = later(15);
+        *s3.fail_delete.lock().unwrap() = Some("mf/lfs/chunks/".into());
+        let e = l.gc_at(at, false).unwrap_err();
+        assert!(format!("{e:#}").contains("deleting chunk"), "{e:#}");
+        assert!(!has_manifest(&s3, &gone_oid), "its manifest went first");
+        assert!(has_chunk(&s3, &gone_oid), "its chunk is an orphan, not a missing chunk");
+        every_manifest_names_chunks_that_are_there(&s3);
+        // The next pass removes what the crash left, and still keeps the referenced object whole.
+        *s3.fail_delete.lock().unwrap() = None;
+        l.gc_at(at, false).unwrap();
+        assert!(!has_chunk(&s3, &gone_oid), "the orphan chunk went");
+        every_manifest_names_chunks_that_are_there(&s3);
+        assert!(has_manifest(&s3, &kept_oid) && has_chunk(&s3, &kept_oid));
+        assert_eq!(l.held("r", &kept_oid).unwrap(), Some(kept.len() as u64));
+        assert_eq!(l.held("r", &gone_oid).unwrap(), None);
+    }
+
+    #[test]
+    fn the_lfs_gc_command_takes_a_dry_run_and_a_root() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from(["mf", "lfs", "gc", "--dry-run", "--root", "/data"]).unwrap();
+        match cli.cmd {
+            crate::Cmd::Lfs { cmd: crate::LfsCmd::Gc { dry_run, root, .. } } => {
+                assert!(dry_run);
+                assert_eq!(root.as_deref(), Some(std::path::Path::new("/data")));
+            }
+            _ => panic!("mf lfs gc is a command"),
+        }
+    }
+
+    #[test]
+    fn the_maintenance_pass_runs_lfs_gc_too() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = large("old and unreferenced\n");
+        let oid = upload(&l, "r", &body);
+        set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
+        let said = crate::maintenance::run_once(&f.forge.root, &crate::maintenance::MaintenanceConfig { every_hours: 24, prune_days: 0 }).unwrap();
+        assert!(said.contains("lfs: removed 1 object(s)"), "{said}");
+        // Its chunk is younger than CHUNK_SWEEP_AGE: it goes with the first pass after that.
+        assert!(!has_manifest(&s3, &oid) && has_chunk(&s3, &oid) && !l.cache_path(&oid).exists());
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn status_says_the_cache_against_its_cap_the_stores_totals_and_the_last_gc() {
+        // mf-1l2.5: what the cache holds against the cap it must stay under, what the store holds
+        // (one object once, from mf.db's records, not a listing), and the last GC pass's outcome.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_cfg(&f, &s3);
+        write_config(&f, &cfg);
+        let l = lfs(&f, &s3, 1 << 20);
+        let one = large("one object, held by one repo\n");
+        let shared = large("the object both repos hold\n");
+        let one_oid = upload(&l, "r", &one);
+        upload(&l, "r", &shared);
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        upload(&l, "other", &shared);
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        assert_eq!((st.store.objects, st.store.bytes), (2, (one.len() + shared.len()) as u64), "an object two repos hold is one object in the store: {}", st.text());
+        assert_eq!((st.cache.objects, st.cache.bytes, st.cache.cap), (2, (one.len() + shared.len()) as u64, cfg.cache_gb << 30), "{}", st.text());
+        assert_eq!(st.last_gc, None);
+        assert!(st.text().contains("last gc: never"), "{}", st.text());
+        // A `.part` is a cache_put that crashed; make_room leaves it out of the cap's count, so the
+        // status does too.
+        std::fs::write(l.cache_path(&one_oid).with_extension("part"), b"half an object").unwrap();
+        assert_eq!(status_pass(&f.forge.root).unwrap().unwrap().cache.bytes, (one.len() + shared.len()) as u64);
+        // The store's totals are mf.db's, so status answers with the store unreachable. (A port
+        // nothing listens on: a listing would fail rather than this quietly using the records.)
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = live.local_addr().unwrap().port();
+        drop(live);
+        let mut down = cfg.clone();
+        down.s3.endpoint = format!("http://127.0.0.1:{port}");
+        write_config(&f, &down);
+        assert_eq!(status_pass(&f.forge.root).unwrap().unwrap().store, st.store, "the store was not asked");
+        write_config(&f, &cfg);
+        // A dry run removes nothing and is not the last pass status reports.
+        assert!(l.gc_at(later(15), true).unwrap().dry_run);
+        assert_eq!(status_pass(&f.forge.root).unwrap().unwrap().last_gc, None);
+        // A real pass records when it ran and what it removed; the totals follow it.
+        let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.len(), 2, "{}", r.text());
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        let g = st.last_gc.clone().expect("the pass was recorded");
+        assert_eq!((g.objects, g.chunks, g.claims, g.grace_days), (2, 2, 0, cfg.gc_grace_days), "{}", st.text());
+        assert!(chrono::DateTime::parse_from_rfc3339(&g.at).unwrap() >= before, "when it ran: {}", g.at);
+        assert_eq!((st.store.objects, st.store.bytes, st.cache.objects, st.cache.bytes), (0, 0, 0, 0), "it removed what the pass recorded: {}", st.text());
+        assert!(st.text().contains("last gc: ") && st.text().contains("removed 2 object(s)"), "{}", st.text());
+    }
+
+    #[test]
+    fn a_few_uploads_leave_a_summary_with_every_step_and_their_puts() {
+        // mf-1l2.10: the last uploads' time split, so the next bottleneck is measured, not guessed.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        for i in 0..3 {
+            // One large object (a chunk PUT and a manifest PUT) and two small ones (inlined in
+            // their manifests): the summary counts both forms' PUTs (mf-1l2.13).
+            let body = if i == 0 { large("object for the summary\n") } else { format!("object {i} for the summary\n").repeat(20).into_bytes() };
+            upload(&l, "r", &body);
+        }
+        let u = status_pass(&f.forge.root).unwrap().unwrap().uploads.expect("three uploads were measured");
+        assert_eq!((u.uploads, u.chunk_puts, u.manifest_puts), (3, 1, 3), "each upload is counted, with its chunk PUTs and its manifest PUT: the large one has both, the small ones only a manifest");
+        // Every step has a median and a p90 over the window, and each reads as a time a local store
+        // and tiny bodies could take: not a missing value, and not a minute for one small object.
+        for (name, s) in [
+            ("read+hash", u.read_hash),
+            ("compress", u.compress),
+            ("chunk PUT", u.chunk_put),
+            ("manifest PUT", u.manifest_put),
+            ("lock", u.lock),
+            ("record", u.record),
+            ("cache", u.cache),
+        ] {
+            assert!(s.median_ms <= s.p90_ms, "{name}: the p90 is at or past the median: {s:?}");
+            assert!(s.p90_ms < 60_000, "{name}: a fake store and tiny bodies take milliseconds: {s:?}");
+        }
+    }
+
+    #[test]
+    fn the_upload_summary_line_goes_out_at_the_hundredth_upload_and_not_before() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let root = f.forge.root.dir.clone();
+        let body = |i: usize| format!("summary threshold object {i}\n").repeat(8).into_bytes();
+        for i in 0..99 {
+            upload(&l, "r", &body(i));
+        }
+        assert!(printed_upload_lines(&root).is_empty(), "no line before the threshold: {:?}", printed_upload_lines(&root));
+        upload(&l, "r", &body(99));
+        let lines = printed_upload_lines(&root);
+        assert_eq!(lines.len(), 1, "one line at the hundredth upload: {lines:?}");
+        let line = &lines[0];
+        assert!(line.starts_with("mf lfs: last 100 uploads: "), "{line}");
+        for step in ["read+hash", "compress", "chunk PUT", "manifest PUT", "lock", "record", "cache"] {
+            assert!(line.contains(&format!("{step} ")), "{step} is in the line: {line}");
+        }
+        assert!(line.ends_with("(medians and p90)"), "{line}");
+        // The count starts again at that line: the next upload is not another line.
+        upload(&l, "r", &body(100));
+        assert_eq!(printed_upload_lines(&root).len(), 1, "not every upload prints");
+    }
+
+    #[test]
+    fn lfs_status_shows_the_upload_summary() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        upload(&l, "r", b"one upload for status\n");
+        upload(&l, "r", b"a second upload for status\n");
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        let text = st.text();
+        assert!(text.contains("uploads: last 2 upload(s), 0 chunk PUT(s), 2 manifest PUT(s)"), "both small objects are one manifest PUT each: {text}");
+        for step in ["read+hash", "compress", "chunk PUT", "manifest PUT", "lock", "record", "cache"] {
+            assert!(text.contains(&format!("  {step}: ")) && text.contains(" ms median, ") && text.contains(" ms p90"), "{step} in status: {text}");
+        }
+        assert_eq!(st.uploads.expect("status carries the summary").uploads, 2);
+    }
+
+    #[test]
+    fn status_in_another_process_reads_the_last_upload_summary_announced() {
+        // `mf lfs status` is a process of its own, so it cannot see the server's window. It shows
+        // the summary the server recorded in mf.db when it wrote the line (mf-1l2.10).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        let root = f.forge.root.dir.clone();
+        for i in 0..100 {
+            upload(&l, "r", format!("object {i} announced once\n").as_bytes());
+        }
+        let live = status_pass(&f.forge.root).unwrap().unwrap().uploads.expect("the server measured its uploads");
+        assert_eq!(live.uploads, 100);
+        forget_uploads(&root);
+        let other = status_pass(&f.forge.root).unwrap().unwrap().uploads.expect("the announced summary is in mf.db");
+        assert_eq!(other, live, "the numbers the line last said");
+    }
+
+    #[test]
+    fn the_lfs_download_command_writes_a_repos_object_from_an_empty_cache() {
+        // The check a restore makes (mf-1l2.5): the bytes come from the store, the cache refills,
+        // and a repo that does not hold the oid gets nothing.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"an object a restore check downloads\n".repeat(200);
+        let oid = upload(&l, "r", &body);
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        let out = f.d.path().join("got/one-object.bin");
+        let n = download_to(&f.forge.root, "r", &oid, &out).unwrap();
+        assert_eq!((n, sha(&std::fs::read(&out).unwrap())), (body.len() as u64, oid.clone()));
+        assert_eq!(sha(&std::fs::read(l.cache_path(&oid)).unwrap()), oid, "the cache refilled");
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        let elsewhere = f.d.path().join("got/not-mine.bin");
+        let e = download_to(&f.forge.root, "other", &oid, &elsewhere).unwrap_err();
+        assert!(format!("{e:#}").contains("holds no LFS object"), "{e:#}");
+        assert!(!elsewhere.exists(), "nothing written for an object the repo does not hold");
+    }
+
+    /// A stand-in mf for deploy/backup.sh and restore.sh: the tarball's mf.db is a copy here, and
+    /// the hooks a restore installs are not used (this test never pushes).
+    fn stand_in_mf_exe(f: &crate::testfx::Fx) -> PathBuf {
+        let p = f.d.path().join("stand-in/mf");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "#!/bin/sh\n# db snapshot --root ROOT DEST: what mf db snapshot writes\n[ \"$1\" = db ] && cp \"$4/mf.db\" \"$5\"\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn deploy_script(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy").join(name)
+    }
+
+    #[test]
+    fn a_restore_brings_back_a_repo_whose_lfs_objects_download_from_the_same_store() {
+        // mf-1l2.5's acceptance: the tarball carries the repo and mf.db's LFS records, not the
+        // objects (the store is canonical), and the restored root downloads them with an empty
+        // cache from the same bucket.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_cfg(&f, &s3);
+        write_config(&f, &cfg);
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"the object a restored repo needs\n".repeat(500);
+        let oid = upload(&l, "r", &body);
+        let commit = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &commit);
+        let bin = stand_in_mf_exe(&f);
+        let backups = f.d.path().join("backups");
+        let out = std::process::Command::new("sh")
+            .arg(deploy_script("backup.sh"))
+            .env("MF_ROOT", &f.forge.root.dir)
+            .env("MF", &bin)
+            .env("MF_BACKUP_DIR", &backups)
+            .env("MF_BACKUP_FORMAT", "gzip")
+            .env_remove("MF_BACKUP_DEST")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "backup.sh: {}", String::from_utf8_lossy(&out.stderr));
+        let tarball = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).expect("a tarball");
+        let names = String::from_utf8(std::process::Command::new("tar").arg("tzf").arg(&tarball).output().unwrap().stdout).unwrap();
+        assert!(names.lines().any(|n| n.ends_with("/mf.db")), "the LFS records are in it with mf.db: {names}");
+        assert!(names.lines().any(|n| n.ends_with("/repos/r.bundle")), "{names}");
+        assert!(!names.lines().any(|n| n.contains("/lfs")), "neither an object nor the cache is in it: {names}");
+        let restored = f.d.path().join("restored");
+        let out = std::process::Command::new("sh").arg(deploy_script("restore.sh")).arg("--unverified").arg(&tarball).arg(&restored).env("MF_BIN", &bin).output().unwrap();
+        assert!(out.status.success(), "restore.sh: {}", String::from_utf8_lossy(&out.stderr));
+        let l2 = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), restored.clone());
+        assert!(!l2.cache_path(&oid).exists(), "the restored root's cache is empty");
+        let (mut file, size) = l2.download("r", &oid).unwrap();
+        let mut got = vec![];
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!((size, sha(&got)), (body.len() as u64, oid.clone()), "from the store, checked against its oid");
+        assert_eq!(sha(&std::fs::read(l2.cache_path(&oid)).unwrap()), oid, "the cache refilled from the store");
+        // And the restored repo still holds the pointer at main, so a clone gets the repo too.
+        let head = std::process::Command::new("git").arg("--git-dir").arg(restored.join("repos/r.git")).args(["rev-parse", "refs/heads/main"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), commit);
+    }
+
+    #[test]
+    fn an_upload_is_in_the_store_before_it_is_answered_and_again_sends_nothing() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("hello lfs\n");
+        let oid = upload(&l, "r", &body);
+        // The store holds the object's chunk and manifest, and mf.db records it for the repo.
+        let o = s3.objects.lock().unwrap();
+        assert!(o.contains_key(&format!("mf/{}", chunk_key(&oid))), "{:?}", o.keys().collect::<Vec<_>>());
+        let m: Manifest = serde_json::from_slice(&o[&format!("mf/lfs/manifests/{oid}")]).unwrap();
+        assert_eq!(m, Manifest { oid: oid.clone(), size: body.len() as u64, chunks: vec![Chunk { hash: oid.clone(), size: body.len() as u64, zstd: true }], inline: None });
+        drop(o);
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64));
+        assert_eq!(std::fs::read(l.cache_path(&oid)).unwrap(), body, "cached too");
+        // A second upload of the same object sends the store nothing more.
+        let puts = s3.puts.load(Ordering::SeqCst);
+        upload(&l, "r", &body);
+        assert_eq!(s3.puts.load(Ordering::SeqCst), puts, "no further PUT to the store");
+    }
+
+    #[test]
+    fn a_small_object_is_one_put_carried_in_its_manifest() {
+        // mf-1l2.13: a chunk PUT and a manifest PUT for every object doubled the store's requests
+        // for the many small files of a reference archive (JSON, XML, thumbnails). An object at or
+        // under the `[lfs] inline_max_kb` cap carries its bytes in its manifest, so it is one PUT;
+        // a reader and a GC pass take either form.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"a small file of a reference archive\n".repeat(30);
+        assert!(body.len() as u64 <= (INLINE_MAX_KB << 10));
+        let oid = upload(&l, "r", &body);
+        assert_eq!(s3.puts.load(Ordering::SeqCst), 1, "one PUT: its manifest, carrying the object");
+        let o = s3.objects.lock().unwrap();
+        assert!(!o.contains_key(&format!("mf/{}", chunk_key(&oid))), "no chunk: {:?}", o.keys().collect::<Vec<_>>());
+        let m: Manifest = serde_json::from_slice(&o[&format!("mf/lfs/manifests/{oid}")]).unwrap();
+        assert!(m.chunks.is_empty(), "no chunk named: {m:?}");
+        assert_eq!(m.inline.as_ref().map(|i| i.zstd), Some(true), "its bytes are zstd in the manifest: {m:?}");
+        drop(o);
+        // A reader rebuilds it from the store alone: the cache emptied first.
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        let (mut file, size) = l.download("r", &oid).unwrap();
+        let mut got = vec![];
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!((size, got), (body.len() as u64, body.clone()), "the object rebuilt from its manifest");
+        // A GC pass on an object no ref reaches removes the manifest, and there is no chunk to sweep.
+        let r = l.gc_at(later(15), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [oid.as_str()], "{}", r.text());
+        assert!(r.chunks.is_empty(), "no chunk to remove: {}", r.text());
+        assert!(!has_manifest(&s3, &oid), "the manifest went");
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    #[test]
+    fn the_inline_cap_is_off_unless_the_config_turns_it_on_and_a_reader_takes_both_forms() {
+        // mf-1l2.13's review: a build that reads inline manifests must be safe to deploy before any
+        // is written, since a rollback to a build without the reader would find every small object
+        // held but unservable. So the writer is off unless mf.toml's [lfs] says otherwise (0, the
+        // default); a build with it off writes the chunk form as before, and a reader here takes
+        // both forms from one store.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let mut cfg = lfs_cfg(&f, &s3);
+        cfg.inline_max_kb = 0;
+        // mf.toml with no inline_max_kb at all: the field is absent, and the default is off.
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[lfs]\ncache_gb = 1\nmax_object_mb = 8\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"mf/\"\naccess_key_id = \"k\"\nsecret_file = \"{}\"\n",
+                s3.url,
+                cfg.s3.secret_file.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(LfsConfig::load(&f.forge.root).unwrap().unwrap().inline_max_kb, 0, "no [lfs] inline_max_kb: off");
+        let off = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let small = b"a small object while the switch is off\n".repeat(20);
+        let chunked = upload(&off, "r", &small);
+        assert!(has_chunk(&s3, &chunked), "off: the chunk form, as any build before this wrote");
+        // On, the same size of object is one PUT in its manifest; both forms read back.
+        cfg.inline_max_kb = INLINE_MAX_KB;
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let small2 = b"a small object once the switch is on\n".repeat(20);
+        let inlined = upload(&l, "r", &small2);
+        let m: Manifest = serde_json::from_slice(&s3.objects.lock().unwrap()[&format!("mf/lfs/manifests/{inlined}")]).unwrap();
+        assert!(m.inline.is_some() && m.chunks.is_empty(), "on: one PUT, its manifest carrying it: {m:?}");
+        for (oid, body) in [(&chunked, &small), (&inlined, &small2)] {
+            std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+            let (mut file, size) = l.download("r", oid).unwrap();
+            let mut got = vec![];
+            file.read_to_end(&mut got).unwrap();
+            assert_eq!((size as usize, &got), (body.len(), body), "the reader takes a chunk manifest and an inline one");
+        }
+    }
+
+    #[test]
+    fn a_manifests_inline_bytes_are_checked_against_the_oid() {
+        // The inline form is verified as the chunk form is: a manifest whose bytes don't hash to
+        // its oid serves nothing (a store that lost or corrupted it).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"checked inline bytes\n".repeat(20);
+        let oid = upload(&l, "r", &body);
+        {
+            let mut o = s3.objects.lock().unwrap();
+            let key = format!("mf/lfs/manifests/{oid}");
+            let mut m: Manifest = serde_json::from_slice(&o[&key]).unwrap();
+            let mut wrong = body.clone();
+            wrong[0] = b'X';
+            m.inline = Some(Inline { bytes: base64::engine::general_purpose::STANDARD.encode(zstd::stream::encode_all(&wrong[..], 3).unwrap()), zstd: true });
+            o.insert(key, serde_json::to_vec(&m).unwrap());
+        }
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        let e = l.download("r", &oid).unwrap_err();
+        assert!(format!("{e:?}").contains("store's manifest") && format!("{e:?}").contains("with sha256"), "the oid check refuses it: {e:?}");
+        assert!(!l.cache_path(&oid).exists(), "nothing cached from a body that isn't the object");
+    }
+
+    #[test]
+    fn an_upload_the_store_refuses_is_not_recorded_or_cached() {
+        // The store is canonical: an upload mf can't put there is not answered as kept.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        s3.fail_puts.store(true, Ordering::SeqCst);
+        let body = b"not kept".to_vec();
+        let oid = sha(&body);
+        let e = l.upload("r", &oid, body.len() as u64, &mut Cursor::new(&body)).unwrap_err();
+        assert!(format!("{e:?}").contains("putting"), "{e:?}");
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+        assert!(!l.cache_path(&oid).exists(), "nothing cached for an object the store doesn't have");
+        assert!(s3.objects.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_wrong_size_or_hash_is_refused_and_nothing_is_kept() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"the bytes".to_vec();
+        let oid = sha(&body);
+        // Another object's oid: the bytes aren't what was asked for.
+        let e = l.upload("r", &sha(b"other"), body.len() as u64, &mut Cursor::new(&body)).unwrap_err();
+        assert!(format!("{e:?}").contains("sha256"), "{e:?}");
+        // Fewer bytes than the batch named.
+        let e = l.upload("r", &oid, body.len() as u64 + 5, &mut Cursor::new(&body)).unwrap_err();
+        assert!(format!("{e:?}").contains("not the"), "{e:?}");
+        // More than it named: refused as it streams, without reading the rest.
+        let e = l.upload("r", &oid, 2, &mut Cursor::new(&body)).unwrap_err();
+        assert!(format!("{e:?}").contains("longer"), "{e:?}");
+        // A bad oid, and an object past max_object_mb.
+        assert!(l.upload("r", "nope", 1, &mut Cursor::new(b"x")).is_err());
+        let big = vec![0u8; 9 << 20];
+        let e = l.upload("r", &sha(&big), big.len() as u64, &mut Cursor::new(&big)).unwrap_err();
+        assert!(matches!(e, Error::TooLarge(_)), "{e:?}");
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+        assert!(s3.objects.lock().unwrap().is_empty(), "the store kept nothing");
+        assert!(!l.cache_path(&oid).exists());
+    }
+
+    #[test]
+    fn a_read_token_downloads_and_never_uploads() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"shared".to_vec();
+        let oid = upload(&l, "r", &body);
+        let base = "http://mf.test";
+        let down = serde_json::json!({ "operation": "download", "objects": [{ "oid": oid, "size": body.len() }] });
+        let a = l.batch(&read_only(), "r", base, &down).unwrap();
+        assert_eq!(a["transfer"], "basic");
+        assert_eq!(a["objects"][0]["actions"]["download"]["href"], format!("{base}/git/r.git/info/lfs/objects/{oid}"));
+        assert!(a["objects"][0]["actions"]["download"]["expires_in"].as_u64().is_some());
+        // The same token may not ask to upload, and the owner's token may.
+        let up = serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid, "size": body.len() }] });
+        let e = l.batch(&read_only(), "r", base, &up).unwrap_err();
+        assert!(matches!(e, Error::Forbidden(_)), "{e:?}");
+        let a = l.batch(&f.owner, "r", base, &up).unwrap();
+        // Held already: no upload action (nothing to send), and the size the repo has.
+        assert!(a["objects"][0]["actions"].is_null(), "{a}");
+        // A new object is given a PUT back to mf, carrying the size the batch named.
+        let fresh = b"fresh".to_vec();
+        let a = l.batch(&f.owner, "r", base, &serde_json::json!({ "operation": "upload", "objects": [{ "oid": sha(&fresh), "size": fresh.len() }] })).unwrap();
+        assert_eq!(a["objects"][0]["actions"]["upload"]["href"], format!("{base}/git/r.git/info/lfs/objects/{}?size={}", sha(&fresh), fresh.len()));
+        assert_eq!(a["objects"][0]["actions"]["verify"]["href"], format!("{base}/git/r.git/info/lfs/objects/{}/verify", sha(&fresh)));
+        // An object past the cap is an object-level error, not a failed batch.
+        let a = l.batch(&f.owner, "r", base, &serde_json::json!({ "operation": "upload", "objects": [{ "oid": sha(&fresh), "size": 9 << 20 }] })).unwrap();
+        assert_eq!(a["objects"][0]["error"]["code"], 422, "{a}");
+    }
+
+    #[test]
+    fn a_repo_serves_only_the_oids_it_holds() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = b"mine".to_vec();
+        let oid = upload(&l, "r", &body);
+        f.forge.repo_create(&f.owner, "other").unwrap();
+        // The other repo downloads nothing of r's.
+        let e = l.download("other", &oid).unwrap_err();
+        assert!(matches!(e, Error::NotFound(_)), "{e:?}");
+        let a = l.batch(&f.owner, "other", "http://mf.test", &serde_json::json!({ "operation": "download", "objects": [{ "oid": oid, "size": body.len() }] })).unwrap();
+        assert_eq!(a["objects"][0]["error"]["code"], 404, "{a}");
+        // And r's own download is the bytes.
+        let (mut file, size) = l.download("r", &oid).unwrap();
+        assert_eq!(size, body.len() as u64);
+        let mut got = Vec::new();
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!(got, body);
+        // Verify says what mf holds, and refuses a size it doesn't.
+        assert!(l.verify("r", &oid, body.len() as u64).is_ok());
+        assert!(l.verify("r", &oid, body.len() as u64 + 1).is_err());
+        assert!(l.verify("other", &oid, body.len() as u64).is_err());
+    }
+
+    #[test]
+    fn a_cache_miss_is_rebuilt_from_the_store_and_kept() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("rebuild me\n");
+        let oid = upload(&l, "r", &body);
+        // The whole cache gone: the object comes back from the store, checked, and is kept.
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        assert!(!l.cache_path(&oid).exists());
+        let (mut file, size) = l.download("r", &oid).unwrap();
+        let mut got = Vec::new();
+        file.read_to_end(&mut got).unwrap();
+        assert_eq!((size, got), (body.len() as u64, body.clone()));
+        assert_eq!(std::fs::read(l.cache_path(&oid)).unwrap(), body, "cached again after a miss");
+        // A store that lost or corrupted a chunk is refused, not served: the oid is checked.
+        s3.objects.lock().unwrap().remove(&format!("mf/{}", chunk_key(&oid)));
+        std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        assert!(l.download("r", &oid).is_err());
+        assert!(!l.cache_path(&oid).exists());
+    }
+
+    #[test]
+    fn a_put_into_the_cache_doesnt_walk_it_unless_it_is_full() {
+        // 2026-12-12: every upload walked and statted the whole cache under its lock, and 12 at
+        // once waited up to 140 s each, until mf refused every request. Now the size is kept: a put
+        // walks only to measure the cache once, or when it's over its cap (then to 90% of it).
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 2 << 20);
+        let walks = || CACHE_WALKS.with(|n| n.get());
+        let before = walks();
+        for i in 0..30 {
+            let mut body = format!("object {i} ").into_bytes();
+            body.resize(100 << 10, b'x');
+            upload(&l, "r", &body);
+        }
+        let used = walks() - before;
+        let total: u64 = l.cache_files().unwrap().iter().filter(|(p, ..)| !is_part(p)).map(|(_, n, _)| n).sum();
+        assert!(total <= l.cache, "the cache holds {total} of {}", l.cache);
+        // 30 puts of 100 KiB into 2 MiB: one walk to measure, then one each time it fills (to 90%,
+        // so a few), never one per put.
+        assert!(used <= 6, "30 puts walked the cache {used} times");
+    }
+
+    #[test]
+    fn the_cache_cap_evicts_the_least_recently_used_first() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 100);
+        let bodies: Vec<Vec<u8>> = (0..3).map(|i| format!("object {i} padded to about 50 bytes ......\n").into_bytes()).collect();
+        assert!(bodies.iter().all(|b| b.len() <= 100));
+        let oids: Vec<String> = bodies.iter().map(|b| upload(&l, "r", b)).collect();
+        let total = || -> u64 { l.cache_files().unwrap().iter().filter(|(p, _, _)| p.extension().is_none_or(|x| x != "part")).map(|(_, n, _)| n).sum() };
+        // Two fit in 100 bytes; the oldest went.
+        assert!(total() <= l.cache, "cache holds {} of 100 bytes", total());
+        assert!(!l.cache_path(&oids[0]).exists(), "the first object made room for the third");
+        assert!(l.cache_path(&oids[2]).exists());
+        // Using the rest does not save it; using one does. The oldest (by when it was last used)
+        // goes, which is the second: the first is gone already, and the third is younger.
+        let ago = |oid: &str, secs: u64| {
+            let p = l.cache_path(oid);
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs))).unwrap();
+        };
+        ago(&oids[1], 100);
+        ago(&oids[2], 10);
+        let fourth = upload(&l, "r", b"a fourth object, its own 50 bytes of content ....\n");
+        assert!(total() <= l.cache, "cache holds {} of 100 bytes after the fourth", total());
+        assert!(!l.cache_path(&oids[1]).exists(), "the least recently used went");
+        assert!(l.cache_path(&oids[2]).exists() && l.cache_path(&fourth).exists());
+        // A use makes an object the newest: downloading it keeps it while another goes.
+        let _ = l.download("r", &oids[2]).unwrap();
+        let fifth = upload(&l, "r", b"a fifth object, its own 50 bytes of content .....\n");
+        assert!(total() <= l.cache);
+        assert!(l.cache_path(&oids[2]).exists(), "one used a moment ago is not the first to go");
+        assert!(!l.cache_path(&fourth).exists());
+        assert!(l.cache_path(&fifth).exists());
+    }
+
+    #[test]
+    fn zstd_and_raw_bytes_both_read_back_in_a_chunk_and_in_a_manifest() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        // Compressible (zstd wins) and incompressible (stored raw), in both forms: a large object's
+        // chunk, and a small one's bytes in its manifest (mf-1l2.13).
+        let mut noise = vec![];
+        for inline in [false, true] {
+            let n = if inline { 40_000 } else { 80_000 };
+            let repeats = vec![b'a'; n];
+            noise.resize(n, 0);
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut noise);
+            for (body, want_zstd) in [(&repeats, true), (&noise, false)] {
+                let oid = upload(&l, "r", body);
+                let m: Manifest = serde_json::from_slice(&s3.objects.lock().unwrap()[&format!("mf/lfs/manifests/{oid}")]).unwrap();
+                if inline {
+                    let i = m.inline.as_ref().unwrap_or_else(|| panic!("a small object is carried in its manifest: {m:?}"));
+                    assert!(m.chunks.is_empty(), "and names no chunk: {m:?}");
+                    assert_eq!(i.zstd, want_zstd);
+                    let stored = base64::engine::general_purpose::STANDARD.decode(&i.bytes).unwrap();
+                    if want_zstd {
+                        assert_eq!(&stored[..4], &[0x28, 0xb5, 0x2f, 0xfd], "zstd's magic, and smaller than its object ({} of {})", stored.len(), body.len());
+                        assert!(stored.len() < body.len());
+                    } else {
+                        assert_eq!(&stored, body, "stored raw, as zstd made it no smaller");
+                    }
+                } else {
+                    let chunk = &m.chunks[0];
+                    assert_eq!(chunk.zstd, want_zstd);
+                    let stored = s3.objects.lock().unwrap()[&format!("mf/{}", chunk_key(&oid))].clone();
+                    if want_zstd {
+                        assert_eq!(&stored[..4], &[0x28, 0xb5, 0x2f, 0xfd], "zstd's magic, and smaller than its object ({} of {})", stored.len(), body.len());
+                        assert!(stored.len() < body.len());
+                    } else {
+                        assert_eq!(stored, *body, "stored raw, as zstd made it no smaller");
+                    }
+                }
+                // Each reads back to its bytes, from the store (the cache emptied first).
+                std::fs::remove_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+                let (mut file, size) = l.download("r", &oid).unwrap();
+                let mut got = Vec::new();
+                file.read_to_end(&mut got).unwrap();
+                assert_eq!((size as usize, got), (body.len(), body.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn only_sha256_hex_oids_are_ones() {
+        assert!(valid_oid(&sha(b"x")));
+        for bad in ["", "abc", &sha(b"x").to_uppercase(), &"g".repeat(64)] {
+            assert!(!valid_oid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pointer_is_the_version_its_sha256_oid_and_its_objects_size() {
+        let oid = sha(b"the object");
+        let body = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 4096\n");
+        assert_eq!(parse_pointer(body.as_bytes()), Some(Pointer { oid: oid.clone(), size: 4096 }));
+        // git on Windows may leave CRLF; git-lfs's extension lines do not make it not a pointer.
+        let crlf = format!("version https://git-lfs.github.com/spec/v1\r\noid sha256:{oid}\r\nsize 7\r\next-0-foo sha256:{}\r\n", sha(b"x"));
+        assert_eq!(parse_pointer(crlf.as_bytes()), Some(Pointer { oid: oid.clone(), size: 7 }));
+        // A blob that merely mentions LFS, or has a bad oid or size, is not a pointer.
+        for bad in [
+            String::new(),
+            format!("oid sha256:{oid}\nsize 7\n"),
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 7\n", sha(b"x").to_uppercase()),
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize many\n"),
+            format!("version https://git-lfs.github.com/spec/v2\noid sha256:{oid}\nsize 7\n"),
+        ] {
+            assert_eq!(parse_pointer(bad.as_bytes()), None, "{bad:?}");
+        }
+    }

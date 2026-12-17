@@ -237,14 +237,14 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         }
         let mut resume_note = note;
         resume_note.worker = Some(me().to_string());
-        if let Err(e) = crate::ci_worker::InProcess::new(forge).post_result(&name, &resume_note) {
+        if let Err(e) = crate::forge::InProcess::new(forge).post_result(&name, &resume_note) {
             eprintln!("mf ci: {name}@{sha}: taking over its boxes: {e:?}");
             for b in &boxes {
                 stop_unadopted_box(feed, &c, b);
             }
             continue;
         }
-        let spool = match crate::ci_worker::reassign_claim(forge, &name, &sha, me()) {
+        let spool = match crate::forge::reassign_claim(forge, &name, &sha, me()) {
             Ok(id) => id,
             Err(e) => {
                 eprintln!("mf ci: {name}@{sha}: keeping its job claimed while its box runs: {e:#}");
@@ -304,7 +304,7 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
         Err(e) => eprintln!("mf ci: marking interrupted runs: {e:#}"),
     }
     // Jobs a gone worker had claimed: their runs are interrupted (marked above).
-    match crate::ci_worker::drop_claims_but(forge, &alive) {
+    match crate::forge::drop_claims_but(forge, &alive) {
         Ok(0) => {}
         Ok(n) => eprintln!("mf ci: dropped {n} job(s) a stopped worker had claimed"),
         Err(e) => eprintln!("mf ci: dropping a stopped worker's claims: {e:#}"),
@@ -440,7 +440,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             // job that restarted this server), isn't cut off: this server takes it over.
             if adoptable(forge, &name, &note) {
                 note.worker = Some(me().to_string());
-                crate::ci_worker::InProcess::new(forge).post_result(&name, &note)?;
+                crate::forge::InProcess::new(forge).post_result(&name, &note)?;
                 eprintln!("mf ci: {name}@{}: run {} goes on with its runner job(s); taken over", &sha[..12.min(sha.len())], note.run);
                 adopted.push((name.clone(), sha.clone()));
                 continue;
@@ -461,10 +461,10 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
                 }
                 note.status = "queued".into();
                 note.summary = Some(REQUEUED.into());
-                crate::ci_worker::InProcess::new(forge).post_result(&name, &note)?;
+                crate::forge::InProcess::new(forge).post_result(&name, &note)?;
                 if !waiting.contains(&(name.clone(), sha.clone())) {
                     let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
-                    crate::ci_worker::enqueue(forge, &job)?;
+                    crate::forge::enqueue(forge, &job)?;
                 }
                 eprintln!("mf ci: {name}@{}: run {} was interrupted; queued again", &sha[..12.min(sha.len())], note.run);
                 n += 1;
@@ -479,7 +479,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             }
             note.status = "error".into();
             note.summary = Some(INTERRUPTED.into());
-            crate::ci_worker::InProcess::new(forge).post_result(&name, &note)?;
+            crate::forge::InProcess::new(forge).post_result(&name, &note)?;
             eprintln!("mf ci: {name}@{}: run {} was interrupted; marked error", &sha[..12.min(sha.len())], note.run);
             concluded(forge, &name, &repo, &note);
             n += 1;
@@ -589,7 +589,7 @@ pub(crate) fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
             j.summary = Some(summary);
             j.duration_s = r.claimed_at.map(|t| (chrono::Utc::now().timestamp() - t).max(0) as u64);
         }
-        crate::ci_worker::InProcess::new(forge).post_result(repo_name, &note)?;
+        crate::forge::InProcess::new(forge).post_result(repo_name, &note)?;
     }
     let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
     settle_pending(forge, repo_name, &repo, &mut note)?;
@@ -603,7 +603,7 @@ pub(crate) fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
             None
         }
     };
-    crate::ci_worker::InProcess::new(forge).post_result(repo_name, &note)?;
+    crate::forge::InProcess::new(forge).post_result(repo_name, &note)?;
     eprintln!("mf ci: {repo_name}@{}: run {} taken over after a restart: {status}", &sha[..12.min(sha.len())], note.run);
     concluded(forge, repo_name, &repo, &note);
     Ok(())
@@ -623,7 +623,7 @@ pub(crate) fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
     // before the claim until the flight is pushed makes a reader that saw the row claimed wait
     // for the flight.
     let mut flights = IN_FLIGHT.lock().unwrap();
-    let Some((id, job)) = crate::ci_worker::InProcess::new(forge).claim_job(me(), live_turn())? else { return Ok(None) };
+    let Some((id, job)) = crate::forge::InProcess::new(forge).claim_job(me(), live_turn())? else { return Ok(None) };
     #[cfg(test)]
     crate::ci::after_claim(&job);
     flights.push(InFlight { repo: job.repo.clone(), sha: job.sha.clone(), stage: Stage::Planning, spool: Some(id) });
