@@ -305,11 +305,10 @@ pub fn run(w: &Want, mode: Mode) -> Result<Report> {
                 // A clone whose hooks path isn't a directory (CI's image sets core.hooksPath to
                 // /dev/null) makes git lfs install report the hook it couldn't write after it has
                 // set the filters. The filters are what setup needs, so that failure isn't one.
-                if let Err(e) = run_git_lfs(top, &["install", "--local"]) {
-                    if !lfs_filters(top) {
+                if let Err(e) = run_git_lfs(top, &["install", "--local"])
+                    && !lfs_filters(top) {
                         return Err(e);
                     }
-                }
                 r.did("set      git-lfs's filters for this clone (git lfs install --local)".into());
             } else {
                 r.note(lfs_filters(top), "this clone has git-lfs's filters (git lfs install --local)".into());

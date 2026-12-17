@@ -111,8 +111,8 @@ impl Runner {
         let mut idle_since = Instant::now();
         let mut waiting = false;
         loop {
-            if let (true, Some(cmd)) = (up, &self.machine.stop) {
-                if idle_since.elapsed() >= self.machine.idle_stop {
+            if let (true, Some(cmd)) = (up, &self.machine.stop)
+                && idle_since.elapsed() >= self.machine.idle_stop {
                     match sh("stopping the machine", cmd) {
                         Ok(()) => {
                             eprintln!("mf runner: no job for {}s: the machine is stopped", idle_since.elapsed().as_secs());
@@ -121,7 +121,6 @@ impl Runner {
                         Err(e) => eprintln!("mf runner: {e:#}"),
                     }
                 }
-            }
             let wait_s = if self.once { 2 } else { 20 };
             let answer = match self.client.post("/api/ci/runner/claim", json!({ "profile": self.profile, "wait_s": wait_s })) {
                 Ok(v) => v,

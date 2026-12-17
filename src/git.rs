@@ -596,12 +596,11 @@ pub fn since_split(repo: &Path, main: Option<&str>, base: &str, head: &str) -> R
         }
         // A parent on main means the merge brought main in: the reviewer can skip that commit.
         for p in &parents {
-            if let Some(m) = main {
-                if is_ancestor(repo, p, m)? {
+            if let Some(m) = main
+                && is_ancestor(repo, p, m)? {
                     merges += 1;
                     break;
                 }
-            }
         }
     }
     Ok(Some((commits, merges)))

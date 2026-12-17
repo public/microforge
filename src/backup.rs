@@ -132,7 +132,7 @@ fn tools_exe() -> Result<PathBuf> {
 /// In tests, a small stand-in, not the whole test binary.
 #[cfg(test)]
 fn tools_exe() -> Result<PathBuf> {
-    Ok(tests::TOOLS_EXE.lock().unwrap().clone().context("a test sets tests::TOOLS_EXE")?)
+    tests::TOOLS_EXE.lock().unwrap().clone().context("a test sets tests::TOOLS_EXE")
 }
 
 /// Puts what a restore from scratch needs at the top of the store, beside the tarballs: RESTORE.md,
@@ -346,7 +346,9 @@ mod tests {
     pub(super) static TOOLS_EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     /// Just enough of S3 (path style) for a backup: list, put, get, delete. Signatures go unchecked.
-    fn fake_s3() -> (String, Arc<Mutex<BTreeMap<String, Vec<u8>>>>) {
+    type FakeObjects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+    fn fake_s3() -> (String, FakeObjects) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
         let objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();

@@ -142,9 +142,9 @@ fn added_objects(repo: &Path, old: &str, new: &str) -> std::result::Result<Vec<(
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|l| {
+        .map(|l| {
             let (oid, path) = l.split_once(' ').unwrap_or((l, ""));
-            Some((oid.to_string(), (!path.is_empty()).then(|| path.to_string())))
+            (oid.to_string(), (!path.is_empty()).then(|| path.to_string()))
         })
         .collect())
 }
@@ -206,13 +206,12 @@ pub fn check_lfs(root: &crate::config::Root, repo: &Path, repo_name: &str, refna
     let mut read = String::new();
     for line in String::from_utf8_lossy(&checked.stdout).lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if let [oid, "blob", size] = f[..] {
-            if size.parse::<u64>().is_ok_and(|n| n < crate::lfs::POINTER_MAX) {
+        if let [oid, "blob", size] = f[..]
+            && size.parse::<u64>().is_ok_and(|n| n < crate::lfs::POINTER_MAX) {
                 small.push((oid.to_string(), paths.get(oid).copied().map(str::to_string)));
                 read.push_str(oid);
                 read.push('\n');
             }
-        }
     }
     if small.is_empty() {
         return Ok(());
@@ -274,10 +273,7 @@ fn hook_root(root: &str, config: Option<std::ffi::OsString>) -> crate::config::R
 pub fn run_update(refname: &str, old: &str, new: &str) -> i32 {
     let role = std::env::var("MF_ROLE").ok().and_then(|r| Role::parse(&r));
     // Scoped (mf-ufy.3); a scope that doesn't parse refuses everything.
-    let push: Option<Vec<String>> = match std::env::var("MF_PUSH").ok().filter(|s| !s.is_empty()) {
-        None => None,
-        Some(s) => Some(serde_json::from_str(&s).unwrap_or_else(|_| vec![String::new()])),
-    };
+    let push: Option<Vec<String>> = std::env::var("MF_PUSH").ok().filter(|s| !s.is_empty()).map(|s| serde_json::from_str(&s).unwrap_or_else(|_| vec![String::new()]));
     let checked = check_push(role, refname, push.as_deref()).and_then(|()| {
         if refname.starts_with("refs/tags/") {
             check_tag(role, refname, old, new)
@@ -506,8 +502,7 @@ mod tests {
         )
         .unwrap();
         let cfg = crate::lfs::LfsConfig::load(&f.forge.root).unwrap().unwrap();
-        let l = crate::lfs::Lfs::new(cfg.clone(), crate::s3::Client::new(cfg.s3).unwrap(), f.forge.root.dir.clone());
-        l
+        crate::lfs::Lfs::new(cfg.clone(), crate::s3::Client::new(cfg.s3).unwrap(), f.forge.root.dir.clone())
     }
 
     fn pointer(oid: &str, size: usize) -> String {

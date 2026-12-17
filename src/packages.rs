@@ -111,7 +111,7 @@ impl Forge {
                         }
                     }
                 }
-                versions.sort_by(|a, b| b.id.cmp(&a.id));
+                versions.sort_by_key(|a| std::cmp::Reverse(a.id));
                 let pinned = pins.iter().filter(|p| p.package == name).count();
                 out.push(serde_json::json!({
                     "package": name,
@@ -138,7 +138,7 @@ impl Forge {
                 }
             }
         }
-        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out.sort_by_key(|a| std::cmp::Reverse(a.id));
         Ok(out)
     }
 

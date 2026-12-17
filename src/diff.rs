@@ -245,7 +245,9 @@ fn mark_lfs(repo: &Path, base: &str, head: &str, files: &mut [Value]) -> Result<
 
 /// Each changed file's old and new blob, by its new path (as `File.path` is, a rename's too). The
 /// all-zero sha is a side the file isn't on. `--raw` is how a diff names the blobs themselves.
-fn changed_blobs(repo: &Path, base: &str, head: &str) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
+type ChangedBlobs = HashMap<String, (Option<String>, Option<String>)>;
+
+fn changed_blobs(repo: &Path, base: &str, head: &str) -> Result<ChangedBlobs> {
     let out = git_input(repo, &["diff", "-M", "--raw", "--no-abbrev", "-z", base, head], "")?;
     let text = String::from_utf8_lossy(&out).into_owned();
     let mut it = text.split('\0').filter(|s| !s.is_empty());

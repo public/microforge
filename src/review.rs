@@ -576,11 +576,10 @@ pub fn migrate(repo: &Path) -> Result<usize> {
     if let Ok((log, _)) = crate::audit::read(repo) {
         for l in log.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
-            if v["event"] == "review" {
-                if let (Some(s), Some(r)) = (v["sha"].as_str(), v["ref"].as_str()) {
+            if v["event"] == "review"
+                && let (Some(s), Some(r)) = (v["sha"].as_str(), v["ref"].as_str()) {
                     audit.entry(s.to_string()).or_insert_with(|| r.to_string());
                 }
-            }
         }
     }
     // Group each commit's verdicts by branch, keeping each note's own order.

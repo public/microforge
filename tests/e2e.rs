@@ -46,13 +46,11 @@ impl Drop for Server {
         while !h.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if h.is_finished() {
-            if let Ok(b) = h.join() {
-                if !b.is_empty() {
+        if h.is_finished()
+            && let Ok(b) = h.join()
+                && !b.is_empty() {
                     eprintln!("--- mf serve stderr (the test failed) ---\n{}", String::from_utf8_lossy(&b));
                 }
-            }
-        }
     }
 }
 
@@ -85,15 +83,12 @@ fn write_config(root: &Path, listen: &str, ci_body: &str) {
     ci.entry("jobs").or_insert(4.into());
     ci.entry("timeout_s").or_insert(20.into());
     ci.entry("sandbox").or_insert("none".into());
-    match ci["sandbox"].as_str() {
-        Some("wicket") => {
-            ci.entry("memory").or_insert("1g".into());
-            ci.entry("cpus").or_insert(1.into());
-            if let toml::Value::Table(w) = ci.entry("wicket").or_insert(toml::Value::Table(toml::Table::new())) {
-                w.entry("bin").or_insert("wicket".into());
-            }
+    if let Some("wicket") = ci["sandbox"].as_str() {
+        ci.entry("memory").or_insert("1g".into());
+        ci.entry("cpus").or_insert(1.into());
+        if let toml::Value::Table(w) = ci.entry("wicket").or_insert(toml::Value::Table(toml::Table::new())) {
+            w.entry("bin").or_insert("wicket".into());
         }
-        _ => {}
     }
     if let toml::Value::Table(env) = ci.entry("env").or_insert(toml::Value::Table(toml::Table::new())) {
         env.entry("PATH").or_insert("/usr/local/bin:/usr/bin:/bin".into());
@@ -462,7 +457,7 @@ fn a_runner_profile_runs_on_main_through_mf_runner_and_never_on_a_branch() {
     // On main it waits for a runner; mf runner --local takes it, runs it, reports it.
     let note = |sha: &str| json(&mf(&s, &owner, &["-R", "rr", "commit", sha, "--json"]));
     let deadline = Instant::now() + Duration::from_secs(120);
-    while note(&sha)["ci"]["jobs"].as_array().map_or(true, |j| !j.iter().any(|x| x["job"] == "e2e/suite" && x["status"] == "running")) {
+    while note(&sha)["ci"]["jobs"].as_array().is_none_or(|j| !j.iter().any(|x| x["job"] == "e2e/suite" && x["status"] == "running")) {
         assert!(Instant::now() < deadline, "main's runner job never queued: {}", note(&sha));
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -536,7 +531,7 @@ fn a_warm_profile_takes_mains_jobs_and_a_branch_builds_cold() {
     let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.warm", "--repos", "wm", "--expires", "1d"])).trim().to_string();
     let note = |sha: &str| json(&mf(&s, &owner, &["-R", "wm", "commit", sha, "--json"]));
     let deadline = Instant::now() + Duration::from_secs(120);
-    while note(&sha)["ci"]["jobs"].as_array().map_or(true, |j| !j.iter().any(|x| x["job"] == "build/build" && x["status"] == "running")) {
+    while note(&sha)["ci"]["jobs"].as_array().is_none_or(|j| !j.iter().any(|x| x["job"] == "build/build" && x["status"] == "running")) {
         assert!(Instant::now() < deadline, "main's run never started: {}", note(&sha));
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -1039,6 +1034,7 @@ fn a_continue_on_error_job_fails_on_its_own_and_the_run_still_passes() {
 }
 
 #[test]
+#[allow(clippy::result_large_err)]
 fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     use base64::Engine;
     use p256::ecdsa::signature::Signer;
@@ -1370,6 +1366,7 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
 }
 
 #[test]
+#[allow(clippy::result_large_err)]
 fn the_mf_cli_downloads_with_no_token_and_nothing_else_does() {
     // Alex, 2026-12-06: cloud sessions' setup scripts install mf with no token.
     let tmp = tempfile::tempdir().unwrap();
@@ -4388,10 +4385,10 @@ fn import_brings_history_in_once_then_the_gate_applies() {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let q = json(&a(&["queue", "--all", "--json"]));
-            if let Some(i) = q.as_array().unwrap().iter().find(|i| i["ref"] == format!("refs/heads/{b}")).cloned() {
-                if i["waiting_on"] == want {
-                    return (i["waiting_on"].as_str().unwrap().to_string(), i["why"].as_str().unwrap().to_string());
-                }
+            if let Some(i) = q.as_array().unwrap().iter().find(|i| i["ref"] == format!("refs/heads/{b}")).cloned()
+                && i["waiting_on"] == want
+            {
+                return (i["waiting_on"].as_str().unwrap().to_string(), i["why"].as_str().unwrap().to_string());
             }
             assert!(Instant::now() < deadline, "the whole board never showed {b} waiting on {want}: {q}");
             std::thread::sleep(Duration::from_millis(50));
@@ -5475,7 +5472,9 @@ fn an_old_data_root_gets_its_mf_toml_once() {
 
 /// A stand-in S3 store: PUT, GET, ListObjectsV2 and DELETE on one bucket. Every request must carry a
 /// SigV4 Authorization header, and a PUT's body must match the sha256 it was signed over.
-fn fake_s3() -> (String, std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>) {
+type FakeStore = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+
+fn fake_s3() -> (String, FakeStore) {
     use sha2::Digest;
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());

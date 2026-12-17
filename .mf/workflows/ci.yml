@@ -7,6 +7,8 @@ jobs:
     steps:
       - name: scripts parse
         run: for f in deploy/*.sh; do sh -n "$f"; done
+      - name: clippy
+        run: cargo clippy --offline --locked --all-targets --quiet -- -D warnings
       - name: build
         run: cargo build --offline --locked --quiet
       - name: tests

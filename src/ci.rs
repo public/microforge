@@ -715,10 +715,10 @@ fn worker_alive(w: &crate::store::Worker) -> bool {
     if w.id == me() {
         return true;
     }
-    if let (Some(theirs), Some(mine)) = (w.serve.as_deref(), crate::serve_lock::holder()) {
-        if theirs != mine {
-            return false;
-        }
+    if let (Some(theirs), Some(mine)) = (w.serve.as_deref(), crate::serve_lock::holder())
+        && theirs != mine
+    {
+        return false;
     }
     chrono::Utc::now().timestamp() - w.beat < WORKER_STALE.as_secs() as i64
 }
@@ -867,11 +867,11 @@ fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>, Vec<std::p
             continue;
         }
         let open: Vec<String> = note.jobs.iter().filter(|j| matches!(j.status.as_str(), "queued" | "running")).map(|j| j.job.clone()).collect();
-        let running_box = |job: &str| boxes.iter().any(|b| b.job_box && &b.job == job && !b.run_id.is_empty() && running.get(&b.run_id).copied() == Some(true));
+        let running_box = |job: &str| boxes.iter().any(|b| b.job_box && b.job == job && !b.run_id.is_empty() && running.get(&b.run_id).copied() == Some(true));
         // No recorded job box for this job: either it was waiting for room, or the old mf died
         // between wicket answering its spawn and the spawn_boxes record being written. Neither can
         // be adopted; starting it again is no worse than the old whole-run requeue, which did too.
-        let no_box_record = |job: &str| !boxes.iter().any(|b| b.job_box && &b.job == job);
+        let no_box_record = |job: &str| !boxes.iter().any(|b| b.job_box && b.job == job);
         let adoptable = !open.is_empty() && open.iter().any(|job| running_box(job)) && open.iter().all(|job| running_box(job) || no_box_record(job));
         if !adoptable {
             // A box that ended meanwhile, or a run with no running box left, is queued again as
@@ -1730,10 +1730,10 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         // are read now, so it can go as a finished job's does.
                         if let Some(b) = &adopted {
                             let boxdir = std::path::PathBuf::from(&b.dir);
-                            if let Some(tmp) = boxdir.parent() {
-                                if tmp.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mf-ci-")) {
-                                    std::fs::remove_dir_all(tmp).ok();
-                                }
+                            if let Some(tmp) = boxdir.parent()
+                                && tmp.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mf-ci-"))
+                            {
+                                std::fs::remove_dir_all(tmp).ok();
                             }
                         }
                         // When its box started running: kept on the job, no longer live.
@@ -1878,20 +1878,20 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     // A passed run's waiting and running times, apart, for the queue page's estimates: waiting is in
     // the queue (from when it was first spooled) and for room (until its first box ran); running is
     // from its first box to its end.
-    if status == "pass" {
-        if let Ok(c) = crate::store::open(&forge.root.dir) {
-            let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp());
-            let (started, end) = (t(&note.started), chrono::Utc::now().timestamp());
-            let queued = queued_at.as_deref().and_then(t).or(started);
-            let first_box = note.jobs.iter().filter(|j| j.run.is_none()).filter_map(|j| j.box_started.as_deref().and_then(t)).min().or(started);
-            if let (Some(q), Some(b)) = (queued, first_box) {
-                let kind = match (job.git_ref == MAIN, job.pushed_by == "mf-queue") {
-                    (true, _) => crate::store::RUN_MAIN,
-                    (false, true) => crate::store::RUN_QUEUE,
-                    (false, false) => crate::store::RUN_BRANCH,
-                };
-                let _ = crate::store::run_time_add(&c, &job.repo, kind, (b - q).max(0) as u64, (end - b).max(0) as u64, end);
-            }
+    if status == "pass"
+        && let Ok(c) = crate::store::open(&forge.root.dir)
+    {
+        let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp());
+        let (started, end) = (t(&note.started), chrono::Utc::now().timestamp());
+        let queued = queued_at.as_deref().and_then(t).or(started);
+        let first_box = note.jobs.iter().filter(|j| j.run.is_none()).filter_map(|j| j.box_started.as_deref().and_then(t)).min().or(started);
+        if let (Some(q), Some(b)) = (queued, first_box) {
+            let kind = match (job.git_ref == MAIN, job.pushed_by == "mf-queue") {
+                (true, _) => crate::store::RUN_MAIN,
+                (false, true) => crate::store::RUN_QUEUE,
+                (false, false) => crate::store::RUN_BRANCH,
+            };
+            let _ = crate::store::run_time_add(&c, &job.repo, kind, (b - q).max(0) as u64, (end - b).max(0) as u64, end);
         }
     }
     concluded(forge, &job.repo, &repo, &note);
@@ -1930,9 +1930,6 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     Ok(())
 }
 
-/// The commit's workflow files, `(file stem, text)`, read from git (not a
-/// checkout), sorted by name.
-
 /// The publish blocks of main's workflows that sign (mf-wgx.13): a tag releases their builds.
 pub fn signed_publishes(repo: &Path) -> Vec<workflow::Publish> {
     let Ok(Some(main)) = git::resolve(repo, MAIN) else { return vec![] };
@@ -1964,6 +1961,8 @@ pub fn ci_packages(repo: &Path) -> Vec<String> {
     v
 }
 
+/// The commit's workflow files, `(file stem, text)`, read from git (not a
+/// checkout), sorted by name.
 pub(crate) fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
     let listing = Command::new("git")
         .arg("--git-dir")
@@ -2332,14 +2331,14 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
     }
     // On main, only the newest commit's runner job need run (Alex/Wicket, 2026-12-03): it holds
     // every commit before it. Older ones still waiting for a runner are skipped.
-    if ctx.git_ref == MAIN {
-        if let Some(me) = crate::store::remote_get(&c, id)? {
-            let why = format!("{SUPERSEDED}: {} runs it", &ctx.sha[..12]);
-            if let Ok(n) = crate::store::remote_supersede(&c, &me, id, &why) {
-                if n > 0 {
-                    eprintln!("mf ci: {}@{}: {} runner job(s) {} of older main commits skipped", ctx.repo_name, &ctx.sha[..12], n, job.id);
-                }
-            }
+    if ctx.git_ref == MAIN
+        && let Some(me) = crate::store::remote_get(&c, id)?
+    {
+        let why = format!("{SUPERSEDED}: {} runs it", &ctx.sha[..12]);
+        if let Ok(n) = crate::store::remote_supersede(&c, &me, id, &why)
+            && n > 0
+        {
+            eprintln!("mf ci: {}@{}: {} runner job(s) {} of older main commits skipped", ctx.repo_name, &ctx.sha[..12], n, job.id);
         }
     }
     await_remote(&c, id, profile_name, timeout, 0)
@@ -2723,11 +2722,11 @@ fn junit_report(text: &str) -> std::result::Result<Vec<serde_json::Value>, Strin
                 let name = attrs.get("name").cloned().unwrap_or_else(|| "a test".into());
                 let mut file = attrs.get("file").cloned().filter(|f| !f.starts_with('/') && !f.split('/').any(|p| p == ".."));
                 let mut line = attrs.get("line").and_then(|l| l.parse::<u64>().ok()).filter(|n| *n >= 1);
-                if file.is_none() || line.is_none() {
-                    if let Some((f, l)) = file_line(&cleaned) {
-                        file.get_or_insert(f);
-                        line.get_or_insert(l);
-                    }
+                if (file.is_none() || line.is_none())
+                    && let Some((f, l)) = file_line(&cleaned)
+                {
+                    file.get_or_insert(f);
+                    line.get_or_insert(l);
                 }
                 let first = cleaned.lines().map(str::trim).filter(|l| !l.is_empty()).take(5).collect::<Vec<_>>().join("\n");
                 let why = if first.is_empty() { fattrs.get("message").cloned().unwrap_or_else(|| format!("the test {kind}")) } else { first };
@@ -2785,8 +2784,11 @@ fn xml_text(s: &str) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < s.len() {
-        if s[i..].starts_with('<') {
-            if let Some(n) = s[i..].find('>') { i += n + 1; continue; }
+        if s[i..].starts_with('<')
+            && let Some(n) = s[i..].find('>')
+        {
+            i += n + 1;
+            continue;
         }
         let next = s[i..].find('<').map(|n| i + n).unwrap_or(s.len());
         out.push_str(&s[i..next]);
@@ -2830,20 +2832,20 @@ fn check_annotation(line: &str) -> std::result::Result<serde_json::Value, String
         return Err(format!("message over {} KiB", MESSAGE_MAX >> 10));
     }
     let title = s("title")?;
-    if let Some(t) = &title {
-        if t.chars().count() > TITLE_MAX || t.chars().any(char::is_control) {
-            return Err(format!("title: one line of at most {TITLE_MAX} characters"));
-        }
+    if let Some(t) = &title
+        && (t.chars().count() > TITLE_MAX || t.chars().any(char::is_control))
+    {
+        return Err(format!("title: one line of at most {TITLE_MAX} characters"));
     }
     let gate = s("gate")?;
     if gate.as_ref().is_some_and(|g| g.len() > 64 || !g.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))) {
         return Err("gate: at most 64 letters, digits, '-', '_', '.' or '/'".into());
     }
     let file = s("file")?;
-    if let Some(f) = &file {
-        if f.len() > 1024 || f.starts_with('/') || f.split('/').any(|p| p == "..") || f.chars().any(char::is_control) {
-            return Err("file: a path in the checkout".into());
-        }
+    if let Some(f) = &file
+        && (f.len() > 1024 || f.starts_with('/') || f.split('/').any(|p| p == "..") || f.chars().any(char::is_control))
+    {
+        return Err("file: a path in the checkout".into());
     }
     let line_no = match o.get("line") {
         None | Some(serde_json::Value::Null) => None,
@@ -3072,10 +3074,10 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
             digest.update([0]);
             digest.update(&body);
             digest.update([0]);
-            if matches!(name, "Cargo.lock" | "package-lock.json") {
-                if !f.skip.iter().any(|s| rel.starts_with(s.as_str())) {
-                    locks += 1;
-                }
+            if matches!(name, "Cargo.lock" | "package-lock.json")
+                && !f.skip.iter().any(|s| rel.starts_with(s.as_str()))
+            {
+                locks += 1;
             }
         } else {
             std::fs::write(&to, "")?;
@@ -3795,10 +3797,10 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         let feed = ci_spawn::Feed::shared(r.feed_port)?;
         feed.offer_to_children(&r.gateway)?;
         let name = box_name(job);
-        if let (true, Some(f)) = (profile.fetch, &r.fetch) {
-            if let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, ctx.run, log_path, &ctx.forge.root.dir)? {
-                return Ok(failed);
-            }
+        if let (true, Some(f)) = (profile.fetch, &r.fetch)
+            && let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, ctx.run, log_path, &ctx.forge.root.dir)?
+        {
+            return Ok(failed);
         }
         // It reserves its job's recent mean memory, at most its limit (mf-a0a); none yet, its limit.
         let memory_reserve = crate::store::open(&ctx.forge.root.dir)
@@ -4667,6 +4669,7 @@ right: 2</failure></testcase>
         (format!("http://127.0.0.1:{port}/mcp"), spawns)
     }
 
+    #[allow(clippy::result_large_err)]
     fn feed_alive(feed: &ci_spawn::Feed, secret: &str) -> std::result::Result<ureq::Response, ureq::Error> {
         ureq::get(&format!("http://127.0.0.1:{}/job/{secret}/alive", feed.port)).call()
     }
@@ -4862,7 +4865,7 @@ right: 2</failure></testcase>
         assert_eq!(a.resume.boxes["ci/first"].secret, "s1");
         assert_eq!(keep, vec![PathBuf::from(&first.dir)], "only the adopted box's working directory is kept");
         for secret in ["s2", "s3"] {
-            assert!(matches!(feed_alive(&feed, secret), Err(ureq::Error::Status(410, _))), "unadopted box {secret} is told 410 by the feed");
+            assert!(matches!(feed_alive(feed, secret), Err(ureq::Error::Status(410, _))), "unadopted box {secret} is told 410 by the feed");
         }
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         let left: Vec<String> = crate::store::spawn_boxes(&c).unwrap().into_iter().map(|b| b.secret).collect();

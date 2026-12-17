@@ -103,10 +103,10 @@ impl Client {
 /// MF_TOKEN_FILE names, else none at all when MF_TOKEN_INJECTED=1 (in a wicket box whose egress
 /// adds the Authorization header, so the box never holds the token).
 pub fn token_from_env() -> Result<Option<String>> {
-    if let Ok(t) = std::env::var("MF_TOKEN") {
-        if !t.trim().is_empty() {
-            return Ok(Some(t.trim().to_string()));
-        }
+    if let Ok(t) = std::env::var("MF_TOKEN")
+        && !t.trim().is_empty()
+    {
+        return Ok(Some(t.trim().to_string()));
     }
     if let Some(f) = std::env::var_os("MF_TOKEN_FILE") {
         let t = std::fs::read_to_string(&f).with_context(|| format!("reading MF_TOKEN_FILE ({})", std::path::Path::new(&f).display()))?;

@@ -407,13 +407,13 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
         }
         // Its CI concluded while the request was being recorded (or no run's verdict path reached
         // it): apply that verdict now, rather than show "queues when its CI passes" under green.
-        if let Ok(Some(n)) = ci.result(&w.sha) {
-            if n.sha == w.sha && matches!(n.status.as_str(), "pass" | "fail" | "error") {
-                if let Err(e) = when_green_ci(forge, repo, &w.git_ref, &w.sha, &n.status) {
+        if let Ok(Some(n)) = ci.result(&w.sha)
+            && n.sha == w.sha
+            && matches!(n.status.as_str(), "pass" | "fail" | "error")
+            && let Err(e) = when_green_ci(forge, repo, &w.git_ref, &w.sha, &n.status)
+        {
                     eprintln!("mf queue: {repo}: applying a --when-green request: {e:#}");
                 }
-            }
-        }
     }
     Ok(())
 }
@@ -519,7 +519,7 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option
         let (subject, body) = (field(c, "%s")?, field(c, "%b")?);
         if k == 0 {
             msg.push_str(&last);
-            msg.push_str("\n");
+            msg.push('\n');
             if commits.len() > 1 {
                 msg.push_str(&format!("\n{} commits, squashed by the merge queue; each one's message follows, in order.\n", commits.len()));
             }
@@ -836,11 +836,11 @@ pub fn step(forge: &Forge) -> Result<()> {
             }
             Err(x) => Err(anyhow::anyhow!("{x:?}")),
         };
-        if let Err(e) = res {
-            if let Some(&i) = idx.first() {
+        if let Err(e) = res
+            && let Some(&i) = idx.first()
+        {
                 q[i].why = format!("{e:#}");
             }
-        }
     }
     let changed: Vec<&Entry> = q.iter().zip(before.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
     if !changed.is_empty() {
@@ -1263,14 +1263,14 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
             drop_entry(forge, name, refs, &repo, e, "the branch is gone".into());
             continue;
         };
-        if let Some(m) = &main {
-            if git::is_ancestor(&repo, &head, m)? {
-                set_ref(refs, &cand_ref(e), None);
+        if let Some(m) = &main
+            && git::is_ancestor(&repo, &head, m)?
+        {
+            set_ref(refs, &cand_ref(e), None);
                 e.state = "merged".into();
                 e.why = "already on main".into();
                 continue;
             }
-        }
         let stacked = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == below;
         let Some(cand) = e.sha.clone().filter(|_| stacked) else { break };
         chain.push((i, cand.clone(), ci_of(&cand, &e.added)?));
@@ -1285,15 +1285,14 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
             let e = &mut q[*i];
             // Covered by the batch's passing run: the gate reads each commit's own note, so it
             // gets one saying which run passed with it in.
-            if st.as_deref() != Some("pass") {
-                if let Some(n) = &covering {
+            if st.as_deref() != Some("pass")
+                && let Some(n) = &covering {
                     let mut own = n.clone();
                     own.sha = cand.clone();
                     own.git_ref = e.git_ref.clone();
                     own.summary = Some(format!("passed with its batch: run {} tested {}, which holds it", n.run, &chain[top].1[..12]));
                     ci.write(&own)?;
                 }
-            }
             let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
             if *cand != head {
                 refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
@@ -1325,8 +1324,8 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
     //    no verdict on the candidate: it is tested once more before it is dropped, saying why.
     let mut retesting: Option<usize> = None;
     let rest = &chain[merged.min(chain.len())..];
-    if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error"))) {
-        if f == 0 {
+    if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error")))
+        && f == 0 {
             let (i, cand, _) = &rest[0];
             let note = ci.result(cand)?.filter(|n| &n.sha == cand);
             let (why, more) = failed_run(cand, note.as_ref());
@@ -1357,7 +1356,6 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
                 drop_with(forge, name, refs, &repo, e, why, more);
             }
         }
-    }
     // 4. The open entries' candidates, stacked on main and each other: kept while they still
     //    stand on that, rebuilt where they don't (no CI yet: step 5 decides which run).
     let mut base = main.clone();

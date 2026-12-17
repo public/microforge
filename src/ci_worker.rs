@@ -67,7 +67,7 @@ impl<'a> InProcess<'a> {
 impl Worker for InProcess<'_> {
     fn claim_job(&self, worker: &str, upto: i64) -> Result<Option<(i64, Job)>> {
         let c = crate::store::open(&self.forge.root.dir)?;
-        Ok(crate::store::spool_claim(&c, worker, upto)?)
+        crate::store::spool_claim(&c, worker, upto)
     }
 
     fn finish_claim(&self, id: i64) -> Result<()> {
@@ -123,13 +123,13 @@ pub fn finish_claim(forge: &Forge, id: i64) -> Result<()> {
 /// Reassign a recovered run's spool claim to this worker (mf-chb.3).
 pub fn reassign_claim(forge: &Forge, repo: &str, sha: &str, worker: &str) -> Result<Option<i64>> {
     let c = crate::store::open(&forge.root.dir)?;
-    Ok(crate::store::spool_reassign(&c, repo, sha, worker)?)
+    crate::store::spool_reassign(&c, repo, sha, worker)
 }
 
 /// Drop the claims of workers that are no longer alive (mf-chb.3).
 pub fn drop_claims_but(forge: &Forge, alive: &[String]) -> Result<usize> {
     let c = crate::store::open(&forge.root.dir)?;
-    Ok(crate::store::spool_drop_claims_but(&c, alive)?)
+    crate::store::spool_drop_claims_but(&c, alive)
 }
 
 /// Queue a CI run (a rescheduled or interrupted run): the forge side writes the spool.

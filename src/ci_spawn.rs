@@ -117,6 +117,7 @@ pub(crate) fn set_job_class(class: u8) {
 }
 
 /// The same, as a flag: main's or a merge-queue candidate's, or not (mf-126).
+#[cfg(test)]
 pub(crate) fn set_job_priority(on: bool) {
     set_job_class(if on { 1 } else { CLASS_BRANCH });
 }
@@ -570,11 +571,10 @@ impl BoxRecord {
     }
 
     fn ended(&self, secret: &str) {
-        if let Ok(c) = crate::store::open(&self.job.root) {
-            if let Err(e) = crate::store::spawn_box_remove(&c, secret) {
+        if let Ok(c) = crate::store::open(&self.job.root)
+            && let Err(e) = crate::store::spawn_box_remove(&c, secret) {
                 eprintln!("mf ci: forgetting the box of run {} {}: {e:#}", self.job.run, self.job.job);
             }
-        }
     }
 }
 
@@ -1131,6 +1131,7 @@ pub fn is_setup_failure(e: &anyhow::Error) -> bool {
 /// `result`: where a `result` upload from the box goes (a fetch box's crates), or None.
 /// The log is opened for appending: a caller may have written the job's notices there, and a
 /// retry must leave them and the first attempt's output in place.
+#[allow(clippy::too_many_arguments)]
 pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>) -> Result<BoxEnd> {
     run_bounded(r, feed, child, boxdir, log, timeout, result, mf_out, ROOM_WAIT_MAX)
 }
@@ -1234,11 +1235,10 @@ where
         let _ = std::io::Write::write_all(&mut f, line.as_bytes());
     }
     // The failed node too, and any node that became suspect since the first spawn.
-    if let Some(n) = &node {
-        if !avoid.contains(n) {
+    if let Some(n) = &node
+        && !avoid.contains(n) {
             avoid.push(n.clone());
         }
-    }
     for n in crate::ci_nodes::avoid(root, None).unwrap_or_default() {
         if !avoid.contains(&n) {
             avoid.push(n);
@@ -1322,7 +1322,7 @@ fn under_its_limit(cause: &str) -> bool {
     }
     let size = |key: &str| -> Option<f64> {
         let rest = &cause[cause.find(key)? + key.len()..];
-        let mut it = rest.trim_start().split(|c: char| c == ',' || c == ')').next()?.split_whitespace();
+        let mut it = rest.trim_start().split([',', ')']).next()?.split_whitespace();
         let n: f64 = it.next()?.parse().ok()?;
         let unit = it.next().unwrap_or("b").to_ascii_lowercase();
         Some(n * match unit.trim_end_matches('b').trim_end_matches('i') { "k" => 1024.0, "m" => 1048576.0, "g" => 1073741824.0, _ => 1.0 })
@@ -1497,6 +1497,7 @@ const ROOM_TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } els
 /// error, rerun with `mf ci run`), never as a test failure. Long, so in practice it waits.
 pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(12 * 3600) };
 
+#[allow(clippy::too_many_arguments)]
 fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, room_wait: Duration, record: Option<&BoxRecord>) -> Result<Ended> {
     let since = Instant::now();
     // A spawn refused for its memory_reserve clears it here, so the retry and any later room
@@ -1533,15 +1534,14 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
             continue;
         }
         // Behind an older job of the same size: wait for it to get its room (or give up) first.
-        if let Some(t) = &waiting {
-            if !t.first() {
+        if let Some(t) = &waiting
+            && !t.first() {
                 if since.elapsed() >= room_wait {
                     return Err(not_run("it waited behind older jobs of its size"));
                 }
                 wait_for_room(ROOM_TURN_POLL);
                 continue;
             }
-        }
         // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
         // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
         let deadline = Instant::now() + timeout + GRACE;
@@ -1575,6 +1575,7 @@ const CHILD_FILES_RETENTION: &str = "1h";
 /// `waiting`: the job's place in the room queue, given up once its box has fetched its job: the
 /// room is its then, and the next job of its size may ask (held to the job's end, it let one job
 /// of a size run at a time, 2026-12-05).
+#[allow(clippy::too_many_arguments)]
 fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>, record: Option<&BoxRecord>, room_since: Instant) -> Result<Try> {
     let kind = if child.job_box { "job" } else { "fetch" };
     let box_timeout = timeout + Duration::from_secs(60);
@@ -1779,11 +1780,10 @@ pub fn adopt_child(r: &SpawnRunner, feed: &Feed, b: &crate::store::SpawnBox, roo
     let ended = wait_adopted(r, feed, &b.secret, &b.run_id, Duration::from_secs(b.timeout_s.max(0) as u64));
     let node = feed.node(&b.secret);
     feed.slots.lock().unwrap().remove(&b.secret);
-    if let Ok(c) = crate::store::open(root) {
-        if let Err(e) = crate::store::spawn_box_remove(&c, &b.secret) {
+    if let Ok(c) = crate::store::open(root)
+        && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret) {
             eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
         }
-    }
     ended.map(|ended| BoxEnd { ended, node })
 }
 
@@ -1821,6 +1821,10 @@ fn wait_adopted(r: &SpawnRunner, feed: &Feed, secret: &str, run: &str, timeout: 
         }
     }
 }
+
+/// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).
+#[cfg(test)]
+pub(crate) use tests::{BoxPlan, box_gateway, crash_next_spawn, fail_packing, passing_gateway, restart_gateway, SpawnGate};
 
 #[cfg(test)]
 mod tests {
@@ -2466,6 +2470,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::result_large_err)]
     fn the_feed_serves_only_the_current_jobs_secret() {
         let feed = Feed::start(0).unwrap();
         let logdir = tempfile::tempdir().unwrap();
@@ -2495,6 +2500,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::result_large_err)]
     fn a_box_is_told_its_run_no_longer_wants_it_once_the_run_stops() {
         // mf-b5a: a merge-queue run stops at its first failed job; the boxes of its other jobs ask
         // `alive` every 10 s and stop themselves on a 410.
@@ -3033,6 +3039,8 @@ mod tests {
     /// What one spawn of a test's gateway does: the node its answer names (None: an older
     /// wicket, naming none), the node its run_finished names, and whether its box ends without
     /// posting a status (an infrastructure failure, mf-30k).
+    type BoxAsk = (Vec<String>, Vec<String>, Vec<String>, Option<String>);
+
     #[derive(Clone, Copy)]
     pub(crate) struct BoxPlan {
         pub(crate) spawn: Option<&'static str>,
@@ -3043,17 +3051,17 @@ mod tests {
     /// A gateway for the boxes one run starts: each spawn runs the bootstrap here, in a directory
     /// of its own, as its plan says. Every spawn's `avoid` and `only` are kept, so a test sees
     /// what mf asked for.
-    pub(crate) fn box_gateway(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2]) -> (String, Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>, Option<String>)>>>) {
+    pub(crate) fn box_gateway(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2]) -> (String, Arc<Mutex<Vec<BoxAsk>>>) {
         box_gateway_refusing(feed, base, plans, None)
     }
 
     /// `box_gateway`, with its first spawn refused with `refusal` (mf-a0a's reserve fallback test).
-    fn box_gateway_refusing(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2], refusal: Option<&'static str>) -> (String, Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>, Option<String>)>>>) {
+    fn box_gateway_refusing(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2], refusal: Option<&'static str>) -> (String, Arc<Mutex<Vec<BoxAsk>>>) {
         let mut refusal = refusal;
         let feed_port = feed.port;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
-        let asks: Arc<Mutex<Vec<(Vec<String>, Vec<String>, Vec<String>, Option<String>)>>> = Arc::new(Mutex::new(vec![]));
+        let asks: Arc<Mutex<Vec<BoxAsk>>> = Arc::new(Mutex::new(vec![]));
         let a = asks.clone();
         let run_base = test_run_id();
         std::thread::spawn(move || {
@@ -3544,7 +3552,3 @@ mod tests {
         assert!(!src.contains(needle), "ci_spawn.rs must not reach back into ci.rs (mf-3s4)");
     }
 }
-
-/// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).
-#[cfg(test)]
-pub(crate) use tests::{BoxPlan, box_gateway, crash_next_spawn, fail_packing, passing_gateway, restart_gateway, SpawnGate};

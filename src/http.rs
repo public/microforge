@@ -246,11 +246,10 @@ async fn pump(mut body: Incoming, tx: mpsc::Sender<std::io::Result<Bytes>>, io: 
                 return;
             }
             Ok(Some(Ok(f))) => {
-                if let Ok(d) = f.into_data() {
-                    if tx.send(Ok(d)).await.is_err() {
+                if let Ok(d) = f.into_data()
+                    && tx.send(Ok(d)).await.is_err() {
                         return;
                     }
-                }
             }
         }
     }

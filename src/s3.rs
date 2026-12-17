@@ -201,7 +201,7 @@ impl Client {
             let (r, url) = self.request("GET", "", &q, EMPTY_SHA256)?;
             let xml = Self::check(r.call(), &format!("GET {url}"))?.into_string()?;
             for c in xml_blocks(&xml, "Contents") {
-                let one = |t: &str| xml_values(&c, t).into_iter().next().unwrap_or_default();
+                let one = |t: &str| xml_values(c, t).into_iter().next().unwrap_or_default();
                 keys.push(Object { key: one("Key"), size: one("Size").parse().unwrap_or(0), modified: one("LastModified") });
             }
             match (xml_values(&xml, "IsTruncated").first().map(String::as_str), xml_values(&xml, "NextContinuationToken").pop()) {

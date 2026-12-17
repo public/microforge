@@ -64,10 +64,10 @@ pub fn run_once(root: &Root) -> Result<String> {
 /// Whether a report is due at `now` (seconds since the epoch), and records that it ran.
 fn run_if_due_at(root: &Root, c: &OrphansConfig, now: u64) -> Result<Option<String>> {
     let db = crate::store::open(&root.dir)?;
-    if let Some(last) = crate::store::meta_get(&db, LAST)?.and_then(|v| v.parse::<u64>().ok()) {
-        if now.saturating_sub(last) < c.every_hours * 3600 {
-            return Ok(None);
-        }
+    if let Some(last) = crate::store::meta_get(&db, LAST)?.and_then(|v| v.parse::<u64>().ok())
+        && now.saturating_sub(last) < c.every_hours * 3600
+    {
+        return Ok(None);
     }
     // The night counts even if a repo's Beads can't be reached, so a failed attempt isn't retried
     // every five minutes until it is.
@@ -123,10 +123,7 @@ fn report_repo(root: &Root, db: &Connection, repo: &str, path: &Path) -> Result<
     }
     let key = format!("orphans_bead:{repo}");
     let standing = match crate::store::meta_get(db, &key)? {
-        Some(id) => match crate::issues::try_issue(root, repo, &id)? {
-            Some(_) => Some(id),
-            None => None,
-        },
+        Some(id) => crate::issues::try_issue(root, repo, &id)?.map(|_| id),
         None => None,
     };
     let bead = match standing {
@@ -235,7 +232,7 @@ fn named_issues(text: &str) -> Vec<String> {
         // A trailing '.' can end a sentence; a '.' naming a child (mf-1.foo) rejects the token.
         let broken = match b.get(i) {
             None => true,
-            Some(&c) if c == b'.' => b.get(i + 1).is_none_or(|n| !n.is_ascii_alphanumeric()),
+            Some(&b'.') => b.get(i + 1).is_none_or(|n| !n.is_ascii_alphanumeric()),
             Some(&c) => !word_char(c),
         };
         if !broken {

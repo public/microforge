@@ -26,20 +26,18 @@ fn bad(s: impl Into<String>) -> Error {
 /// The new token's limits, as `body` asks and `p` allows.
 pub fn limits(p: &Principal, body: &Value, now: chrono::DateTime<chrono::Utc>) -> Result<NewToken, Error> {
     let agent = body.get("agent").and_then(Value::as_str).ok_or_else(|| bad("an agent name is required: a token minted over the API is an agent's"))?;
-    if let Some(u) = body.get("user").and_then(Value::as_str) {
-        if u != p.user {
+    if let Some(u) = body.get("user").and_then(Value::as_str)
+        && u != p.user {
             return Err(Error::Forbidden(format!("this token mints only for {}, not {u}", p.user)));
         }
-    }
     let repos: Option<Vec<String>> = match body.get("repos") {
         None | Some(Value::Null) => p.repos.clone(),
         Some(Value::Array(a)) if !a.is_empty() => {
             let want: Vec<String> = a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad("repos are names"))).collect::<Result<_, _>>()?;
-            if let Some(mine) = &p.repos {
-                if let Some(r) = want.iter().find(|r| !mine.contains(r)) {
+            if let Some(mine) = &p.repos
+                && let Some(r) = want.iter().find(|r| !mine.contains(r)) {
                     return Err(Error::Forbidden(format!("this token may not use the repo {r:?}, so it can't mint one that does")));
                 }
-            }
             Some(want)
         }
         Some(_) => return Err(bad("repos is a non-empty list of repo names, or absent for the minting token's own")),
@@ -88,11 +86,10 @@ pub fn limits(p: &Principal, body: &Value, now: chrono::DateTime<chrono::Utc>) -
         None | Some(Value::Null) => p.push.clone(),
         Some(Value::Array(a)) if !a.is_empty() => {
             let want: Vec<String> = a.iter().map(|v| v.as_str().filter(|s| valid_push(s)).map(str::to_string).ok_or_else(|| bad("push patterns are branch names, a trailing * for the rest (agent/*)"))).collect::<Result<_, _>>()?;
-            if let Some(mine) = &p.push {
-                if let Some(w) = want.iter().find(|w| !mine.iter().any(|m| push_within(w, m))) {
+            if let Some(mine) = &p.push
+                && let Some(w) = want.iter().find(|w| !mine.iter().any(|m| push_within(w, m))) {
                     return Err(Error::Forbidden(format!("this token pushes only {}, so it can't mint one that pushes {w}", mine.join(", "))));
                 }
-            }
             Some(want)
         }
         Some(_) => return Err(bad("push is a non-empty list of branch patterns, or absent for the minting token's own")),

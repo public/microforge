@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 impl Client {
     /// `mf token add` over the API: prints the token alone (or the whole answer with --json).
+    #[allow(clippy::too_many_arguments)]
     pub fn token_add(&self, user: Option<&str>, agent: &str, repos: &[String], read_repos: &[String], expires: &str, read_only: bool, push: &[String], no_merge: bool) -> Result<()> {
         let mut body = json!({ "agent": agent, "expires": expires });
         if !push.is_empty() {

@@ -247,14 +247,14 @@ fn handle(forge: &Forge, mut req: Request) {
     // A repo it may only read (read_repos, mf-hz1.1) is reached as by a read-only token: the
     // checks below then refuse every write to it.
     let mut principal = principal;
-    if let Some(r) = repo_in_path(&path) {
-        if !principal.may_use(&r) {
-            if !principal.may_read(&r) {
-                let _ = req.respond(error_resp(Error::Forbidden(format!("this token may not use the repo {r:?}"))));
-                return;
-            }
-            principal.read_only = true;
+    if let Some(r) = repo_in_path(&path)
+        && !principal.may_use(&r)
+    {
+        if !principal.may_read(&r) {
+            let _ = req.respond(error_resp(Error::Forbidden(format!("this token may not use the repo {r:?}"))));
+            return;
         }
+        principal.read_only = true;
     }
 
     // A read-only token reads: GET and HEAD, and git's fetch (a POST to git-upload-pack), and
@@ -496,7 +496,7 @@ fn typical_json(typical: Option<(u64, u64)>) -> Value {
     }
 }
 
-fn need<'a>(body: &'a Value, query: &str, key: &str) -> Result<String, Error> {
+fn need(body: &Value, query: &str, key: &str) -> Result<String, Error> {
     body.get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -859,7 +859,7 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
     // Capped at [serve] max_push_mib, by what's declared and by what actually arrives.
     let max = forge.limits.max_push;
     let too_big = || Error::TooLarge(format!("a push is at most {} MiB here ([serve] max_push_mib)", max >> 20));
-    if req.body_length().is_some_and(|n| n as u64 > max) {
+    if req.body_length().is_some_and(|n| n > max) {
         return Err(too_big());
     }
     let spool = forge.root.work_dir();
@@ -873,7 +873,7 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         return Err(too_big());
     }
     // Short of what it declared: the client went away mid-body, so git gets nothing to act on.
-    if req.body_length().is_some_and(|n| (n as u64) != got) {
+    if req.body_length().is_some_and(|n| n != got) {
         return Err(Error::BadRequest(format!("the body ended after {got} of {} bytes", req.body_length().unwrap_or(0))));
     }
     use std::io::Seek;

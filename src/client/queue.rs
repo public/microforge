@@ -575,10 +575,10 @@ const DEFAULT_PRIME: &str = "# Working here\n\n\
 
 /// The actor bd records for claims: $BEADS_ACTOR, else git's user.name, else $USER (as bd's --actor says).
 fn bd_actor() -> String {
-    if let Ok(a) = std::env::var("BEADS_ACTOR") {
-        if !a.is_empty() {
-            return a;
-        }
+    if let Ok(a) = std::env::var("BEADS_ACTOR")
+        && !a.is_empty()
+    {
+        return a;
     }
     let git = std::process::Command::new("git").args(["config", "user.name"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty());
     git.or_else(|| std::env::var("USER").ok()).unwrap_or_default()

@@ -128,11 +128,10 @@ pub struct Checked {
 /// the sha256 of the line before. With `expect` (a head printed by an
 /// earlier check, at least 12 hex digits), that line must still be in it.
 pub fn verify_lines(text: &str, expect: Option<&str>) -> Result<Checked> {
-    if let Some(e) = expect {
-        if e.len() < 12 || !e.chars().all(|c| c.is_ascii_hexdigit()) {
+    if let Some(e) = expect
+        && (e.len() < 12 || !e.chars().all(|c| c.is_ascii_hexdigit())) {
             bail!("--expect takes a head an earlier check printed: at least 12 hex digits");
         }
-    }
     let mut prev = ZERO_HASH.to_string();
     let mut n = 0;
     let mut seen = expect.is_none();

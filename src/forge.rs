@@ -26,7 +26,10 @@ struct Against {
     ahead: Option<u64>,
 }
 
-static AGAINST: Mutex<Option<std::collections::HashMap<(std::path::PathBuf, String, String), Against>>> = Mutex::new(None);
+type AgainstKey = (std::path::PathBuf, String, String);
+type AgainstMap = std::collections::HashMap<AgainstKey, Against>;
+
+static AGAINST: Mutex<Option<AgainstMap>> = Mutex::new(None);
 
 /// One repo's merge queue view, ready for the page (mf-g5o, mf-cv9): built in the background and
 /// replaced whole, with when it was built. The warmer keeps only this view; the whole-repo board
@@ -59,7 +62,9 @@ struct QueueBase {
     stacked: std::collections::HashMap<String, String>,
 }
 
-static QUEUE_BASE: Mutex<Option<std::collections::HashMap<PathBuf, (String, Arc<QueueBase>)>>> = Mutex::new(None);
+type QueueBaseMap = std::collections::HashMap<PathBuf, (String, Arc<QueueBase>)>;
+
+static QUEUE_BASE: Mutex<Option<QueueBaseMap>> = Mutex::new(None);
 
 /// Where a repo's "its queue answer is out of date" flag lives. A file, not only a static: a push
 /// arrives in the `mf hook post-receive` process, whose memory this server's does not share.
@@ -521,7 +526,7 @@ impl Forge {
         // Over https only, unless mf.toml's [import] allows more (mf-gah.3): file would read any
         // repo the server can (others in MF_ROOT among them, round a token's repo limits), and
         // ssh would use the server's own keys.
-        let allowed = import_transports(&self.root).map_err(|e| Error::Internal(e))?;
+        let allowed = import_transports(&self.root).map_err(Error::Internal)?;
         match git::transport_of(from) {
             Some(t) if allowed.iter().any(|a| a == t) => {}
             Some(t) => {
@@ -805,29 +810,29 @@ impl Forge {
             })));
         }
         // Unresolved review threads hold the merge where main's policy says so (mf-t50.5).
-        if crate::policy::unresolved_threads_hold(&repo) {
-            if let Some((_, at, _)) = crate::review::of_branch(&repo, &full)?.filter(|(_, _, d)| d.closed.is_none()) {
-                let open: Vec<String> = crate::review::threads(&repo, &at)?
-                    .into_iter()
-                    .filter(|t| matches!(t.state.as_str(), "open" | "addressed"))
-                    .map(|t| {
-                        let at = t
-                            .anchor
-                            .as_ref()
-                            .map(|a| match a.lines {
-                                Some([n, _]) => format!(" on {}:{n}", a.path),
-                                None => format!(" on {}", a.path),
-                            })
-                            .unwrap_or_default();
-                        let said = t.messages.first().and_then(|m| m.body.as_deref()).and_then(|b| b.lines().next()).unwrap_or("");
-                        format!("thread {} is {}{at}: {said}", t.id, t.state)
-                    })
-                    .collect();
-                if !open.is_empty() {
-                    let mut reasons = open;
-                    reasons.push(format!("this repo's policy holds merges on unresolved threads: resolve or dismiss them (mf review threads {} --open)", full.trim_start_matches("refs/heads/")));
-                    return Err(Error::Refused(json!({ "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons })));
-                }
+        if crate::policy::unresolved_threads_hold(&repo)
+            && let Some((_, at, _)) = crate::review::of_branch(&repo, &full)?.filter(|(_, _, d)| d.closed.is_none())
+        {
+            let open: Vec<String> = crate::review::threads(&repo, &at)?
+                .into_iter()
+                .filter(|t| matches!(t.state.as_str(), "open" | "addressed"))
+                .map(|t| {
+                    let at = t
+                        .anchor
+                        .as_ref()
+                        .map(|a| match a.lines {
+                            Some([n, _]) => format!(" on {}:{n}", a.path),
+                            None => format!(" on {}", a.path),
+                        })
+                        .unwrap_or_default();
+                    let said = t.messages.first().and_then(|m| m.body.as_deref()).and_then(|b| b.lines().next()).unwrap_or("");
+                    format!("thread {} is {}{at}: {said}", t.id, t.state)
+                })
+                .collect();
+            if !open.is_empty() {
+                let mut reasons = open;
+                reasons.push(format!("this repo's policy holds merges on unresolved threads: resolve or dismiss them (mf review threads {} --open)", full.trim_start_matches("refs/heads/")));
+                return Err(Error::Refused(json!({ "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons })));
             }
         }
         // Human-only paths (mf-spl.1, mf-spl.6): a merge changing one needs the person's passkey
@@ -858,10 +863,10 @@ impl Forge {
         mark_queue_dirty(&self.root.dir, repo_name);
         // Main as it was before this merge (mf-spl.6): the workflows a publishing job on main
         // runs from, so a branch can't change what gets signed by merging.
-        if let Some(m) = &main {
-            if let Err(e) = git::update_ref(&repo, &crate::ci::base_ref(&sha), m, git::ZERO, "mf merge: main before") {
-                eprintln!("mf merge: recording main before {}: {e:#}", &sha[..12]);
-            }
+        if let Some(m) = &main
+            && let Err(e) = git::update_ref(&repo, &crate::ci::base_ref(&sha), m, git::ZERO, "mf merge: main before")
+        {
+            eprintln!("mf merge: recording main before {}: {e:#}", &sha[..12]);
         }
         let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main, "human_only": human_only, "approval": approval }));
         // Main's own jobs (a build filtered to main) run now; jobs that already
@@ -1241,11 +1246,11 @@ impl Forge {
             let Some(branch) = d.branch.as_deref() else { continue };
             let last_request = d.verdicts.iter().rposition(|r| r.verdict == "request");
             let last_verdict = d.verdicts.iter().rposition(is_owner_verdict);
-            if let Some(q) = last_request {
-                if last_verdict.is_none_or(|v| q > v) {
-                    let r = &d.verdicts[q];
-                    requests.insert(branch.to_string(), Request { at: r.at.clone(), sha: r.sha.clone(), note: r.comments.clone() });
-                }
+            if let Some(q) = last_request
+                && last_verdict.is_none_or(|v| q > v)
+            {
+                let r = &d.verdicts[q];
+                requests.insert(branch.to_string(), Request { at: r.at.clone(), sha: r.sha.clone(), note: r.comments.clone() });
             }
         }
         let requested_refs: std::collections::HashSet<String> = requests.keys().cloned().collect();
@@ -1524,10 +1529,10 @@ impl Forge {
                 .collect();
             let check_shas: Vec<String> = branches.iter().filter(|(full, _)| owned.as_ref().is_none_or(|mine| mine.contains(full))).map(|(_, s)| s.clone()).collect();
             // Only the branches this caller may see in full need their merge state worked out.
-            if !known_only {
-                if let Some(m) = &main {
-                    fill_against(&repo, m, &check_shas, fill_threads);
-                }
+            if !known_only
+                && let Some(m) = &main
+            {
+                fill_against(&repo, m, &check_shas, fill_threads);
             }
             let ci_notes = &base.ci_notes;
             let threads_open = &base.threads_open;
@@ -2086,15 +2091,15 @@ impl Forge {
     pub fn run_artifact(&self, repo_name: &str, run: u64, job: Option<&str>, path: Option<&str>) -> Result<ArtifactAnswer> {
         self.repo(repo_name)?;
         let logs = self.root.logs_dir().join(repo_name);
-        if let Some(j) = job {
-            if !j.chars().all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c)) {
-                return Err(Error::BadRequest("invalid job name".into()));
-            }
+        if let Some(j) = job
+            && !j.chars().all(|c| c.is_ascii_alphanumeric() || "-_/".contains(c))
+        {
+            return Err(Error::BadRequest("invalid job name".into()));
         }
-        if let Some(p) = path {
-            if p.is_empty() || p.starts_with('/') || p.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
-                return Err(Error::BadRequest(format!("{p:?}: a path inside the job's artifacts/")));
-            }
+        if let Some(p) = path
+            && (p.is_empty() || p.starts_with('/') || p.split('/').any(|s| s.is_empty() || s == "." || s == ".."))
+        {
+            return Err(Error::BadRequest(format!("{p:?}: a path inside the job's artifacts/")));
         }
         // Each job of the run that kept artifacts: (job, its artifacts directory).
         let prefix = format!("{run}-");
@@ -2301,6 +2306,29 @@ fn gate_reasons(
         }
     }
     Ok(reasons)
+}
+
+/// The transports `mf repo import` may fetch over: https, plus what mf.toml's
+/// `[import] transports` lists (of http, git, ssh, file).
+fn import_transports(root: &crate::config::Root) -> anyhow::Result<Vec<String>> {
+    let mut out = vec!["https".to_string()];
+    if let Some(v) = crate::config::serve::optional_section(&root.config, "import")? {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Import {
+            transports: Vec<String>,
+        }
+        let i: Import = v.try_into().map_err(|e| anyhow::anyhow!("{}: [import]: {e}", root.config.display()))?;
+        for t in i.transports {
+            if !["https", "http", "git", "ssh", "file"].contains(&t.as_str()) {
+                anyhow::bail!("{}: [import] transports: {t:?} isn't one of https, http, git, ssh, file", root.config.display());
+            }
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2940,27 +2968,4 @@ mod tests {
     }
 
 
-}
-
-/// The transports `mf repo import` may fetch over: https, plus what mf.toml's
-/// `[import] transports` lists (of http, git, ssh, file).
-fn import_transports(root: &crate::config::Root) -> anyhow::Result<Vec<String>> {
-    let mut out = vec!["https".to_string()];
-    if let Some(v) = crate::config::serve::optional_section(&root.config, "import")? {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Import {
-            transports: Vec<String>,
-        }
-        let i: Import = v.try_into().map_err(|e| anyhow::anyhow!("{}: [import]: {e}", root.config.display()))?;
-        for t in i.transports {
-            if !["https", "http", "git", "ssh", "file"].contains(&t.as_str()) {
-                anyhow::bail!("{}: [import] transports: {t:?} isn't one of https, http, git, ssh, file", root.config.display());
-            }
-            if !out.contains(&t) {
-                out.push(t);
-            }
-        }
-    }
-    Ok(out)
 }

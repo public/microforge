@@ -116,6 +116,7 @@ const CHUNK_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(24 *
 ///
 /// Off by default: `[lfs]`'s `inline_max_kb` is 0 until an operator turns it on, once a build that
 /// reads both forms has been deployed and stayed (a rollback can't meet a manifest it can't read).
+#[cfg(test)]
 const INLINE_MAX_KB: u64 = 64;
 
 /// How many uploads the rolling summary keeps: the "last N" its line and `mf lfs status` report.
@@ -307,11 +308,10 @@ fn note_upload(root: &Path, t: UploadTimes) {
     eprintln!("{line}");
     // Losing this record costs status its last summary, never the upload: the store and mf.db's
     // object record are already written, and the stderr line has gone out.
-    if let Ok(c) = crate::store::open(root) {
-        if let Ok(json) = serde_json::to_string(&summary) {
+    if let Ok(c) = crate::store::open(root)
+        && let Ok(json) = serde_json::to_string(&summary) {
             let _ = crate::store::meta_set(&c, UPLOAD_META, Some(&json));
         }
-    }
 }
 
 /// The summary this process has measured for `root`, if it has any uploads yet.
@@ -1042,11 +1042,10 @@ impl Lfs {
             }
             // An upload puts its chunk before its manifest, outside this lock: a young chunk may
             // be one whose manifest is on its way. A store that gives no time (a test's) is old.
-            if let Ok(at) = parse_time(&obj.modified) {
-                if now_at.signed_duration_since(at) < chrono::Duration::from_std(CHUNK_SWEEP_AGE).unwrap() {
+            if let Ok(at) = parse_time(&obj.modified)
+                && now_at.signed_duration_since(at) < chrono::Duration::from_std(CHUNK_SWEEP_AGE).unwrap() {
                     continue;
                 }
-            }
             report.chunks.push(GcChunk { hash: hash.clone(), why: "no remaining manifest names it".into() });
             if !dry_run {
                 self.s3.delete(&key).with_context(|| format!("deleting chunk {hash} from the store"))?;
@@ -1137,12 +1136,11 @@ fn pointers(repo: &Path) -> anyhow::Result<BTreeMap<String, u64>> {
     let mut read = String::new();
     for line in String::from_utf8_lossy(&checked).lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if let [oid, "blob", size] = f[..] {
-            if size.parse::<u64>().is_ok_and(|n| n < POINTER_MAX) {
+        if let [oid, "blob", size] = f[..]
+            && size.parse::<u64>().is_ok_and(|n| n < POINTER_MAX) {
                 read.push_str(oid);
                 read.push('\n');
             }
-        }
     }
     if read.is_empty() {
         return Ok(found);

@@ -124,11 +124,10 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
             "by": e.by, "on_behalf_of": e.on_behalf_of,
         }));
         // A queued entry's `sha` is the branch's head until its candidate replaces it.
-        if e.state == "queued" {
-            if let Some(sha) = &e.sha {
+        if e.state == "queued"
+            && let Some(sha) = &e.sha {
                 h.head(sha).at.get_or_insert(e.added.clone());
             }
-        }
         if let Some(head) = &e.head {
             h.head(head).at.get_or_insert(e.added.clone());
         }
@@ -235,12 +234,12 @@ pub fn of(forge: &Forge, repo_name: &str, target: Option<&str>, since: Option<&s
         }
     }
     for h in hists.values_mut() {
-        h.reviews.sort_by(|a, b| at_key(a).cmp(&at_key(b)));
+        h.reviews.sort_by_key(at_key);
         for head in h.heads.values_mut() {
-            head.reviews.sort_by(|a, b| at_key(a).cmp(&at_key(b)));
+            head.reviews.sort_by_key(at_key);
             head.runs.sort_by(|a, b| at_key(a).cmp(&at_key(b)).then(a["run"].as_u64().cmp(&b["run"].as_u64())));
         }
-        h.queue.sort_by(|a, b| at_key(a).cmp(&at_key(b)));
+        h.queue.sort_by_key(at_key);
         h.merges.sort_by(|a, b| at_key(a).cmp(&at_key(b)).then(a["seq"].as_u64().cmp(&b["seq"].as_u64())));
     }
 

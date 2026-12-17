@@ -66,11 +66,10 @@ fn its_job(forge: &Forge, p: &Principal, id: i64) -> Result<crate::store::Remote
 
 pub fn claim(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error> {
     let profile = profile_of(p)?;
-    if let Some(asked) = body.get("profile").and_then(Value::as_str) {
-        if asked != profile {
+    if let Some(asked) = body.get("profile").and_then(Value::as_str)
+        && asked != profile {
             return Err(Error::Forbidden(format!("this token runs jobs of profile {profile}, not {asked}")));
         }
-    }
     let c = db(forge)?;
     // A runner may ask to wait less (mf runner --once asks for a moment, not the full long poll).
     let wait = body.get("wait_s").and_then(Value::as_u64).map(Duration::from_secs).unwrap_or(CLAIM_WAIT).min(CLAIM_WAIT);
