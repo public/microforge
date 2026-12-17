@@ -1433,6 +1433,9 @@ fn no_room(s: &str) -> bool {
         // wicket's control host was briefly out of reach, and wicket says to retry in a minute
         // (2026-12-13: pen's run 4384 errored before its box started).
         || (s.contains("the control host is unreachable") && s.contains("Retry"))
+        // The room is held for wakes that asked for it first, and wicket says to ask again once
+        // they have started (2026-12-16: run 4650 errored before its box started).
+        || (s.contains("the room that would take this box is held for") && s.contains("waiting wake") && s.contains("ask again once they have started"))
 }
 
 /// Jobs waiting for room, per box size, in the order they started waiting (mf-c4s): only the
@@ -3016,6 +3019,14 @@ mod tests {
         assert!(!no_room("starting the job's box: gateway spawn: not started: image not allowed"));
         assert!(no_room("starting the job's box: gateway spawn: not started: the ledger is busy: another wicket process (wicketd, the console, the reconciler or a run) held its write lock for longer than this one waits (5 s); try again (sqlite: database is locked)"), "wicket's busy ledger is asked again, not a failure");
         assert!(no_room("starting the job's box: gateway spawn: the control host is unreachable (the control host is unreachable): this needs it. Retry this call in a minute; if it was a wait (await_grant, await_message), call it again."), "wicket's unreachable control host is asked again, not a failure (run 4384)");
+    }
+
+    #[test]
+    fn no_room_when_the_room_is_held_for_waiting_wakes() {
+        // As wicket refused run 4650's box: the room is held for wakes that asked first, and
+        // asks again once they have started.
+        let refusal = "starting the job's box: gateway spawn: not started: the room that would take this box is held for 2 waiting wake(s) that asked for it first (...): ask again once they have started";
+        assert!(no_room(refusal), "wicket's room held for waiting wakes is no room, not a job failure: {refusal}");
     }
 
     #[test]
