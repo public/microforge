@@ -1138,9 +1138,19 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
     Ok(Response::new(code, headers, Box::new(out), None))
 }
 
+/// A server on a free port in this process, routing as `mf serve` does (for unit tests): its URL.
+#[cfg(test)]
+pub(crate) fn serve_here(forge: Forge) -> String {
+    let forge = Arc::new(forge);
+    let h: crate::http::Handler = Arc::new(move |req| dispatch(&forge, req));
+    let t = crate::http::Timeouts { header: std::time::Duration::from_secs(30), io: std::time::Duration::from_secs(30), max_conns: 64 };
+    format!("http://{}", crate::http::serve("127.0.0.1:0", None, t, h).unwrap().addr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{NewToken, Role, Root};
     use std::time::Duration;
 
     #[test]
@@ -1261,5 +1271,49 @@ mod tests {
         assert_eq!(query_param("x=1", "ref"), None);
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn a_reader_token_is_refused_every_write_route() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        // A token kept as role = "reader" (older users.toml, or --role reader) is read-only (mf-gah.1).
+        let reader = root.add_token("nodes", Role::Reader, &NewToken::default()).unwrap();
+        let forge = Forge::new(root);
+        let owner = Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        forge.repo_create(&owner, "w").unwrap();
+        let url = serve_here(forge);
+        let call = |method: &str, path: &str| -> u16 {
+            let r = ureq::request(method, &format!("{url}{path}")).set("Authorization", &format!("Bearer {reader}")).set("content-type", "application/json").send_string("{}");
+            match r {
+                Ok(r) => r.status(),
+                Err(ureq::Error::Status(code, _)) => code,
+                Err(e) => panic!("{method} {path}: {e}"),
+            }
+        };
+        assert_eq!(call("GET", "/api/queue?repo=w"), 200);
+        for (m, p) in [
+            ("POST", "/api/repos"),
+            ("POST", "/api/repos/import"),
+            ("POST", "/api/repos/w/approve"),
+            ("POST", "/api/repos/w/ci/run"),
+            ("POST", "/api/repos/w/merge"),
+            ("POST", "/api/repos/w/merge-queue"),
+            ("POST", "/api/repos/w/request"),
+            ("POST", "/api/repos/w/review"),
+            ("POST", "/api/repos/w/tags"),
+            ("POST", "/api/tokens"),
+            ("POST", "/api/ci/drain"),
+            ("DELETE", "/api/tokens/0123456789ab"),
+            ("DELETE", "/api/repos/w/packages/p/v1"),
+            ("PUT", "/api/repos/w/packages/p/v1/f.tar.gz"),
+            ("POST", "/git/w.git/git-receive-pack"),
+            ("GET", "/git/w.git/info/refs?service=git-receive-pack"),
+        ] {
+            assert_eq!(call(m, p), 403, "{m} {p}");
+        }
+        // Reads still work.
+        assert_eq!(call("GET", "/api/whoami"), 200);
     }
 }

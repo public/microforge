@@ -105,19 +105,24 @@ impl Client {
 /// MF_TOKEN_FILE names, else none at all when MF_TOKEN_INJECTED=1 (in a wicket box whose egress
 /// adds the Authorization header, so the box never holds the token).
 pub fn token_from_env() -> Result<Option<String>> {
-    if let Ok(t) = std::env::var("MF_TOKEN")
+    token_from(|k| std::env::var_os(k))
+}
+
+/// As token_from_env, from the variables `var` gives.
+fn token_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Option<String>> {
+    if let Some(t) = var("MF_TOKEN").and_then(|t| t.into_string().ok())
         && !t.trim().is_empty()
     {
         return Ok(Some(t.trim().to_string()));
     }
-    if let Some(f) = std::env::var_os("MF_TOKEN_FILE") {
+    if let Some(f) = var("MF_TOKEN_FILE") {
         let t = std::fs::read_to_string(&f).with_context(|| format!("reading MF_TOKEN_FILE ({})", std::path::Path::new(&f).display()))?;
         if t.trim().is_empty() {
             anyhow::bail!("MF_TOKEN_FILE ({}) is empty", std::path::Path::new(&f).display());
         }
         return Ok(Some(t.trim().to_string()));
     }
-    if std::env::var("MF_TOKEN_INJECTED").as_deref() == Ok("1") {
+    if var("MF_TOKEN_INJECTED").is_some_and(|v| v == "1") {
         return Ok(None);
     }
     anyhow::bail!("no microforge token: looked at MF_TOKEN, then MF_TOKEN_FILE (neither is set); in a box whose egress adds it, set MF_TOKEN_INJECTED=1")
@@ -341,7 +346,12 @@ mod loopback_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::server_of;
+    use serde_json::json;
+    use super::reviews::whoami_text;
+    use super::tokens::tokens_text;
+    use super::*;
+    use crate::config::{NewToken, Role, Root};
+    use crate::forge::Forge;
 
     /// The split itself (mf-55v): the transport stays in client.rs, and the commands that change
     /// separately are in their own files, so a change to packages needs none of the queue code read.
@@ -393,5 +403,106 @@ mod tests {
         for not_mf in ["git@github.com:o/r.git", "https://github.com/o/r.git", "ssh://h/git/r.git", "http://h/git/a/b.git", "http:///git/r.git"] {
             assert_eq!(server_of(not_mf), None, "{not_mf}");
         }
+    }
+
+    /// A data root with alex's owner token in it: the root's directory, the root, and the token.
+    fn root_with_owner() -> (tempfile::TempDir, Root, String) {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        let owner = root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        (d, root, owner)
+    }
+
+    fn as_token(url: &str, t: &str) -> Client {
+        Client { url: url.to_string(), token: Some(t.to_string()), json: false }
+    }
+
+    #[test]
+    fn whoami_names_the_person_and_role() {
+        let (_d, root, owner) = root_with_owner();
+        let agent = root.add_token("alex", Role::Agent, &NewToken::default()).unwrap();
+        let url = crate::server::serve_here(Forge::new(root));
+        // Every token may do everything (mf-8n4); whoami names who it acts as.
+        let a = whoami_text(&as_token(&url, &agent).whoami_json().unwrap());
+        assert_eq!(a.lines().next(), Some("alex"), "{a}");
+        assert!(a.contains("merge on green CI"), "{a}");
+        let o = whoami_text(&as_token(&url, &owner).whoami_json().unwrap());
+        assert_eq!(o.lines().next(), Some("alex"), "{o}");
+        let v = as_token(&url, &agent).whoami_json().unwrap();
+        assert_eq!((v["user"].as_str(), v["role"].as_str()), (Some("alex"), Some("agent")));
+        // Only a named agent's token expires by default (mf-8n4); this one names none.
+        assert!(v.get("expires").is_none_or(|e| e.is_null()) && v.get("repos").is_none(), "no expiry, every repo: {v}");
+        assert!(as_token(&url, "mf_wrong").whoami_json().is_err(), "whoami with a bad token");
+    }
+
+    #[test]
+    fn the_client_finds_its_token_in_mf_token_then_mf_token_file_or_is_told_it_is_injected() {
+        let (d, root, tok) = root_with_owner();
+        let url = crate::server::serve_here(Forge::new(root));
+        let from = |env: &[(&str, &str)]| token_from(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into()));
+        let whoami = |token: Option<String>| Client { url: url.clone(), token, json: false }.whoami_json();
+        let file = d.path().join("token");
+        std::fs::write(&file, format!("{tok}\n")).unwrap();
+        let file = file.to_str().unwrap();
+        assert!(whoami_text(&whoami(from(&[("MF_TOKEN_FILE", file)]).unwrap()).unwrap()).starts_with("alex"));
+        // MF_TOKEN wins over the file.
+        let t = from(&[("MF_TOKEN", "mf_wrong"), ("MF_TOKEN_FILE", file)]).unwrap();
+        assert_eq!(t.as_deref(), Some("mf_wrong"));
+        assert!(whoami(t).is_err(), "MF_TOKEN before MF_TOKEN_FILE");
+        // Neither: it says where it looked.
+        let e = format!("{:#}", from(&[]).unwrap_err());
+        assert!(e.contains("looked at MF_TOKEN, then MF_TOKEN_FILE"), "{e}");
+        // Injected: no Authorization header leaves the client, so this server (with nothing in between) refuses it.
+        let t = from(&[("MF_TOKEN_INJECTED", "1")]).unwrap();
+        assert_eq!(t, None);
+        let e = format!("{:#}", whoami(t).unwrap_err());
+        assert!(e.contains("401"), "{e}");
+    }
+
+    #[test]
+    fn tokens_are_minted_over_the_api_no_wider_than_the_minting_one() {
+        let (_d, root, owner) = root_with_owner();
+        let log = root.audit_path();
+        let url = crate::server::serve_here(Forge::new(root));
+        let o = as_token(&url, &owner);
+        o.repo_create("wicket").unwrap();
+        o.repo_create("microforge").unwrap();
+        // mf token add with no --root mints over the API: the token alone on stdout, for a pipe.
+        let scoped = o.token_add(None, "builder", &["wicket".into()], &[], "2d", false, &[], false).unwrap()["token"].as_str().unwrap().to_string();
+        assert!(scoped.starts_with("mf_") && !scoped.contains(' '));
+        let s = as_token(&url, &scoped);
+        let v = s.whoami_json().unwrap();
+        assert_eq!((v["user"].as_str(), v["agent"].as_str()), (Some("alex"), Some("builder")), "{v}");
+        assert!(v["expires"].as_str().is_some(), "{v}");
+        // It reaches its repo and no other.
+        s.queue(Some("wicket"), false, false).unwrap();
+        assert!(s.queue(Some("microforge"), false, false).is_err(), "a repo outside the scoped token's");
+        // It mints nothing wider than itself: other repos, a later or no expiry, another person, no agent.
+        let refused = |r: Result<Value>, why: &str| {
+            let e = format!("{:#}", r.unwrap_err());
+            assert!(e.contains(why), "expected {why:?} in: {e}");
+        };
+        refused(s.token_add(None, "x", &["microforge".into()], &[], "1h", false, &[], false), "may not use the repo");
+        refused(s.token_add(None, "x", &[], &[], "30d", false, &[], false), "must expire by then");
+        refused(s.token_add(None, "x", &[], &[], "never", false, &[], false), "never does");
+        refused(s.token_add(Some("bob"), "x", &[], &[], "1h", false, &[], false), "only for alex");
+        // The CLI asks for --agent before it calls (e2e); the API refuses a mint without one too.
+        refused(o.post("/api/tokens", json!({ "expires": "1h" })), "an agent name is required");
+        // Narrower is fine, and inherits its repos.
+        let narrower = s.token_add(None, "helper", &[], &[], "1h", false, &[], false).unwrap()["token"].as_str().unwrap().to_string();
+        let v = as_token(&url, &narrower).whoami_json().unwrap();
+        assert_eq!(v["repos"], json!(["wicket"]), "{v}");
+        // List shows this person's tokens, with no secrets; revoke removes one, which then stops working.
+        let tokens = o.get("/api/tokens").unwrap();
+        let listed = tokens_text(&tokens);
+        assert!(listed.contains("builder for alex") && listed.contains("helper for alex") && !listed.contains(&narrower), "{listed}");
+        let id = tokens.as_array().unwrap().iter().find(|t| t["agent"] == "helper").unwrap()["id"].as_str().unwrap().to_string();
+        s.token_revoke(&id).unwrap();
+        assert!(as_token(&url, &narrower).whoami_json().is_err(), "a revoked token");
+        // The token log names who minted and revoked over the API, and still verifies.
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains("\"via\":\"api\"") && log.contains("token_revoke"), "{log}");
+        crate::audit::verify_lines(&log, None).unwrap();
     }
 }

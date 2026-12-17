@@ -2219,48 +2219,6 @@ fn review_request_entries_carry_the_note_the_predecessor_verdict_and_the_stack()
 }
 
 #[test]
-fn a_reader_token_is_refused_every_write_route() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("root");
-    let owner = token(&root, "alex", "owner");
-    // A token kept as role = "reader" (older users.toml, or --role reader) is read-only (mf-gah.1).
-    let reader = token(&root, "nodes", "reader");
-    let s = start(&root);
-    ok(&mf(&s, &owner, &["repo", "create", "w"]));
-    ok(&mf(&s, &reader, &["-R", "w", "queue"]));
-    let call = |method: &str, path: &str| -> String {
-        let o = Command::new("curl")
-            .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, "-H", &format!("Authorization: Bearer {reader}"), "-H", "content-type: application/json", "--data", "{}"])
-            .arg(format!("{}{path}", s.url))
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&o.stdout).to_string()
-    };
-    for (m, p) in [
-        ("POST", "/api/repos"),
-        ("POST", "/api/repos/import"),
-        ("POST", "/api/repos/w/approve"),
-        ("POST", "/api/repos/w/ci/run"),
-        ("POST", "/api/repos/w/merge"),
-        ("POST", "/api/repos/w/merge-queue"),
-        ("POST", "/api/repos/w/request"),
-        ("POST", "/api/repos/w/review"),
-        ("POST", "/api/repos/w/tags"),
-        ("POST", "/api/tokens"),
-        ("POST", "/api/ci/drain"),
-        ("DELETE", "/api/tokens/0123456789ab"),
-        ("DELETE", "/api/repos/w/packages/p/v1"),
-        ("PUT", "/api/repos/w/packages/p/v1/f.tar.gz"),
-        ("POST", "/git/w.git/git-receive-pack"),
-        ("GET", "/git/w.git/info/refs?service=git-receive-pack"),
-    ] {
-        assert_eq!(call(m, p), "403", "{m} {p}");
-    }
-    // Reads still work.
-    assert_eq!(call("GET", "/api/whoami"), "200");
-}
-
-#[test]
 fn a_version_is_its_makers_and_cis_packages_are_cis() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
@@ -2343,44 +2301,12 @@ fn a_read_only_token_fetches_and_reads_and_writes_nothing() {
     // A writing token may mint a read-only one; a read-only token is never widened (unit tests).
 }
 
+/// The client's own check, before any request: over the API a token is an agent's. The API's own
+/// limits on minting are unit tests (client.rs, token_api.rs).
 #[test]
-fn tokens_are_minted_over_the_api_no_wider_than_the_minting_one() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("root");
-    let owner = token(&root, "alex", "owner");
-    let s = start(&root);
-    ok(&mf(&s, &owner, &["repo", "create", "wicket"]));
-    ok(&mf(&s, &owner, &["repo", "create", "microforge"]));
-    // mf token add with no --root mints over the API: the token alone on stdout, for a pipe.
-    let o = mf(&s, &owner, &["token", "add", "--agent", "builder", "--repos", "wicket", "--expires", "2d"]);
-    let scoped = ok(&o).trim().to_string();
-    assert!(scoped.starts_with("mf_") && !scoped.contains(' '), "{scoped}");
-    let v = json(&mf(&s, &scoped, &["whoami", "--json"]));
-    assert_eq!((v["user"].as_str(), v["agent"].as_str()), (Some("alex"), Some("builder")), "{v}");
-    assert!(v["expires"].as_str().is_some(), "{v}");
-    // It reaches its repo and no other.
-    ok(&mf(&s, &scoped, &["queue", "-R", "wicket"]));
-    refused(&mf(&s, &scoped, &["queue", "-R", "microforge"]), "a repo outside the scoped token's");
-    // It mints nothing wider than itself: other repos, a later or no expiry, another person, no agent.
-    refused_says(&mf(&s, &scoped, &["token", "add", "--agent", "x", "--repos", "microforge", "--expires", "1h"]), "may not use the repo");
-    refused_says(&mf(&s, &scoped, &["token", "add", "--agent", "x", "--expires", "30d"]), "must expire by then");
-    refused_says(&mf(&s, &scoped, &["token", "add", "--agent", "x", "--expires", "never"]), "never does");
-    refused_says(&mf(&s, &scoped, &["token", "add", "--user", "bob", "--agent", "x", "--expires", "1h"]), "only for alex");
-    refused_says(&mf(&s, &owner, &["token", "add", "--expires", "1h"]), "--agent");
-    // Narrower is fine, and inherits its repos.
-    let narrower = ok(&mf(&s, &scoped, &["token", "add", "--agent", "helper", "--expires", "1h"])).trim().to_string();
-    let v = json(&mf(&s, &narrower, &["whoami", "--json"]));
-    assert_eq!(v["repos"], serde_json::json!(["wicket"]), "{v}");
-    // List shows this person's tokens, with no secrets; revoke removes one, which then stops working.
-    let listed = ok(&mf(&s, &owner, &["token", "list"]));
-    assert!(listed.contains("builder for alex") && listed.contains("helper for alex") && !listed.contains(&narrower), "{listed}");
-    let id = &json(&mf(&s, &owner, &["token", "list", "--json"])).as_array().unwrap().iter().find(|t| t["agent"] == "helper").unwrap()["id"].as_str().unwrap().to_string();
-    ok(&mf(&s, &scoped, &["token", "revoke", id]));
-    refused(&mf(&s, &narrower, &["whoami"]), "a revoked token");
-    // The token log names who minted and revoked over the API, and still verifies.
-    let log = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
-    assert!(log.contains("\"via\":\"api\"") && log.contains("token_revoke"), "{log}");
-    ok(&Command::new(MF).args(["audit", "verify", "--file"]).arg(root.join("audit.jsonl")).output().unwrap());
+fn a_token_minted_over_the_api_names_its_agent() {
+    let o = Command::new(MF).args(["token", "add", "--expires", "1h"]).env_remove("MF_ROOT").env("MF_URL", "http://127.0.0.1:9").env("MF_TOKEN", "mf_unused").output().unwrap();
+    refused_says(&o, "--agent");
 }
 
 #[test]
@@ -2550,31 +2476,6 @@ fn a_pinned_version_is_listed_and_kept_from_deletion_until_unpinned() {
 }
 
 #[test]
-fn the_client_finds_its_token_in_mf_token_then_mf_token_file_or_is_told_it_is_injected() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("root");
-    let tok = token(&root, "alex", "owner");
-    let s = start(&root);
-    let run = |env: &[(&str, &str)]| {
-        let mut c = Command::new(MF);
-        c.args(["whoami"]).env("MF_URL", &s.url).env_remove("MF_TOKEN").env_remove("MF_TOKEN_FILE").env_remove("MF_TOKEN_INJECTED").env_remove("MF_REPO");
-        for (k, v) in env {
-            c.env(k, v);
-        }
-        c.output().unwrap()
-    };
-    let file = tmp.path().join("token");
-    std::fs::write(&file, format!("{tok}\n")).unwrap();
-    assert!(ok(&run(&[("MF_TOKEN_FILE", file.to_str().unwrap())])).starts_with("alex"));
-    // MF_TOKEN wins over the file.
-    refused(&run(&[("MF_TOKEN", "mf_wrong"), ("MF_TOKEN_FILE", file.to_str().unwrap())]), "MF_TOKEN before MF_TOKEN_FILE");
-    // Neither: it says where it looked.
-    refused_says(&run(&[]), "looked at MF_TOKEN, then MF_TOKEN_FILE");
-    // Injected: no Authorization header leaves the client, so this server (with nothing in between) refuses it.
-    refused_says(&run(&[("MF_TOKEN_INJECTED", "1")]), "401");
-}
-
-#[test]
 fn the_client_goes_through_a_proxy_by_a_connect_tunnel() {
     use std::io::{Read, Write};
     let tmp = tempfile::tempdir().unwrap();
@@ -2634,26 +2535,6 @@ fn the_client_goes_through_a_proxy_by_a_connect_tunnel() {
     ok(&run(&["queue", "-R", "px"]));
     let lines = seen.lock().unwrap().clone();
     assert!(!lines.is_empty() && lines.iter().all(|l| l == &format!("CONNECT mf.invalid:{server_port} HTTP/1.1")), "{lines:?}");
-}
-
-#[test]
-fn whoami_names_the_person_and_role() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("root");
-    let owner = token(&root, "alex", "owner");
-    let agent = token(&root, "alex", "agent");
-    let s = start(&root);
-    // Every token may do everything (mf-8n4); whoami names who it acts as.
-    let a = ok(&mf(&s, &agent, &["whoami"]));
-    assert_eq!(a.lines().next(), Some("alex"), "{a}");
-    assert!(a.contains("merge on green CI"), "{a}");
-    let o = ok(&mf(&s, &owner, &["whoami"]));
-    assert_eq!(o.lines().next(), Some("alex"), "{o}");
-    let v = json(&mf(&s, &agent, &["whoami", "--json"]));
-    assert_eq!((v["user"].as_str(), v["role"].as_str()), (Some("alex"), Some("agent")));
-    // Only a named agent's token expires by default (mf-8n4); this one names none.
-    assert!(v.get("expires").is_none_or(|e| e.is_null()) && v.get("repos").is_none(), "no expiry, every repo: {v}");
-    refused(&mf(&s, "mf_wrong", &["whoami"]), "whoami with a bad token");
 }
 
 #[test]

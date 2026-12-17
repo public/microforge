@@ -88,22 +88,7 @@ impl Client {
 
     pub fn whoami(&self) -> Result<()> {
         let v = self.get("/api/whoami")?;
-        self.print(&v, |v| {
-            let may = "may push any branch but main, review, merge on green CI, tag, publish and create repos";
-            let who = match v["agent"].as_str() {
-                Some(a) => format!("{a} for {}", v["user"].as_str().unwrap_or("?")),
-                None => v["user"].as_str().unwrap_or("?").to_string(),
-            };
-            let mut s = format!("{who}\n{may}");
-            if let Some(r) = v["repos"].as_array() {
-                let names: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
-                s.push_str(&format!("\nonly the repos {}", names.join(", ")));
-            }
-            if let Some(e) = v["expires"].as_str() {
-                s.push_str(&format!("\nexpires {e}"));
-            }
-            s
-        });
+        self.print(&v, whoami_text);
         Ok(())
     }
 
@@ -224,4 +209,22 @@ impl Client {
         });
         Ok(())
     }
+}
+
+/// `mf whoami`'s text: whom the token acts as, what it may do, and its limits.
+pub(super) fn whoami_text(v: &Value) -> String {
+    let may = "may push any branch but main, review, merge on green CI, tag, publish and create repos";
+    let who = match v["agent"].as_str() {
+        Some(a) => format!("{a} for {}", v["user"].as_str().unwrap_or("?")),
+        None => v["user"].as_str().unwrap_or("?").to_string(),
+    };
+    let mut s = format!("{who}\n{may}");
+    if let Some(r) = v["repos"].as_array() {
+        let names: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
+        s.push_str(&format!("\nonly the repos {}", names.join(", ")));
+    }
+    if let Some(e) = v["expires"].as_str() {
+        s.push_str(&format!("\nexpires {e}"));
+    }
+    s
 }

@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 impl Client {
-    /// `mf token add` over the API: prints the token alone (or the whole answer with --json).
+    /// `mf token add` over the API: prints the token alone (or the whole answer with --json), and
+    /// returns the answer.
     #[allow(clippy::too_many_arguments)]
-    pub fn token_add(&self, user: Option<&str>, agent: &str, repos: &[String], read_repos: &[String], expires: &str, read_only: bool, push: &[String], no_merge: bool) -> Result<()> {
+    pub fn token_add(&self, user: Option<&str>, agent: &str, repos: &[String], read_repos: &[String], expires: &str, read_only: bool, push: &[String], no_merge: bool) -> Result<Value> {
         let mut body = json!({ "agent": agent, "expires": expires });
         if !push.is_empty() {
             body["push"] = json!(push);
@@ -40,23 +41,12 @@ impl Client {
             let repos = match v["read_repos"].as_array() { Some(r) => format!("{repos} (reads also {})", r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")), None => repos };
             eprintln!("mf: token {} for {} as {}, {repos}{ro}, expires {}", v["id"].as_str().unwrap_or(""), v["user"].as_str().unwrap_or(""), agent, v["expires"].as_str().unwrap_or("never"));
         }
-        Ok(())
+        Ok(v)
     }
 
     pub fn token_list(&self) -> Result<()> {
         let v = self.get("/api/tokens")?;
-        self.print(&v, |v| {
-            v.as_array().into_iter().flatten().map(|t| {
-                let who = match t["agent"].as_str() { Some(a) => format!("{a} for {}", t["user"].as_str().unwrap_or("")), None => t["user"].as_str().unwrap_or("").to_string() };
-                let repos = t["repos"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "all repos".into());
-                let exp = match t["expires"].as_str() { None => "never expires".to_string(), Some(e) if t["expired"] == true => format!("EXPIRED {e}"), Some(e) => format!("expires {e}") };
-                let ro = if t["read_only"] == true { ", read-only" } else { "" };
-                let repos = match t["read_repos"].as_array() { Some(r) => format!("{repos} (reads also {})", r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")), None => repos };
-                let push = t["push"].as_array().map(|p| format!(", pushes {}", p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))).unwrap_or_default();
-                let nm = if t["no_merge"] == true { ", no merge" } else { "" };
-                format!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
-            }).collect::<Vec<_>>().join("\n")
-        });
+        self.print(&v, tokens_text);
         Ok(())
     }
 
@@ -214,4 +204,18 @@ impl Client {
             std::thread::sleep(Duration::from_secs(2));
         }
     }
+}
+
+/// `mf token list`'s text: a line per token, never the token itself.
+pub(super) fn tokens_text(v: &Value) -> String {
+    v.as_array().into_iter().flatten().map(|t| {
+        let who = match t["agent"].as_str() { Some(a) => format!("{a} for {}", t["user"].as_str().unwrap_or("")), None => t["user"].as_str().unwrap_or("").to_string() };
+        let repos = t["repos"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "all repos".into());
+        let exp = match t["expires"].as_str() { None => "never expires".to_string(), Some(e) if t["expired"] == true => format!("EXPIRED {e}"), Some(e) => format!("expires {e}") };
+        let ro = if t["read_only"] == true { ", read-only" } else { "" };
+        let repos = match t["read_repos"].as_array() { Some(r) => format!("{repos} (reads also {})", r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")), None => repos };
+        let push = t["push"].as_array().map(|p| format!(", pushes {}", p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))).unwrap_or_default();
+        let nm = if t["no_merge"] == true { ", no merge" } else { "" };
+        format!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
+    }).collect::<Vec<_>>().join("\n")
 }
