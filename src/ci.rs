@@ -5582,6 +5582,50 @@ right: 2</failure></testcase>
         assert_eq!(mean_memory_of(short_job), None, "the box said it had no sample: the job's own line doesn't count");
     }
 
+    /// deploy/e2e-needed.sh (mf-8sr.2) in a repo with a main and a branch changing `files`:
+    /// whether CI runs the end-to-end tests, and what it said.
+    fn e2e_needed(files: &[&str], git_ref: &str) -> (bool, String) {
+        let t = tempfile::tempdir().unwrap();
+        let sh = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(t.path()).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        sh(&["init", "-q", "-b", "main"]);
+        std::fs::write(t.path().join("README.md"), "x").unwrap();
+        sh(&["add", "-A"]);
+        sh(&["commit", "-q", "-m", "base"]);
+        let base = sh(&["rev-parse", "HEAD"]);
+        sh(&["checkout", "-q", "-b", "agent/x"]);
+        for f in files {
+            let p = t.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "changed").unwrap();
+        }
+        sh(&["add", "-A"]);
+        sh(&["commit", "-q", "-m", "change"]);
+        let head = sh(&["rev-parse", "HEAD"]);
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/e2e-needed.sh");
+        let o = Command::new("sh").arg(script).current_dir(t.path()).env("MF_REF", git_ref).env("MF_BASE", &base).env("MF_SHA", &head).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string())
+    }
+
+    #[test]
+    fn the_e2e_suite_is_skipped_for_a_branch_that_changes_nothing_it_exercises_and_says_why() {
+        for files in [&["README.md"][..], &["docs/guide.md", "DESIGN.md"], &["deploy/wicket/beads/mf.yaml"]] {
+            let (run, said) = e2e_needed(files, "refs/heads/agent/x");
+            assert!(!run, "{files:?} skips the suite: {said}");
+            assert!(said.contains("skipped") && said.contains(files[0]), "it says why: {said}");
+        }
+        for files in [&["src/ci.rs"][..], &["tests/e2e.rs"], &["Cargo.lock"], &["skills/microforge/SKILL.md"], &["deploy/restore.sh"], &[".mf/workflows/ci.yml"], &["docs/a.md", "src/main.rs"]] {
+            let (run, said) = e2e_needed(files, "refs/heads/agent/x");
+            assert!(run, "{files:?} runs the suite: {said}");
+        }
+        // Main always runs it, and a run with no base to compare with.
+        let (run, said) = e2e_needed(&["README.md"], "refs/heads/main");
+        assert!(run && said.contains("main always"), "{said}");
+    }
+
 
     #[test]
     fn a_failing_branch_run_tells_its_owner_once_with_the_failing_job() {
@@ -5660,3 +5704,4 @@ right: 2</failure></testcase>
     }
 
 }
+

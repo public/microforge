@@ -12,8 +12,14 @@ jobs:
       - name: build
         run: cargo build --offline --locked --quiet
       - name: tests
+        # The end-to-end tests are skipped when the branch changes nothing they exercise
+        # (deploy/e2e-needed.sh says why, mf-8sr.2); unit tests always run.
         run: |
           status=0
-          cargo nextest run --offline --locked --profile ci --cargo-quiet || status=$?
+          if sh deploy/e2e-needed.sh; then
+            cargo nextest run --offline --locked --profile ci --cargo-quiet || status=$?
+          else
+            cargo nextest run --offline --locked --profile ci --cargo-quiet -E 'not binary(e2e)' || status=$?
+          fi
           cp target/nextest/ci/junit.xml "$MF_OUT/junit.xml" || true
           exit "$status"
