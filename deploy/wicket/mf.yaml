@@ -49,8 +49,11 @@ placement:
   # Preferred, not required: a node running none of the development agents' boxes goes first, so
   # CI fills ovh before home1 and leaves home1 room for those agents to wake (Wicket, 2026-12-04:
   # four 2g test boxes kept the 5g reviewer from waking). With ovh full, home1 still takes jobs.
+  # Fresh CI boxes start fine on a node whose agent wakes fail, so they tolerate the taint that
+  # keeps woken agents off it (agent-wakes=broken on ovh, wicket wk-ftv3j, Alex 2026-12-18).
   children:
     node_selector: { ci: "true" }
+    tolerations: [agent-wakes]
     anti_affinity:
       - zone: wicket-dev
       - zone: wicket-review
