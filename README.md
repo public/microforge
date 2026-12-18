@@ -334,6 +334,15 @@ git config --global credential.https://home1.local:20000.helper \
   one is held, and asks the token's person to approve exactly that merge (repo, branch, commit and
   paths) at a link; once approved, the same `mf merge` goes through, and the audit names the
   approval. The policy is always main's, never the branch's. Everything else merges on green CI.
+  An approval (and a reviewer's approve or changes verdict) carries over when the merge queue
+  rebases a branch onto a newer main and the branch's own diff against its merge base keeps the
+  same patch-id (whitespace included; patch-id also hashes context lines, so a rebase changing a
+  neighbouring line in the same hunk does not carry); for a passkey, every human-only path must
+  also hold the same blob in the approved and rebased trees. A changed branch diff (including an
+  indentation-only change), a main change to the same human-only file, or a diff over 16 MiB
+  asks again. This comparison needs `git patch-id --verbatim` (git 2.39 or newer; the Debian
+  bookworm agent image mf runs in has 2.39.5); on an older git it fails and approvals simply do
+  not carry.
 - **Unresolved threads (mf-t50.5), opt-in.** `unresolved_threads_hold = true` in `.mf/policy.toml`
   holds a branch's merge while its review has threads open or addressed, naming each; resolved
   and dismissed ones don't hold it. Off by default: threads, like verdicts, are notes.

@@ -84,7 +84,7 @@
         old_repo(&f);
         let sha = crate::git::resolve(&f.bare, MAIN).unwrap().unwrap();
         f.note_on(&sha, MAIN, "pass", 1, "2026-11-27T23:12:05Z");
-        let r = Review { verdict: "approve".into(), actor: "alex".into(), role: crate::config::Role::Owner, on_behalf_of: None, sha: sha.clone(), at: "2026-11-27T23:12:05Z".into(), comments: Some("Reviewed.".into()), replaces: None };
+        let r = Review { verdict: "approve".into(), actor: "alex".into(), role: crate::config::Role::Owner, on_behalf_of: None, sha: sha.clone(), at: "2026-11-27T23:12:05Z".into(), comments: Some("Reviewed.".into()), replaces: None, carried_from: None };
         crate::git::note_write(&f.bare, crate::base::REVIEW_NOTES, &sha, &serde_json::to_string(&vec![r.clone()]).unwrap()).unwrap();
         assert_eq!(migrate(&f.bare).unwrap(), 1);
         let d = list(&f.bare).unwrap().remove(0).2;
@@ -374,5 +374,125 @@ mod real {
         let t = std::time::Instant::now();
         let n = crate::git::notes_for(repo, crate::base::REVIEW_NOTES, &shas).unwrap();
         println!("{dir}: all reviews from review refs {refs_took:?}, from notes {:?} ({} commits)", t.elapsed(), n.len());
+    }
+}
+
+#[cfg(test)]
+mod carried_tests {
+    use super::*;
+    use crate::config::Role;
+    use crate::testfx::fx;
+
+    fn verdict(actor: &str, sha: &str, kind: &str) -> Review {
+        Review {
+            verdict: kind.into(),
+            actor: actor.into(),
+            role: Role::Owner,
+            on_behalf_of: None,
+            sha: sha.into(),
+            at: "2026-12-18T09:00:00Z".into(),
+            comments: None,
+            replaces: None,
+            carried_from: None,
+        }
+    }
+
+    #[test]
+    fn verdicts_carry_only_with_the_same_patch_and_the_same_actor() {
+        let f = fx();
+        f.commit_file("main", Some("main"), "x", "base\n");
+        let old = f.commit_file("agent/a", Some("main"), "x", "one\n");
+        let main2 = f.commit_file("main", Some("main"), "notes", "unrelated\n");
+        let same = f.commit_file("agent/a", Some("main"), "x", "one\n");
+        let changed = f.commit_file("agent/c", Some("main"), "x", "two\n");
+        let indented = f.commit_file("agent/d", Some("main"), "x", "  one\n");
+        let old_approve = vec![verdict("alex", &old, "approve")];
+
+        // Carried when the branch's own patch matches.
+        let got = carried_verdicts(&f.bare, &same, Some(&main2), vec![], &old_approve).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].sha.as_str(), got[0].carried_from.as_deref(), got[0].actor.as_str(), got[0].verdict.as_str()), (same.as_str(), Some(old.as_str()), "alex", "approve"), "{got:?}");
+        assert!(crate::base::approved(&got, &same), "the carried approval counts on the new head");
+
+        // A fresh verdict on the head from the same actor wins (no mixing old approve in).
+        let fresh = vec![verdict("alex", &same, "changes")];
+        let got = carried_verdicts(&f.bare, &same, Some(&main2), fresh.clone(), &old_approve).unwrap();
+        assert_eq!(got, fresh, "the fresh changes verdict replaces the old approve");
+        assert!(!crate::base::approved(&got, &same));
+
+        // A changes verdict carries too, and does not turn into an approval.
+        let old_changes = vec![verdict("bob", &old, "changes")];
+        let got = carried_verdicts(&f.bare, &same, Some(&main2), vec![], &old_changes).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].carried_from.as_deref(), got[0].verdict.as_str()), (Some(old.as_str()), "changes"), "{got:?}");
+        assert!(!crate::base::approved(&got, &same));
+
+        // Actors stay separate: alex's carried approve and bob's carried changes both count, so
+        // the branch is not approved; a fresh approve from bob on the head leaves alex carried.
+        let both = vec![verdict("alex", &old, "approve"), verdict("bob", &old, "changes")];
+        let got = carried_verdicts(&f.bare, &same, Some(&main2), vec![], &both).unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(!crate::base::approved(&got, &same), "bob's carried changes still holds it");
+        let got = carried_verdicts(&f.bare, &same, Some(&main2), vec![verdict("bob", &same, "approve")], &both).unwrap();
+        let alex = got.iter().find(|r| r.actor == "alex").unwrap();
+        let bob = got.iter().find(|r| r.actor == "bob").unwrap();
+        assert_eq!((alex.carried_from.as_deref(), bob.carried_from.as_deref()), (Some(old.as_str()), None), "{got:?}");
+        assert!(crate::base::approved(&got, &same));
+
+        // A changed branch patch carries nothing, and neither does an indentation-only change
+        // (patch-id --verbatim keeps whitespace significant).
+        let got = carried_verdicts(&f.bare, &changed, Some(&main2), vec![], &old_approve).unwrap();
+        assert!(got.is_empty(), "a changed patch carries nothing: {got:?}");
+        let got = carried_verdicts(&f.bare, &indented, Some(&main2), vec![], &old_approve).unwrap();
+        assert!(got.is_empty(), "an indentation-only change carries nothing: {got:?}");
+    }
+
+    #[test]
+    fn a_missing_old_sha_breaks_no_read_and_carries_nothing() {
+        // mf-wbi.6 review: a patch-id error (here an old verdict whose commit is gone) means no
+        // carry, never a status/review-show error.
+        let f = fx();
+        f.commit_file("main", Some("main"), "x", "base\n");
+        let head = f.commit_file("agent/a", Some("main"), "x", "one\n");
+        f.note_on(&head, "refs/heads/agent/a", "pass", 1, "2026-12-18T10:00:00Z");
+        let missing = "a".repeat(40);
+        crate::review::record(&f.bare, "refs/heads/agent/a", &verdict("alex", &missing, "approve")).unwrap();
+        let main = crate::git::resolve(&f.bare, MAIN).unwrap();
+        let got = carried_verdicts(&f.bare, &head, main.as_deref(), vec![], &[verdict("alex", &missing, "approve")]).unwrap();
+        assert!(got.is_empty(), "a missing old commit carries nothing: {got:?}");
+        let st = f.forge.status("r", "agent/a").unwrap();
+        assert_eq!(st["approved"], false, "status still works and is uncarried: {st}");
+        let show = f.forge.review_show("r", "agent/a").unwrap();
+        assert!(show["review"].is_null(), "review show still works and sees no carried review: {show}");
+    }
+
+    #[test]
+    fn review_refs_carry_only_an_open_doc_of_this_branch() {
+        let f = fx();
+        f.commit_file("main", Some("main"), "x", "base\n");
+        let old = f.commit_file("agent/a", Some("main"), "x", "one\n");
+        let main2 = f.commit_file("main", Some("main"), "notes", "unrelated\n");
+        let same = f.commit_file("agent/a", Some("main"), "x", "one\n");
+        let other = f.commit_file("agent/b", Some("main"), "x", "one\n");
+        let changed = f.commit_file("agent/c", Some("main"), "x", "two\n");
+        let full = "refs/heads/agent/a";
+        crate::review::record(&f.bare, full, &verdict("alex", &old, "approve")).unwrap();
+
+        let got = reviews_for_head(&f.bare, full, &same, Some(&main2)).unwrap().unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].sha.as_str(), got[0].carried_from.as_deref()), (same.as_str(), Some(old.as_str())), "{got:?}");
+
+        // Another branch's review doc carries nothing to this branch.
+        let got = reviews_for_head(&f.bare, "refs/heads/agent/b", &other, Some(&main2)).unwrap().unwrap();
+        assert!(got.is_empty(), "another branch has no review: {got:?}");
+
+        // A changed patch carries nothing even from the right branch doc.
+        let got = reviews_for_head(&f.bare, full, &changed, Some(&main2)).unwrap().unwrap();
+        assert!(got.is_empty(), "a changed patch carries nothing: {got:?}");
+
+        // Once the branch's review is closed, its old approval does not carry to a new head.
+        crate::review::close(&f.bare, full, &old, "alex").unwrap();
+        let got = reviews_for_head(&f.bare, full, &same, Some(&main2)).unwrap().unwrap();
+        assert!(got.is_empty(), "a closed review doc carries nothing: {got:?}");
     }
 }

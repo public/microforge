@@ -150,6 +150,10 @@ pub struct Review {
     /// --replaces <branch>`), so a reviewer diffs from there (mf-nqs). A full ref.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// Set only on a verdict carried to a rebased head: the commit whose verdict it was
+    /// (mf-wbi.6 review). Never stored on the original review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<String>,
 }
 
 #[derive(Debug)]

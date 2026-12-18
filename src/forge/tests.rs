@@ -550,7 +550,7 @@ use super::*;
     }
 
     fn r(actor: &str, role: Role, verdict: &str) -> Review {
-        Review { verdict: verdict.into(), actor: actor.into(), role, on_behalf_of: None, sha: "s".into(), at: String::new(), comments: None, replaces: None }
+        Review { verdict: verdict.into(), actor: actor.into(), role, on_behalf_of: None, sha: "s".into(), at: String::new(), comments: None, replaces: None, carried_from: None }
     }
 
     #[test]
@@ -665,6 +665,7 @@ use super::*;
                 at: at.into(),
                 comments: Some("please look".into()),
                 replaces: None,
+                carried_from: None,
             };
             f.forge.write_review_event(&f.owner, &f.bare, "r", &full, sha, &r).unwrap();
         }

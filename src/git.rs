@@ -2,7 +2,7 @@
 //! the whole storage layer.
 
 use anyhow::{Context, Result, bail};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -510,6 +510,140 @@ pub fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty()))
 }
 
+/// The most branch diff bytes patch-id reads: a bigger diff does not carry an approval across a
+/// rebase, rather than buffering or hashing an unbounded patch on every queue read (mf-wbi.6
+/// review).
+const PATCH_ID_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const PATCH_ID_CACHE_MAX: usize = 256;
+type PatchKey = (std::path::PathBuf, String, String);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PatchId {
+    Empty,
+    Hash(String),
+    TooLarge,
+}
+
+/// Stream `git diff` into `git patch-id --verbatim`, stopping after `max_bytes` without buffering
+/// the whole diff. `--verbatim` keeps whitespace changes distinct (a Makefile/YAML indentation
+/// change is a different patch); patch-id still ignores hunk line numbers, and hashes context
+/// lines too, so a rebase over a neighbouring change in the same hunk loses the carry (the safe
+/// direction).
+fn patch_id_outcome(repo: &Path, from: &str, to: &str, max_bytes: u64) -> Result<PatchId> {
+    let mut diff = Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["diff", "--binary", "--no-renames", from, to, "--"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git diff for patch-id")?;
+    let mut hasher = Command::new("git")
+        .args(["patch-id", "--verbatim"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git patch-id")?;
+    let mut out = diff.stdout.take().context("git diff's stdout")?;
+    let mut inp = hasher.stdin.take().context("git patch-id's stdin")?;
+    let copied = std::io::copy(&mut (&mut out).take(max_bytes.saturating_add(1)), &mut inp).context("streaming the diff into git patch-id")?;
+    drop(inp);
+    if copied > max_bytes {
+        let _ = diff.kill();
+        let _ = hasher.kill();
+        let _ = diff.wait();
+        let _ = hasher.wait();
+        return Ok(PatchId::TooLarge);
+    }
+    drop(out);
+    let diff_out = diff.wait_with_output().context("waiting for git diff")?;
+    if !diff_out.status.success() {
+        bail!("git diff {from} {to} for patch-id: {}", String::from_utf8_lossy(&diff_out.stderr).trim());
+    }
+    let out = hasher.wait_with_output().context("waiting for git patch-id")?;
+    if !out.status.success() {
+        bail!("git patch-id: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(match String::from_utf8_lossy(&out.stdout).split_whitespace().next() {
+        Some(h) => PatchId::Hash(h.to_string()),
+        None => PatchId::Empty,
+    })
+}
+
+#[derive(Default)]
+struct PatchCache {
+    values: std::collections::HashMap<PatchKey, Option<String>>,
+    failed: std::collections::HashSet<PatchKey>,
+}
+
+fn patch_cache() -> &'static std::sync::Mutex<PatchCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PatchCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(PatchCache::default()))
+}
+
+/// The patch-id of `from..to`: a change's content independent of hunk line numbers but not
+/// whitespace or context, so a branch rebased onto a newer main has the same patch-id only when
+/// its own diff is byte-identical (mf-wbi.6). Memoised by repo/base/head (a small bounded map)
+/// because every queue read, status and status sweep asks about the same branches; an over-cap
+/// diff does not carry and is remembered as no patch-id.
+pub fn patch_id(repo: &Path, from: &str, to: &str) -> Result<Option<String>> {
+    let key = (repo.to_path_buf(), from.to_string(), to.to_string());
+    if let Some(hit) = patch_cache().lock().unwrap().values.get(&key) {
+        return Ok(hit.clone());
+    }
+    let out = match patch_id_outcome(repo, from, to, PATCH_ID_MAX_BYTES)? {
+        PatchId::Hash(h) => Some(h),
+        PatchId::Empty => None,
+        PatchId::TooLarge => {
+            eprintln!("mf: {from}..{to}: branch diff exceeds {PATCH_ID_MAX_BYTES} bytes; approvals do not carry across it");
+            None
+        }
+    };
+    let mut cache = patch_cache().lock().unwrap();
+    if cache.values.len() >= PATCH_ID_CACHE_MAX
+        && !cache.values.contains_key(&key)
+        && let Some(old) = cache.values.keys().next().cloned()
+    {
+        cache.values.remove(&old);
+    }
+    cache.values.insert(key, out.clone());
+    Ok(out)
+}
+
+/// The patch-id of `sha`'s own diff against its merge base with `main` (or the empty tree before
+/// main exists). Its own diff stays the same across a rebase over commits that do not change it.
+pub fn branch_patch_id(repo: &Path, main: Option<&str>, sha: &str) -> Result<Option<String>> {
+    let base = match main {
+        Some(m) => merge_base(repo, m, sha)?,
+        None => None,
+    };
+    patch_id(repo, base.as_deref().unwrap_or(EMPTY_TREE), sha)
+}
+
+/// `branch_patch_id` for approval carry-over: a git failure (an object gone, diff/patch-id error,
+/// or a git without `--verbatim`) means no carry, never an error for the caller. The failure is
+/// logged once for that repo and head, and remembered so repeated reads do not retry it.
+pub fn carried_patch_id(repo: &Path, main: Option<&str>, sha: &str) -> Option<String> {
+    let key = (repo.to_path_buf(), String::new(), sha.to_string());
+    if patch_cache().lock().unwrap().failed.contains(&key) {
+        return None;
+    }
+    match branch_patch_id(repo, main, sha) {
+        Ok(p) => p,
+        Err(e) => {
+            let mut cache = patch_cache().lock().unwrap();
+            if cache.failed.len() >= PATCH_ID_CACHE_MAX {
+                cache.failed.clear();
+            }
+            if cache.failed.insert(key) {
+                eprintln!("mf: patch-id for {sha} against main failed: {e:#}; approvals do not carry across it");
+            }
+            None
+        }
+    }
+}
+
 pub fn read_blob(repo: &Path, spec: &str) -> Result<Option<String>> {
     let out = git(repo).args(["cat-file", "blob", spec]).stderr(Stdio::null()).output()?;
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
@@ -726,6 +860,51 @@ mod resolve_tests {
         let unreadable = d.path().join("not-a-repo");
         let err = resolve(Path::new(&unreadable), "refs/heads/main").expect_err("a repo git cannot read is not a missing ref");
         assert!(format!("{err:#}").contains("git rev-parse"), "{err:#}");
+    }
+}
+
+#[cfg(test)]
+mod patch_id_tests {
+    use super::*;
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git").current_dir(dir).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn patch_ids_keep_indentation_changes_and_cap_large_diffs() {
+        // mf-wbi.6 review: --stable stripped whitespace, so an indentation-only push kept the old
+        // approval; --verbatim keeps it distinct. An over-cap diff is TooLarge, not buffered.
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path();
+        sh(w, &["init", "-q", "-b", "main"]);
+        std::fs::write(w.join("x"), "a\nb\n").unwrap();
+        sh(w, &["add", "x"]);
+        sh(w, &["commit", "-q", "-m", "base"]);
+        let base = sh(w, &["rev-parse", "HEAD"]);
+        std::fs::write(w.join("x"), "  a\nb\n").unwrap();
+        sh(w, &["commit", "-q", "-am", "two spaces"]);
+        let two = sh(w, &["rev-parse", "HEAD"]);
+        sh(w, &["reset", "-q", "--hard", &base]);
+        std::fs::write(w.join("x"), "    a\nb\n").unwrap();
+        sh(w, &["commit", "-q", "-am", "four spaces"]);
+        let four = sh(w, &["rev-parse", "HEAD"]);
+        let repo = w.join(".git");
+        let a = patch_id(&repo, &base, &two).unwrap().unwrap();
+        let b = patch_id(&repo, &base, &four).unwrap().unwrap();
+        assert_ne!(a, b, "an indentation-only change is a different patch");
+        assert_eq!(a, patch_id(&repo, &base, &two).unwrap().unwrap(), "same pair is memoised");
+        // A 300-byte diff with a 100-byte cap is stopped and reported TooLarge, not read whole.
+        sh(w, &["reset", "-q", "--hard", &base]);
+        std::fs::write(w.join("x"), format!("{}\n", "z".repeat(300))).unwrap();
+        sh(w, &["commit", "-q", "-am", "big"]);
+        let big = sh(w, &["rev-parse", "HEAD"]);
+        assert_eq!(patch_id_outcome(&repo, &base, &big, 100).unwrap(), PatchId::TooLarge);
+        assert_eq!(patch_id_outcome(&repo, &base, &base, 100).unwrap(), PatchId::Empty);
     }
 }
 

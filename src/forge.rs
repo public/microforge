@@ -723,6 +723,15 @@ impl Forge {
         crate::reviews::Reviews::verdicts(&crate::reviews::RepoReviews::new(repo), sha).map_err(Error::from)
     }
 
+    /// Reviews on `full`'s head `sha`, with an approval carried from an earlier commit whose own
+    /// diff has the same patch-id (mf-wbi.6).
+    fn reviews_for(&self, repo: &std::path::Path, full: &str, sha: &str, main: Option<&str>) -> Result<Vec<Review>> {
+        match crate::review::reviews_for_head(repo, full, sha, main)? {
+            Some(v) => Ok(v),
+            None => self.reviews(repo, sha),
+        }
+    }
+
     /// `reviews` for many commits: the review refs read once, or each commit's note.
     fn reviews_by_commit<'a>(&'a self, repo: &'a std::path::Path) -> Result<impl Fn(&str) -> Result<Vec<Review>> + 'a> {
         let store = crate::review::by_commit(repo)?;
@@ -754,8 +763,8 @@ impl Forge {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.review_head(&repo, branch)?;
         let ci = self.ci_seen(repo_name, self.ci_note(&repo, &sha)?, &sha, &self.spooled()?);
-        let reviews = self.reviews(&repo, &sha)?;
         let main = git::resolve(&repo, MAIN)?;
+        let reviews = self.reviews_for(&repo, &full, &sha, main.as_deref())?;
         let reasons = gate_reasons(&repo, &sha, ci.as_ref(), main.as_deref())?;
         let merged = match &main {
             Some(m) => git::is_ancestor(&repo, &sha, m)?,
@@ -841,6 +850,7 @@ impl Forge {
             at: now(),
             comments,
             replaces: None,
+            carried_from: None,
         };
         // Appended to the note as it is when written (compare-and-swap, mf-chb.2): another
         // writer's verdict is never lost.
@@ -890,19 +900,32 @@ impl Forge {
     }
 
     /// An approval of an earlier commit of the same branch whose human-only change is this one's
-    /// (mf-1ta): the merge queue rebases a branch onto a newer main, and a rebase over commits
-    /// that don't touch the human-only paths lands the same files the person approved. Each
-    /// path's blob before and after must match; a change on main to those files asks again.
+    /// (mf-1ta, mf-wbi.6): the merge queue rebases a branch onto a newer main, and a rebase over
+    /// commits that don't change its own diff lands the same files the person approved. The
+    /// branch's own diff against its merge base must have the same patch-id, and every human-only
+    /// path must hold the same blob in the approved and rebased trees; anything else asks again.
     #[allow(clippy::too_many_arguments)]
     fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str, approvals: &dyn crate::approvals::Approvals) -> Result<Option<String>> {
-        let now = crate::policy::human_only_change(repo, main, sha, human_only)?;
+        let Some(now_patch) = git::carried_patch_id(repo, main, sha) else { return Ok(None) };
         for (id, approved) in approvals.approved_starting(&p.user, &format!("merge {full} at "))? {
             let Some(old) = crate::policy::approved_sha(&approved, action, full, sha) else { continue };
-            if git::resolve(repo, old)?.is_none() {
+            if !matches!(git::resolve(repo, old), Ok(Some(_))) {
                 continue;
             }
-            let base = match main { Some(m) => git::merge_base(repo, m, old)?, None => None };
-            if crate::policy::human_only_change(repo, base.as_deref(), old, human_only)? == now {
+            if git::carried_patch_id(repo, main, old).as_deref() != Some(now_patch.as_str()) {
+                continue;
+            }
+            let mut same_trees = true;
+            for path in human_only {
+                match (git::blob_id(repo, old, path), git::blob_id(repo, sha, path)) {
+                    (Ok(a), Ok(b)) if a == b => {}
+                    _ => {
+                        same_trees = false;
+                        break;
+                    }
+                }
+            }
+            if same_trees {
                 return Ok(Some(id));
             }
         }
@@ -1102,14 +1125,26 @@ impl Forge {
         };
         // Read once: a walk back over many commits reads one map, not every review per commit.
         let all = self.reviews_by_commit(&repo)?;
+        let on_head = match crate::review::reviews_for_head(&repo, &full, &head, main.as_deref())? {
+            Some(v) => v,
+            None => all(&head)?,
+        };
         // Review asked for on the head and not answered since (by order, as `status`): the review
         // page's "review requested" (mf-t50.6).
-        let on_head = all(&head)?;
         let requested = match (on_head.iter().rposition(|r| r.verdict == "request"), on_head.iter().rposition(is_owner_verdict)) {
             (Some(q), Some(v)) => q > v,
             (Some(_), None) => true,
             _ => false,
         };
+        // Only an owner's verdict is a review; requests are not. A carried approval is a review
+        // of this head (mf-wbi.6), so it is answered here before walking back.
+        if let Some(latest) = on_head.iter().rev().find(|r| is_owner_verdict(r)) {
+            return Ok(json!({
+                "repo": repo_name, "ref": full, "head": head,
+                "reviewed": head, "for_head": true, "commits_since": 0,
+                "review": latest, "threads": open, "requested": requested,
+            }));
+        }
         for (i, sha) in commits.iter().enumerate() {
             let reviews = all(sha)?;
             // Only an owner's verdict is a review; requests are not.
@@ -1416,7 +1451,7 @@ impl Forge {
         cached(&fingerprint).ok_or_else(|| Error::Unavailable(format!("{name}'s queue inputs are still being built: retry shortly")))
     }
 
-    fn build_queue_base(&self, _name: &str, repo: &Path) -> Result<QueueBase> {
+    fn build_queue_base(&self, name: &str, repo: &Path) -> Result<QueueBase> {
         let main = crate::git::resolve(repo, MAIN)?;
         let conf = crate::repoconf::RepoConfig::load_or_default(repo);
         let all_branches: Vec<(String, String)> = match &main {
@@ -1452,10 +1487,20 @@ impl Forge {
         for (sha, n) in ci_notes_raw {
             ci_notes.insert(sha, serde_json::from_str(&n).context("bad CI note")?);
         }
-        let review_notes: std::collections::HashMap<String, Vec<Review>> = match all_reviews.as_deref().map(crate::review::verdicts_of) {
+        let mut review_notes: std::collections::HashMap<String, Vec<Review>> = match all_reviews.as_deref().map(crate::review::verdicts_of) {
             Some(m) => m,
             None => crate::git::notes_for(repo, REVIEW_NOTES, &shas)?.into_iter().map(|(k, n)| Ok((k, serde_json::from_str(&n).context("bad review note")?))).collect::<anyhow::Result<_>>()?,
         };
+        for (full, sha) in &all_branches {
+            let current = review_notes.get(sha).cloned().unwrap_or_default();
+            if let Some(doc) = newest.get(full).filter(|d| d.closed.is_none())
+                && let Err(e) = crate::review::carried_verdicts(repo, sha, main.as_deref(), current, &doc.verdicts).map(|eff| {
+                    review_notes.insert(sha.clone(), eff);
+                })
+            {
+                eprintln!("mf: {name}: carrying approvals to {full}: {e:#}");
+            }
+        }
         let stacked = match &main {
             Some(m) if all_branches.len() > 1 => crate::git::stacked_heads(repo, m, &all_branches)?,
             _ => Default::default(),
@@ -2341,6 +2386,7 @@ impl Forge {
             at: now(),
             comments: None,
             replaces: None,
+            carried_from: None,
         };
         self.write_review_event(p, &repo, repo_name, &full, &sha, &review)?;
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "draft": draft, "already": false, "review": review }))
@@ -2380,6 +2426,7 @@ impl Forge {
             at: at.clone(),
             comments: (!message.trim().is_empty()).then_some(message),
             replaces: None,
+            carried_from: None,
         };
         let mf = Principal { user: "mf".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         self.write_review_event(&mf, &repo, repo_name, full_ref, sha, &review)?;
@@ -2456,6 +2503,7 @@ impl Forge {
             at: now(),
             comments: note,
             replaces,
+            carried_from: None,
         };
         self.write_review_event(p, &repo, repo_name, &full, &sha, &req)?;
         let issue = issue_of(&full);

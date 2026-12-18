@@ -1648,3 +1648,98 @@
         assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != format!("refs/heads/{branch}")), "not queued either: {sha}");
     }
 
+    fn approve_passkey(f: &crate::testfx::Fx, id: &str, full: &str, sha: &str, paths: &[String], state: &str) {
+        let action = crate::policy::merge_action("r", full, sha, paths);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        c.execute(
+            "INSERT INTO approvals (id, user, action, asked_by, nonce, state, created, expires) VALUES (?1, 'alex', ?2, 'mf-queue', X'00', ?3, ?4, ?5)",
+            rusqlite::params![id, action, state, now, now + 3600],
+        )
+        .unwrap();
+    }
+
+    fn human_only_branch(f: &crate::testfx::Fx) -> (String, Vec<String>) {
+        std::fs::write(&f.forge.root.config, "[web]\norigin = \"http://localhost:1234\"\nrp_id = \"localhost\"\n").unwrap();
+        f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+        f.commit_file("main", None, ".mf/workflows/build.yml", "name: build\njobs:\n  build:\n    steps:\n      - run: echo signed\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo tail\n");
+        let head = f.commit_file("agent/human", Some("main"), ".mf/workflows/build.yml", "name: build\njobs:\n  build:\n    steps:\n      - run: echo unsigned\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo tail\n");
+        f.note_on(&head, "refs/heads/agent/human", "pass", 1, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", "agent/human", "approve", None, true).unwrap();
+        (head, vec![".mf/workflows/build.yml".to_string()])
+    }
+
+    #[test]
+    fn an_approved_human_only_branch_survives_a_queue_rebase_over_an_unrelated_main_commit() {
+        // mf-wbi.6: the queue rebases an approved human-only branch onto an unrelated newer main;
+        // its own diff has the same patch-id and the human-only tree is unchanged, so the passkey
+        // approval carries over and the candidate merges.
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
+        f.commit_file("main", Some("main"), "NOTES", "unrelated\n");
+        f.queue("agent/human");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        let cand = e.sha.clone().unwrap();
+        assert_ne!(cand, head, "the queue built a rebased candidate: {e:?}");
+        f.note_on(&cand, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "merged", "the approved rebased candidate merges: {e:?}");
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(cand.as_str()));
+    }
+
+    #[test]
+    fn a_passing_queue_rebase_holds_a_human_only_approval_when_main_touched_the_same_file() {
+        // mf-wbi.6: main touched the same human-only file, so the approved and rebased trees differ
+        // there even though the branch's own patch is the same: the passkey is asked fresh and the
+        // branch is held, while the reviewer approval on the same patch still carries over.
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
+        let main = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", "name: build\njobs:\n  build:\n    steps:\n      - run: echo signed\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo changed\n");
+        f.queue("agent/human");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        let cand = e.sha.clone().unwrap();
+        assert_ne!(cand, head, "the queue built a rebased candidate: {e:?}");
+        f.note_on(&cand, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        let cand_paths = crate::policy::human_only_changes(&f.bare, Some(&main), &cand).unwrap();
+        approve_passkey(&f, "new-waiting", "refs/heads/agent/human", &cand, &cand_paths, "waiting");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "the passkey approval does not carry: {e:?}");
+        assert!(e.why.contains("passkey"), "{}", e.why);
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "main did not move");
+        assert_eq!(git::resolve(&f.bare, "refs/heads/agent/human").unwrap().as_deref(), Some(cand.as_str()), "the queue left the rebased branch head");
+        let st = f.forge.status("r", "agent/human").unwrap();
+        assert_eq!(st["approved"], true, "reviewer approval carried to the rebased commit: {st}");
+        let show = f.forge.review_show("r", "agent/human").unwrap();
+        assert_eq!((show["for_head"].as_bool(), show["reviewed"].as_str()), (Some(true), Some(cand.as_str())), "{show}");
+        assert_eq!(show["review"]["carried_from"].as_str(), Some(head.as_str()), "the reader can tell where the carried verdict came from: {show}");
+    }
+
+    #[test]
+    fn a_branch_that_changed_past_its_approved_patch_needs_a_fresh_passkey() {
+        // mf-wbi.6: an extra non-human-only commit changes the branch's own patch, so the old
+        // approval over the same human-only file does not carry and merge asks again.
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
+        let head2 = f.commit_file("agent/human", None, "NOTES", "more\n");
+        assert_ne!(head2, head);
+        f.note_on(&head2, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let st = f.forge.status("r", "agent/human").unwrap();
+        assert_eq!(st["approved"], false, "reviewer approval did not carry to a different patch: {st}");
+        let new_paths = crate::policy::human_only_changes(&f.bare, Some(&main), &head2).unwrap();
+        approve_passkey(&f, "new-waiting", "refs/heads/agent/human", &head2, &new_paths, "waiting");
+        let err = f.forge.merge(&f.owner, "r", "agent/human").unwrap_err();
+        match err {
+            crate::base::Error::Refused(v) => assert!(v["error"].as_str().unwrap_or("").contains("passkey"), "{v}"),
+            other => panic!("expected a passkey refusal: {other:?}"),
+        }
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "main did not move");
+    }
+

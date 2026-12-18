@@ -120,20 +120,6 @@ pub fn merge_action(repo: &str, git_ref: &str, sha: &str, paths: &[String]) -> S
     format!("merge {git_ref} at {sha} into main of {repo}, changing human-only paths: {}{more}", shown.join(", "))
 }
 
-/// A path, and its blob before and after a merge (None: not there).
-pub type PathChange = (String, Option<String>, Option<String>);
-
-/// What a merge does to its human-only paths: each path's blob before (`base`) and after (`sha`).
-/// Two merges with the same change land the same human-only files (mf-1ta).
-pub fn human_only_change(repo: &Path, base: Option<&str>, sha: &str, paths: &[String]) -> Result<Vec<PathChange>, Error> {
-    let mut out = Vec::new();
-    for f in paths {
-        let before = match base { Some(b) => crate::git::blob_id(repo, b, f)?, None => None };
-        out.push((f.clone(), before, crate::git::blob_id(repo, sha, f)?));
-    }
-    Ok(out)
-}
-
 /// The commit an approved merge action names (`merge <ref> at <sha> into ...`), if it is for
 /// `git_ref` and the rest of it (repo, paths) reads as `action` does with the commit swapped.
 pub fn approved_sha<'a>(approved: &'a str, action: &str, git_ref: &str, sha: &str) -> Option<&'a str> {

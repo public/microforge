@@ -275,10 +275,13 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
             if full_ref == crate::base::MAIN || queued.contains(&full_ref) {
                 continue;
             }
-            let reviews = match &stored {
-                Some(m) => m.get(&head).cloned().unwrap_or_default(),
-                None => crate::reviews::Reviews::verdicts(&crate::reviews::RepoReviews::new(&repo_dir), &head).unwrap_or_default(),
-            };
+            let reviews = crate::review::reviews_for_head(&repo_dir, &full_ref, &head, Some(&main))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| match &stored {
+                    Some(m) => m.get(&head).cloned().unwrap_or_default(),
+                    None => crate::reviews::Reviews::verdicts(&crate::reviews::RepoReviews::new(&repo_dir), &head).unwrap_or_default(),
+                });
             if !crate::base::approved(&reviews, &head) {
                 continue;
             }

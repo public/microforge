@@ -438,6 +438,49 @@ pub fn for_commit(repo: &Path, sha: &str) -> Result<Option<Vec<Review>>> {
     Ok(by_commit(repo)?.map(|mut m| m.remove(sha).unwrap_or_default()))
 }
 
+/// `head`'s reviews with an owner's latest approve or changes verdict carried over from an
+/// earlier commit of the same branch when its own diff against its merge base has the same
+/// patch-id (mf-wbi.6). A fresh verdict on `head` from an actor wins; a changed branch patch does
+/// not carry. Carrying a changes verdict too keeps it from turning into an approval on a rebase.
+pub fn carried_verdicts(repo: &Path, head: &str, main: Option<&str>, mut current: Vec<Review>, branch_verdicts: &[Review]) -> Result<Vec<Review>> {
+    let mut latest: std::collections::BTreeMap<&str, &Review> = std::collections::BTreeMap::new();
+    for r in branch_verdicts.iter().filter(|r| matches!(r.verdict.as_str(), "approve" | "changes")) {
+        latest.insert(r.actor.as_str(), r);
+    }
+    if latest.is_empty() {
+        return Ok(current);
+    }
+    let on_head: std::collections::HashSet<&str> = current.iter().filter(|r| r.sha == head && matches!(r.verdict.as_str(), "approve" | "changes")).map(|r| r.actor.as_str()).collect();
+    let candidates: Vec<&Review> = latest.into_values().filter(|r| r.sha != head && !on_head.contains(r.actor.as_str())).collect();
+    if candidates.is_empty() {
+        return Ok(current);
+    }
+    let Some(head_patch) = crate::git::carried_patch_id(repo, main, head) else { return Ok(current) };
+    for r in candidates {
+        let Some(old_patch) = crate::git::carried_patch_id(repo, main, &r.sha) else { continue };
+        if old_patch == head_patch {
+            let mut carried = r.clone();
+            carried.carried_from = Some(r.sha.clone());
+            carried.sha = head.to_string();
+            current.push(carried);
+        }
+    }
+    Ok(current)
+}
+
+/// The reviews for `branch` at `head` from the review refs, approving earlier commits of the branch
+/// carried over when their own diff has the same patch-id (mf-wbi.6). None until the repo's notes
+/// have been copied into review refs.
+pub fn reviews_for_head(repo: &Path, branch: &str, head: &str, main: Option<&str>) -> Result<Option<Vec<Review>>> {
+    let Some(all) = if_migrated(repo)? else { return Ok(None) };
+    let current: Vec<Review> = all.iter().flat_map(|(_, _, d)| d.verdicts.iter()).filter(|r| r.sha == head).cloned().collect();
+    let doc = all.iter().rev().find(|(_, _, d)| d.closed.is_none() && d.branch.as_deref() == Some(branch));
+    Ok(Some(match doc {
+        Some((_, _, d)) => carried_verdicts(repo, head, main, current, &d.verdicts)?,
+        None => current,
+    }))
+}
+
 /// A commit of the review `doc` after the event `msg`, on `prev`, with `code` (a commit the event
 /// is about, if the repo has it) as its second parent; dated `at`, by `actor`.
 fn commit(repo: &Path, prev: Option<&str>, code: Option<&str>, doc: &Doc, msg: &str, actor: &str, at: &str) -> Result<String> {
