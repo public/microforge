@@ -267,7 +267,6 @@
         assert!(ended.iter().all(|e| *e == Ended::Exited(0)), "every job ran: {ended:?}");
         assert!(st.refused.load(Ordering::SeqCst), "the test needs a refusal: {n} jobs for room for {cap}");
         assert_eq!(st.late_max.load(Ordering::SeqCst), cap, "after a refusal, the waiting jobs filled all the room at once");
-        assert!(!RoomTicket::anyone_waiting(&c), "no job left waiting");
     }
 
     #[test]
@@ -287,7 +286,6 @@
         let t0 = Instant::now();
         let (big_end, small_end) = std::thread::scope(|sc| {
             let b = sc.spawn(|| {
-                let _slot = test_permit();
                 let r = SpawnRunner { gateway: no_room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
                 let e = run(&r, &feed, &big, bd.path(), &logs.path().join("big"), Duration::from_secs(30), None, None);
                 assert!(format!("{:#}", e.unwrap_err()).contains("not run: no node had room"));
@@ -295,7 +293,6 @@
             });
             std::thread::sleep(Duration::from_millis(300));
             let s = sc.spawn(|| {
-                let _slot = test_permit();
                 let r = SpawnRunner { gateway: room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
                 assert_eq!(run(&r, &feed, &small, sd.path(), &logs.path().join("small"), Duration::from_secs(30), None, None).unwrap().ended, Ended::Exited(0));
                 t0.elapsed()
@@ -702,129 +699,6 @@
     }
 
     #[test]
-    fn a_freed_slot_goes_to_main_then_a_queue_candidate_then_a_branch_job_each_oldest_first() {
-        // mf-h19: slots were taken in no order, so a branch job could take the slot a main job
-        // waited for.
-        let p: &'static Permits = Box::leak(Box::new(Permits::new(1)));
-        let held = p.take();
-        let order = Arc::new(Mutex::new(Vec::<&str>::new()));
-        let mut threads = vec![];
-        for (name, class) in [("branch1", 2u8), ("branch2", 2), ("queue", 1), ("main", 0)] {
-            let order = order.clone();
-            threads.push(std::thread::spawn(move || {
-                set_job_class(class);
-                let g = p.take();
-                order.lock().unwrap().push(name);
-                std::thread::sleep(Duration::from_millis(30));
-                drop(g);
-            }));
-            // Each joins the line after the one before it.
-            let until = Instant::now() + Duration::from_secs(5);
-            while p.state.lock().unwrap().waiting.len() < threads.len() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        drop(held);
-        for t in threads {
-            t.join().unwrap();
-        }
-        assert_eq!(*order.lock().unwrap(), ["main", "queue", "branch1", "branch2"]);
-    }
-
-    #[test]
-    fn a_branch_job_that_has_waited_long_ranks_with_the_queue_and_jobs_sharing_a_fetch_all_finish() {
-        // mf-h19 review: (1) strict order must not starve a branch job without bound; (2) a slot
-        // per job sharing one fetch, with main and queue jobs arriving while the waiters wait.
-        let p: &'static Permits = Box::leak(Box::new(Permits::new(1)));
-        let held = p.take();
-        let order = Arc::new(Mutex::new(Vec::<&str>::new()));
-        let mut threads = vec![];
-        let mut join = |name: &'static str, class: u8, order: Arc<Mutex<Vec<&'static str>>>| {
-            threads.push(std::thread::spawn(move || {
-                set_job_class(class);
-                let g = p.take();
-                order.lock().unwrap().push(name);
-                std::thread::sleep(Duration::from_millis(20));
-                drop(g);
-            }));
-            let n = threads.len();
-            let until = Instant::now() + Duration::from_secs(5);
-            while p.state.lock().unwrap().waiting.len() < n && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        join("branch", 2, order.clone());
-        std::thread::sleep(BRANCH_AGE + Duration::from_millis(200));
-        join("queue1", 1, order.clone());
-        join("queue2", 1, order.clone());
-        join("main", 0, order.clone());
-        drop(held);
-        for t in threads {
-            t.join().unwrap();
-        }
-        assert_eq!(*order.lock().unwrap(), ["main", "branch", "queue1", "queue2"], "the old branch job goes after main, ahead of the later queue jobs");
-
-        // One slot per job sharing a fetch: a leader and two waiters hold all three; the waiters
-        // give theirs back while they wait, so main's and the queue's jobs get them.
-        let p: &'static Permits = Box::leak(Box::new(Permits::new(3)));
-        let fetched = Arc::new((Mutex::new(false), Condvar::new()));
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
-        let mut handles = vec![];
-        for name in ["leader", "waiter1", "waiter2"] {
-            let (fetched, done_tx) = (fetched.clone(), done_tx.clone());
-            handles.push(std::thread::spawn(move || {
-                set_job_class(2);
-                let g = p.take();
-                if name == "leader" {
-                    let (m, c) = &*fetched;
-                    // The fetch ends once the arrivals below have all run.
-                    let mut ok = m.lock().unwrap();
-                    while !*ok {
-                        ok = c.wait(ok).unwrap();
-                    }
-                } else {
-                    let (m, c) = &*fetched;
-                    without_permit_in(p, || {
-                        let mut ok = m.lock().unwrap();
-                        while !*ok {
-                            ok = c.wait(ok).unwrap();
-                        }
-                    });
-                }
-                drop(g);
-                done_tx.send(name).unwrap();
-            }));
-        }
-        // All three hold a slot; then the waiters release theirs. Main's and queue jobs arrive.
-        let until = Instant::now() + Duration::from_secs(5);
-        while p.state.lock().unwrap().free != 1 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        for (name, class) in [("main", 0u8), ("queue", 1)] {
-            let done_tx = done_tx.clone();
-            handles.push(std::thread::spawn(move || {
-                set_job_class(class);
-                drop(p.take());
-                done_tx.send(name).unwrap();
-            }));
-        }
-        let mut done = vec![];
-        for _ in 0..2 {
-            done.push(done_rx.recv_timeout(Duration::from_secs(10)).expect("main's and the queue's jobs get the slots the waiters gave back"));
-        }
-        done.sort();
-        assert_eq!(done, ["main", "queue"]);
-        *fetched.0.lock().unwrap() = true;
-        fetched.1.notify_all();
-        for _ in 0..3 {
-            done.push(done_rx.recv_timeout(Duration::from_secs(10)).expect("the leader and its waiters all finish"));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-    }
-
-    #[test]
     fn a_job_boxs_warm_directory_is_keyed_per_repo_job_image_and_toolchain_and_main_alone_publishes() {
         // mf-9yp: wicket's zone.warm. A branch reads main's base and discards its writes.
         let on = |git_ref: &str| warm_dirs("wicket", "tests/tests", Some("ci@sha256:ab"), Some("1.90"), git_ref);
@@ -1026,117 +900,19 @@
     }
 
     #[test]
-    fn a_branch_job_asks_for_no_room_while_a_main_or_queue_job_waits_for_it() {
-        // mf-126, 2026-12-12: wicket main's 4-CPU build waited 40 min while smaller branch jobs took
-        // each freed slot. While a job of main or a merge-queue candidate waits for room, any size,
-        // a branch job doesn't ask; once it has its room, the branch job goes on.
-        let held = std::thread::spawn(|| {
-            set_job_priority(true);
-            let main_job = Child { name: "m", image: None, memory: "888m", cpus: 8, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
-            let t = RoomTicket::new(&main_job);
-            std::thread::sleep(Duration::from_millis(800));
-            drop(t);
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(RoomTicket::priority_waiting());
-        let (gw, spawns, _) = idle_gateway(None, |_, _| None);
-        let branch = std::thread::spawn(move || go_idle(gw, Duration::from_secs(1), Duration::from_secs(600)));
-        std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 0, "the branch job asked for a box while main's waited for room");
-        held.join().unwrap();
-        let _ = branch.join().unwrap();
-        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 1, "once main's job had its room, the branch job asked");
-    }
-
-    #[test]
-    fn a_main_or_queue_job_doesnt_wait_behind_an_older_branch_job_of_its_size() {
-        // 2026-12-12: the branch job waited for the queue's job (mf-126), the queue's job waited
-        // behind the older branch job, and mf started no box for 50 min, every node idle.
-        let c = Child { name: "d", image: None, memory: "777m", cpus: 7, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
-        let branch = RoomTicket::new(&c);
-        let queue_job = std::thread::scope(|sc| {
-            sc.spawn(|| {
-                set_job_priority(true);
-                let t = RoomTicket::new(&c);
-                let first = t.first();
-                set_job_priority(false);
-                first
-            })
-            .join()
-            .unwrap()
-        });
-        assert!(queue_job, "the queue's job waited behind an older branch job of its size");
-        let older_branch = branch.first();
-        assert!(older_branch);
-        drop(branch);
-    }
-
-    #[test]
-    fn a_main_or_queue_job_holds_branch_jobs_back_only_so_long() {
-        // 2026-12-13: wicket's queue test box (7 GB) fit no node while n2 was down, and as it waited
-        // no branch job of any size asked for room: CI started nothing for 15 min with room on home1.
-        let held = std::thread::spawn(|| {
-            set_job_priority(true);
-            let big = Child { name: "q", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
-            let t = RoomTicket::new(&big);
-            std::thread::sleep(PRIORITY_HOLD * 3);
-            drop(t);
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(RoomTicket::priority_waiting(), "a queue job that just began waiting holds branch jobs back");
-        std::thread::sleep(PRIORITY_HOLD);
-        assert!(!RoomTicket::priority_waiting(), "past PRIORITY_HOLD it no longer does");
-        held.join().unwrap();
-    }
-
-    #[test]
-    fn jobs_of_one_size_get_room_oldest_first_and_other_sizes_dont_wait() {
-        // mf-c4s: a size no other test uses, as the queue is shared by tests running at once.
-        let big = Child { name: "a", image: None, memory: "777m", cpus: 7, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
-        let small = Child { name: "b", image: None, memory: "333m", cpus: 3, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
-        assert!(!RoomTicket::anyone_waiting(&big));
-        let first = RoomTicket::new(&big);
-        let second = RoomTicket::new(&big);
-        let other = RoomTicket::new(&small);
-        assert!(RoomTicket::anyone_waiting(&big));
-        assert!(first.first() && !second.first(), "the later one of a size waits behind the earlier");
-        assert!(other.first(), "another size isn't held up");
-        drop(first);
-        assert!(second.first(), "the next in line goes once the first has room (or gives up)");
-        drop(second);
-        drop(other);
-        assert!(!RoomTicket::anyone_waiting(&big) && !RoomTicket::anyone_waiting(&small));
-    }
-
-    #[test]
-    fn a_job_gives_up_its_place_in_the_room_queue_once_its_box_has_its_job() {
-        // 2026-12-05: held to the job's end, the place let one job of a size run at a time while
-        // the rest of its size waited behind it, nodes idle.
-        let feed = Feed::start(0).unwrap();
-        let boxdir = job_dir("sleep 4; exit 0");
-        let childdir = tempfile::tempdir().unwrap();
-        let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
-        let logdir = tempfile::tempdir().unwrap();
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
-        // A size of its own: the room queue is shared by tests running at once.
-        let c = Child { name: "mf-ci-test", image: None, memory: "555m", cpus: 5, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
-        feed.offer_to_children(&r.gateway).unwrap();
-        // An older job of its size waits for room, so this one queues behind it.
-        let older = RoomTicket::new(&c);
-        let ended = std::thread::scope(|sc| {
-            let job = sc.spawn(|| run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(30), None, None).unwrap().ended);
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(childdir.path().read_dir().unwrap().next().is_none(), "it waited behind the older job");
-            drop(older);
-            let t0 = Instant::now();
-            while RoomTicket::anyone_waiting(&c) {
-                assert!(t0.elapsed() < Duration::from_secs(3), "its place was kept while its job ran");
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            assert!(!job.is_finished(), "the place went while the job still ran, not at its end");
-            job.join().unwrap()
-        });
-        assert_eq!(ended, Ended::Exited(0));
+    fn a_refusal_is_the_cap_a_transient_one_or_no_room() {
+        use crate::ci_line::Refusal;
+        assert_eq!(refusal_kind("this box's parent may start at most 8 boxes at a time"), Refusal::Cap);
+        for t in [
+            "the ledger is busy: try again",
+            "the control host is unreachable. Retry in a minute",
+            "the room that would take this box is held for 2 waiting wake(s): ask again once they have started",
+        ] {
+            assert_eq!(refusal_kind(t), Refusal::Transient, "{t}");
+            assert!(no_room(t), "{t}: it is asked about again, not an error");
+        }
+        assert_eq!(refusal_kind("no room on this node for 7g"), Refusal::NoRoom);
+        assert_eq!(refusal_kind("no node of this tenant may take this box now"), Refusal::NoRoom);
     }
 
     #[test]

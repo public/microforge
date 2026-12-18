@@ -754,7 +754,7 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
     let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
     let turn = crate::ci_drain::turn(forge)?;
     let nodes = crate::ci_nodes::suspects_json(&forge.root.dir);
-    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"] }))
+    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "waiting": crate::ci_line::waiting() }))
 }
 
 /// The longest a CI status request waits for a final result (`wait=`), and how often it looks.

@@ -394,6 +394,12 @@ function drainLine(drain, id) {
     saidP.dataset.tone = 'live'; said.push(saidP);
   }
   if (drain && drain.nodes_text) document.getElementById('sub').textContent += ' ' + drain.nodes_text + '.';
+  // The line of jobs waiting for a box, in the order they start (mf-8o9.1): class, how long, what it needs and why it waits.
+  const line = (drain && drain.waiting) || [];
+  if (line.length) {
+    const p = el('p', 'Waiting for a box, in order: ' + line.slice(0, 8).map((j, k) => (k + 1) + '. ' + j.class + ', ' + Math.floor(j.waited_s / 60) + ' min, ' + j.size + (j.refused ? ' (' + j.refused.slice(0, 80) + ')' : '')).join('; ') + (line.length > 8 ? '; and ' + (line.length - 8) + ' more' : '') + '.', 'ma-callout');
+    p.dataset.tone = 'live'; said.push(p);
+  }
   box.replaceChildren(...said);
 }
 const nav = document.getElementById('nav');

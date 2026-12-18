@@ -26,167 +26,62 @@ use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// At most this many CI jobs at once, across every run: [ci] jobs, as
-/// it was when the server started. Jobs waiting for a permit are served in order, not as the
-/// condvar happens to wake them (mf-h19): main's first, then a merge queue candidate's, then a
-/// branch's, each class oldest first, so a freed slot never goes to a branch job while a main or
-/// queue job waits, except that a branch job waiting longer than [`BRANCH_AGE`] counts as a queue
-/// job's (with its own ticket), so a busy queue can't hold branch jobs back without bound.
-struct Permits {
-    state: Mutex<PermitState>,
+/// At most [ci] jobs processes at once for the sandboxes where mf starts them itself (`bwrap`,
+/// `none`, `wicket run`); a spawn sandbox has no such count: its boxes are bounded by wicket's
+/// `max_children` and its nodes' room, in the order of the line (ci_line.rs, mf-8o9.1).
+struct Slots {
+    free: Mutex<usize>,
     freed: Condvar,
 }
 
-struct PermitState {
-    free: usize,
-    /// Who waits: (class, ticket, since).
-    waiting: Vec<(u8, u64, Instant)>,
-    next_ticket: u64,
-}
+struct SlotGuard<'a>(&'a Slots);
 
-/// How long a branch job waits for a slot before it ranks with the merge queue's (mf-h19).
-const BRANCH_AGE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(600) };
-const BRANCH_AGE_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(5) };
-
-impl Permits {
-    fn new(jobs: usize) -> Permits {
-        Permits { state: Mutex::new(PermitState { free: jobs, waiting: vec![], next_ticket: 0 }), freed: Condvar::new() }
-    }
-
-    /// Waits for the first place in the order and a free permit, then takes it.
-    fn acquire(&self) {
-        let mut st = self.state.lock().unwrap();
-        let ticket = st.next_ticket;
-        st.next_ticket += 1;
-        st.waiting.push((job_class(), ticket, Instant::now()));
-        // A branch job past BRANCH_AGE ranks as a queue job's: checked again every poll, as no
-        // release need come to wake it.
-        let first = |st: &PermitState| st.waiting.iter().map(|(c, t, since)| (if *c > 1 && since.elapsed() >= BRANCH_AGE { 1 } else { *c }, *t)).min().map(|(_, t)| t);
-        while st.free == 0 || first(&st) != Some(ticket) {
-            st = self.freed.wait_timeout(st, BRANCH_AGE_POLL).unwrap().0;
-        }
-        st.waiting.retain(|(_, t, _)| *t != ticket);
-        st.free -= 1;
-        HOLDS_PERMIT.set(true);
-        // The next in order may be able to go too.
-        self.freed.notify_all();
-    }
-
-    fn release(&self) {
-        self.state.lock().unwrap().free += 1;
-        self.freed.notify_all();
-    }
-
-    fn take(&self) -> PermitGuard<'_> {
-        self.acquire();
-        PermitGuard(self)
-    }
-}
-
-struct PermitGuard<'a>(&'a Permits);
-
-impl Drop for PermitGuard<'_> {
+impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        HOLDS_PERMIT.set(false);
-        self.0.release();
+        *self.0.free.lock().unwrap() += 1;
+        self.0.freed.notify_one();
     }
 }
 
-/// A branch job's class: after main's (0) and a merge queue candidate's (1).
-pub(crate) const CLASS_BRANCH: u8 = 2;
+static SLOTS: OnceLock<Slots> = OnceLock::new();
+
+pub(crate) fn set_slots(jobs: usize) {
+    if SLOTS.set(Slots { free: Mutex::new(jobs), freed: Condvar::new() }).is_err() {
+        // best effort because the slots are a process-wide singleton; a later setup keeps the first.
+        eprintln!("mf ci: job slots are already set; keeping the existing ones");
+    }
+}
+
+/// One of the job slots of a local sandbox, or none when no worker made them (tests).
+pub(crate) fn take_slot() -> Option<impl Drop> {
+    let s = SLOTS.get()?;
+    let mut free = s.free.lock().unwrap();
+    while *free == 0 {
+        free = s.freed.wait(free).unwrap();
+    }
+    *free -= 1;
+    Some(SlotGuard(s))
+}
+
+pub(crate) use crate::ci_line::CLASS_BRANCH;
 
 thread_local! {
     /// The class of the job this thread runs (mf-126, mf-h19): main's, a merge-queue candidate's,
-    /// or a branch's. Its permit and its boxes' room are served in this order.
+    /// or a branch's. Its box's place in the line is ordered by it.
     static JOB_CLASS: std::cell::Cell<u8> = const { std::cell::Cell::new(CLASS_BRANCH) };
-}
-
-fn job_class() -> u8 {
-    JOB_CLASS.get()
-}
-
-/// Whether the job this thread runs is main's or a merge-queue candidate's (mf-126).
-pub(crate) fn job_priority() -> bool {
-    JOB_CLASS.get() < CLASS_BRANCH
+    /// The spool place of the job's commit: oldest first within a class (mf-8o9.1).
+    static JOB_AGE: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 /// Gives this thread's job its class: 0 main's, 1 a merge-queue candidate's, else a branch's
-/// (mf-126, mf-h19). Set before the job takes its permit.
+/// (mf-126, mf-h19). Set before the job's box asks for room.
 pub(crate) fn set_job_class(class: u8) {
     JOB_CLASS.set(class.min(CLASS_BRANCH));
 }
 
-/// The same, as a flag: main's or a merge-queue candidate's, or not (mf-126).
-#[cfg(test)]
-pub(crate) fn set_job_priority(on: bool) {
-    set_job_class(if on { 1 } else { CLASS_BRANCH });
-}
-
-thread_local! {
-    /// Whether this thread (a job's) holds one of the job permits.
-    static HOLDS_PERMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` without this thread's job permit, if it holds one, and takes a permit back after
-/// (mf-d9x): for a job that waits on something only another job can finish. A job that held its
-/// permit while waiting could leave every permit held by waiters, and the jobs they wait for could
-/// never take one back: CI stopped for hours twice on 2026-12-11, jobs waiting on a shared fetch
-/// box (mf-3i7) holding all 8 while the fetch box and the head of the room queue waited for one.
-pub(crate) fn without_permit<T>(f: impl FnOnce() -> T) -> T {
-    if !HOLDS_PERMIT.get() {
-        return f();
-    }
-    without_permit_in(permits(), f)
-}
-
-fn without_permit_in<T>(p: &'static Permits, f: impl FnOnce() -> T) -> T {
-    if !HOLDS_PERMIT.get() {
-        return f();
-    }
-    /// Takes the permit back however `f` ends, so the job's own guard gives back exactly one.
-    struct Retake(&'static Permits);
-    impl Drop for Retake {
-        fn drop(&mut self) {
-            self.0.acquire();
-        }
-    }
-    p.release();
-    HOLDS_PERMIT.set(false);
-    let _retake = Retake(p);
-    f()
-}
-
-/// Waits `d` for room for a job's box (mf-c4s) without holding a job permit meanwhile: another job
-/// can run in its slot, and this one takes a permit back before it asks again. All 8 permits
-/// held by jobs waiting for room for wicket's big test boxes once kept every small job out.
-pub fn wait_for_room(d: Duration) {
-    without_permit(|| std::thread::sleep(d));
-}
-
-static PERMITS: OnceLock<Permits> = OnceLock::new();
-
-fn permits() -> &'static Permits {
-    PERMITS.get().expect("spawn_worker sets the job permits before any job runs")
-}
-
-pub(crate) fn set_permits(jobs: usize) {
-    match PERMITS.set(Permits::new(jobs)) {
-        Ok(()) => {}
-        Err(_) => {
-            // best effort because the permit pool is a process-wide singleton; a later setup keeps the first.
-            eprintln!("mf ci: job permits are already set; keeping the existing pool");
-        }
-    }
-}
-
-pub(crate) fn take_permit() -> impl Drop {
-    permits().take()
-}
-
-/// One of the job permits, from a pool of one when no worker made the pool (mf-26g's tests).
-#[cfg(test)]
-pub(crate) fn test_permit() -> impl Drop {
-    PERMITS.get_or_init(|| Permits::new(1)).take()
+/// Gives this thread's job its commit's place in the spool (mf-8o9.1).
+pub(crate) fn set_job_age(age: u64) {
+    JOB_AGE.set(age);
 }
 
 /// When each running job's box started running, after any wait for room (Alex, 2026-12-06: waiting
@@ -1575,9 +1470,6 @@ enum Try {
     NoRoom(String),
 }
 
-/// How long mf waits before asking again for a box its node had no room for.
-pub const NO_ROOM_RETRY: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
-
 /// While a job waits for room, its reason is said again this often even though the refusal hasn't
 /// changed (mf-7n5: a 2 h wait otherwise read as one line and no news).
 const NO_ROOM_DETAIL_EVERY: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(600) };
@@ -1610,62 +1502,79 @@ fn no_room(s: &str) -> bool {
         || (s.contains("the room that would take this box is held for") && s.contains("waiting wake") && s.contains("ask again once they have started"))
 }
 
-/// Jobs waiting for room, per box size, in the order they started waiting (mf-c4s): only the
-/// oldest of a size asks for room, so a later job of the same size can't take the room an earlier
-/// one waits for (each asking every 30 s on its own let wicket's merge-queue head be overtaken
-/// for hours). Sizes don't hold each other up: a small job still starts while a big one waits.
-static ROOM_QUEUE: Mutex<Vec<(String, u64, bool, Instant)>> = Mutex::new(Vec::new());
+/// Which kind of refusal `s` is (mf-8o9.1): mf's own cap on boxes, something wicket says to ask
+/// again about, or no room for this box.
+fn refusal_kind(s: &str) -> crate::ci_line::Refusal {
+    use crate::ci_line::Refusal;
+    if s.contains("may start at most") && s.contains("boxes") {
+        Refusal::Cap
+    } else if (s.contains("the ledger is busy") && s.contains("try again"))
+        || (s.contains("the control host is unreachable") && s.contains("Retry"))
+        || (s.contains("the room that would take this box is held for") && s.contains("waiting wake") && s.contains("ask again once they have started"))
+    {
+        Refusal::Transient
+    } else {
+        Refusal::NoRoom
+    }
+}
 
-/// How long a waiting main or merge-queue job holds branch jobs back (mf-126). Past it, branch jobs
-/// ask again: a queue job no node can take (2026-12-13: wicket's 7 GB test box with n2 down) held
-/// every branch job of every size for as long as it waited.
-const PRIORITY_HOLD: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(600) };
-static ROOM_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A place in [`ROOM_QUEUE`], given up when dropped. `priority`: a job of main or of a merge-queue
-/// candidate (mf-126), which no branch job overtakes for room.
-struct RoomTicket {
+/// A job's seat in the line for its box (mf-8o9.1): it joins when it first asks, waits for its turn,
+/// and leaves with its box (or when it gives up). Dropping it frees the room it may have held in
+/// the walk, and tells the offering loop a box ended.
+struct Seat {
+    line: Arc<crate::ci_line::Line>,
+    class: u8,
+    age: u64,
     size: String,
-    n: u64,
+    since: Instant,
+    id: Option<u64>,
+    /// Its turn has come and it hasn't answered yet.
+    turn_open: bool,
 }
 
-impl RoomTicket {
-    fn new(child: &Child) -> RoomTicket {
-        let size = format!("{}/{}", child.memory, child.cpus);
-        let n = ROOM_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ROOM_QUEUE.lock().unwrap().push((size.clone(), n, job_priority(), Instant::now()));
-        RoomTicket { size, n }
+impl Seat {
+    fn new(gateway: &str, child: &Child) -> Seat {
+        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), id: None, turn_open: false }
     }
 
-    /// Whether a job of this child's size waits for room now.
-    fn anyone_waiting(child: &Child) -> bool {
-        let size = format!("{}/{}", child.memory, child.cpus);
-        ROOM_QUEUE.lock().unwrap().iter().any(|(s, ..)| *s == size)
+    /// Waits up to `poll` for its turn, joining the line first if it isn't on it.
+    fn wait_turn(&mut self, poll: Duration) -> bool {
+        let id = *self.id.get_or_insert_with(|| self.line.join(self.class, self.age, self.size.clone(), self.since, None));
+        let mine = self.line.wait_turn(id, poll);
+        self.turn_open |= mine;
+        mine
     }
 
-    /// Whether no older job of the same size is waiting. A job of main or a merge-queue candidate
-    /// doesn't wait behind an older branch job: that one waits for it (mf-126), and each waiting on
-    /// the other started no box at all for 50 min on 2026-12-12.
-    fn first(&self) -> bool {
-        let q = ROOM_QUEUE.lock().unwrap();
-        let mine = q.iter().find(|(_, n, ..)| *n == self.n).is_some_and(|(_, _, p, _)| *p);
-        !q.iter().any(|(s, n, p, _)| *s == self.size && *n < self.n && (*p || !mine))
+    /// Its box started: it leaves the line, and the loop goes on to the next job.
+    fn started(&mut self) {
+        if let (true, Some(id)) = (self.turn_open, self.id.take()) {
+            self.line.answer(id, crate::ci_line::Answer::Started);
+        }
+        self.turn_open = false;
     }
 
-    /// Whether a job of main or a merge-queue candidate, of any size, has waited for room for less
-    /// than PRIORITY_HOLD (mf-126): it holds branch jobs back that long, no longer.
-    fn priority_waiting() -> bool {
-        ROOM_QUEUE.lock().unwrap().iter().any(|(_, _, p, since)| *p && since.elapsed() < PRIORITY_HOLD)
+    /// Wicket refused its box: it keeps its place.
+    fn refused(&mut self, why: &str) {
+        if let (true, Some(id)) = (self.turn_open, self.id) {
+            self.line.answer(id, crate::ci_line::Answer::Refused(refusal_kind(why), why.to_string()));
+        }
+        self.turn_open = false;
     }
 }
 
-impl Drop for RoomTicket {
+impl Drop for Seat {
     fn drop(&mut self) {
-        ROOM_QUEUE.lock().unwrap().retain(|(_, n, ..)| *n != self.n);
+        if let Some(id) = self.id.take() {
+            if self.turn_open {
+                self.line.answer(id, crate::ci_line::Answer::Left);
+            }
+            self.line.leave(id);
+        }
+        self.line.kick();
     }
 }
 
-/// How often a job waiting behind an older one of its size checks whether it's first.
+/// How often a job in line checks its run wasn't stopped and its wait hasn't run out.
 const ROOM_TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(1) };
 
 /// How long a job may wait for room for its box (mf-1t0): past it, the job ends as not run (an
@@ -1680,14 +1589,12 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     let mut child = *child;
     let not_run = |why: &str| anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60);
     let kind = if child.job_box { "job" } else { "fetch" };
-    // Others of its size already waiting: it queues behind them before asking at all.
-    let mut waiting: Option<RoomTicket> = RoomTicket::anyone_waiting(&child).then(|| RoomTicket::new(&child));
     // The job log says when it began waiting for room, so a long wait reads as one (mf-og6).
     {
         let mut f = log.lock().unwrap();
         append_log_best_effort(&mut f, &format!("microforge: {kind} box waiting for room since {}\n", crate::base::now()));
     }
-    let priority = job_priority();
+    let mut seat = Seat::new(&r.gateway, &child);
     // The last refusal said, and when: say it again only when it changes or ten minutes pass.
     let mut no_room_said: Option<(String, Instant)> = None;
     loop {
@@ -1697,48 +1604,33 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         if child.job_box && run_stopped() {
             return Err(anyhow::anyhow!("{STOPPED}"));
         }
-        // A job of main or a merge-queue candidate waits for room (mf-126): a branch job doesn't ask
-        // meanwhile, so the room that frees goes to it. Sizes otherwise don't hold each other up, and
-        // on 2026-12-12 wicket main's 4-CPU build (the n2 fix's deploy waited on it) waited 40 min
-        // while smaller branch jobs took each freed slot.
-        if !priority && RoomTicket::priority_waiting() {
-            if since.elapsed() >= room_wait {
-                return Err(not_run("it waited for main's and the merge queue's jobs to get room"));
-            }
-            wait_for_room(ROOM_TURN_POLL);
+        if since.elapsed() >= room_wait {
+            return Err(not_run("it waited in line for its turn"));
+        }
+        // Wait for its turn in the line: the offering loop asks each job in order, from main's down.
+        if !seat.wait_turn(ROOM_TURN_POLL) {
             continue;
         }
-        // Behind an older job of the same size: wait for it to get its room (or give up) first.
-        if let Some(t) = &waiting
-            && !t.first() {
-                if since.elapsed() >= room_wait {
-                    return Err(not_run("it waited behind older jobs of its size"));
-                }
-                wait_for_room(ROOM_TURN_POLL);
-                continue;
-            }
         // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
         // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
         let deadline = Instant::now() + timeout + GRACE;
-        match try_child(r, feed, &mut child, secret, log, timeout, deadline, &mut waiting, record, since)? {
+        match try_child(r, feed, &mut child, secret, log, timeout, deadline, &mut seat, record, since)? {
             Try::Ended(e) => return Ok(e),
             Try::NoRoom(why) => {
-                if since.elapsed() + NO_ROOM_RETRY >= room_wait {
+                // It keeps its place in the line (its refusal is the loop's to read).
+                seat.refused(&why);
+                if since.elapsed() + crate::ci_line::OFFER_EVERY >= room_wait {
                     return Err(not_run(&why.chars().take(300).collect::<String>()));
                 }
-                if waiting.is_none() {
-                    waiting = Some(RoomTicket::new(&child));
-                }
-                // One line for the phase, not one per 30 s attempt (mf-7n5), but with the reason
+                // One line for the phase, not one per attempt (mf-7n5), but with the reason
                 // visible: the refusal's own text, again when it changes or every ten minutes.
                 let detail: String = why.chars().take(300).collect();
                 let say = no_room_said.as_ref().is_none_or(|(last, at)| last != &detail || at.elapsed() >= NO_ROOM_DETAIL_EVERY);
                 if say {
                     let mut f = log.lock().unwrap();
-                    append_log_best_effort(&mut f, &format!("microforge: no room on the node for the job's box yet; asking again every {}s until one has room; its timeout starts with its box ({detail})\n", NO_ROOM_RETRY.as_secs()));
+                    append_log_best_effort(&mut f, &format!("microforge: no room on the node for the job's box yet; it keeps its place in line and is offered room whenever a box ends, and every {}s; its timeout starts with its box ({detail})\n", crate::ci_line::OFFER_EVERY.as_secs()));
                     no_room_said = Some((detail, Instant::now()));
                 }
-                wait_for_room(NO_ROOM_RETRY);
             }
         }
     }
@@ -1747,11 +1639,11 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
 /// How long wicket keeps a CI child's run files once it ends.
 const CHILD_FILES_RETENTION: &str = "1h";
 
-/// `waiting`: the job's place in the room queue, given up once its box has fetched its job: the
-/// room is its then, and the next job of its size may ask (held to the job's end, it let one job
-/// of a size run at a time, 2026-12-05).
+/// `seat`: the job's place in the line, given up as soon as wicket starts its box: the room is its
+/// then, and the next job in line is offered the next (held to the job's end, it let one job of a
+/// size run at a time, 2026-12-05).
 #[allow(clippy::too_many_arguments)]
-fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, waiting: &mut Option<RoomTicket>, record: Option<&BoxRecord>, room_since: Instant) -> Result<Try> {
+fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, seat: &mut Seat, record: Option<&BoxRecord>, room_since: Instant) -> Result<Try> {
     let kind = if child.job_box { "job" } else { "fetch" };
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
@@ -1809,6 +1701,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
             Err(e) => return Err(e).context("starting the job's box"),
         }
     };
+    seat.started();
     let run = first_run_id(&said);
     if let (Some(rec), Some(id)) = (record, run.as_deref()) {
         rec.spawned(secret, id);
@@ -1828,9 +1721,6 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
     let mut ended_at: Option<(Instant, String)> = None;
     let mut started = false;
     loop {
-        if waiting.is_some() && feed.fetched(secret) {
-            *waiting = None;
-        }
         // Its box has its job: it runs from here (waiting for room ends), as the queue page shows.
         // A fetch box's fetch is still waiting for the job, not the job running (mf-og6).
         if feed.fetched(secret) && !started {

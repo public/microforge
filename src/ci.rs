@@ -12,12 +12,10 @@
 use crate::ci_drain::{IN_FLIGHT, InFlight, LiveRun, Stage, cancel_unneeded, in_flight_stage};
 use crate::ci_publish::{held_dir, hold_publish, publish_from_main_before, publish_or_hold, release_held, signed_publish_ready};
 use crate::ci_settings::{BoxSpec, Profile, Sandbox, Settings};
-use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, take_box_started, without_permit};
+use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, take_box_started};
 pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_FILES, job_box_started, running_since};
 #[cfg(test)]
 pub use crate::ci_spawn::box_started_for_test;
-#[cfg(test)]
-use crate::ci_spawn::test_permit;
 use crate::base::{CiNote, JobResult, JobWarning, MAIN, now};
 use crate::forge::Forge;
 use crate::git;
@@ -574,10 +572,12 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     sc.spawn(move || {
                         let profile = &settings.profiles[&pj.runs_on];
                         // Main's jobs, then a merge queue candidate's, then a branch's get a slot and
-                        // room first, each oldest first (mf-126, mf-h19): set before the permit.
+                        // room first, each oldest first (mf-126, mf-h19, mf-8o9.1): its place in the line.
                         ci_spawn::set_job_class(if job.git_ref == MAIN { 0 } else if job.pushed_by == "mf-queue" { 1 } else { ci_spawn::CLASS_BRANCH });
-                        // A runner's job (mf-chb.9) runs elsewhere: it takes none of this server's slots.
-                        let _permit = profile.runner.is_none().then(crate::ci_spawn::take_permit);
+                        ci_spawn::set_job_age(spool.map_or(u64::MAX, |s| s.max(0) as u64));
+                        // A runner's job (mf-chb.9) runs elsewhere, and a spawn box waits in the line
+                        // for its turn instead: only a sandbox mf starts the processes of takes a slot.
+                        let _slot = (profile.runner.is_none() && !matches!(settings.sandbox, Sandbox::Spawn(_))).then(crate::ci_spawn::take_slot).flatten();
                         ci_spawn::set_run_stop(Some(Arc::clone(stop)));
                         let timeout = match &adopted {
                             Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),
@@ -2587,14 +2587,15 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
         Claim::Wait(shared) => {
             #[cfg(test)]
             shared.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // Without its job permit (mf-d9x): the job running the fetch box may need one back.
-            let end = without_permit(|| {
+            // It holds no slot or place in line while it waits (mf-d9x, mf-8o9.1): the job running
+            // the fetch box asks for its box on its own turn.
+            let end = {
                 let mut e = shared.end.lock().unwrap();
                 while e.is_none() {
                     e = shared.done.wait(e).unwrap();
                 }
                 e.clone().unwrap()
-            });
+            };
             match &end.kept {
                 Some(tar) => {
                     // Under the fetch lock, as the prune takes it: the archive it was told of is
@@ -3855,7 +3856,6 @@ right: 2</failure></testcase>
         // mf-vgm: a deploy restarts mf; wicket still runs the job's box, and the new mf serves its
         // feed slot again instead of queuing the run. The box posts its output and exit after the
         // restart, and the job passes on them.
-        drop(test_permit());
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         feed.offer_to_children("http://test/mcp").ok();
@@ -3905,7 +3905,6 @@ right: 2</failure></testcase>
     fn a_box_that_ended_before_the_restart_is_queued_again() {
         // mf-vgm: wicket says the box ended while mf was down and it never posted a status. The
         // restarted mf requeues the run as it did before adoption existed.
-        drop(test_permit());
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         feed.offer_to_children("http://test/mcp").ok();
@@ -4024,7 +4023,6 @@ right: 2</failure></testcase>
         // mf-6ti: a run with one job box still running and another waiting for room is resumed:
         // the running box is adopted, the waiting job is started as a new box, and a box that
         // cannot be adopted (here a fetch box) is stopped with wicket.
-        drop(test_permit());
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         feed.offer_to_children("http://test/mcp").ok();
@@ -4110,7 +4108,6 @@ right: 2</failure></testcase>
         // mf-6ti review: a box that is not adopted must really stop. The feed answers its own
         // `alive` polling with 410 (the mf-b5a watchdog path), so the running job ends; no wicket
         // tool called "stop" is used.
-        drop(test_permit());
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         feed.offer_to_children("http://test/mcp").ok();
@@ -4253,7 +4250,6 @@ right: 2</failure></testcase>
         // mf-cgr: mf's own setup failing twice is still mf's, never the job's. The summary says so
         // and the job's result says `mf_setup`, which the merge queue reads to test a candidate
         // again rather than drop it (2026-12-11: one packing failure dropped 69 wicket candidates).
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         // The process has one job feed, on one port; it's this test's [ci.spawn] feed_port.
         let feed = ci_spawn::Feed::shared(0).unwrap();
@@ -4289,7 +4285,6 @@ right: 2</failure></testcase>
     fn a_job_with_three_recorded_means_spawns_reserving_them_and_a_new_one_its_limit() {
         // mf-a0a review: the wiring, at execute's level: the reserve is looked up per (repo, job)
         // and goes into the spawn's zone.limits; a job with no history spawns without one.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [
@@ -4335,7 +4330,6 @@ right: 2</failure></testcase>
     #[test]
     fn a_warm_target_profile_spawns_with_zone_warm_and_cargo_target_dir_and_another_does_not() {
         // mf-9yp review: at execute's level. A branch's run reads the base and publishes nothing.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
@@ -4648,47 +4642,6 @@ right: 2</failure></testcase>
         assert!(first.is_file(), "the job's own link to the archive stays");
         let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&first).output().unwrap().stdout).unwrap();
         assert!(listed.contains(".npm-cache/_cacache/lit"), "{listed}");
-    }
-
-    /// mf-d9x: a job waiting on another job's work (a shared fetch box) gives its permit back
-    /// meanwhile, so the job it waits for can take one. Held, the last permit stayed with the
-    /// waiter and the other job never went on: with all 8 held that way, CI stopped for hours.
-    #[test]
-    fn a_job_waiting_on_another_gives_its_permit_back() {
-        use std::sync::mpsc;
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let (waiting_tx, waiting_rx) = mpsc::channel();
-        let g = gate.clone();
-        let waiter = std::thread::spawn(move || {
-            let _permit = test_permit();
-            without_permit(|| {
-                waiting_tx.send(()).unwrap();
-                let (m, c) = &*g;
-                let mut done = m.lock().unwrap();
-                while !*done {
-                    done = c.wait(done).unwrap();
-                }
-            });
-        });
-        waiting_rx.recv_timeout(Duration::from_secs(10)).expect("the waiter took a permit and began waiting");
-        // The job it waits for needs a permit (the test pool's only one) to go on and finish.
-        let (ran_tx, ran_rx) = mpsc::channel();
-        let g = gate.clone();
-        std::thread::spawn(move || {
-            let _permit = test_permit();
-            ran_tx.send(()).unwrap();
-            let (m, c) = &*g;
-            *m.lock().unwrap() = true;
-            c.notify_all();
-        });
-        let ran = ran_rx.recv_timeout(Duration::from_secs(10));
-        if ran.is_err() {
-            let (m, c) = &*gate;
-            *m.lock().unwrap() = true;
-            c.notify_all();
-        }
-        ran.expect("deadlock: the waiter kept the only permit, so the job it waits for never ran");
-        waiter.join().unwrap();
     }
 
     #[test]
@@ -5041,7 +4994,6 @@ right: 2</failure></testcase>
         // neither (the row no longer waiting, no flight yet) and gave the run before's "fail" as the
         // commit's result: `mf ci wait` on the rerun returned at once, in a loaded CI box. A read in
         // that moment must say queued.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: exit 1\n";
@@ -5086,7 +5038,6 @@ right: 2</failure></testcase>
         // keeps working after it writes the verdict. That window held a rerun of the same commit
         // behind the first run's row under load, until `mf ci wait` timed out. The row must go as
         // the verdict is written, while a run still going keeps its row claimed (the spool's test).
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: exit 1\n";
@@ -5137,7 +5088,6 @@ right: 2</failure></testcase>
         // mf-og6: the job's box start (not a fetch box's) divides its time; the run's starts with
         // its first job box. The two each add up to the duration kept for older readers.
         // A job permit, as the worker's threads have: run_commit's job threads take one.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let d = tempfile::tempdir().unwrap();
@@ -5209,7 +5159,6 @@ right: 2</failure></testcase>
     fn a_job_passing_only_after_a_retry_is_pass_with_warnings_and_counts_over_time() {
         // mf-wqy.1: a nextest flaky test keeps the job/run pass so gates and queues go on, says
         // "pass with warnings" on the job and run, and is counted per test across runs.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         ci_config(&f, None);
         let workflow = |tag: &str| {
@@ -5240,7 +5189,6 @@ right: 2</failure></testcase>
         // mf-wqy.2: a JUnit failure on main is quarantined automatically; the main run and a
         // batch failing that same test are pass with warnings, a new failing test still fails a
         // batch, and a pass on main lifts the quarantine.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         ci_config(&f, None);
         let failing = |tag: &str, test: &str, file: &str| {
@@ -5287,7 +5235,6 @@ right: 2</failure></testcase>
     #[test]
     fn six_failing_tests_on_main_are_a_broken_main_and_quarantine_nothing() {
         // mf-wqy.2 review: mass failures on main are not quarantined one by one; main stays red.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         ci_config(&f, None);
         let cases: String = (0..6)
@@ -5311,7 +5258,6 @@ right: 2</failure></testcase>
     fn a_truncated_junit_report_does_not_convert_a_quarantined_failure_to_pass() {
         // mf-wqy.2 review: fail-fast can stop a suite after the first failure; one quarantined
         // failure in a tenth of the usual tests must stay failed, saying why in its summary.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         ci_config(&f, None);
         let clean = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"/></testsuite>' > \"$MF_OUT/junit.xml\"\n";
@@ -5334,7 +5280,6 @@ right: 2</failure></testcase>
     #[test]
     fn same_test_name_in_another_junit_classname_is_not_quarantined() {
         // mf-wqy.2 review: quarantine is keyed by (classname, name), not name alone.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         ci_config(&f, None);
         let c = crate::store::open(&f.forge.root.dir).unwrap();
@@ -5389,7 +5334,6 @@ right: 2</failure></testcase>
 
     #[test]
     fn ci_with_lfs_true_gets_the_objects_and_without_it_gets_the_pointers() {
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         ci_config(&f, Some(&s3));
@@ -5409,7 +5353,6 @@ right: 2</failure></testcase>
 
     #[test]
     fn a_job_with_lfs_true_whose_object_is_missing_fails_before_it_runs_naming_the_file() {
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         ci_config(&f, Some(&s3));
@@ -5425,7 +5368,6 @@ right: 2</failure></testcase>
 
     #[test]
     fn a_job_with_lfs_true_on_a_server_without_lfs_says_lfs_is_not_enabled() {
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         ci_config(&f, None);
         let workflow = "jobs:\n  test:\n    lfs: true\n    steps:\n      - run: 'true'\n";
@@ -5505,7 +5447,6 @@ right: 2</failure></testcase>
     fn a_failing_branch_run_tells_its_owner_once_with_the_failing_job() {
         // mf-wbi.3: when a run on the branch's current head concludes, its owner hears through
         // wicket with the failing job, the failure's first lines and the log command.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let (url, got) = crate::testfx::fake_gateway();
         std::fs::write(
@@ -5539,7 +5480,6 @@ right: 2</failure></testcase>
         // mf-wbi.3: in a repo with reviewers, a passing head with no verdict records itself as
         // requested and tells the reviewers, with the commit message as notes; a draft head
         // tells nobody.
-        drop(crate::ci_spawn::test_permit());
         let f = crate::testfx::fx();
         let (url, got) = crate::testfx::fake_gateway();
         std::fs::write(

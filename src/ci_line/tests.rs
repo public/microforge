@@ -1,0 +1,313 @@
+use super::*;
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+
+fn item(id: u64, class: u8, age: u64, since: Instant) -> Item {
+    Item { id, class, age, since, size: String::new(), blocked_since: None, last: None }
+}
+
+fn no_room() -> Answer {
+    Answer::Refused(Refusal::NoRoom, "no room on this node".into())
+}
+
+/// The ids in the order a walk offers them, every one refused for room.
+fn offered(o: &mut Order, now: Instant) -> Vec<u64> {
+    let mut seen = vec![];
+    o.walk(now, &mut |i| {
+        seen.push(i.id);
+        no_room()
+    });
+    seen
+}
+
+#[test]
+fn jobs_are_offered_main_then_queue_then_branch_each_oldest_commit_first() {
+    let t = Instant::now();
+    let o = Order { items: vec![item(1, 2, 5, t), item(2, 2, 3, t), item(3, 1, 9, t), item(4, 0, 8, t), item(5, 1, 2, t)] };
+    // Branches never block, so all are offered.
+    let ids = o.sorted(t).iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(ids, [4, 5, 3, 2, 1], "main, queue by commit age, branch by commit age");
+}
+
+#[test]
+fn a_branch_job_that_has_waited_ten_minutes_ranks_as_a_queue_job() {
+    let t = Instant::now();
+    let old = t.checked_sub(AGE_AFTER + Duration::from_millis(10)).unwrap();
+    let o = Order { items: vec![item(1, 1, 5, t), item(2, 2, 7, old), item(3, 0, 9, t)] };
+    let ids = o.sorted(t).iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(ids, [3, 1, 2], "the aged branch job joins the queue class, behind the older queue commit");
+    let o = Order { items: vec![item(1, 1, 8, t), item(2, 2, 7, old)] };
+    assert_eq!(o.sorted(t).iter().map(|i| i.id).collect::<Vec<_>>(), [2, 1], "and ahead of a younger queue commit");
+}
+
+#[test]
+fn a_walk_starts_jobs_in_order_and_stops_on_the_cap_or_a_transient_refusal() {
+    let t = Instant::now();
+    let mk = || Order { items: (1..=4).map(|i| item(i, 2, i, t)).collect() };
+    let (mut started, mut o) = (vec![], mk());
+    let n = o.walk(t, &mut |i| if i.id <= 2 { started.push(i.id); Answer::Started } else { Answer::Refused(Refusal::Cap, "may start at most 8 boxes".into()) });
+    assert_eq!((n, started, o.items.len()), (2, vec![1, 2], 2), "the cap stops the walk, and the rest wait");
+    let mut o = mk();
+    let mut asked = 0;
+    o.walk(t, &mut |_| {
+        asked += 1;
+        Answer::Refused(Refusal::Transient, "the ledger is busy; try again".into())
+    });
+    assert_eq!((asked, o.items.len()), (1, 4), "a transient refusal stops the walk and costs nobody their place");
+}
+
+#[test]
+fn a_branch_job_that_does_not_fit_is_overtaken_by_the_ones_behind_it() {
+    let t = Instant::now();
+    let mut o = Order { items: vec![item(1, 2, 1, t), item(2, 2, 2, t), item(3, 2, 3, t)] };
+    let mut started = vec![];
+    o.walk(t, &mut |i| if i.id == 1 { no_room() } else { started.push(i.id); Answer::Started });
+    assert_eq!(started, [2, 3], "BestEffortFIFO: the big branch job waits, the small ones go");
+    assert_eq!(o.items.len(), 1);
+    assert!(o.items[0].blocked_since.is_none(), "a branch job blocks nobody");
+}
+
+#[test]
+fn a_main_job_that_does_not_fit_holds_the_jobs_behind_it_for_ten_minutes_and_is_still_asked_first() {
+    // 2026-12-13: wicket's 7 GB test box with n2 down held every branch job for as long as it waited.
+    let t = Instant::now();
+    let mut o = Order { items: vec![item(1, 0, 1, t), item(2, 2, 99, t), item(3, 1, 3, t)] };
+    assert_eq!(offered(&mut o, t), [1], "main's job, refused: nothing behind it is offered");
+    let later = t + BLOCK_MAX - Duration::from_millis(100);
+    assert_eq!(offered(&mut o, later), [1], "still within its block");
+    let after = t + BLOCK_MAX + Duration::from_millis(100);
+    let mut seen = vec![];
+    o.walk(after, &mut |i| {
+        seen.push(i.id);
+        if i.id == 1 { no_room() } else { Answer::Started }
+    });
+    assert_eq!(seen, [1, 3, 2], "past the block the others are offered, but main's job is asked first every time");
+    assert_eq!(o.items.iter().map(|i| i.id).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn a_queue_job_and_an_older_branch_job_of_one_size_do_not_wait_for_each_other() {
+    // 2026-12-12: each waited for the other for 50 minutes and no box started. Here the queue job
+    // is first whatever the branch job's age, and once room frees it starts and the branch job after it.
+    let t = Instant::now();
+    let mut o = Order { items: vec![item(1, 2, 1, t), item(2, 1, 9, t)] };
+    assert_eq!(offered(&mut o, t), [2], "the queue job is asked, and blocks the older branch job");
+    let mut order = vec![];
+    o.walk(t, &mut |i| {
+        order.push(i.id);
+        Answer::Started
+    });
+    assert_eq!(order, [2, 1]);
+    assert!(o.items.is_empty());
+}
+
+#[test]
+fn a_refused_transient_wake_hold_keeps_its_place_and_is_offered_again() {
+    // Run 4650 (2026-12-16) errored on "the room ... is held for waiting wake ... ask again once they
+    // have started": here that is a refusal that costs nothing, and the next walk offers it again.
+    let t = Instant::now();
+    let mut o = Order { items: vec![item(1, 0, 1, t)] };
+    o.walk(t, &mut |_| Answer::Refused(Refusal::Transient, "the room that would take this box is held for 2 waiting wake(s): ask again once they have started".into()));
+    assert_eq!(o.items.len(), 1);
+    assert!(o.items[0].last.as_deref().unwrap().contains("waiting wake"), "the refusal's own text is kept for the list");
+    assert!(o.items[0].blocked_since.is_none(), "a transient refusal starts no block");
+    assert_eq!(o.walk(t, &mut |_| Answer::Started), 1);
+}
+
+#[test]
+fn the_order_depends_on_the_jobs_only_not_on_when_they_joined() {
+    // A restart rebuilds the list from the spool and the notes: the same jobs give the same order.
+    let t = Instant::now();
+    let mut rng = StdRng::seed_from_u64(7);
+    let items: Vec<Item> = (0..40).map(|i| item(i, rng.gen_range(0..3), rng.gen_range(0..10), t.checked_sub(Duration::from_millis(rng.gen_range(0..600))).unwrap())).collect();
+    let want = Order { items: items.clone() }.sorted(t).iter().map(|i| (i.rank_class(t), i.age, i.id)).collect::<Vec<_>>();
+    for _ in 0..20 {
+        let mut shuffled = items.clone();
+        shuffled.shuffle(&mut rng);
+        let got = Order { items: shuffled }.sorted(t).iter().map(|i| (i.rank_class(t), i.age, i.id)).collect::<Vec<_>>();
+        assert_eq!(got, want);
+    }
+}
+
+/// A fake wicket: nodes with room, a cap on boxes, and what each running box holds.
+struct Wicket {
+    free: Vec<(u32, u32)>,
+    cap: usize,
+    running: Vec<(u64, usize, (u32, u32))>,
+}
+
+impl Wicket {
+    fn fits(&self, need: (u32, u32)) -> Option<usize> {
+        self.free.iter().position(|f| f.0 >= need.0 && f.1 >= need.1)
+    }
+    fn offer(&mut self, id: u64, need: (u32, u32)) -> Answer {
+        if self.running.len() >= self.cap {
+            return Answer::Refused(Refusal::Cap, "may start at most N boxes".into());
+        }
+        match self.fits(need) {
+            Some(n) => {
+                self.free[n] = (self.free[n].0 - need.0, self.free[n].1 - need.1);
+                self.running.push((id, n, need));
+                Answer::Started
+            }
+            None => no_room(),
+        }
+    }
+    fn end(&mut self, k: usize) {
+        let (_, n, need) = self.running.remove(k);
+        self.free[n] = (self.free[n].0 + need.0, self.free[n].1 + need.1);
+    }
+}
+
+#[test]
+fn a_property_test_over_a_fake_wicket_nothing_idles_nothing_is_overtaken_and_everything_starts() {
+    for seed in 0..60u64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let sizes = [(1, 1), (2, 2), (4, 4), (7, 6)];
+        let nodes: Vec<(u32, u32)> = (0..rng.gen_range(1..4)).map(|_| (rng.gen_range(8..16), rng.gen_range(6..12))).collect();
+        let mut w = Wicket { free: nodes, cap: rng.gen_range(2..9), running: vec![] };
+        let mut need = std::collections::HashMap::new();
+        let mut o = Order::default();
+        let t0 = Instant::now();
+        let mut next = 0u64;
+        // One step is a second of the walk's clock; a quarter of an hour of arrivals and ends,
+        // then no more arrivals until all is drained.
+        let (busy, total) = (900u64, 5000u64);
+        for step in 0..total {
+            let now = t0 + Duration::from_secs(step);
+            if step < busy && rng.gen_bool(0.5) {
+                next += 1;
+                let class = [0u8, 1, 2, 2, 2][rng.gen_range(0..5)];
+                need.insert(next, sizes[rng.gen_range(0..sizes.len())]);
+                o.items.push(item(next, class, rng.gen_range(0..50), now));
+            }
+            while !w.running.is_empty() && rng.gen_bool(if step < busy { 0.25 } else { 0.6 }) {
+                let k = rng.gen_range(0..w.running.len());
+                w.end(k);
+            }
+            let sorted_before = o.sorted(now);
+            let mut started = vec![];
+            o.walk(now, &mut |i| {
+                let a = w.offer(i.id, need[&i.id]);
+                if a == Answer::Started {
+                    started.push(i.id);
+                }
+                a
+            });
+            let key = |i: &Item| (i.rank_class(now), i.age, i.id);
+            // A job of main's or a queue's, refused for room within its block, is never overtaken.
+            for s in &started {
+                let sk = key(sorted_before.iter().find(|i| i.id == *s).unwrap());
+                for y in &o.items {
+                    let blocked = y.blocked_since.is_some_and(|b| now.saturating_duration_since(b) < BLOCK_MAX);
+                    assert!(!(key(y) < sk && y.rank_class(now) <= 1 && blocked), "seed {seed} step {step}: job {} overtook blocked job {}", s, y.id);
+                }
+            }
+            // Nothing idles: a waiting job that fits and isn't held behind a blocked earlier job is a bug.
+            if w.running.len() < w.cap {
+                let sorted = o.sorted(now);
+                for (k, x) in sorted.iter().enumerate() {
+                    let held = sorted[..k].iter().any(|y| y.rank_class(now) <= 1 && y.blocked_since.is_some_and(|b| now.saturating_duration_since(b) < BLOCK_MAX));
+                    assert!(held || w.fits(need[&x.id]).is_none(), "seed {seed} step {step}: job {} fits and waits with the cap not reached", x.id);
+                }
+            }
+            if step >= busy && o.items.is_empty() && w.running.is_empty() {
+                break;
+            }
+        }
+        assert!(o.items.is_empty(), "seed {seed}: every job that fits some node starts: {} left", o.items.len());
+    }
+}
+
+/// The line with threads: a job that waits on a shared fetch holds no place, so the fetch box's own
+/// job gets its turn (2026-12-11: every slot held by a job waiting on a fetch box that waited for one).
+#[test]
+fn jobs_waiting_on_a_shared_fetch_do_not_keep_the_fetch_box_out_of_the_line() {
+    let line = Line::new();
+    let fetched = Arc::new((Mutex::new(false), Condvar::new()));
+    let (cap, started) = (2usize, Arc::new(Mutex::new(vec![])));
+    // Three jobs wait for the fetch (more than the cap): they are not on the line.
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let f = fetched.clone();
+            std::thread::spawn(move || {
+                let (m, c) = &*f;
+                let mut done = m.lock().unwrap();
+                while !*done {
+                    done = c.wait(done).unwrap();
+                }
+            })
+        })
+        .collect();
+    // The job that runs the fetch box takes its turn and starts it, with the cap not reached.
+    let id = line.join(2, 1, "4g/4".into(), Instant::now(), None);
+    let l = line.clone();
+    let s = started.clone();
+    let fetcher = std::thread::spawn(move || {
+        while !l.wait_turn(id, Duration::from_millis(50)) {}
+        s.lock().unwrap().push("fetch box");
+        l.answer(id, Answer::Started);
+    });
+    fetcher.join().unwrap();
+    assert_eq!(*started.lock().unwrap(), ["fetch box"], "the fetch box started while {cap} would-be slots were waited on");
+    *fetched.0.lock().unwrap() = true;
+    fetched.1.notify_all();
+    for w in waiters {
+        w.join().unwrap();
+    }
+}
+
+#[test]
+fn the_line_hands_each_job_its_turn_in_order_and_a_started_box_leaves_it() {
+    let line = Line::new();
+    let order = Arc::new(Mutex::new(vec![]));
+    let t = Instant::now();
+    // Joined branch, queue, main: they are offered main, queue, branch.
+    let ids: Vec<(u64, &str)> = [("branch", 2u8), ("queue", 1), ("main", 0)].iter().map(|(n, c)| (line.join(*c, 1, "1g/1".into(), t, None), *n)).collect();
+    let hs: Vec<_> = ids
+        .into_iter()
+        .map(|(id, name)| {
+            let (l, o) = (line.clone(), order.clone());
+            std::thread::spawn(move || {
+                while !l.wait_turn(id, Duration::from_millis(50)) {}
+                o.lock().unwrap().push(name);
+                l.answer(id, Answer::Started);
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert_eq!(*order.lock().unwrap(), ["main", "queue", "branch"]);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !line.snapshot().is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(line.snapshot().is_empty(), "started boxes left the line");
+}
+
+#[test]
+fn the_list_shows_each_jobs_class_wait_size_and_last_refusal_in_order() {
+    let line = Line::new();
+    let a = line.join(2, 1, "2g/2".into(), Instant::now(), None);
+    let b = line.join(0, 2, "7g/6".into(), Instant::now(), None);
+    let l = line.clone();
+    // The main job is asked first and refused: the loop keeps its text.
+    let h = std::thread::spawn(move || {
+        assert!(l.wait_turn(b, Duration::from_secs(5)));
+        l.answer(b, Answer::Refused(Refusal::NoRoom, "no node of this tenant may take this box now".into()));
+    });
+    h.join().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    let shown = loop {
+        let s = line.snapshot();
+        if s[0]["refused"].is_string() || Instant::now() > until {
+            break s;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!((shown[0]["class"].as_str(), shown[0]["size"].as_str()), (Some("main"), Some("7g/6")), "{shown:?}");
+    assert_eq!(shown[0]["refused"].as_str(), Some("no node of this tenant may take this box now"));
+    assert_eq!(shown[1]["class"].as_str(), Some("branch"));
+    line.leave(a);
+    line.leave(b);
+}

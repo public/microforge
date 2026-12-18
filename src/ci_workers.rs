@@ -25,7 +25,7 @@ use std::time::Duration;
 /// jobs share the same `jobs` permits), each taking the next commit from the
 /// spool.
 pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
-    crate::ci_spawn::set_permits(jobs);
+    crate::ci_spawn::set_slots(jobs);
     // Off the server's own thread, so it listens at once; the workers start
     // only once the sweep is done, so none of them takes a job first.
     let since = chrono::Utc::now();
