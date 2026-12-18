@@ -72,7 +72,10 @@
    the newest commands/flags and they fail as unrecognized), takes work with
    `bd ready --assignee <its name> --claim`, branches `agent/<id>-<slug>` from `main`, tests, and
    pushes a head whose commit message is the review notes (what changed and why, what was tested
-   and not run, evidence it fails without the fix), then hibernates. It never ends its session
+   and not run, evidence it fails without the fix), then hibernates. `mf watch` streams branch
+   events while the agent is awake, a low-latency addition; a hibernated box has no running
+   watcher and a fresh start only hears what happens next, so it doesn't replace the per-wake
+   sweep. It never ends its session
    while it holds an open bead, because an ended session can't be woken; hibernate is how it
    waits, and `finish` is only for a lane with no open bead and no more work. With no assigned
    bead ready it says `lane empty` to its starter and hibernates.
@@ -91,7 +94,9 @@
    the head commit's message as notes (mf-wbi.3). On every wake the reviewer runs
    `mf queue --needs-review` once mf-dlf.3 is deployed (before it lands, the same rows are
    filtered from `mf queue --json`), the sweep of green heads with no verdict and unanswered
-   requests, oldest first, drafts and merged branches left out, and reviews each. When the
+   requests, oldest first, drafts and merged branches left out, and reviews each. `mf watch --all`
+   is a low-latency addition while awake, not a replacement: a hibernated box has no running
+   watcher and a fresh start begins at the newest event. When the
    server has mf-wbi.4, an approval queues a green branch when its CI is green; without it the
    reviewer queues with `mf merge --queue --when-green <branch>`. Changes wake the developer.
    `mf review draft <branch>` marks work in progress so a green head asks nobody until requested

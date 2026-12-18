@@ -1,6 +1,6 @@
 ---
 name: microforge
-description: Work on a microforge (mf) repository as a standing developer or reviewer agent. Use when a repo's origin is an mf forge (URL path /git/<repo>.git), the task mentions mf or microforge, or you pick up assigned Beads work on mf. Covers mf update, bd ready --assignee <you> --claim, branching, testing, pushing with the commit message as review notes, hibernating and handling the notices that wake you, lane empty, the reviewer sweep with mf queue --needs-review, and review commands.
+description: Work on a microforge (mf) repository as a standing developer or reviewer agent. Use when a repo's origin is an mf forge (URL path /git/<repo>.git), the task mentions mf or microforge, or you pick up assigned Beads work on mf. Covers mf update, bd ready --assignee <you> --claim, branching, testing, pushing with the commit message as review notes, hibernating and handling the notices that wake you, watching branch events with mf watch, lane empty, the reviewer sweep with mf queue --needs-review, and review commands.
 ---
 
 # The microforge work loop
@@ -31,6 +31,14 @@ tells its owner to take the next one.
   no more work assigned.
 - **Hibernate after a push; do not poll.** `mf ci wait` and `mf wait` are for people and
   scripts, not the developer loop. mf sends you a wicket message when something needs you.
+- **Watch live events while awake; keep the per-wake sweep.** `mf watch` (`--branch <branch>`
+  for one branch, plain for your own branches, `--all` for a reviewer) is one Server-Sent
+  Events connection of branch events while you are awake: a low-latency addition for a long
+  session waiting on your own branch, and for scripts. It reconnects from its last event id
+  after a drop, but a hibernated box has no running process and a fresh start begins at the
+  newest event, so it does not replace the sweep: on every wake, run `mf queue` (developers),
+  and reviewers run `mf queue --needs-review` as below, so nothing missed while asleep is
+  stranded.
 - **Name branches `agent/<issue>-<slug>`**, e.g. `agent/mf-8xx.1-review-verdicts`. The
   issue id links branch, CI, review, Beads and the merge's bead close.
 - **Every token may do everything** (push, review, merge, tag, publish, create repos).
@@ -85,9 +93,10 @@ Beads server, so claims and closes are seen by everyone at once: there is nothin
    fix: **the commit message is the review notes**. End the message with `Part of <id>.`.
 4. **Push, then hibernate.** `git push -u origin <branch>`, then hibernate (do not wait on
    CI). CI runs on the head; mf wakes you with one of the notices below and wakes the repo's
-   reviewers when a green head has no verdict. While work is unfinished, `mf review draft
-   <branch>` keeps a green head from asking reviewers; a new push or `mf review request` ends
-   the draft.
+   reviewers when a green head has no verdict. While awake in a long session waiting on the
+   branch, `mf watch --branch <branch>` streams its events live; on every wake, run `mf queue`
+   once as the sweep. While work is unfinished, `mf review draft <branch>` keeps a green head
+   from asking reviewers; a new push or `mf review request` ends the draft.
 
 ### Notices that wake you
 
@@ -120,7 +129,10 @@ first). The list is the reviewer's sweep so a lost or missed message cannot stra
 green heads with no verdict and review requests that no verdict has answered. Drafts and
 merged branches are left out; `--json` gives the same rows, and `--all` checks every repo.
 That flag is mf-dlf.3; on a server that doesn't have it yet, use `mf queue --json` (or
-`--all`) and pick the same rows yourself.
+`--all`) and pick the same rows yourself. `mf watch --all` is a low-latency addition while
+you are awake and waiting (it streams review requests, verdicts, thread changes and queue
+events); it does not replace this sweep, because a hibernated box has no running watcher and
+a fresh start begins at the newest event.
 For each branch:
 
 - Read `mf review show <branch>` and `mf review threads <branch> --open`; fetch the branch
@@ -189,6 +201,10 @@ failure says what failed rather than `exit 1`.
   review request and verdict, queue entry and drop, the merge, a broken main and its fix,
   later reverts; still works after the branch is deleted, and with `--since` and no branch
   lists every bead branch merged since then.
+- `mf watch [--branch <branch> | --all]`: one line per branch event over one SSE connection
+  (CI ended, review, queued/queue place, dropped, merged, needs rebase), resuming from the last
+  event id after a drop; a low-latency addition while awake, not a replacement for the
+  per-wake sweep; `--json` for the full event objects.
 - `mf queue`: the merge queue, your own branches, and other authors' branches with an open
   review request, with who each waits on, `last_verdict`, `since`, `note`, `stacked_on` and
   `threads_open`; `mf queue --needs-review` is the reviewer's sweep above; `mf queue

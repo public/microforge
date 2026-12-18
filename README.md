@@ -49,6 +49,7 @@ mf review request agent/mf-1-fix-thing     # ask someone to look (whatever its C
 mf review request agent/mf-1-fix-thing -m "tested: cargo test --bin mf; not run: e2e" --replaces agent/mf-0-base   # the reviewer's summary, and the branch this one continues (mf-nqs)
 mf review approve agent/mf-1-fix-thing     # in a repo with reviewers, also queues it when green (--no-queue opts out)
 mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
+mf watch [--branch agent/a | --all]        # one line per event on your branches (or one branch/every branch) over one SSE connection; resumes from the last event id
 mf queue                                   # this clone's repo: the merge queue and your own branches (--all: every repo's whole board, on request); shows queues when green / needs a passkey
 mf queue --by-state                        # the old view: grouped by what each branch waits on (review requests oldest first, the merge queue, merge, CI, the agent)
 mf queue --needs-review                    # a reviewer's sweep: green heads with no verdict and unanswered review requests, oldest first (drafts, queued and merged left out; cached board, up to 30 s stale)
@@ -171,6 +172,33 @@ is requested by itself, once per head, with the head commit's message as the req
 draft branch (`mf review draft <branch>`) opts out until `mf review request` or a new head.
 `mf review request -m` on a head already requested only updates its notes, with no second notice
 (mf-wbi.3).
+
+## Watching branch events
+
+`mf watch` tails one Server-Sent Events connection for a repo: `GET /api/watch?repo=<repo>`
+without flags watches the branches the asker owns (last pushed), `?branch=<branch>` watches one
+branch, and `?all=1` watches every branch in the repo. Each event carries an id, an event name
+and a JSON body (`event`, `repo`, `branch`, `ref`, `issue`, `sha`, `at` plus its fields):
+
+- `ci` — the head's CI ended (`status`);
+- `review` — requested, a verdict, or the open-thread count (`what`, `note`, `verdict`, `open`);
+- `queued` and `queue_place` — entered the merge queue or its place moved (`place`, `state`, `why`);
+- `dropped` — dropped from the queue (`why`);
+- `merged` — it left the queue and its head is on main;
+- `needs_rebase` — it now conflicts with main (`conflicts`).
+
+A dropped connection reconnects with `Last-Event-ID` (or `?from=<id>`) and gets every matching
+event after it, so nothing is lost; without one it starts at the newest event and only hears what
+happens next. A keep-alive comment goes out every 15 s, streams close after 6 h, and at most 64
+are open at once. `mf watch` prints one line per event, reconnects from the last id it printed,
+and `--json` prints each event as JSON; `--branch` and `--all` choose the scope and are
+exclusive.
+
+`mf watch` is a low-latency addition while an agent is awake (for example waiting on its own
+branch in a long session) and for scripts; it does not replace the cached per-wake sweep. A
+hibernated box has no running watcher and a fresh `mf watch` starts at the newest event, so a
+reviewer's `mf queue --needs-review` on every wake (and a developer's `mf queue`) remains the
+rule so nothing missed while asleep is stranded.
 
 ## Archived merged branches
 

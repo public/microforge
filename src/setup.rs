@@ -486,6 +486,7 @@ mod tests {
             "merged",
             "lane empty",
             "never end your session while you hold an open bead",
+            "mf watch",
         ] {
             assert!(skill_lc.contains(&needle.to_lowercase()), "the microforge skill is missing {needle:?}");
         }
@@ -502,6 +503,7 @@ mod tests {
             "merged",
             "lane empty",
             "never ends its session while it holds an open bead",
+            "mf watch",
         ] {
             assert!(design_lc.contains(&needle.to_lowercase()), "DESIGN.md is missing {needle:?}");
         }
@@ -509,6 +511,11 @@ mod tests {
         // wait on CI or close their own bead by hand.
         for old in ["bd close <id>", "`mf ci wait <branch>`", "`mf wait <branch>` for the verdict"] {
             assert!(!SKILL.contains(old), "the skill still names the old workflow {old:?}");
+        }
+        // The per-wake sweep is the safety net for events missed while the box sleeps; mf watch
+        // is a low-latency addition while awake, never its replacement (mf-83s review).
+        for sweep in ["on every wake, run `mf queue`", "on every wake, run `mf queue --needs-review`"] {
+            assert!(skill_lc.contains(sweep), "the skill dropped the per-wake sweep {sweep:?}");
         }
     }
 
