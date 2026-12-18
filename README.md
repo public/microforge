@@ -662,7 +662,8 @@ incrementally rather than in every tarball. LFS objects are not in a tarball eit
 store is canonical and its cache refills on demand (Git LFS below). `deploy/mf-backup.timer` runs it
 nightly; `deploy/restore.sh <tarball> <new-root> [<packages-dir>]` rebuilds a
 data root you can point `mf serve` at. The tarball is zstd where it's installed, else gzip;
-restore.sh takes either. It is made in one pass over what it holds: the CI logs and the small files
+restore.sh takes either, and unpacks zstd with mf itself (`mf backup unpack`) so no zstd(1) is
+needed. It is made in one pass over what it holds: the CI logs and the small files
 are read where they are (tar follows links to them), so nothing is copied beside it but each repo's
 bundle and mf.db's consistent copy, which go when it does (mf-2xh: the logs were copied too, 426 MB
 a day). Without mf's env it makes full bundles; mf serve makes a weekly full backup and daily
@@ -682,7 +683,18 @@ and the file holding the secret; signed with SigV4), and keeps the newest `keep`
 daily on the previous successful backup; each manifest names its `base` (none for a full).
 Retention keeps the newest `keep` tarballs plus every ancestor in a kept backup's chain, so it
 never drops the full a kept daily needs; if a kept backup's manifest cannot be read or verified,
-pruning deletes nothing and fails loudly. Each backup also puts what a restore from scratch needs at the
+pruning deletes nothing and fails loudly. mf also compresses the tarballs it makes with zstd
+in-process (`...tar.zst`, since a box has no zstd(1)) and keeps CI logs out of them: each finished
+log (settled for half an hour) goes up once as a zstd object under `logs/<repo>/<log>.zst`, and
+every manifest lists each current log object's size and sha256. A log deleted locally leaves the
+store only after a seven-day grace, only while other logs remain in that same data root, at most
+10% of the tracked logs in one backup (a larger batch is refused and logged), and only once no
+kept backup manifest still lists it, so older kept backups stay restorable; the first backup
+uploads any existing finished logs (up to 5000 per run, so a large backlog spreads over later
+backups). Unsafe/unreadable logs are skipped with a warning, and an S3 error stops the log pass
+without failing the backup or its manifest (warnings are in the run summary and `mf backup
+status`). `mf backup fetch` brings the zstd log objects and a decompressed copy beside them;
+`restore.sh` copies the plain logs into `<new-root>/logs`. Each backup also puts what a restore from scratch needs at the
 top of the store, beside the tarballs rather than inside them: `RESTORE.md` (deploy/RESTORE.md,
 filled in with the store's endpoint, bucket and prefix: a guide an agent can follow with nothing but
 the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its
@@ -698,19 +710,21 @@ and restore kit, without a manifest, and the run fails loudly (status, notify) r
 losing the data. `mf backup fetch` checks that signature against the pinned key built into mf (or
 a `--key-fingerprint` given on the command line: the full 64-hex sha256 of the key's raw 32 bytes,
 never just the key the bucket's manifest names), then checks the size and sha256 of every file it
-downloads and follows the manifest's `base` chain, downloading the full and each daily it needs;
+downloads and follows the manifest's `base` chain, downloading the full and each daily it needs,
+plus every package file and CI log object (with the decompressed logs for restore);
 `mf backup verify --manifest <file> --dir <dir>` checks the manifest, its chain and files again;
 and `restore.sh` checks the manifest beside the tarball before extracting: its signature, the
-tarball's size and sha256, its chain's manifests and tarballs, and - when given `<packages-dir>` -
-every package file under it, then applies the chain oldest first and sets every ref from each
+tarball's size and sha256, its chain's manifests and tarballs, every present log's signed zstd
+object and decompressed copy, and - when given `<packages-dir>` - every package file under it,
+then applies the chain oldest first and sets every ref from each
 backup's `repos/<repo>.refs` (a single tarball with no manifest is refused unless `--unverified`
 is given, for a local full copy in `MF_BACKUP_DIR` which has no manifest). `RESTORE.md`'s first step likewise verifies the manifest with
 the pinned key and checks `tools/mf` and `restore.sh` before running either, and its commands are
 run as a test against the fake S3 store.
 Once a week `mf serve` runs `mf backup scrub` (also runnable by hand): it picks the newest
 tarball that has a signed manifest, re-checks the manifest's signature, every file it lists
-(its tarball, every package file in the store and the restore kit) and its chain's manifests and
-tarballs, streaming each from S3 into
+(its tarball, every package file in the store, every CI log object and the restore kit) and its
+chain's manifests and tarballs, streaming each from S3 into
 sha256 with nothing written to disk, and rebuilds a random sample of 8 LFS objects from their
 manifests and chunks, checking each chunk and the whole object against its oid. The report's
 `backup_bytes` is the size of every manifest-listed file downloaded (the LFS sample's manifests

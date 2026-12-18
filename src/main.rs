@@ -161,6 +161,9 @@ enum BackupCmd {
         #[arg(long)]
         packages_dir: Option<PathBuf>,
     },
+    /// Unpack a backup tarball (zstd, gzip or plain) into a directory; zstd is decompressed
+    /// in-process, so no zstd(1) is needed (restore.sh uses this).
+    Unpack { file: PathBuf, dir: PathBuf },
     /// List a manifest's backup chain oldest first: the weekly full, then each daily increment to this one (for restore.sh).
     Chain {
         /// The manifest file whose chain to read.
@@ -1159,6 +1162,7 @@ fn run(cli: Cli) -> Result<i32> {
                 println!("{}", backup::verify_files(manifest, &dir, key_fingerprint.as_deref(), backup.as_deref())?);
             }
         }
+        Cmd::Backup { cmd: BackupCmd::Unpack { file, dir } } => println!("{}", backup::unpack(file, dir)?),
         Cmd::Backup { cmd: BackupCmd::Chain { manifest, dir, key_fingerprint } } => {
             for name in backup::chain_names(manifest, dir.as_deref(), key_fingerprint.as_deref())? {
                 println!("{name}");

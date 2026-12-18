@@ -1,10 +1,14 @@
 #!/bin/sh
 # Back up MF_ROOT: one git bundle per repo (every ref: branches, CI and review
 # notes, Beads' refs/dolt, the audit log) and each repo's exact refs listing, plus mf.db (tokens),
-# mf.toml (ci.toml on older roots), the token audit log, the CI logs and each Beads database's
+# mf.toml (ci.toml on older roots), the token audit log, the CI logs (unless MF_BACKUP_LOGS=0:
+# mf serve uploads each log once as its own zstd object) and each Beads database's
 # newest logical dump (beads/<repo>.sql.gz, mf-8i1.1), in one dated tarball.
 # Default is a full bundle; mf serve passes MF_BACKUP_FULL=0 and MF_BACKUP_BASE_DIR (the previous
 # successful backup's refs listings) for a daily incremental bundle relative to that backup.
+# mf serve passes MF_BACKUP_LOGS=0 (it uploads each finished CI log once, zstd-compressed, under
+# logs/ in the store) and MF_BACKUP_FORMAT=tar (it compresses the tarball with zstd in-process,
+# since a wicket box has no zstd).
 # Keeps the newest $MF_BACKUP_KEEP locally and copies each new one off the box with rsync when
 # MF_BACKUP_DEST (user@host:dir) is set.
 #
@@ -163,10 +167,14 @@ for r in "$ROOT"/repos/*.git; do
   [ -z "$refs_out" ] || cp "$refs" "$refs_out/repos/$repo.refs"
 done
 # Read in place, as they are (tar -h follows these): the CI logs, the Beads dumps and the small
-# files nobody writes while a backup runs.
-for f in users.toml mf.toml ci.toml audit.jsonl logs beads; do
+# files nobody writes while a backup runs. mf serve leaves the logs out (MF_BACKUP_LOGS=0): it
+# uploads each finished log once as its own zstd object in the store.
+for f in users.toml mf.toml ci.toml audit.jsonl beads; do
   [ -e "$ROOT/$f" ] && ln -s "$ROOT/$f" "$tmp/$name/$f"
 done
+if [ "${MF_BACKUP_LOGS:-1}" != 0 ] && [ -e "$ROOT/logs" ]; then
+  ln -s "$ROOT/logs" "$tmp/$name/logs"
+fi
 # mf.db carries the LFS records (which repo holds which oid), so a restore can
 # serve an object whose bytes the LFS store still holds (mf-1l2.5).
 # The server's database (tokens, mf-chb.1): a consistent copy, made by mf while it runs. MF is
@@ -176,18 +184,20 @@ if [ -e "$ROOT/mf.db" ]; then
   "${MF:?set MF to the mf binary: mf.db needs mf db snapshot}" db snapshot --root "$ROOT" "$tmp/$name/mf.db"
 fi
 
-# MF_BACKUP_FORMAT gzip or zstd; unset: zstd where it's installed, else gzip (a wicket box's image
-# has no zstd, so a tarball meant for one is gzip). restore.sh takes either.
+# MF_BACKUP_FORMAT tar, gzip or zstd; unset: zstd where it's installed, else gzip (a wicket box's
+# image has no zstd). mf serve asks for tar and compresses the tarball with zstd in-process;
+# restore.sh takes any format (mf unpack decompresses zstd without needing zstd(1)).
 case "${MF_BACKUP_FORMAT:-}" in
+  tar) z= ext=tar ;;
   gzip) z=--gzip ext=tar.gz ;;
   zstd) z=--zstd ext=tar.zst ;;
   "") if command -v zstd >/dev/null 2>&1; then z=--zstd ext=tar.zst; else z=--gzip ext=tar.gz; fi ;;
-  *) echo "backup: MF_BACKUP_FORMAT must be gzip or zstd" >&2; exit 2 ;;
+  *) echo "backup: MF_BACKUP_FORMAT must be tar, gzip or zstd" >&2; exit 2 ;;
 esac
 # -h: the links above are read as what they point at, so the tarball holds the files themselves.
 tar -h $z -cf "$OUT/$name.$ext.part" -C "$tmp" "$name"
 mv "$OUT/$name.$ext.part" "$OUT/$name.$ext"
-ls -1 "$OUT"/mf-backup-*.tar.* | grep -v '\.part$' | sort | head -n -"$KEEP" | xargs -r rm -f
+ls -1 "$OUT"/mf-backup-*.tar* | grep -v '\.part$' | sort | head -n -"$KEEP" | xargs -r rm -f
 echo "$OUT/$name.$ext"
 
 if [ -n "${MF_BACKUP_DEST:-}" ]; then

@@ -15,9 +15,10 @@ this store, and it ends with a forge that serves every repository it held.
 | `restore.sh` | Rebuilds a data root from a backup tarball (below). |
 | `restore-beads.sh` | Loads the Beads database dumps in a restored root (`beads/<repo>.sql.gz`) into a fresh Dolt server and starts `bd serve` for each database. See "Beads databases" below. |
 | `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. |
-| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, the CI logs and each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen). A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
-| `mf-backup-<UTC time>.tar.gz.manifest` (or `.tar.zst.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file in the store, and of `RESTORE.md`, `restore.sh`, `restore-beads.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
+| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen) and - in a manual/host backup - the CI logs. mf serve's own backups are `.tar.zst` (zstd written by mf itself) and keep CI logs out of the tarball; they are separate objects below. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
+| `mf-backup-<UTC time>.tar.zst.manifest` (or `.tar.gz.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file and current CI log object in the store, and of `RESTORE.md`, `restore.sh`, `restore-beads.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
+| `logs/<repo>/<log file>.zst` | Each finished CI log, zstd-compressed by mf and uploaded once (again only if it changed). A log mf deleted locally leaves the store after a seven-day grace, when other logs remain, within a 10% per-backup cap, and once no kept backup manifest still lists it (so older kept backups stay restorable). The newest manifest lists every current log object's size and sha256. |
 
 Not in the backup, and how each comes back:
 
@@ -37,8 +38,9 @@ Not in the backup, and how each comes back:
   the secret `backblaze-microforge` in wicket's vault. **Never print the secret, put it in a command
   line, a commit or a log**: keep it in a file only you can read (`chmod 600`), as below.
 - A Linux x86-64 machine with glibc (Debian 12 or newer), `git` (2.39 or newer), `curl` (7.75 or newer),
-  `openssl` (1.1.1 or newer), standard coreutils (`sha256sum`, `base64`), `tar` with `gzip` or `zstd`, and
-  free disk of about four times the newest tarball's size.
+  `openssl` (1.1.1 or newer), standard coreutils (`sha256sum`, `base64`, `find`), `tar` (gzip or
+  zstd tarballs; restore.sh decompresses zstd itself with mf, so no zstd(1) is needed), and free
+  disk of about four times the newest tarball's size.
 - Put scratch space on a real disk, not a small `/tmp`: `export TMPDIR=$HOME/restore/tmp`.
 
 ## 1. Get mf, restore.sh, restore-beads.sh and the store's key into place
@@ -119,9 +121,10 @@ EOF
 `fetch` downloads the manifest, checks its signature against the pinned key built into mf (or
 `--key-fingerprint <64 hex digits>` names another key; the full sha256 of its raw 32-byte public
 key, e.g. `{{BACKUP_FINGERPRINT}}` for the pinned one), follows its `base` chain and checks each
-manifest, then downloads the newest tarball, every package file and the restore kit it lists, plus
-the chain's older tarballs and manifests, into `~/restore/fetched/`, checking each file's size and
-sha256. It refuses on any mismatch and names what failed. The manifests are left beside their
+manifest, then downloads the newest tarball, every package file, every current CI log object and
+the restore kit it lists, plus the chain's older tarballs and manifests, into `~/restore/fetched/`,
+checking each file's size and sha256 and writing a decompressed copy of each log beside its `.zst`
+object. It refuses on any mismatch and names what failed. The manifests are left beside their
 tarballs for `restore.sh` and `mf backup chain` to apply the chain.
 
 ## 3. Rebuild the data root
@@ -129,11 +132,14 @@ tarballs for `restore.sh` and `mf backup chain` to apply the chain.
 `restore.sh` verifies the manifest beside the tarball before extracting: its signature with the
 pinned key (or `--key-fingerprint <64 hex digits>` for another key), the tarball's size and sha256,
 its chain's manifests and tarballs, and - when `<packages-dir>` is given - the size and sha256 of
-the package files under it, by their paths below `packages/`. It then applies the chain oldest first
-(a weekly full, then each daily incremental), sets every repository's refs from each backup's
-`repos/<repo>.refs` (so a deleted branch and a forced ref move restore; a `refs/mf/queue/*` entry
-whose object is absent is skipped with a warning, any other missing ref fails restore), removes a
-repository that a later layer's listing no longer has, and fsck's each repository.
+the package files under it, by their paths below `packages/`, and any fetched CI log's signed
+zstd object and decompressed copy present beside the tarball. It then applies the chain oldest
+first (a weekly full, then each daily incremental), sets every repository's refs from each
+backup's `repos/<repo>.refs` (so a deleted branch and a forced ref move restore; a `refs/mf/queue/*`
+entry whose object is absent is skipped with a warning, any other missing ref fails restore),
+removes a repository that a later layer's listing no longer has, copies the plain CI logs from
+`~/restore/fetched/logs/` into `<new-root>/logs/` (leaving out the `.zst` objects), and fsck's
+each repository.
 A single tarball with no manifest beside it is refused unless `--unverified` is given, for a local
 full copy in `MF_BACKUP_DIR` which has no manifest. It refuses a directory that isn't empty, and
 installs mf's git hooks in every repository with the `mf` named by `MF_BIN`:

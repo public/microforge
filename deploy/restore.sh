@@ -5,9 +5,12 @@
 # Verifies <backup>.manifest (its signature with the pinned backup key, or the full 64-hex
 # fingerprint given, the size and sha256 of the tarball beside it, its base chain's manifests and
 # tarballs, and - if <packages-dir> is given - every package file under it) before extracting;
-# applies the chain oldest first and sets refs from each layer's repos/<repo>.refs. The newest
-# layer's Beads database dumps (beads/<repo>.sql.gz, mf-8i1.1) are copied to <new-root>/beads
-# for deploy/restore-beads.sh.
+# applies the chain oldest first and sets refs from each layer's repos/<repo>.refs. It unpacks
+# zstd tarballs with mf (which decompresses zstd itself, so no zstd(1) is needed) and gzip/plain
+# tarballs with tar. The newest layer's
+# Beads database dumps (beads/<repo>.sql.gz, mf-8i1.1) are copied to <new-root>/beads for
+# deploy/restore-beads.sh; CI logs fetched beside the tarball (logs/ in the fetched directory,
+# mf-o1a) are copied to <new-root>/logs.
 # --unverified restores one backup that has no manifest and no chain (a local full copy).
 # Then point mf serve at <new-root>. Refuses to touch a non-empty directory.
 set -eu
@@ -64,7 +67,15 @@ last_src=
 for layer in $layers; do
   [ -z "$last_src" ] || rm -rf "$(dirname "$last_src")"
   ldir=$(mktemp -d "$tmp/layer-XXXXXX")
-  tar -xf "$bdir/$layer" -C "$ldir"
+  case "$layer" in
+    *.tar.zst)
+      # mf decompresses zstd itself: a wicket box (and a host without zstd) has no zstd(1).
+      "$MF" backup unpack "$bdir/$layer" "$ldir" >/dev/null || {
+        echo "restore: could not unpack $layer" >&2; exit 1; }
+      ;;
+    *.tar.gz) tar -xzf "$bdir/$layer" -C "$ldir" ;;
+    *) tar -xf "$bdir/$layer" -C "$ldir" ;;
+  esac
   src=$(echo "$ldir"/mf-backup-*)
   [ -d "$src" ] || { echo "restore: $layer did not hold a backup directory" >&2; exit 1; }
   for b in "$src"/repos/*.bundle; do
@@ -157,6 +168,17 @@ for f in users.toml mf.toml ci.toml audit.jsonl mf.db; do
 done
 [ ! -e "$root/mf.db" ] || chmod 600 "$root/mf.db"
 [ -d "$src/logs" ] && cp -r "$src/logs/." "$root/logs/"
+# mf-serve backups keep CI logs out of the tarball: mf backup fetch brings them beside it, both
+# the signed zstd objects (logs/**.zst) and their decompressed copies; restore the plain files.
+if [ -d "$bdir/logs" ]; then
+  cp -r "$bdir/logs/." "$root/logs/"
+  # The fetched directory holds each signed log object and its decompressed copy; keep only the
+  # plain log (a real log/artifact ending .zst has no decompressed copy beside it and stays).
+  find "$root/logs" -type f -name '*.zst' | while IFS= read -r z; do
+    p=${z%.zst}
+    if [ -f "$p" ]; then rm -f "$z"; fi
+  done
+fi
 if [ -d "$src/beads" ]; then
   mkdir -p "$root/beads"
   cp -r "$src/beads/." "$root/beads/"

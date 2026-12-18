@@ -117,6 +117,9 @@ pub struct BackupStatus {
     pub bucket: String,
     pub prefix: String,
     pub last_uploaded: Option<String>,
+    /// Warnings from the last backup's CI log pass (unsafe/unreadable logs skipped, a stopped
+    /// pass, or a refused mass deletion); none when the last log pass was clean.
+    pub last_log_warnings: Option<String>,
     pub last_scrub_at: Option<String>,
     pub last_scrub: Option<ScrubReport>,
 }
@@ -131,6 +134,9 @@ impl BackupStatus {
         match &self.last_uploaded {
             Some(t) => out.push_str(&format!("last uploaded: {t}\n")),
             None => out.push_str("last uploaded: never\n"),
+        }
+        if let Some(w) = &self.last_log_warnings {
+            out.push_str(&format!("last backup CI log warning(s): {w}\n"));
         }
         match &self.last_scrub {
             Some(r) => out.push_str(&format!("last scrub: {}\n", r.summary())),
@@ -342,6 +348,7 @@ pub fn spawn(root: Root, c: BackupConfig) {
 pub fn status(root: &Root, c: &BackupConfig) -> Result<BackupStatus> {
     let db = crate::store::open(&root.dir)?;
     let last_uploaded = std::fs::read_to_string(c.dir.join("last-uploaded")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let last_log_warnings = std::fs::read_to_string(c.dir.join(".backup-logs-status")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     Ok(BackupStatus {
         every_hours: c.every_hours,
         keep: c.keep,
@@ -349,6 +356,7 @@ pub fn status(root: &Root, c: &BackupConfig) -> Result<BackupStatus> {
         bucket: c.s3.bucket.clone(),
         prefix: c.s3.prefix.clone(),
         last_uploaded,
+        last_log_warnings,
         last_scrub_at: crate::store::meta_get(&db, META_LAST)?.map(|s| s.trim().to_string()),
         last_scrub: stored(&db)?,
     })

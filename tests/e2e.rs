@@ -6362,6 +6362,15 @@ fn backups_go_to_s3_and_restore() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert!(said.contains("signing_key_file") && said.contains("without a signed manifest"), "{said}");
+    // Finished CI logs (older than the half hour a running log might still be written in) go up
+    // once as zstd objects under logs/, not in the backup tarball.
+    std::fs::create_dir_all(root.join("logs/bk")).unwrap();
+    std::fs::write(root.join("logs/drill.log"), "the drill's log\n").unwrap();
+    std::fs::write(root.join("logs/bk/old.log"), "the old log\n").unwrap();
+    for p in ["logs/drill.log", "logs/bk/old.log"] {
+        let o = Command::new("touch").args(["-d", "2 hours ago"]).arg(root.join(p)).output().unwrap();
+        assert!(o.status.success(), "touch {}: {}", p, String::from_utf8_lossy(&o.stderr));
+    }
     let now = || Command::new(MF).args(["backup", "now", "--root"]).arg(&root).output().unwrap();
     for i in 0..3 {
         let o = now();
@@ -6369,12 +6378,23 @@ fn backups_go_to_s3_and_restore() {
         let said = String::from_utf8_lossy(&o.stdout).to_string();
         assert!(said.contains(if i == 0 { "1 package file(s) uploaded" } else { "0 package file(s) uploaded" }), "{said}");
         assert!(said.contains(if i == 0 { "(full)" } else { "(incremental on " }), "{said}");
+        let log_summary = match i {
+            0 => "2 log(s) uploaded, 0 removed",
+            1 => "1 log(s) uploaded, 0 removed",
+            _ => "0 log(s) uploaded, 0 removed",
+        };
+        assert!(said.contains(log_summary), "{said}");
         if i == 0 {
             // The first daily: a new main commit, a deleted branch, and a force-moved branch.
             final_main = commit("main", Some("main"), "daily");
             let d = Command::new("git").arg("--git-dir").arg(root.join("repos/bk.git")).args(["update-ref", "-d", "refs/heads/agent/gone"]).output().unwrap();
             assert!(d.status.success(), "{}", String::from_utf8_lossy(&d.stderr));
             final_move = commit("agent/move", Some("main"), "moved");
+            // One log leaves the data root and its store object goes; another finished log arrives.
+            std::fs::remove_file(root.join("logs/bk/old.log")).unwrap();
+            std::fs::write(root.join("logs/extra.log"), "an extra log\n").unwrap();
+            let o = Command::new("touch").args(["-d", "2 hours ago"]).arg(root.join("logs/extra.log")).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         } else if i == 1 {
             // The second daily needs no bundle objects: a tag to an existing commit is refs-only.
             let g = Command::new("git").arg("--git-dir").arg(root.join("repos/bk.git")).args(["update-ref", "refs/tags/v1", &final_main]).output().unwrap();
@@ -6388,11 +6408,16 @@ fn backups_go_to_s3_and_restore() {
     let manifests: Vec<&String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-") && k.ends_with(".manifest")).collect();
     assert_eq!(manifests.len(), 3, "each kept tarball has its signed manifest: {keys:?}");
     assert!(manifests.iter().all(|m| keys.contains(&m.trim_end_matches(".manifest").to_string())), "every manifest names a kept tarball: {keys:?}");
+    assert!(tarballs.iter().all(|t| t.ends_with(".tar.zst")), "mf compresses tarballs with zstd itself: {tarballs:?}");
     assert!(keys.contains(&"mf/packages/bk/builds/v1/app.tar.gz".to_string()), "{keys:?}");
+    assert!(keys.contains(&"mf/logs/drill.log.zst".to_string()) && keys.contains(&"mf/logs/extra.log.zst".to_string()), "{keys:?}");
+    // The deleted log's object is retained while the older backup's manifest still lists it;
+    // the new manifest no longer lists it, so a newest-backup fetch/restore leaves it out.
+    assert!(keys.contains(&"mf/logs/bk/old.log.zst".to_string()), "kept for the older backup that still lists it: {keys:?}");
     let listed = Command::new(MF).args(["backup", "list", "--root"]).arg(&root).output().unwrap();
     assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
     let listed = String::from_utf8_lossy(&listed.stdout).to_string();
-    assert!(listed.contains("3 tarball(s) in s3://") && listed.contains("1 package file(s)"), "{listed}");
+    assert!(listed.contains("3 tarball(s) in s3://") && listed.contains("1 package file(s)") && listed.contains("3 log(s)"), "{listed}");
     assert!(tarballs.iter().all(|t| listed.contains(t.as_str())), "{listed}");
     assert!(std::fs::read_dir(root.join("backups")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-backup-")).count() == 1, "keep_local");
 
@@ -6412,7 +6437,7 @@ fn backups_go_to_s3_and_restore() {
     let o = Command::new(MF).args(["backup", "fetch", "--root"]).arg(&root).arg("--into").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let said = String::from_utf8_lossy(&o.stdout).to_string();
-    assert!(said.contains("1 package file(s)") && said.contains("manifest verified with key"), "{said}");
+    assert!(said.contains("1 package file(s)") && said.contains("2 log(s)") && said.contains("manifest verified with key"), "{said}");
     assert!(said.contains("chain of 3 backup(s)"), "{said}");
     let fetched = into.join(&file);
     let manifest = into.join(format!("{file}.manifest"));
@@ -6423,8 +6448,15 @@ fn backups_go_to_s3_and_restore() {
     }
     assert_eq!(std::fs::read(&fetched).unwrap(), store.lock().unwrap()[&newest], "fetched byte for byte");
     assert!(into.join("packages/bk/builds/v1/app.tar.gz").is_file());
+    // Fetch brings each signed zstd log object and its decompressed copy for restore.
+    assert_eq!(std::fs::read_to_string(into.join("logs/drill.log")).unwrap(), "the drill's log\n");
+    assert_eq!(std::fs::read_to_string(into.join("logs/extra.log")).unwrap(), "an extra log\n");
+    assert!(into.join("logs/drill.log.zst").is_file() && !into.join("logs/bk/old.log").exists(), "current logs only");
     let o = Command::new(MF).args(["backup", "verify"]).arg(&manifest).arg("--dir").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // A real CI log/artifact whose own name ends .zst has no decompressed sibling: restore must
+    // keep it and still finish (the .zst cleanup loop ends cleanly with no sibling to remove).
+    std::fs::write(into.join("logs/real-artifact.zst"), "a real .zst artifact\n").unwrap();
 
     // An intact backup restores (restore.sh takes zstd or gzip, and verifies the manifest).
     let restored = tmp.path().join("restored");
@@ -6436,6 +6468,11 @@ fn backups_go_to_s3_and_restore() {
     ok(&restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), restored.clone().into(), into.join("packages").into()]));
     assert!(restored.join("packages/bk/builds/v1/app.tar.gz").is_file(), "packages restored");
     assert!(restored.join("repos/bk.git").is_dir() && restored.join("mf.toml").is_file());
+    assert_eq!(std::fs::read_to_string(restored.join("logs/drill.log")).unwrap(), "the drill's log\n", "logs restored");
+    assert_eq!(std::fs::read_to_string(restored.join("logs/extra.log")).unwrap(), "an extra log\n", "new logs restored");
+    assert!(!restored.join("logs/bk/old.log").exists(), "the deleted log stays deleted");
+    assert_eq!(std::fs::read_to_string(restored.join("logs/real-artifact.zst")).unwrap(), "a real .zst artifact\n", "a real .zst log/artifact is kept");
+    assert!(!restored.join("logs/drill.log.zst").exists() && !restored.join("logs/extra.log.zst").exists(), "no fetched compressed copy remains in the data root logs");
     // The chain restored main's latest commit, kept and force-moved branches, the tag, and removed
     // the branch deleted after the full backup.
     let refs = Command::new("git").arg("--git-dir").arg(restored.join("repos/bk.git")).args(["for-each-ref", "--format=%(refname) %(objectname)"]).output().unwrap();
@@ -6469,8 +6506,7 @@ fn backups_go_to_s3_and_restore() {
     // warning, while any other ref fails the restore naming the ref and oid.
     let with_extra_ref = |label: &str, extra: &str| -> std::path::PathBuf {
         let d = tmp.path().join(label);
-        std::fs::create_dir_all(&d).unwrap();
-        let o = Command::new("tar").args(["xzf", bare.to_str().unwrap(), "-C", d.to_str().unwrap()]).output().unwrap();
+        let o = Command::new(MF).args(["backup", "unpack"]).arg(&bare).arg(&d).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let dir = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
         let refs = dir.join("repos/bk.refs");
@@ -6501,8 +6537,7 @@ fn backups_go_to_s3_and_restore() {
     // A legacy full backup (bundles and maybe .empty files, no .refs listings) must still restore
     // its repos: repo removal only applies to new-format layers that have .refs listings.
     let legacy_dir = tmp.path().join("legacy-tar");
-    std::fs::create_dir_all(&legacy_dir).unwrap();
-    let o = Command::new("tar").args(["xzf", bare.to_str().unwrap(), "-C", legacy_dir.to_str().unwrap()]).output().unwrap();
+    let o = Command::new(MF).args(["backup", "unpack"]).arg(&bare).arg(&legacy_dir).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let legacy_src = std::fs::read_dir(&legacy_dir).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
     for e in std::fs::read_dir(legacy_src.join("repos")).unwrap().flatten() {
@@ -6532,6 +6567,28 @@ fn backups_go_to_s3_and_restore() {
     assert!(err.contains("mf/packages/bk/builds/v1/app.tar.gz") && err.contains("sha256"), "{err}");
     assert!(!r.exists(), "nothing extracted for a tampered package");
     std::fs::write(&pkg, good).unwrap();
+
+    // A tampered fetched CI log (the decompressed copy or the signed zstd object) is refused.
+    let log_plain = into.join("logs/drill.log");
+    let good_log = std::fs::read(&log_plain).unwrap();
+    std::fs::write(&log_plain, b"tampered log").unwrap();
+    let r = tmp.path().join("tampered-log-refused");
+    let o = restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), r.clone().into(), into.join("packages").into()]);
+    assert!(!o.status.success(), "a tampered decompressed log is refused");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("drill.log") && err.contains("does not match"), "{err}");
+    assert!(!r.exists(), "nothing extracted for a tampered log");
+    std::fs::write(&log_plain, &good_log).unwrap();
+    let log_zst = into.join("logs/drill.log.zst");
+    let good_log_zst = std::fs::read(&log_zst).unwrap();
+    std::fs::write(&log_zst, b"not zstd").unwrap();
+    let r = tmp.path().join("tampered-log-object-refused");
+    let o = restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), r.clone().into(), into.join("packages").into()]);
+    assert!(!o.status.success(), "a tampered zstd log object is refused");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("drill.log.zst") && err.contains("sha256"), "{err}");
+    assert!(!r.exists());
+    std::fs::write(&log_zst, &good_log_zst).unwrap();
 
     let good = std::fs::read(&fetched).unwrap();
     let mut tampered = good.clone();
