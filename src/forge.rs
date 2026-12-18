@@ -1005,7 +1005,7 @@ impl Forge {
         // Main as it was before this merge (mf-spl.6): the workflows a publishing job on main
         // runs from, so a branch can't change what gets signed by merging.
         if let Some(m) = &main
-            && let Err(e) = git::update_ref(&repo, &crate::ci::base_ref(&sha), m, git::ZERO, "mf merge: main before")
+            && let Err(e) = git::update_ref(&repo, &crate::ci_publish::base_ref(&sha), m, git::ZERO, "mf merge: main before")
         {
             eprintln!("mf merge: recording main before {}: {e:#}", &sha[..12]);
         }
@@ -2152,7 +2152,7 @@ impl Forge {
         const LOOK: usize = 200;
         let repo = self.repo(repo_name)?;
         let main = git::resolve(&repo, MAIN)?.ok_or_else(|| Error::NotFound("no main to tag".into()))?;
-        let signed = crate::ci::signed_publishes(&repo);
+        let signed = crate::ci_publish::signed_publishes(&repo);
         if signed.is_empty() {
             return Ok((main, Some("main's head".into())));
         }
@@ -2198,7 +2198,7 @@ impl Forge {
         // sign each file's name and sha256, and the run that built it. A signed build exists only
         // if its whole run passed (mf-3mx), so only a green commit can be tagged.
         let mut releases = vec![];
-        for publish in crate::ci::signed_publishes(&repo) {
+        for publish in crate::ci_publish::signed_publishes(&repo) {
             let built = publish.version_for(sha);
             let v = match self.package_version(repo_name, &publish.package, &built) {
                 Ok(v) if v.files.iter().any(|f| f.name.ends_with(".sig")) => v,
@@ -2218,7 +2218,7 @@ impl Forge {
                     "sha": sha,
                 })));
             }
-            let release = crate::ci::release_package(&publish.package);
+            let release = crate::ci_publish::release_package(&publish.package);
             if self.package_version(repo_name, &release, name).is_ok() {
                 return Err(Error::Refused(json!({ "error": format!("{release} {name} exists already: releases never change"), "sha": sha })));
             }
@@ -2249,7 +2249,7 @@ impl Forge {
     /// its name never reused.
     pub fn tag_locked(&self, repo_name: &str, name: &str) -> bool {
         let Ok(repo) = self.repo(repo_name) else { return true };
-        crate::ci::signed_publishes(&repo).iter().any(|p| self.package_version(repo_name, &crate::ci::release_package(&p.package), name).is_ok())
+        crate::ci_publish::signed_publishes(&repo).iter().any(|p| self.package_version(repo_name, &crate::ci_publish::release_package(&p.package), name).is_ok())
     }
 
     /// Copies a planned tag's builds to their release packages (as CI, who alone makes their
@@ -2276,10 +2276,10 @@ impl Forge {
         let repo = self.repo(repo_name)?;
         // The tag exists now (git made it), so plan without that check: the rest holds as checked.
         let mut releases = vec![];
-        for publish in crate::ci::signed_publishes(&repo) {
+        for publish in crate::ci_publish::signed_publishes(&repo) {
             let built = publish.version_for(sha);
             let v = self.package_version(repo_name, &publish.package, &built)?;
-            let release = crate::ci::release_package(&publish.package);
+            let release = crate::ci_publish::release_package(&publish.package);
             releases.push(TagRelease { package: publish.package.clone(), built, release, version: v });
         }
         let released = self.tag_release(repo_name, name, &TagPlan { releases })?;
@@ -3052,7 +3052,7 @@ impl Forge {
             // So is a release package (mf-wgx.13): only a tag makes its versions, from a signed build.
             None if p.user != crate::ci::CI_PUBLISHER && {
                 let r = self.repo(repo)?;
-                crate::ci::ci_packages(&r).iter().any(|c| c == package) || crate::ci::signed_publishes(&r).iter().any(|s| crate::ci::release_package(&s.package) == package)
+                crate::ci_publish::ci_packages(&r).iter().any(|c| c == package) || crate::ci_publish::signed_publishes(&r).iter().any(|s| crate::ci_publish::release_package(&s.package) == package)
             } => {
                 return Err(Error::Refused(serde_json::json!({
                     "error": format!("{package} is published by CI from main's workflows: only CI creates its versions")

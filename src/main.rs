@@ -7,6 +7,7 @@ mod base;
 mod change_requests;
 mod ci;
 mod ci_nodes;
+mod ci_publish;
 mod ci_workers;
 mod ci_drain;
 mod ci_results;
