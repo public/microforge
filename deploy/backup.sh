@@ -1,9 +1,11 @@
 #!/bin/sh
 # Back up MF_ROOT: one git bundle per repo (every ref: branches, CI and review
-# notes, Beads' refs/dolt, the audit log), plus mf.db (tokens), mf.toml (ci.toml on older roots), the token
-# audit log and the CI logs, in one
-# dated tarball. Keeps the newest $MF_BACKUP_KEEP locally and copies each new
-# one off the box with rsync when MF_BACKUP_DEST (user@host:dir) is set.
+# notes, Beads' refs/dolt, the audit log) and each repo's exact refs listing, plus mf.db (tokens),
+# mf.toml (ci.toml on older roots), the token audit log and the CI logs, in one dated tarball.
+# Default is a full bundle; mf serve passes MF_BACKUP_FULL=0 and MF_BACKUP_BASE_DIR (the previous
+# successful backup's refs listings) for a daily incremental bundle relative to that backup.
+# Keeps the newest $MF_BACKUP_KEEP locally and copies each new one off the box with rsync when
+# MF_BACKUP_DEST (user@host:dir) is set.
 #
 # The tarball is built in one tar pass and reads the CI logs, mf.toml and the
 # other unchanged files where they are: a symlink beside the tarball's own
@@ -38,16 +40,126 @@ name=mf-backup-$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$OUT"
 tmp=$(mktemp -d "$OUT/.backup-XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+# Repo bundles: mf passes MF_BACKUP_FULL=1 for a weekly full backup, and for a daily backup
+# MF_BACKUP_BASE_DIR (the previous successful backup's refs listings) so each repo gets an
+# incremental bundle relative to that backup. Every backup writes each repo's exact refs listing
+# beside its bundle (`repos/<repo>.refs`): a daily may only delete a branch or move a ref, which a
+# bundle cannot express, so restore sets every ref from that listing. Without mf's env, backup.sh
+# makes a full bundle set, as before.
+full=${MF_BACKUP_FULL:-1}
+base_dir=${MF_BACKUP_BASE_DIR:-}
+refs_out=${MF_BACKUP_REFS_OUT:-}
 mkdir -p "$tmp/$name/repos"
+scratch="$tmp/.scratch"
+mkdir -p "$scratch"
+[ -z "$refs_out" ] || mkdir -p "$refs_out/repos"
+
+# The objects carried by the bundle's advertised heads and the base backup's refs, computed once
+# per repo (a sorted oid file) only when a ref is neither advertised nor unchanged from the base
+# (a live server moved or created one between making the bundle and listing refs).
+write_carried() {
+  r=$1 heads=$2 base=$3 out=$4
+  tips="$scratch/tips.ok"
+  : > "$tips"
+  for list in "$heads" "$base"; do
+    [ -n "$list" ] && [ -f "$list" ] || continue
+    while read -r tip rest; do
+      [ -n "$tip" ] || continue
+      t=$(git --git-dir="$r" cat-file -t "$tip" 2>/dev/null) || continue
+      case "$t" in commit|tag) printf '%s\n' "$tip" >> "$tips" ;; esac
+    done < "$list"
+  done
+  if [ -s "$tips" ]; then
+    git --git-dir="$r" rev-list --objects --stdin < "$tips" 2>/dev/null |
+      awk '{ print $1 }' | sort -u > "$out"
+  else
+    : > "$out"
+  fi
+}
 for r in "$ROOT"/repos/*.git; do
   [ -d "$r" ] || continue
   repo=$(basename "$r" .git)
-  if [ -n "$(git --git-dir="$r" for-each-ref --count=1)" ]; then
-    git --git-dir="$r" bundle create -q "$tmp/$name/repos/$repo.bundle" --all
-    git --git-dir="$r" bundle verify -q "$tmp/$name/repos/$repo.bundle" >/dev/null
-  else
+  refs="$tmp/$name/repos/$repo.refs"
+  if [ -n "$base_dir" ]; then base="$base_dir/repos/$repo.refs"; else base=; fi
+  if [ -z "$(git --git-dir="$r" for-each-ref --format='%(objectname)' | head -n 1)" ]; then
     : > "$tmp/$name/repos/$repo.empty"
+    : > "$refs"
+    [ -z "$refs_out" ] || cp "$refs" "$refs_out/repos/$repo.refs"
+    continue
   fi
+  # Make the bundle before the refs listing: the listing must only name objects the bundle (or its
+  # base chain) carries, never a candidate ref created and deleted while the bundle was made.
+  heads="$scratch/$repo.heads"
+  : > "$heads"
+  if [ "$full" = 1 ]; then
+    bundle="$tmp/$name/repos/$repo.bundle"
+    if ! git --git-dir="$r" bundle create -q "$bundle" --all; then
+      if [ -z "$(git --git-dir="$r" for-each-ref --format='%(objectname)' | head -n 1)" ]; then
+        rm -f "$bundle"
+        : > "$tmp/$name/repos/$repo.empty"
+        : > "$refs"
+        [ -z "$refs_out" ] || cp "$refs" "$refs_out/repos/$repo.refs"
+        continue
+      fi
+      echo "backup: $repo: bundling failed" >&2
+      exit 1
+    fi
+    git --git-dir="$r" bundle verify -q "$bundle" >/dev/null
+    git --git-dir="$r" bundle list-heads "$bundle" | awk '$2 != "HEAD" { print $1, $2 }' > "$heads"
+  else
+    # Positive: every current ref (`--all`). Negative: every ref of the base backup whose commit
+    # is still in this repo (cat-file -e filters a pruned or missing one, which can't be a prereq).
+    set -- --all
+    if [ -n "$base" ] && [ -f "$base" ]; then
+      while read -r oid rest; do
+        [ -n "$oid" ] || continue
+        if git --git-dir="$r" cat-file -e "$oid^{commit}" 2>/dev/null; then
+          set -- "$@" "^$oid"
+        fi
+      done < "$base"
+    fi
+    # Unchanged refs or a deletion need no bundle objects: the refs listing restores them.
+    inc="$tmp/$name/repos/$repo.inc.bundle"
+    if [ -n "$(git --git-dir="$r" rev-list --objects "$@" 2>/dev/null | head -n 1)" ]; then
+      git --git-dir="$r" bundle create -q "$inc" "$@"
+      git --git-dir="$r" bundle verify -q "$inc" >/dev/null
+      git --git-dir="$r" bundle list-heads "$inc" | awk '$2 != "HEAD" { print $1, $2 }' > "$heads"
+    fi
+  fi
+  now="$scratch/$repo.now"
+  git --git-dir="$r" for-each-ref --format='%(objectname) %(refname)' > "$now"
+  : > "$refs"
+  while IFS=' ' read -r oid ref; do
+    [ -n "$oid" ] || continue
+    [ -n "$ref" ] || continue
+    # A ref the bundle advertised is carried at the bundle's own oid, even if it moved after.
+    boid=$(awk -v r="$ref" '$2 == r { print $1; exit }' "$heads")
+    if [ -n "$boid" ]; then
+      printf '%s %s\n' "$boid" "$ref" >> "$refs"
+      continue
+    fi
+    # Unchanged from the base listing: carried by the base chain.
+    base_oid=""
+    if [ -n "$base" ] && [ -f "$base" ]; then
+      base_oid=$(awk -v r="$ref" '$2 == r { print $1; exit }' "$base")
+    fi
+    if [ -n "$base_oid" ] && [ "$base_oid" = "$oid" ]; then
+      printf '%s %s\n' "$oid" "$ref" >> "$refs"
+      continue
+    fi
+    # A ref created or moved during the backup may still point at a carried object (an ancestor
+    # or another branch's object); keep it only then, and warn when leaving one out.
+    carried="$scratch/$repo.carried"
+    if [ ! -f "$carried" ]; then
+      write_carried "$r" "$heads" "$base" "$carried"
+    fi
+    if grep -qxF "$oid" "$carried"; then
+      printf '%s %s\n' "$oid" "$ref" >> "$refs"
+    else
+      echo "backup: $repo: leaving out $ref ($oid): its object is not in this backup's bundle or base" >&2
+    fi
+  done < "$now"
+  [ -z "$refs_out" ] || cp "$refs" "$refs_out/repos/$repo.refs"
 done
 # Read in place, as they are (tar -h follows these): the CI logs, and the small files nobody writes
 # while a backup runs.

@@ -6180,6 +6180,36 @@ fn backups_go_to_s3_and_restore() {
     let t = token(&root, "alex", "agent");
     let s = start(&root);
     ok(&mf(&s, &t, &["repo", "create", "bk"]));
+    // Give the repo a main history, a branch to keep, one to delete after the full backup, and one
+    // to force-move, so the daily incrementals and the restore's exact refs snapshot are exercised.
+    let work = tmp.path().join("bk-work");
+    let gitw = |args: &[&str]| -> String {
+        let o = Command::new("git").args(["-C", work.to_str().unwrap(), "-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let publish = |branch: &str| {
+        let o = Command::new("git").arg("--git-dir").arg(root.join("repos/bk.git")).args(["fetch", "-q", "-f"]).arg(&work).arg(format!("{branch}:refs/heads/{branch}")).output().unwrap();
+        assert!(o.status.success(), "publish {branch}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    let commit = |branch: &str, from: Option<&str>, file: &str| -> String {
+        match from {
+            Some(b) => gitw(&["checkout", "-q", "-B", branch, b]),
+            None => gitw(&["checkout", "-q", "-B", branch]),
+        };
+        std::fs::write(work.join(file), file).unwrap();
+        gitw(&["add", "-A"]);
+        gitw(&["commit", "-q", "-m", file]);
+        let sha = gitw(&["rev-parse", "HEAD"]);
+        publish(branch);
+        sha
+    };
+    assert!(Command::new("git").args(["init", "-q", "-b", "main"]).arg(&work).status().unwrap().success());
+    let main1 = commit("main", None, "base");
+    let keep1 = commit("agent/keep", Some("main"), "keep");
+    let _gone1 = commit("agent/gone", Some("main"), "gone");
+    let mut final_move = commit("agent/move", Some("main"), "move1");
+    let mut final_main = main1.clone();
     std::fs::create_dir_all(root.join("packages/bk/builds/v1")).unwrap();
     std::fs::write(root.join("packages/bk/builds/v1/app.tar.gz"), "a build").unwrap();
     let (s3url, store) = fake_s3();
@@ -6241,19 +6271,31 @@ fn backups_go_to_s3_and_restore() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let said = String::from_utf8_lossy(&o.stdout).to_string();
         assert!(said.contains(if i == 0 { "1 package file(s) uploaded" } else { "0 package file(s) uploaded" }), "{said}");
+        assert!(said.contains(if i == 0 { "(full)" } else { "(incremental on " }), "{said}");
+        if i == 0 {
+            // The first daily: a new main commit, a deleted branch, and a force-moved branch.
+            final_main = commit("main", Some("main"), "daily");
+            let d = Command::new("git").arg("--git-dir").arg(root.join("repos/bk.git")).args(["update-ref", "-d", "refs/heads/agent/gone"]).output().unwrap();
+            assert!(d.status.success(), "{}", String::from_utf8_lossy(&d.stderr));
+            final_move = commit("agent/move", Some("main"), "moved");
+        } else if i == 1 {
+            // The second daily needs no bundle objects: a tag to an existing commit is refs-only.
+            let g = Command::new("git").arg("--git-dir").arg(root.join("repos/bk.git")).args(["update-ref", "refs/tags/v1", &final_main]).output().unwrap();
+            assert!(g.status.success(), "{}", String::from_utf8_lossy(&g.stderr));
+        }
         std::thread::sleep(Duration::from_millis(1100)); // backup.sh names tarballs by the second
     }
     let keys: Vec<String> = store.lock().unwrap().keys().cloned().collect();
     let tarballs: Vec<&String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-") && !k.ends_with(".manifest")).collect();
-    assert_eq!(tarballs.len(), 2, "the newest two are kept: {keys:?}");
+    assert_eq!(tarballs.len(), 3, "keep 2 plus the full the kept dailies' chain needs: {keys:?}");
     let manifests: Vec<&String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-") && k.ends_with(".manifest")).collect();
-    assert_eq!(manifests.len(), 2, "each kept tarball has its signed manifest: {keys:?}");
+    assert_eq!(manifests.len(), 3, "each kept tarball has its signed manifest: {keys:?}");
     assert!(manifests.iter().all(|m| keys.contains(&m.trim_end_matches(".manifest").to_string())), "every manifest names a kept tarball: {keys:?}");
     assert!(keys.contains(&"mf/packages/bk/builds/v1/app.tar.gz".to_string()), "{keys:?}");
     let listed = Command::new(MF).args(["backup", "list", "--root"]).arg(&root).output().unwrap();
     assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
     let listed = String::from_utf8_lossy(&listed.stdout).to_string();
-    assert!(listed.contains("2 tarball(s) in s3://") && listed.contains("1 package file(s)"), "{listed}");
+    assert!(listed.contains("3 tarball(s) in s3://") && listed.contains("1 package file(s)"), "{listed}");
     assert!(tarballs.iter().all(|t| listed.contains(t.as_str())), "{listed}");
     assert!(std::fs::read_dir(root.join("backups")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-backup-")).count() == 1, "keep_local");
 
@@ -6274,9 +6316,14 @@ fn backups_go_to_s3_and_restore() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let said = String::from_utf8_lossy(&o.stdout).to_string();
     assert!(said.contains("1 package file(s)") && said.contains("manifest verified with key"), "{said}");
+    assert!(said.contains("chain of 3 backup(s)"), "{said}");
     let fetched = into.join(&file);
     let manifest = into.join(format!("{file}.manifest"));
     assert!(manifest.is_file());
+    for t in &tarballs {
+        let n = t.trim_start_matches("mf/");
+        assert!(into.join(n).is_file() && into.join(format!("{n}.manifest")).is_file(), "fetch brings the whole chain: {n}");
+    }
     assert_eq!(std::fs::read(&fetched).unwrap(), store.lock().unwrap()[&newest], "fetched byte for byte");
     assert!(into.join("packages/bk/builds/v1/app.tar.gz").is_file());
     let o = Command::new(MF).args(["backup", "verify"]).arg(&manifest).arg("--dir").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
@@ -6292,13 +6339,25 @@ fn backups_go_to_s3_and_restore() {
     ok(&restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), restored.clone().into(), into.join("packages").into()]));
     assert!(restored.join("packages/bk/builds/v1/app.tar.gz").is_file(), "packages restored");
     assert!(restored.join("repos/bk.git").is_dir() && restored.join("mf.toml").is_file());
+    // The chain restored main's latest commit, kept and force-moved branches, the tag, and removed
+    // the branch deleted after the full backup.
+    let refs = Command::new("git").arg("--git-dir").arg(restored.join("repos/bk.git")).args(["for-each-ref", "--format=%(refname) %(objectname)"]).output().unwrap();
+    assert!(refs.status.success(), "{}", String::from_utf8_lossy(&refs.stderr));
+    let refs = String::from_utf8_lossy(&refs.stdout).to_string();
+    assert!(refs.contains(&format!("refs/heads/main {final_main}")), "{refs}");
+    assert!(refs.contains(&format!("refs/heads/agent/keep {keep1}")), "{refs}");
+    assert!(refs.contains(&format!("refs/heads/agent/move {final_move}")), "{refs}");
+    assert!(refs.contains(&format!("refs/tags/v1 {final_main}")), "{refs}");
+    assert!(!refs.contains("refs/heads/agent/gone"), "the deleted branch stays deleted: {refs}");
 
     // A tarball with no manifest beside it is refused before anything is extracted, unless
     // --unverified is given.
     let bare_dir = tmp.path().join("bare");
     std::fs::create_dir_all(&bare_dir).unwrap();
     let bare = bare_dir.join(&file);
-    std::fs::copy(&fetched, &bare).unwrap();
+    // --unverified restores one tarball with no chain: a full backup's tarball (the weekly one).
+    let full_key = tarballs.first().unwrap().to_string();
+    std::fs::write(&bare, &store.lock().unwrap()[&full_key]).unwrap();
     let nope = tmp.path().join("bare-refused");
     let o = restore(vec![bare.clone().into(), nope.clone().into()]);
     assert!(!o.status.success(), "a tarball without its manifest is refused");
@@ -6306,8 +6365,63 @@ fn backups_go_to_s3_and_restore() {
     assert!(err.contains("has no manifest beside it") && err.contains("--unverified"), "{err}");
     assert!(!nope.exists(), "nothing extracted before verification");
     let unverified = tmp.path().join("bare-unverified");
-    ok(&restore(vec![os("--unverified"), bare.into(), unverified.clone().into()]));
+    ok(&restore(vec![os("--unverified"), bare.clone().into(), unverified.clone().into()]));
     assert!(unverified.join("repos/bk.git").is_dir());
+
+    // A refs listing entry whose object is absent: an ephemeral queue ref is skipped with a
+    // warning, while any other ref fails the restore naming the ref and oid.
+    let with_extra_ref = |label: &str, extra: &str| -> std::path::PathBuf {
+        let d = tmp.path().join(label);
+        std::fs::create_dir_all(&d).unwrap();
+        let o = Command::new("tar").args(["xzf", bare.to_str().unwrap(), "-C", d.to_str().unwrap()]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let dir = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+        let refs = dir.join("repos/bk.refs");
+        let mut text = std::fs::read_to_string(&refs).unwrap();
+        text.push_str(&format!("{} {extra}\n", "11".repeat(20)));
+        std::fs::write(&refs, text).unwrap();
+        let out = tmp.path().join(format!("{label}.tar.gz"));
+        let o = Command::new("tar").args(["czf", out.to_str().unwrap(), "-C", d.to_str().unwrap()]).arg(dir.file_name().unwrap()).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        out
+    };
+    let queue_tar = with_extra_ref("bad-queue", "refs/mf/queue/x");
+    let queue_root = tmp.path().join("queue-restored");
+    let o = restore(vec![os("--unverified"), queue_tar.into(), queue_root.clone().into()]);
+    assert!(o.status.success(), "queue ref with absent object is skipped: {}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(err.contains("warning") && err.contains("refs/mf/queue/x") && err.contains(&"11".repeat(20)), "{err}");
+    let qrefs = Command::new("git").arg("--git-dir").arg(queue_root.join("repos/bk.git")).args(["for-each-ref", "--format=%(refname)"]).output().unwrap();
+    assert!(qrefs.status.success());
+    assert!(!String::from_utf8_lossy(&qrefs.stdout).contains("refs/mf/queue/x"), "skipped ephemeral queue ref is not set");
+    let head_tar = with_extra_ref("bad-head", "refs/heads/x");
+    let head_root = tmp.path().join("head-refused");
+    let o = restore(vec![os("--unverified"), head_tar.into(), head_root.into()]);
+    assert!(!o.status.success(), "a normal ref whose object is absent fails restore");
+    let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
+    assert!(err.contains("refs/heads/x") && err.contains(&"11".repeat(20)), "{err}");
+
+    // A legacy full backup (bundles and maybe .empty files, no .refs listings) must still restore
+    // its repos: repo removal only applies to new-format layers that have .refs listings.
+    let legacy_dir = tmp.path().join("legacy-tar");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let o = Command::new("tar").args(["xzf", bare.to_str().unwrap(), "-C", legacy_dir.to_str().unwrap()]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let legacy_src = std::fs::read_dir(&legacy_dir).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+    for e in std::fs::read_dir(legacy_src.join("repos")).unwrap().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".refs") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let legacy_tar = tmp.path().join("legacy.tar.gz");
+    let o = Command::new("tar").args(["czf", legacy_tar.to_str().unwrap(), "-C", legacy_dir.to_str().unwrap()]).arg(legacy_src.file_name().unwrap()).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let legacy_root = tmp.path().join("legacy-restored");
+    let o = restore(vec![os("--unverified"), legacy_tar.into(), legacy_root.clone().into()]);
+    assert!(o.status.success(), "legacy backup restores: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(legacy_root.join("repos/bk.git").is_dir(), "a legacy full backup keeps its repos without .refs listings");
+    let lrefs = Command::new("git").arg("--git-dir").arg(legacy_root.join("repos/bk.git")).args(["for-each-ref", "--format=%(refname)"]).output().unwrap();
+    assert!(lrefs.status.success() && String::from_utf8_lossy(&lrefs.stdout).contains("refs/heads/main"), "{}", String::from_utf8_lossy(&lrefs.stderr));
 
     // Tampered downloaded files and a tampered manifest are refused with what failed, before
     // restore.sh touches the new root.
@@ -6343,6 +6457,12 @@ fn backups_go_to_s3_and_restore() {
     std::fs::create_dir_all(sep_pkgs.join("bk/builds/v1")).unwrap();
     std::fs::copy(&fetched, sep_bak.join(&file)).unwrap();
     std::fs::copy(&manifest, sep_bak.join(format!("{file}.manifest"))).unwrap();
+    for e in std::fs::read_dir(&into).unwrap().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.contains(".tar.") || n.ends_with(".manifest") {
+            std::fs::copy(e.path(), sep_bak.join(&n)).unwrap();
+        }
+    }
     std::fs::copy(into.join("packages/bk/builds/v1/app.tar.gz"), sep_pkgs.join("bk/builds/v1/app.tar.gz")).unwrap();
     let sep_root = tmp.path().join("sep-restored");
     ok(&restore(vec![os("--key-fingerprint"), os(&key_fingerprint), sep_bak.join(&file).into(), sep_root.clone().into(), sep_pkgs.clone().into()]));

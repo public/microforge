@@ -14,8 +14,8 @@ this store, and it ends with a forge that serves every repository it held.
 | `RESTORE.md` | This guide. |
 | `restore.sh` | Rebuilds a data root from a backup tarball (below). |
 | `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. |
-| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds a git bundle of every repository (every ref: branches, tags, CI and review notes, reviews, the audit log, Beads' `refs/dolt`), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl` and the CI logs. |
-| `mf-backup-<UTC time>.tar.gz.manifest` (or `.tar.zst.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): the sha256 and size of its tarball, of every package file in the store, and of `RESTORE.md`, `restore.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
+| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl` and the CI logs. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
+| `mf-backup-<UTC time>.tar.gz.manifest` (or `.tar.zst.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file in the store, and of `RESTORE.md`, `restore.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
 
 Not in the backup, and how each comes back:
@@ -116,20 +116,25 @@ EOF
 
 `fetch` downloads the manifest, checks its signature against the pinned key built into mf (or
 `--key-fingerprint <64 hex digits>` names another key; the full sha256 of its raw 32-byte public
-key, e.g. `{{BACKUP_FINGERPRINT}}` for the pinned one), then downloads the tarball, every package
-file and the restore kit the manifest lists into `~/restore/fetched/`, checking each file's size and
-sha256. It refuses on any mismatch and names what failed. The manifest is left beside the tarball
-for `restore.sh`.
+key, e.g. `{{BACKUP_FINGERPRINT}}` for the pinned one), follows its `base` chain and checks each
+manifest, then downloads the newest tarball, every package file and the restore kit it lists, plus
+the chain's older tarballs and manifests, into `~/restore/fetched/`, checking each file's size and
+sha256. It refuses on any mismatch and names what failed. The manifests are left beside their
+tarballs for `restore.sh` and `mf backup chain` to apply the chain.
 
 ## 3. Rebuild the data root
 
 `restore.sh` verifies the manifest beside the tarball before extracting: its signature with the
 pinned key (or `--key-fingerprint <64 hex digits>` for another key), the tarball's size and sha256,
-and - when `<packages-dir>` is given - the size and sha256 of the package files under it, by their
-paths below `packages/`. A tarball with no manifest beside it is refused unless `--unverified` is
-given; the local copies a box keeps in `MF_BACKUP_DIR` have no manifest, so restoring one of those
-passes `--unverified`. It refuses a directory that isn't empty, and installs mf's git hooks in every
-repository with the `mf` named by `MF_BIN`:
+its chain's manifests and tarballs, and - when `<packages-dir>` is given - the size and sha256 of
+the package files under it, by their paths below `packages/`. It then applies the chain oldest first
+(a weekly full, then each daily incremental), sets every repository's refs from each backup's
+`repos/<repo>.refs` (so a deleted branch and a forced ref move restore; a `refs/mf/queue/*` entry
+whose object is absent is skipped with a warning, any other missing ref fails restore), removes a
+repository that a later layer's listing no longer has, and fsck's each repository.
+A single tarball with no manifest beside it is refused unless `--unverified` is given, for a local
+full copy in `MF_BACKUP_DIR` which has no manifest. It refuses a directory that isn't empty, and
+installs mf's git hooks in every repository with the `mf` named by `MF_BIN`:
 
 ```sh
 MF_BIN=$HOME/restore/mf sh restore.sh ~/restore/fetched/mf-backup-<time>.tar.gz ~/restore/root ~/restore/fetched/packages

@@ -1,8 +1,8 @@
 //! Weekly scrub of the backup and LFS stores (mf-9e8.3): once a week mf re-checks the newest
 //! backup that has a signed manifest (picking the newest tarball WITH its `.manifest`, since a
-//! backup uploads its tarball before the manifest), its signature and every file it lists, and
-//! rebuilds a random sample of LFS objects from their manifests and chunks, checking each chunk
-//! and the whole object against its oid.
+//! backup uploads its tarball before the manifest), its signature, every file it lists and its
+//! incremental chain's manifests and tarballs, and rebuilds a random sample of LFS objects from
+//! their manifests and chunks, checking each chunk and the whole object against its oid.
 //!
 //! How much a scrub downloads: the manifest itself, plus every file the manifest lists — its
 //! tarball, every package file in the store, and the restore kit (RESTORE.md, restore.sh,
@@ -425,6 +425,7 @@ mod tests {
             kind: "mf-backup-manifest".into(),
             backup: backup_name.clone(),
             created: "2026-12-16T00:00:00Z".into(),
+            base: None,
             files: vec![backup::ManifestFile { key, size: tarball.len() as u64, sha256: sha256_hex(&tarball) }],
         };
         let text = backup::sign_manifest(&keypair, &manifest).unwrap();

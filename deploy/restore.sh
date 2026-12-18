@@ -3,9 +3,10 @@
 #   deploy/restore.sh [--key-fingerprint <64 hex>] [--unverified] <mf-backup-....tar.zst> <new-root> [<packages-dir>]
 # <packages-dir> is a copy of MF_BACKUP_DEST/packages (builds, releases).
 # Verifies <backup>.manifest (its signature with the pinned backup key, or the full 64-hex
-# fingerprint given, the size and sha256 of the tarball beside it, and - if <packages-dir> is
-# given - every package file under it) before extracting; --unverified restores a backup that
-# has no manifest (local copies in MF_BACKUP_DIR have none).
+# fingerprint given, the size and sha256 of the tarball beside it, its base chain's manifests and
+# tarballs, and - if <packages-dir> is given - every package file under it) before extracting;
+# applies the chain oldest first and sets refs from each layer's repos/<repo>.refs.
+# --unverified restores one backup that has no manifest and no chain (a local full copy).
 # Then point mf serve at <new-root>. Refuses to touch a non-empty directory.
 set -eu
 umask 077
@@ -39,28 +40,116 @@ if [ -z "$unverified" ]; then
   [ -z "$fp" ] || set -- "$@" --key-fingerprint "$fp"
   "$MF" backup verify "$manifest" "$@" >/dev/null || {
     echo "restore: refusing $backup: its manifest did not verify" >&2; exit 1; }
+  if [ -n "$fp" ]; then
+    layers=$("$MF" backup chain "$manifest" --dir "$bdir" --key-fingerprint "$fp") || {
+      echo "restore: could not read the backup chain for $backup" >&2; exit 1; }
+  else
+    layers=$("$MF" backup chain "$manifest" --dir "$bdir") || {
+      echo "restore: could not read the backup chain for $backup" >&2; exit 1; }
+  fi
+else
+  bdir=$(dirname "$backup")
+  layers=$(basename "$backup")
 fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-tar -xf "$backup" -C "$tmp"   # zstd or gzip: tar tells them apart
-src=$(echo "$tmp"/mf-backup-*)
 mkdir -p "$root/repos" "$root/spool" "$root/logs"
-for b in "$src"/repos/*.bundle; do
-  [ -e "$b" ] || continue
-  repo=$(basename "$b" .bundle)
-  git -c init.defaultBranch=main clone -q --mirror "$b" "$root/repos/$repo.git"
-  git --git-dir="$root/repos/$repo.git" remote remove origin 2>/dev/null
-  # mf repos always serve main, even before main exists.
-  git --git-dir="$root/repos/$repo.git" symbolic-ref HEAD refs/heads/main
-  "$MF" hook install "$root/repos/$repo.git"
+last_src=
+# Apply the chain oldest first: a full backup (its weekly full), then each daily incremental on
+# the previous one. Every layer's repos/<repo>.refs sets that repo's refs exactly, so deletions
+# and forced updates land too. Each layer is extracted, applied and removed before the next one.
+for layer in $layers; do
+  [ -z "$last_src" ] || rm -rf "$(dirname "$last_src")"
+  ldir=$(mktemp -d "$tmp/layer-XXXXXX")
+  tar -xf "$bdir/$layer" -C "$ldir"
+  src=$(echo "$ldir"/mf-backup-*)
+  [ -d "$src" ] || { echo "restore: $layer did not hold a backup directory" >&2; exit 1; }
+  for b in "$src"/repos/*.bundle; do
+    [ -f "$b" ] || continue
+    case "$b" in *.inc.bundle) continue ;; esac
+    repo=$(basename "$b" .bundle)
+    rm -rf "$root/repos/$repo.git"
+    git -c init.defaultBranch=main clone -q --mirror "$b" "$root/repos/$repo.git"
+    git --git-dir="$root/repos/$repo.git" remote remove origin 2>/dev/null || true
+    # mf repos always serve main, even before main exists.
+    git --git-dir="$root/repos/$repo.git" symbolic-ref HEAD refs/heads/main
+    "$MF" hook install "$root/repos/$repo.git"
+  done
+  for b in "$src"/repos/*.inc.bundle; do
+    [ -f "$b" ] || continue
+    repo=$(basename "$b" .inc.bundle)
+    rd="$root/repos/$repo.git"
+    if [ ! -d "$rd" ]; then
+      git init -q --bare -b main "$rd"
+      "$MF" hook install "$rd"
+    fi
+    git --git-dir="$rd" bundle verify -q "$b" >/dev/null || {
+      echo "restore: chain broken: $b needs objects from a missing or different base backup" >&2; exit 1; }
+    git --git-dir="$rd" fetch -q "$b" '+refs/*:refs/*' || {
+      echo "restore: fetching incremental bundle $b failed" >&2; exit 1; }
+  done
+  for e in "$src"/repos/*.empty; do
+    [ -f "$e" ] || continue
+    repo=$(basename "$e" .empty)
+    rd="$root/repos/$repo.git"
+    if [ ! -d "$rd" ]; then
+      git init -q --bare -b main "$rd"
+      "$MF" hook install "$rd"
+    fi
+  done
+  for rf in "$src"/repos/*.refs; do
+    [ -f "$rf" ] || continue
+    repo=$(basename "$rf" .refs)
+    rd="$root/repos/$repo.git"
+    if [ ! -d "$rd" ]; then
+      git init -q --bare -b main "$rd"
+      "$MF" hook install "$rd"
+    fi
+    git --git-dir="$rd" for-each-ref --format='%(refname)' > "$ldir/refs-now"
+    while IFS= read -r r; do
+      [ -n "$r" ] || continue
+      if ! awk -v r="$r" '$2 == r { ok=1 } END { exit !ok }' "$rf"; then
+        git --git-dir="$rd" update-ref -d "$r"
+      fi
+    done < "$ldir/refs-now"
+    while IFS=' ' read -r oid r; do
+      [ -n "${oid:-}" ] || continue
+      [ -n "${r:-}" ] || continue
+      if ! git --git-dir="$rd" cat-file -e "$oid" 2>/dev/null; then
+        case "$r" in
+          refs/mf/queue/*)
+            echo "restore: warning: skipping $r ($oid) in $repo: its object is not in the restored repo (ephemeral queue candidate)" >&2
+            git --git-dir="$rd" update-ref -d "$r" 2>/dev/null || true
+            continue ;;
+          *)
+            echo "restore: layer $layer sets $r to $oid in $repo, but that object is not in the restored repo" >&2
+            exit 1 ;;
+        esac
+      fi
+      git --git-dir="$rd" update-ref --no-deref "$r" "$oid" || {
+        echo "restore: layer $layer sets $r to $oid in $repo, but that object is not in the restored repo" >&2; exit 1; }
+    done < "$rf"
+    git --git-dir="$rd" symbolic-ref HEAD refs/heads/main
+    git --git-dir="$rd" fsck --no-dangling --no-progress >/dev/null
+  done
+  # A repo deleted between the full and a daily is not resurrected from the full's bundle: every
+  # new-format layer lists .refs for each repo alive at that backup. Legacy backups have no .refs
+  # at all, so only remove repos when this layer has the new listing format.
+  has_refs=
+  for rf in "$src"/repos/*.refs; do
+    if [ -f "$rf" ]; then has_refs=1; break; fi
+  done
+  if [ -n "$has_refs" ]; then
+    for rd in "$root"/repos/*.git; do
+      [ -d "$rd" ] || continue
+      repo=$(basename "$rd" .git)
+      [ -f "$src/repos/$repo.refs" ] || rm -rf "$rd"
+    done
+  fi
+  last_src=$src
 done
-for e in "$src"/repos/*.empty; do
-  [ -e "$e" ] || continue
-  repo=$(basename "$e" .empty)
-  git init -q --bare -b main "$root/repos/$repo.git"
-  "$MF" hook install "$root/repos/$repo.git"
-done
+src=$last_src
 for f in users.toml mf.toml ci.toml audit.jsonl mf.db; do
   [ -e "$src/$f" ] && cp "$src/$f" "$root/$f"
 done

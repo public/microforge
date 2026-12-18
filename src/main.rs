@@ -122,7 +122,7 @@ enum BackupCmd {
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Download a backup from the S3 store for restore.sh: the newest tarball (or --name) and every package file.
+    /// Download a backup from the S3 store for restore.sh: the newest tarball (or --name), its base chain and every package file.
     Fetch {
         /// Where to put them: <into>/<tarball> and <into>/packages/.
         #[arg(long)]
@@ -157,6 +157,17 @@ enum BackupCmd {
         /// Where the package files are for --restore, by their paths below packages/.
         #[arg(long)]
         packages_dir: Option<PathBuf>,
+    },
+    /// List a manifest's backup chain oldest first: the weekly full, then each daily increment to this one (for restore.sh).
+    Chain {
+        /// The manifest file whose chain to read.
+        manifest: PathBuf,
+        /// Where the backup manifests are (default: the manifest's directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The backup key's full fingerprint (64 hex digits: sha256 of its raw 32-byte public key), when it isn't the committed backup-signing.pub key.
+        #[arg(long, alias = "fingerprint")]
+        key_fingerprint: Option<String>,
     },
     /// What the S3 store holds: each tarball's name, size and time, and the package files' count and size.
     List {
@@ -1143,6 +1154,11 @@ fn run(cli: Cli) -> Result<i32> {
                 println!("{}", backup::verify_restore(manifest, &dir, key_fingerprint.as_deref(), backup.as_deref(), packages_dir.as_deref())?);
             } else {
                 println!("{}", backup::verify_files(manifest, &dir, key_fingerprint.as_deref(), backup.as_deref())?);
+            }
+        }
+        Cmd::Backup { cmd: BackupCmd::Chain { manifest, dir, key_fingerprint } } => {
+            for name in backup::chain_names(manifest, dir.as_deref(), key_fingerprint.as_deref())? {
+                println!("{name}");
             }
         }
         Cmd::Backup { cmd: BackupCmd::List { root, config } } => {

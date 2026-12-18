@@ -616,9 +616,10 @@ To run mf as a wicket program instead (a box, its data on a kept volume), see
 
 `deploy/backup.sh` writes one tarball per run to `~/.microforge-backups`
 (newest 14 kept): a git bundle per repo with every ref (branches, CI and
-review notes, Beads' `refs/dolt`), plus a consistent copy of `mf.db` (tokens; `mf db
-snapshot`, so `MF` must name the mf binary, which mf serve sets for its own backups), `mf.toml`
-and the CI logs. With `MF_BACKUP_DEST=user@host:dir` it also rsyncs each one off the
+review notes, Beads' `refs/dolt`) and `repos/<repo>.refs` listing every ref exactly, plus a
+consistent copy of `mf.db` (tokens; `mf db snapshot`, so `MF` must name the mf binary, which mf
+serve sets for its own backups), `mf.toml` and the CI logs. With `MF_BACKUP_DEST=user@host:dir`
+it also rsyncs each one off the
 box, and packages (whose files never change) to `MF_BACKUP_DEST/packages/`
 incrementally rather than in every tarball. LFS objects are not in a tarball either: the LFS
 store is canonical and its cache refills on demand (Git LFS below). `deploy/mf-backup.timer` runs it
@@ -627,13 +628,24 @@ data root you can point `mf serve` at. The tarball is zstd where it's installed,
 restore.sh takes either. It is made in one pass over what it holds: the CI logs and the small files
 are read where they are (tar follows links to them), so nothing is copied beside it but each repo's
 bundle and mf.db's consistent copy, which go when it does (mf-2xh: the logs were copied too, 426 MB
-a day).
+a day). Without mf's env it makes full bundles; mf serve makes a weekly full backup and daily
+incremental ones relative to the previous successful backup (`repos/<repo>.inc.bundle`, with the
+previous refs as negatives when their commits still exist, and `repos/<repo>.refs` for deletions
+and moved refs). The base only advances after the tarball and its signed manifest are uploaded.
+A bundle is made before its refs listing, and an entry is written only when its object is in the
+bundle or the base chain (a ref moved or created while the backup ran is left out with a warning
+rather than naming an object the chain lacks); restore skips with a warning a `refs/mf/queue/*`
+entry whose object is absent (an ephemeral queue candidate) while any other missing ref fails.
 
 Where mf can't reach another machine by ssh (mf in a wicket box), mf.toml's `[backup]` has mf
 serve make one every `every_hours` itself: it runs backup.sh, uploads the tarball and any package
 files the store lacks to an S3 store (`[backup.s3]`: endpoint, bucket, region, prefix, key id,
 and the file holding the secret; signed with SigV4), and keeps the newest `keep` tarballs there.
-`mf backup now` makes one at once. Each backup also puts what a restore from scratch needs at the
+`mf backup now` makes one at once. It makes a full backup every seven days and an incremental
+daily on the previous successful backup; each manifest names its `base` (none for a full).
+Retention keeps the newest `keep` tarballs plus every ancestor in a kept backup's chain, so it
+never drops the full a kept daily needs; if a kept backup's manifest cannot be read or verified,
+pruning deletes nothing and fails loudly. Each backup also puts what a restore from scratch needs at the
 top of the store, beside the tarballs rather than inside them: `RESTORE.md` (deploy/RESTORE.md,
 filled in with the store's endpoint, bucket and prefix: a guide an agent can follow with nothing but
 the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its
@@ -649,16 +661,19 @@ and restore kit, without a manifest, and the run fails loudly (status, notify) r
 losing the data. `mf backup fetch` checks that signature against the pinned key built into mf (or
 a `--key-fingerprint` given on the command line: the full 64-hex sha256 of the key's raw 32 bytes,
 never just the key the bucket's manifest names), then checks the size and sha256 of every file it
-downloads; `mf backup verify --manifest <file> --dir <dir>` checks the manifest and files again;
+downloads and follows the manifest's `base` chain, downloading the full and each daily it needs;
+`mf backup verify --manifest <file> --dir <dir>` checks the manifest, its chain and files again;
 and `restore.sh` checks the manifest beside the tarball before extracting: its signature, the
-tarball's size and sha256, and - when given `<packages-dir>` - every package file under it (a
-tarball with no manifest is refused unless `--unverified` is given; local copies in
-`MF_BACKUP_DIR` have no manifest). `RESTORE.md`'s first step likewise verifies the manifest with
+tarball's size and sha256, its chain's manifests and tarballs, and - when given `<packages-dir>` -
+every package file under it, then applies the chain oldest first and sets every ref from each
+backup's `repos/<repo>.refs` (a single tarball with no manifest is refused unless `--unverified`
+is given, for a local full copy in `MF_BACKUP_DIR` which has no manifest). `RESTORE.md`'s first step likewise verifies the manifest with
 the pinned key and checks `tools/mf` and `restore.sh` before running either, and its commands are
 run as a test against the fake S3 store.
 Once a week `mf serve` runs `mf backup scrub` (also runnable by hand): it picks the newest
-tarball that has a signed manifest, re-checks the manifest's signature and every file it lists
-(its tarball, every package file in the store and the restore kit) streaming each from S3 into
+tarball that has a signed manifest, re-checks the manifest's signature, every file it lists
+(its tarball, every package file in the store and the restore kit) and its chain's manifests and
+tarballs, streaming each from S3 into
 sha256 with nothing written to disk, and rebuilds a random sample of 8 LFS objects from their
 manifests and chunks, checking each chunk and the whole object against its oid. The report's
 `backup_bytes` is the size of every manifest-listed file downloaded (the LFS sample's manifests

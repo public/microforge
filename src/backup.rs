@@ -189,6 +189,10 @@ pub struct Manifest {
     pub kind: String,
     pub backup: String,
     pub created: String,
+    /// The backup this one continues: its repo bundles are incrementals on this backup's refs.
+    /// None for a full backup (the weekly full, or a store from before incremental backups).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     pub files: Vec<ManifestFile>,
 }
 
@@ -318,9 +322,64 @@ fn check_file(path: &Path, f: &ManifestFile) -> Result<()> {
     Ok(())
 }
 
+/// The manifest entry for the backup tarball itself (`m.backup` under `prefix`).
+fn tarball_entry<'a>(m: &'a Manifest, prefix: &str) -> Result<&'a ManifestFile> {
+    let mut found = None;
+    for f in &m.files {
+        let rel = relative_key(&f.key, prefix)?;
+        if rel == m.backup {
+            if found.is_some() {
+                bail!("manifest lists its tarball {} twice", f.key);
+            }
+            found = Some(f);
+        }
+    }
+    found.with_context(|| format!("manifest: it does not list its own tarball {}", m.backup))
+}
+
+/// Follows `base` links from `manifest_path` in `dir`, verifying every manifest's signature with
+/// `expected`, and returns the chain oldest first (the weekly full first, this backup last).
+fn chain_in_dir(manifest_path: &Path, dir: &Path, expected: &PublicKey) -> Result<Vec<(PathBuf, Manifest)>> {
+    let mut out: Vec<(PathBuf, Manifest)> = Vec::new();
+    let mut path = manifest_path.to_path_buf();
+    let mut want_name: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let m = verify_manifest(&text, expected).with_context(|| format!("verifying {}", path.display()))?;
+        if let Some(n) = &want_name
+            && &m.backup != n
+        {
+            bail!("{}: its manifest names {} it is for {n}", path.display(), m.backup);
+        }
+        if !seen.insert(m.backup.clone()) {
+            bail!("backup chain loops at {}", m.backup);
+        }
+        manifest_prefix(&m)?;
+        let base = m.base.clone();
+        out.push((path.clone(), m));
+        match base {
+            None => break,
+            Some(base) => {
+                if base == out.last().unwrap().1.backup || seen.contains(&base) {
+                    bail!("backup chain loops at {base}");
+                }
+                if !is_bare_tarball_name(&base) {
+                    bail!("{}: base {base:?} is not a bare backup tarball file name", path.display());
+                }
+                want_name = Some(base.clone());
+                path = dir.join(format!("{base}.manifest"));
+            }
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
 /// Verifies `manifest_path`'s signature (against the pinned key, or `key_fingerprint` when given)
 /// and every file it lists under `dir`, relative to the backup's store prefix. With `backup`,
-/// the manifest must be for that tarball's file name.
+/// the manifest must be for that tarball's file name. A daily manifest's chain is followed too:
+/// every base manifest beside it must verify and its tarball must match its signed size/sha256.
 pub fn verify_files(manifest_path: &Path, dir: &Path, key_fingerprint: Option<&str>, backup: Option<&str>) -> Result<String> {
     let text = std::fs::read_to_string(manifest_path).with_context(|| format!("reading {}", manifest_path.display()))?;
     let expected = expected_key_for(&text, key_fingerprint)?;
@@ -341,15 +400,30 @@ pub fn verify_files(manifest_path: &Path, dir: &Path, key_fingerprint: Option<&s
         check_file(&dir.join(rel), f)?;
         n += 1;
     }
-    Ok(format!("manifest verified with key {}; {n} file(s) match sha256 and size in {}", expected.key_id, dir.display()))
+    let mut chain_note = String::new();
+    if m.base.is_some() {
+        let chain = chain_in_dir(manifest_path, dir, &expected)?;
+        for (_, cm) in chain.iter().take(chain.len().saturating_sub(1)) {
+            let cp = manifest_prefix(cm)?;
+            let t = tarball_entry(cm, &cp)?;
+            let rel = relative_key(&t.key, &cp)?;
+            check_file(&dir.join(rel), t).with_context(|| format!("verifying chain backup {}", cm.backup))?;
+            n += 1;
+        }
+        if chain.len() > 1 {
+            chain_note = format!("; chain of {} backup(s) verified", chain.len());
+        }
+    }
+    Ok(format!("manifest verified with key {}; {n} file(s) match sha256 and size in {}{chain_note}", expected.key_id, dir.display()))
 }
 
 /// Verifies just what restore.sh is about to use: the manifest's signature, the tarball in
-/// `backup_dir`, and (when `packages_dir` is given) the package files it lists under `packages/`,
-/// by their paths below `packages/` relative to `packages_dir`. The restore kit files listed in
-/// the manifest need not sit beside the tarball (they were verified when first fetched), and a
-/// restore with no packages argument verifies only the tarball it uses. Any extra file in
-/// `packages_dir` isn't in the signed manifest and is refused too.
+/// `backup_dir`, its base chain's manifests and tarballs, and (when `packages_dir` is given) the
+/// package files the newest manifest lists under `packages/`, by their paths below `packages/`
+/// relative to `packages_dir`. The restore kit files listed in the manifest need not sit beside
+/// the tarball (they were verified when first fetched), and a restore with no packages argument
+/// verifies only the tarballs it uses. Any extra file in `packages_dir` isn't in the signed
+/// manifest and is refused too.
 pub fn verify_restore(
     manifest_path: &Path,
     backup_dir: &Path,
@@ -366,24 +440,27 @@ pub fn verify_restore(
         bail!("{}: this manifest is for {}, not {b}", manifest_path.display(), m.backup);
     }
     let prefix = manifest_prefix(&m)?;
+    let chain = chain_in_dir(manifest_path, backup_dir, &expected)?;
     let mut seen = std::collections::HashSet::new();
-    let mut tarball = None;
     let mut packages = vec![];
     for f in &m.files {
         if !seen.insert(f.key.as_str()) {
             bail!("manifest lists {} twice", f.key);
         }
         let rel = relative_key(&f.key, &prefix)?;
-        if rel == m.backup {
-            if tarball.replace(f).is_some() {
-                bail!("manifest lists its tarball {} twice", f.key);
-            }
-        } else if let Some(p) = rel.strip_prefix("packages/") {
+        if rel != m.backup
+            && let Some(p) = rel.strip_prefix("packages/")
+        {
             packages.push((p.to_string(), f));
         }
     }
-    let tarball = tarball.with_context(|| format!("manifest: it does not list its own tarball {}", m.backup))?;
-    check_file(&backup_dir.join(&m.backup), tarball)?;
+    // Every backup in the chain has its own tarball beside the newest one, checked against its manifest.
+    for (_, cm) in &chain {
+        let cp = manifest_prefix(cm)?;
+        let t = tarball_entry(cm, &cp)?;
+        let rel = relative_key(&t.key, &cp)?;
+        check_file(&backup_dir.join(rel), t).with_context(|| format!("verifying chain backup {}", cm.backup))?;
+    }
     let mut n = 0;
     if let Some(pd) = packages_dir {
         let mut listed = std::collections::HashSet::new();
@@ -402,10 +479,22 @@ pub fn verify_restore(
             }
         }
     }
+    let chain_note = if chain.len() > 1 { format!("; chain of {} backup(s) verified", chain.len()) } else { String::new() };
     Ok(format!(
-        "manifest verified with key {}; tarball {} and {n} package file(s) match sha256 and size",
+        "manifest verified with key {}; tarball {} and {n} package file(s) match sha256 and size{chain_note}",
         expected.key_id, m.backup
     ))
+}
+
+/// The names in a manifest's chain, oldest first (the weekly full first, `manifest` last), each
+/// manifest verified with the pinned key or `key_fingerprint` and read from `dir` (default: the
+/// manifest's directory).
+pub fn chain_names(manifest_path: &Path, dir: Option<&Path>, key_fingerprint: Option<&str>) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(manifest_path).with_context(|| format!("reading {}", manifest_path.display()))?;
+    let expected = expected_key_for(&text, key_fingerprint)?;
+    let dir = dir.map(Path::to_path_buf).unwrap_or_else(|| manifest_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf());
+    let chain = chain_in_dir(manifest_path, &dir, &expected)?;
+    Ok(chain.into_iter().map(|(_, m)| m.backup).collect())
 }
 
 /// Every published file under a packages directory (relative path, full path), skipping uploads
@@ -452,11 +541,180 @@ fn digest_file(path: &Path) -> Result<(u64, String)> {
 /// A backup tarball's key in the store, not a `.manifest` beside it.
 pub(crate) fn is_tarball_key(key: &str) -> bool {
     let name = key.rsplit('/').next().unwrap_or(key);
-    name.starts_with("mf-backup-") && (name.ends_with(".tar.gz") || name.ends_with(".tar.zst"))
+    is_bare_tarball_name(name)
 }
 
-/// One backup: the tarball, uploaded; new package files, uploaded; old tarballs in the store, removed;
-/// and a signed manifest of the tarball, every package file in the store and the restore kit.
+/// Whether `name` is a bare backup tarball file name (no directory part or `..`), as every
+/// manifest's `base` and a tarball key's last component must be before it is joined to a path or
+/// store key.
+fn is_bare_tarball_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+        && name.starts_with("mf-backup-")
+        && (name.ends_with(".tar.gz") || name.ends_with(".tar.zst"))
+}
+
+/// A weekly full backup every seven days; the daily backups in between are incrementals relative
+/// to the previous successful backup (Alex, 2026-12-05).
+const FULL_EVERY_HOURS: i64 = 7 * 24;
+/// The last successful signed backup's chain state, beside the local tarballs.
+const CHAIN_STATE: &str = ".backup-state";
+/// The refs listings of successful backups, by backup file name (`<dir>/repos/<repo>.refs`).
+const REFS_DIR: &str = ".backup-refs";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ChainState {
+    /// The last backup a new incremental may build on (only advanced after a signed upload).
+    base: Option<String>,
+    /// The last full backup and when it was made.
+    full: Option<String>,
+    full_at: Option<String>,
+}
+
+fn read_chain_state(c: &BackupConfig) -> Option<ChainState> {
+    let text = std::fs::read_to_string(c.dir.join(CHAIN_STATE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_chain_state(c: &BackupConfig, state: &ChainState) -> Result<()> {
+    let tmp = c.dir.join(format!(".backup-state-{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
+    std::fs::rename(&tmp, c.dir.join(CHAIN_STATE))?;
+    Ok(())
+}
+
+struct BackupPlan {
+    full: bool,
+    base: Option<String>,
+}
+
+fn plan_backup(state: Option<&ChainState>, c: &BackupConfig, in_store: &std::collections::HashSet<String>, now: chrono::DateTime<chrono::Utc>) -> BackupPlan {
+    let base = state.and_then(|s| s.base.clone()).filter(|b| {
+        in_store.contains(b) && c.dir.join(REFS_DIR).join(b).join("repos").is_dir()
+    });
+    let full_due = state
+        .and_then(|s| s.full_at.as_deref())
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .is_none_or(|t| now.signed_duration_since(t.with_timezone(&chrono::Utc)) >= chrono::Duration::hours(FULL_EVERY_HOURS));
+    match base {
+        Some(base) if !full_due => BackupPlan { full: false, base: Some(base) },
+        _ => BackupPlan { full: true, base: None },
+    }
+}
+
+fn run_backup_script(root: &Root, c: &BackupConfig, full: bool, base: Option<&str>, snapshot: &Path) -> Result<()> {
+    let mut cmd = Command::new("sh");
+    cmd.arg(&c.script)
+        .env("MF_ROOT", &root.dir)
+        // backup.sh snapshots mf.db with this same binary (mf db snapshot).
+        .env("MF", std::env::current_exe().context("finding mf's own path")?)
+        .env("MF_BACKUP_DIR", &c.dir)
+        .env("MF_BACKUP_KEEP", c.keep_local.to_string())
+        .env("MF_BACKUP_REFS_OUT", snapshot)
+        .env_remove("MF_BACKUP_DEST");
+    if full {
+        cmd.env("MF_BACKUP_FULL", "1").env_remove("MF_BACKUP_BASE_DIR");
+    } else {
+        cmd.env("MF_BACKUP_FULL", "0").env("MF_BACKUP_BASE_DIR", c.dir.join(REFS_DIR).join(base.context("an incremental backup needs a base")?));
+    }
+    let out = cmd.output().with_context(|| format!("running {}", c.script.display()))?;
+    if !out.status.success() {
+        bail!("{} failed: {}", c.script.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+fn save_refs_snapshot(c: &BackupConfig, name: &str, snapshot: tempfile::TempDir) -> Result<()> {
+    let dir = c.dir.join(REFS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    let kept = snapshot.keep();
+    let dest = dir.join(name);
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)?;
+    }
+    std::fs::rename(&kept, &dest).with_context(|| format!("saving the refs snapshot for {name}"))?;
+    for e in std::fs::read_dir(&dir)? {
+        let e = e?;
+        if e.file_name().to_string_lossy() != name {
+            std::fs::remove_dir_all(e.path()).ok();
+        }
+    }
+    Ok(())
+}
+
+/// The base a stored backup's signed manifest names: Ok(None) for a verified full or old-format
+/// manifest, Err when the manifest cannot be read, verified, or names an unsafe base. A failure
+/// here must abort pruning, never look like a full backup whose chain can be dropped.
+fn stored_base(s3: &Client, expected: &PublicKey, key: &str) -> Result<Option<String>> {
+    let manifest_key = format!("{key}.manifest");
+    let text = s3.get_string(&manifest_key).with_context(|| format!("reading {manifest_key} of a kept backup"))?;
+    let m = verify_manifest(&text, expected).with_context(|| format!("verifying {manifest_key} of a kept backup"))?;
+    if let Some(b) = &m.base
+        && !is_bare_tarball_name(b)
+    {
+        bail!("{manifest_key}: base {b:?} is not a bare backup tarball file name");
+    }
+    Ok(m.base)
+}
+
+/// Removes tarballs beyond the newest `keep`, but never one that is in the chain of a kept backup
+/// (so a kept daily keeps the weekly full and dailies it needs). Any error reading or verifying a
+/// kept backup's manifest aborts pruning before anything is deleted: failing open would delete the
+/// full a kept daily needs after one bad GET.
+fn prune_tarballs(s3: &Client, c: &BackupConfig, expected: &PublicKey, new_key: &str, new_base: Option<&str>) -> Result<usize> {
+    let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
+    tarballs.sort();
+    if tarballs.len() <= c.keep {
+        return Ok(0);
+    }
+    let start = tarballs.len() - c.keep;
+    let mut needed: std::collections::HashSet<String> = tarballs[start..].iter().cloned().collect();
+    let mut stack: Vec<String> = needed.iter().cloned().collect();
+    while let Some(k) = stack.pop() {
+        let base = if k == new_key {
+            match new_base {
+                Some(b) if !is_bare_tarball_name(b) => bail!("new backup {k} names an unsafe base {b:?}"),
+                other => other.map(str::to_string),
+            }
+        } else {
+            match stored_base(s3, expected, &k) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("mf backup: not pruning old backups: cannot read the chain of kept backup {k}: {e:#}");
+                    return Err(e.context(format!("not pruning old backups: cannot read the chain of kept backup {k}")));
+                }
+            }
+        };
+        if let Some(b) = base {
+            let bk = s3.key(&b);
+            if tarballs.binary_search(&bk).is_ok() {
+                if needed.insert(bk.clone()) {
+                    stack.push(bk);
+                }
+            } else {
+                eprintln!("mf backup: not pruning old backups: kept backup {k} needs base {b}, which is not in the store");
+                bail!("not pruning old backups: kept backup {k} needs base {b}, which is not in the store");
+            }
+        }
+    }
+    let mut gone = 0;
+    for k in tarballs {
+        if !needed.contains(&k) {
+            s3.delete(&k)?;
+            s3.delete(&format!("{k}.manifest"))?;
+            gone += 1;
+        }
+    }
+    Ok(gone)
+}
+
+/// One backup: the tarball and restore kit, uploaded; new package files, uploaded; old tarballs in
+/// the store beyond `keep` and no longer needed by a kept backup's chain, removed; and a signed
+/// manifest of the tarball, every package file in the store and the restore kit. The tarball is a
+/// weekly full set of repo bundles, or a daily set of incremental bundles on the previous backup.
 /// Returns what it did, for the log.
 pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
     let store = LocalPackageStore::new(&root.dir);
@@ -469,24 +727,28 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     // error at the end so the run is loud (status, notify) (mf-9e8.1 review).
     let signing = signing_key_for(c);
     std::fs::create_dir_all(&c.dir)?;
-    let out = Command::new("sh")
-        .arg(&c.script)
-        .env("MF_ROOT", &root.dir)
-        // backup.sh snapshots mf.db with this same binary (mf db snapshot).
-        .env("MF", std::env::current_exe().context("finding mf's own path")?)
-        .env("MF_BACKUP_DIR", &c.dir)
-        .env("MF_BACKUP_KEEP", c.keep_local.to_string())
-        .env_remove("MF_BACKUP_DEST")
-        .output()
-        .with_context(|| format!("running {}", c.script.display()))?;
-    if !out.status.success() {
-        bail!("{} failed: {}", c.script.display(), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let tarball = newest_tarball(&c.dir)?.context("backup.sh made no tarball")?;
-    let name = tarball.file_name().unwrap().to_string_lossy().to_string();
     // This process's client for the backup's config: a backup's own uploads reuse one connection,
     // and a second backup or a `mf backup list` beside it reuses it too (mf-1l2.11).
     let s3 = Client::shared(c.s3.clone())?;
+    let store_tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
+    let prefix = s3.key("");
+    let in_store: std::collections::HashSet<String> = store_tarballs.iter().map(|k| k.strip_prefix(&prefix).unwrap_or(k).to_string()).collect();
+    let state = read_chain_state(c);
+    let mut plan = plan_backup(state.as_ref(), c, &in_store, chrono::Utc::now());
+    let mut snapshot = tempfile::Builder::new().prefix(".next-refs-").tempdir_in(&c.dir)?;
+    run_backup_script(root, c, plan.full, plan.base.as_deref(), snapshot.path())?;
+    let mut tarball = newest_tarball(&c.dir)?.context("backup.sh made no tarball")?;
+    let mut name = tarball.file_name().unwrap().to_string_lossy().to_string();
+    // A second backup in the same second would collide with its own base: make it a full instead
+    // of uploading an incremental tarball over the full it depends on.
+    if plan.base.as_deref() == Some(name.as_str()) {
+        drop(snapshot);
+        plan = BackupPlan { full: true, base: None };
+        snapshot = tempfile::Builder::new().prefix(".next-refs-").tempdir_in(&c.dir)?;
+        run_backup_script(root, c, plan.full, plan.base.as_deref(), snapshot.path())?;
+        tarball = newest_tarball(&c.dir)?.context("backup.sh made no tarball")?;
+        name = tarball.file_name().unwrap().to_string_lossy().to_string();
+    }
     s3.put_file(&s3.key(&name), &tarball)?;
     let (tarball_size, tarball_sha) = digest_file(&tarball)?;
     let tarball_entry = ManifestFile { key: s3.key(&name), size: tarball_size, sha256: tarball_sha };
@@ -521,15 +783,6 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
             have.insert(key);
             sent += 1;
         }
-    }
-
-    // The newest `keep` tarballs stay in the store, each with its manifest; older ones go together.
-    let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
-    tarballs.sort();
-    let gone = tarballs.len().saturating_sub(c.keep);
-    for k in &tarballs[..gone] {
-        s3.delete(k)?;
-        s3.delete(&format!("{k}.manifest"))?;
     }
 
     let signing = match signing {
@@ -568,7 +821,8 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     if let Some(w) = files.windows(2).find(|w| w[0].key == w[1].key) {
         bail!("manifest would list {} twice", w[0].key);
     }
-    let manifest = Manifest { v: 1, kind: "mf-backup-manifest".into(), backup: name.clone(), created: crate::base::now(), files };
+    let created = crate::base::now();
+    let manifest = Manifest { v: 1, kind: "mf-backup-manifest".into(), backup: name.clone(), created: created.clone(), base: plan.base.clone(), files };
     let text = sign_manifest(&signing.key, &manifest)?;
     // Check what is about to be uploaded against the pinned public key, as a restore will.
     let checked = verify_manifest(&text, &signing.expected).context("checking the backup manifest just signed")?;
@@ -581,7 +835,18 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     let put = s3.put_file(&manifest_key, &tmp);
     std::fs::remove_file(&tmp).ok();
     put?;
-    Ok(format!("{name} uploaded; {sent} package file(s) uploaded, {removed} removed; {gone} old tarball(s) removed from the store; {tools}; manifest {name}.manifest signed by {}", signing.id))
+
+    let gone = prune_tarballs(&s3, c, &signing.expected, &s3.key(&name), plan.base.as_deref())?;
+    // Only now that the tarball and its signed manifest are in the store does the base advance.
+    let next = ChainState {
+        base: Some(name.clone()),
+        full: if plan.full { Some(name.clone()) } else { state.as_ref().and_then(|s| s.full.clone()) },
+        full_at: if plan.full { Some(created) } else { state.as_ref().and_then(|s| s.full_at.clone()) },
+    };
+    save_refs_snapshot(c, &name, snapshot)?;
+    save_chain_state(c, &next)?;
+    let kind = if plan.full { "full".to_string() } else { format!("incremental on {}", plan.base.as_deref().unwrap_or("?")) };
+    Ok(format!("{name} uploaded ({kind}); {sent} package file(s) uploaded, {removed} removed; {gone} old tarball(s) removed from the store; {tools}; manifest {name}.manifest signed by {}", signing.id))
 }
 
 /// The guide an agent restores from (deploy/RESTORE.md), filled in with this store's endpoint,
@@ -702,39 +967,76 @@ pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path, key_fingerprint:
 pub(crate) fn verify_for_scrub(c: &BackupConfig, s3: &Client, name: &str) -> Result<Fetched> {
     let expected = expected_public_key(c)?;
     let key = if name.starts_with(&c.s3.prefix) { name.to_string() } else { s3.key(name) };
-    let file = key.rsplit('/').next().unwrap_or(&key).to_string();
-    let manifest_key = format!("{key}.manifest");
-    let text = s3.get_string(&manifest_key).with_context(|| format!("fetching {manifest_key}: this backup has no signed manifest to verify"))?;
-    let m = verify_manifest(&text, &expected).with_context(|| format!("verifying {manifest_key}"))?;
-    if m.backup != file {
-        bail!("{manifest_key}: its manifest names {} it is for {}, not {file}", m.backup, manifest_key);
-    }
-    let prefix = manifest_prefix(&m)?;
-    if prefix != c.s3.prefix {
-        bail!("{manifest_key}: its files are under {prefix:?}, not this store's prefix {:?}", c.s3.prefix);
+    // Follow the chain back to its full: each manifest is verified against the same backup key.
+    let mut chain: Vec<(String, Manifest, String)> = Vec::new();
+    let mut cur = key.clone();
+    let mut seen_backups = std::collections::HashSet::new();
+    loop {
+        let manifest_key = format!("{cur}.manifest");
+        let file = cur.rsplit('/').next().unwrap_or(&cur).to_string();
+        let text = s3.get_string(&manifest_key).with_context(|| format!("fetching {manifest_key}: this backup has no signed manifest to verify"))?;
+        let m = verify_manifest(&text, &expected).with_context(|| format!("verifying {manifest_key}"))?;
+        if m.backup != file {
+            bail!("{manifest_key}: its manifest names {} it is for {}, not {file}", m.backup, manifest_key);
+        }
+        let prefix = manifest_prefix(&m)?;
+        if prefix != c.s3.prefix {
+            bail!("{manifest_key}: its files are under {prefix:?}, not this store's prefix {:?}", c.s3.prefix);
+        }
+        if !seen_backups.insert(m.backup.clone()) {
+            bail!("backup chain loops at {}", m.backup);
+        }
+        let base = m.base.clone();
+        chain.push((cur.clone(), m, prefix));
+        match base {
+            None => break,
+            Some(b) => {
+                if !is_bare_tarball_name(&b) {
+                    bail!("{manifest_key}: its base {b:?} is not a bare backup tarball file name");
+                }
+                cur = s3.key(&b);
+            }
+        }
     }
     let mut files = 0u64;
     let mut total_bytes = 0u64;
-    let mut seen = std::collections::HashSet::new();
-    for f in &m.files {
-        if !seen.insert(f.key.as_str()) {
-            bail!("{manifest_key}: lists {} twice", f.key);
+    for (i, (_, m, prefix)) in chain.iter().enumerate() {
+        if i == 0 {
+            let manifest_key = format!("{}.manifest", chain[0].0);
+            let mut seen = std::collections::HashSet::new();
+            for f in &m.files {
+                if !seen.insert(f.key.as_str()) {
+                    bail!("{manifest_key}: lists {} twice", f.key);
+                }
+                relative_key(&f.key, prefix)?;
+                let (size, sha256) = s3.get_digest(&f.key).with_context(|| format!("fetching {} for {}", f.key, m.backup))?;
+                if size != f.size || sha256 != f.sha256 {
+                    bail!(
+                        "{}: size {size} (the manifest says {}), sha256 {sha256} (the manifest says {})",
+                        f.key, f.size, f.sha256
+                    );
+                }
+                files += 1;
+                total_bytes += f.size;
+            }
+        } else {
+            let t = tarball_entry(m, prefix)?;
+            let (size, sha256) = s3.get_digest(&t.key).with_context(|| format!("fetching chain backup {} for {}", t.key, m.backup))?;
+            if size != t.size || sha256 != t.sha256 {
+                bail!(
+                    "{}: size {size} (the manifest says {}), sha256 {sha256} (the manifest says {})",
+                    t.key, t.size, t.sha256
+                );
+            }
+            files += 1;
+            total_bytes += t.size;
         }
-        relative_key(&f.key, &prefix)?;
-        let (size, sha256) = s3.get_digest(&f.key).with_context(|| format!("fetching {} for {}", f.key, m.backup))?;
-        if size != f.size || sha256 != f.sha256 {
-            bail!(
-                "{}: size {size} (the manifest says {}), sha256 {sha256} (the manifest says {})",
-                f.key, f.size, f.sha256
-            );
-        }
-        files += 1;
-        total_bytes += f.size;
     }
+    let chain_note = if chain.len() > 1 { format!(", chain of {} backup(s)", chain.len()) } else { String::new() };
     Ok(Fetched {
         files,
         bytes: total_bytes,
-        summary: format!("{} verified with key {} ({files} file(s), {total_bytes} bytes)", key, expected.key_id),
+        summary: format!("{} verified with key {} ({files} file(s), {total_bytes} bytes{chain_note})", key, expected.key_id),
     })
 }
 
@@ -755,33 +1057,76 @@ where
     }
     let file = key.rsplit('/').next().unwrap_or(&key).to_string();
     std::fs::create_dir_all(into).with_context(|| format!("creating {}", into.display()))?;
-    // The manifest comes first: nothing else is downloaded before its signature verifies.
-    let manifest_key = format!("{key}.manifest");
-    let manifest_path = into.join(format!("{file}.manifest"));
-    s3.get_file(&manifest_key, &manifest_path).with_context(|| format!("fetching {manifest_key}: this backup has no signed manifest to verify"))?;
-    let text = std::fs::read_to_string(&manifest_path)?;
-    let expected = expected_for(&text)?;
-    let m = verify_manifest(&text, &expected).with_context(|| format!("verifying {manifest_key}"))?;
-    if m.backup != file {
-        bail!("{manifest_key}: its manifest names {} it is for {}, not {file}", m.backup, manifest_key);
+    // Every manifest in the chain is verified before any tarball or other file is downloaded.
+    // The requested backup is fetched first, then its base manifests back to the full.
+    let mut chain_newest: Vec<(String, Manifest, String)> = Vec::new();
+    let mut cur = key.clone();
+    let mut expected: Option<PublicKey> = None;
+    let mut expected_for = Some(expected_for);
+    let mut seen_backups = std::collections::HashSet::new();
+    loop {
+        let manifest_key = format!("{cur}.manifest");
+        let file = cur.rsplit('/').next().unwrap_or(&cur).to_string();
+        let manifest_path = into.join(format!("{file}.manifest"));
+        s3.get_file(&manifest_key, &manifest_path)
+            .with_context(|| format!("fetching {manifest_key}: this backup has no signed manifest to verify"))?;
+        let text = std::fs::read_to_string(&manifest_path)?;
+        if expected.is_none() {
+            expected = Some((expected_for.take().unwrap())(&text)?);
+        }
+        let expected = expected.as_ref().unwrap();
+        let m = verify_manifest(&text, expected).with_context(|| format!("verifying {manifest_key}"))?;
+        if m.backup != file {
+            bail!("{manifest_key}: its manifest names {} it is for {}, not {file}", m.backup, manifest_key);
+        }
+        let prefix = manifest_prefix(&m)?;
+        if prefix != c.s3.prefix {
+            bail!("{manifest_key}: its files are under {prefix:?}, not this store's prefix {:?}", c.s3.prefix);
+        }
+        if chain_newest.is_empty() {
+            let mut newest_keys = std::collections::HashSet::new();
+            for f in &m.files {
+                if !newest_keys.insert(f.key.as_str()) {
+                    bail!("{}: manifest lists {} twice", manifest_path.display(), f.key);
+                }
+            }
+        }
+        if !seen_backups.insert(m.backup.clone()) {
+            bail!("backup chain loops at {}", m.backup);
+        }
+        let base = m.base.clone();
+        chain_newest.push((cur.clone(), m, prefix));
+        match base {
+            None => break,
+            Some(b) => {
+                if !is_bare_tarball_name(&b) {
+                    bail!("{manifest_key}: its base {b:?} is not a bare backup tarball file name");
+                }
+                cur = s3.key(&b);
+            }
+        }
     }
-    let prefix = manifest_prefix(&m)?;
-    if prefix != c.s3.prefix {
-        bail!("{manifest_key}: its files are under {prefix:?}, not this store's prefix {:?}", c.s3.prefix);
-    }
+    let expected = expected.expect("the first manifest set the expected key");
     let mut tarball_size = 0u64;
     let mut files = 0u64;
     let mut total_bytes = 0u64;
     let mut packages = 0u64;
     let mut packages_bytes = 0u64;
     let mut seen = std::collections::HashSet::new();
-    for f in &m.files {
+    // The requested backup's manifest lists every package file and restore kit file beside its tarball.
+    let (_, newest_m, newest_prefix) = &chain_newest[0];
+    let mut downloads: Vec<(&ManifestFile, &str, bool)> = newest_m.files.iter().map(|f| (f, newest_prefix.as_str(), true)).collect();
+    // Older chain backups only need their tarballs beside their manifests for restore.sh.
+    for (_, m, prefix) in chain_newest.iter().skip(1) {
+        downloads.push((tarball_entry(m, prefix)?, prefix.as_str(), false));
+    }
+    for (f, prefix, counted_packages) in downloads {
         if !seen.insert(f.key.as_str()) {
-            bail!("{manifest_key}: lists {} twice", f.key);
+            continue;
         }
-        let rel = relative_key(&f.key, &prefix)?;
+        let rel = relative_key(&f.key, prefix)?;
         let dest = into.join(rel);
-        s3.get_file(&f.key, &dest).with_context(|| format!("fetching {} for {}", f.key, m.backup))?;
+        s3.get_file(&f.key, &dest).with_context(|| format!("fetching {} for {}", f.key, file))?;
         if let Err(e) = check_file(&dest, f) {
             std::fs::remove_file(&dest).ok();
             return Err(e).with_context(|| format!("verifying downloaded {}", f.key));
@@ -790,13 +1135,14 @@ where
         total_bytes += f.size;
         if f.key == key {
             tarball_size = f.size;
-        } else if f.key.strip_prefix(&format!("{prefix}packages/")).is_some() {
+        } else if counted_packages && f.key.strip_prefix(&format!("{prefix}packages/")).is_some() {
             packages += 1;
             packages_bytes += f.size;
         }
     }
+    let chain_note = if chain_newest.len() > 1 { format!(", chain of {} backup(s)", chain_newest.len()) } else { String::new() };
     let summary = format!(
-        "{} ({tarball_size} bytes), manifest verified with key {}, and {packages} package file(s) ({packages_bytes} bytes) in {}",
+        "{} ({tarball_size} bytes){chain_note}, manifest verified with key {}, and {packages} package file(s) ({packages_bytes} bytes) in {}",
         into.join(&file).display(),
         expected.key_id,
         into.display()
@@ -1343,10 +1689,17 @@ mod tests {
         let (endpoint, objects) = fake_s3();
         let mut c = a_config(d.path(), endpoint);
         stand_in_mf();
-        // Put two older tarballs (and manifests) in the store directly; the new backup makes three.
+        // Put two older tarballs (and signed full manifests) in the store directly; the new backup makes three.
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
         for n in ["mf/mf-backup-20261128T000000Z.tar.gz", "mf/mf-backup-20261129T000000Z.tar.gz"] {
-            objects.lock().unwrap().insert(n.into(), b"old".to_vec());
-            objects.lock().unwrap().insert(format!("{n}.manifest"), b"{}".to_vec());
+            let name = n.rsplit('/').next().unwrap();
+            let body = b"old".to_vec();
+            let f = ManifestFile { key: n.into(), size: body.len() as u64, sha256: sha256_hex(&body) };
+            let m = Manifest {
+                v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-11-28T00:00:00Z".into(), base: None, files: vec![f],
+            };
+            objects.lock().unwrap().insert(n.into(), body);
+            objects.lock().unwrap().insert(format!("{n}.manifest"), sign_manifest(&key, &m).unwrap().into_bytes());
         }
         c.keep = 2;
         run_once(&root, &c).unwrap();
@@ -1696,5 +2049,309 @@ mod tests {
         let e = format!("{:#}", fetch(&c, None, &into, Some(&fp)).unwrap_err());
         assert!(e.contains("no signed manifest") && e.contains(&manifest_key), "{e}");
         assert!(!into.join("mf-backup-20261130T000000Z.tar.gz").exists());
+    }
+
+    #[test]
+    fn daily_backups_bundle_only_new_objects_and_no_change_day_adds_no_bundle() {
+        // mf-o1a: a weekly full bundle per repo, then daily bundles relative to the previous
+        // backup. Refs are snapshotted exactly; a deleted branch and a moved ref restore from that
+        // listing, a no-new-objects day writes no bundle, and a base ref missing from the repo is
+        // filtered before it can become a failed prerequisite.
+        let f = crate::testfx::fx();
+        let root = &f.forge.root.dir;
+        let old_gone = f.commit("agent/gone", Some("main"), "gone");
+        let old_move = f.commit("agent/move", Some("main"), "move0");
+        let bin = stand_in_mf_exe(f.d.path());
+        let backups = f.d.path().join("backups");
+        let run = |full: bool, base: Option<&Path>, snap: &Path| -> PathBuf {
+            std::thread::sleep(Duration::from_millis(1050)); // backup.sh names tarballs by the second
+            let mut cmd = Command::new("sh");
+            cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+                .env("MF_ROOT", root)
+                .env("MF", &bin)
+                .env("MF_BACKUP_DIR", &backups)
+                .env("MF_BACKUP_KEEP", "14")
+                .env("MF_BACKUP_FORMAT", "gzip")
+                .env("MF_BACKUP_FULL", if full { "1" } else { "0" })
+                .env("MF_BACKUP_REFS_OUT", snap)
+                .env_remove("MF_BACKUP_DEST");
+            if let Some(b) = base {
+                cmd.env("MF_BACKUP_BASE_DIR", b);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "backup.sh failed: {}", String::from_utf8_lossy(&out.stderr));
+            newest_tarball(&backups).unwrap().unwrap()
+        };
+        let names = |t: &Path| String::from_utf8(Command::new("tar").arg("tzf").arg(t).output().unwrap().stdout).unwrap();
+
+        let s1 = tempfile::tempdir().unwrap();
+        let full = run(true, None, s1.path());
+        let n1 = names(&full);
+        assert!(n1.lines().any(|l| l.ends_with("/repos/r.bundle")) && n1.lines().any(|l| l.ends_with("/repos/r.refs")), "{n1}");
+        assert!(!n1.contains(".inc.bundle"), "{n1}");
+        assert!(std::fs::read_to_string(s1.path().join("repos/r.refs")).unwrap().contains("refs/heads/agent/gone"));
+
+        // A new main commit, a deleted branch, a force-moved ref, and a stale base ref that no
+        // longer resolves in this repo (cat-file -e drops it from the negatives).
+        let main2 = f.commit("main", Some("main"), "daily");
+        let dg = Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "-d", "refs/heads/agent/gone"]).output().unwrap();
+        assert!(dg.status.success(), "{}", String::from_utf8_lossy(&dg.stderr));
+        let move2 = f.commit("agent/move", Some("main"), "moved");
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join("repos")).unwrap();
+        let mut brefs = std::fs::read_to_string(s1.path().join("repos/r.refs")).unwrap();
+        brefs.push_str(&format!("{} refs/heads/ghost\n", "de".repeat(20)));
+        std::fs::write(base.path().join("repos/r.refs"), brefs).unwrap();
+        let s2 = tempfile::tempdir().unwrap();
+        let inc = run(false, Some(base.path()), s2.path());
+        let n2 = names(&inc);
+        assert!(n2.lines().any(|l| l.ends_with("/repos/r.inc.bundle")) && n2.lines().any(|l| l.ends_with("/repos/r.refs")), "{n2}");
+        assert!(!n2.contains("/repos/r.bundle"), "a daily tarball has no full bundle: {n2}");
+        let refs2 = std::fs::read_to_string(s2.path().join("repos/r.refs")).unwrap();
+        assert!(refs2.contains(&format!("{main2} refs/heads/main")), "{refs2}");
+        assert!(refs2.contains(&format!("{move2} refs/heads/agent/move")), "{refs2}");
+        assert!(!refs2.contains("refs/heads/agent/gone"), "the deleted branch is only in the refs snapshot: {refs2}");
+        assert_ne!(old_gone, old_move);
+        assert_ne!(old_move, move2);
+
+        // A ref moved to a commit that already exists needs no bundle objects: the refs listing
+        // carries it. The same holds when the branch was unchanged.
+        std::thread::sleep(Duration::from_millis(1050));
+        let g = Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "refs/tags/v1", &main2]).output().unwrap();
+        assert!(g.status.success(), "{}", String::from_utf8_lossy(&g.stderr));
+        let s3 = tempfile::tempdir().unwrap();
+        let noop = run(false, Some(s2.path()), s3.path());
+        let n3 = names(&noop);
+        assert!(n3.lines().any(|l| l.ends_with("/repos/r.refs")) && !n3.contains(".inc.bundle"), "no new objects: no incremental bundle: {n3}");
+        let refs3 = std::fs::read_to_string(s3.path().join("repos/r.refs")).unwrap();
+        assert!(refs3.contains(&format!("{main2} refs/tags/v1")), "{refs3}");
+    }
+
+    #[test]
+    fn backup_plan_is_weekly_full_and_base_advances_only_when_usable() {
+        let d = tempfile::tempdir().unwrap();
+        let c = a_config(d.path(), "http://127.0.0.1:1".into());
+        let now = chrono::Utc::now();
+        let recent = (now - chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old = (now - chrono::Duration::hours(FULL_EVERY_HOURS + 1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let s = ChainState { base: Some("mf-backup-1.tar.gz".into()), full: Some("mf-backup-0.tar.gz".into()), full_at: Some(recent.clone()) };
+        let st: std::collections::HashSet<String> = ["mf-backup-1.tar.gz".into()].into_iter().collect();
+        std::fs::create_dir_all(c.dir.join(REFS_DIR).join("mf-backup-1.tar.gz/repos")).unwrap();
+        let p = plan_backup(Some(&s), &c, &st, now);
+        assert!(!p.full && p.base.as_deref() == Some("mf-backup-1.tar.gz"), "recent daily is incremental");
+        let p = plan_backup(Some(&ChainState { full_at: Some(old), ..s.clone() }), &c, &st, now);
+        assert!(p.full && p.base.is_none(), "a week on it is a full backup");
+        let p = plan_backup(None, &c, &st, now);
+        assert!(p.full && p.base.is_none(), "no state: full");
+        let p = plan_backup(Some(&s), &c, &std::collections::HashSet::new(), now);
+        assert!(p.full && p.base.is_none(), "base not in the store: full");
+        let f = crate::testfx::fx();
+        let d2 = tempfile::tempdir().unwrap();
+        let (endpoint, _objects) = fake_s3();
+        let mut c2 = a_config(d2.path(), endpoint);
+        stand_in_mf();
+        // A successful backup advances the base and saves its refs snapshot.
+        assert!(run_once(&f.forge.root, &c2).unwrap().contains("full"));
+        let st1 = std::fs::read_to_string(c2.dir.join(CHAIN_STATE)).unwrap();
+        assert!(st1.contains("mf-backup-20261130T000000Z.tar.gz"), "{st1}");
+        assert!(c2.dir.join(REFS_DIR).join("mf-backup-20261130T000000Z.tar.gz").is_dir());
+        // A later run whose signed upload fails (missing key) uploads the tarball but writes no
+        // manifest and does not advance the base: the state and its refs stay on the last signed one.
+        c2.signing_key_file = Some(d2.path().join("missing-key.pem"));
+        let e = format!("{:#}", run_once(&f.forge.root, &c2).unwrap_err());
+        assert!(e.contains("no signed manifest"), "{e}");
+        assert_eq!(std::fs::read_to_string(c2.dir.join(CHAIN_STATE)).unwrap(), st1, "base state unchanged after unsigned upload");
+        let refs_dirs: Vec<String> = std::fs::read_dir(c2.dir.join(REFS_DIR)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(refs_dirs, ["mf-backup-20261130T000000Z.tar.gz"], "no new base refs saved");
+    }
+
+    #[test]
+    fn fetch_and_verify_follow_the_backup_chain_and_restore_checks_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let fp = test_key_fingerprint(&c);
+        let full = "mf-backup-20261201T000000Z.tar.gz";
+        let daily = "mf-backup-20261202T000000Z.tar.gz";
+        let full_bytes = b"a full backup tarball".to_vec();
+        let daily_bytes = b"a daily backup tarball".to_vec();
+        let pkg_bytes = b"a package".to_vec();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let full_m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: full.into(), created: "2026-12-01T00:00:00Z".into(), base: None,
+            files: vec![mkf("mf/other-full-unused", full_bytes.as_slice()), mkf(&format!("mf/{full}"), &full_bytes)],
+        };
+        let daily_m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: daily.into(), created: "2026-12-02T00:00:00Z".into(), base: Some(full.into()),
+            files: vec![mkf("mf/packages/p/v1/f", &pkg_bytes), mkf(&format!("mf/{daily}"), &daily_bytes)],
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            o.insert(format!("mf/{full}"), full_bytes.clone());
+            o.insert(format!("mf/{full}.manifest"), sign_manifest(&key, &full_m).unwrap().into_bytes());
+            o.insert(format!("mf/{daily}"), daily_bytes.clone());
+            o.insert(format!("mf/{daily}.manifest"), sign_manifest(&key, &daily_m).unwrap().into_bytes());
+            o.insert("mf/packages/p/v1/f".into(), pkg_bytes.clone());
+        }
+        let into = d.path().join("fetched");
+        let said = fetch(&c, None, &into, Some(&fp)).unwrap();
+        assert!(said.contains("chain of 2 backup(s)") && said.contains("1 package file(s)"), "{said}");
+        assert!(into.join(full).is_file() && into.join(format!("{full}.manifest")).is_file(), "fetch brings the full base too");
+        assert!(into.join(daily).is_file() && into.join(format!("{daily}.manifest")).is_file());
+        assert!(into.join("packages/p/v1/f").is_file());
+        let chain = chain_names(&into.join(format!("{daily}.manifest")), Some(&into), Some(&fp)).unwrap();
+        assert_eq!(chain, vec![full.to_string(), daily.to_string()]);
+        let manifest = into.join(format!("{daily}.manifest"));
+        let v = verify_files(&manifest, &into, Some(&fp), Some(daily)).unwrap();
+        assert!(v.contains("3 file(s)") && v.contains("chain of 2 backup(s)"), "{v}");
+        let r = verify_restore(&manifest, &into, Some(&fp), Some(daily), None).unwrap();
+        assert!(r.contains("chain of 2 backup(s)"), "{r}");
+        // A tampered base tarball in the store refuses fetch, naming it.
+        objects.lock().unwrap().insert(format!("mf/{full}"), b"changed full".to_vec());
+        let bad = d.path().join("bad");
+        let e = format!("{:#}", fetch(&c, None, &bad, Some(&fp)).unwrap_err());
+        assert!(e.contains(&format!("mf/{full}")) && e.contains("sha256"), "{e}");
+        // A base manifest missing beside the daily manifest refuses verification.
+        std::fs::remove_file(into.join(format!("{full}.manifest"))).unwrap();
+        let e = format!("{:#}", verify_files(&manifest, &into, Some(&fp), None).unwrap_err());
+        assert!(e.contains(&format!("{full}.manifest")), "{e}");
+    }
+
+    #[test]
+    fn retention_never_drops_a_chain_a_kept_daily_needs() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let mut c = a_config(d.path(), endpoint);
+        c.keep = 2;
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let pk = parse_public_key(&std::fs::read_to_string(c.signing_public_key_file.as_ref().unwrap()).unwrap()).unwrap();
+        let add = |name: &str, base: Option<&str>| -> String {
+            let key_name = format!("mf/{name}");
+            let body = name.as_bytes().to_vec();
+            let f = ManifestFile { key: key_name.clone(), size: body.len() as u64, sha256: sha256_hex(&body) };
+            let m = Manifest {
+                v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-01T00:00:00Z".into(),
+                base: base.map(str::to_string), files: vec![f],
+            };
+            objects.lock().unwrap().insert(key_name.clone(), body);
+            objects.lock().unwrap().insert(format!("{key_name}.manifest"), sign_manifest(&key, &m).unwrap().into_bytes());
+            key_name
+        };
+        let f = add("mf-backup-20261201T000000Z.tar.gz", None);
+        let d1 = add("mf-backup-20261202T000000Z.tar.gz", Some("mf-backup-20261201T000000Z.tar.gz"));
+        let _d2 = add("mf-backup-20261203T000000Z.tar.gz", Some("mf-backup-20261202T000000Z.tar.gz"));
+        let d3 = add("mf-backup-20261204T000000Z.tar.gz", Some("mf-backup-20261203T000000Z.tar.gz"));
+        let s3 = Client::new(c.s3.clone()).unwrap();
+        // Newest two are d2 and d3; d2's chain needs d1 and the full f, so none may go.
+        let gone = prune_tarballs(&s3, &c, &pk, &d3, Some("mf-backup-20261203T000000Z.tar.gz")).unwrap();
+        assert_eq!(gone, 0);
+        assert!(objects.lock().unwrap().contains_key(&f) && objects.lock().unwrap().contains_key(&d1));
+        // A new weekly full and one daily on it end the old chain: with keep 2, the old four go.
+        let e = add("mf-backup-20261208T000000Z.tar.gz", None);
+        let f2 = add("mf-backup-20261209T000000Z.tar.gz", Some("mf-backup-20261208T000000Z.tar.gz"));
+        let gone = prune_tarballs(&s3, &c, &pk, &f2, Some("mf-backup-20261208T000000Z.tar.gz")).unwrap();
+        assert_eq!(gone, 4, "the superseded chain is dropped together");
+        let o = objects.lock().unwrap();
+        assert!(o.contains_key(&e) && o.contains_key(&f2) && o.contains_key(&format!("{f2}.manifest")));
+        assert!(!o.contains_key(&f) && !o.contains_key(&format!("{f}.manifest")) && !o.contains_key(&d3), "tarballs and their manifests go together");
+    }
+
+    #[test]
+    fn retention_aborts_without_deleting_when_a_kept_manifest_cannot_be_read_or_verified() {
+        // A bad GET or a bad signature on any kept backup's manifest must never look like a full
+        // backup whose chain is disposable: delete nothing and return the reason.
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let mut c = a_config(d.path(), endpoint);
+        c.keep = 2;
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let pk = parse_public_key(&std::fs::read_to_string(c.signing_public_key_file.as_ref().unwrap()).unwrap()).unwrap();
+        let add = |name: &str, base: Option<&str>| -> String {
+            let key_name = format!("mf/{name}");
+            let body = name.as_bytes().to_vec();
+            let f = ManifestFile { key: key_name.clone(), size: body.len() as u64, sha256: sha256_hex(&body) };
+            let m = Manifest {
+                v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-01T00:00:00Z".into(),
+                base: base.map(str::to_string), files: vec![f],
+            };
+            objects.lock().unwrap().insert(key_name.clone(), body);
+            objects.lock().unwrap().insert(format!("{key_name}.manifest"), sign_manifest(&key, &m).unwrap().into_bytes());
+            key_name
+        };
+        let _f = add("mf-backup-20261201T000000Z.tar.gz", None);
+        let _d1 = add("mf-backup-20261202T000000Z.tar.gz", Some("mf-backup-20261201T000000Z.tar.gz"));
+        let d2 = add("mf-backup-20261203T000000Z.tar.gz", Some("mf-backup-20261202T000000Z.tar.gz"));
+        let d3 = add("mf-backup-20261204T000000Z.tar.gz", Some("mf-backup-20261203T000000Z.tar.gz"));
+        let s3 = Client::new(c.s3.clone()).unwrap();
+        let count = || objects.lock().unwrap().keys().filter(|k| is_tarball_key(k)).count();
+        let d2_manifest = format!("{d2}.manifest");
+        let good_manifest = objects.lock().unwrap()[&d2_manifest].clone();
+        // Manifest GET fails (404 / transient error): pruning must not delete anything.
+        objects.lock().unwrap().remove(&d2_manifest);
+        let e = format!("{:#}", prune_tarballs(&s3, &c, &pk, &d3, Some("mf-backup-20261203T000000Z.tar.gz")).unwrap_err());
+        assert!(e.contains("reading") && e.contains(&d2_manifest), "{e}");
+        assert_eq!(count(), 4, "nothing deleted after a failed manifest GET");
+        objects.lock().unwrap().insert(d2_manifest.clone(), good_manifest.clone());
+        // Manifest verification fails: same, delete nothing.
+        let mut bad: serde_json::Value = serde_json::from_slice(&good_manifest).unwrap();
+        let sig = bad["sig"].as_str().unwrap().to_string();
+        let mut sig_bytes = unb64(&sig).unwrap();
+        sig_bytes[0] ^= 1;
+        bad["sig"] = serde_json::json!(b64(&sig_bytes));
+        objects.lock().unwrap().insert(d2_manifest.clone(), serde_json::to_vec(&bad).unwrap());
+        let e = format!("{:#}", prune_tarballs(&s3, &c, &pk, &d3, Some("mf-backup-20261203T000000Z.tar.gz")).unwrap_err());
+        assert!(e.contains("verifying") && e.contains(&d2_manifest), "{e}");
+        assert_eq!(count(), 4, "nothing deleted after a failed manifest verification");
+        assert!(objects.lock().unwrap().contains_key(&d2_manifest));
+    }
+
+    #[test]
+    fn fetch_refuses_a_duplicate_file_in_the_newest_manifest() {
+        // The newest manifest's own files must be unique (old code bailed "lists X twice"); only
+        // the same tarball listed across a chain is deduped.
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let name = "mf-backup-20261205T000000Z.tar.gz";
+        let body = b"daily".to_vec();
+        let mkf = |k: &str, bytes: &[u8]| ManifestFile { key: k.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let pkg = b"pkg".to_vec();
+        let m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-05T00:00:00Z".into(), base: None,
+            files: vec![mkf("mf/packages/p/v1/f", &pkg), mkf("mf/packages/p/v1/f", &pkg), mkf(&format!("mf/{name}"), &body)],
+        };
+        objects.lock().unwrap().insert(format!("mf/{name}"), body);
+        objects.lock().unwrap().insert(format!("mf/{name}.manifest"), sign_manifest(&key, &m).unwrap().into_bytes());
+        objects.lock().unwrap().insert("mf/packages/p/v1/f".into(), pkg);
+        let e = format!("{:#}", fetch(&c, None, &d.path().join("out"), Some(&fp)).unwrap_err());
+        assert!(e.contains("mf/packages/p/v1/f") && e.contains("twice"), "{e}");
+    }
+
+    #[test]
+    fn manifest_base_must_be_a_bare_tarball_name() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let pk = parse_public_key(&std::fs::read_to_string(c.signing_public_key_file.as_ref().unwrap()).unwrap()).unwrap();
+        let name = "mf-backup-20261205T000000Z.tar.gz";
+        for bad in ["../mf-backup-20261204T000000Z.tar.gz", "sub/mf-backup-20261204T000000Z.tar.gz", ".."] {
+            let f = ManifestFile { key: format!("mf/{name}"), size: 0, sha256: sha256_hex(b"") };
+            let m = Manifest {
+                v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-05T00:00:00Z".into(),
+                base: Some(bad.into()), files: vec![f],
+            };
+            let path = d.path().join(format!("{name}.manifest"));
+            std::fs::write(&path, sign_manifest(&key, &m).unwrap()).unwrap();
+            let e = format!("{:#}", chain_in_dir(&path, d.path(), &pk).unwrap_err());
+            assert!(e.contains("bare backup tarball"), "base {bad:?}: {e}");
+            // stored_base (retention) refuses it too.
+            objects.lock().unwrap().insert(format!("mf/{name}.manifest"), std::fs::read(&path).unwrap());
+            let e = format!("{:#}", stored_base(&Client::new(c.s3.clone()).unwrap(), &pk, &format!("mf/{name}")).unwrap_err());
+            assert!(e.contains("bare backup tarball"), "stored base {bad:?}: {e}");
+        }
     }
 }
