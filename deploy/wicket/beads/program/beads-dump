@@ -1,0 +1,87 @@
+#!/bin/sh
+# Dumps every named Beads database (one Dolt database directory per --db <repo>, under
+# /volumes/beads) as a compressed logical SQL dump and hands it to mf for its signed backups
+# (mf-8i1.1): PUT <mf>/api/repos/<db>/beads-dump stores it as beads/<db>.sql.gz in mf's data root,
+# so every backup tarball carries the newest dump of each database with the same signing and
+# retention as the rest of mf's state. A single database failing does not skip the others; the
+# script exits 1 if any failed.
+#
+# Usage: beads-dump [--dolt <path>] [--data <dir>] [--out <dir>] [--url <mf base url>] <db>...
+# With --out the compressed dump is also kept at <out>/<db>.sql.gz (for tests and for a manual
+# dump); with --url it is uploaded. At least one of the two is required.
+set -eu
+umask 077
+dolt=${DOLT:-dolt}
+data=/volumes/beads
+out=
+url=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dolt) [ $# -ge 2 ] || { echo "beads-dump: --dolt needs a path" >&2; exit 2; }; dolt=$2; shift 2 ;;
+    --data) [ $# -ge 2 ] || { echo "beads-dump: --data needs a directory" >&2; exit 2; }; data=$2; shift 2 ;;
+    --out) [ $# -ge 2 ] || { echo "beads-dump: --out needs a directory" >&2; exit 2; }; out=$2; shift 2 ;;
+    --url) [ $# -ge 2 ] || { echo "beads-dump: --url needs the forge's base URL" >&2; exit 2; }; url=${2%/}; shift 2 ;;
+    --) shift; break ;;
+    -*) echo "beads-dump: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || { echo "beads-dump: name the databases to dump (--db names, e.g. microforge wicket)" >&2; exit 2; }
+[ -n "$out" ] || [ -n "$url" ] || { echo "beads-dump: give --out <dir> or --url <forge URL>" >&2; exit 2; }
+[ -n "$out" ] && mkdir -p "$out"
+workbase=${TMPDIR:-$data}
+mkdir -p "$workbase"
+work=$(mktemp -d "$workbase/.beads-dump.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+
+rc=0
+for db in "$@"; do
+  case "$db" in
+    ''|*[!a-z0-9._-]*) echo "beads-dump: bad database name: $db" >&2; rc=1; continue ;;
+  esac
+  sql="$work/$db.sql"
+  gz="$work/$db.sql.gz"
+  if [ ! -d "$data/$db" ]; then
+    echo "beads-dump: $db: no database directory $data/$db" >&2
+    rc=1
+    continue
+  fi
+  if ! (cd "$data/$db" && "$dolt" dump --force --file-name="$sql" >"$work/$db.log" 2>&1); then
+    echo "beads-dump: $db: dolt dump failed:" >&2
+    sed 's/^/  /' "$work/$db.log" >&2 || true
+    rc=1
+    continue
+  fi
+  if [ ! -s "$sql" ]; then
+    echo "beads-dump: $db: dolt dump made no SQL" >&2
+    rc=1
+    continue
+  fi
+  if ! gzip -c "$sql" > "$gz"; then
+    echo "beads-dump: $db: gzip failed" >&2
+    rc=1
+    continue
+  fi
+  rm -f "$sql"
+  if [ -n "$out" ]; then
+    cp "$gz" "$out/.$db.sql.gz.part" && mv "$out/.$db.sql.gz.part" "$out/$db.sql.gz" || {
+      echo "beads-dump: $db: could not write $out/$db.sql.gz" >&2
+      rm -f "$out/.$db.sql.gz.part"
+      rc=1
+      continue
+    }
+  fi
+  if [ -n "$url" ]; then
+    if ! curl -fsS --max-time 1800 -X PUT -H 'Content-Type: application/gzip' --data-binary @"$gz" \
+      "$url/api/repos/$db/beads-dump" >"$work/$db.upload" 2>"$work/$db.upload.err"; then
+      echo "beads-dump: $db: upload to $url failed:" >&2
+      sed 's/^/  /' "$work/$db.upload.err" >&2 || true
+      rc=1
+      continue
+    fi
+    echo "beads-dump: $db: $(wc -c < "$gz" | tr -d ' ') bytes -> $url/api/repos/$db/beads-dump"
+  else
+    echo "beads-dump: $db: $(wc -c < "$gz" | tr -d ' ') bytes -> $out/$db.sql.gz"
+  fi
+done
+exit "$rc"

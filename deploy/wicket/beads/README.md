@@ -78,6 +78,33 @@ recovery note naming its old holder; a session that's alive keeps its claims. bu
 The sync token (mf-beads-sync) expires: renew it before then (`mf token add --agent beads-sync
 --repos microforge --expires <...>` and the second command of step 2).
 
+## Nightly database dumps (mf-8i1.1)
+
+The server also makes a logical backup of each `--db` database for mf's signed B2 backups:
+at each start and then every 24 hours `program/beads-dump` runs `dolt dump` on every database,
+gzips the SQL, and PUTs it to mf at `https://home1.local:20000/api/repos/<db>/beads-dump` with the
+injected `mf-beads-sync` token. mf verifies the gzip (refusing a non-gzip body, more than
+256× decompressed growth or 8 GiB, or an upload over `[serve] max_push_mib`, and keeping the last
+good dump), audits each accepted (`beads_dump_upload`: repo, bytes, sql_bytes, sha256) and rejected
+(`beads_dump_rejected`: repo, bytes, error) upload on the repo, stores it as `beads/<db>.sql.gz`
+in its data root, and every backup tarball (`deploy/backup.sh`) carries the newest dump of each
+database to B2 with the same signed manifest and retention as mf's repos. After three failed dump
+nights for a database, `beads-start` logs a loud `ALERT` line naming it. The zone's reach must allow PUT and each
+repo's `/api/repos/<repo>/beads-dump` path (already listed in beads.yaml); the sync token is the
+same, so adding a repo's Beads database means adding that path and re-storing the token too.
+Deploying the widened reach and new `beads-dump` changes the program/zone digest, so the program
+digest is pinned again and the standing public names are approved again (`wicket names`).
+
+`deploy/restore-beads.sh` (published in the backup store beside `restore.sh`; also in this repo)
+loads a restored root's `beads/<db>.sql.gz` dumps into a fresh Dolt sql-server and starts a
+`bd serve` for each database, each with its own bd workspace on loopback. `deploy/RESTORE.md`
+describes the whole backup/restore path and how to verify the restored issue count and comments.
+`deploy/wicket/beads/test-restore.sh` runs the round trip against a fixture database with its own
+local Dolt servers (never the live Beads server); CI runs it through `tests/deploy_scripts.rs`.
+The Beads program directory (`program/`) includes `beads-dump`; copy the updated directory when
+deploying the server. This does not change or stop the git pushes to `refs/dolt` (mf-8i1.2 does
+that once a real dump has been restored).
+
 ## The web UI (mf-ufy.2)
 
 b9s web (github.com/vanderheijden86/b9s) replaces Scotty (Alex, 2026-12-05: "I hate Scotty"):

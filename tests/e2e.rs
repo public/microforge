@@ -1962,6 +1962,8 @@ fn backup_and_restore_keep_the_gate_state() {
     let build = tmp.path().join("build.tar.gz");
     std::fs::write(&build, "a build").unwrap();
     ok(&mf(&s, &owner, &["-R", "keep", "package", "upload", "builds", "v1", build.to_str().unwrap()]));
+    std::fs::create_dir_all(root.join("beads")).unwrap();
+    std::fs::write(root.join("beads/keep.sql.gz"), "a Beads dump").unwrap();
     drop(s);
 
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
@@ -1994,6 +1996,7 @@ fn backup_and_restore_keep_the_gate_state() {
     ok(&Command::new("sh").arg(scripts.join("restore.sh")).arg("--unverified").arg(&tarball).arg(&restored).arg(dest.join("packages")).env("MF_BIN", MF).output().unwrap());
     refused(&Command::new("sh").arg(scripts.join("restore.sh")).arg(&tarball).arg(&restored).env("MF_BIN", MF).output().unwrap(), "restoring over a non-empty root");
     assert_eq!(std::fs::read_to_string(restored.join("mf.toml")).unwrap(), std::fs::read_to_string(root.join("mf.toml")).unwrap());
+    assert_eq!(std::fs::read_to_string(restored.join("beads/keep.sql.gz")).unwrap(), "a Beads dump", "the Beads dumps go with the backup");
 
     // Same tokens, same repos, same CI and review notes, same gate.
     let s2 = start(&restored);
@@ -2012,6 +2015,100 @@ fn backup_and_restore_keep_the_gate_state() {
     let got = tmp.path().join("got");
     ok(&mf(&s2, &agent, &["-R", "keep", "package", "download", "builds", "v1", "build.tar.gz", "-o", got.to_str().unwrap()]));
     assert_eq!(std::fs::read_to_string(&got).unwrap(), "a build");
+}
+
+#[test]
+fn beads_dumps_upload_to_their_repo_and_land_in_the_data_root() {
+    // mf-8i1.1: the Beads box PUTs each nightly gzip-compressed dolt dump to
+    // /api/repos/<repo>/beads-dump; mf stores it at beads/<repo>.sql.gz in its data root for the
+    // next signed backup, refusing a non-gzip body or an oversized one without replacing the
+    // last good dump. Only a token that may write the repo (not a reader) may upload.
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+    let gz = |sql: &[u8]| {
+        let mut e = GzEncoder::new(Vec::new(), Compression::default());
+        e.write_all(sql).unwrap();
+        e.finish().unwrap()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "beads"]));
+    ok(&mf(&s, &owner, &["repo", "create", "other"]));
+    let put = |repo: &str, tok: Option<&str>, body: &[u8]| -> (u16, serde_json::Value) {
+        let mut r = ureq::request("PUT", &format!("{}/api/repos/{repo}/beads-dump", s.url));
+        if let Some(t) = tok {
+            r = r.set("Authorization", &format!("Bearer {t}"));
+        }
+        match r.set("Content-Type", "application/gzip").send_bytes(body) {
+            Ok(r) => (r.status(), r.into_json().unwrap_or(serde_json::Value::Null)),
+            Err(ureq::Error::Status(code, r)) => (code, serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(serde_json::Value::Null)),
+            Err(e) => panic!("PUT /api/repos/{repo}/beads-dump: {e}"),
+        }
+    };
+    let first = gz(b"CREATE DATABASE beads; USE beads; CREATE TABLE issues (id int);\n");
+    let (status, info) = put("beads", Some(&agent), &first);
+    assert_eq!(status, 200, "agent upload: {info}");
+    assert_eq!(info["repo"], "beads");
+    assert_eq!(info["path"], "beads/beads.sql.gz");
+    assert_eq!(info["bytes"], first.len() as u64);
+    assert!(info["sql_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(std::fs::read(root.join("beads/beads.sql.gz")).unwrap(), first);
+    let audit = json(&mf(&s, &owner, &["-R", "beads", "audit", "show", "--json"]));
+    let upload = audit["lines"].as_array().unwrap().iter().find(|l| l["event"] == "beads_dump_upload").expect("accepted upload audited");
+    assert_eq!((upload["repo"].as_str(), upload["actor"].as_str(), upload["role"].as_str()), (Some("beads"), Some("alex"), Some("agent")));
+    assert_eq!((upload["bytes"].as_u64(), upload["sql_bytes"].as_u64(), upload["sha256"].as_str()), (Some(first.len() as u64), info["sql_bytes"].as_u64(), info["sha256"].as_str()));
+
+    // A non-gzip body is refused and leaves the last good dump in place; the refusal is audited too.
+    let (status, body) = put("beads", Some(&agent), b"not gzip");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(std::fs::read(root.join("beads/beads.sql.gz")).unwrap(), first);
+    let audit = json(&mf(&s, &owner, &["-R", "beads", "audit", "show", "--json"]));
+    let rejected = audit["lines"].as_array().unwrap().iter().find(|l| l["event"] == "beads_dump_rejected").expect("rejected upload audited");
+    assert_eq!((rejected["repo"].as_str(), rejected["actor"].as_str(), rejected["bytes"].as_u64()), (Some("beads"), Some("alex"), Some(8)));
+    assert!(rejected["error"].as_str().unwrap_or("").contains("gzip"), "{rejected}");
+
+    // A small gzip that expands past the decompressed cap is refused as a bomb, keeps the last
+    // good dump, and is audited as a rejection (mf-8i1.1 review).
+    let bomb = gz(&vec![b'0'; 1 << 20]);
+    let (status, body) = put("beads", Some(&agent), &bomb);
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("expands"), "{body}");
+    assert_eq!(std::fs::read(root.join("beads/beads.sql.gz")).unwrap(), first);
+    let audit = json(&mf(&s, &owner, &["-R", "beads", "audit", "show", "--json"]));
+    assert_eq!(audit["lines"].as_array().unwrap().iter().filter(|l| l["event"] == "beads_dump_rejected").count(), 2, "{audit}");
+    // A token limited to another repo reaches nothing here; a reader reaches nothing here.
+    let scoped = {
+        let out = Command::new(MF)
+            .args(["token", "add", "--user", "alex", "--role", "agent", "--repos", "other", "--expires", "2h", "--root"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(put("beads", Some(&scoped), &first).0, 403);
+    let reader = {
+        let out = Command::new(MF)
+            .args(["token", "add", "--user", "alex", "--role", "agent", "--read-only", "--root"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(put("beads", Some(&reader), &first).0, 403);
+    assert_eq!(put("beads", None, &first).0, 401);
+    // Another valid upload replaces it atomically and reports the new sizes.
+    let second = gz(b"CREATE DATABASE beads; USE beads; CREATE TABLE issues (id int); INSERT INTO issues VALUES (1);\n");
+    let (status, info) = put("beads", Some(&owner), &second);
+    assert_eq!(status, 200, "{info}");
+    assert_eq!(info["bytes"], second.len() as u64);
+    assert_eq!(std::fs::read(root.join("beads/beads.sql.gz")).unwrap(), second);
+    assert!(!std::fs::read_dir(root.join("beads")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("tmp")));
 }
 
 #[test]
@@ -6489,7 +6586,7 @@ fn backups_go_to_s3_and_restore() {
     // Run step 1 of deploy/RESTORE.md verbatim (with this test store's values and test key) over
     // the fake S3 store, so the guide's hand verification stays in step with the manifest format.
     let guide = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/RESTORE.md")).unwrap();
-    let step1 = guide.split("## 1. Get mf, restore.sh and the store's key into place").nth(1).unwrap();
+    let step1 = guide.split("## 1. Get mf, restore.sh, restore-beads.sh and the store's key into place").nth(1).unwrap();
     let step1 = step1.split("\n```sh\n").nth(1).unwrap().split("\n```").next().unwrap();
     let test_pub = std::fs::read_to_string(&public).unwrap();
     let step1 = step1
@@ -6510,7 +6607,7 @@ fn backups_go_to_s3_and_restore() {
     let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert!(out.contains("Signature Verified Successfully"), "the guide's openssl step prints its expected output: {out}");
     assert!(out.contains("mf 0.1.0") || out.lines().any(|l| l.starts_with("mf ")), "the guide's ./mf --version runs: {out}");
-    assert!(home.join("restore/backup-signing.pub").is_file() && home.join("restore/mf").is_file() && home.join("restore/restore.sh").is_file());
+    assert!(home.join("restore/backup-signing.pub").is_file() && home.join("restore/mf").is_file() && home.join("restore/restore.sh").is_file() && home.join("restore/restore-beads.sh").is_file());
     assert!(home.join("restore/manifest.payload").is_file() && home.join("restore/manifest.msg").is_file());
 
     let good = std::fs::read_to_string(&manifest).unwrap();

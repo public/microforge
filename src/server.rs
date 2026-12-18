@@ -395,6 +395,60 @@ fn handle(forge: &Forge, mut req: Request) {
         let _ = req.respond(resp.unwrap_or_else(error_resp));
         return;
     }
+    // Beads database dumps (mf-8i1.1): the Beads box PUTs each nightly `dolt dump` here as
+    // `beads/<repo>.sql.gz` in the data root, where backup.sh puts it in every signed backup.
+    // Every accepted or rejected upload is audited on the repo.
+    if let ["api", "repos", r, "beads-dump"] = segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        if method != Method::Put {
+            let _ = req.respond(error_resp(Error::NotFound(format!("no route {method} {path}"))));
+            return;
+        }
+        let declared = req.body_length();
+        let repo = forge.repo(r);
+        let repo_path = match &repo {
+            Ok(p) => p.clone(),
+            Err(_) => {
+                let e = Error::NotFound(format!("no repo named {r:?}"));
+                let _ = crate::audit::append_file(
+                    &forge.root.audit_path(),
+                    &principal.actor(),
+                    "beads_dump_rejected",
+                    json!({ "repo": r, "bytes": declared, "error": e.to_string() }),
+                );
+                let _ = req.respond(error_resp(e));
+                return;
+            }
+        };
+        let result = (|| -> std::result::Result<crate::beads::DumpInfo, Error> {
+            let max = forge.limits.max_push;
+            if declared.is_some_and(|n| n > max) {
+                return Err(Error::TooLarge(format!("beads dump is over the largest accepted size ({max} bytes, [serve] max_push_mib)")));
+            }
+            crate::beads::store(&forge.root, r, req.as_reader(), max)
+        })();
+        let resp = match result {
+            Ok(info) => {
+                forge.audit(
+                    &repo_path,
+                    &principal,
+                    "beads_dump_upload",
+                    json!({ "repo": r, "bytes": info.bytes, "sql_bytes": info.sql_bytes, "sha256": info.sha256 }),
+                );
+                serde_json::to_value(&info).map(|v| json_resp(200, &v)).map_err(|e| Error::Internal(e.into()))
+            }
+            Err(e) => {
+                forge.audit(
+                    &repo_path,
+                    &principal,
+                    "beads_dump_rejected",
+                    json!({ "repo": r, "bytes": declared, "error": e.to_string() }),
+                );
+                Err(e)
+            }
+        };
+        let _ = req.respond(resp.unwrap_or_else(error_resp));
+        return;
+    }
     let mut body = String::new();
     let _ = req.as_reader().take(1 << 20).read_to_string(&mut body);
     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);

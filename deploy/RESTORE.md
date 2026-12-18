@@ -13,9 +13,10 @@ this store, and it ends with a forge that serves every repository it held.
 |---|---|
 | `RESTORE.md` | This guide. |
 | `restore.sh` | Rebuilds a data root from a backup tarball (below). |
+| `restore-beads.sh` | Loads the Beads database dumps in a restored root (`beads/<repo>.sql.gz`) into a fresh Dolt server and starts `bd serve` for each database. See "Beads databases" below. |
 | `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. |
-| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl` and the CI logs. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
-| `mf-backup-<UTC time>.tar.gz.manifest` (or `.tar.zst.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file in the store, and of `RESTORE.md`, `restore.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
+| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, the CI logs and each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen). A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
+| `mf-backup-<UTC time>.tar.gz.manifest` (or `.tar.zst.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file in the store, and of `RESTORE.md`, `restore.sh`, `restore-beads.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
 
 Not in the backup, and how each comes back:
@@ -40,7 +41,7 @@ Not in the backup, and how each comes back:
   free disk of about four times the newest tarball's size.
 - Put scratch space on a real disk, not a small `/tmp`: `export TMPDIR=$HOME/restore/tmp`.
 
-## 1. Get mf, restore.sh and the store's key into place
+## 1. Get mf, restore.sh, restore-beads.sh and the store's key into place
 
 ```sh
 mkdir -p ~/restore/tmp && cd ~/restore && umask 077
@@ -49,7 +50,7 @@ export TMPDIR=$HOME/restore/tmp
 printf 'user = "%s:%s"\n' '<key ID>' '<secret>' > s3.curl      # type the values in; don't echo them elsewhere
 printf '%s' '<secret>' > s3.secret
 S3='{{ENDPOINT}}/{{BUCKET}}/{{PREFIX}}'
-for f in tools/mf restore.sh; do
+for f in tools/mf restore.sh restore-beads.sh; do
   curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "$S3$f" -o "$(basename "$f")"
 done
 curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "${S3}{{BACKUP_NAME}}.manifest" -o newest.manifest
@@ -68,12 +69,13 @@ openssl pkeyutl -verify -pubin -inkey backup-signing.pub -rawin -in manifest.msg
 # Expected output of the line above: Signature Verified Successfully
 # The first 16 hex digits of the key's sha256 are its display key id ({{BACKUP_KEY_ID}}); the full
 # 64 hex digits below are --key-fingerprint for another key: {{BACKUP_FINGERPRINT}}
-# Check mf and restore.sh against the signed manifest before running either.
+# Check mf, restore.sh and restore-beads.sh against the signed manifest before running any.
 want() { grep -o "\"key\":\"{{PREFIX}}$1\",\"size\":[0-9]*,\"sha256\":\"[0-9a-f]*\"" manifest.payload | sed 's/.*"sha256":"\([0-9a-f]*\)".*/\1/'; }
 check() { got=$(sha256sum "$1" | cut -d' ' -f1); [ "$got" = "$2" ] || {
   echo "$1: sha256 $got, the signed manifest says $2" >&2; exit 1; }; }
 check mf "$(want tools/mf)"
 check restore.sh "$(want restore.sh)"
+check restore-beads.sh "$(want restore-beads.sh)"
 chmod 755 mf
 ./mf --version
 # Expected output: the openssl line prints "Signature Verified Successfully", and ./mf --version prints
@@ -140,7 +142,52 @@ installs mf's git hooks in every repository with the `mf` named by `MF_BIN`:
 MF_BIN=$HOME/restore/mf sh restore.sh ~/restore/fetched/mf-backup-<time>.tar.gz ~/restore/root ~/restore/fetched/packages
 ```
 
-It prints `restored <n> repo(s) into ...` (about 15 s for 4 repositories and 600 MB).
+It prints `restored <n> repo(s) into ...` (about 15 s for 4 repositories and 600 MB) and copies
+the newest Beads database dumps to `<new-root>/beads/`.
+
+## 3a. Beads databases
+
+Each night the Beads box dumps every Beads database (microforge, wicket, ma, footprint, ducat, pen)
+with `dolt dump`, compresses it with gzip, and PUTs it to mf at `/api/repos/<repo>/beads-dump`;
+mf stores it as `beads/<repo>.sql.gz` in the data root, so every backup tarball carries it to this
+store with the same signed manifest and 14-backup retention as the rest of mf's state.
+
+To load the restored dumps into a fresh Dolt server and serve each database with `bd serve` (needs
+`dolt`, `bd`, `gzip` and `curl`): `dolt` is in the restored `microforge` repository at
+`deploy/wicket/beads/program/dolt`; `bd` is the Beads CLI binary the Beads box and home1 run
+(1.4.0-rc.4; build or copy it with `deploy/wicket/beads/build.sh`, or copy it from home1's
+`/usr/local/bin/bd`; it is not in the backup):
+
+```sh
+DOLT=$HOME/restore/microforge/deploy/wicket/beads/program/dolt
+BD=$HOME/restore/bd
+sh restore-beads.sh --dolt "$DOLT" --bd "$BD" --dolt-port 3306 \
+  --serve wicket=8090 --serve microforge=8091 --serve ma=8092 \
+  --serve footprint=8093 --serve ducat=8094 --serve pen=8095 \
+  ~/restore/root ~/restore/beads-root
+```
+
+It waits for the fresh Dolt server on `127.0.0.1:3306`, loads every dump in `~/restore/root/beads`
+(oldest names first; they are independent databases), then starts one `bd serve` per `--serve`
+database on loopback (each with its own bd workspace under `~/restore/beads-root/bd/<db>`) and
+prints `restore-beads: restored <n> database(s) into ...; ready`, writing
+`~/restore/beads-root/ready`. It runs until stopped (`Ctrl-C` or SIGTERM stops Dolt and every
+`bd serve` with it). Check the restored data through `bd serve`:
+
+```sh
+curl -fsS http://127.0.0.1:8091/v0/beads/stats
+curl -fsS 'http://127.0.0.1:8091/v0/beads/issues/<issue id>?include_comments=1'
+```
+
+Compare `summary.total_issues` with the database's before it went away, and the named issue's
+`comments`; both come from the restored dump. `--no-bd` starts only the fresh Dolt server (for a
+Dolt-only check where `bd` is not installed). To put the restored data on the Beads box's kept
+volume, stop the old Beads program first, replace each `/volumes/beads/<db>` with that database's
+`~/restore/beads-root/dolt-data/<db>` (keeping the volume's other files), and start the Beads
+program again; `bd` reads the same schema. `deploy/wicket/beads/test-restore.sh` in the
+`microforge` repository is the round-trip check: it starts its own Dolt servers, dumps a fixture
+database, restores it, and compares the issue count and one issue's comments (through `bd serve`
+where `bd` is installed).
 
 ## 4. Check it before anything uses it
 

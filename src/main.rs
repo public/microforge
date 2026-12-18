@@ -4,6 +4,7 @@ mod archive;
 mod audit;
 mod backup;
 mod base;
+mod beads;
 mod change_requests;
 mod ci;
 mod ci_nodes;

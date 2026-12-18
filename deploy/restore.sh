@@ -5,7 +5,9 @@
 # Verifies <backup>.manifest (its signature with the pinned backup key, or the full 64-hex
 # fingerprint given, the size and sha256 of the tarball beside it, its base chain's manifests and
 # tarballs, and - if <packages-dir> is given - every package file under it) before extracting;
-# applies the chain oldest first and sets refs from each layer's repos/<repo>.refs.
+# applies the chain oldest first and sets refs from each layer's repos/<repo>.refs. The newest
+# layer's Beads database dumps (beads/<repo>.sql.gz, mf-8i1.1) are copied to <new-root>/beads
+# for deploy/restore-beads.sh.
 # --unverified restores one backup that has no manifest and no chain (a local full copy).
 # Then point mf serve at <new-root>. Refuses to touch a non-empty directory.
 set -eu
@@ -155,6 +157,10 @@ for f in users.toml mf.toml ci.toml audit.jsonl mf.db; do
 done
 [ ! -e "$root/mf.db" ] || chmod 600 "$root/mf.db"
 [ -d "$src/logs" ] && cp -r "$src/logs/." "$root/logs/"
+if [ -d "$src/beads" ]; then
+  mkdir -p "$root/beads"
+  cp -r "$src/beads/." "$root/beads/"
+fi
 if [ -n "$packages" ]; then
   mkdir -p "$root/packages"
   cp -r "$packages/." "$root/packages/"

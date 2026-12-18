@@ -31,6 +31,10 @@
 #    no login: who may connect is the zone's accept_from, nothing else. --project-id <db>=<id>
 #    gives that database's bd workspace the repo's project_id (its .beads/metadata.json's), so
 #    clients can pin it (bd connect --expect-project-id).
+# 9. Nightly logical dumps (mf-8i1.1): at each start and then every 24 hours, beads-dump (beside
+#    this script) dumps each database with dolt dump, compresses it, and PUTs it to mf at
+#    /api/repos/<db>/beads-dump; mf stores it under beads/<db>.sql.gz for its signed backups to
+#    B2. deploy/restore-beads.sh loads a restored dump into a fresh Dolt server and bd serve.
 set -euo pipefail
 D=/volumes/beads
 mkdir -p "$D"
@@ -235,4 +239,30 @@ fi
       fi
     done
   done ) &
+# Nightly logical dumps (mf-8i1.1): once at startup and then every 24 hours, each database is
+# dumped with dolt dump, compressed with gzip, and PUT to mf at /api/repos/<db>/beads-dump. mf
+# stores it under beads/<db>.sql.gz in its data root, so every signed backup tarball carries it
+# to B2 with mf's other state. A failure is logged and retried the next night; it never stops
+# the server.
+dump_url=${BEADS_DUMP_URL:-https://home1.local:20000}
+if [ -x /workspace/beads-dump ]; then
+  declare -A dump_fails=()
+  for db in $dbs; do dump_fails[$db]=0; done
+  ( while :; do
+      for db in $dbs; do
+        if /workspace/beads-dump --dolt "$dolt" --data "$D" --url "$dump_url" "$db" 2>&1 \
+          | sed -u 's/^/beads-start: /' >&2; then
+          dump_fails[$db]=0
+        else
+          dump_fails[$db]=$(( ${dump_fails[$db]:-0} + 1 ))
+          if [ "${dump_fails[$db]}" -ge 3 ]; then
+            echo "beads-start: ALERT: $db has had no successful Beads dump upload for ${dump_fails[$db]} nights; mf's B2 backups have no current $db dump" >&2
+          fi
+        fi
+      done
+      sleep "${DUMP_EVERY_S:-86400}"
+    done ) &
+else
+  echo "beads-start: no /workspace/beads-dump: nightly database dumps are off (restore the program directory)" >&2
+fi
 wait "$srv"

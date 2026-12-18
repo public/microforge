@@ -27,9 +27,15 @@ placement:
 zone:
   name: beads
   # mf, to clone each database the first time, pull what reached mf and push back as a backup
-  # (git over HTTPS, with the beads-sync token injected; it is limited to these repos).
+  # (git over HTTPS, with the beads-sync token injected; it is limited to these repos), and to
+  # upload each database's nightly logical dump (PUT /api/repos/<repo>/beads-dump, mf-8i1.1).
   reach:
     - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**", "/git/ma.git/**", "/git/footprint.git/**", "/git/ducat.git/**", "/git/pen.git/**"], allow_dangerous: true }
+    # Only the dump endpoint, PUT only; never /git/** (mf-8i1.1 review).
+    - host: home1.local
+      methods: [PUT]
+      paths: ["/api/repos/microforge/beads-dump", "/api/repos/wicket/beads-dump", "/api/repos/ma/beads-dump", "/api/repos/footprint/beads-dump", "/api/repos/ducat/beads-dump", "/api/repos/pen/beads-dump"]
+      allow_dangerous: true
   inject:
     - { host: home1.local, header: Authorization, format: "Basic {basic:mf}", secret: mf-beads-sync }
   # Boxes that may connect to its ports: mf itself (it comments on issues, mf-tj0.7), mf's and wicket's development zones, and mf's reviewer (Alex 2026-12-16: agents talking to Beads shouldn't ask).

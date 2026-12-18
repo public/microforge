@@ -1111,6 +1111,7 @@ dependencies = [
  "chrono",
  "ciborium",
  "clap",
+ "flate2",
  "hex",
  "http-body-util",
  "hyper",

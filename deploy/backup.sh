@@ -1,7 +1,8 @@
 #!/bin/sh
 # Back up MF_ROOT: one git bundle per repo (every ref: branches, CI and review
 # notes, Beads' refs/dolt, the audit log) and each repo's exact refs listing, plus mf.db (tokens),
-# mf.toml (ci.toml on older roots), the token audit log and the CI logs, in one dated tarball.
+# mf.toml (ci.toml on older roots), the token audit log, the CI logs and each Beads database's
+# newest logical dump (beads/<repo>.sql.gz, mf-8i1.1), in one dated tarball.
 # Default is a full bundle; mf serve passes MF_BACKUP_FULL=0 and MF_BACKUP_BASE_DIR (the previous
 # successful backup's refs listings) for a daily incremental bundle relative to that backup.
 # Keeps the newest $MF_BACKUP_KEEP locally and copies each new one off the box with rsync when
@@ -161,9 +162,9 @@ for r in "$ROOT"/repos/*.git; do
   done < "$now"
   [ -z "$refs_out" ] || cp "$refs" "$refs_out/repos/$repo.refs"
 done
-# Read in place, as they are (tar -h follows these): the CI logs, and the small files nobody writes
-# while a backup runs.
-for f in users.toml mf.toml ci.toml audit.jsonl logs; do
+# Read in place, as they are (tar -h follows these): the CI logs, the Beads dumps and the small
+# files nobody writes while a backup runs.
+for f in users.toml mf.toml ci.toml audit.jsonl logs beads; do
   [ -e "$ROOT/$f" ] && ln -s "$ROOT/$f" "$tmp/$name/$f"
 done
 # mf.db carries the LFS records (which repo holds which oid), so a restore can

@@ -182,7 +182,8 @@ pub struct ManifestFile {
 }
 
 /// The signed payload of `<backup>.manifest` (mf-9e8.1): the backup's tarball, every package file
-/// in the store, and the restore kit (RESTORE.md, restore.sh, tools/mf and tools/mf.sha256).
+/// in the store, and the restore kit (RESTORE.md, restore.sh, restore-beads.sh, tools/mf and
+/// tools/mf.sha256).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Manifest {
     pub v: u32,
@@ -883,9 +884,10 @@ struct Published {
 }
 
 /// Puts what a restore from scratch needs at the top of the store, beside the tarballs: RESTORE.md,
-/// restore.sh, and the mf that wrote them as tools/mf with its tools/mf.sha256 (uploaded only when
-/// the store's differs, since it is megabytes). Small files are written next to the tarballs first:
-/// the client uploads files. Returns what it said and the manifest entries for what it put there.
+/// restore.sh, restore-beads.sh, and the mf that wrote them as tools/mf with its tools/mf.sha256
+/// (uploaded only when the store's differs, since it is megabytes). Small files are written next
+/// to the tarballs first: the client uploads files. Returns what it said and the manifest entries
+/// for what it put there.
 fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path, backup: &str) -> Result<Published> {
     let put = |key: &str, body: &[u8]| -> Result<()> {
         let tmp = c.dir.join(format!(".upload-{}", key.replace('/', "_")));
@@ -896,8 +898,10 @@ fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path, backup: &str) 
     };
     let guide = restore_guide(c, backup);
     let restore_sh = include_str!("../deploy/restore.sh");
+    let restore_beads_sh = include_str!("../deploy/restore-beads.sh");
     put("RESTORE.md", guide.as_bytes())?;
     put("restore.sh", restore_sh.as_bytes())?;
+    put("restore-beads.sh", restore_beads_sh.as_bytes())?;
     let (exe_size, exe_sha) = digest_file(exe)?;
     let sum = format!("{exe_sha}  mf\n");
     let have = c.dir.join(".store-mf.sha256");
@@ -913,6 +917,7 @@ fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path, backup: &str) 
     let files = vec![
         ManifestFile { key: s3.key("RESTORE.md"), size: guide.len() as u64, sha256: sha256_hex(guide.as_bytes()) },
         ManifestFile { key: s3.key("restore.sh"), size: restore_sh.len() as u64, sha256: sha256_hex(restore_sh.as_bytes()) },
+        ManifestFile { key: s3.key("restore-beads.sh"), size: restore_beads_sh.len() as u64, sha256: sha256_hex(restore_beads_sh.as_bytes()) },
         ManifestFile { key: s3.key("tools/mf"), size: exe_size, sha256: exe_sha },
         ManifestFile { key: s3.key("tools/mf.sha256"), size: sum.len() as u64, sha256: sha256_hex(sum.as_bytes()) },
     ];
@@ -1509,6 +1514,7 @@ mod tests {
         assert!(!guide.contains("{{"), "every placeholder filled: {guide}");
         assert!(guide.contains(&format!("S3='{endpoint}/b/mf/'")) && guide.contains("'aws:amz:r:s3'") && guide.contains("prefix = \"mf/\""), "{guide}");
         assert_eq!(o["mf/restore.sh"], include_bytes!("../deploy/restore.sh"));
+        assert_eq!(o["mf/restore-beads.sh"], include_bytes!("../deploy/restore-beads.sh"));
         assert_eq!(o["mf/tools/mf"], b"a stand-in mf");
         use sha2::Digest;
         assert_eq!(String::from_utf8(o["mf/tools/mf.sha256"].clone()).unwrap(), format!("{}  mf\n", hex::encode(sha2::Sha256::digest(b"a stand-in mf"))), "as sha256sum -c reads it");
@@ -1552,6 +1558,7 @@ mod tests {
             "mf/packages/proj/builds/v1/pkg.tar",
             "mf/RESTORE.md",
             "mf/restore.sh",
+            "mf/restore-beads.sh",
             "mf/tools/mf",
             "mf/tools/mf.sha256",
         ] {
@@ -1613,7 +1620,7 @@ mod tests {
             let o = objects.lock().unwrap();
             assert!(o.contains_key("mf/mf-backup-20261130T000000Z.tar.gz"), "tarball still uploaded: {:?}", o.keys().collect::<Vec<_>>());
             assert!(o.contains_key("mf/packages/proj/builds/v1/pkg"), "packages still uploaded");
-            assert!(o.contains_key("mf/RESTORE.md") && o.contains_key("mf/restore.sh"), "restore kit still uploaded");
+            assert!(o.contains_key("mf/RESTORE.md") && o.contains_key("mf/restore.sh") && o.contains_key("mf/restore-beads.sh"), "restore kit still uploaded");
             assert!(!o.keys().any(|k| k.ends_with(".manifest")), "no manifest without a key: {:?}", o.keys().collect::<Vec<_>>());
         }
         // A second key that isn't the pinned backup key: also unsigned and refused, naming both ids.
@@ -1881,6 +1888,9 @@ mod tests {
         let log = f.forge.root.dir.join("logs/r/7-ci-test");
         std::fs::create_dir_all(&log).unwrap();
         std::fs::write(log.join("log"), "the job's log\n").unwrap();
+        let beads = f.forge.root.dir.join("beads");
+        std::fs::create_dir_all(&beads).unwrap();
+        std::fs::write(beads.join("r.sql.gz"), "a Beads dump\n").unwrap();
         let bin = stand_in_mf_exe(f.d.path());
         // A `cp` that refuses: the backup before this one copied the logs and the small files with
         // it, and must fail here.
@@ -1907,12 +1917,14 @@ mod tests {
         assert!(names.lines().any(|n| n.ends_with("/logs/r/7-ci-test/log")), "the logs are in it, by the path they have: {names}");
         assert!(names.lines().any(|n| n.ends_with("/mf.toml")), "{names}");
         assert!(names.lines().any(|n| n.ends_with("/repos/r.bundle")), "{names}");
+        assert!(names.lines().any(|n| n.ends_with("/beads/r.sql.gz")), "the Beads dumps are in it: {names}");
         // And nothing is left beside the tarball: the working directory goes, the links with it.
         let left: Vec<String> = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert_eq!(left.len(), 1, "only the tarball stays: {left:?}");
         // What it holds is the file itself, not a link to it (a restore has nothing to follow).
         let types = String::from_utf8(Command::new("tar").arg("tzvf").arg(&tarball).output().unwrap().stdout).unwrap();
         assert!(types.lines().any(|l| l.starts_with('-') && l.ends_with("/logs/r/7-ci-test/log")), "a plain file: {types}");
+        assert!(types.lines().any(|l| l.starts_with('-') && l.ends_with("/beads/r.sql.gz")), "a plain file: {types}");
     }
 
     #[test]
@@ -1988,12 +2000,12 @@ mod tests {
         let into = d.path().join("good");
         let said = fetch(&c, None, &into, Some(&fp)).unwrap();
         assert!(said.contains("manifest verified with key") && said.contains("1 package file(s)"), "{said}");
-        for rel in ["mf-backup-20261130T000000Z.tar.gz", "mf-backup-20261130T000000Z.tar.gz.manifest", "packages/proj/builds/v1/mf", "RESTORE.md", "restore.sh", "tools/mf", "tools/mf.sha256"] {
+        for rel in ["mf-backup-20261130T000000Z.tar.gz", "mf-backup-20261130T000000Z.tar.gz.manifest", "packages/proj/builds/v1/mf", "RESTORE.md", "restore.sh", "restore-beads.sh", "tools/mf", "tools/mf.sha256"] {
             assert!(into.join(rel).is_file(), "fetched {rel}: {said}");
         }
         let manifest = into.join("mf-backup-20261130T000000Z.tar.gz.manifest");
         let said = verify_files(&manifest, &into, Some(&fp), Some("mf-backup-20261130T000000Z.tar.gz")).unwrap();
-        assert!(said.contains("manifest verified with key") && said.contains("6 file(s)"), "{said}");
+        assert!(said.contains("manifest verified with key") && said.contains("7 file(s)"), "{said}");
         let e = format!("{:#}", verify_files(&manifest, &into, Some(&fp), Some("mf-backup-19990101T000000Z.tar.gz")).unwrap_err());
         assert!(e.contains("this manifest is for mf-backup-20261130T000000Z.tar.gz"), "{e}");
 
@@ -2031,6 +2043,7 @@ mod tests {
             ("tarball", tarball_key.clone(), b"a changed tarball".to_vec()),
             ("package", pkg_key.clone(), b"a changed build".to_vec()),
             ("restore.sh", "mf/restore.sh".to_string(), b"#!/bin/sh\necho changed\n".to_vec()),
+            ("restore-beads.sh", "mf/restore-beads.sh".to_string(), b"#!/bin/sh\necho changed\n".to_vec()),
         ] {
             *objects.lock().unwrap() = good.clone();
             objects.lock().unwrap().insert(key.clone(), bytes);
