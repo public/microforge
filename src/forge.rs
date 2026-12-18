@@ -2535,6 +2535,60 @@ impl Forge {
         }
     }
 
+    /// The repo's quarantined and flaky tests, with since-when (mf-wqy.1, mf-wqy.2).
+    pub fn tests(&self, repo_name: &str) -> Result<Value> {
+        self.repo(repo_name)?;
+        let c = crate::store::open(&self.root.dir)?;
+        let quarantined = crate::store::quarantine_list(&c, repo_name)?;
+        let flaky = crate::store::flaky_tests_list(&c, repo_name)?;
+        Ok(json!({ "repo": repo_name, "quarantined": quarantined, "flaky": flaky }))
+    }
+
+    /// Mark a test quarantined (owner, mf-wqy.2): it warns instead of failing main and batches
+    /// until it passes on main again or the owner lifts it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quarantine_test(&self, p: &Principal, repo_name: &str, classname: Option<&str>, test: &str, file: Option<&str>, line: Option<u64>, reason: Option<&str>) -> Result<Value> {
+        self.repo(repo_name)?;
+        if p.read_only || p.role != Role::Owner {
+            return Err(Error::Forbidden("only an owner's token may quarantine a test".into()));
+        }
+        let test = test.trim();
+        if test.is_empty() {
+            return Err(Error::BadRequest("test: required".into()));
+        }
+        let c = crate::store::open(&self.root.dir)?;
+        let reason = reason.filter(|r| !r.trim().is_empty());
+        let (q, new) = crate::store::quarantine_add(
+            &c,
+            repo_name,
+            classname,
+            test,
+            file,
+            line,
+            "owner",
+            reason,
+            Some(&p.actor()),
+            None,
+            None,
+            chrono::Utc::now().timestamp(),
+        )?;
+        if new {
+            crate::issues::owner_quarantined(&self.root, repo_name, classname, test, reason);
+        }
+        Ok(json!({ "repo": repo_name, "quarantined": q, "new": new }))
+    }
+
+    /// Lift a test's quarantine (owner, mf-wqy.2).
+    pub fn unquarantine_test(&self, p: &Principal, repo_name: &str, classname: Option<&str>, test: &str) -> Result<Value> {
+        self.repo(repo_name)?;
+        if p.read_only || p.role != Role::Owner {
+            return Err(Error::Forbidden("only an owner's token may lift a test's quarantine".into()));
+        }
+        let c = crate::store::open(&self.root.dir)?;
+        let removed = crate::store::quarantine_remove(&c, repo_name, classname, test)?;
+        Ok(json!({ "repo": repo_name, "classname": classname, "test": test, "removed": removed }))
+    }
+
     /// A branch's (or commit's) CI annotations, by job (mf-pvx.2). Untrusted text from jobs.
     pub fn ci_annotations(&self, repo_name: &str, rev: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;

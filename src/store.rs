@@ -199,6 +199,14 @@ pub fn open(root: &Path) -> Result<Connection> {
     // Flaky tests counted over time (mf-wqy.1): one row per test per repo, how many runs it
     // passed only on retry, its total retries, and where/when it was last seen.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS flaky_tests (repo TEXT NOT NULL, test TEXT NOT NULL, file TEXT, line INTEGER, count INTEGER NOT NULL, retries INTEGER NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, last_run INTEGER NOT NULL, last_job TEXT NOT NULL, PRIMARY KEY (repo, test))")).with_context(|| format!("setting up {}", path.display()))?;
+    // Quarantined tests (mf-wqy.2): a test that fails on main (or an owner marks) warns instead
+    // of failing CI until it passes on main again. One row per test per repo, keyed also by its
+    // JUnit classname (nextest's binary/crate: test names repeat across binaries), with since-when,
+    // how often and where it last failed, why, and the Beads issue that tracks it.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS quarantined_tests (repo TEXT NOT NULL, test TEXT NOT NULL, classname TEXT NOT NULL DEFAULT '', file TEXT, line INTEGER, since INTEGER NOT NULL, last_at INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0, last_run INTEGER, last_job TEXT, source TEXT NOT NULL, reason TEXT, issue TEXT, actor TEXT, PRIMARY KEY (repo, classname, test))")).with_context(|| format!("setting up {}", path.display()))?;
+    // The number of tests last reported by a passing main run of each job (mf-wqy.2 review):
+    // a truncated report (fail-fast) may not convert quarantined failures to a pass.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS main_test_counts (repo TEXT NOT NULL, job TEXT NOT NULL, tests INTEGER NOT NULL, run INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, job))")).with_context(|| format!("setting up {}", path.display()))?;
     // Branch events for `mf watch` (mf-83s): stored in id order so a watcher that dropped
     // resumes from its Last-Event-ID and gets what it missed in between.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS watch_events (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL)")).with_context(|| format!("setting up {}", path.display()))?;
@@ -651,6 +659,31 @@ mod tests {
     }
 
     #[test]
+    fn quarantined_and_flaky_tests_are_listed_with_their_since_times() {
+        // mf-wqy.2: quarantine keeps since-when across repeated failures, an owner's reason
+        // wins, and the repo's list returns both quarantined and flaky tests.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let (q, new) = quarantine_add(&c, "r", None, "tests::slow", Some("src/a.rs"), Some(3), "main", None, None, Some(7), Some("ci/test"), 100).unwrap();
+        assert!(new);
+        assert_eq!((q.since, q.source.as_str(), q.file.as_deref(), q.line), (100, "main", Some("src/a.rs"), Some(3)));
+        let (q, new) = quarantine_add(&c, "r", None, "tests::slow", Some("src/b.rs"), Some(9), "main", None, None, Some(8), Some("ci/test"), 200).unwrap();
+        assert!(!new, "already quarantined");
+        assert_eq!((q.since, q.file.as_deref(), q.line, q.last_run), (100, Some("src/b.rs"), Some(9), Some(8)));
+        let (q, _) = quarantine_add(&c, "r", None, "tests::slow", None, None, "owner", Some("flaky disk"), Some("alex"), None, None, 300).unwrap();
+        assert_eq!((q.since, q.source.as_str(), q.reason.as_deref(), q.actor.as_deref()), (100, "owner", Some("flaky disk"), Some("alex")));
+        quarantine_set_issue(&c, "r", None, "tests::slow", "is-9").unwrap();
+        flaky_test_record(&c, "r", "tests::slow", Some("src/a.rs"), Some(3), 1, 7, "ci/test", 90).unwrap();
+        let list = quarantine_list(&c, "r").unwrap();
+        assert_eq!((list.len(), list[0].issue.as_deref()), (1, Some("is-9")));
+        let flaky = flaky_tests_list(&c, "r").unwrap();
+        assert_eq!((flaky[0].test.as_str(), flaky[0].first_at, flaky[0].count), ("tests::slow", 90, 1));
+        assert!(quarantine_remove(&c, "r", None, "tests::slow").unwrap());
+        assert!(!quarantine_remove(&c, "r", None, "tests::slow").unwrap());
+        assert!(quarantine_list(&c, "r").unwrap().is_empty());
+    }
+
+    #[test]
     fn workers_beat_and_are_forgotten() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path()).unwrap();
@@ -951,6 +984,177 @@ pub fn flaky_test_record(c: &Connection, repo: &str, test: &str, file: Option<&s
         |r| r.get(0),
     )?;
     Ok(n as u64)
+}
+
+/// One flaky test as the repo's list shows it (mf-wqy.1).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FlakyTest {
+    pub repo: String,
+    pub test: String,
+    pub file: Option<String>,
+    pub line: Option<u64>,
+    pub count: u64,
+    pub retries: u64,
+    pub first_at: i64,
+    pub last_at: i64,
+    pub last_run: u64,
+    pub last_job: String,
+}
+
+/// Every flaky test recorded for `repo`, most frequent first.
+pub fn flaky_tests_list(c: &Connection, repo: &str) -> Result<Vec<FlakyTest>> {
+    let mut st = c.prepare("SELECT repo, test, file, line, count, retries, first_at, last_at, last_run, last_job FROM flaky_tests WHERE repo = ?1 ORDER BY count DESC, test")?;
+    let rows = st.query_map([repo], |r| {
+        Ok(FlakyTest {
+            repo: r.get(0)?,
+            test: r.get(1)?,
+            file: r.get(2)?,
+            line: r.get::<_, Option<i64>>(3)?.map(|n| n as u64),
+            count: r.get::<_, i64>(4)? as u64,
+            retries: r.get::<_, i64>(5)? as u64,
+            first_at: r.get(6)?,
+            last_at: r.get(7)?,
+            last_run: r.get::<_, i64>(8)? as u64,
+            last_job: r.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// One quarantined test (mf-wqy.2): a test failing on main or marked by an owner, which warns
+/// instead of failing a batch until it passes on main again.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct QuarantinedTest {
+    pub repo: String,
+    pub test: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classname: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<u64>,
+    pub since: i64,
+    pub last_at: i64,
+    pub count: u64,
+    pub last_run: Option<u64>,
+    pub last_job: Option<String>,
+    pub source: String,
+    pub reason: Option<String>,
+    pub issue: Option<String>,
+    pub actor: Option<String>,
+}
+
+const QUARANTINED_COLS: &str = "repo, test, classname, file, line, since, last_at, count, last_run, last_job, source, reason, issue, actor";
+
+fn quarantined_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuarantinedTest> {
+    let classname: String = r.get(2)?;
+    Ok(QuarantinedTest {
+        repo: r.get(0)?,
+        test: r.get(1)?,
+        classname: (!classname.is_empty()).then_some(classname),
+        file: r.get(3)?,
+        line: r.get::<_, Option<i64>>(4)?.map(|n| n as u64),
+        since: r.get(5)?,
+        last_at: r.get(6)?,
+        count: r.get::<_, i64>(7)? as u64,
+        last_run: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
+        last_job: r.get(9)?,
+        source: r.get(10)?,
+        reason: r.get(11)?,
+        issue: r.get(12)?,
+        actor: r.get(13)?,
+    })
+}
+
+fn classname_key(classname: Option<&str>) -> &str {
+    classname.filter(|c| !c.is_empty()).unwrap_or("")
+}
+
+/// One quarantined test, if the repo has it (a test name is keyed also by its classname).
+pub fn quarantine_get(c: &Connection, repo: &str, classname: Option<&str>, test: &str) -> Result<Option<QuarantinedTest>> {
+    let q = format!("SELECT {QUARANTINED_COLS} FROM quarantined_tests WHERE repo = ?1 AND classname = ?2 AND test = ?3");
+    Ok(c.query_row(&q, params![repo, classname_key(classname), test], quarantined_row).optional()?)
+}
+
+/// Every quarantined test for `repo`, oldest first.
+pub fn quarantine_list(c: &Connection, repo: &str) -> Result<Vec<QuarantinedTest>> {
+    let q = format!("SELECT {QUARANTINED_COLS} FROM quarantined_tests WHERE repo = ?1 ORDER BY since, classname, test");
+    let mut st = c.prepare(&q)?;
+    let rows = st.query_map([repo], quarantined_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Quarantine `test` for `repo`, or refresh where/when it was last seen. Returns the row and
+/// whether it was newly quarantined (its since-when and owner's reason are kept across failures).
+/// A run failure (run is Some) counts one more failure of the quarantined test; an owner marking
+/// it counts none.
+#[allow(clippy::too_many_arguments)]
+pub fn quarantine_add(c: &Connection, repo: &str, classname: Option<&str>, test: &str, file: Option<&str>, line: Option<u64>, source: &str, reason: Option<&str>, actor: Option<&str>, run: Option<u64>, job: Option<&str>, at: i64) -> Result<(QuarantinedTest, bool)> {
+    let cn = classname_key(classname);
+    let was = quarantine_get(c, repo, classname, test)?.is_some();
+    let failures = i64::from(run.is_some());
+    c.execute(
+        "INSERT INTO quarantined_tests (repo, test, classname, file, line, since, last_at, count, last_run, last_job, source, reason, issue, actor)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)
+         ON CONFLICT(repo, classname, test) DO UPDATE SET
+           file = COALESCE(excluded.file, quarantined_tests.file),
+           line = COALESCE(excluded.line, quarantined_tests.line),
+           last_at = excluded.last_at,
+           count = quarantined_tests.count + excluded.count,
+           last_run = COALESCE(excluded.last_run, quarantined_tests.last_run),
+           last_job = COALESCE(excluded.last_job, quarantined_tests.last_job),
+           reason = CASE WHEN quarantined_tests.reason IS NULL OR excluded.source = 'owner' THEN COALESCE(excluded.reason, quarantined_tests.reason) ELSE quarantined_tests.reason END,
+           source = CASE WHEN quarantined_tests.source = 'owner' THEN 'owner' ELSE excluded.source END,
+           actor = COALESCE(excluded.actor, quarantined_tests.actor)",
+        params![repo, test, cn, file, line.map(|l| l as i64), at, failures, run.map(|r| r as i64), job, source, reason, actor],
+    )?;
+    Ok((quarantine_get(c, repo, classname, test)?.expect("just inserted"), !was))
+}
+
+/// Count another failure of an already quarantined test (on a branch or batch too), recording
+/// where it last failed. None if it is not quarantined.
+#[allow(clippy::too_many_arguments)]
+pub fn quarantine_failed(c: &Connection, repo: &str, classname: Option<&str>, test: &str, file: Option<&str>, line: Option<u64>, run: u64, job: &str, at: i64) -> Result<Option<QuarantinedTest>> {
+    let cn = classname_key(classname);
+    let changed = c.execute(
+        "UPDATE quarantined_tests SET file = COALESCE(?4, file), line = COALESCE(?5, line), last_at = ?6, count = count + 1, last_run = ?7, last_job = ?8
+         WHERE repo = ?1 AND classname = ?2 AND test = ?3",
+        params![repo, cn, test, file, line.map(|l| l as i64), at, run as i64, job],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    quarantine_get(c, repo, classname, test)
+}
+
+pub fn quarantine_set_issue(c: &Connection, repo: &str, classname: Option<&str>, test: &str, issue: &str) -> Result<()> {
+    c.execute(
+        "UPDATE quarantined_tests SET issue = ?4 WHERE repo = ?1 AND classname = ?2 AND test = ?3",
+        params![repo, classname_key(classname), test, issue],
+    )?;
+    Ok(())
+}
+
+/// Lift `test`'s quarantine (it passes on main again, or an owner lifts it). True if it was there.
+pub fn quarantine_remove(c: &Connection, repo: &str, classname: Option<&str>, test: &str) -> Result<bool> {
+    Ok(c.execute(
+        "DELETE FROM quarantined_tests WHERE repo = ?1 AND classname = ?2 AND test = ?3",
+        params![repo, classname_key(classname), test],
+    )? > 0)
+}
+
+/// The number of tests in the last passing main run of `job` for `repo`, if one was recorded.
+pub fn main_test_count(c: &Connection, repo: &str, job: &str) -> Result<Option<u64>> {
+    let n: Option<i64> = c.query_row("SELECT tests FROM main_test_counts WHERE repo = ?1 AND job = ?2", params![repo, job], |r| r.get(0)).optional()?;
+    Ok(n.map(|n| n.max(0) as u64))
+}
+
+/// Record the number of tests a passing main run of `job` reported (never a converted pass).
+pub fn main_test_count_set(c: &Connection, repo: &str, job: &str, tests: u64, run: u64, at: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO main_test_counts (repo, job, tests, run, at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(repo, job) DO UPDATE SET tests = excluded.tests, run = excluded.run, at = excluded.at",
+        params![repo, job, tests as i64, run as i64, at],
+    )?;
+    Ok(())
 }
 
 /// A passed run's waiting and running times, seconds, for estimates (never as one total, Alex

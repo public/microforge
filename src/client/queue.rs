@@ -104,22 +104,31 @@ impl Client {
                     j["run"].as_u64().map(|r| format!(" [run {r}]")).unwrap_or_default(),
                     if timing.is_empty() { String::new() } else { format!(" — {timing}") }
                 ));
-                // Warnings on a passed job: the flaky test, where, and how often it has done this.
+                // Warnings on a passed job: the test, where, and why it warned.
                 for w in j["warnings"].as_array().into_iter().flatten() {
                     let place = match (w["file"].as_str(), w["line"].as_u64()) {
                         (Some(f), Some(l)) => format!(" at {f}:{l}"),
                         (Some(f), None) => format!(" at {f}"),
                         _ => String::new(),
                     };
-                    let count = w["count"].as_u64().map(|c| format!("; {c} run(s) so far")).unwrap_or_default();
-                    let retries = w["retries"].as_u64().unwrap_or(1);
-                    s.push_str(&format!(
-                        "\n      warning: test {} passed only on retry after {} failed attempt(s){}{}",
-                        w["test"].as_str().unwrap_or("?"),
-                        retries,
-                        place,
-                        count
-                    ));
+                    if w["kind"].as_str() == Some("quarantined") {
+                        let name = w["test"].as_str().unwrap_or("?");
+                        let label = match w["classname"].as_str() {
+                            Some(c) if !c.is_empty() && !name.starts_with(&format!("{c}::")) => format!("{c}::{name}"),
+                            _ => name.to_string(),
+                        };
+                        s.push_str(&format!("\n      warning: test {} quarantined (failed{})", label, place));
+                    } else {
+                        let count = w["count"].as_u64().map(|c| format!("; {c} run(s) so far")).unwrap_or_default();
+                        let retries = w["retries"].as_u64().unwrap_or(1);
+                        s.push_str(&format!(
+                            "\n      warning: test {} passed only on retry after {} failed attempt(s){}{}",
+                            w["test"].as_str().unwrap_or("?"),
+                            retries,
+                            place,
+                            count
+                        ));
+                    }
                 }
                 // A job that failed lists its steps: which failed, and what never ran.
                 if j["status"] == "fail" {
@@ -229,6 +238,98 @@ impl Client {
             let out = Self::annotation_lines(v);
             if out.is_empty() { format!("no annotations on {}", &v["sha"].as_str().unwrap_or("")[..12.min(v["sha"].as_str().unwrap_or("").len())]) } else { out.join("\n") }
         });
+        Ok(())
+    }
+
+    /// Quarantined and flaky tests for a repo, with since-when (mf-wqy.1, mf-wqy.2).
+    pub fn ci_tests(&self, repo: &str) -> Result<()> {
+        let v = self.get(&format!("/api/repos/{}/tests", enc(repo)))?;
+        self.print(&v, |v| {
+            let when = |ts: i64| chrono::DateTime::from_timestamp(ts, 0).map(|d| d.to_rfc3339()).unwrap_or_else(|| ts.to_string());
+            let mut out = String::new();
+            let q = v["quarantined"].as_array().cloned().unwrap_or_default();
+            if !q.is_empty() {
+                out.push_str("quarantined:\n");
+                for t in &q {
+                    let place = match (t["file"].as_str(), t["line"].as_u64()) {
+                        (Some(f), Some(l)) => format!(" at {f}:{l}"),
+                        (Some(f), None) => format!(" at {f}"),
+                        _ => String::new(),
+                    };
+                    let issue = t["issue"].as_str().map(|i| format!("; issue {i}")).unwrap_or_default();
+                    let reason = t["reason"].as_str().map(|r| format!("; {r}")).unwrap_or_default();
+                    let name = t["test"].as_str().unwrap_or("?");
+                    let label = match t["classname"].as_str() {
+                        Some(c) if !c.is_empty() && !name.starts_with(&format!("{c}::")) => format!("{c}::{name}"),
+                        _ => name.to_string(),
+                    };
+                    out.push_str(&format!(
+                        "  {} since {} ({} failure(s), last failed {}; {}{}{}{})\n",
+                        label,
+                        when(t["since"].as_i64().unwrap_or(0)),
+                        t["count"].as_u64().unwrap_or(0),
+                        when(t["last_at"].as_i64().unwrap_or(0)),
+                        t["source"].as_str().unwrap_or("?"),
+                        place,
+                        issue,
+                        reason
+                    ));
+                }
+            }
+            let fl = v["flaky"].as_array().cloned().unwrap_or_default();
+            if !fl.is_empty() {
+                out.push_str("flaky:\n");
+                for t in &fl {
+                    let place = match (t["file"].as_str(), t["line"].as_u64()) {
+                        (Some(f), Some(l)) => format!(" at {f}:{l}"),
+                        (Some(f), None) => format!(" at {f}"),
+                        _ => String::new(),
+                    };
+                    let name = t["test"].as_str().unwrap_or("?");
+                    let label = match t["classname"].as_str() {
+                        Some(c) if !c.is_empty() && !name.starts_with(&format!("{c}::")) => format!("{c}::{name}"),
+                        _ => name.to_string(),
+                    };
+                    out.push_str(&format!(
+                        "  {} since {} ({} pass-with-warnings run(s), {} retry attempt(s){})\n",
+                        label,
+                        when(t["first_at"].as_i64().unwrap_or(0)),
+                        t["count"].as_u64().unwrap_or(0),
+                        t["retries"].as_u64().unwrap_or(0),
+                        place
+                    ));
+                }
+            }
+            if out.is_empty() { "no quarantined or flaky tests\n".into() } else { out }
+        });
+        Ok(())
+    }
+
+    /// Mark a test quarantined (owner, mf-wqy.2).
+    pub fn ci_quarantine(&self, repo: &str, classname: Option<&str>, test: &str, file: Option<&str>, line: Option<u64>, message: Option<&str>) -> Result<()> {
+        let mut body = json!({ "test": test });
+        if let Some(c) = classname { body["classname"] = json!(c); }
+        if let Some(f) = file { body["file"] = json!(f); }
+        if let Some(l) = line { body["line"] = json!(l); }
+        if let Some(m) = message { body["message"] = json!(m); }
+        let v = self.post(&format!("/api/repos/{}/quarantine", enc(repo)), body)?;
+        self.print(&v, |v| {
+            let name = v["quarantined"]["test"].as_str().unwrap_or(test);
+            let label = match v["quarantined"]["classname"].as_str() {
+                Some(c) if !c.is_empty() && !name.starts_with(&format!("{c}::")) => format!("{c}::{name}"),
+                _ => name.to_string(),
+            };
+            format!("quarantined {label} (since {}); it warns instead of failing main and batches until it passes on main", v["quarantined"]["since"].as_i64().unwrap_or(0))
+        });
+        Ok(())
+    }
+
+    /// Lift a test's quarantine (owner, mf-wqy.2).
+    pub fn ci_unquarantine(&self, repo: &str, classname: Option<&str>, test: &str) -> Result<()> {
+        let mut body = json!({ "test": test });
+        if let Some(c) = classname { body["classname"] = json!(c); }
+        let v = self.post(&format!("/api/repos/{}/unquarantine", enc(repo)), body)?;
+        self.print(&v, |v| format!("{} {}", if v["removed"] == true { "unquarantined" } else { "not quarantined:" }, test));
         Ok(())
     }
 
@@ -725,7 +826,7 @@ pub fn queue_by_state(v: &Value) -> String {
             let sha = i["sha"].as_str().unwrap_or("");
             let extra = review_entry_notes(i);
             let warnings = i["warning_count"].as_u64().unwrap_or(0);
-            let warn = if warnings > 0 { format!("; pass with warnings ({warnings} flaky test(s))") } else { String::new() };
+            let warn = if warnings > 0 { format!("; pass with warnings ({warnings} test warning(s))") } else { String::new() };
             out.push(format!(
                 "  {}/{branch} {} — {}{}{warn}",
                 i["repo"].as_str().unwrap_or(""),
@@ -830,7 +931,7 @@ pub fn queue_by_issue(v: &Value) -> String {
                         }
                         let warnings = i["warning_count"].as_u64().unwrap_or(0);
                         if warnings > 0 {
-                            said.push_str(&format!("; pass with warnings ({warnings} flaky test(s))"));
+                            said.push_str(&format!("; pass with warnings ({warnings} test warning(s))"));
                         }
                         out.push(format!("{indent}{branch} {} — {said}", &sha[..8.min(sha.len())]));
                     }
@@ -979,9 +1080,9 @@ mod tests {
         assert_eq!(super::status_label(&json!({"status": "pass", "warning_count": 0})), "pass");
         let q = json!([{ "repo": "r", "ref": "refs/heads/agent/x", "sha": "abcdef012345", "waiting_on": "merge", "why": "green: ready to merge", "warning_count": 1 }]);
         let s = super::queue_by_state(&q);
-        assert!(s.contains("pass with warnings") && s.contains("1 flaky test(s)"), "{s}");
+        assert!(s.contains("pass with warnings") && s.contains("1 test warning(s)"), "{s}");
         let s = super::queue_by_issue(&q);
-        assert!(s.contains("pass with warnings") && s.contains("1 flaky test(s)"), "{s}");
+        assert!(s.contains("pass with warnings") && s.contains("1 test warning(s)"), "{s}");
         let o = json!({"branches": [{"ref": "refs/heads/agent/x", "heads": [{"sha": "abcdef012345", "at": "2026-12-17T10:00:00Z", "runs": [{
             "run": 3, "status": "pass", "started": "2026-12-17T10:00:00Z", "summary": "1 job(s) passed with warnings",
             "warning_count": 1, "warnings": [{"test": "tests::flaky", "count": 2}],

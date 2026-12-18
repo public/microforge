@@ -203,6 +203,162 @@ fn main_finished_now(root: &Root, repo: &str, note: &CiNote) -> Result<()> {
     Ok(())
 }
 
+/// A test's Beads key: classname and name, so same-named tests in different binaries keep
+/// separate quarantine issues (mf-wqy.2 review).
+fn test_issue_key(classname: Option<&str>, test: &str) -> String {
+    match classname.filter(|c| !c.is_empty()) {
+        Some(c) => format!("test:{c}::{test}"),
+        None => format!("test:{test}"),
+    }
+}
+
+/// Tests that failed on main (mf-wqy.2): file or comment on each test's Beads issue keyed
+/// by its classname and name, record its id on the quarantine row, and tell the commit's people
+/// (like a red main). Best effort, off the caller's path; a test that passed on main again gets
+/// a comment and its quarantine is already lifted.
+#[allow(clippy::too_many_arguments)]
+pub fn main_tests_finished(
+    root: &Root,
+    repo_name: &str,
+    sha: &str,
+    run: u64,
+    job: &str,
+    failed: Vec<crate::ci::FailedTest>,
+    new: Vec<(Option<String>, String)>,
+    passed: Vec<(Option<String>, String)>,
+) {
+    let (repo_name, sha, job) = (repo_name.to_string(), sha.to_string(), job.to_string());
+    later(root, move |root| {
+        let c = crate::store::open(&root.dir).ok();
+        let new_set: std::collections::HashSet<String> = new.iter().map(|(cn, t)| test_issue_key(cn.as_deref(), t)).collect();
+        let mut notify: Vec<(crate::ci::FailedTest, Option<String>)> = vec![];
+        for f in &failed {
+            let issue = file_test_failure(root, c.as_ref(), &repo_name, &sha, run, &job, f);
+            if let Err(e) = &issue {
+                eprintln!("mf: filing {repo_name}'s quarantined test {}: {e:#}", f.test);
+            }
+            if new_set.contains(&test_issue_key(f.classname.as_deref(), &f.test)) {
+                notify.push((f.clone(), issue.ok()));
+            }
+        }
+        for (classname, test) in &passed {
+            if let Err(e) = comment_test_pass(root, c.as_ref(), &repo_name, &sha, run, &job, classname.as_deref(), test) {
+                eprintln!("mf: commenting {repo_name}'s fixed test {test}: {e:#}");
+            }
+        }
+        if !notify.is_empty() {
+            crate::wake::tests_quarantined(root, &repo_name, &sha, run, &notify);
+        }
+    });
+}
+
+/// An owner marked a test quarantined (mf-wqy.2): file or comment on its Beads issue so it is
+/// not forgotten. Best effort, off the request's path.
+pub fn owner_quarantined(root: &Root, repo_name: &str, classname: Option<&str>, test: &str, reason: Option<&str>) {
+    let (repo_name, classname, test, reason) = (repo_name.to_string(), classname.map(str::to_string), test.to_string(), reason.map(str::to_string));
+    later(root, move |root| {
+        let c = crate::store::open(&root.dir).ok();
+        let key = test_issue_key(classname.as_deref(), &test);
+        let label = crate::ci::test_label(classname.as_deref(), &test);
+        let filed = c.as_ref().and_then(|c| crate::store::main_failure(c, &repo_name, &key).ok().flatten());
+        let res = match filed.filter(|(id, _)| issue_open(root, &repo_name, id)) {
+            Some((id, _)) => {
+                post(root, &repo_name, &id, format!("`{label}` marked quarantined by an owner{}.", reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default()));
+                Ok(id)
+            }
+            None => create_issue(root, &repo_name, serde_json::json!({
+                "title": format!("Quarantined test: {label}"),
+                "issue_type": "bug",
+                "priority": 1,
+                "external_ref": key,
+                "actor": AUTHOR,
+                "description": format!("An owner quarantined `{label}` (mf-wqy.2){}: it warns instead of failing main and merge-queue batches until it passes on main again or the quarantine is lifted. `mf ci tests` lists it.", reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default()),
+            })),
+        };
+        match res {
+            Ok(issue) => {
+                if let Some(c) = &c {
+                    let _ = crate::store::set_main_failure(c, &repo_name, &key, &issue, "fail");
+                    let _ = crate::store::quarantine_set_issue(c, &repo_name, classname.as_deref(), &test, &issue);
+                }
+            }
+            Err(e) => eprintln!("mf: filing {repo_name}'s quarantined test {test}: {e:#}"),
+        }
+    });
+}
+
+fn issue_open(root: &Root, repo: &str, id: &str) -> bool {
+    bd(root, repo, "GET", &format!("/v0/beads/issues/{id}"), None).map(|v| v["status"].as_str() != Some("closed")).unwrap_or(false)
+}
+
+fn file_test_failure(
+    root: &Root,
+    c: Option<&rusqlite::Connection>,
+    repo: &str,
+    sha: &str,
+    run: u64,
+    job: &str,
+    f: &crate::ci::FailedTest,
+) -> Result<String> {
+    let at = &sha[..12.min(sha.len())];
+    let key = test_issue_key(f.classname.as_deref(), &f.test);
+    let label = crate::ci::test_label(f.classname.as_deref(), &f.test);
+    let filed = match c {
+        Some(c) => crate::store::main_failure(c, repo, &key)?,
+        None => None,
+    };
+    let place = match (&f.file, f.line) {
+        (Some(file), Some(line)) => format!(" at `{file}:{line}`"),
+        (Some(file), None) => format!(" at `{file}`"),
+        _ => String::new(),
+    };
+    let issue = match filed.filter(|(id, _)| issue_open(root, repo, id)) {
+        Some((id, _)) => {
+            post(root, repo, &id, format!("`{label}` fails on main at `{at}` (run {run}, job `{job}`{place}); still quarantined, so batches warn on it instead of failing."));
+            id
+        }
+        None => create_issue(root, repo, serde_json::json!({
+            "title": format!("Quarantined test fails on main: {label}"),
+            "issue_type": "bug",
+            "priority": 1,
+            "external_ref": key,
+            "actor": AUTHOR,
+            "description": format!("`{label}` fails on main at `{at}` (run {run}, job `{job}`{place}).\n\nMicroforge quarantined it (mf-wqy.2): main and merge-queue batches warn on it instead of failing, so batches fail only on new failures. It is lifted automatically when the test passes on main again; `mf ci tests` lists quarantined and flaky tests. Closing is the owner's."),
+        }))?,
+    };
+    if let Some(c) = c {
+        crate::store::set_main_failure(c, repo, &key, &issue, "fail")?;
+        crate::store::quarantine_set_issue(c, repo, f.classname.as_deref(), &f.test, &issue)?;
+    }
+    Ok(issue)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn comment_test_pass(
+    root: &Root,
+    c: Option<&rusqlite::Connection>,
+    repo: &str,
+    sha: &str,
+    run: u64,
+    job: &str,
+    classname: Option<&str>,
+    test: &str,
+) -> Result<Option<String>> {
+    let key = test_issue_key(classname, test);
+    let label = crate::ci::test_label(classname, test);
+    let filed = match c {
+        Some(c) => crate::store::main_failure(c, repo, &key)?,
+        None => None,
+    };
+    let Some((id, _)) = filed else { return Ok(None) };
+    let at = &sha[..12.min(sha.len())];
+    post(root, repo, &id, format!("`{label}` passes on main again at `{at}` (run {run}, job `{job}`); quarantine lifted. This bug stays open: close it once you're sure."));
+    if let Some(c) = c {
+        crate::store::set_main_failure(c, repo, &key, &id, "pass")?;
+    }
+    Ok(Some(id))
+}
+
 /// Adds a comment to `issue` in `repo`'s Beads; a failure is logged. Call it off the request path.
 fn post(root: &Root, repo: &str, issue: &str, text: String) {
     if let Err(e) = comment(root, repo, issue, text) {
@@ -338,4 +494,69 @@ pub fn ci_finished(root: &Root, repo_name: &str, full_ref: &str, note: &CiNote) 
     };
     let repo_name = repo_name.to_string();
     later(root, move |root| post(root, &repo_name, &issue, text));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn failed_and_fixed_tests_file_and_update_their_own_beads_issue() {
+        // mf-wqy.2: a failed test on main files an issue once and comments on later runs; a pass
+        // on main comments that it passed again (and mf keeps the issue open for its owner).
+        let f = crate::testfx::fx();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let calls: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Arc::default();
+        let seen = calls.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                let (m, u) = (req.method().as_str().to_string(), req.url().to_string());
+                seen.lock().unwrap().push((m, u.clone(), v));
+                let answer = if u.starts_with("/v0/beads/issues?") || u.starts_with("/v0/beads/issues/is-") && req.method() == &tiny_http::Method::Get {
+                    r#"{"id":"is-7","status":"open"}"#.to_string()
+                } else if u == "/v0/beads/issues" {
+                    r#"{"id":"is-7"}"#.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let _ = req.respond(tiny_http::Response::from_string(answer));
+            }
+        });
+        std::fs::write(&f.forge.root.config, format!("[beads]\nurl = \"http://127.0.0.1:{port}\"\n")).unwrap();
+        let sha = f.commit("main", Some("main"), "x");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::quarantine_add(&c, "r", None, "tests::slow", Some("src/lib.rs"), Some(8), "main", None, None, Some(3), Some("ci/test"), 100).unwrap();
+        let failed = vec![crate::ci::FailedTest { test: "tests::slow".into(), classname: None, file: Some("src/lib.rs".into()), line: Some(8) }];
+        main_tests_finished(&f.forge.root, "r", &sha, 3, "ci/test", failed.clone(), vec![(None, "tests::slow".into())], vec![]);
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !ok() {
+                assert!(Instant::now() < until, "never: {what}: {:?}", calls.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("the test's issue filed", &|| {
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            crate::store::quarantine_get(&c, "r", None, "tests::slow").ok().flatten().and_then(|q| q.issue) == Some("is-7".into())
+        });
+        let created = calls.lock().unwrap().iter().find(|(m, u, _)| m == "POST" && u == "/v0/beads/issues").cloned().unwrap();
+        assert_eq!((created.2["external_ref"].as_str(), created.2["issue_type"].as_str()), (Some("test:tests::slow"), Some("bug")), "{}", created.2);
+        assert!(created.2["description"].as_str().unwrap().contains("src/lib.rs:8"), "{}", created.2);
+        // A second failing run comments on the same open issue, not a new bug.
+        main_tests_finished(&f.forge.root, "r", &sha, 4, "ci/test", failed, vec![], vec![]);
+        wait("the second failure commented", &|| calls.lock().unwrap().iter().filter(|(m, u, _)| m == "POST" && u == "/v0/beads/issues/is-7/comments").count() >= 1);
+        assert_eq!(calls.lock().unwrap().iter().filter(|(m, u, _)| m == "POST" && u == "/v0/beads/issues").count(), 1);
+        // Passing on main comments again and marks it passing in mf's record.
+        main_tests_finished(&f.forge.root, "r", &sha, 5, "ci/test", vec![], vec![], vec![(None, "tests::slow".into())]);
+        wait("the pass commented", &|| calls.lock().unwrap().iter().filter(|(m, u, _)| m == "POST" && u == "/v0/beads/issues/is-7/comments").count() >= 2);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::main_failure(&c, "r", "test:tests::slow").unwrap().map(|(_, s)| s).as_deref(), Some("pass"));
+        let last = calls.lock().unwrap().iter().rev().find(|(_, u, _)| u == "/v0/beads/issues/is-7/comments").unwrap().clone();
+        assert!(last.2["text"].as_str().unwrap().contains("passes on main"), "{}", last.2);
+    }
 }

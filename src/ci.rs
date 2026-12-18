@@ -677,7 +677,8 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         // mf's own setup failing is mf's, never the job's (mf-cgr): its summary says
                         // so, and the note keeps it for the queue to test the candidate again.
                         let mf_setup = matches!(&outcome, Err(e) if ci_spawn::is_setup_failure(e));
-                        let (status, summary) = match outcome {
+                        let tests_can_quarantine = matches!(&outcome, Ok(Outcome::Exited(c)) if *c != 0);
+                        let (mut status, raw_summary) = match outcome {
                             Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
                             Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
                             Ok(Outcome::BoxFailed(-1)) => {
@@ -699,16 +700,6 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                                 if format!("{e:#}").starts_with(SUPERSEDED) { ("pending", summary) } else { ("error", summary) }
                             }
                         };
-                        // A merge queue run (mf-b5a): a job that didn't pass once the run was stopped
-                        // was stopped, not failed; the first gating job to fail stops the rest.
-                        let (status, summary) = if status != "pass" && stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            ("skipped", stopped_summary())
-                        } else {
-                            if queue_run && matches!(status, "fail" | "error") && !pj.continue_on_error {
-                                stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            (status, summary)
-                        };
                         // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
                         // words for a timeout, a box failure or an error win.
                         let steps = step_results(&log, pj);
@@ -717,28 +708,152 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         let failed_step = steps.iter().position(|s| s.status == "fail").filter(|_| steps.len() > 1).map(|i| {
                             let n = i + 1;
                             match steps[i].name == format!("step {n}") {
-                                true => format!("step {n} failed: {summary}"),
-                                false => format!("step {n} ({}) failed: {summary}", steps[i].name),
+                                true => format!("step {n} failed: {raw_summary}"),
+                                false => format!("step {n} ({}) failed: {raw_summary}", steps[i].name),
                             }
                         });
-                        let mut summary = match (status, summary.starts_with("exit ")) {
-                            ("pass" | "fail", true) => job_summary(&log).or(failed_step).unwrap_or(summary),
-                            _ => summary,
+                        let summary = match (status, raw_summary.starts_with("exit ")) {
+                            ("pass" | "fail", true) => job_summary(&log).or(failed_step).unwrap_or(raw_summary),
+                            _ => raw_summary,
                         };
                         // Its annotations (mf-pvx.2), checked, on the commit; what was wrong, in its log.
                         // A test that passed only on retry is a warning on the passed job (mf-wqy.1),
-                        // counted per test over time; it does not make the job or run fail.
-                        let (list, mut warnings, wrong) = job_annotations_with_warnings(&log);
-                        let mut said = vec![];
+                        // counted per test over time; it does not make the job or run fail. A test
+                        // quarantined for failing on main warns instead of failing a batch (mf-wqy.2).
+                        let crate::ci::JobReport { annotations: mut list, mut warnings, failed, passed, tests_run, wrong } = job_report(&log);
+                        let mut quarantined_warnings: Vec<JobWarning> = vec![];
+                        let mut quarantined_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        let (mut main_failed, mut main_new, mut main_passed): (Vec<FailedTest>, Vec<TestId>, Vec<TestId>) = (vec![], vec![], vec![]);
+                        let mut said: Vec<String> = vec![];
+                        let mut converted_from_fail = false;
+                        let mut conversion_refused_short: Option<String> = None;
+                        match crate::store::open(&forge.root.dir) {
+                            Ok(c) => {
+                                let at = chrono::Utc::now().timestamp();
+                                let usual = crate::store::main_test_count(&c, &job.repo, &pj.id).ok().flatten();
+                                let tests_short = tests_report_short(tests_run, usual);
+                                if job.git_ref == MAIN {
+                                    // A test that passes on main is fixed: lift its quarantine.
+                                    for p in &passed {
+                                        if let Ok(Some(_)) = crate::store::quarantine_get(&c, &job.repo, p.0.as_deref(), &p.1)
+                                            && crate::store::quarantine_remove(&c, &job.repo, p.0.as_deref(), &p.1).unwrap_or(false)
+                                        {
+                                            main_passed.push(p.clone());
+                                        }
+                                    }
+                                    // A test that fails on main is quarantined automatically: it
+                                    // warns on main and on batches until it passes on main again.
+                                    // A mass failure is a broken main, not quarantine: leave it failed.
+                                    let over_ceiling = main_failure_over_quarantine_ceiling(failed.len(), tests_run);
+                                    if tests_can_quarantine && !over_ceiling {
+                                        let mut all_added = true;
+                                        for f in &failed {
+                                            match crate::store::quarantine_add(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, "main", None, None, Some(run), Some(&pj.id), at) {
+                                                Ok((_, new)) => {
+                                                    if new {
+                                                        main_new.push((f.classname.clone(), f.test.clone()));
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    all_added = false;
+                                                    said.push(format!("microforge: quarantining {}: {e:#}", f.test));
+                                                }
+                                            }
+                                            quarantined_warnings.push(JobWarning { kind: "quarantined".into(), test: f.test.clone(), classname: f.classname.clone(), file: f.file.clone(), line: f.line, retries: 0, count: None });
+                                            quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
+                                            main_failed.push(f.clone());
+                                        }
+                                        if status == "fail" && !failed.is_empty() && all_added {
+                                            if let Some(why) = &tests_short {
+                                                conversion_refused_short = Some(why.clone());
+                                                said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
+                                            } else {
+                                                status = "pass";
+                                                converted_from_fail = true;
+                                            }
+                                        }
+                                    } else if tests_can_quarantine && over_ceiling && !failed.is_empty() {
+                                        said.push(format!(
+                                            "microforge: refusing to quarantine {} failing test(s) on main: over the quarantine ceiling (more than 5 or 2% of {} tests run); leaving main failed",
+                                            failed.len(),
+                                            tests_run.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())
+                                        ));
+                                    }
+                                } else if tests_can_quarantine && status == "fail" && !failed.is_empty() {
+                                    let mut all = true;
+                                    for f in &failed {
+                                        match crate::store::quarantine_get(&c, &job.repo, f.classname.as_deref(), &f.test) {
+                                            Ok(Some(q)) => {
+                                                let q = crate::store::quarantine_failed(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, run, &pj.id, at).ok().flatten().unwrap_or(q);
+                                                quarantined_warnings.push(JobWarning {
+                                                    kind: "quarantined".into(),
+                                                    test: f.test.clone(),
+                                                    classname: f.classname.clone(),
+                                                    file: f.file.clone().or(q.file),
+                                                    line: f.line.or(q.line),
+                                                    retries: 0,
+                                                    count: Some(q.count),
+                                                });
+                                                quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
+                                            }
+                                            _ => all = false,
+                                        }
+                                    }
+                                    if all {
+                                        if let Some(why) = &tests_short {
+                                            conversion_refused_short = Some(why.clone());
+                                            said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
+                                        } else {
+                                            status = "pass";
+                                            converted_from_fail = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if !failed.is_empty() {
+                                    said.push(format!("microforge: checking quarantined tests: {e:#}"));
+                                }
+                            }
+                        }
+                        if !quarantined_titles.is_empty() {
+                            list.retain(|a| !a["title"].as_str().is_some_and(|t| quarantined_titles.contains(t)));
+                        }
+                        if converted_from_fail && list.iter().any(|a| a["level"].as_str() == Some("error")) {
+                            status = "fail";
+                        }
+                        // A merge queue run (mf-b5a): a job that didn't pass once the run was stopped
+                        // was stopped, not failed; the first gating job to fail stops the rest. A
+                        // failure whose tests were all quarantined passed above and stops nothing.
+                        let (status, mut summary) = if status != "pass" && stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            ("skipped", stopped_summary())
+                        } else {
+                            if queue_run && matches!(status, "fail" | "error") && !pj.continue_on_error {
+                                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            (status, summary)
+                        };
+                        if let Some(why) = &conversion_refused_short {
+                            summary = format!("{summary}; not converted to pass: {why}");
+                        }
+                        // Keep the last passing main run's test total for this job (never a converted
+                        // pass), so a truncated report can't silently convert failures (mf-wqy.2 review).
+                        if job.git_ref == MAIN && status == "pass" && !converted_from_fail && let Some(n) = tests_run.filter(|n| *n > 0) {
+                            let at = chrono::Utc::now().timestamp();
+                            if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::main_test_count_set(&c, &job.repo, &pj.id, n, run, at)) {
+                                said.push(format!("microforge: recording main's test count: {e:#}"));
+                            }
+                        }
                         if !list.is_empty() {
                             said.push(format!("microforge: {} annotation(s) kept (mf ci annotations)", list.len()));
                         }
                         said.extend(wrong.iter().map(|w| format!("microforge: annotations.jsonl: {w}")));
+                        // A test that passed only on retry is counted per test over time (mf-wqy.1).
                         if !warnings.is_empty() {
                             match crate::store::open(&forge.root.dir) {
                                 Ok(c) => {
                                     let at = chrono::Utc::now().timestamp();
-                                    for w in warnings.iter_mut() {
+                                    for w in warnings.iter_mut().filter(|w| w.kind == "flaky") {
                                         match crate::store::flaky_test_record(&c, &job.repo, &w.test, w.file.as_deref(), w.line, w.retries, run, &pj.id, at) {
                                             Ok(n) => w.count = Some(n),
                                             Err(e) => said.push(format!("microforge: counting flaky test {}: {e:#}", w.test)),
@@ -748,13 +863,19 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                                 Err(e) => said.push(format!("microforge: counting flaky tests: {e:#}")),
                             }
                         }
+                        warnings.extend(quarantined_warnings);
                         if let Err(e) = crate::ci_worker::store_annotations(repo, &job.sha, &pj.id, run, &list) {
                             said.push(format!("microforge: storing the annotations failed: {e:#}"));
                         }
                         if status == "pass" && !warnings.is_empty() {
-                            let names: Vec<&str> = warnings.iter().map(|w| w.test.as_str()).collect();
-                            let note = format!("pass with warnings: {} flaky test(s) passed only on retry ({})", warnings.len(), names.join(", "));
+                            let flaky = warnings.iter().filter(|w| w.kind == "flaky").count();
+                            let quarantined = warnings.len() - flaky;
+                            let names: Vec<String> = warnings.iter().map(|w| test_label(w.classname.as_deref(), &w.test)).collect();
+                            let note = format!("pass with warnings: {} ({})", warning_text(flaky, quarantined), names.join(", "));
                             summary = if summary == "exit 0" { note } else { format!("{summary}; {note}") };
+                        }
+                        if job.git_ref == MAIN && (!main_failed.is_empty() || !main_passed.is_empty()) {
+                            crate::issues::main_tests_finished(&forge.root, &job.repo, &job.sha, run, &pj.id, main_failed, main_new, main_passed);
                         }
                         if !said.is_empty() {
                             append_log_best_effort(&log, &format!("{}\n", said.join("\n")));
@@ -1375,6 +1496,38 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
     await_remote(&c, id, profile_name, timeout, 0)
 }
 
+/// The most failures a main run may quarantine at once (mf-wqy.2 review): more than 5 tests,
+/// or more than 2% of the run's tests, is a broken main, not a handful of quarantinable tests.
+const QUARANTINE_MAX_FAILURES: usize = 5;
+
+fn main_failure_over_quarantine_ceiling(failed: usize, tests_run: Option<u64>) -> bool {
+    failed > QUARANTINE_MAX_FAILURES || tests_run.is_some_and(|n| n > 0 && (failed as u64).saturating_mul(100) > n.saturating_mul(2))
+}
+
+/// Why this run's report is too short to convert quarantined failures to a pass (mf-wqy.2
+/// review): fail-fast can stop a suite after the first failure, so compare the report's test
+/// total with the last passing main run of the same job; fewer than 90% is incomplete.
+fn tests_report_short(tests_run: Option<u64>, usual: Option<u64>) -> Option<String> {
+    let (now, usual) = (tests_run?, usual?);
+    if usual > 0 && now.saturating_mul(100) < usual.saturating_mul(90) {
+        Some(format!("only {now} test(s) ran, fewer than 90% of the usual {usual} in the last passing main run"))
+    } else {
+        None
+    }
+}
+
+/// The words for a passed job's warnings (mf-wqy.1, mf-wqy.2).
+fn warning_text(flaky: usize, quarantined: usize) -> String {
+    let mut parts = vec![];
+    if flaky > 0 {
+        parts.push(format!("{flaky} flaky test(s) passed only on retry"));
+    }
+    if quarantined > 0 {
+        parts.push(format!("{quarantined} quarantined test(s) failed"));
+    }
+    if parts.is_empty() { "test warnings".into() } else { parts.join(", ") }
+}
+
 /// A run's verdict from its jobs (mf-3mx). A continue-on-error job (mf-pvx.9) keeps its own result
 /// but decides nothing; a job pending on the newer main run that took it over keeps the run
 /// pending, unless another job failed or errored.
@@ -1385,7 +1538,9 @@ pub(crate) fn verdict(note: &CiNote, allowed: &[String]) -> (&'static str, Strin
     let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass" && j.status != "pending").map(|j| j.job.as_str()).collect();
     let pending: Vec<&str> = counted.iter().filter(|j| j.status == "pending").map(|j| j.job.as_str()).collect();
     let warned = counted.iter().filter(|j| j.status == "pass" && !j.warnings.is_empty()).count();
-    let warning_count: usize = counted.iter().filter(|j| j.status == "pass").map(|j| j.warnings.len()).sum();
+    let flaky: usize = counted.iter().filter(|j| j.status == "pass").flat_map(|j| j.warnings.iter()).filter(|w| w.kind == "flaky").count();
+    let quarantined: usize = counted.iter().filter(|j| j.status == "pass").flat_map(|j| j.warnings.iter()).filter(|w| w.kind == "quarantined").count();
+    let warning_count = flaky + quarantined;
     let (status, mut summary) = if count("error") > 0 {
         ("error", format!("{} of {} jobs errored", count("error"), counted.len()))
     } else if !failed.is_empty() {
@@ -1393,7 +1548,7 @@ pub(crate) fn verdict(note: &CiNote, allowed: &[String]) -> (&'static str, Strin
     } else if !pending.is_empty() {
         ("pending", format!("waiting for the newer main run that runs {} for it", pending.join(", ")))
     } else if warning_count > 0 {
-        ("pass", format!("{} job(s) passed with warnings ({}: {} flaky test(s) passed only on retry)", counted.len(), warned, warning_count))
+        ("pass", format!("{} job(s) passed with warnings ({}: {})", counted.len(), warned, warning_text(flaky, quarantined)))
     } else {
         ("pass", format!("{} job(s) passed", counted.len()))
     };
@@ -1717,18 +1872,51 @@ fn read_capped(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
 /// `message` (Markdown), and optionally `gate`, `file`, `line` and `title` (plain text).
 #[cfg(test)]
 pub fn job_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>) {
-    let (kept, _, wrong) = job_annotations_with_warnings(log_path);
-    (kept, wrong)
+    let r = job_report(log_path);
+    (r.annotations, r.wrong)
 }
 
 /// As `job_annotations`, also returning the tests that passed only on a retry (mf-wqy.1): they
 /// are warnings on a passing job, not failure annotations.
+#[cfg(test)]
 pub fn job_annotations_with_warnings(log_path: &Path) -> (Vec<serde_json::Value>, Vec<JobWarning>, Vec<String>) {
-    let mut kept = vec![];
-    let mut wrong = vec![];
+    let r = job_report(log_path);
+    (r.annotations, r.warnings, r.wrong)
+}
+
+/// A test's classname and name, as kept for passing and newly quarantined tests (mf-wqy.2).
+pub type TestId = (Option<String>, String);
+
+/// A failed JUnit testcase (mf-wqy.2), kept apart from its failure annotation so CI can decide
+/// whether it is quarantined on this repo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailedTest {
+    pub test: String,
+    /// The JUnit classname (nextest's binary/crate), so same-named tests in other binaries
+    /// don't share a quarantine (mf-wqy.2 review).
+    pub classname: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<u64>,
+}
+
+/// A job's report files: its annotations, flaky-test warnings, failed tests, tests that passed,
+/// and what was wrong reading them.
+#[derive(Debug, Default)]
+pub struct JobReport {
+    pub annotations: Vec<serde_json::Value>,
+    pub warnings: Vec<JobWarning>,
+    pub failed: Vec<FailedTest>,
+    pub passed: Vec<TestId>,
+    /// The JUnit testsuite `tests=` total, when the report names one (mf-wqy.2 review).
+    pub tests_run: Option<u64>,
+    pub wrong: Vec<String>,
+}
+
+pub fn job_report(log_path: &Path) -> JobReport {
+    let mut r = JobReport::default();
     if let Ok((text, over)) = read_capped(&out_dir(log_path).join("annotations.jsonl"), ANNOTATIONS_READ_MAX) {
         if over {
-            wrong.push(format!(
+            r.wrong.push(format!(
                 "annotations.jsonl: over {} MiB, only the first {} MiB is read (mf-ni4)",
                 ANNOTATIONS_READ_MAX >> 20,
                 ANNOTATIONS_READ_MAX >> 20
@@ -1736,28 +1924,33 @@ pub fn job_annotations_with_warnings(log_path: &Path) -> (Vec<serde_json::Value>
         }
         for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
             let n = i + 1;
-            if kept.len() == ANNOTATIONS_MAX {
-                wrong.push(format!("more than {ANNOTATIONS_MAX}: the rest from line {n} are dropped"));
+            if r.annotations.len() == ANNOTATIONS_MAX {
+                r.wrong.push(format!("more than {ANNOTATIONS_MAX}: the rest from line {n} are dropped"));
                 break;
             }
             match check_annotation(line) {
-                Ok(a) => kept.push(a),
-                Err(e) => wrong.push(format!("line {n}: {e}")),
+                Ok(a) => r.annotations.push(a),
+                Err(e) => r.wrong.push(format!("line {n}: {e}")),
             }
         }
     }
     // A job's JUnit report becomes annotations itself (mf-i1t), so no per-repo script has to;
-    // its tests passed only on retry become warnings (mf-wqy.1).
-    let (junit, warnings, mut junit_wrong) = junit_annotations_and_warnings(log_path);
-    wrong.append(&mut junit_wrong);
-    for a in junit {
-        if kept.len() == ANNOTATIONS_MAX {
-            wrong.push(format!("more than {ANNOTATIONS_MAX}: the rest from junit.xml are dropped"));
+    // its tests passed only on retry become warnings (mf-wqy.1), and its failed/passed testcases
+    // are kept for quarantine (mf-wqy.2).
+    let parts = junit_annotations_and_warnings(log_path);
+    r.wrong.extend(parts.wrong);
+    r.warnings = parts.warnings;
+    r.failed = parts.failed;
+    r.passed = parts.passed;
+    r.tests_run = parts.tests_run;
+    for a in parts.annotations {
+        if r.annotations.len() == ANNOTATIONS_MAX {
+            r.wrong.push(format!("more than {ANNOTATIONS_MAX}: the rest from junit.xml are dropped"));
             break;
         }
-        kept.push(a);
+        r.annotations.push(a);
     }
-    (kept, warnings, wrong)
+    r
 }
 
 /// A job's JUnit report(s), as failure annotations (mf-i1t): each failed test says its name, the
@@ -1765,42 +1958,55 @@ pub fn job_annotations_with_warnings(log_path: &Path) -> (Vec<serde_json::Value>
 /// `junit.xml` under `$MF_OUT` (nextest, cargo2junit, any JUnit writer), and names what it can't.
 #[cfg(test)]
 fn junit_annotations(log_path: &Path) -> (Vec<serde_json::Value>, Vec<String>) {
-    let (kept, _, wrong) = junit_annotations_and_warnings(log_path);
-    (kept, wrong)
+    let r = job_report(log_path);
+    (r.annotations, r.wrong)
 }
 
-fn junit_annotations_and_warnings(log_path: &Path) -> (Vec<serde_json::Value>, Vec<JobWarning>, Vec<String>) {
-    let mut kept = vec![];
-    let mut warnings = vec![];
-    let mut wrong = vec![];
+struct JunitParts {
+    annotations: Vec<serde_json::Value>,
+    warnings: Vec<JobWarning>,
+    failed: Vec<FailedTest>,
+    passed: Vec<TestId>,
+    tests_run: Option<u64>,
+    wrong: Vec<String>,
+}
+
+fn junit_annotations_and_warnings(log_path: &Path) -> JunitParts {
+    let mut parts = JunitParts { annotations: vec![], warnings: vec![], failed: vec![], passed: vec![], tests_run: None, wrong: vec![] };
     let mut files = vec![];
     junit_files(&out_dir(log_path), 0, &mut files);
     for path in files.into_iter().take(8) {
         let too_big = std::fs::metadata(&path).map(|m| m.len() > JUNIT_READ_MAX).unwrap_or(false);
         if too_big {
-            wrong.push(format!("{}: over {} MiB, skipped (mf-ni4)", path.display(), JUNIT_READ_MAX >> 20));
+            parts.wrong.push(format!("{}: over {} MiB, skipped (mf-ni4)", path.display(), JUNIT_READ_MAX >> 20));
             continue;
         }
         let (text, over) = match read_capped(&path, JUNIT_READ_MAX) {
             Ok(v) => v,
             Err(e) => {
-                wrong.push(format!("{}: {e}", path.display()));
+                parts.wrong.push(format!("{}: {e}", path.display()));
                 continue;
             }
         };
         if over {
-            wrong.push(format!("{}: over {} MiB, skipped (mf-ni4)", path.display(), JUNIT_READ_MAX >> 20));
+            parts.wrong.push(format!("{}: over {} MiB, skipped (mf-ni4)", path.display(), JUNIT_READ_MAX >> 20));
             continue;
         }
         match junit_report(&text) {
-            Ok((mut a, mut w)) => {
-                kept.append(&mut a);
-                warnings.append(&mut w);
+            Ok(mut r) => {
+                parts.annotations.append(&mut r.annotations);
+                parts.warnings.append(&mut r.warnings);
+                parts.failed.append(&mut r.failed);
+                parts.passed.append(&mut r.passed);
+                parts.tests_run = match (parts.tests_run, r.tests_run) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    (a, b) => a.or(b),
+                };
             }
-            Err(e) => wrong.push(format!("{}: {e}", path.display())),
+            Err(e) => parts.wrong.push(format!("{}: {e}", path.display())),
         }
     }
-    (kept, warnings, wrong)
+    parts
 }
 
 fn junit_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -1818,24 +2024,41 @@ fn junit_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// One JUnit document's failed testcases as annotations and its passed-on-retry testcases as
-/// warnings (mf-wqy.1). A tiny XML reader: testcase/failure/flakyFailure tags, attributes, and
-/// the text between them (reports are machine-written, not arbitrary HTML).
-fn junit_report(text: &str) -> std::result::Result<(Vec<serde_json::Value>, Vec<JobWarning>), String> {
+/// One JUnit document's failed testcases as annotations, its passed-on-retry testcases as
+/// warnings (mf-wqy.1), and its failed and passed test names for quarantine (mf-wqy.2). A tiny
+/// XML reader: testcase/failure/flakyFailure tags, attributes, and the text between them
+/// (reports are machine-written, not arbitrary HTML).
+struct JunitReport {
+    annotations: Vec<serde_json::Value>,
+    warnings: Vec<JobWarning>,
+    failed: Vec<FailedTest>,
+    passed: Vec<TestId>,
+    tests_run: Option<u64>,
+}
+
+fn junit_report(text: &str) -> std::result::Result<JunitReport, String> {
     let mut out = vec![];
     let mut warnings = vec![];
+    let mut failed = vec![];
+    let mut passed = vec![];
+    let tests_run = junit_tests_run(text);
     let mut at = 0;
     while let Some(open) = text[at..].find("<testcase") {
         let start = at + open;
         let Some(gt) = text[start..].find('>').map(|n| start + n) else { break };
         let tag = &text[start..=gt];
         let attrs = xml_attrs(tag);
+        let classname = attrs.get("classname").cloned().filter(|c| !c.is_empty());
         if tag.ends_with("/>") {
+            if let Some(name) = attrs.get("name") {
+                passed.push((classname, name.clone()));
+            }
             at = gt + 1;
             continue;
         }
         let Some(close) = text[gt..].find("</testcase>").map(|n| gt + n) else { break };
         let body = &text[gt + 1..close];
+        let test_name = attrs.get("name").cloned().unwrap_or_else(|| "a test".into());
         {
             if let Some((tag_start, kind)) = ["failure", "error"].iter().filter_map(|k| {
                 body.find(&format!("<{k}")).map(|n| (n, *k))
@@ -1848,7 +2071,8 @@ fn junit_report(text: &str) -> std::result::Result<(Vec<serde_json::Value>, Vec<
                     text[fgt + 1..].find(&format!("</{kind}>")).map(|n| &text[fgt + 1..fgt + 1 + n]).unwrap_or("")
                 };
                 let cleaned = xml_text(fbody);
-                let name = attrs.get("name").cloned().unwrap_or_else(|| "a test".into());
+                let name = test_name;
+                let label = test_label(classname.as_deref(), &name);
                 let mut file = attrs.get("file").cloned().filter(|f| !f.starts_with('/') && !f.split('/').any(|p| p == ".."));
                 let mut line = attrs.get("line").and_then(|l| match l.parse::<u64>() {
                     Ok(n) if n >= 1 => Some(n),
@@ -1870,19 +2094,20 @@ fn junit_report(text: &str) -> std::result::Result<(Vec<serde_json::Value>, Vec<
                 let mut a = serde_json::json!({
                     "level": "error",
                     "gate": "tests",
-                    "title": format!("test {name} failed"),
-                    "message": format!("test {name} failed{place}: {}", why.chars().take(1000).collect::<String>()),
+                    "title": format!("test {label} failed"),
+                    "message": format!("test {label} failed{place}: {}", why.chars().take(1000).collect::<String>()),
                 });
-                if let Some(f) = file { a["file"] = serde_json::json!(f); }
+                if let Some(f) = &file { a["file"] = serde_json::json!(f); }
                 if let Some(l) = line { a["line"] = serde_json::json!(l); }
                 out.push(a);
+                failed.push(FailedTest { test: name, classname: classname.clone(), file, line });
             } else {
                 // Nextest writes a <flakyFailure> for each failed attempt of a test that later
                 // passed; a testcase with that and no failure/error is a warning, not a failure.
                 let retries = body.matches("<flakyFailure").count();
                 if retries > 0 {
                     let cleaned = xml_text(body);
-                    let test = attrs.get("name").cloned().unwrap_or_else(|| "a test".into());
+                    let test = test_name;
                     let mut file = attrs.get("file").cloned().filter(|f| !f.starts_with('/') && !f.split('/').any(|p| p == ".."));
                     let mut line = attrs.get("line").and_then(|l| match l.parse::<u64>() {
                         Ok(n) if n >= 1 => Some(n),
@@ -1894,13 +2119,52 @@ fn junit_report(text: &str) -> std::result::Result<(Vec<serde_json::Value>, Vec<
                         file.get_or_insert(f);
                         line.get_or_insert(l);
                     }
-                    warnings.push(JobWarning { kind: "flaky".into(), test, file, line, retries: retries as u64, count: None });
+                    warnings.push(JobWarning { kind: "flaky".into(), test, classname, file, line, retries: retries as u64, count: None });
+                } else if !body.contains("<skipped") {
+                    passed.push((classname, test_name));
                 }
             }
         }
         at = close + "</testcase>".len();
     }
-    Ok((out, warnings))
+    Ok(JunitReport { annotations: out, warnings, failed, passed, tests_run })
+}
+
+/// A JUnit report's total test count, from `<testsuite tests="N">` elements (or the root
+/// `<testsuites tests="N">` when no suite carries one). None when the report doesn't say.
+fn junit_tests_run(text: &str) -> Option<u64> {
+    let attr = |tag: &str| xml_attrs(tag).get("tests").and_then(|n| n.parse::<u64>().ok());
+    let mut sum = 0u64;
+    let mut found = false;
+    let mut at = 0;
+    while let Some(i) = text[at..].find("<testsuite") {
+        let start = at + i;
+        let after = start + "<testsuite".len();
+        if !matches!(text.as_bytes().get(after), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')) {
+            at = after;
+            continue;
+        }
+        let gt = text[start..].find('>').map(|n| start + n)?;
+        if let Some(n) = attr(&text[start..=gt]) {
+            sum = sum.saturating_add(n);
+            found = true;
+        }
+        at = gt + 1;
+    }
+    if found {
+        return Some(sum);
+    }
+    let start = text.find("<testsuites")?;
+    let gt = text[start..].find('>').map(|n| start + n)?;
+    attr(&text[start..=gt])
+}
+
+/// A test's human key: its classname (if any) and name, as the list and messages show it.
+pub(crate) fn test_label(classname: Option<&str>, test: &str) -> String {
+    match classname.filter(|c| !c.is_empty()) {
+        Some(c) if !test.starts_with(&format!("{c}::")) => format!("{c}::{test}"),
+        _ => test.to_string(),
+    }
 }
 
 fn xml_attrs(tag: &str) -> std::collections::HashMap<String, String> {
@@ -5225,6 +5489,125 @@ right: 2</failure></testcase>
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         let n: i64 = c.query_row("SELECT count FROM flaky_tests WHERE repo = 'r' AND test = 'tests::flaky'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_test_failing_on_main_is_quarantined_and_warns_in_batches_while_new_failures_fail() {
+        // mf-wqy.2: a JUnit failure on main is quarantined automatically; the main run and a
+        // batch failing that same test are pass with warnings, a new failing test still fails a
+        // batch, and a pass on main lifts the quarantine.
+        drop(crate::ci_spawn::test_permit());
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let failing = |tag: &str, test: &str, file: &str| {
+            format!(
+                "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite><testcase name=\"{test}\" file=\"{file}\" line=\"8\"><failure>boom</failure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+            )
+        };
+        let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", &failing("main", "tests::slow", "src/lib.rs"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "pass", "a test failing on main warns instead of making main red: {note:?}");
+        let j = &note.jobs[0];
+        assert_eq!(j.status, "pass");
+        assert_eq!((j.warnings.len(), j.warnings[0].kind.as_str(), j.warnings[0].test.as_str()), (1, "quarantined", "tests::slow"), "{j:?}");
+        assert!(j.summary.as_deref().unwrap_or("").contains("pass with warnings"), "{j:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let q = crate::store::quarantine_get(&c, "r", None, "tests::slow").unwrap().unwrap();
+        assert_eq!((q.source.as_str(), q.file.as_deref(), q.line), ("main", Some("src/lib.rs"), Some(8)));
+        assert!(q.since > 0);
+        // A branch failing only the quarantined test passes with warnings.
+        let b1 = run_ci_job(&f, "agent/mf-wqy-q1", "", &failing("q1", "tests::slow", "src/lib.rs"));
+        assert_eq!(b1.status, "pass", "quarantined test doesn't fail a batch: {b1:?}");
+        assert_eq!(b1.jobs[0].warnings[0].kind, "quarantined");
+        // A branch failing a new test still fails, and does not quarantine it.
+        let b2 = run_ci_job(&f, "agent/mf-wqy-q2", "", &failing("q2", "tests::new", "src/new.rs"));
+        assert_eq!(b2.status, "fail", "a new failing test still fails: {b2:?}");
+        assert_eq!(b2.jobs[0].status, "fail");
+        assert!(crate::store::quarantine_get(&c, "r", None, "tests::new").unwrap().is_none());
+        // Passing on main lifts the quarantine.
+        let fixed = f.commit_file(
+            "main",
+            Some("main"),
+            ".mf/workflows/ci.yml",
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite><testcase name=\"tests::slow\" file=\"src/lib.rs\" line=\"8\"/></testsuite>' > \"$MF_OUT/junit.xml\"\n",
+        );
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: fixed.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        let fixed_note = f.forge.ci_note(&f.bare, &fixed).unwrap().unwrap();
+        assert_eq!(fixed_note.status, "pass", "{fixed_note:?}");
+        assert!(crate::store::quarantine_get(&c, "r", None, "tests::slow").unwrap().is_none(), "a pass on main lifts quarantine");
+    }
+
+    #[test]
+    fn six_failing_tests_on_main_are_a_broken_main_and_quarantine_nothing() {
+        // mf-wqy.2 review: mass failures on main are not quarantined one by one; main stays red.
+        drop(crate::ci_spawn::test_permit());
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let cases: String = (0..6)
+            .map(|i| format!(r#"<testcase name="tests::f{i}" classname="pkg" file="src/lib.rs" line="{}"><failure>boom</failure></testcase>"#, i + 1))
+            .collect();
+        let workflow = format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\">{cases}</testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+        );
+        let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", &workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "fail", "six failures are a broken main: {note:?}");
+        assert_eq!(note.jobs[0].status, "fail");
+        assert!(note.jobs[0].warnings.is_empty(), "nothing was quarantined: {:?}", note.jobs[0].warnings);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::quarantine_list(&c, "r").unwrap().is_empty(), "no quarantine on a broken main");
+    }
+
+    #[test]
+    fn a_truncated_junit_report_does_not_convert_a_quarantined_failure_to_pass() {
+        // mf-wqy.2 review: fail-fast can stop a suite after the first failure; one quarantined
+        // failure in a tenth of the usual tests must stay failed, saying why in its summary.
+        drop(crate::ci_spawn::test_permit());
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let clean = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"/></testsuite>' > \"$MF_OUT/junit.xml\"\n";
+        let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", clean);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "pass", "{note:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::main_test_count(&c, "r", "ci/test").unwrap(), Some(100), "last passing main run kept");
+        crate::store::quarantine_add(&c, "r", Some("pkg"), "tests::slow", Some("src/lib.rs"), Some(8), "main", None, None, Some(1), Some("ci/test"), 1).unwrap();
+        let truncated = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"10\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"><failure>boom</failure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n";
+        let b = run_ci_job(&f, "agent/mf-wqy-trunc", "", truncated);
+        assert_eq!(b.status, "fail", "a tenth of the usual tests must not convert: {b:?}");
+        assert_eq!(b.jobs[0].status, "fail");
+        let summary = b.jobs[0].summary.as_deref().unwrap_or("");
+        assert!(summary.contains("not converted to pass") && summary.contains("10") && summary.contains("100"), "{summary}");
+    }
+
+    #[test]
+    fn same_test_name_in_another_junit_classname_is_not_quarantined() {
+        // mf-wqy.2 review: quarantine is keyed by (classname, name), not name alone.
+        drop(crate::ci_spawn::test_permit());
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::quarantine_add(&c, "r", Some("pkg_a"), "tests::slow", Some("src/a.rs"), Some(1), "owner", Some("known"), Some("alex"), None, None, 10).unwrap();
+        let failing = |classname: &str| {
+            format!(
+                "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"{classname}\" file=\"src/lib.rs\" line=\"8\"><failure>boom</failure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+            )
+        };
+        let b = run_ci_job(&f, "agent/mf-wqy-class-other", "", &failing("pkg_b"));
+        assert_eq!(b.status, "fail", "pkg_b's tests::slow is not pkg_a's quarantine: {b:?}");
+        assert_eq!(b.jobs[0].status, "fail");
+        let b2 = run_ci_job(&f, "agent/mf-wqy-class-same", "", &failing("pkg_a"));
+        assert_eq!(b2.status, "pass", "the quarantined pkg_a test warns instead: {b2:?}");
+        assert_eq!((b2.jobs[0].warnings[0].kind.as_str(), b2.jobs[0].warnings[0].classname.as_deref(), b2.jobs[0].warnings[0].test.as_str()), ("quarantined", Some("pkg_a"), "tests::slow"));
+        let q = crate::store::quarantine_get(&c, "r", Some("pkg_a"), "tests::slow").unwrap().unwrap();
+        assert_eq!(q.count, 1, "the matching failure was counted, the other binary's was not: {q:?}");
     }
 
     /// The fixture's mf.toml with CI that runs on this host, plus [lfs] when `lfs` is given.

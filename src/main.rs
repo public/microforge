@@ -820,6 +820,30 @@ enum CiCmd {
         #[arg(long)]
         job: Option<String>,
     },
+    /// Quarantined and flaky tests for the repo, with since-when (mf-wqy.1, mf-wqy.2).
+    Tests,
+    /// Mark a test quarantined (owner, mf-wqy.2): it warns instead of failing main and batches
+    /// until it passes on main again.
+    Quarantine {
+        test: String,
+        /// The test's JUnit classname (nextest's binary/crate), when it has one.
+        #[arg(long)]
+        classname: Option<String>,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        line: Option<u64>,
+        /// Why it is quarantined (kept with it, and in its Beads issue).
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Lift a test's quarantine (owner, mf-wqy.2).
+    Unquarantine {
+        test: String,
+        /// The test's JUnit classname (nextest's binary/crate), when it has one.
+        #[arg(long)]
+        classname: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1426,6 +1450,9 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Artifact { run, path, job, output } } => client()?.ci_artifact(&repo()?, *run, job.as_deref(), path.as_deref(), output.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Annotations { branch } } => client()?.ci_annotations(&repo()?, branch)?,
         Cmd::Ci { cmd: CiCmd::Summary { run, job } } => client()?.ci_summary(&repo()?, *run, job.as_deref())?,
+        Cmd::Ci { cmd: CiCmd::Tests } => client()?.ci_tests(&repo()?)?,
+        Cmd::Ci { cmd: CiCmd::Quarantine { test, classname, file, line, message } } => client()?.ci_quarantine(&repo()?, classname.as_deref(), test, file.as_deref(), *line, message.as_deref())?,
+        Cmd::Ci { cmd: CiCmd::Unquarantine { test, classname } } => client()?.ci_unquarantine(&repo()?, classname.as_deref(), test)?,
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { targets, no_queue } => {
             let c = client()?;

@@ -857,6 +857,20 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             }
         }
         (Get, ["api", "repos", r, "ci", "branches"]) => json_resp(200, &forge.ci_branches(r)?),
+        (Get, ["api", "repos", r, "tests"]) => json_resp(200, &forge.tests(r)?),
+        (Post, ["api", "repos", r, "quarantine"]) => json_resp(
+            200,
+            &forge.quarantine_test(
+                p,
+                r,
+                body.get("classname").and_then(Value::as_str),
+                &need(body, query, "test")?,
+                body.get("file").and_then(Value::as_str),
+                body.get("line").and_then(Value::as_u64),
+                body.get("message").or_else(|| body.get("reason")).and_then(Value::as_str),
+            )?,
+        ),
+        (Post, ["api", "repos", r, "unquarantine"]) => json_resp(200, &forge.unquarantine_test(p, r, body.get("classname").and_then(Value::as_str), &need(body, query, "test")?)?),
         (Get, ["ui", "ci", ..]) => html_resp(crate::web::ci_page()),
         (Get, ["ui", "packages"]) | (Get, ["ui", "packages", ..]) => html_resp(crate::web::packages_page()),
         (Get, ["ui", "needs"]) => html_resp(crate::web::needs_page()),

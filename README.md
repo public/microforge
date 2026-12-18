@@ -538,6 +538,22 @@ git config --global credential.https://home1.local:20000.helper \
   (a path in the checkout), `line` and `title` (one line of plain text). mf checks each (a bad
   line is named in the job's log), keeps up to 200 a job, and records them on the commit in
   `refs/notes/ci-annotations`, by job; `mf ci annotations <branch>` lists them.
+- **Test warnings and quarantine (mf-wqy.1, mf-wqy.2).** A nextest test that passed only after a
+  retry (`<flakyFailure>` in its JUnit report) keeps its job and run `pass` (so gates and the
+  queue go on), shows as `pass with warnings`, and is counted per repo/test over time in
+  `mf.db`. A test that fails in a JUnit report on `main` is quarantined automatically: `main` and
+  merge-queue batches show it as a warning and pass, so batches fail only on new failures; the
+  test's Beads issue is filed or commented on and the commit's people are told (kind
+  `test_quarantined`). More than 5 failing tests (or more than 2% of the run's tests) on `main`
+  is a broken main, not a quarantine: nothing is quarantined and the job stays failed. A
+  truncated report (fewer than 90% of the tests the last passing `main` run of that job ran, as
+  fail-fast makes it) never converts quarantined failures to a pass. Quarantine is keyed by the
+  test's JUnit classname and name, so same-named tests in different binaries stay apart. A test
+  still runs while quarantined and its failures are counted; `mf ci tests` shows each quarantined
+  test's count and last failure. A pass on `main` lifts the quarantine. An owner may mark or lift
+  one with `mf ci quarantine <test> [--classname <crate>] [-m why]` / `mf ci unquarantine <test>
+  [--classname <crate>]`. `mf ci tests` lists the repo's quarantined and flaky tests with
+  since-when, where they last failed and their issue.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
 - Up to `[ci] jobs` CI jobs run at once, across all runs: several commits'

@@ -102,9 +102,12 @@ pub struct JobResult {
 /// times it has done that in this repo over time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JobWarning {
-    /// "flaky" for a test passed only on retry.
+    /// "flaky" for a test passed only on retry, "quarantined" for a failing quarantined test.
     pub kind: String,
     pub test: String,
+    /// The test's JUnit classname (nextest's binary/crate), when its report has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

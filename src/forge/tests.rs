@@ -833,4 +833,20 @@ use super::*;
         assert!(got.ends_with("===== ci/test\ntest out\n"), "later files still follow: {got}");
     }
 
-
+    #[test]
+    fn the_repo_lists_quarantined_and_flaky_tests_and_an_owner_marks_one() {
+        // mf-wqy.2: quarantined and flaky tests are listed per repo with since-when; an owner
+        // marks and lifts one, and a non-owner can't.
+        let f = crate::testfx::fx();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::flaky_test_record(&c, "r", "tests::flaky", Some("src/lib.rs"), Some(8), 2, 7, "ci/test", 100).unwrap();
+        let v = f.forge.quarantine_test(&f.owner, "r", None, "tests::slow", Some("src/lib.rs"), Some(12), Some("tracking mf-1")).unwrap();
+        assert_eq!((v["new"].as_bool(), v["quarantined"]["source"].as_str(), v["quarantined"]["since"].as_i64()), (Some(true), Some("owner"), Some(v["quarantined"]["since"].as_i64().unwrap())), "{v}");
+        let list = f.forge.tests("r").unwrap();
+        assert_eq!(list["quarantined"].as_array().unwrap()[0]["test"], "tests::slow", "{list}");
+        assert_eq!((list["flaky"][0]["test"].as_str(), list["flaky"][0]["count"].as_u64(), list["flaky"][0]["first_at"].as_i64()), (Some("tests::flaky"), Some(1), Some(100)), "{list}");
+        let agent = Principal { user: "alex".into(), role: Role::Agent, agent: Some("dev".into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        assert!(f.forge.quarantine_test(&agent, "r", None, "tests::other", None, None, None).is_err());
+        assert_eq!(f.forge.unquarantine_test(&f.owner, "r", None, "tests::slow").unwrap()["removed"], true);
+        assert!(f.forge.tests("r").unwrap()["quarantined"].as_array().unwrap().is_empty());
+    }

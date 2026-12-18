@@ -316,6 +316,48 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
     });
 }
 
+/// Tests quarantined after failing on main (mf-wqy.2): tell the commit's author/owner and the
+/// repo's main_watchers, with the test, where, and the Beads issue filed for it (like main_failed).
+pub fn tests_quarantined(root: &Root, repo: &str, sha: &str, run: u64, tests: &[(crate::ci::FailedTest, Option<String>)]) {
+    let Some(gateway) = gateway(root) else { return };
+    let (root, repo, sha) = (root.clone(), repo.to_string(), sha.to_string());
+    let tests = tests.to_vec();
+    std::thread::spawn(move || {
+        let Ok(c) = crate::store::open(&root.dir) else { return };
+        let Ok(repo_dir) = crate::base::repo(&root, &repo) else { return };
+        let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+        let sha12 = &sha[..12.min(sha.len())];
+        let (branch, by, behalf) = match crate::store::queued_by(&c, &repo, sha12) {
+            Ok(Some((r, by, behalf))) => (Some(r), Some(by), behalf),
+            _ => (None, None, None),
+        };
+        let owner = branch.as_deref().and_then(|r| crate::store::branch_owner(&c, &repo, r).ok().flatten());
+        let ident = |a: &str| crate::store::identity(&c, a, WICKET).ok().flatten();
+        let mut actors: Vec<String> = [owner, by, behalf].into_iter().flatten().collect();
+        actors.extend(config.main_watchers.iter().cloned());
+        actors.sort();
+        actors.dedup();
+        let mut to: Vec<String> = actors.iter().filter_map(|a| ident(a)).collect();
+        to.sort();
+        to.dedup();
+        if to.is_empty() {
+            return;
+        }
+        let items: Vec<serde_json::Value> = tests
+            .iter()
+            .map(|(f, issue)| serde_json::json!({ "test": f.test, "classname": f.classname, "file": f.file, "line": f.line, "issue": issue }))
+            .collect();
+        let issues: Vec<&str> = tests.iter().filter_map(|(_, i)| i.as_deref()).collect();
+        let names: Vec<String> = tests.iter().map(|(f, _)| crate::ci::test_label(f.classname.as_deref(), &f.test)).collect();
+        let body = serde_json::json!({
+            "kind": "test_quarantined", "repo": repo, "branch": "main", "sha": sha, "run": run,
+            "tests": items, "issues": issues,
+            "summary": format!("quarantined {} test(s) failing on main: {}", tests.len(), names.join(", ")),
+        });
+        send_all(&gateway, &repo, to, body, None, None);
+    });
+}
+
 /// A merge-queue notice (a drop, or a candidate tested again) goes to the agents that can act
 /// (mf-wbi.1), through wicket, not to the token's user (pi devs share tokens, so a user identity is
 /// not a live agent): (a) the agent that queued the branch, and (b) its owner: the agent in the
@@ -1082,6 +1124,28 @@ mod tests {
         for (to, body) in by_to {
             assert_eq!((body["kind"].as_str(), body["repo"].as_str(), body["branch"].as_str(), body["issue"].as_str(), body["sha"].as_str(), body["ci"].as_str(), body["requested_at"].as_str()), (Some("review_requested"), Some("r"), Some("agent/mf-7-rq"), Some("mf-7"), Some(sha.as_str()), Some("fail"), Some(at.as_str())), "{to}: {body}");
         }
+    }
+
+    #[test]
+    fn quarantined_tests_tell_the_repos_watchers_where_they_failed_and_their_issue() {
+        // mf-wqy.2: a test newly quarantined on main tells the watchers (and commit's people) with
+        // the test, file:line and the Beads issue filed for it.
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "watch1", WICKET, "spiffe://t/z/wicket-watch/a/watch1").unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "main_watchers = [\"watch1\"]\n");
+        let sha = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+        let tests = vec![(crate::ci::FailedTest { test: "tests::slow".into(), classname: None, file: Some("src/lib.rs".into()), line: Some(8) }, Some("is-9".into()))];
+        tests_quarantined(&f.forge.root, "r", &sha, 5, &tests);
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let (to, b) = (sent[0]["to"].as_str().unwrap_or(""), &sent[0]["body"]);
+        assert_eq!(to, "spiffe://t/z/wicket-watch/a/watch1");
+        assert_eq!((b["kind"].as_str(), b["repo"].as_str(), b["sha"].as_str(), b["run"].as_u64()), (Some("test_quarantined"), Some("r"), Some(sha.as_str()), Some(5)), "{b}");
+        assert_eq!((b["tests"][0]["test"].as_str(), b["tests"][0]["file"].as_str(), b["tests"][0]["line"].as_u64(), b["tests"][0]["issue"].as_str()), (Some("tests::slow"), Some("src/lib.rs"), Some(8), Some("is-9")), "{b}");
+        assert_eq!(b["issues"][0], "is-9", "{b}");
     }
 
     #[test]
