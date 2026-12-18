@@ -83,6 +83,12 @@ zone:
   # Boxes that may connect to its ports, by its internal name forge.mf (plain HTTP on 8470, mf-start):
   # mf's and wicket's development and review zones (Alex, 2026-12-06), as Beads' accept_from.
   accept_from: [mf-dev, wicket-dev, wicket-review]
+  # CI job boxes' warm cargo build directories (mf-9yp, wicket wk-5zfcz): lends keys under
+  # mf-ci/v1/ to the job boxes mf spawns (mf builds mf-ci/v1/<repo>/<job>/<path>/<image>/<toolchain>).
+  # Only main's runs publish a new base; branches and queue candidates read it. Mounts nothing in
+  # mf's own box.
+  warm:
+    - { path: /workspace/target, key_prefix: "mf-ci/v1/", publish: true }
   volumes:
     # Every byte of state: repos, notes, mf.db (tokens, CI's spool), the TLS certificate, logs and packages. Kept on
     # its node with no retention.

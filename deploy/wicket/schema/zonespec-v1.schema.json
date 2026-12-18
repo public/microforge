@@ -413,6 +413,26 @@
           "pattern": "^[^/]+$",
           "type": "string"
         },
+        "mcp_methods": {
+          "description": "MCP `Mcp-Method` header values this rule allows (#886), exact. Empty: any method. A rule\nnaming a method or name requires an MCP 2026-07-28 (or later) request with the standard\n`Mcp-Method`/`Mcp-Name`/`MCP-Protocol-Version` headers on its route; other requests on\nthat route are refused.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "mcp_names": {
+          "description": "MCP `Mcp-Name` header values this rule allows (#886), exact, compared after decoding the\n`=?base64?…?=` sentinel to UTF-8. Empty: any name. Only the MCP methods that name their\ntarget (`tools/call`, `prompts/get`, `resources/read`, `tasks/get`, `tasks/update`,\n`tasks/cancel`) must carry `Mcp-Name`; a method with no name, such as `tools/list`, needs a\nrule without `mcp_names` to match.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "methods": {
           "default": [
             "GET",
@@ -531,11 +551,21 @@
     },
     "WarmDir": {
       "additionalProperties": false,
-      "description": "A warm directory (wk-mb5un): `path` in the box, cached under `key`. The key is built by the\ncaller (repo, job, toolchain and so on); wicket scopes it to the zone that asked, which is the\nrun's own zone, or its parent's for a spawned zone: so a caller's boxes reuse that zone's cache\nacross its runs, and no other zone reads or publishes it. Only a run that may\n[`Self::publish`] saves its layer; any other run's writes are discarded when its box ends.",
+      "description": "A warm directory (wk-mb5un): `path` in the box, cached under `key`. The key is built by the\ncaller (repo, job, toolchain and so on); wicket scopes it to the zone that asked, which is the\nrun's own zone, or its parent's for a spawned zone: so a caller's boxes reuse that zone's cache\nacross its runs, and no other zone reads or publishes it. Only a run that may\n[`Self::publish`] saves its layer; any other run's writes are discarded when its box ends.\n\nA zone may instead declare [`Self::key_prefix`] on a warm entry (wk-5zfcz): this entry mounts\nnothing in the zone's own boxes, and a spawned zone may use any normal key under the prefix for\nthe same path. Exactly one of `key` / `key_prefix` is set.",
       "properties": {
         "key": {
-          "description": "The caller's key for what belongs in it, such as `cargo-target-repo-job-...`; at most 1024\nbytes, no control characters. It names no path: the node hashes it.",
-          "type": "string"
+          "description": "The caller's key for what belongs in it, such as `cargo-target-repo-job-...`; at most 1024\nbytes, no control characters. It names no path: the node hashes it. Exactly one of `key` and\n`key_prefix` is set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key_prefix": {
+          "description": "Instead of `key`, a prefix under which a spawned zone of the same path may use any normal\nkey (wk-5zfcz): it must end in `/`, and its segments are non-empty and not `.` or `..`. A\nplain string prefix, no globs: `mf-ci/v1/` allows `mf-ci/v1/a/b`, not `mf-ci/v10/a`. This\ndeclaration mounts nothing in this zone's own boxes; it only lets its children use (and\npublish where this entry does) keys under it.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "path": {
           "description": "Where it is mounted, read-write, over the box's private layer: an absolute path under\n`/workspace`, such as `/workspace/target`, with segments of `[a-z0-9_-]` (a leading `.` is\nallowed for a hidden directory, as in `/workspace/.cargo`).",
@@ -550,8 +580,7 @@
         }
       },
       "required": [
-        "path",
-        "key"
+        "path"
       ],
       "type": "object"
     },
@@ -595,7 +624,7 @@
       "description": "Whether this zone's agents may ask for what is outside their reach, and decide their\ndescendants' requests within it (#50). Both default on. Written out only when it isn't the\ndefault, so a zone that doesn't use it reads the same to a node that doesn't know it."
     },
     "exec": {
-      "description": "Whether an operator, or the run's owner, may run a shell or a command in the zone's boxes\nwith `wicket exec` (wk-r60n2), which reads whatever the box holds. Unset: yes, unless the box\nholds program secrets (`program.secrets`, mounted at /run/secrets), which only `true` opens\nto exec ([`ZoneSpec::exec_allowed`]). The box's node decides. Written out only when set; a\nnode needs protocol 32 for a zone that sets it (`wicket_chan::chan::OPERATOR_EXEC`).",
+      "description": "Whether an operator, or the run's owner, may run a shell or a command in the zone's boxes\nwith `wicket exec` (wk-r60n2), which reads whatever the box holds. Unset: yes, unless the box\nholds secrets (`program.secrets` or `agent.paseo.secret`, mounted at /run/secrets), which only `true` opens\nto exec ([`ZoneSpec::exec_allowed`]). The box's node decides. Written out only when set; a\nnode needs protocol 32 for a zone that sets it (`wicket_chan::chan::OPERATOR_EXEC`).",
       "type": [
         "boolean",
         "null"

@@ -29,7 +29,9 @@ also takes a plain scalar of another type where a string or a number is due (`na
 
 What the schema leaves to wicket: checks across fields or values (a reach rule names at least one
 method and path, an inject `format` has `{secret}`, every limit is a positive bound, a valid image
-reference, `wildcards.max_names` at least 1), and the rarer spellings the parsers take. A pattern is
+reference, `wildcards.max_names` at least 1, exactly one of a warm directory's `key` and
+`key_prefix`, and a `key_prefix` ending in `/` with normal segments), and the rarer spellings the
+parsers take. A pattern is
 narrower than its parser, apart from a number's size and a duration's precision (`1.5ns`): a value
 it accepts, wicket reads. A zone that validates can still be refused when it loads, with a message
 that says why.
