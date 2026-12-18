@@ -83,8 +83,6 @@ fetch = true
 # home1 first, ovh only when home1 has no room, and time enough to finish there.
 prefer = ["local"]
 timeout_s = 2700
-# Starts from the last build main published on this node (mf-9yp; zone.warm in mf.yaml).
-warm_target = true
 # 4 cpus, as the wicket profile: wicket admits a box only if its cpus fit beside the running ones,
 # so ovh (6 vCPUs) runs at most one of these heavy boxes at a time (Alex, 2026-12-10).
 cpus = 4
@@ -105,13 +103,8 @@ env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true",
 # its tests peaked at 6.4 GiB (wicket wk-e84pw.1, 8 build jobs).
 [ci.profile.wicket]
 fetch = true
-# home1 first, another node only when home1 has no room: where the warm base and the CPU are
-# (Alex, 2026-12-18: an exception to no pinning; prefer, not only).
-prefer = ["local"]
 timeout_s = 5400
 memory = "7g"
-# Starts from the last build main published on this node (mf-9yp; zone.warm in mf.yaml).
-warm_target = true
 cpus = 4
 overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
 env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
@@ -119,13 +112,8 @@ env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true",
 # runs-on: wicket-medium. wicket's clippy: it peaked at 3 GiB (wk-e84pw.1).
 [ci.profile.wicket-medium]
 fetch = true
-# home1 first, another node only when home1 has no room: where the warm base and the CPU are
-# (Alex, 2026-12-18: an exception to no pinning; prefer, not only).
-prefer = ["local"]
 timeout_s = 3600
 memory = "4g"
-# Starts from the last build main published on this node (mf-9yp; zone.warm in mf.yaml).
-warm_target = true
 cpus = 4
 overlays = ["/opt/npm-cache:/workspace/.npm-cache"]
 env = { npm_config_cache = "/workspace/.npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
