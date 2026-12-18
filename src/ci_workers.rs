@@ -8,7 +8,8 @@
 use crate::base::{CiNote, JobResult};
 use crate::ci::{Outcome, Resume, SUPERSEDED, await_remote, concluded, continue_on_error_jobs, resume_run, run_commit, settle_pending, verdict, would_run};
 use crate::ci_drain::{DRAINING, IN_FLIGHT, InFlight, Stage, flight_done, live_turn};
-use crate::ci::{Sandbox, Settings, spool_finished, work_prefix};
+use crate::ci::{spool_finished, work_prefix};
+use crate::ci_settings::{Sandbox, Settings};
 use crate::ci_spawn::{self, me};
 use crate::ci_worker::Worker;
 use crate::forge::Forge;

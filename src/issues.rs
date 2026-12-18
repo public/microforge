@@ -61,7 +61,7 @@ fn base_url(root: &Root, repo: &str) -> Result<String> {
 
 /// Links mf's box to `bd-<repo>.beads` through its gateway: the URL to reach it at.
 fn link(root: &Root, repo: &str) -> Result<String> {
-    let gateway = crate::ci::gateway(root).context("mf has no wicket gateway ([ci.spawn] gateway), so no link to Beads")?;
+    let gateway = crate::ci_settings::gateway(root).context("mf has no wicket gateway ([ci.spawn] gateway), so no link to Beads")?;
     let name = format!("bd-{repo}.beads");
     let said = crate::ci_spawn::call(&gateway, "connect", serde_json::json!({ "name": name }), Duration::from_secs(30))?;
     if said.contains("await_grant") || said.contains("request id") {

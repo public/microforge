@@ -35,7 +35,7 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection, Error> {
 /// not per ref or workflow: waiting for a run of its repo to end is what a one-shot runner is
 /// for, and planning a run to see what it holds would take this outside the claim.
 fn pending(forge: &Forge, profile: &str) -> bool {
-    let Ok(settings) = crate::ci::Settings::load(&forge.root) else { return false };
+    let Ok(settings) = crate::ci_settings::Settings::load(&forge.root) else { return false };
     let Some(scope) = settings.profiles.get(profile).and_then(|p| p.runner.as_ref()) else { return false };
     let mut repos = crate::ci_drain::in_flight_repos();
     if let Ok(c) = db(forge)

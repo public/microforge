@@ -67,7 +67,7 @@ fn gateway(root: &Root) -> Option<String> {
 
 fn gateway_for_root(root: &crate::config::Root) -> Option<String> {
     let configured = crate::config::serve::optional_section(&root.config, "wake").ok().flatten().and_then(|v| v.get("gateway").and_then(|g| g.as_str()).map(str::to_string));
-    configured.or_else(|| crate::ci::gateway(root))
+    configured.or_else(|| crate::ci_settings::gateway(root))
 }
 
 /// `[wake]` in mf.toml: where mf's own messages come from (a repo's, such as a red main's, are its

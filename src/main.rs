@@ -10,6 +10,7 @@ mod ci_nodes;
 mod ci_workers;
 mod ci_drain;
 mod ci_results;
+mod ci_settings;
 mod ci_spawn;
 mod ci_worker;
 mod client;
@@ -974,10 +975,10 @@ fn run(cli: Cli) -> Result<i32> {
                     _ => None,
                 },
             };
-            let ci = ci::Settings::load(&root)?; // fail at start on a broken [ci]
+            let ci = ci_settings::Settings::load(&root)?; // fail at start on a broken [ci]
             // CI-signed releases (mf-22u): the key's public half, once, for wicket's trust records.
             if let Some(rc) = release::ReleaseConfig::load(&root)? {
-                release::check_key_hidden(&rc, &ci::Settings::load(&root)?)?;
+                release::check_key_hidden(&rc, &ci_settings::Settings::load(&root)?)?;
                 let (public, id) = release::public(&release::load_key(&rc.key_file)?);
                 eprintln!("mf serve: signing CI releases (environment {}) with key {id}: {public}", rc.environment);
             }
@@ -1254,7 +1255,7 @@ fn run(cli: Cli) -> Result<i32> {
             config::serve::Serve::load(config)?;
             let mut root = config::Root::new(config.parent().unwrap_or(std::path::Path::new(".")));
             root.config = config.clone();
-            ci::Settings::load(&root)?;
+            ci_settings::Settings::load(&root)?;
             if let Some(b) = backup::BackupConfig::load(&root)?
                 && let Some(problem) = backup::signing_key_problem(&b)
             {

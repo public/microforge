@@ -5,7 +5,7 @@
 //! The score lives in mf.db, so a restarted mf avoids the same nodes; a canary that passes on
 //! one clears it. What is process-local (the job feed, the boxes) is not here.
 
-use crate::ci::{Sandbox, Settings};
+use crate::ci_settings::{Sandbox, Settings};
 use crate::ci_spawn;
 use crate::forge::Forge;
 use anyhow::Result;

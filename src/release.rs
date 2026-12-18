@@ -169,8 +169,8 @@ pub fn verify(pinned_raw: &[u8], artifact: &str, bytes: &[u8], sig_text: &str) -
 /// when jobs can't see the key file. With sandbox = none jobs run as mf's own user and can read
 /// it anywhere; with bwrap they see /etc and /usr and every profile's ro_binds and overlays.
 /// Spawn, wicket and off keep jobs away from mf's files.
-pub fn check_key_hidden(c: &ReleaseConfig, ci: &crate::ci::Settings) -> Result<()> {
-    use crate::ci::Sandbox;
+pub fn check_key_hidden(c: &ReleaseConfig, ci: &crate::ci_settings::Settings) -> Result<()> {
+    use crate::ci_settings::Sandbox;
     match &ci.sandbox {
         Sandbox::None => bail!(
             "[release] is set but [ci] sandbox = \"none\": jobs run as mf's own user and could read the signing key {}. Use sandbox = \"bwrap\" (or spawn/wicket), or turn [release] off",
