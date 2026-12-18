@@ -906,6 +906,26 @@
     }
 
     #[test]
+    fn a_run_below_that_passes_merges_its_entries_while_the_top_still_runs() {
+        // mf-49m (Alex 2026-12-13): stacked runs, the top decides a failure, but a lower run that
+        // passes merges what it tested at once; the top goes on testing the rest.
+        let f = fx();
+        for b in ["agent/a", "agent/b", "agent/c"] {
+            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let (b, c) = (f.entry("agent/b").sha.unwrap(), f.entry("agent/c").sha.unwrap());
+        let job = |s: &str| serde_json::json!([{ "job": "ci/test", "runs_on": "rust", "status": s }]);
+        candidate_note(&f, &b, "pass", 7, job("pass"));
+        candidate_note(&f, &c, "running", 8, job("running"));
+        step(&f.forge).unwrap();
+        assert_eq!((f.entry("agent/a").state.as_str(), f.entry("agent/b").state.as_str()), ("merged", "merged"), "the lower run's pass merges its entries");
+        let c = f.entry("agent/c");
+        assert!(c.open(), "the top's entry stays while its run goes: {c:?}");
+    }
+
+    #[test]
     fn a_batch_waits_its_linger_for_more_branches_and_first_skips_it() {
         // mf-49m: with batch_linger_s set, a new batch's run waits that long after its newest
         // branch joined; --first doesn't wait.
@@ -1073,8 +1093,8 @@
             assert!(!why.contains("above it"), "{} says {why}", row["ref"]);
         }
         let at = |place: u64| q.as_array().unwrap().iter().find(|b| b["merge_queue"]["place"] == place).cloned().unwrap();
-        assert_eq!(at(1)["merge_queue"]["why"].as_str(), Some("in the batch of 4 under test"), "{}", at(1));
-        assert!(at(4)["merge_queue"]["why"].as_str().unwrap().starts_with("the batch of 4"), "the batch's own test is the top's: {}", at(4));
+        assert_eq!(at(1)["merge_queue"]["why"].as_str(), Some("in the run of 4 branches under test"), "{}", at(1));
+        assert!(at(4)["merge_queue"]["why"].as_str().unwrap().starts_with("the run of 4 branches"), "the batch's own test is the top's: {}", at(4));
         for row in q.as_array().unwrap().iter().filter(|b| !b["merge_queue"].is_null()) {
             let why = row["merge_queue"]["why"].as_str().unwrap();
             let hash = why.split_whitespace().any(|w| w.len() >= 12 && w.chars().all(|c| c.is_ascii_hexdigit()));
@@ -1400,7 +1420,7 @@
         step(&f.forge).unwrap();
         let b = f.entry("agent/batch");
         assert_eq!(f.spooled(b.sha.as_deref().unwrap()), 0, "the batch waits for the due branch: {}", b.why);
-        assert!(b.why.starts_with("the batch of 1: waiting up to ") && b.why.ends_with("for agent/due, whose CI is due"), "{}", b.why);
+        assert!(b.why.starts_with("the run of 1 branches: waiting up to ") && b.why.ends_with("for agent/due, whose CI is due"), "{}", b.why);
         let text = crate::client::queue::queue_by_issue(&f.forge.queue(Some("r")).unwrap());
         assert!(text.contains("waiting up to") && text.contains("for agent/due, whose CI is due"), "mf queue says why: {text}");
         // Not stretched twice for the same branch: even if its note's start would now stretch

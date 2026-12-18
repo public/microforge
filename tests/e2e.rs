@@ -4347,7 +4347,7 @@ fn the_merge_queue_tests_stacked_candidates_at_once_and_drops_only_the_failing_o
     loop {
         let r = rows();
         if r.iter().filter(|(_, st, _)| st == "rebased").count() == 3 {
-            assert!(r[2].2.starts_with("the batch of 3"), "the top is the batch's test, in words: {r:?}");
+            assert!(r[2].2.starts_with("the run of 3 branches"), "the top is the batch's test, in words: {r:?}");
             break;
         }
         assert!(Instant::now() < deadline, "the three candidates were never built together: {r:?}");

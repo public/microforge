@@ -1873,27 +1873,27 @@ fn entry_reason(
 ) -> (String, bool) {
     let bisecting = fail.is_some();
     match st {
-        _ if claiming.is_some() && fail.is_some_and(|f| k >= lo && k <= f) => (format!("the batch of {n} failed; its branches' authors have {}s to own the failure (mf own <branch> -m <why>) before the search for it starts", claiming.unwrap_or(0)), false),
+        _ if claiming.is_some() && fail.is_some_and(|f| k >= lo && k <= f) => (format!("the run of {n} branches failed; its branches' authors have {}s to own the failure (mf own <branch> -m <why>) before the search for it starts", claiming.unwrap_or(0)), false),
         Some("pass") => ("passed with its batch; merging".to_string(), false),
         Some("fail") | Some("error") if retesting == Some(i) => (old.to_string(), false),
-        Some("fail") | Some("error") => (format!("the batch of {n} failed; finding which branch broke it"), false),
+        Some("fail") | Some("error") => (format!("the run of {n} branches failed; finding which branch broke it"), false),
         Some(_) if bisecting => (format!("retesting the first {} of {n} to find which branch broke the batch", k + 1), false),
-        Some(_) => (format!("testing the batch of {n}"), false),
+        Some(_) => (format!("testing in the run of {n} branches"), false),
         None if Some(k) == run && !bisecting && lingering.is_some() => {
             let l = lingering.unwrap();
             let why = match l.due.as_deref() {
-                Some(branch) => format!("the batch of {n}: waiting up to {} min for {branch}, whose CI is due", l.remaining_s.div_ceil(60).max(1)),
-                None => format!("the batch of {n}: its test starts in {}s, once more branches have had a moment to join it", l.remaining_s),
+                Some(branch) => format!("the run of {n} branches: waiting up to {} min for {branch}, whose CI is due", l.remaining_s.div_ceil(60).max(1)),
+                None => format!("the run of {n} branches starts in {}s, once more branches have had a moment to join it", l.remaining_s),
             };
             (why, false)
         }
         // Once: it has no CI note until a worker starts it, and the queue steps every few seconds
         // (2026-12-06: 459 copies of two candidates piled up, and every page that lists the spool
         // took a minute).
-        None if Some(k) == run => (if bisecting { format!("retesting the first {} of {n}: waiting for a CI slot", k + 1) } else { format!("the batch of {n}: its test is waiting for a CI slot") }, true),
-        None if run.is_some_and(|r| k < r) => (format!("in the batch of {n} under test"), false),
+        None if Some(k) == run => (if bisecting { format!("retesting the first {} of {n} branches: waiting for a CI slot", k + 1) } else { format!("the run of {n} branches is waiting for a CI slot") }, true),
+        None if run.is_some_and(|r| k < r) => (format!("in the run of {n} branches under test"), false),
         None if bisecting => ("waiting while the batch is searched for the branch that broke it".to_string(), false),
-        None => (format!("in the batch of {n} under test"), false),
+        None => (format!("in the run of {n} branches under test"), false),
     }
 }
 

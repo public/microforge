@@ -371,7 +371,14 @@ const batchLine = bl => {
   if (bl.suspect) return short(bl.suspect.ref) + ' broke the batch: it is dropped, and the others are retested without it.';
   const due = bl.batch.map(e => e.why || '').find(w => w.includes('waiting up to'));
   if (due) return 'Batch of ' + size + ': ' + due.slice(due.indexOf(': ') + 2);
-  return 'Batch of ' + size + ': testing these ' + n + ' branches together' + runOf(bl.testing) + '. If it passes, all ' + n + ' merge.';
+  // The runs in flight, not one "batch of N" (Alex, 2026-12-13: two overlapping runs read as one): each
+  // with the places it tests and, below the top, that its pass merges them if it comes first.
+  const first = bl.batch.length ? bl.batch[0].place : 1;
+  const upTo = e => e.place === first ? '#' + e.place + ' alone' : '#' + first + '-#' + e.place;
+  const going = bl.batch.filter(e => e.run != null && !/^(passed|pass|failed|fail|error)$/.test(e.state || '')).sort((a, b) => b.place - a.place);
+  const cap = ' At most ' + size + ' branches per run.';
+  if (going.length) return going.map((e, k) => 'run ' + e.run + ' tests ' + upTo(e) + (k ? ', merges ' + (e.place === first ? 'it' : 'them') + ' if it passes first' : '')).join('; ').replace(/^r/, 'R') + '.' + cap;
+  return n === 1 ? 'The next run tests #' + first + ' alone; if it passes it merges.' + cap : 'The next run tests ' + upTo(bl.batch[n - 1]) + ' together; if it passes they merge.' + cap;
 };
 // The drain line fills in after the queue is drawn (mf-jvr): the merge queue view answers in 0.04 s,
 // /api/ci/drain took 0.9-4 s while it read a note per running run, and the page waited for both.
@@ -987,7 +994,7 @@ mod tests {
         assert!(page.contains("block.batch"), "the batch under test is one block, in order");
         assert!(page.contains("jobsOf(e)") && page.contains("j.state"), "each job's state and time");
         assert!(page.contains("batchLine(block)"), "the batch's one line: what is tested, and a failed batch's search");
-        assert!(page.contains("bl.batch_size") && page.contains("'Batch of ' + size"), "the line shows the repo's adaptive batch size (mf-dd7)");
+        assert!(page.contains("bl.batch_size") && page.contains("' branches per run.'") && page.contains("merges ' + (e.place"), "the line lists the runs in flight with what each tests and what its pass merges, and the repo's adaptive size (mf-dd7, mf-49m)");
         assert!(page.contains("block.next"), "the branches waiting for the next batch");
         assert!(page.contains("waiting up to"), "the batch line says when it lingers for a due branch (mf-wbi.5)");
         assert!(page.contains("state(e.state)") && page.contains("stateWord"), "each branch's own state, short and with a shape");

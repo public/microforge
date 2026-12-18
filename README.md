@@ -215,7 +215,7 @@ the one ahead to merge and then run again. With `batch_linger_s` set, a new batc
 that long after its newest branch joined (mf-49m); if a `--when-green` branch's own CI is running
 and due within min(10 min, a quarter of the repo's typical branch run), the linger stretches until
 its expected finish plus 60 s, once per branch head (mf-wbi.5), and `mf queue` and the page say
-`waiting up to N min for <branch>, whose CI is due`. A batch's size is per repo and adaptive (mf-dd7): starting
+`waiting up to N min for <branch>, whose CI is due`. The page's batch line lists the runs in flight, each with the places it tests and, below the top, that its pass merges them if it comes first (mf-49m); the rows say "run of N branches". A batch's size is per repo and adaptive (mf-dd7): starting
 from the repo's recent batch pass rate, a passing batch grows the next by half (up to 32) and a
 failing one halves it (down to 2), while the batch a failure is searched in keeps its size; the
 queue page says "batch of N". When the front candidate passes, its branch moves to it and main fast-forwards; the
