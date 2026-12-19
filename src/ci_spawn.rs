@@ -1560,6 +1560,7 @@ fn refusal_kind(s: &str) -> crate::ci_line::Refusal {
     } else if (s.contains("the ledger is busy") && s.contains("try again"))
         || (s.contains("the control host is unreachable") && s.contains("Retry"))
         || (s.contains("the room that would take this box is held for") && s.contains("waiting wake") && s.contains("ask again once they have started"))
+        || s.contains("CI is draining")
     {
         Refusal::Transient
     } else {
@@ -1679,6 +1680,12 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         }
         // Wait for its turn in the line: the offering loop asks each job in order, from main's down.
         if !seat.wait_turn(ROOM_TURN_POLL) {
+            continue;
+        }
+        // A drain (mf-8o9.4) takes no new box: if our turn was already handed out as the drain
+        // turned on, give it back without asking wicket; the line offers it once the drain is off.
+        if crate::ci_drain::draining() {
+            seat.refused("CI is draining: no new runs start");
             continue;
         }
         // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an

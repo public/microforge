@@ -640,9 +640,12 @@ does nothing when `main` is the commit already running, which it records in
 merge is live within a few minutes with no one deploying by hand; it reads `MF_TOKEN_FILE` (any
 token) from `~/.config/microforge/deploy.env`.
 
-Before a restart, `mf ci drain` stops mf starting new CI runs (queued ones wait in the spool) and
-names the ones still going; `mf ci drain --wait <secs>` blocks until they end, and `--off` resumes.
-`mf ci drain --status` only says. `mf ci drain --in-turn` takes a turn in the queue instead: the
+Before a restart, `mf ci drain` stops mf starting new CI runs and offering waiting jobs a box
+(queued ones wait in the spool, the line walks nothing; running boxes finish) and names the ones
+still going; `mf ci drain --wait <secs>` blocks until they end, and `--off` resumes. `mf ci drain
+--for <secs>` leases the drain: asking again renews it, and when it runs out mf clears it and logs
+that CI goes on, so a deploy killed before turning it off can't hold CI back. `mf ci drain --status`
+only says. `mf ci drain --in-turn` takes a turn in the queue instead: the
 commits queued now still run, in their order, and only later ones wait, so a restart waits like a
 job rather than for an idle moment that a busy forge never has. A turn is a lease: its holder
 asks for it again while it waits (`--in-turn --wait` does), and one nobody asks for in two minutes
@@ -650,7 +653,11 @@ lapses, so a deploy that dies or loses mf mid-wait can't hold CI back. A run who
 are all runners' jobs isn't waited for (`on_runners` in `mf ci drain --status --json`): a restart
 doesn't cut those off, so two deploys can't wait on each other (mf-7b2.28). And a turn holds CI at
 most 90 minutes however its holder renews it: then it's dropped and none is taken for 10 minutes. A restarted server starts
-undrained, and picks the queue up. deploy/wicket/deploy.sh drains in turn before each restart.
+undrained, and picks the queue up. deploy/wicket/deploy.sh turns the drain on only when its room
+probe finds no room for mf's new box, leases it (`--for`, renewed before each probe) and waits
+(bounded, 30 min) for room, deploys, and turns the drain off however it ends; jobs of the deploy's
+own run wait too (the deploy job is a runner job outside the line; its run's build/test passed
+before the signed publish) (mf-8o9.4).
 
 A restart that was no deploy is told (mf-zow; 2026-12-09: ten SIGBUS crashes were taken for deploys
 for three days). A deploy tells the running mf it is one, `POST /api/serve/retiring` (deploy.sh and
@@ -668,9 +675,9 @@ minutes), waits for them, and gives the run its verdict ("… (finished after a 
 the new mf adopts the boxes wicket still runs, serving their feed slots again; only a box that
 ended meanwhile leaves its run to be queued again. So mf's own deploy can be a job of main's CI,
 after the build, though it restarts the server running it:
-`deploy.sh` run as a job (`MF_JOB` set) deploys exactly its own commit, never one older than what
-runs, and drains in turn without waiting for its own run (`mf ci drain --wait S --except
-<repo>@<commit>`).
+`deploy/wicket/deploy.sh` run as a job (`MF_JOB` set) deploys exactly its own commit, never one
+older than what runs, and its room probe works the same way (turning the drain on only if there is
+no room, and off however it ends).
 
 To run mf as a wicket program instead (a box, its data on a kept volume), see
 [deploy/wicket/README.md](deploy/wicket/README.md).

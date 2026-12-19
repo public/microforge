@@ -27,6 +27,9 @@ pub const BLOCK_MAX: Duration = if cfg!(test) { Duration::from_secs(2) } else { 
 pub const OFFER_EVERY: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
 /// How long the loop waits for a job thread to answer its turn: a spawn's own timeout is 60 s.
 const ANSWER_WITHIN: Duration = if cfg!(test) { Duration::from_secs(5) } else { Duration::from_secs(90) };
+/// While CI is draining the loop offers nothing, but checks now and then so a lease that ran out
+/// resumes it even if nothing kicked the line.
+const DRAIN_CHECK_EVERY: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(1) };
 
 /// Why wicket refused a box.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,11 +166,18 @@ struct State {
 pub struct Line {
     st: Mutex<State>,
     cv: Condvar,
+    /// Whether CI is draining now (mf-8o9.4): while true the offering loop walks nothing. A
+    /// function pointer so a unit test can drive its own line without the process-wide drain.
+    draining: fn() -> bool,
 }
 
 impl Line {
     pub fn new() -> Arc<Line> {
-        Arc::new(Line { st: Mutex::new(State::default()), cv: Condvar::new() })
+        Self::with_draining(crate::ci_drain::draining)
+    }
+
+    fn with_draining(draining: fn() -> bool) -> Arc<Line> {
+        Arc::new(Line { st: Mutex::new(State::default()), cv: Condvar::new(), draining })
     }
 
     /// A job joins the list. `since` and `blocked_since` carry over when it rejoins after a box that
@@ -254,12 +264,24 @@ impl Line {
                     return;
                 }
                 if st.kicks == seen {
-                    st = self.cv.wait_timeout_while(st, OFFER_EVERY, |s| s.kicks == seen && !s.order.items.is_empty()).unwrap().0;
+                    let wait = if (self.draining)() { DRAIN_CHECK_EVERY } else { OFFER_EVERY };
+                    st = self.cv.wait_timeout_while(st, wait, |s| s.kicks == seen && !s.order.items.is_empty()).unwrap().0;
                 }
                 seen = st.kicks;
             }
+            // Draining (mf-8o9.4): offer nothing while it lasts; a kick or the lease ending wakes
+            // this loop again, and already-running boxes keep finishing.
+            if (self.draining)() {
+                continue;
+            }
             let mut order = self.st.lock().unwrap().order.clone();
-            order.walk(Instant::now(), &mut |item| self.offer(item.id));
+            order.walk(Instant::now(), &mut |item| {
+                if (self.draining)() {
+                    Answer::Refused(Refusal::Transient, "CI is draining: no new runs start".into())
+                } else {
+                    self.offer(item.id)
+                }
+            });
             // What the walk learned (refusals, blocks) stays with the jobs still waiting.
             let mut st = self.st.lock().unwrap();
             for i in order.items {
@@ -332,6 +354,15 @@ pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String
 pub fn waiting() -> Vec<serde_json::Value> {
     let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap().values().cloned().collect()).unwrap_or_default();
     lines.iter().flat_map(|l| l.snapshot()).collect()
+}
+
+/// Wakes every line's offering loop: called when the drain turns on, off, or its lease lapses,
+/// so the loop pauses or resumes without waiting for its fallback tick (mf-8o9.4).
+pub fn kick_all() {
+    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap().values().cloned().collect()).unwrap_or_default();
+    for l in lines {
+        l.kick();
+    }
 }
 
 #[cfg(test)]

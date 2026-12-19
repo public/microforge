@@ -792,14 +792,16 @@ enum CiCmd {
         first: bool,
     },
     /// Drain the server's CI before a restart (mf-ils): start no new run (queued ones wait), and
-    /// say what still runs. --in-turn: take a turn in the queue instead, so what's queued now
-    /// still runs first and only later commits wait (a deploy waits like a job). --off resumes;
-    /// --status only says; --wait blocks until nothing runs or waits before the turn (exit 2 if
-    /// something does after that many seconds). A restarted server starts undrained.
+    /// say what still runs. --for <SECONDS> leases the drain (ask again to renew; it clears
+    /// itself and CI goes on when it runs out). --in-turn: take a turn in the queue instead, so
+    /// what's queued now still runs first and only later commits wait (a deploy waits like a
+    /// job). --off resumes; --status only says; --wait blocks until nothing runs or waits before
+    /// the turn (exit 2 if something does after that many seconds). A restarted server starts
+    /// undrained.
     Drain {
-        #[arg(long, conflicts_with_all = ["status", "in_turn"])]
+        #[arg(long, conflicts_with_all = ["status", "in_turn", "lease"])]
         off: bool,
-        #[arg(long, conflicts_with_all = ["off", "in_turn", "wait"])]
+        #[arg(long, conflicts_with_all = ["off", "in_turn", "wait", "lease"])]
         status: bool,
         #[arg(long)]
         in_turn: bool,
@@ -808,6 +810,10 @@ enum CiCmd {
         /// With --wait: not waiting for this run (`<repo>@<commit>`): a deploy job's own.
         #[arg(long, requires = "wait")]
         except: Option<String>,
+        /// Keep the drain on for this many seconds unless renewed; when it runs out mf clears it
+        /// and CI goes on (for a deploy that renews it while it waits).
+        #[arg(long = "for", value_name = "SECONDS", conflicts_with_all = ["off", "status", "in_turn", "wait"])]
+        lease: Option<u64>,
     },
     /// Print a run's log (every job's, or --job <workflow>/<job>).
     Log {
@@ -1439,9 +1445,12 @@ fn run(cli: Cli) -> Result<i32> {
             return Ok(if passed { 0 } else { 1 });
         }
         Cmd::Ci { cmd: CiCmd::Run { branch, first } } => client()?.ci_run(&repo()?, branch, *first)?,
-        Cmd::Ci { cmd: CiCmd::Drain { off, status, in_turn, wait, except } } => {
+        Cmd::Ci { cmd: CiCmd::Drain { off, status, in_turn, wait, except, lease } } => {
+            if *lease == Some(0) {
+                bail!("--for needs a positive number of seconds");
+            }
             let c = client()?;
-            let mut v = if *status { c.ci_drain_state()? } else { c.ci_drain(!*off, *in_turn)? };
+            let mut v = if *status { c.ci_drain_state()? } else { c.ci_drain(!*off, *in_turn, *lease)? };
             let mine = |r: &serde_json::Value| except.as_deref().is_some_and(|e| e.split_once('@').is_some_and(|(repo, sha)| r["repo"] == repo && r["sha"] == sha));
             let busy = |v: &serde_json::Value| v["running"].as_array().is_some_and(|r| r.iter().any(|x| !mine(x))) || v["before_turn"].as_u64().unwrap_or(0) > 0;
             if let Some(secs) = wait {
@@ -1454,7 +1463,7 @@ fn run(cli: Cli) -> Result<i32> {
                     std::thread::sleep(Duration::from_secs(5));
                     // A turn is a lease (mf-ils): waiting in turn asks for it again each time, so
                     // it lapses if this waiter dies. A failed ask is tried again, not fatal.
-                    v = match if *in_turn { c.ci_drain(true, true) } else { c.ci_drain_state() } {
+                    v = match if *in_turn { c.ci_drain(true, true, None) } else { c.ci_drain_state() } {
                         Ok(v) => v,
                         Err(e) => {
                             eprintln!("mf: asking about the drain: {e:#}; trying again");

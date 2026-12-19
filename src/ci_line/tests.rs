@@ -311,3 +311,44 @@ fn the_list_shows_each_jobs_class_wait_size_and_last_refusal_in_order() {
     line.leave(a);
     line.leave(b);
 }
+
+#[test]
+fn a_drain_pauses_offering_even_when_room_frees_until_it_is_turned_off() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static PAUSED: AtomicBool = AtomicBool::new(true);
+    fn paused() -> bool {
+        PAUSED.load(SeqCst)
+    }
+    let line = Line::with_draining(paused);
+    let offered = Arc::new(Mutex::new(false));
+    let id = line.join(2, 1, "2g/2".into(), Instant::now(), None, None);
+    let (l, o) = (line.clone(), offered.clone());
+    let h = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !l.wait_turn(id, Duration::from_millis(20)) {
+            if Instant::now() >= until {
+                return false;
+            }
+        }
+        *o.lock().unwrap() = true;
+        l.answer(id, Answer::Started);
+        true
+    });
+    // Longer than OFFER_EVERY: a line that ignored the drain would have offered and started it.
+    std::thread::sleep(OFFER_EVERY + Duration::from_millis(100));
+    assert!(!*offered.lock().unwrap(), "a waiting job is not offered while CI is draining");
+    // Room frees (a box ends and kicks the line): still nothing is offered while draining.
+    line.kick();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!*offered.lock().unwrap(), "freeing room does not offer a job while draining");
+    // Turning the drain off wakes the line: the waiting job is offered once.
+    PAUSED.store(false, SeqCst);
+    line.kick();
+    assert!(h.join().unwrap(), "the waiting job was offered once the drain was off");
+    assert!(*offered.lock().unwrap());
+    let until = Instant::now() + Duration::from_secs(5);
+    while !line.snapshot().is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(line.snapshot().is_empty(), "the started job left the line");
+}

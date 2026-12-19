@@ -60,26 +60,37 @@ wider than the token that mints it), and pipe one into wicket's vault for a box 
 
 `mf-wicket.service` (a systemd user unit) runs `wicket run mf.yaml` from
 `~/.local/share/microforge/wicket/current` and starts it again whenever it ends, until wicket keeps
-programs running itself (wicket wk-57mdt). `deploy.sh` with `mf-wicket-deploy.timer` deploys `main`
-when it moves: it builds the commit as the program (`build.sh`), pins its digest in a copy of
-`mf.yaml` under `~/.local/share/microforge/wicket/<commit>/`, points `current` at it, restarts the
-unit, and points `current` back if mf doesn't answer `MF_URL/livez` over HTTPS within two minutes
-(liveness stays outside the request slots, so a busy server isn't rolled back; `/healthz` is the
-health view). Before stopping the running mf, it checks that home1 has room for another box of mf's
-own size beside it (a one-line `wicket run` probe): if the refusal says there is no room, it leaves
-the old mf serving and exits 0 without recording the commit deployed. A CI deploy job (`MF_JOB`)
-that defers for room therefore leaves the deployment to the timer, which retries every five minutes
-(three deferrals in a row then fail loudly); any other probe failure exits 1. Thus no box can take
-mf's room while it restarts (mf-wjg, 2026-12-12).
+programs running itself (wicket wk-57mdt). `deploy.sh` deploys `main` when it moves (home1's main
+deploy CI job runs it; there is no retry timer installed, so a deploy that did not finish is
+retried by the next main deploy or by hand): it builds the commit as the program (`build.sh`), pins
+its digest in a copy of `mf.yaml` under `~/.local/share/microforge/wicket/<commit>/`, points
+`current` at it, restarts the unit, and points `current` back if mf doesn't answer `MF_URL/livez`
+over HTTPS within two minutes (liveness stays outside the request slots, so a busy server isn't
+rolled back; `/healthz` is the health view). Before stopping the running mf, it checks that home1
+has room for another box of mf's own size beside it (a one-line `wicket run` probe). If the refusal
+says there is no room, it turns CI's drain on with a lease (`mf ci drain --for 300`: no new runs
+start and the line offers nothing, while running boxes finish), renews the lease before each probe
+(`MF_DEPLOY_ROOM_DRAIN_LEASE_S=300`, `MF_DEPLOY_ROOM_POLL_S=10`, both at least 1), and polls the
+probe for up to 30 minutes (`MF_DEPLOY_ROOM_WAIT_S`; each probe is capped by its 180 s timeout and
+the time left) as running jobs finish and free room. Once the probe passes it stops the old mf and
+deploys; it turns the drain off however it ends. If the deploy is killed outright (SIGKILL, OOM,
+reboot) the lease lapses by itself and mf logs that CI goes on. Jobs of the deploy job's own run
+wait too: the deploy job is a runner job outside the line, and its run's build/test already passed
+before the signed publish. If the bound passes first, or any other probe failure happens, it exits
+1 without stopping the old mf and turns the drain off. Thus no box can take mf's room while it
+restarts (mf-wjg, 2026-12-12; mf-8o9.4).
 `~/.config/microforge/deploy.env` gives it `MF_TOKEN_FILE`, `MF_URL` (`https://home1.local`) and
 `MF_CA_FILE` (mf's certificate). `MF_DEPLOY_PREPARE_ONLY=1 deploy.sh` builds and pins a commit's
 directory and switches nothing.
 
 ```sh
-cp deploy/wicket/mf-wicket.service deploy/wicket/mf-wicket-deploy.{service,timer} ~/.config/systemd/user/
+cp deploy/wicket/mf-wicket.service ~/.config/systemd/user/
 install -m 755 deploy/wicket/deploy.sh ~/.local/share/microforge/wicket/
 systemctl --user daemon-reload
-systemctl --user enable --now mf-wicket mf-wicket-deploy.timer
+systemctl --user enable --now mf-wicket
+# Optional five-minute timer where one is wanted (not installed on home1):
+# cp deploy/wicket/mf-wicket-deploy.{service,timer} ~/.config/systemd/user/
+# systemctl --user enable --now mf-wicket-deploy.timer
 ```
 
 A restart no longer stops a CI job's box: a job's box survives mf's run (wicket `survive_parent`), mf records it in `mf.db`, and the restarted mf adopts the boxes wicket still runs (mf-vgm; runner jobs keep their own takeover, mf-7b2.27). A box that ended while mf was down, without posting a status, leaves its run queued again as before (`mf ci run` reruns it).

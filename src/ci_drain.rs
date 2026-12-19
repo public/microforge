@@ -153,9 +153,51 @@ pub fn in_flight_waits(repo: &str, sha: &str, run: u64) -> bool {
         })
 }
 
-/// Draining (mf-ils): no worker takes a new job; queued ones wait in the spool, and a restart
-/// (which starts undrained) picks them up. Running ones finish.
-pub(crate) static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Draining (mf-ils): no worker takes a new job and the line offers none; queued ones wait, and
+/// a restart (which starts undrained) picks them up. Running ones finish. A drain may carry a
+/// lease (`mf ci drain --for`): it lapses on its own unless renewed, so a dead deploy's drain
+/// can't hold CI back (mf-8o9.4).
+#[derive(Debug, Clone, Copy, Default)]
+struct DrainState {
+    on: bool,
+    /// When a leased drain ends (unix seconds); 0 for a plain drain with no lease.
+    until: i64,
+}
+
+impl DrainState {
+    /// Whether draining now; a lease whose time has passed clears itself and says so.
+    fn active(&mut self, now: i64) -> bool {
+        if !self.on {
+            return false;
+        }
+        if self.until > 0 && now >= self.until {
+            self.on = false;
+            self.until = 0;
+            eprintln!("mf ci: a drain with a lease lapsed (not renewed before it ran out); CI goes on");
+            return false;
+        }
+        true
+    }
+
+    fn set(&mut self, on: bool, lease: Option<u64>, now: i64) {
+        if on {
+            self.on = true;
+            let secs = lease.unwrap_or(0).min(i64::MAX as u64 / 2) as i64;
+            self.until = if lease.is_some() { now.saturating_add(secs) } else { 0 };
+        } else {
+            self.on = false;
+            self.until = 0;
+        }
+    }
+}
+
+static DRAIN_STATE: Mutex<DrainState> = Mutex::new(DrainState { on: false, until: 0 });
+
+/// Whether CI is draining now, with an expired lease cleared and logged.
+pub fn draining() -> bool {
+    let mut st = DRAIN_STATE.lock().unwrap();
+    st.active(chrono::Utc::now().timestamp())
+}
 
 /// A queued drain's turn (mf-ils): workers still take commits spooled up to this id, none after.
 /// i64::MAX: none.
@@ -192,17 +234,35 @@ pub(crate) fn live_turn() -> i64 {
     t
 }
 
-/// Start or stop draining; then whether draining, and the (repo, commit) of every run still going.
-/// Stopping also drops a queued drain's turn.
+/// Start or stop draining (no lease); then whether draining, and the (repo, commit) of every run
+/// still going. Stopping also drops a queued drain's turn.
 pub fn drain(on: Option<bool>) -> (bool, Vec<(String, String)>) {
-    if let Some(on) = on {
-        DRAINING.store(on, std::sync::atomic::Ordering::SeqCst);
-        if !on {
-            TURN.store(i64::MAX, std::sync::atomic::Ordering::SeqCst);
+    drain_with(on, None)
+}
+
+/// Start or stop draining, optionally with a lease in seconds (renew by asking again; it clears
+/// itself when it runs out); then whether draining, and the (repo, commit) of every run going.
+/// Any change of the drain state wakes the lines so the offering loop pauses or resumes.
+pub fn drain_with(on: Option<bool>, lease: Option<u64>) -> (bool, Vec<(String, String)>) {
+    let now = chrono::Utc::now().timestamp();
+    let (draining, changed) = {
+        let mut st = DRAIN_STATE.lock().unwrap();
+        let was_on = st.on;
+        st.active(now);
+        if let Some(on) = on {
+            st.set(on, lease, now);
+            if !on {
+                TURN.store(i64::MAX, std::sync::atomic::Ordering::SeqCst);
+            }
         }
+        let active = st.active(now);
+        (active, was_on != st.on)
+    };
+    if changed {
+        crate::ci_line::kick_all();
     }
     let running = IN_FLIGHT.lock().unwrap().iter().map(|f| (f.repo.clone(), f.sha.clone())).collect();
-    (DRAINING.load(std::sync::atomic::Ordering::SeqCst), running)
+    (draining, running)
 }
 
 /// Drain in turn, as a deploy waits (mf-ils): the commits spooled now still run, in their order;
@@ -235,6 +295,22 @@ pub fn turn(forge: &Forge) -> anyhow::Result<Option<(i64, usize)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drain_lease_that_is_not_renewed_ends_by_itself() {
+        let mut d = DrainState::default();
+        d.set(true, Some(10), 100);
+        assert!(d.active(109), "the lease holds while it has time left");
+        d.set(true, Some(10), 118); // renewed
+        assert!(d.active(127), "a renewed lease holds to its new end");
+        assert!(!d.active(128), "an unrenewed lease ends by itself");
+        assert!(!d.on, "and the state is cleared");
+        d.set(true, Some(10), 200);
+        d.set(true, None, 200);
+        assert!(d.active(10_000), "a plain drain has no lease and does not lapse");
+        d.set(false, None, 10_000);
+        assert!(!d.active(10_000));
+    }
 
     /// The turn is process-wide: its tests take turns.
     static TURN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());

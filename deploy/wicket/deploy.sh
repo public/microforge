@@ -5,7 +5,10 @@
 # Needs MF_TOKEN or MF_TOKEN_FILE, MF_URL (mf's HTTPS address, e.g. https://home1.local) and
 # MF_CA_FILE (its certificate). Deploys only a commit whose CI passed, nothing when that commit
 # is already running, and restarts at once: the restarted mf adopts the CI job boxes still
-# running, so it cuts no job off. mf-wicket-deploy.timer can run it every few minutes.
+# running, so it cuts no job off. On no room for its preflight box it leases CI's drain, renews it
+# while it polls for room (bounded, 30 min by default), then turns it off however it ends; a
+# killed deploy's lease lapses by itself. Main's deploy CI job runs it (there is no retry timer on
+# home1; the next main deploy or a manual run retries a deploy that did not finish).
 # MF_DEPLOY_PREPARE_ONLY=1: build and pin into $SHARE/<commit>, and switch nothing (the cutover's
 # first step, and a check of a new commit).
 set -eu
@@ -20,6 +23,29 @@ export MF_TOKEN MF_URL
 [ -z "${MF_CA_FILE:-}" ] || export MF_CA_FILE GIT_SSL_CAINFO="$MF_CA_FILE"
 helper='!f() { test "$1" = get || exit 0; echo username=mf; echo "password=$MF_TOKEN"; }; f'
 
+new= work= room= drain_on=0
+drain_off() {
+  if [ "$drain_on" = 1 ]; then
+    drain_on=0
+    if [ -n "$new" ] && [ -x "$new/program/mf" ]; then
+      timeout 15 "$new/program/mf" ci drain --off >/dev/null 2>&1 \
+        || echo "deploy: turning CI's drain off failed; the next mf restart starts undrained" >&2
+    fi
+  fi
+}
+cleanup() {
+  status=$?
+  drain_off
+  [ -z "${work:-}" ] || rm -rf "$work"
+  [ -z "${new:-}" ] || rm -rf "$new.src"
+  [ -z "${room:-}" ] || rm -rf "$room"
+  return "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
 [ -n "$main" ] || { echo "deploy: the forge has no main for $REPO" >&2; exit 1; }
 if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" = "$main" ]; then
@@ -31,7 +57,6 @@ mkdir -p "$SHARE"
 work=$SHARE/clone.src
 rm -rf "$work"   # a killed run leaves its clone: git clone refuses an existing directory
 git -c credential.helper="$helper" clone -q --branch main "$MF_URL/git/$REPO.git" "$work"
-trap 'rm -rf "$work"' EXIT
 [ "$(git -C "$work" rev-parse HEAD)" = "$main" ] || { echo "deploy: main moved while cloning; next time" >&2; exit 0; }
 # The newest commit on main whose build CI has published (mf-main <commit>): with steady merges,
 # main's head is often still building, and waiting for it would chase main forever.
@@ -67,7 +92,6 @@ git -C "$work" checkout -q --detach "$sha"
 new=$SHARE/$sha
 rm -rf "$new" "$new.src"
 mv "$work" "$new.src"
-trap 'rm -rf "$new.src"' EXIT
 # The program: the mf CI built for this commit beside mf-start, and mf.yaml with its digest pinned.
 sg wicket-operators -c "sh '$new.src/deploy/wicket/build.sh' '$sha'" > "$new.src/build.log" 2>&1 \
   || { cat "$new.src/build.log" >&2; exit 1; }
@@ -89,24 +113,34 @@ if [ -n "${MF_DEPLOY_PREPARE_ONLY:-}" ]; then
   exit 0
 fi
 
-# No drain (Alex, 2026-12-12): a restarted mf adopts the job boxes still running (mf-vgm), so a deploy
-# restarts at once; only a fetch box cut off mid-download is queued again. `mf ci drain` stays for
-# maintenance by hand. A deploy job whose main has moved on leaves the restart to the newer one, so a
-# restart never goes backwards.
-if [ -n "${MF_JOB:-}" ]; then
+# A deploy job whose main has moved on leaves the restart to the newer one, so a restart never goes
+# backwards.
+still_current() {
+  [ -n "${MF_JOB:-}" ] || return 0
   now_main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
-  if [ "$now_main" != "$sha" ] || { [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" != "$sha" ] && git -C "$new.src" merge-base --is-ancestor "$sha" "$(cat "$SHARE/deployed")" 2>/dev/null; }; then
-    echo "deploy: main or the deployed commit moved past $sha; not restarting" >&2
-    exit 0
+  [ "$now_main" = "$sha" ] || return 1
+  if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" != "$sha" ] \
+    && git -C "$new.src" merge-base --is-ancestor "$sha" "$(cat "$SHARE/deployed")" 2>/dev/null; then
+    return 1
   fi
+  return 0
+}
+if ! still_current; then
+  echo "deploy: main or the deployed commit moved past $sha; not restarting" >&2
+  exit 0
 fi
 
 # Room first (mf-wjg): before stopping the running mf, prove home1 can take another box of mf's
 # own size beside it. That box runs a one-line program and exits 0; `wicket run` waits for the box
-# to exit and returns 0 when it did. The old mf keeps serving when there is no room (the timer
-# retries next tick, and a bounded deferral counter eventually fails loudly instead of deferring
-# forever), and once there is room the old mf's freed slot plus the checked one leaves room for
-# mf's successor even if another box (dev3 on 2026-12-12) takes a slot in the gap.
+# to exit and returns 0 when it did. On no room, turn CI's drain on with a lease (`mf ci drain --for`,
+# renewed before each probe: nothing new starts and the line offers nothing, while running boxes
+# finish), then poll the probe as room frees: once it passes, the old mf's freed slot plus the
+# checked one leaves room for mf's successor even if another box (dev3 on 2026-12-12) takes a slot
+# in the gap. The wait is bounded (30 min by default; MF_DEPLOY_ROOM_WAIT_S,
+# MF_DEPLOY_ROOM_POLL_S >= 1, MF_DEPLOY_ROOM_DRAIN_LEASE_S >= 1; a probe is capped by its 180 s
+# timeout and the time left). The old mf keeps serving until the probe passes, and the drain is
+# turned off however this script ends (cleanup runs on exit or signal); if the script is killed
+# outright the lease lapses by itself. Any other probe failure is a broken deploy and exits 1.
 own=$(sed -n '/^  own:/,/^  [a-zA-Z]/p' "$new/mf.yaml")
 own_mem=$(printf '%s\n' "$own" | awk '/limits:/ { for (i=1;i<=NF;i++) if ($i == "memory:") { m=$(i+1); gsub(/[},]/,"",m); print m; exit } }')
 own_cpus=$(printf '%s\n' "$own" | awk '/limits:/ { for (i=1;i<=NF;i++) if ($i == "cpus:") { c=$(i+1); gsub(/[},]/,"",c); print c; exit } }')
@@ -126,30 +160,86 @@ zone:
   name: mf-deploy-room-check
   limits: { memory: $own_mem, cpus: $own_cpus, timeout: 2m }
 EOF
+probe_timeout=180
+probe_room() {
+  timeout "${probe_timeout:-180}" sg wicket-operators -c "wicket run --workdir '$room' '$room/check.yaml'" > "$room/log" 2>&1
+}
+no_room_refusal() {
+  grep -Eqi 'no room (on this node|for the box)|no node of this tenant may take this box|no available node may take run|may start at most [0-9]+ boxes' "$room/log"
+}
 rc=0
-timeout 180 sg wicket-operators -c "wicket run --workdir '$room' '$room/check.yaml'" > "$room/log" 2>&1 || rc=$?
+probe_room || rc=$?
 if [ "$rc" != 0 ]; then
-  # Wicket's scheduler refusals for want of room are the only deferral: any other failure (a
-  # manifest wicket rejects, a down node, sg, the timeout) is a broken deploy and must show as one.
-  if grep -Eqi 'no room (on this node|for the box)|no node of this tenant may take this box|no available node may take run|may start at most [0-9]+ boxes' "$room/log"; then
-    max=${MF_DEPLOY_ROOM_DEFER_MAX:-3}
-    n=$(cat "$SHARE/deploy-room-deferred" 2>/dev/null || echo 0)
-    n=$((n + 1))
-    if [ "$n" -gt "$max" ]; then
-      echo "deploy: still no room on home1 for another $own_mem box beside mf after $max deferrals; not deploying (old mf still serving): $(tail -3 "$room/log" | tr '\n' ' ')" >&2
-      rm -rf "$room"
+  # Wicket's scheduler refusals for want of room are the only one this waits out: any other failure
+  # (a manifest wicket rejects, a down node, sg, the timeout) is a broken deploy and must show as one.
+  if ! no_room_refusal; then
+    echo "deploy: room check failed (exit $rc, not a no-room refusal); old mf still serving: $(tail -5 "$room/log" | tr '\n' ' ')" >&2
+    exit 1
+  fi
+  wait_s=${MF_DEPLOY_ROOM_WAIT_S:-1800}
+  poll_s=${MF_DEPLOY_ROOM_POLL_S:-10}
+  lease_s=${MF_DEPLOY_ROOM_DRAIN_LEASE_S:-300}
+  case "$wait_s" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_ROOM_WAIT_S must be seconds (0 or more)" >&2; exit 1 ;; esac
+  case "$poll_s" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_ROOM_POLL_S must be seconds (1 or more)" >&2; exit 1 ;; esac
+  [ "$poll_s" -ge 1 ] || { echo "deploy: MF_DEPLOY_ROOM_POLL_S must be seconds (1 or more)" >&2; exit 1; }
+  case "$lease_s" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_ROOM_DRAIN_LEASE_S must be seconds (1 or more)" >&2; exit 1 ;; esac
+  [ "$lease_s" -ge 1 ] || { echo "deploy: MF_DEPLOY_ROOM_DRAIN_LEASE_S must be seconds (1 or more)" >&2; exit 1; }
+  # A leased drain: if this deploy is killed before its cleanup, the lease runs out and CI goes on.
+  if ! said=$(timeout 15 "$new/program/mf" ci drain --for "$lease_s" 2>&1); then
+    echo "deploy: no room on home1 for another $own_mem box beside mf, and turning CI's drain on failed: $(printf '%s\n' "$said" | tail -3 | tr '\n' ' ')" >&2
+    exit 1
+  fi
+  drain_on=1
+  start=$(date +%s)
+  deadline=$((start + wait_s))
+  echo "deploy: no room on home1 for another $own_mem box beside mf right now; $said; waiting up to ${wait_s}s for room: $(tail -3 "$room/log" | tr '\n' ' ')" >&2
+  room_ok=0
+  while :; do
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then break; fi
+    pause=$poll_s
+    left=$((deadline - now))
+    [ "$pause" -le "$left" ] || pause=$left
+    sleep "$pause"
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then break; fi
+    # Renew the drain lease before each probe (a probe can take up to 180 s).
+    if ! renewed=$(timeout 15 "$new/program/mf" ci drain --for "$lease_s" 2>&1); then
+      echo "deploy: renewing CI's drain lease failed while waiting for room; old mf still serving: $(printf '%s\n' "$renewed" | tail -3 | tr '\n' ' ')" >&2
       exit 1
     fi
-    printf '%s\n' "$n" > "$SHARE/deploy-room-deferred"
-    echo "deploy: no room on home1 for another $own_mem box beside mf right now (deferral $n/$max; old mf still serving; the timer retries): $(tail -3 "$room/log" | tr '\n' ' ')" >&2
-    rm -rf "$room"
-    exit 0
+    left=$((deadline - now))
+    probe_timeout=180
+    [ "$probe_timeout" -le "$left" ] || probe_timeout=$left
+    rc=0
+    probe_room || rc=$?
+    probe_timeout=180
+    if [ "$rc" = 0 ]; then
+      room_ok=1
+      break
+    fi
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then break; fi
+    if ! no_room_refusal; then
+      echo "deploy: room check failed (exit $rc, not a no-room refusal) while waiting for room after draining CI; old mf still serving: $(tail -5 "$room/log" | tr '\n' ' ')" >&2
+      exit 1
+    fi
+  done
+  if [ "$room_ok" != 1 ]; then
+    echo "deploy: still no room on home1 for another $own_mem box beside mf after ${wait_s}s waiting with CI drained; not deploying (old mf still serving; turning CI's drain off): $(tail -3 "$room/log" | tr '\n' ' ')" >&2
+    exit 1
   fi
-  echo "deploy: room check failed (exit $rc, not a no-room refusal); old mf still serving: $(tail -5 "$room/log" | tr '\n' ' ')" >&2
-  rm -rf "$room"
-  exit 1
+  elapsed=$(( $(date +%s) - start ))
+  echo "deploy: room for another $own_mem box opened after ${elapsed}s waiting with CI drained; deploying $sha" >&2
 fi
 rm -rf "$room" "$SHARE/deploy-room-deferred"
+
+# A deploy job may have waited for room: if main or what runs moved past it, leave the restart to
+# the newer one and let the cleanup turn the drain off.
+if ! still_current; then
+  echo "deploy: main or the deployed commit moved past $sha while waiting for room; not restarting" >&2
+  exit 0
+fi
 
 # Tell the running mf this restart is a deploy's (mf-zow), so its successor doesn't report a crash:
 # a crash and a deploy look the same in mf-wicket's restart count. An mf from before that route

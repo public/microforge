@@ -897,12 +897,20 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         }
         (Get, ["api", "ci", "drain"]) | (Post, ["api", "ci", "drain"]) => {
             let on = if *method == Post { Some(body.get("drain").and_then(Value::as_bool).ok_or_else(|| Error::BadRequest("drain: true or false".into()))?) } else { None };
+            // A drain lease (mf-8o9.4): seconds until the drain lapses unless renewed.
+            let lease = match body.get("for") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().filter(|s| *s > 0).ok_or_else(|| Error::BadRequest("for: a positive number of seconds".into()))?),
+            };
             // In turn (mf-ils): what's queued now still runs; later commits wait.
             let in_turn = on == Some(true) && body.get("in_turn").and_then(Value::as_bool).unwrap_or(false);
+            if lease.is_some() && (on != Some(true) || in_turn) {
+                return Err(Error::BadRequest("for needs drain: true and cannot be used with in_turn".into()));
+            }
             if in_turn {
                 crate::ci_drain::drain_in_turn(forge)?;
             }
-            let (draining, running) = crate::ci_drain::drain(if in_turn { None } else { on });
+            let (draining, running) = crate::ci_drain::drain_with(if in_turn { None } else { on }, lease);
             json_resp(200, &drain_view(forge, draining, running)?)
         }
         (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),

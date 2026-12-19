@@ -4638,6 +4638,35 @@ fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
 }
 
 #[test]
+fn a_drain_with_a_lease_ends_by_itself_unless_renewed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start(&root);
+    let bad = mf(&s, &tok, &["ci", "drain", "--for", "0"]);
+    refused_says(&bad, "positive number of seconds");
+    let said = ok(&mf(&s, &tok, &["ci", "drain", "--for", "2"]));
+    assert!(said.contains("draining") && said.contains("0 run(s) still going"), "{said}");
+    // Renewing it holds it longer than the first lease would have.
+    std::thread::sleep(Duration::from_millis(1200));
+    let renewed = ok(&mf(&s, &tok, &["ci", "drain", "--for", "3"]));
+    assert!(renewed.contains("draining"), "{renewed}");
+    std::thread::sleep(Duration::from_millis(1200));
+    let held = ok(&mf(&s, &tok, &["ci", "drain", "--status"]));
+    assert!(held.contains("draining"), "the renewed lease holds: {held}");
+    // Not renewed again: the lease ends by itself, no --off.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let st = ok(&mf(&s, &tok, &["ci", "drain", "--status"]));
+        if st.contains("not draining") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the lease never ended: {st}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
 fn prime_shows_mains_rules_your_claimed_issues_and_whats_ready() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");

@@ -7,7 +7,7 @@
 
 use crate::base::{CiNote, JobResult};
 use crate::ci::{Outcome, Resume, SUPERSEDED, await_remote, concluded, continue_on_error_jobs, resume_run, run_commit, settle_pending, verdict, would_run};
-use crate::ci_drain::{DRAINING, IN_FLIGHT, InFlight, Stage, flight_done, live_turn};
+use crate::ci_drain::{IN_FLIGHT, InFlight, Stage, draining, flight_done, live_turn};
 use crate::ci::{spool_finished, work_prefix};
 use crate::ci_settings::{Sandbox, Settings};
 use crate::ci_spawn::{self, me};
@@ -685,7 +685,7 @@ pub(crate) fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
 /// The oldest spooled commit no other worker is running, claimed (mf-chb.1: one transaction in
 /// the server's database, so no two workers or processes take it).
 pub(crate) fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
-    if DRAINING.load(std::sync::atomic::Ordering::SeqCst) {
+    if draining() {
         return Ok(None);
     }
     // The claim and its flight are one step to a reader (mf-61h). A status read looks at the spool's

@@ -1,6 +1,6 @@
 # CI admission: one ordered list of jobs instead of five queues
 
-Status: agreed with Alex on 2026-12-18 (decisions at the end). Parts 1 and 2 are built (mf-8o9.1, mf-8o9.2: ci_line.rs, a run is queued until its first box starts); parts 3 and 4 are not. It is
+Status: agreed with Alex on 2026-12-18 (decisions at the end). Parts 1, 2 and 4 are built (mf-8o9.1, mf-8o9.2: ci_line.rs, a run is queued until its first box starts; mf-8o9.4, deploy/wicket/deploy.sh: a deploy with no room drains CI and waits); part 3 is not. It is
 mf-8o9 under mf-h19. Nothing here is built unless it says so. The first step toward it, one ordered
 line for job slots, is merged (c45200ce, 2026-12-16).
 
@@ -104,9 +104,14 @@ nothing: it isn't "cut off" and doesn't count toward `REQUEUE_MAX` (today's rule
 
 ### Drains and deploys
 
-While draining, mf offers nothing. Running jobs finish, and room frees as they end. A deploy that
-found no room for mf's new box (deploy.sh's room probe) asks for a drain instead of deferring up
-to three times: its room is then free within one job's length. The drain rule for interrupting
+While draining, mf offers nothing: workers take no new spool row and the offering loop walks no
+job waiting for a box; running boxes finish, and room frees as they end. A deploy that found no
+room for mf's new box (deploy.sh's room probe) turns the drain on with a lease (`mf ci drain --for`,
+renewed before each probe), waits (bound 30 minutes) for the probe to pass instead of deferring,
+deploys, and turns the drain off however it ends. A lease that isn't renewed lapses by itself (mf
+clears it and logs that CI goes on), so a deploy killed with SIGKILL, OOM or a reboot can't hold CI
+back. Jobs of the deploy's own run wait too: the deploy job is a runner job outside the line, and
+its run's build/test already passed before the signed publish. The drain rule for interrupting
 long runs (deploy-drain-rule) doesn't change.
 
 ### What it shows
@@ -137,7 +142,8 @@ Each part is one reviewable branch, merged and deployed before the next:
    started.
 3. **No thread per waiting run.** Runs move forward on box-ended events, not in a thread per run.
    The worker pool and `WORKERS_PER_PERMIT` go. This is the largest part (run_commit in ci.rs).
-4. **Drain on deploy.** The deploy asks for a drain instead of deferring.
+4. **Drain on deploy (built, mf-8o9.4).** The deploy turns the drain on and waits for room
+   instead of deferring.
 5. **Later, with wk-lhndq:** submit with priorities and delete the offering loop.
 
 Parts 1 and 2 delete more code than they add. Part 1 removes the five mechanisms' interplay, which
