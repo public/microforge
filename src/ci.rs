@@ -678,212 +678,8 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                             Some(b) => chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339()),
                             None => take_box_started(&job.repo, run, &pj.id),
                         };
-                        // mf's own setup failing is mf's, never the job's (mf-cgr): its summary says
-                        // so, and the note keeps it for the queue to test the candidate again.
-                        let mf_setup = matches!(&outcome, Err(e) if ci_spawn::is_setup_failure(e));
-                        let tests_can_quarantine = matches!(&outcome, Ok(Outcome::Exited(c)) if *c != 0);
-                        let (mut status, raw_summary) = match outcome {
-                            Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
-                            Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
-                            Ok(Outcome::BoxFailed(-1)) => {
-                                ("fail", format!("its box ended without a status: out of memory, stopped, or its {}s timeout (the log says which)", timeout.as_secs()))
-                            }
-                            Ok(Outcome::BoxFailed(c)) => {
-                                ("fail", format!("its box failed or reached its {}s timeout (wicket run exited {c}; the log says which)", timeout.as_secs()))
-                            }
-                            Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
-                            Err(e) => {
-                                // After whatever the job (or its runner) already logged.
-                                append_log_best_effort(&log, &format!("microforge: {e:#}\n"));
-                                let summary = match mf_setup {
-                                    true => format!("mf: {e:#}"),
-                                    false => format!("{e:#}"),
-                                };
-                                // A runner job a newer main commit took over (mf-chb.9) is skipped, not failed.
-                                // mf-3mx: it waits on the newer run, and takes its outcome.
-                                if format!("{e:#}").starts_with(SUPERSEDED) { ("pending", summary) } else { ("error", summary) }
-                            }
-                        };
-                        // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
-                        // words for a timeout, a box failure or an error win.
-                        let steps = step_results(&log, pj);
-                        // A failed job without its own summary says which step failed.
-                        // (One step is the job: "exit N" says it all.)
-                        let failed_step = steps.iter().position(|s| s.status == "fail").filter(|_| steps.len() > 1).map(|i| {
-                            let n = i + 1;
-                            match steps[i].name == format!("step {n}") {
-                                true => format!("step {n} failed: {raw_summary}"),
-                                false => format!("step {n} ({}) failed: {raw_summary}", steps[i].name),
-                            }
-                        });
-                        let summary = match (status, raw_summary.starts_with("exit ")) {
-                            ("pass" | "fail", true) => job_summary(&log).or(failed_step).unwrap_or(raw_summary),
-                            _ => raw_summary,
-                        };
-                        // Its annotations (mf-pvx.2), checked, on the commit; what was wrong, in its log.
-                        // A test that passed only on retry is a warning on the passed job (mf-wqy.1),
-                        // counted per test over time; it does not make the job or run fail. A test
-                        // quarantined for failing on main warns instead of failing a batch (mf-wqy.2).
-                        let crate::ci::JobReport { annotations: mut list, mut warnings, failed, passed, tests_run, wrong } = job_report(&log);
-                        let mut quarantined_warnings: Vec<JobWarning> = vec![];
-                        let mut quarantined_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
-                        let (mut main_failed, mut main_new, mut main_passed): (Vec<FailedTest>, Vec<TestId>, Vec<TestId>) = (vec![], vec![], vec![]);
-                        let mut said: Vec<String> = vec![];
-                        let mut converted_from_fail = false;
-                        let mut conversion_refused_short: Option<String> = None;
-                        match crate::store::open(&forge.root.dir) {
-                            Ok(c) => {
-                                let at = chrono::Utc::now().timestamp();
-                                let usual = crate::store::main_test_count(&c, &job.repo, &pj.id).ok().flatten();
-                                let tests_short = tests_report_short(tests_run, usual);
-                                if job.git_ref == MAIN {
-                                    // A test that passes on main is fixed: lift its quarantine.
-                                    for p in &passed {
-                                        if let Ok(Some(_)) = crate::store::quarantine_get(&c, &job.repo, p.0.as_deref(), &p.1)
-                                            && crate::store::quarantine_remove(&c, &job.repo, p.0.as_deref(), &p.1).unwrap_or(false)
-                                        {
-                                            main_passed.push(p.clone());
-                                        }
-                                    }
-                                    // A test that fails on main is quarantined automatically: it
-                                    // warns on main and on batches until it passes on main again.
-                                    // A mass failure is a broken main, not quarantine: leave it failed.
-                                    let over_ceiling = main_failure_over_quarantine_ceiling(failed.len(), tests_run);
-                                    if tests_can_quarantine && !over_ceiling {
-                                        let mut all_added = true;
-                                        for f in &failed {
-                                            match crate::store::quarantine_add(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, "main", None, None, Some(run), Some(&pj.id), at) {
-                                                Ok((_, new)) => {
-                                                    if new {
-                                                        main_new.push((f.classname.clone(), f.test.clone()));
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    all_added = false;
-                                                    said.push(format!("microforge: quarantining {}: {e:#}", f.test));
-                                                }
-                                            }
-                                            quarantined_warnings.push(JobWarning { kind: "quarantined".into(), test: f.test.clone(), classname: f.classname.clone(), file: f.file.clone(), line: f.line, retries: 0, count: None });
-                                            quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
-                                            main_failed.push(f.clone());
-                                        }
-                                        if status == "fail" && !failed.is_empty() && all_added {
-                                            if let Some(why) = &tests_short {
-                                                conversion_refused_short = Some(why.clone());
-                                                said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
-                                            } else {
-                                                status = "pass";
-                                                converted_from_fail = true;
-                                            }
-                                        }
-                                    } else if tests_can_quarantine && over_ceiling && !failed.is_empty() {
-                                        said.push(format!(
-                                            "microforge: refusing to quarantine {} failing test(s) on main: over the quarantine ceiling (more than 5 or 2% of {} tests run); leaving main failed",
-                                            failed.len(),
-                                            tests_run.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())
-                                        ));
-                                    }
-                                } else if tests_can_quarantine && status == "fail" && !failed.is_empty() {
-                                    let mut all = true;
-                                    for f in &failed {
-                                        match crate::store::quarantine_get(&c, &job.repo, f.classname.as_deref(), &f.test) {
-                                            Ok(Some(q)) => {
-                                                let q = crate::store::quarantine_failed(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, run, &pj.id, at).ok().flatten().unwrap_or(q);
-                                                quarantined_warnings.push(JobWarning {
-                                                    kind: "quarantined".into(),
-                                                    test: f.test.clone(),
-                                                    classname: f.classname.clone(),
-                                                    file: f.file.clone().or(q.file),
-                                                    line: f.line.or(q.line),
-                                                    retries: 0,
-                                                    count: Some(q.count),
-                                                });
-                                                quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
-                                            }
-                                            _ => all = false,
-                                        }
-                                    }
-                                    if all {
-                                        if let Some(why) = &tests_short {
-                                            conversion_refused_short = Some(why.clone());
-                                            said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
-                                        } else {
-                                            status = "pass";
-                                            converted_from_fail = true;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if !failed.is_empty() {
-                                    said.push(format!("microforge: checking quarantined tests: {e:#}"));
-                                }
-                            }
-                        }
-                        if !quarantined_titles.is_empty() {
-                            list.retain(|a| !a["title"].as_str().is_some_and(|t| quarantined_titles.contains(t)));
-                        }
-                        if converted_from_fail && list.iter().any(|a| a["level"].as_str() == Some("error")) {
-                            status = "fail";
-                        }
-                        // A merge queue run (mf-b5a): a job that didn't pass once the run was stopped
-                        // was stopped, not failed; the first gating job to fail stops the rest. A
-                        // failure whose tests were all quarantined passed above and stops nothing.
-                        let (status, mut summary) = if status != "pass" && stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            ("skipped", stopped_summary())
-                        } else {
-                            if queue_run && matches!(status, "fail" | "error") && !pj.continue_on_error {
-                                stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            (status, summary)
-                        };
-                        if let Some(why) = &conversion_refused_short {
-                            summary = format!("{summary}; not converted to pass: {why}");
-                        }
-                        // Keep the last passing main run's test total for this job (never a converted
-                        // pass), so a truncated report can't silently convert failures (mf-wqy.2 review).
-                        if job.git_ref == MAIN && status == "pass" && !converted_from_fail && let Some(n) = tests_run.filter(|n| *n > 0) {
-                            let at = chrono::Utc::now().timestamp();
-                            if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::main_test_count_set(&c, &job.repo, &pj.id, n, run, at)) {
-                                said.push(format!("microforge: recording main's test count: {e:#}"));
-                            }
-                        }
-                        if !list.is_empty() {
-                            said.push(format!("microforge: {} annotation(s) kept (mf ci annotations)", list.len()));
-                        }
-                        said.extend(wrong.iter().map(|w| format!("microforge: annotations.jsonl: {w}")));
-                        // A test that passed only on retry is counted per test over time (mf-wqy.1).
-                        if !warnings.is_empty() {
-                            match crate::store::open(&forge.root.dir) {
-                                Ok(c) => {
-                                    let at = chrono::Utc::now().timestamp();
-                                    for w in warnings.iter_mut().filter(|w| w.kind == "flaky") {
-                                        match crate::store::flaky_test_record(&c, &job.repo, &w.test, w.file.as_deref(), w.line, w.retries, run, &pj.id, at) {
-                                            Ok(n) => w.count = Some(n),
-                                            Err(e) => said.push(format!("microforge: counting flaky test {}: {e:#}", w.test)),
-                                        }
-                                    }
-                                }
-                                Err(e) => said.push(format!("microforge: counting flaky tests: {e:#}")),
-                            }
-                        }
-                        warnings.extend(quarantined_warnings);
-                        if let Err(e) = crate::ci_worker::store_annotations(repo, &job.sha, &pj.id, run, &list) {
-                            said.push(format!("microforge: storing the annotations failed: {e:#}"));
-                        }
-                        if status == "pass" && !warnings.is_empty() {
-                            let flaky = warnings.iter().filter(|w| w.kind == "flaky").count();
-                            let quarantined = warnings.len() - flaky;
-                            let names: Vec<String> = warnings.iter().map(|w| test_label(w.classname.as_deref(), &w.test)).collect();
-                            let note = format!("pass with warnings: {} ({})", warning_text(flaky, quarantined), names.join(", "));
-                            summary = if summary == "exit 0" { note } else { format!("{summary}; {note}") };
-                        }
-                        if job.git_ref == MAIN && (!main_failed.is_empty() || !main_passed.is_empty()) {
-                            crate::issues::main_tests_finished(&forge.root, &job.repo, &job.sha, run, &pj.id, main_failed, main_new, main_passed);
-                        }
-                        if !said.is_empty() {
-                            append_log_best_effort(&log, &format!("{}\n", said.join("\n")));
-                        }
+                        let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, queue_run, stop, stopped_summary: &stopped_summary }, outcome);
+                        let JobVerdict { status, summary, steps, mf_setup, warnings } = verdict;
                         let mut n = note_m.lock().unwrap();
                         n.jobs[i].status = status.into();
                         n.jobs[i].summary = Some(summary);
@@ -2793,6 +2589,245 @@ pub(crate) struct JobCtx<'a> {
 
 
 
+/// What a job's end is judged in (mf-8o9.3 A.1): the run's commit, the job and its log, and the run's
+/// stop flag for a merge queue run's first failure.
+struct JobEnd<'a> {
+    forge: &'a Forge,
+    job: &'a Job,
+    run: u64,
+    pj: &'a PlannedJob,
+    log: &'a Path,
+    timeout: Duration,
+    repo: &'a Path,
+    queue_run: bool,
+    stop: &'a std::sync::atomic::AtomicBool,
+    stopped_summary: &'a dyn Fn() -> String,
+}
+
+/// What a job's end comes to for the run's note.
+struct JobVerdict {
+    status: &'static str,
+    summary: String,
+    steps: Vec<crate::base::StepResult>,
+    mf_setup: bool,
+    warnings: Vec<JobWarning>,
+}
+
+/// The job-result handler (mf-8o9.3 A.1), extracted unchanged from the job threads: what a job's
+/// outcome means for its note. Its outcome becomes a status and summary (its steps, annotations,
+/// flaky and quarantined tests, a merge queue run's stop), with what that records in mf's store and
+/// says in the job's log along the way. No note is written here: the caller records the verdict.
+fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
+    let JobEnd { forge, job, run, pj, log, timeout, repo, queue_run, stop, stopped_summary } = *e;
+    // mf's own setup failing is mf's, never the job's (mf-cgr): its summary says
+    // so, and the note keeps it for the queue to test the candidate again.
+    let mf_setup = matches!(&outcome, Err(e) if ci_spawn::is_setup_failure(e));
+    let tests_can_quarantine = matches!(&outcome, Ok(Outcome::Exited(c)) if *c != 0);
+    let (mut status, raw_summary) = match outcome {
+        Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
+        Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
+        Ok(Outcome::BoxFailed(-1)) => {
+            ("fail", format!("its box ended without a status: out of memory, stopped, or its {}s timeout (the log says which)", timeout.as_secs()))
+        }
+        Ok(Outcome::BoxFailed(c)) => {
+            ("fail", format!("its box failed or reached its {}s timeout (wicket run exited {c}; the log says which)", timeout.as_secs()))
+        }
+        Ok(Outcome::TimedOut) => ("fail", format!("timed out after {}s", timeout.as_secs())),
+        Err(e) => {
+            // After whatever the job (or its runner) already logged.
+            append_log_best_effort(log, &format!("microforge: {e:#}\n"));
+            let summary = match mf_setup {
+                true => format!("mf: {e:#}"),
+                false => format!("{e:#}"),
+            };
+            // A runner job a newer main commit took over (mf-chb.9) is skipped, not failed.
+            // mf-3mx: it waits on the newer run, and takes its outcome.
+            if format!("{e:#}").starts_with(SUPERSEDED) { ("pending", summary) } else { ("error", summary) }
+        }
+    };
+    // The job's own summary line (mf-pvx.3) in place of "exit N"; mf's own
+    // words for a timeout, a box failure or an error win.
+    let steps = step_results(log, pj);
+    // A failed job without its own summary says which step failed.
+    // (One step is the job: "exit N" says it all.)
+    let failed_step = steps.iter().position(|s| s.status == "fail").filter(|_| steps.len() > 1).map(|i| {
+        let n = i + 1;
+        match steps[i].name == format!("step {n}") {
+            true => format!("step {n} failed: {raw_summary}"),
+            false => format!("step {n} ({}) failed: {raw_summary}", steps[i].name),
+        }
+    });
+    let summary = match (status, raw_summary.starts_with("exit ")) {
+        ("pass" | "fail", true) => job_summary(log).or(failed_step).unwrap_or(raw_summary),
+        _ => raw_summary,
+    };
+    // Its annotations (mf-pvx.2), checked, on the commit; what was wrong, in its log.
+    // A test that passed only on retry is a warning on the passed job (mf-wqy.1),
+    // counted per test over time; it does not make the job or run fail. A test
+    // quarantined for failing on main warns instead of failing a batch (mf-wqy.2).
+    let crate::ci::JobReport { annotations: mut list, mut warnings, failed, passed, tests_run, wrong } = job_report(log);
+    let mut quarantined_warnings: Vec<JobWarning> = vec![];
+    let mut quarantined_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (mut main_failed, mut main_new, mut main_passed): (Vec<FailedTest>, Vec<TestId>, Vec<TestId>) = (vec![], vec![], vec![]);
+    let mut said: Vec<String> = vec![];
+    let mut converted_from_fail = false;
+    let mut conversion_refused_short: Option<String> = None;
+    match crate::store::open(&forge.root.dir) {
+        Ok(c) => {
+            let at = chrono::Utc::now().timestamp();
+            let usual = crate::store::main_test_count(&c, &job.repo, &pj.id).ok().flatten();
+            let tests_short = tests_report_short(tests_run, usual);
+            if job.git_ref == MAIN {
+                // A test that passes on main is fixed: lift its quarantine.
+                for p in &passed {
+                    if let Ok(Some(_)) = crate::store::quarantine_get(&c, &job.repo, p.0.as_deref(), &p.1)
+                        && crate::store::quarantine_remove(&c, &job.repo, p.0.as_deref(), &p.1).unwrap_or(false)
+                    {
+                        main_passed.push(p.clone());
+                    }
+                }
+                // A test that fails on main is quarantined automatically: it
+                // warns on main and on batches until it passes on main again.
+                // A mass failure is a broken main, not quarantine: leave it failed.
+                let over_ceiling = main_failure_over_quarantine_ceiling(failed.len(), tests_run);
+                if tests_can_quarantine && !over_ceiling {
+                    let mut all_added = true;
+                    for f in &failed {
+                        match crate::store::quarantine_add(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, "main", None, None, Some(run), Some(&pj.id), at) {
+                            Ok((_, new)) => {
+                                if new {
+                                    main_new.push((f.classname.clone(), f.test.clone()));
+                                }
+                            }
+                            Err(e) => {
+                                all_added = false;
+                                said.push(format!("microforge: quarantining {}: {e:#}", f.test));
+                            }
+                        }
+                        quarantined_warnings.push(JobWarning { kind: "quarantined".into(), test: f.test.clone(), classname: f.classname.clone(), file: f.file.clone(), line: f.line, retries: 0, count: None });
+                        quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
+                        main_failed.push(f.clone());
+                    }
+                    if status == "fail" && !failed.is_empty() && all_added {
+                        if let Some(why) = &tests_short {
+                            conversion_refused_short = Some(why.clone());
+                            said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
+                        } else {
+                            status = "pass";
+                            converted_from_fail = true;
+                        }
+                    }
+                } else if tests_can_quarantine && over_ceiling && !failed.is_empty() {
+                    said.push(format!(
+                        "microforge: refusing to quarantine {} failing test(s) on main: over the quarantine ceiling (more than 5 or 2% of {} tests run); leaving main failed",
+                        failed.len(),
+                        tests_run.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())
+                    ));
+                }
+            } else if tests_can_quarantine && status == "fail" && !failed.is_empty() {
+                let mut all = true;
+                for f in &failed {
+                    match crate::store::quarantine_get(&c, &job.repo, f.classname.as_deref(), &f.test) {
+                        Ok(Some(q)) => {
+                            let q = crate::store::quarantine_failed(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, run, &pj.id, at).ok().flatten().unwrap_or(q);
+                            quarantined_warnings.push(JobWarning {
+                                kind: "quarantined".into(),
+                                test: f.test.clone(),
+                                classname: f.classname.clone(),
+                                file: f.file.clone().or(q.file),
+                                line: f.line.or(q.line),
+                                retries: 0,
+                                count: Some(q.count),
+                            });
+                            quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
+                        }
+                        _ => all = false,
+                    }
+                }
+                if all {
+                    if let Some(why) = &tests_short {
+                        conversion_refused_short = Some(why.clone());
+                        said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
+                    } else {
+                        status = "pass";
+                        converted_from_fail = true;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            if !failed.is_empty() {
+                said.push(format!("microforge: checking quarantined tests: {e:#}"));
+            }
+        }
+    }
+    if !quarantined_titles.is_empty() {
+        list.retain(|a| !a["title"].as_str().is_some_and(|t| quarantined_titles.contains(t)));
+    }
+    if converted_from_fail && list.iter().any(|a| a["level"].as_str() == Some("error")) {
+        status = "fail";
+    }
+    // A merge queue run (mf-b5a): a job that didn't pass once the run was stopped
+    // was stopped, not failed; the first gating job to fail stops the rest. A
+    // failure whose tests were all quarantined passed above and stops nothing.
+    let (status, mut summary) = if status != "pass" && stop.load(std::sync::atomic::Ordering::SeqCst) {
+        ("skipped", stopped_summary())
+    } else {
+        if queue_run && matches!(status, "fail" | "error") && !pj.continue_on_error {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        (status, summary)
+    };
+    if let Some(why) = &conversion_refused_short {
+        summary = format!("{summary}; not converted to pass: {why}");
+    }
+    // Keep the last passing main run's test total for this job (never a converted
+    // pass), so a truncated report can't silently convert failures (mf-wqy.2 review).
+    if job.git_ref == MAIN && status == "pass" && !converted_from_fail && let Some(n) = tests_run.filter(|n| *n > 0) {
+        let at = chrono::Utc::now().timestamp();
+        if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::main_test_count_set(&c, &job.repo, &pj.id, n, run, at)) {
+            said.push(format!("microforge: recording main's test count: {e:#}"));
+        }
+    }
+    if !list.is_empty() {
+        said.push(format!("microforge: {} annotation(s) kept (mf ci annotations)", list.len()));
+    }
+    said.extend(wrong.iter().map(|w| format!("microforge: annotations.jsonl: {w}")));
+    // A test that passed only on retry is counted per test over time (mf-wqy.1).
+    if !warnings.is_empty() {
+        match crate::store::open(&forge.root.dir) {
+            Ok(c) => {
+                let at = chrono::Utc::now().timestamp();
+                for w in warnings.iter_mut().filter(|w| w.kind == "flaky") {
+                    match crate::store::flaky_test_record(&c, &job.repo, &w.test, w.file.as_deref(), w.line, w.retries, run, &pj.id, at) {
+                        Ok(n) => w.count = Some(n),
+                        Err(e) => said.push(format!("microforge: counting flaky test {}: {e:#}", w.test)),
+                    }
+                }
+            }
+            Err(e) => said.push(format!("microforge: counting flaky tests: {e:#}")),
+        }
+    }
+    warnings.extend(quarantined_warnings);
+    if let Err(e) = crate::ci_worker::store_annotations(repo, &job.sha, &pj.id, run, &list) {
+        said.push(format!("microforge: storing the annotations failed: {e:#}"));
+    }
+    if status == "pass" && !warnings.is_empty() {
+        let flaky = warnings.iter().filter(|w| w.kind == "flaky").count();
+        let quarantined = warnings.len() - flaky;
+        let names: Vec<String> = warnings.iter().map(|w| test_label(w.classname.as_deref(), &w.test)).collect();
+        let note = format!("pass with warnings: {} ({})", warning_text(flaky, quarantined), names.join(", "));
+        summary = if summary == "exit 0" { note } else { format!("{summary}; {note}") };
+    }
+    if job.git_ref == MAIN && (!main_failed.is_empty() || !main_passed.is_empty()) {
+        crate::issues::main_tests_finished(&forge.root, &job.repo, &job.sha, run, &pj.id, main_failed, main_new, main_passed);
+    }
+    if !said.is_empty() {
+        append_log_best_effort(log, &format!("{}\n", said.join("\n")));
+    }
+    JobVerdict { status, summary, steps, mf_setup, warnings }
+}
+
 /// While a run is queued, follows it through admission (mf-8o9.2): a job whose box has started is
 /// running, and the run with it; until then the note says where its first job stands in the line
 /// ("3rd in line: needs 4g/4; ...") and the last refusal. Stops with the run's jobs.
@@ -4525,6 +4560,46 @@ right: 2</failure></testcase>
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
         drop(a);
         assert!(crate::ci_spawn::job_thread_in(count, &said, 2).is_some(), "a place is free once a job's thread ends");
+    }
+
+    #[test]
+    fn the_job_result_handler_judges_an_outcome_on_its_own() {
+        // mf-8o9.3 A.1: the handler takes the outcome and the run's state, so it needs no thread, box
+        // or note: what a job's end comes to is read off its verdict.
+        let f = crate::testfx::fx();
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("job.log");
+        std::fs::write(&log, "").unwrap();
+        let sha = f.commit("agent/mf-8o9-handler", Some("main"), "x");
+        let run_job = Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-8o9-handler".into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let pj = job("ci/test");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let stopped = || "stopped: its merge queue run had already failed".to_string();
+        let end = |queue_run: bool| JobEnd { forge: &f.forge, job: &run_job, run: 9, pj: &pj, log: &log, timeout: Duration::from_secs(60), repo: &f.bare, queue_run, stop: &stop, stopped_summary: &stopped };
+        let verdict = |queue_run: bool, o: Result<Outcome>| {
+            let v = judge_job(&end(queue_run), o);
+            (v.status, v.summary, v.mf_setup)
+        };
+        assert_eq!(verdict(false, Ok(Outcome::Exited(0))), ("pass", "exit 0".to_string(), false));
+        assert_eq!(verdict(false, Ok(Outcome::Exited(3))), ("fail", "exit 3".to_string(), false));
+        let (st, sum, _) = verdict(false, Ok(Outcome::BoxFailed(-1)));
+        assert!(st == "fail" && sum.contains("its box ended without a status") && sum.contains("60s timeout"), "{sum}");
+        let (st, sum, _) = verdict(false, Ok(Outcome::TimedOut));
+        assert_eq!((st, sum.as_str()), ("fail", "timed out after 60s"));
+        // mf's own setup failing is an error that says so.
+        let (st, sum, setup) = verdict(false, Err(ci_spawn::setup_failed("packing the box")));
+        assert_eq!((st, sum.as_str(), setup), ("error", "mf: packing the box", true));
+        assert!(std::fs::read_to_string(&log).unwrap().contains("microforge: packing the box"), "an error is said in the job's log");
+        // A runner job a newer main commit took over is pending, not failed.
+        let (st, _, _) = verdict(false, Err(anyhow::anyhow!("{SUPERSEDED} by run 5")));
+        assert_eq!(st, "pending");
+        // A merge queue run stops at its first failure: the next job that doesn't pass is stopped, not failed.
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(verdict(true, Ok(Outcome::Exited(1))).0, "fail");
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst), "the first failure stops the run");
+        let (st, sum, _) = verdict(true, Ok(Outcome::Exited(1)));
+        assert_eq!((st, sum.as_str()), ("skipped", "stopped: its merge queue run had already failed"));
+        assert_eq!(verdict(true, Ok(Outcome::Exited(0))).0, "pass", "a job that passed is no stopped one");
     }
 
     #[test]
