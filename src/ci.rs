@@ -659,8 +659,18 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                                 _ => Err(anyhow::anyhow!("a spawned box was recorded for a server no longer using sandbox = \"spawn\"")),
                             },
                             (None, Some(_)) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
-                            (None, None) => ci_spawn::with_box_job(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, run, &pj.id, || execute(&ctx, pj, &log, &settings.sandbox, profile, timeout)),
+                            (None, None) => ci_spawn::with_box_job(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, run, &pj.id, || {
+                                // On a spawn sandbox its checkout is made once it is among the line's first jobs, so
+                                // a flood of waiting runs holds nothing on disk (mf-8o9.3).
+                                if let Sandbox::Spawn(r) = &settings.sandbox
+                                    && !ci_spawn::wait_to_prepare(&r.gateway, &|| stop.load(std::sync::atomic::Ordering::SeqCst))
+                                {
+                                    return Err(anyhow::anyhow!("{}", ci_spawn::STOPPED));
+                                }
+                                execute(&ctx, pj, &log, &settings.sandbox, profile, timeout)
+                            }),
                         };
+                        ci_spawn::release_prepare();
                         // An adopted box's working directory was the old server's tempdir; its files
                         // are read now, so it can go as a finished job's does.
                         if let Some(b) = &adopted {
@@ -4541,6 +4551,11 @@ right: 2</failure></testcase>
         // when it is written, so it settles once every run has joined).
         let order = || -> Vec<String> { [4, 0, 1, 2, 3].iter().map(|&i| place(&shas[i]).unwrap_or_default()).collect() };
         until("the places to settle: main, queue, then branches oldest first", || order() == ["1st", "2nd", "3rd", "4th", "5th"]);
+        // Only the first two (the test's PREPARE_AHEAD) have a checkout: the rest wait with nothing on disk.
+        let checkouts = || std::fs::read_dir(f.forge.root.work_dir()).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
+        until("the first two jobs to be prepared", || checkouts() == 2);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(checkouts(), 2, "no third checkout while the first two wait");
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         d.join().unwrap();
         // The runs give up waiting now, so none outlives the test (the sweeps of other tests count

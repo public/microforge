@@ -69,6 +69,10 @@ pub struct Item {
     pub blocked_since: Option<Instant>,
     /// The last refusal's own text.
     pub last: Option<String>,
+    /// Whether that last refusal was for room (a box that doesn't fit now), not the cap or a busy ledger.
+    pub no_room: bool,
+    /// For a prepare ticket: it has been let prepare, so it holds a checkout (until its box starts).
+    pub prepared: bool,
     /// The (repo, run, job) it is the box of, when it is a job's.
     pub label: Option<(String, u64, String)>,
 }
@@ -120,11 +124,11 @@ impl Order {
                 }
                 Answer::Left => self.items.retain(|i| i.id != item.id),
                 Answer::Refused(Refusal::Cap | Refusal::Transient, why) => {
-                    self.note(item.id, &why);
+                    self.note(item.id, &why, false);
                     break;
                 }
                 Answer::Refused(Refusal::NoRoom, why) => {
-                    self.note(item.id, &why);
+                    self.note(item.id, &why, true);
                     if item.rank_class(now) <= 1 && blocker.is_none() {
                         if let Some(i) = self.items.iter_mut().find(|i| i.id == item.id) {
                             i.blocked_since.get_or_insert(now);
@@ -137,9 +141,10 @@ impl Order {
         started
     }
 
-    fn note(&mut self, id: u64, why: &str) {
+    fn note(&mut self, id: u64, why: &str, no_room: bool) {
         if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
             i.last = Some(why.to_string());
+            i.no_room = no_room;
         }
     }
 }
@@ -151,15 +156,48 @@ struct Slot {
     answer: Option<Answer>,
 }
 
+/// How many jobs, at most, may have their checkout made and payload packed while they wait for a
+/// box (mf-8o9.3): the first of the line's jobs, by the same order as the line. The rest wait with
+/// nothing on disk, so a flood of runs doesn't fill it with checkouts that sit and wait.
+pub const PREPARE_AHEAD: usize = if cfg!(test) { 2 } else { 16 };
+/// The most checkouts held at once: the window plus the jobs that are prepared but refused for room
+/// (those give up their window place, so the jobs behind them can be offered a box, but keep their
+/// checkout). At this bound nobody new prepares until a refused job's box starts, its refusal
+/// clears or it gives up; the jobs already prepared go on being offered, so the line never stalls.
+pub const PREPARE_TOTAL: usize = if cfg!(test) { 6 } else { 64 };
+
 #[derive(Default)]
 struct State {
     order: Order,
+    /// Jobs that have asked to prepare, until their job box starts: the first PREPARE_AHEAD may.
+    tickets: Order,
     slots: std::collections::HashMap<u64, Slot>,
     next: u64,
     /// Whether the offering loop's thread runs: it ends when the list is empty.
     running: bool,
     /// Bumped whenever a box ends or a job joins, so the loop walks at once.
     kicks: u64,
+}
+
+impl State {
+    /// Whether ticket `id` may prepare: it already did (it keeps its checkout, whatever ranks ahead
+    /// of it later), or it is among the first unprepared tickets while the prepared ones not refused
+    /// for room are fewer than PREPARE_AHEAD and all the prepared ones fewer than PREPARE_TOTAL. A
+    /// ticket whose job has a seat that wicket last refused for room holds its checkout but not a
+    /// window place, so a job behind it may prepare and be offered (BestEffortFIFO).
+    fn may_prepare(&self, id: u64, now: Instant) -> bool {
+        let sorted = self.tickets.sorted(now);
+        if sorted.iter().any(|t| t.id == id && t.prepared) {
+            return true;
+        }
+        let refused = |t: &Item| t.label.is_some() && self.order.items.iter().any(|s| s.no_room && s.label == t.label);
+        // A prepared ticket keeps its checkout whatever arrives after it, so it counts however the
+        // order changes; only the unprepared ones are ranked for the places left.
+        let held = sorted.iter().filter(|t| t.prepared).count();
+        let active = sorted.iter().filter(|t| t.prepared && !refused(t)).count();
+        let free = PREPARE_AHEAD.saturating_sub(active).min(PREPARE_TOTAL.saturating_sub(held));
+        sorted.iter().filter(|t| !t.prepared).take(free).any(|t| t.id == id)
+    }
 }
 
 /// A line of jobs for one wicket (one gateway): the threads' side and the offering loop's.
@@ -186,7 +224,7 @@ impl Line {
         let mut st = self.st.lock().unwrap();
         st.next += 1;
         let id = st.next;
-        st.order.items.push(Item { id, class, age, since, size, blocked_since, last: None, label });
+        st.order.items.push(Item { id, class, age, since, size, blocked_since, last: None, no_room: false, prepared: false, label });
         st.slots.insert(id, Slot::default());
         st.kicks += 1;
         if !st.running {
@@ -232,6 +270,44 @@ impl Line {
         st.slots.remove(&id);
         self.cv.notify_all();
         blocked
+    }
+
+    /// A job asks to prepare its box (check out, pack): its place among those asking, by class and
+    /// commit age. It holds the place until `release_ticket`.
+    pub fn take_ticket(self: &Arc<Line>, class: u8, age: u64, label: Option<(String, u64, String)>) -> u64 {
+        let mut st = self.st.lock().unwrap();
+        st.next += 1;
+        let id = st.next;
+        st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), blocked_since: None, last: None, no_room: false, prepared: false, label });
+        self.cv.notify_all();
+        id
+    }
+
+    /// Waits up to `poll` until the job's place is among the first PREPARE_AHEAD: true when it is.
+    pub fn wait_prepare(&self, id: u64, poll: Duration) -> bool {
+        let until = Instant::now() + poll;
+        let mut st = self.st.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            if st.may_prepare(id, now) {
+                if let Some(t) = st.tickets.items.iter_mut().find(|t| t.id == id) {
+                    t.prepared = true;
+                }
+                return true;
+            }
+            let left = until.saturating_duration_since(now);
+            if left.is_zero() {
+                return false;
+            }
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+    }
+
+    /// The job's box has started, or it gave up: the next one may prepare.
+    pub fn release_ticket(&self, id: u64) {
+        let mut st = self.st.lock().unwrap();
+        st.tickets.items.retain(|i| i.id != id);
+        self.cv.notify_all();
     }
 
     /// A box ended: room may have freed.
@@ -288,8 +364,11 @@ impl Line {
                 if let Some(mine) = st.order.items.iter_mut().find(|m| m.id == i.id) {
                     mine.blocked_since = i.blocked_since;
                     mine.last = i.last;
+                    mine.no_room = i.no_room;
                 }
             }
+            // A refusal for room frees (or a cleared one takes back) a place in the prepare window.
+            self.cv.notify_all();
         }
     }
 
@@ -341,11 +420,21 @@ pub fn line_for(gateway: &str) -> Arc<Line> {
 pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String>)> {
     let now = Instant::now();
     let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap().values().cloned().collect()).unwrap_or_default();
+    let mine = |i: &Item| i.label.as_ref().is_some_and(|(r, n, _)| r == repo && *n == run);
     lines
         .iter()
         .filter_map(|l| {
             let st = l.st.lock().unwrap();
-            st.order.sorted(now).into_iter().enumerate().find(|(_, i)| i.label.as_ref().is_some_and(|(r, n, _)| r == repo && *n == run)).map(|(k, i)| (k + 1, i.size, i.last))
+            // Its place among every job still waiting for its box, those not yet prepared included
+            // (the tickets); what it needs and why it was refused come from its seat, once it has one.
+            let place = st.tickets.sorted(now).iter().position(mine).map(|k| k + 1);
+            let seat = st.order.sorted(now).into_iter().enumerate().find(|(_, i)| mine(i));
+            match (place, seat) {
+                (Some(p), Some((_, i))) => Some((p, i.size, i.last)),
+                (Some(p), None) => Some((p, "its box".to_string(), None)),
+                (None, Some((k, i))) => Some((k + 1, i.size, i.last)),
+                (None, None) => None,
+            }
         })
         .min_by_key(|(k, ..)| *k)
 }

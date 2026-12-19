@@ -1581,6 +1581,48 @@ fn refusal_kind(s: &str) -> crate::ci_line::Refusal {
     }
 }
 
+/// A job's place among those allowed to prepare their box (mf-8o9.3): until it is among the line's
+/// first PREPARE_AHEAD it makes no checkout and packs no payload, so a flood of waiting runs doesn't
+/// fill the disk. Released when its job box starts, or when it is dropped.
+pub(crate) struct PrepareTicket {
+    line: Arc<crate::ci_line::Line>,
+    id: u64,
+}
+
+impl Drop for PrepareTicket {
+    fn drop(&mut self) {
+        self.line.release_ticket(self.id);
+    }
+}
+
+thread_local! {
+    /// The ticket of the job this thread runs, until its job box starts.
+    static TICKET: std::cell::RefCell<Option<PrepareTicket>> = const { std::cell::RefCell::new(None) };
+}
+
+/// This thread's job asks to prepare its box on `gateway`'s line, and waits until it may: true, or
+/// false when `stopped` says its run was stopped meanwhile. The ticket is its own until its job box
+/// starts (`Seat::started`) or `release_prepare` is called.
+pub(crate) fn wait_to_prepare(gateway: &str, stopped: &dyn Fn() -> bool) -> bool {
+    let line = crate::ci_line::line_for(gateway);
+    let id = line.take_ticket(JOB_CLASS.get(), JOB_AGE.get(), CURRENT_JOB.with(|c| c.borrow().clone()));
+    TICKET.with(|t| *t.borrow_mut() = Some(PrepareTicket { line: line.clone(), id }));
+    loop {
+        if stopped() {
+            release_prepare();
+            return false;
+        }
+        if line.wait_prepare(id, Duration::from_millis(if cfg!(test) { 50 } else { 500 })) {
+            return true;
+        }
+    }
+}
+
+/// Gives this thread's place among those preparing back (idempotent).
+pub(crate) fn release_prepare() {
+    TICKET.with(|t| *t.borrow_mut() = None);
+}
+
 /// A job's seat in the line for its box (mf-8o9.1): it joins when it first asks, waits for its turn,
 /// and leaves with its box (or when it gives up). Dropping it frees the room it may have held in
 /// the walk, and tells the offering loop a box ended.
@@ -1590,6 +1632,8 @@ struct Seat {
     age: u64,
     size: String,
     since: Instant,
+    /// A job's own box (not its fetch box): its start gives the thread's prepare ticket back.
+    job_box: bool,
     /// The job it is the box of: (repo, run, job).
     label: Option<(String, u64, String)>,
     id: Option<u64>,
@@ -1599,7 +1643,7 @@ struct Seat {
 
 impl Seat {
     fn new(gateway: &str, child: &Child) -> Seat {
-        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false }
+        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false }
     }
 
     /// Waits up to `poll` for its turn, joining the line first if it isn't on it.
@@ -1616,6 +1660,9 @@ impl Seat {
             self.line.answer(id, crate::ci_line::Answer::Started);
         }
         self.turn_open = false;
+        if self.job_box {
+            release_prepare();
+        }
     }
 
     /// Wicket refused its box: it keeps its place.

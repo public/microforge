@@ -2,7 +2,7 @@ use super::*;
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 fn item(id: u64, class: u8, age: u64, since: Instant) -> Item {
-    Item { id, class, age, since, size: String::new(), blocked_since: None, last: None, label: None }
+    Item { id, class, age, since, size: String::new(), blocked_since: None, last: None, no_room: false, prepared: false, label: None }
 }
 
 fn no_room() -> Answer {
@@ -351,4 +351,103 @@ fn a_drain_pauses_offering_even_when_room_frees_until_it_is_turned_off() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(line.snapshot().is_empty(), "the started job left the line");
+}
+
+#[test]
+fn only_the_first_jobs_may_prepare_and_the_next_one_when_a_box_starts() {
+    // mf-8o9.3: a flood of waiting runs doesn't fill the disk with checkouts: the first PREPARE_AHEAD
+    // jobs, in the line's order, prepare, and a job's box starting lets the next one.
+    let line = Line::new();
+    assert_eq!(PREPARE_AHEAD, 2, "the tests' window");
+    // A branch job first, then another, then main's: main's goes ahead of the second branch job.
+    let a = line.take_ticket(2, 10, None);
+    let b = line.take_ticket(2, 11, None);
+    let m = line.take_ticket(0, 12, None);
+    let poll = Duration::from_millis(20);
+    assert!(line.wait_prepare(m, poll), "main's job is among the first two");
+    assert!(line.wait_prepare(a, poll), "so is the older branch job");
+    assert!(!line.wait_prepare(b, poll), "the third waits with nothing on disk");
+    line.release_ticket(m);
+    assert!(line.wait_prepare(b, poll), "its turn comes when a box starts");
+    // Woken by the release, not only by its poll.
+    let l = line.clone();
+    let c = line.take_ticket(2, 13, None);
+    let h = std::thread::spawn(move || l.wait_prepare(c, Duration::from_secs(10)));
+    std::thread::sleep(Duration::from_millis(100));
+    line.release_ticket(a);
+    assert!(h.join().unwrap());
+}
+
+#[test]
+fn jobs_refused_for_room_give_up_their_window_place_but_keep_their_checkout_up_to_a_bound() {
+    // mf-8o9.3 review: prepared jobs that wicket keeps refusing for room must not fill the window and
+    // stop a smaller job behind them from preparing and being offered a box.
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let line = Line::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let label = |n: u64| Some(("r".to_string(), n, "j".to_string()));
+    let poll = Duration::from_millis(20);
+    let prepare = |n: u64| {
+        let t = line.take_ticket(2, n, label(n));
+        let until = Instant::now() + Duration::from_secs(5);
+        while !line.wait_prepare(t, poll) {
+            assert!(Instant::now() < until, "job {n} could not prepare");
+        }
+        t
+    };
+    let mut hs = vec![];
+    // A big job prepares, gets a seat and is refused for room by the fake wicket (until `stop`).
+    let mut big = |n: u64| {
+        prepare(n);
+        let (l, stop) = (line.clone(), stop.clone());
+        let id = line.join(2, n, "7g/6".into(), Instant::now(), None, label(n));
+        hs.push(std::thread::spawn(move || {
+            while !stop.load(SeqCst) {
+                if l.wait_turn(id, Duration::from_millis(20)) {
+                    l.answer(id, Answer::Refused(Refusal::NoRoom, "no node has room".into()));
+                }
+            }
+            l.leave(id);
+        }));
+        // Its refusal is seen by the line before the next job asks.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !line.snapshot().iter().any(|s| s["run"] == n && s["refused"].is_string()) {
+            assert!(Instant::now() < until, "big job {n} was never refused");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // More big jobs than the window (2) hold checkouts: each is refused, so the next may prepare.
+    for n in 0..PREPARE_TOTAL as u64 - 1 {
+        big(n);
+    }
+    // A smaller job behind them all gets its ticket, a seat and a box.
+    let t = prepare(100);
+    let id = line.join(2, 100, "1g/1".into(), Instant::now(), None, label(100));
+    assert!(line.wait_turn(id, Duration::from_secs(5)), "the small job is offered a box");
+    line.answer(id, Answer::Started);
+    line.release_ticket(t);
+    // One more refused job reaches the bound: PREPARE_TOTAL checkouts. A further job makes no checkout.
+    big(PREPARE_TOTAL as u64);
+    let extra = line.take_ticket(2, 1000, label(1000));
+    assert!(!line.wait_prepare(extra, Duration::from_millis(200)), "no checkout beyond PREPARE_TOTAL");
+    stop.store(true, SeqCst);
+    for h in hs {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn a_job_that_prepared_keeps_its_place_when_a_better_ranked_job_arrives() {
+    // mf-8o9.3 review: the window bounds checkouts held, so a job already prepared is not pushed out of
+    // it by a later arrival that ranks first; the newcomer waits for a box to start.
+    let line = Line::new();
+    let poll = Duration::from_millis(20);
+    let a = line.take_ticket(2, 10, None);
+    let b = line.take_ticket(2, 11, None);
+    assert!(line.wait_prepare(a, poll) && line.wait_prepare(b, poll));
+    let m = line.take_ticket(0, 12, None);
+    assert!(!line.wait_prepare(m, poll), "main's job waits: two checkouts are held already");
+    assert!(line.wait_prepare(a, poll) && line.wait_prepare(b, poll), "those prepared stay prepared");
+    line.release_ticket(a);
+    assert!(line.wait_prepare(m, poll), "its turn comes when a box starts");
 }
