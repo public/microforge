@@ -216,29 +216,92 @@ fn board_build_key(repo: &Path) -> PathBuf {
     repo.join(".board-build")
 }
 
-/// Tests' per-key gauge of board builds: now in flight, peak in flight, total builds, delay ms.
+/// Tests' per-key gauge of board builds: now in flight, peak in flight, total builds.
 #[cfg(test)]
 #[derive(Clone, Copy, Default)]
 struct BoardBuildTest {
     now: usize,
     peak: usize,
     done: usize,
-    delay_ms: u64,
 }
 
 #[cfg(test)]
 static BOARD_BUILD_TEST: Mutex<Option<std::collections::HashMap<PathBuf, BoardBuildTest>>> = Mutex::new(None);
 
+/// Tests' explicit hold point inside a board build: the build signals that it reached the point
+/// and waits until the test releases it, so ordering assertions need no wall-clock delays.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BoardTestHoldAt {
+    Before,
+    After,
+}
+
+#[cfg(test)]
+struct BoardTestHoldSpec {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+struct BoardTestHold {
+    key: (PathBuf, BoardTestHoldAt),
+    entered: std::sync::mpsc::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+type BoardTestHolds = std::collections::HashMap<(PathBuf, BoardTestHoldAt), Arc<BoardTestHoldSpec>>;
+
+#[cfg(test)]
+static BOARD_TEST_HOLDS: Mutex<Option<BoardTestHolds>> = Mutex::new(None);
+
+#[cfg(test)]
+fn board_test_hold(repo: &Path, at: BoardTestHoldAt) -> BoardTestHold {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let spec = Arc::new(BoardTestHoldSpec { entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx) });
+    let key = (board_build_key(repo), at);
+    BOARD_TEST_HOLDS.lock().unwrap().get_or_insert_with(Default::default).insert(key.clone(), spec);
+    BoardTestHold { key, entered: entered_rx, release: release_tx }
+}
+
+#[cfg(test)]
+impl BoardTestHold {
+    fn wait_entered(&self) {
+        self.entered
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .expect("the board build did not reach the test hold");
+    }
+
+    fn release(self) {}
+}
+
+#[cfg(test)]
+impl Drop for BoardTestHold {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+        if let Some(m) = BOARD_TEST_HOLDS.lock().unwrap().as_mut() {
+            m.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(test)]
+fn board_test_hold_enter(repo: &Path, at: BoardTestHoldAt) {
+    let spec = BOARD_TEST_HOLDS.lock().unwrap().as_ref().and_then(|m| m.get(&(board_build_key(repo), at))).cloned();
+    if let Some(spec) = spec {
+        if let Some(tx) = spec.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = spec.release.lock().unwrap().recv();
+    }
+}
+
 #[cfg(test)]
 fn board_test_snapshot(repo: &Path) -> (usize, usize, usize) {
     let key = board_build_key(repo);
     BOARD_BUILD_TEST.lock().unwrap().as_ref().and_then(|m| m.get(&key)).map_or((0, 0, 0), |b| (b.now, b.peak, b.done))
-}
-
-#[cfg(test)]
-fn board_test_set_delay(repo: &Path, ms: u64) {
-    let key = board_build_key(repo);
-    BOARD_BUILD_TEST.lock().unwrap().get_or_insert_with(Default::default).entry(key).or_default().delay_ms = ms;
 }
 
 #[cfg(test)]
@@ -275,14 +338,11 @@ fn board_build_now<T>(_repo: &Path, build: impl FnOnce() -> T) -> T {
     #[cfg(test)]
     let _gauge = BoardBuildGauge::enter(&board_build_key(_repo));
     #[cfg(test)]
-    {
-        let key = board_build_key(_repo);
-        let delay = BOARD_BUILD_TEST.lock().unwrap().as_ref().and_then(|m| m.get(&key)).map_or(0, |b| b.delay_ms);
-        if delay > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay));
-        }
-    }
-    build()
+    board_test_hold_enter(_repo, BoardTestHoldAt::Before);
+    let out = build();
+    #[cfg(test)]
+    board_test_hold_enter(_repo, BoardTestHoldAt::After);
+    out
 }
 
 /// Runs one repo's board build at most at a time, without sharing the merge view's build slot.

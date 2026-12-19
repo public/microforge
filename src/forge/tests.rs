@@ -47,15 +47,26 @@ use super::*;
     #[test]
     fn concurrent_all_board_reads_share_one_build() {
         // mf-cv9 review: ?all=1 must not let concurrent readers each build the whole board.
+        // Hold the first build after it has put its copy in the cache but before it releases its
+        // slot; a second read while the build is still in flight answers from that one copy and
+        // starts no build of its own. No wall-clock wait: the hold orders the reads.
         let f = crate::testfx::fx();
         for i in 0..10 {
             f.commit(&format!("agent/b{i}"), Some("main"), &format!("b{i}"));
         }
         let path = f.forge.root.repo_path("r").unwrap();
         let before = board_test_snapshot(&path).2;
+        let hold = board_test_hold(&path, BoardTestHoldAt::After);
         let rows: Vec<usize> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..2).map(|_| sc.spawn(|| f.forge.queue_fresh(Some("r")).unwrap().as_array().unwrap().len())).collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
+            let forge = &f.forge;
+            let first = sc.spawn(move || forge.queue_fresh(Some("r")).unwrap().as_array().unwrap().len());
+            hold.wait_entered();
+            assert!(board_is_building(&path), "the first build still holds its slot while the second read runs");
+            let second = sc.spawn(move || forge.queue_fresh(Some("r")).unwrap().as_array().unwrap().len());
+            let second = second.join().unwrap();
+            hold.release();
+            let first = first.join().unwrap();
+            vec![first, second]
         });
         assert!(rows.iter().all(|&n| n == rows[0] && n >= 10), "both reads got the whole board: {rows:?}");
         let (_, peak, done) = board_test_snapshot(&path);
@@ -65,37 +76,37 @@ use super::*;
 
     #[test]
     fn a_dirty_board_read_returns_the_last_copy_and_never_waits_for_a_build() {
-        // mf-cv9 review: the branches page (a ?all=1 read) serves the last copy at once and
-        // says how old it is; a dirty board is rebuilt behind the read, one build at a time.
+        // mf-cv9 review: the branches page (a ?all=1 read) serves the last copy and says how old
+        // it is; a dirty board is rebuilt behind the read, one build at a time. Holds order the
+        // dirty reads while the background build is in flight instead of bounding wall-clock time.
         let f = crate::testfx::fx();
         f.commit("agent/a", Some("main"), "a");
         let path = f.forge.root.repo_path("r").unwrap();
         let cold = f.forge.queue_fresh(Some("r")).unwrap();
         assert_eq!(cold.as_array().unwrap().len(), 1);
         assert!(cold.as_array().unwrap().iter().all(|r| r["queue_age_s"].as_u64().is_some()), "the copy carries its age: {cold}");
+        let cold_built = board_cached(&path).unwrap().built;
         mark_queue_dirty(&f.forge.root.dir, "r");
-        board_test_set_delay(&path, 400);
         let before = board_test_snapshot(&path);
-        let t = std::time::Instant::now();
+        let hold_before = board_test_hold(&path, BoardTestHoldAt::Before);
+        let hold_after = board_test_hold(&path, BoardTestHoldAt::After);
         let first = f.forge.queue_fresh(Some("r")).unwrap();
-        let elapsed = t.elapsed();
-        assert!(elapsed < std::time::Duration::from_millis(150), "a dirty read waited {elapsed:?} for a build");
         assert_eq!(first.as_array().unwrap().len(), 1, "the last copy was served: {first}");
         assert!(first.as_array().unwrap().iter().all(|r| r["queue_age_s"].as_u64().is_some()), "old copy has its age: {first}");
-        // A second reader while that background build runs is served too, and starts none.
-        let t = std::time::Instant::now();
+        hold_before.wait_entered();
+        assert!(board_is_building(&path), "the dirty read started one background build");
+        assert_eq!(board_test_snapshot(&path), (1, 1, before.2 + 1), "one background build, never overlapping");
+        // A second reader while that background build is held is served too, and starts none.
         let second = f.forge.queue_fresh(Some("r")).unwrap();
-        assert!(t.elapsed() < std::time::Duration::from_millis(150), "a reader waited behind the background build");
         assert_eq!(second.as_array().unwrap().len(), 1);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while board_test_snapshot(&path).2 == before.2 || board_test_snapshot(&path).0 != 0 {
-            assert!(std::time::Instant::now() < deadline, "the background build did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let (_, peak, done) = board_test_snapshot(&path);
-        assert_eq!((peak, done - before.2), (1, 1), "one background build, never overlapping");
+        assert!(second.as_array().unwrap().iter().all(|r| r["queue_age_s"].as_u64().is_some()), "second reader got the old copy with its age: {second}");
+        assert_eq!(board_test_snapshot(&path), (1, 1, before.2 + 1), "the second reader started no build");
+        hold_before.release();
+        hold_after.wait_entered();
+        assert!(board_cached(&path).unwrap().built > cold_built, "the background build refreshed the copy");
+        hold_after.release();
         // The refreshed copy is served next without another build.
-        board_test_set_delay(&path, 400);
+        let done = board_test_snapshot(&path).2;
         let after = f.forge.queue_fresh(Some("r")).unwrap();
         assert_eq!(after.as_array().unwrap().len(), 1);
         assert_eq!(board_test_snapshot(&path).2, done, "the fresh copy was served, not rebuilt");
@@ -103,9 +114,10 @@ use super::*;
 
     #[test]
     fn churning_board_reads_return_fast_and_never_overlap_builds() {
-        // mf-cv9 review: N=16 concurrent readers while writes re-mark dirty every 100 ms; the
-        // board builds in the background, at most one at a time, and every read returns the
-        // cached copy instead of waiting for or starting another build.
+        // mf-cv9 review: N=16 concurrent readers while writes re-mark dirty; the board builds in
+        // the background, at most one at a time, and every read returns the cached copy instead
+        // of waiting for or starting another build. A test hold keeps a build in flight while
+        // the readers and dirty marks run, so no wall-clock bound is needed.
         let f = crate::testfx::fx();
         for i in 0..10 {
             f.commit(&format!("agent/c{i}"), Some("main"), &format!("c{i}"));
@@ -114,92 +126,68 @@ use super::*;
         let warm = f.forge.queue_fresh(Some("r")).unwrap();
         assert_eq!(warm.as_array().unwrap().len(), 10);
         board_test_reset(&path);
-        board_test_set_delay(&path, 80);
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let marker = {
-            let stop = stop.clone();
-            let root = f.forge.root.dir.clone();
-            std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    mark_queue_dirty(&root, "r");
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+        let mut built = 0;
+        for _ in 0..3 {
+            mark_queue_dirty(&f.forge.root.dir, "r");
+            let hold_before = board_test_hold(&path, BoardTestHoldAt::Before);
+            let hold_after = board_test_hold(&path, BoardTestHoldAt::After);
+            let first = f.forge.queue_fresh(Some("r")).unwrap();
+            assert!(first.as_array().unwrap().len() >= 10, "the first reader got the cached board: {first}");
+            hold_before.wait_entered();
+            assert!(board_is_building(&path), "a dirty read started one background build");
+            assert_eq!(board_test_snapshot(&path), (1, 1, built + 1), "one background build in flight");
+            let forge = &f.forge;
+            let root = &f.forge.root.dir;
+            std::thread::scope(|sc| {
+                for _ in 0..16 {
+                    sc.spawn(move || {
+                        for _ in 0..4 {
+                            mark_queue_dirty(root, "r");
+                            let rows = forge.queue_fresh(Some("r")).unwrap();
+                            assert!(rows.as_array().unwrap().len() >= 10, "a reader got fewer rows: {rows}");
+                            assert!(rows.as_array().unwrap().iter().all(|r| r["queue_age_s"].as_u64().is_some()), "no age: {rows}");
+                        }
+                    });
                 }
-            })
-        };
-        let worst = std::sync::Arc::new(Mutex::new(std::time::Duration::ZERO));
-        std::thread::scope(|sc| {
-            let mut hs = vec![];
-            for _ in 0..16 {
-                let stop = stop.clone();
-                let worst = worst.clone();
-                let forge = &f.forge;
-                hs.push(sc.spawn(move || {
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let t = std::time::Instant::now();
-                        let rows = forge.queue_fresh(Some("r")).unwrap();
-                        let elapsed = t.elapsed();
-                        assert!(rows.as_array().unwrap().len() >= 10, "a reader got fewer rows: {rows}");
-                        assert!(rows.as_array().unwrap().iter().all(|r| r["queue_age_s"].as_u64().is_some()), "no age: {rows}");
-                        let mut w = worst.lock().unwrap();
-                        *w = (*w).max(elapsed);
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                }));
+            });
+            assert!(board_is_building(&path), "the held build is still running after the readers");
+            assert_eq!(board_test_snapshot(&path), (1, 1, built + 1), "the readers started no build of their own");
+            hold_before.release();
+            hold_after.wait_entered();
+            hold_after.release();
+            while board_is_building(&path) {
+                std::thread::yield_now();
             }
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            for h in hs {
-                h.join().unwrap();
-            }
-        });
-        marker.join().unwrap();
-        let elapsed = *worst.lock().unwrap();
-        assert!(elapsed < std::time::Duration::from_millis(300), "a board read waited {elapsed:?} under churn");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let (now, peak, done) = board_test_snapshot(&path);
-            assert!(peak <= 1, "board builds overlapped: peak {peak}");
-            assert!(done >= 1, "the dirty marker never rebuilt the board");
-            if now == 0 {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "background builds did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            built += 1;
+            let (_, peak, done) = board_test_snapshot(&path);
+            assert_eq!((peak, done), (1, built), "board builds never overlapped");
         }
     }
 
     #[test]
     fn the_merge_queue_view_refreshes_while_the_board_build_runs() {
-        // mf-cv9 review: the board has its own warmer loop; a delayed board build never holds
-        // back the merge queue view's refresh (the queue page Alex watches).
+        // mf-cv9 review: the board has its own warmer loop; a board build held in flight never
+        // holds back the merge queue view's refresh (the queue page Alex watches). The hold
+        // orders the refresh during the build instead of bounding wall-clock time.
         let f = crate::testfx::fx();
         f.commit("agent/c", Some("main"), "c");
         let path = f.forge.root.repo_path("r").unwrap();
         assert!(f.forge.warm_queue("r").unwrap(), "initial merge queue copy");
         assert!(f.forge.warm_board("r").unwrap(), "initial board copy");
         mark_queue_dirty(&f.forge.root.dir, "r");
-        board_test_set_delay(&path, 500);
+        let hold = board_test_hold(&path, BoardTestHoldAt::Before);
         std::thread::scope(|sc| {
             let forge = &f.forge;
-            let board_thread = sc.spawn(move || {
-                let t = std::time::Instant::now();
-                warm_boards(forge);
-                t.elapsed()
-            });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !board_is_building(&path) {
-                assert!(std::time::Instant::now() < deadline, "the board build never started");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            let board_thread = sc.spawn(move || warm_boards(forge));
+            hold.wait_entered();
+            assert!(board_is_building(&path), "the board build is held in flight");
             let before = queue_cached(&path).unwrap().built;
-            let t = std::time::Instant::now();
             warm_merge_views(&f.forge);
-            let elapsed = t.elapsed();
-            assert!(elapsed < std::time::Duration::from_millis(300), "the merge queue view waited {elapsed:?} behind the board build");
             assert!(queue_cached(&path).unwrap().built > before, "the merge queue view refreshed during the board build");
-            assert!(board_is_building(&path), "the delayed board build should still be running");
-            let board_elapsed = board_thread.join().unwrap();
-            assert!(board_elapsed >= std::time::Duration::from_millis(500), "the board build's delay elapsed: {board_elapsed:?}");
+            assert!(board_is_building(&path), "the board build is still held while the merge queue view refreshed");
+            hold.release();
+            board_thread.join().unwrap();
+            assert!(!board_is_building(&path), "the board build finished after the hold was released");
         });
     }
 
@@ -706,8 +694,9 @@ use super::*;
     #[test]
     fn concurrent_needs_review_reads_share_one_background_board_build_and_return_the_last_copy() {
         // mf-cv9 review: the reviewer's sweep uses the cached board, not an unguarded build per
-        // request. Two concurrent sweeps while the dirty board rebuild is slow return the last
-        // copy at once and start one background build, not one per request.
+        // request. Two concurrent sweeps while the dirty board rebuild is held return the last
+        // copy and start one background build, not one per request; the hold orders the reads
+        // with the build instead of timing them.
         let f = crate::testfx::fx();
         let sha = f.commit("agent/mf-1-green", Some("main"), "green");
         f.note_on(&sha, "refs/heads/agent/mf-1-green", "pass", 1, "2026-12-09T10:00:00Z");
@@ -715,41 +704,40 @@ use super::*;
         assert_eq!(warm.as_array().unwrap().len(), 1, "the first copy lists the green head: {warm}");
         let path = f.forge.root.repo_path("r").unwrap();
         board_test_reset(&path);
-        board_test_set_delay(&path, 500);
         mark_queue_dirty(&f.forge.root.dir, "r");
+        let hold_before = board_test_hold(&path, BoardTestHoldAt::Before);
+        let hold_after = board_test_hold(&path, BoardTestHoldAt::After);
         let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let (v1, v2, worst) = std::thread::scope(|sc| {
+        let (v1, v2) = std::thread::scope(|sc| {
             let forge = &f.forge;
             let mut hs = vec![];
             for _ in 0..2 {
                 let gate = gate.clone();
                 hs.push(sc.spawn(move || {
                     gate.wait();
-                    let t = std::time::Instant::now();
-                    let v = forge.queue_needs_review(Some("r")).unwrap();
-                    (v, t.elapsed())
+                    forge.queue_needs_review(Some("r")).unwrap()
                 }));
             }
-            let (v1, e1) = hs.remove(0).join().unwrap();
-            let (v2, e2) = hs.remove(0).join().unwrap();
-            (v1, v2, e1.max(e2))
+            let v1 = hs.remove(0).join().unwrap();
+            let v2 = hs.remove(0).join().unwrap();
+            (v1, v2)
         });
-        assert!(worst < std::time::Duration::from_millis(300), "a sweep waited {worst:?} for the delayed board");
+        hold_before.wait_entered();
+        assert!(board_is_building(&path), "the sweeps started one background build");
+        assert_eq!(board_test_snapshot(&path), (1, 1, 1), "one background build, not one per sweep");
         for v in [&v1, &v2] {
             let row = &v.as_array().unwrap()[0];
             assert_eq!(row["ref"], "refs/heads/agent/mf-1-green", "{v}");
             assert!(row["queue_age_s"].as_u64().is_some(), "the returned copy says its age: {row}");
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let (now, peak, done) = board_test_snapshot(&path);
-            assert!(peak <= 1, "board builds overlapped: peak {peak}");
-            if done >= 1 && now == 0 {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "the dirty board was never rebuilt or did not finish: done {done}, in flight {now}");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        hold_before.release();
+        hold_after.wait_entered();
+        hold_after.release();
+        while board_is_building(&path) {
+            std::thread::yield_now();
         }
+        let (_, peak, done) = board_test_snapshot(&path);
+        assert_eq!((peak, done), (1, 1), "the dirty board rebuilt once, never overlapping");
     }
 
 

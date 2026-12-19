@@ -186,7 +186,8 @@ is still process-local, and why it's safe while there is one process:
 | `lfs.rs` `CACHE_BYTES` | each LFS cache directory's size, measured once and kept up to date by puts, so a put doesn't walk the cache (2026-12-12: walks under the lock held requests up to 140 s) | one server puts into its cache under the cache's file lock | another process's puts go uncounted until the next walk: at worst the cache runs over its cap until then |
 | `forge.rs` `QUEUE_BUILDING` | each repo's merge queue view and whole-board build in progress (separate keys), so one runs at a time and a dirty-read burst claims one slot before spawning a thread (mf-jvr, mf-cv9) | one server builds, as it serves the reads and runs two warmer threads (merge queue and board apart) | each process has its own: at worst two processes build at once |
 | `forge.rs` `QUEUE_BUILDS` | (tests only) how many queue builds each repo has had | tests | tests |
-| `forge.rs` `BOARD_BUILD_TEST` | (tests only) per-repo board builds in flight/peak/count and a test delay | tests | tests |
+| `forge.rs` `BOARD_BUILD_TEST` | (tests only) per-repo board builds in flight/peak/count | tests | tests |
+| `forge.rs` `BOARD_TEST_HOLDS` | (tests only) per-repo board build hold points: the build signals it reached the hold and waits until the test releases it, so ordering assertions need no wall-clock delays | tests | tests |
 | `issues.rs` `LINKS` | each repo's bd serve URL once linked, or when to try linking again (mf-tj0.7) | none: each process links on its own (one link per box) | none needed |
 | `lfs.rs` `UPLOADS` | each upload's step times for the rolling summary (mf-1l2.10), by data root | one mf serve serves one root, and a summary only measures; `mf lfs status` reads the last announced one from mf.db | each process measures its own |
 | `logstream.rs` `OPEN` | how many log streams this process has open (mf-huo), to cap them | per process by design: each caps its own | none needed |
