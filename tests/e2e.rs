@@ -7570,9 +7570,9 @@ fn a_wicket_caller_header_is_recorded_on_a_review_request_when_valid_and_ignored
     let (issuer, agent) = (key(), key());
     let now = chrono::Utc::now().timestamp();
     let sub = "spiffe://t/t/default/z/wicket-dev/a/dev1";
-    let wid = jws(&issuer, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-identity", "kid": "k1" }), serde_json::json!({ "sub": sub, "run": "run_7", "iat": now - 5, "exp": now + 300, "cnf": { "jwk": { "kty": "OKP", "crv": "Ed25519", "x": b64(agent.public_key().as_ref()) } } }));
+    let wid = jws(&issuer, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-id+jwt", "kid": "k1" }), serde_json::json!({ "sub": sub, "run": "run_7", "iat": now - 5, "exp": now + 300, "cnf": { "jwk": { "kty": "OKP", "crv": "Ed25519", "x": b64(agent.public_key().as_ref()) } } }));
     let header = |k: &Ed25519KeyPair, path: &str, session: &str| {
-        jws(k, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-message", "wid": wid }), serde_json::json!({ "aud": "forge.test:1", "method": "POST", "path": path, "session": session, "iat": now, "jti": "j" }))
+        jws(k, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-caller+jwt", "wid": wid }), serde_json::json!({ "aud": "forge.test:1", "method": "POST", "path": path, "session": session, "iat": now, "jti": "j" }))
     };
 
     let tmp = tempfile::tempdir().unwrap();

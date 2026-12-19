@@ -23,6 +23,21 @@ tls_key = "/volumes/mf/tls/key.pem"
 # io_timeout_s = 300     # the longest a body may stall, either way
 # max_conns = 512        # connections at once per listener; more are closed at once
 
+# Who is calling (mf-dlf.7): wicket's egress and http links add a signed Wicket-Caller header to an
+# agent's requests when its zone's inject rule for mf says `caller: true`. mf records the verified
+# agent (and its session) per branch at push and review request, and sends that branch's CI, review
+# and queue notices to it, so developers sharing one mf token each hear about their own branches.
+# Attribution only: the token still decides what a request may do. The key is wicket's public
+# identity issuer key (`wicket identity issuer`); aud is every host:port mf is reached under.
+[auth.caller]
+aud = ["home1.local:20000", "forge.mf:8470", "forge.mf.wicket.internal:8470"]
+
+[[auth.caller.jwks]]
+kty = "OKP"
+crv = "Ed25519"
+kid = "6bf3d69af5412cf4"
+x = "P5jlinKpTqDp3Nnwci-NRhHBsdmJixgCYtNtdrQPnGM"
+
 [ci]
 sandbox = "spawn"
 jobs = 8

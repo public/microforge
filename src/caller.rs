@@ -8,11 +8,11 @@
 //! the request goes on as it always did. Nothing here may refuse a request.
 //!
 //! Wicket's spec (wk-onc50.18, dev2 2026-12-18): the value is an *envelope*, header
-//! `{alg: EdDSA, typ: wicket-message, wid: <the run's identity JWS>}`, signed with the agent
+//! `{alg: EdDSA, typ: wicket-caller+jwt, wid: <the run's identity JWS>}`, signed with the agent
 //! instance's key (the identity's `cnf` key, which never leaves wicket's process), payload
 //! `{aud, method, path, session?, iat, jti}`. mf checks, in order:
 //!
-//! 1. `wid` verifies against a configured issuer key (EdDSA, `typ: wicket-identity`, `iat` not
+//! 1. `wid` verifies against a configured issuer key (EdDSA, `typ: wicket-id+jwt`, `iat` not
 //!    past now + 60 s, `exp` not past), which gives the identity's claims;
 //! 2. the envelope's signature verifies with `claims.cnf.jwk.x`;
 //! 3. `aud` is one of the names mf is served under, `method` and `path` (without the query) are
@@ -95,16 +95,19 @@ pub fn verify(cfg: &Config, header: &str, method: &str, path: &str, now: i64) ->
     let parts: Vec<&str> = header.trim().split('.').collect();
     let [eh, ep, es] = parts[..] else { return Err("not a compact JWS".into()) };
     let (Some(env_h), Some(payload)) = (json(eh), json(ep)) else { return Err("the envelope's header or payload is not JSON".into()) };
-    if env_h["alg"] != "EdDSA" || env_h["typ"] != "wicket-message" {
-        return Err(format!("the envelope is {} / {}, not EdDSA / wicket-message", env_h["alg"], env_h["typ"]));
+    // wicket's CALLER_TYP (wicket_identity::sign_caller). Not a message's (`wicket-msg+jwt`): an agent's
+    // signed message must never pass as a caller header, or anyone it wrote to could replay it here.
+    if env_h["alg"] != "EdDSA" || env_h["typ"] != "wicket-caller+jwt" {
+        return Err(format!("the envelope is {} / {}, not EdDSA / wicket-caller+jwt", env_h["alg"], env_h["typ"]));
     }
     // 1. The identity, signed by the issuer.
     let wid = env_h["wid"].as_str().ok_or("the envelope names no identity (wid)")?;
     let ip: Vec<&str> = wid.split('.').collect();
     let [ih, ic, is] = ip[..] else { return Err("the identity is not a compact JWS".into()) };
     let (Some(id_h), Some(claims)) = (json(ih), json(ic)) else { return Err("the identity's header or claims are not JSON".into()) };
-    if id_h["alg"] != "EdDSA" || id_h["typ"] != "wicket-identity" {
-        return Err(format!("the identity is {} / {}, not EdDSA / wicket-identity", id_h["alg"], id_h["typ"]));
+    // wicket_identity::IDENTITY_TYP.
+    if id_h["alg"] != "EdDSA" || id_h["typ"] != "wicket-id+jwt" {
+        return Err(format!("the identity is {} / {}, not EdDSA / wicket-id+jwt", id_h["alg"], id_h["typ"]));
     }
     let sig = B64.decode(is).map_err(|_| "the identity's signature is not base64url")?;
     let signed = format!("{ih}.{ic}");

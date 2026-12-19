@@ -32,7 +32,7 @@ impl Wicket {
 
     fn identity(&self, iat: i64, exp: i64) -> String {
         let claims = serde_json::json!({ "sub": "spiffe://t/t/default/z/wicket-dev/a/dev1", "run": "run_1", "iat": iat, "exp": exp, "cnf": { "jwk": { "kty": "OKP", "crv": "Ed25519", "x": b64(self.agent.public_key().as_ref()) } } });
-        jws(&self.issuer, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-identity", "kid": "k1" }), claims)
+        jws(&self.issuer, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-id+jwt", "kid": "k1" }), claims)
     }
 
     /// A header for `POST path`, as wicket's egress signs it.
@@ -41,7 +41,7 @@ impl Wicket {
         if let Some(s) = session {
             p["session"] = s.into();
         }
-        jws(&self.agent, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-message", "wid": self.identity(NOW - 10, NOW + 300) }), p)
+        jws(&self.agent, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-caller+jwt", "wid": self.identity(NOW - 10, NOW + 300) }), p)
     }
 }
 
@@ -72,8 +72,16 @@ fn a_forged_unsigned_or_misdirected_header_is_ignored() {
     bad(&forged.header("POST", PATH, None, NOW), "not signed by a configured issuer key");
     // The envelope signed by a key the identity doesn't name.
     let p = serde_json::json!({ "aud": "home1.local:20000", "method": "POST", "path": PATH, "iat": NOW, "jti": "j" });
-    let stolen = jws(&key(), serde_json::json!({ "alg": "EdDSA", "typ": "wicket-message", "wid": w.identity(NOW - 10, NOW + 300) }), p);
+    let stolen = jws(&key(), serde_json::json!({ "alg": "EdDSA", "typ": "wicket-caller+jwt", "wid": w.identity(NOW - 10, NOW + 300) }), p);
     bad(&stolen, "not signed by the identity's key");
+    // wicket's own types (wicket_identity::CALLER_TYP, IDENTITY_TYP, mf-dlf.7 2026-12-19: mf had
+    // asked for `wicket-message` / `wicket-identity`, so it ignored every real header). An agent's
+    // signed message (`wicket-msg+jwt`) never passes as a caller header.
+    let p = serde_json::json!({ "aud": "home1.local:20000", "method": "POST", "path": PATH, "iat": NOW, "jti": "j" });
+    for typ in ["wicket-msg+jwt", "wicket-message"] {
+        let msg = jws(&w.agent, serde_json::json!({ "alg": "EdDSA", "typ": typ, "wid": w.identity(NOW - 10, NOW + 300) }), p.clone());
+        bad(&msg, "not EdDSA / wicket-caller+jwt");
+    }
     // Another request's header, replayed.
     let e = verify(&w.cfg, &good, "POST", "/api/repos/r/approve", NOW).unwrap_err();
     assert!(e.contains("signed for"), "{e}");
@@ -87,7 +95,7 @@ fn a_forged_unsigned_or_misdirected_header_is_ignored() {
     assert!(verify(&w.cfg, &w.header("POST", PATH, None, NOW + 61), "POST", PATH, NOW).unwrap_err().contains("window"));
     assert!(verify(&w.cfg, &w.header("POST", PATH, None, NOW - 60), "POST", PATH, NOW).is_ok(), "the window is 60 s");
     // An identity that has expired.
-    let expired = jws(&w.agent, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-message", "wid": w.identity(NOW - 600, NOW - 1) }), serde_json::json!({ "aud": "home1.local:20000", "method": "POST", "path": PATH, "iat": NOW }));
+    let expired = jws(&w.agent, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-caller+jwt", "wid": w.identity(NOW - 600, NOW - 1) }), serde_json::json!({ "aud": "home1.local:20000", "method": "POST", "path": PATH, "iat": NOW }));
     bad(&expired, "expired");
     // A session wicket would never name.
     for s in ["", "Upper", "has space", &"a".repeat(33)] {
@@ -128,4 +136,15 @@ fn a_line_is_logged_once_per_key_and_the_config_is_read_again_only_when_the_file
     std::fs::write(&f.forge.root.config, toml("b:2")).unwrap();
     assert_ne!(std::fs::metadata(&f.forge.root.config).unwrap().modified().unwrap(), at);
     assert_eq!(config_of(&f.forge.root).unwrap().unwrap().aud, ["b:2"]);
+}
+
+#[test]
+fn the_deployed_mf_toml_configures_callers() {
+    // mf-dlf.7: with no [auth.caller] every header is ignored and all of a shared token's notices go to
+    // one identity; a section that doesn't parse would do the same silently.
+    let doc: toml::Table = toml::from_str(include_str!("../../deploy/wicket/program/mf.toml")).unwrap();
+    let c: Config = doc["auth"]["caller"].clone().try_into().unwrap();
+    assert!(c.aud.iter().any(|a| a == "home1.local:20000"), "{:?}", c.aud);
+    assert_eq!(c.jwks.len(), 1);
+    assert_eq!(c.jwks[0].kid.as_deref(), Some("6bf3d69af5412cf4"));
 }
