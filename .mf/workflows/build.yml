@@ -14,7 +14,7 @@ jobs:
       - name: release build
         run: |
           cargo build --offline --locked --release
-          mkdir -p dist && cp target/release/mf dist/mf
+          mkdir -p dist && cp "${CARGO_TARGET_DIR:-target}/release/mf" dist/mf
           (cd dist && sha256sum mf > mf.sha256)
           ldd dist/mf
     publish:
