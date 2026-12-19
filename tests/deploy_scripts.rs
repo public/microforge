@@ -41,6 +41,28 @@ fn the_deploy_room_preflight_handles_no_room_and_room() {
 }
 
 #[test]
+fn beads_start_makes_no_git_or_dolt_push() {
+    // mf-8i1.2: beads-start no longer clones, pulls or pushes mf's git refs; the background loop
+    // only reclaims stale claims. Runs it with fake dolt/git/curl and a fast sleep so the loop
+    // runs, and checks a missing database still fails loudly without touching git or dolt.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("deploy/wicket/beads/test-no-push.sh");
+    let out = Command::new("sh").arg(&script).output().expect("run beads-start no-push test");
+    assert!(
+        out.status.success(),
+        "{} failed ({})\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        script.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("beads-start invoked no git"), "{stdout}");
+    assert!(stdout.contains("beads-start made no dolt clone/pull/push/commit"), "{stdout}");
+    assert!(stdout.contains("missing database made no git or dolt push/pull/clone"), "{stdout}");
+}
+
+#[test]
 fn the_beads_dump_and_restore_round_trip_works() {
     // mf-8i1.1: a live Dolt database goes through dolt dump, gzip, and restore-beads.sh into a
     // fresh Dolt server (and bd serve where bd is installed), checking the issue count and one

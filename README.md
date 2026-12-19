@@ -124,9 +124,10 @@ when another clone pushed first). That is the model Beads documents for several 
 few agents.
 
 microforge's own issues are on a shared Beads server instead (mf-7b2.6): a wicket box
-(deploy/wicket/beads/), so a claim is one transaction and two agents can't both take an issue. The
-server pulls from and pushes to `refs/dolt/data` every 10 minutes, which stays its backup. Clients
-reach it over HTTP through `bd serve` (mf-z75): `.beads/metadata.json` says `"backend": "http"`,
+(deploy/wicket/beads/), so a claim is one transaction and two agents can't both take an issue. It
+no longer pulls from or pushes to `refs/dolt/data` (mf-8i1.2): its databases live on its kept
+volume, and nightly logical dumps go into mf's signed backups (mf-8i1.1). Clients reach it over
+HTTP through `bd serve` (mf-z75): `.beads/metadata.json` says `"backend": "http"`,
 and each clone names its server once with `bd connect` (it writes `.beads/http_target.json`, which
 git ignores; bd in a worktree uses its main checkout's). On home1, through the HTTPS front, with a
 token as `password` under `[home1.local:20003]` in bd's credentials file (0600):

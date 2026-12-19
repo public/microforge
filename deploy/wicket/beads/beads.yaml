@@ -26,9 +26,10 @@ placement:
       required: true
 zone:
   name: beads
-  # mf, to clone each database the first time, pull what reached mf and push back as a backup
-  # (git over HTTPS, with the beads-sync token injected; it is limited to these repos), and to
-  # upload each database's nightly logical dump (PUT /api/repos/<repo>/beads-dump, mf-8i1.1).
+  # mf, to upload each database's nightly logical dump (PUT /api/repos/<repo>/beads-dump,
+  # mf-8i1.1). The token injected below is now only for those PUTs. The /git/... paths are left
+  # from the refs/dolt clone/pull/push sync that beads-start stopped doing in mf-8i1.2; they are
+  # unused and can be dropped when the zone's reach is next changed and its names re-approved.
   reach:
     - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**", "/git/ma.git/**", "/git/footprint.git/**", "/git/ducat.git/**", "/git/pen.git/**"], allow_dangerous: true }
     # Only the dump endpoint, PUT only; never /git/** (mf-8i1.1 review).

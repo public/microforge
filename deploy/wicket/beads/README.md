@@ -1,14 +1,14 @@
 # The shared Beads server, in wicket (mf-7b2.6)
 
 One `dolt sql-server` that every agent's `bd` talks to, so a claim is one transaction: two agents
-can't both take an issue (with each clone's own embedded Dolt, synced through refs/dolt, they
+can't both take an issue (before the shared server, each clone had its own embedded Dolt, so they
 could, between a pull and a push). It runs as a wicket program on home1, its data on a kept volume.
 
 Once:
 
 1. `deploy/wicket/beads/build.sh` (puts dolt, from ~/.local/bin, in program/; pin the digest it
    prints in beads.yaml).
-2. As root: the clients' password and the sync token (both made by the agent user, 0600):
+2. As root: the clients' password and the dump-upload token (both made by the agent user, 0600):
 
        sudo sh -c 'wicket secret set --hosts home1.local beads-dolt-password < ~agent/.config/beads/password'
        sudo sh -c 'wicket secret set --hosts home1.local mf-beads-sync < ~agent/.config/microforge/beads-sync-token'
@@ -19,10 +19,12 @@ Once:
 4. Approve its public name once: `wicket names list`, then `wicket names approve <n-…>`.
 
 It serves one database per `--db <repo>` in beads.yaml's command (microforge, wicket, ma,
-footprint, ducat and pen), each
-named after its repo. A database's first run clones it from mf (refs/dolt in <repo>.git); at each
-start and every 10 minutes it pulls what clones pushed there and pushes back, so mf's backups hold
-it. The sync token must reach every repo listed, and so must the zone.
+footprint, ducat and pen), each named after its repo. Each database must already be on the kept
+volume (`/volumes/beads/<repo>`): restored from a backup dump with `deploy/restore-beads.sh` or
+moved from a clone's Dolt directory. Since mf-8i1.2 `beads-start` no longer clones, pulls or
+pushes mf's git refs (there is no `refs/dolt` sync); the nightly logical dumps below are its
+backup. The `mf-beads-sync` token now only authenticates those dump uploads; it must reach every
+repo listed, and so must the zone.
 
 bd's HTTP API (`bd serve`, wk-6ynry.11) runs beside the server for each `--serve <db>=<port>`
 (wicket on 8090, microforge on 8091), under the internal name `bd-<db>`: a box in a zone that
@@ -44,24 +46,20 @@ the box's program/bd, and agents' boxes (prepare.sh copies home1's). bd 1.3.x is
 them. A bd 1.4 workspace confirms the server once with `BEADS_DOLT_SERVER_HOST=home1.local` in its
 environment (pinned in ~/.config/beads/trusted-endpoints.json).
 
-To add a repo whose Beads starts here (footprint, mf-pko): once the repo has a branch (dolt won't
-push to a repo with none), `bd init --prefix <p>` in a clone of it and `bd dolt push` its database
-to `refs/dolt` (with an unscoped token: a token limited to agent/* can't push refs/dolt); the first
-run clones that. For the HTTPS front to serve it, it also needs `--serve <repo>=<port>` and
-`--project-id <repo>=<id>` (2026-12-12: pen had only `--db` and the front said 404). home1's global git helper for mf holds a token for
-microforge and wicket only, and dolt runs git outside the clone's config, so give that push the
-repo's own token through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` (an empty
-`credential.<url>.helper` first, then `!mf git-credential --token-file <its token>`). Each `--serve`
-also asks for an internal name `bd-<db>`, but a workload holds at most 3, so the fourth and later
-have none (footprint is served through the HTTPS front only).
+To add a repo whose Beads starts here (footprint, mf-pko): put its database on the kept volume
+(for a new repo, `bd init --prefix <p>` in a clone and copy the Dolt directory to
+`/volumes/beads/<repo>`; or restore it from a dump with `deploy/restore-beads.sh`). For the HTTPS
+front to serve it, it also needs `--serve <repo>=<port>` and `--project-id <repo>=<id>`
+(2026-12-12: pen had only `--db` and the front said 404). Each `--serve` also asks for an internal
+name `bd-<db>`, but a workload holds at most 3, so the fourth and later have none (footprint is
+served through the HTTPS front only).
 
-To add a repo: add `--db <repo>` and its `/git/<repo>.git/**` path to the zone's reach, re-store
-mf-beads-sync with a token whose `--repos` includes it, and restart. Widening the zone changes its
-digest, so the standing public name is approved again (`wicket names` shows the ask). Then, before
-the repo's clones switch: each clone runs a last `bd dolt push`, the server pulls, and the counts
-are compared (mf-tj0.1). Only then does the repo's .beads/metadata.json go to server mode
-(`dolt_mode: server`, host home1.local, port 20001, user beads, its database). Each machine keeps
-the password in ~/.config/beads/credentials:
+To add a repo: add `--db <repo>` and its `/api/repos/<repo>/beads-dump` path to the zone's reach,
+re-store `mf-beads-sync` with a token whose `--repos` includes it, and restart. Widening the zone
+changes its digest, so the standing public name is approved again (`wicket names` shows the ask).
+Then the repo's .beads/metadata.json goes to server mode (`dolt_mode: server`, host home1.local,
+port 20001, user beads, its database). Each machine keeps the password in
+~/.config/beads/credentials:
 
     [home1.local:20001]
     password = <beads-dolt-password>
@@ -75,8 +73,8 @@ issue whose session died is back in `bd ready` within about two and a quarter ho
 recovery note naming its old holder; a session that's alive keeps its claims. build.sh copies
 `bd` into program/ for this; without it the server says so and reclaims nothing.
 
-The sync token (mf-beads-sync) expires: renew it before then (`mf token add --agent beads-sync
---repos microforge --expires <...>` and the second command of step 2).
+The dump-upload token (`mf-beads-sync`) expires: renew it before then (`mf token add --agent
+beads-sync --repos microforge --expires <...>` and the second command of step 2).
 
 ## Nightly database dumps (mf-8i1.1)
 
@@ -89,9 +87,10 @@ good dump), audits each accepted (`beads_dump_upload`: repo, bytes, sql_bytes, s
 (`beads_dump_rejected`: repo, bytes, error) upload on the repo, stores it as `beads/<db>.sql.gz`
 in its data root, and every backup tarball (`deploy/backup.sh`) carries the newest dump of each
 database to B2 with the same signed manifest and retention as mf's repos. After three failed dump
-nights for a database, `beads-start` logs a loud `ALERT` line naming it. The zone's reach must allow PUT and each
-repo's `/api/repos/<repo>/beads-dump` path (already listed in beads.yaml); the sync token is the
-same, so adding a repo's Beads database means adding that path and re-storing the token too.
+nights for a database, `beads-start` logs a loud `ALERT` line naming it. The zone's reach must allow
+PUT and each repo's `/api/repos/<repo>/beads-dump` path (already listed in beads.yaml); the
+dump-upload token (`mf-beads-sync`) is the same, so adding a repo's Beads database means adding
+that path and re-storing the token too.
 Deploying the widened reach and new `beads-dump` changes the program/zone digest, so the program
 digest is pinned again and the standing public names are approved again (`wicket names`).
 
@@ -102,8 +101,9 @@ describes the whole backup/restore path and how to verify the restored issue cou
 `deploy/wicket/beads/test-restore.sh` runs the round trip against a fixture database with its own
 local Dolt servers (never the live Beads server); CI runs it through `tests/deploy_scripts.rs`.
 The Beads program directory (`program/`) includes `beads-dump`; copy the updated directory when
-deploying the server. This does not change or stop the git pushes to `refs/dolt` (mf-8i1.2 does
-that once a real dump has been restored).
+deploying the server. Since mf-8i1.2 `beads-start` no longer pulls from or pushes to `refs/dolt`:
+these dumps are the server's backup. Deleting `refs/dolt/data` from the forge repos and their gc
+is separate from that change.
 
 ## The web UI (mf-ufy.2)
 

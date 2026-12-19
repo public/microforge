@@ -3,14 +3,15 @@
 # talks to, so a claim is one transaction and two agents can't both take an issue.
 #
 # 1. Its data is on the kept volume /volumes/beads: one database per --db <name>, each the Beads
-#    database of mf's repo <name> (refs/dolt in <name>.git, the token injected at egress). A
-#    database's first run clones it, the issues as they were.
+#    database of mf's repo <name>. The database must already be on the volume (restored from a
+#    dump or moved from a clone); beads-start no longer clones, pulls or pushes mf's git refs
+#    (mf-8i1.2).
 # 2. Clients log in as `beads` with the password in /run/secrets/beads-dolt-password (a vault
 #    secret, program.secrets); the server creates or updates that user at each start.
 # 3. Port 3306 is offered to other boxes (expose) and, with --public, asked for as a standing
 #    public name (a human approves it once) for clones on the LAN.
-# 4. At each start, and every 10 minutes, it pulls from mf (clones that still sync through
-#    refs/dolt write there) and pushes the merged database back, so mf's backups hold it.
+# 4. No forge sync (mf-8i1.2): the database is not pulled from or pushed to mf every 10 minutes.
+#    The nightly logical dumps (item 9) are its backup instead.
 # 5. Every 10 minutes it reclaims stale claims (mf-tj0.5): an in_progress issue whose lease
 #    (5 minutes, renewed by bd heartbeat, which mf prime and mf's branch commands run) ran out
 #    more than RECLAIM_AFTER ago goes back to ready, a note saying whose it was. A session that
@@ -74,13 +75,10 @@ done
   "$dolt" config --global --add user.email "beads@localhost" >/dev/null
 }
 for db in $dbs; do
-  if [ ! -d "$db/.dolt" ]; then
-    echo "beads-start: first run for $db: cloning its Beads database from mf" >&2
-    "$dolt" clone "git+https://home1.local:20000/git/$db.git" "$db"
-  else
-    # What clones pushed to mf while this server was down (or before it served them).
-    (cd "$db" && "$dolt" pull origin main 2>&1 | tail -1 | sed "s/^/beads-start: pull $db from mf: /" >&2) || true
-  fi
+  [ -d "$db/.dolt" ] || {
+    echo "beads-start: no database for $db in $D; restore it from a backup dump (deploy/RESTORE.md) or copy its data directory here" >&2
+    exit 1
+  }
 done
 cat > server.yaml <<YAML
 log_level: info
@@ -223,17 +221,10 @@ if [ -n "$web_cmd" ]; then
   echo "beads-start: expose 3000: $(call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"expose","arguments":{"port":3000}}}')" >&2
   echo "beads-start: public name scotty: $(call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"request_name\",\"arguments\":{\"kind\":\"public\",\"name\":\"scotty\",\"port\":3000,\"scope\":\"standing\",\"service\":\"http\",\"reason\":\"Beads web UI, served by the edge at $scotty_host behind its login\"}}}")" >&2
 fi
-# Merge what reached mf, then back to mf, every 10 minutes while the server runs; inside the
-# server (its procedures), as it holds the database. Then reclaim stale claims.
+# Reclaim stale claims every 10 minutes while the server runs. The database is no longer pulled
+# from or pushed to mf's git refs: nightly logical dumps (mf-8i1.1) are its backup (mf-8i1.2).
 ( while sleep 600; do
     for db in $dbs; do
-      # What clients left uncommitted (bd writes metadata such as repo_id outside its commits)
-      # would stop the pull: commit it first, saying so.
-      "$dolt" sql -q "use $db; call dolt_commit('-Am', 'beads-start: what clients left uncommitted, before pulling from mf')" 2>&1 \
-        | grep -qi 'nothing to commit' || echo "beads-start: $db: committed what clients left uncommitted" >&2
-      for p in "dolt_pull('origin', 'main')" "dolt_push('origin', 'main')"; do
-        "$dolt" sql -q "use $db; call $p" 2>&1 | tail -1 | sed "s/^/beads-start: $db: ${p%%(*}: /" >&2 || true
-      done
       if [ -x "$bd" ]; then
         (cd "$D/.bd/$db" && BEADS_ACTOR="beads server" DO_NOT_TRACK=1 "$bd" reclaim --older-than "$reclaim_after" 2>&1 | grep -v '^ *$' | tail -3 | sed "s/^/beads-start: $db: reclaim: /" >&2) || true
       fi
