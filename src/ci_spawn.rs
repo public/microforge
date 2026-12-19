@@ -1535,6 +1535,13 @@ fn memory_reserve_refused(s: &str) -> bool {
     s.contains("memory_reserve") && s.contains("less than this zone's")
 }
 
+/// wicket's refusal of a warm directory its zone doesn't take: one its parent doesn't declare, a key
+/// outside the declared prefix, or a zone protocol its nodes don't speak yet (mf-9yp: a key with an
+/// empty segment, and a zone declaration ahead of the nodes, each stopped every job box at start).
+fn warm_refused(s: &str) -> bool {
+    s.contains("warm directory")
+}
+
 /// Whether a box was refused for something that frees up: room on its node, one of this box's
 /// child slots (`max_children`; a child that ends gives its slot back), or its image reaching
 /// its node.
@@ -1781,6 +1788,17 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
                 append_log_best_effort(&mut f, &format!("microforge: wicket refused its job box's memory_reserve ({detail}); asking again once without a reserve\n"));
                 child.memory_reserve = None;
                 args["zone"]["limits"] = child_limits(child, box_timeout);
+            }
+            // A cache is an optimisation, and a refused one must never fail CI (mf-9yp): say so once
+            // in the job log, and ask again with no warm directories. A second refusal is reported as any.
+            Err(e) if child.job_box && !child.warm.is_empty() && warm_refused(&format!("{e:#}")) => {
+                let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
+                let mut f = log.lock().unwrap();
+                append_log_best_effort(&mut f, &format!("microforge: wicket refused its job box's warm directory ({detail}); asking again once without one: this build starts cold\n"));
+                child.warm = &[];
+                if let Some(z) = args["zone"].as_object_mut() {
+                    z.remove("warm");
+                }
             }
             Err(e) if no_room(&format!("{e:#}")) => return Ok(Try::NoRoom(format!("{e:#}"))),
             Err(e) => return Err(e).context("starting the job's box"),

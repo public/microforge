@@ -1392,6 +1392,33 @@
     }
 
     #[test]
+    fn a_refused_warm_directory_spawns_again_once_without_one_and_says_so() {
+        // mf-9yp: the refusal that stopped every CI job on 2026-12-19 (a key wicket's prefix rule
+        // took for an empty segment, and a zone declaration the nodes didn't speak). A cache is an
+        // optimisation: one line in the job log, then the box starts cold; a second refusal isn't swallowed.
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let refusal = "starting the job's box: gateway spawn: not started: this zone can't be started, with or without approval:\n- warm directory /workspace/target (key \"mf-ci/v1/microforge/ci/test//workspace/target\"): not one this zone declares, so its box would start a new cache";
+        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let warm = warm_dirs("microforge", "ci/test", None, None, "refs/heads/agent/x");
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &warm };
+        let end = run(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None).unwrap();
+        assert_eq!(end.ended, Ended::Exited(0), "the job ran, cold");
+        let a = asks.lock().unwrap().clone();
+        assert_eq!(a.len(), 2, "the refused spawn then the retry: {a:?}");
+        assert!(a[0].4.is_array(), "the first spawn asked for the warm directory: {a:?}");
+        assert!(a[1].4.is_null(), "the retry carried none: {a:?}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let said: Vec<&str> = text.lines().filter(|l| l.contains("warm directory")).collect();
+        assert_eq!(said.len(), 1, "one log line for the refusal: {text}");
+        assert!(said[0].contains("not one this zone declares") && said[0].contains("starts cold"), "{text}");
+    }
+
+    #[test]
     fn every_spawn_avoids_the_nodes_that_are_suspect() {
         let root = tempfile::tempdir().unwrap();
         let now = chrono::Utc::now().timestamp();
