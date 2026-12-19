@@ -2573,7 +2573,7 @@ fn a_pinned_version_is_listed_and_kept_from_deletion_until_unpinned() {
 }
 
 #[test]
-fn the_client_goes_through_a_proxy_by_a_connect_tunnel() {
+fn the_client_goes_through_the_environments_proxy_in_absolute_form() {
     use std::io::{Read, Write};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
@@ -2581,7 +2581,8 @@ fn the_client_goes_through_a_proxy_by_a_connect_tunnel() {
     let s = start(&root);
     ok(&mf(&s, &tok, &["repo", "create", "px"]));
     let server_port: u16 = s.url.rsplit(':').next().unwrap().parse().unwrap();
-    // A stand-in CONNECT proxy: it records each CONNECT line and splices the tunnel to the real server.
+    // A stand-in HTTP proxy: ureq sends its request in absolute form (GET http://mf.invalid:port/...);
+    // the proxy records each request line, forwards it to the real server, and relays the answer.
     let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let pport = proxy.local_addr().unwrap().port();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -2601,29 +2602,31 @@ fn the_client_goes_through_a_proxy_by_a_connect_tunnel() {
                 }
                 let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
                 seen.lock().unwrap().push(line.clone());
-                if !line.starts_with("CONNECT mf.invalid:") {
+                if !line.starts_with(&format!("GET http://mf.invalid:{server_port}/")) || !line.ends_with(" HTTP/1.1") {
                     c.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").ok();
                     return;
                 }
-                let up = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
-                c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+                let mut up = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+                up.write_all(&head).unwrap();
                 let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
                 std::thread::spawn(move || {
                     std::io::copy(&mut c2, &mut up2).ok();
                     up2.shutdown(std::net::Shutdown::Write).ok();
                 });
-                let mut up = up;
                 std::io::copy(&mut up, &mut c).ok();
                 c.shutdown(std::net::Shutdown::Write).ok();
             });
         }
     });
+    let no_proxy_env = |c: &mut Command| {
+        for k in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy"] {
+            c.env_remove(k);
+        }
+    };
     let run = |args: &[&str]| {
         let mut c = Command::new(MF);
         c.args(args).env("MF_URL", format!("http://mf.invalid:{server_port}")).env("MF_TOKEN", &tok).env_remove("MF_REPO");
-        for k in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "http_proxy"] {
-            c.env_remove(k);
-        }
+        no_proxy_env(&mut c);
         c.env("HTTP_PROXY", format!("http://127.0.0.1:{pport}"));
         c.output().unwrap()
     };
@@ -2631,7 +2634,15 @@ fn the_client_goes_through_a_proxy_by_a_connect_tunnel() {
     // A call with a query string (the queue of one repo) goes the same way.
     ok(&run(&["queue", "-R", "px"]));
     let lines = seen.lock().unwrap().clone();
-    assert!(!lines.is_empty() && lines.iter().all(|l| l == &format!("CONNECT mf.invalid:{server_port} HTTP/1.1")), "{lines:?}");
+    assert!(!lines.is_empty() && lines.iter().all(|l| l.starts_with(&format!("GET http://mf.invalid:{server_port}/api/"))), "{lines:?}");
+    // A server on loopback still skips the proxy even when the environment names one.
+    let before = seen.lock().unwrap().len();
+    let mut c = Command::new(MF);
+    c.args(["whoami"]).env("MF_URL", &s.url).env("MF_TOKEN", &tok).env_remove("MF_REPO");
+    no_proxy_env(&mut c);
+    c.env("HTTP_PROXY", format!("http://127.0.0.1:{pport}")).env("HTTPS_PROXY", format!("http://127.0.0.1:{pport}"));
+    assert!(ok(&c.output().unwrap()).starts_with("alex"));
+    assert_eq!(seen.lock().unwrap().len(), before, "a loopback server bypassed the proxy");
 }
 
 #[test]
