@@ -170,7 +170,7 @@
     /// A gateway with room for `cap` boxes at once (mf-26g): a spawn past that is refused for want
     /// of room, as wicket refuses one. Each box runs the bootstrap here, in its own directory.
     /// It counts how many boxes started after the first refusal ran at once, at most.
-    struct Capacity {
+    pub(crate) struct Capacity {
         running: std::sync::atomic::AtomicUsize,
         refused: AtomicBool,
         late_running: std::sync::atomic::AtomicUsize,
@@ -178,7 +178,7 @@
         started: std::sync::atomic::AtomicUsize,
     }
 
-    fn capacity_gateway(feed_port: u16, cap: usize, base: std::path::PathBuf) -> (String, Arc<Capacity>) {
+    pub(crate) fn capacity_gateway(feed_port: u16, cap: usize, base: std::path::PathBuf) -> (String, Arc<Capacity>) {
         use std::sync::atomic::AtomicUsize;
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let port = server.server_addr().to_ip().unwrap().port();

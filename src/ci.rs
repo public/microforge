@@ -519,7 +519,8 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     let _live = LiveRun::add(&job.repo, &job.sha, &job.git_ref, queue_run, &stop_flag, &cancelled);
     let stopped_summary = || cancelled.lock().unwrap().clone().unwrap_or_else(|| ci_spawn::STOPPED.to_string());
     let admitted = std::sync::atomic::AtomicBool::new(false);
-    let ids: Vec<String> = plan.iter().map(|j| j.id.clone()).collect();
+    // Raised by a job's thread when its box has started: what turns it, and the run, to running.
+    let box_flags: Vec<Arc<std::sync::atomic::AtomicBool>> = plan.iter().map(|_| Arc::default()).collect();
     std::thread::scope(|sc| -> Result<()> {
         // However the scope ends, the follower stops.
         struct Done<'a>(&'a std::sync::atomic::AtomicBool, std::thread::Thread);
@@ -529,12 +530,14 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                 self.1.unpark();
             }
         }
-        let follower = sc.spawn(|| follow_admission(&job.repo, run, &ids, &note_m, &write_m, &admitted));
+        let follower = sc.spawn(|| follow_admission(&job.repo, run, &box_flags, &note_m, &write_m, &admitted));
         let _done = Done(&admitted, follower.thread().clone());
         let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
         let mut started = vec![false; plan.len()];
         let mut running = 0usize;
         loop {
+            // Whether a ready job found no thread this pass (the process's bound): look again soon.
+            let mut deferred = false;
             {
                 let mut n = note_m.lock().unwrap();
                 for (i, pj) in plan.iter().enumerate() {
@@ -575,6 +578,11 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     {
                         continue; // waits for the signed package it needs to be released
                     }
+                    // A thread for it, within the process's bound (mf-8o9.3): past it, the job waits.
+                    let Some(thread_slot) = ci_spawn::job_thread() else {
+                        deferred = true;
+                        continue;
+                    };
                     started[i] = true;
                     running += 1;
                     let done_tx = done_tx.clone();
@@ -582,7 +590,9 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     let hold_publish = hold_publish(&plan, pj);
                     let (note_m, settings, logs, repo, main, work_dir) = (&note_m, &settings, &logs, &repo, &main, &work_dir);
                     let write_m = &write_m;
+                    let box_flags = &box_flags;
                     sc.spawn(move || {
+                        let _thread_slot = thread_slot;
                         let profile = &settings.profiles[&pj.runs_on];
                         // Main's jobs, then a merge queue candidate's, then a branch's get a slot and
                         // room first, each oldest first (mf-126, mf-h19, mf-8o9.1): its place in the line.
@@ -637,6 +647,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         };
                         let attempt = note_m.lock().unwrap().jobs[i].attempt.unwrap_or(1);
                         set_current_job(&job.repo, run, &pj.id);
+                        ci_spawn::set_box_flag(Some(Arc::clone(&box_flags[i])));
                         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
                         let publish = pj.publish.as_ref().filter(|_| may_publish);
                         let outcome = match (&adopted, &profile.runner) {
@@ -662,6 +673,7 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         }
                         // When its box started running: kept on the job, no longer live.
                         clear_current_job();
+                        ci_spawn::set_box_flag(None);
                         let box_started = match &adopted {
                             Some(b) => chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339()),
                             None => take_box_started(&job.repo, run, &pj.id),
@@ -893,6 +905,10 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                     });
                 }
             }
+            if running == 0 && deferred {
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
             if running == 0 {
                 // Nothing running and nothing more can start: a need that never
                 // started (e.g. one the plan lacks) leaves its job unrun.
@@ -906,10 +922,22 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                 write_m(&n)?;
                 return Ok(());
             }
-            if let Err(e) = done_rx.recv() {
-                eprintln!("mf ci: waiting for a job to finish: {e}");
+            if deferred {
+                // Jobs wait for a thread: ask again whether one is free, as well as for a job's end.
+                match done_rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(_) => running -= 1,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(e) => {
+                        eprintln!("mf ci: waiting for a job to finish: {e}");
+                        running -= 1;
+                    }
+                }
+            } else {
+                if let Err(e) = done_rx.recv() {
+                    eprintln!("mf ci: waiting for a job to finish: {e}");
+                }
+                running -= 1;
             }
-            running -= 1;
             if !released && held_dir(forge, &job.repo, &job.sha).exists() {
                 let n = note_m.lock().unwrap().clone();
                 if n.jobs
@@ -2768,7 +2796,7 @@ pub(crate) struct JobCtx<'a> {
 /// While a run is queued, follows it through admission (mf-8o9.2): a job whose box has started is
 /// running, and the run with it; until then the note says where its first job stands in the line
 /// ("3rd in line: needs 4g/4; ...") and the last refusal. Stops with the run's jobs.
-fn follow_admission(repo: &str, run: u64, ids: &[String], note_m: &Mutex<CiNote>, write_m: &dyn Fn(&CiNote) -> Result<()>, stop: &std::sync::atomic::AtomicBool) {
+fn follow_admission(repo: &str, run: u64, boxes: &[Arc<std::sync::atomic::AtomicBool>], note_m: &Mutex<CiNote>, write_m: &dyn Fn(&CiNote) -> Result<()>, stop: &std::sync::atomic::AtomicBool) {
     let tick = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
     let say_every = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
     let mut said_at: Option<Instant> = None;
@@ -2778,11 +2806,10 @@ fn follow_admission(repo: &str, run: u64, ids: &[String], note_m: &Mutex<CiNote>
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
-        let started = ci_spawn::boxes_started(repo, run);
         let mut n = note_m.lock().unwrap();
         let mut dirty = false;
-        for (i, id) in ids.iter().enumerate() {
-            if started.contains(id) && n.jobs[i].status == "queued" && n.jobs[i].run.is_none() {
+        for (i, up) in boxes.iter().enumerate() {
+            if up.load(std::sync::atomic::Ordering::SeqCst) && n.jobs[i].status == "queued" && n.jobs[i].run.is_none() {
                 n.jobs[i].status = "running".into();
                 dirty = true;
             }
@@ -4430,6 +4457,77 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn more_runs_than_the_old_worker_cap_are_all_planned_and_wait_in_the_line_in_order() {
+        // mf-8o9.3 (interim): on a spawn sandbox a run waits in the ordered line for a box, not in the
+        // spool for one of jobs x 2 workers. [ci] jobs = 1 would have planned two of these five; no
+        // node has room, so every run is planned and waits, main's first, then the queue's, then the
+        // branches' oldest first.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (gw, _st) = crate::ci_spawn::capacity_gateway(feed.port, 0, t.path().join("boxes"));
+        feed.offer_to_children(&gw).unwrap();
+        // However loaded the machine, no run gives up waiting before all five are in line.
+        crate::ci_spawn::set_test_room_wait(&gw, Duration::from_secs(120));
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        // Queued oldest first: a merge queue candidate, three branches, then main's. (The queue's is the
+        // oldest so the order is the same once a branch job has aged into the queue's class; the class
+        // order itself is ci_line's unit tests'.)
+        let mut shas = vec![];
+        for (i, (branch, git_ref, by)) in [("agent/wq", "refs/heads/agent/wq", "mf-queue"), ("agent/w1", "refs/heads/agent/w1", "alex"), ("agent/w2", "refs/heads/agent/w2", "alex"), ("agent/w3", "refs/heads/agent/w3", "alex"), ("wmain", "refs/heads/main", "alex")].into_iter().enumerate() {
+            let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &format!("{workflow}# {i}\n"));
+            if git_ref == "refs/heads/main" {
+                f.git(&["checkout", "-q", "main"]);
+                f.git(&["merge", "-q", "--ff-only", branch]);
+            }
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.clone(), pushed_by: by.into(), on_behalf_of: None, scheduled: vec![] };
+            crate::forge::enqueue(&f.forge, &job).unwrap();
+            shas.push(sha);
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let d = { let (forge, stop) = (forge.clone(), stop.clone()); std::thread::spawn(move || crate::ci_workers::run_dispatcher(forge, 256, stop)) };
+        let place = |sha: &str| -> Option<String> { f.forge.ci_note(&f.bare, sha).ok().flatten().filter(|n| n.status == "queued").and_then(|n| n.summary).map(|s| s.split(' ').next().unwrap_or("").to_string()) };
+        let seen = || shas.iter().map(|s| f.forge.ci_note(&f.bare, s).ok().flatten().map(|n| (n.status, n.summary, n.jobs.iter().map(|j| j.summary.clone()).collect::<Vec<_>>()))).collect::<Vec<_>>();
+        let t0 = Instant::now();
+        while !shas.iter().all(|s| place(s).is_some()) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "every run was never planned and in line at once: {:?}", seen());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // main, queue, then the branches by commit age (each note says its place as the line stands
+        // when it is written, so it settles once every run has joined).
+        let order = || -> Vec<String> { [4, 0, 1, 2, 3].iter().map(|&i| place(&shas[i]).unwrap_or_default()).collect() };
+        until("the places to settle: main, queue, then branches oldest first", || order() == ["1st", "2nd", "3rd", "4th", "5th"]);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        d.join().unwrap();
+        // The runs give up waiting now, so none outlives the test (the sweeps of other tests count
+        // the process's live runs).
+        crate::ci_spawn::set_test_room_wait(&gw, Duration::ZERO);
+        until("the runs to end", || shas.iter().all(|s| f.forge.ci_note(&f.bare, s).ok().flatten().is_some_and(|n| !matches!(n.status.as_str(), "queued" | "running"))));
+    }
+
+    #[test]
+    fn jobs_past_the_thread_bound_get_no_thread_until_one_ends() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let count: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let said = AtomicBool::new(false);
+        let a = crate::ci_spawn::job_thread_in(count, &said, 2).unwrap();
+        let _b = crate::ci_spawn::job_thread_in(count, &said, 2).unwrap();
+        assert!(crate::ci_spawn::job_thread_in(count, &said, 2).is_none(), "the third waits");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(a);
+        assert!(crate::ci_spawn::job_thread_in(count, &said, 2).is_some(), "a place is free once a job's thread ends");
+    }
+
+    #[test]
     fn a_spawn_run_is_queued_until_its_first_box_starts_and_then_running() {
         // mf-8o9.2: a run is "running" when a box is, not when a worker claimed it. Its box is
         // spawned but not at its job (the gate), so the note says queued; once it runs, running.
@@ -4486,21 +4584,25 @@ right: 2</failure></testcase>
             Ok(())
         };
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let ids = vec!["ci/t".to_string()];
+        let boxes: Vec<Arc<std::sync::atomic::AtomicBool>> = vec![Arc::default()];
         std::thread::scope(|sc| {
-            sc.spawn(|| follow_admission(repo, run, &ids, &note_m, &write, &stop));
+            sc.spawn(|| follow_admission(repo, run, &boxes, &note_m, &write, &stop));
             until("its place to be said", || note_m.lock().unwrap().summary.as_deref().is_some_and(|s| s.starts_with("2nd in line: needs 4g/4")));
             assert_eq!(note_m.lock().unwrap().status, "queued", "still queued while it waits");
             // Its box starts running: the job and the run are running, and the place is no more.
-            set_current_job(repo, run, "ci/t");
-            box_started_now();
-            clear_current_job();
+            // The job's thread: its box has started.
+            let flag = boxes[0].clone();
+            std::thread::spawn(move || {
+                ci_spawn::set_box_flag(Some(flag));
+                box_started_now();
+            })
+            .join()
+            .unwrap();
             until("the run to be running", || note_m.lock().unwrap().status == "running");
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let n = note_m.lock().unwrap();
         assert_eq!((n.status.as_str(), n.jobs[0].status.as_str(), n.summary.as_deref()), ("running", "running", None), "{n:?}");
-        take_box_started(repo, run, "ci/t");
         line.leave(me);
         line.leave(ahead);
     }

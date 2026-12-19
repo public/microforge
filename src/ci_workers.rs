@@ -376,7 +376,19 @@ pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[Str
 /// stay bounded by the permits (and wicket's max_children and the nodes' room).
 pub(crate) const WORKERS_PER_PERMIT: usize = 2;
 
+/// The most runs in flight at once on a spawn sandbox (mf-8o9.3): a sanity bound far above real
+/// load, said in the log when it is hit.
+pub(crate) const MAX_RUNS: usize = 256;
+
 pub(crate) fn start_workers(forge: Arc<Forge>, jobs: usize) {
+    // A spawn sandbox has no run limit but the process's own (mf-8o9.3, interim; research 05's part
+    // 3 replaces a thread per run with box-ended events): a run waits in the ordered line for a
+    // box, not in the spool for a worker. The sandboxes where mf starts the processes itself
+    // (bwrap, none, wicket run) keep `jobs` x WORKERS_PER_PERMIT runs, which their slots bound.
+    if matches!(crate::ci_settings::Settings::load(&forge.root).map(|s| s.sandbox), Ok(crate::ci_settings::Sandbox::Spawn(_))) {
+        std::thread::spawn(move || run_dispatcher(forge, MAX_RUNS, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        return;
+    }
     for _ in 0..jobs * WORKERS_PER_PERMIT {
         let forge = forge.clone();
         std::thread::spawn(move || {
@@ -400,6 +412,43 @@ pub(crate) fn start_workers(forge: Arc<Forge>, jobs: usize) {
                 }
             }
         });
+    }
+}
+
+/// Takes commits from the spool, each into a thread of its own, up to `max` runs at once, until `stop`.
+pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync::atomic::AtomicBool>) {
+    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut said = false;
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        if live.load(std::sync::atomic::Ordering::SeqCst) >= max {
+            if !std::mem::replace(&mut said, true) {
+                eprintln!("mf ci: {max} runs are in flight: the rest wait in the spool (mf-8o9.3's sanity bound)");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        said = false;
+        match take(&forge) {
+            Ok(Some((id, job))) => {
+                live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (forge, live) = (forge.clone(), live.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = run_commit(&forge, &job, Some(id)) {
+                        eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
+                    }
+                    spool_finished(&forge, id);
+                    // Still running until here, for a drain or a deploy: what follows the verdict is
+                    // lost if mf restarts in the middle of it.
+                    flight_done(id);
+                    live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(300)),
+            Err(e) => {
+                eprintln!("mf ci: {e:#}");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
     }
 }
 

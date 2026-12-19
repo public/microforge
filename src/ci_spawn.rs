@@ -84,6 +84,39 @@ pub(crate) fn set_job_age(age: u64) {
     JOB_AGE.set(age);
 }
 
+/// The most job threads at once, across every run (mf-8o9.3): a sanity bound far above real load, so
+/// a flood of runs can't exhaust the process. A run's jobs past it wait for a thread, and the first
+/// time it is hit is logged.
+pub(crate) const MAX_JOB_THREADS: usize = 256;
+static JOB_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static JOB_THREADS_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A job thread's place under MAX_JOB_THREADS, given back when dropped.
+pub(crate) struct JobThread(&'static std::sync::atomic::AtomicUsize);
+
+impl Drop for JobThread {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Takes a job thread's place, or None at the bound (said once in the log).
+pub(crate) fn job_thread() -> Option<JobThread> {
+    job_thread_in(&JOB_THREADS, &JOB_THREADS_SAID, MAX_JOB_THREADS)
+}
+
+pub(crate) fn job_thread_in(count: &'static std::sync::atomic::AtomicUsize, said: &std::sync::atomic::AtomicBool, max: usize) -> Option<JobThread> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if count.fetch_add(1, SeqCst) >= max {
+        count.fetch_sub(1, SeqCst);
+        if !said.swap(true, SeqCst) {
+            eprintln!("mf ci: {max} job threads are in use: the jobs past them wait for one (a flood of runs; mf-8o9.3's sanity bound)");
+        }
+        return None;
+    }
+    Some(JobThread(count))
+}
+
 /// When each running job's box started running, after any wait for room (Alex, 2026-12-06: waiting
 /// and running shown apart): (repo, run, job, RFC 3339), while the job runs; the queue page reads it.
 static BOX_STARTED: Mutex<Vec<(String, u64, String, String)>> = Mutex::new(Vec::new());
@@ -95,6 +128,12 @@ thread_local! {
 /// The job this thread runs has its box running now (a spawned box fetched its job, or a local
 /// process started). Once per job.
 pub fn box_started_now() {
+    // The run's follower is told (mf-8o9.2): its note turns the job, and the run, to running.
+    BOX_FLAG.with(|f| {
+        if let Some(flag) = f.borrow().as_ref() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
     CURRENT_JOB.with(|c| {
         if let Some((repo, run, job)) = c.borrow().clone() {
             let mut v = BOX_STARTED.lock().unwrap();
@@ -105,10 +144,14 @@ pub fn box_started_now() {
     });
 }
 
-/// The jobs of `repo`'s run `run` whose boxes have started running and whose outcome isn't written
-/// to the note yet (mf-8o9.2): the note turns them, and its run, from queued to running.
-pub(crate) fn boxes_started(repo: &str, run: u64) -> Vec<String> {
-    BOX_STARTED.lock().unwrap().iter().filter(|(r, n, ..)| r == repo && *n == run).map(|(_, _, j, _)| j.clone()).collect()
+thread_local! {
+    /// Set when this thread's job's box has started running (mf-8o9.2).
+    static BOX_FLAG: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Gives this thread's job a flag `box_started_now` raises, which the run's follower reads.
+pub(crate) fn set_box_flag(flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
+    BOX_FLAG.with(|f| *f.borrow_mut() = flag);
 }
 
 /// Marks this thread's job as `job` of `repo`'s run `run`, for `box_started_now`.
@@ -1585,6 +1628,23 @@ impl Drop for Seat {
 /// How often a job in line checks its run wasn't stopped and its wait hasn't run out.
 const ROOM_TURN_POLL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(1) };
 
+/// (tests only) How long the jobs asking this gateway for boxes may wait, where a test needs longer
+/// than the short wait the tests otherwise have, whatever the load of the machine.
+#[cfg(test)]
+static TEST_ROOM_WAIT: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_room_wait(gateway: &str, wait: Duration) {
+    let mut g = TEST_ROOM_WAIT.lock().unwrap();
+    g.retain(|(k, _)| k != gateway);
+    g.push((gateway.to_string(), wait));
+}
+
+#[cfg(test)]
+fn test_room_wait(gateway: &str, default: Duration) -> Duration {
+    TEST_ROOM_WAIT.lock().unwrap().iter().find(|(g, _)| g == gateway).map_or(default, |(_, w)| *w)
+}
+
 /// How long a job may wait for room for its box (mf-1t0): past it, the job ends as not run (an
 /// error, rerun with `mf ci run`), never as a test failure. Long, so in practice it waits.
 pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(12 * 3600) };
@@ -1612,6 +1672,8 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         if child.job_box && run_stopped() {
             return Err(anyhow::anyhow!("{STOPPED}"));
         }
+        #[cfg(test)]
+        let room_wait = test_room_wait(&r.gateway, room_wait);
         if since.elapsed() >= room_wait {
             return Err(not_run("it waited in line for its turn"));
         }
@@ -1627,6 +1689,8 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
             Try::NoRoom(why) => {
                 // It keeps its place in the line (its refusal is the loop's to read).
                 seat.refused(&why);
+                #[cfg(test)]
+                let room_wait = test_room_wait(&r.gateway, room_wait);
                 if since.elapsed() + crate::ci_line::OFFER_EVERY >= room_wait {
                     return Err(not_run(&why.chars().take(300).collect::<String>()));
                 }
@@ -1899,7 +1963,7 @@ fn wait_adopted(r: &SpawnRunner, feed: &Feed, secret: &str, run: &str, timeout: 
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).
 #[cfg(test)]
-pub(crate) use tests::{BoxPlan, box_gateway, crash_next_spawn, fail_packing, passing_gateway, restart_gateway, SpawnGate};
+pub(crate) use tests::{BoxPlan, box_gateway, capacity_gateway, crash_next_spawn, fail_packing, passing_gateway, restart_gateway, SpawnGate};
 
 #[cfg(test)]
 mod tests;
