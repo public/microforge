@@ -699,11 +699,23 @@
     }
 
     #[test]
+    fn a_warm_key_is_one_wickets_key_prefix_accepts() {
+        // mf-9yp: wicket refuses the box at start unless the key is under the zone's key_prefix
+        // and every '/'-separated segment is non-empty and not '.' or '..' (WarmDir::key_under_prefix).
+        // A leading '/' on the path once made "…/tests//workspace/target/…" and stopped all CI.
+        for (job, image, tc) in [("ci/test", Some("ci@sha256:ab"), Some("1.90")), ("tests/tests", None, None)] {
+            let key = &warm_dirs("microforge", job, image, tc, "refs/heads/main")[0].key;
+            assert!(key.starts_with("mf-ci/v1/"), "{key}");
+            assert!(key.split('/').all(|s| !s.is_empty() && s != "." && s != ".."), "{key}");
+        }
+    }
+
+    #[test]
     fn a_job_boxs_warm_directory_is_keyed_per_repo_job_image_and_toolchain_and_main_alone_publishes() {
         // mf-9yp: wicket's zone.warm. A branch reads main's base and discards its writes.
         let on = |git_ref: &str| warm_dirs("wicket", "tests/tests", Some("ci@sha256:ab"), Some("1.90"), git_ref);
         let main = on("refs/heads/main");
-        assert_eq!(main, vec![Warm { path: "/workspace/target".into(), key: "mf-ci/v1/wicket/tests/tests//workspace/target/ci@sha256:ab/1.90".into(), publish: true }]);
+        assert_eq!(main, vec![Warm { path: "/workspace/target".into(), key: "mf-ci/v1/wicket/tests/tests/workspace/target/ci@sha256:ab/1.90".into(), publish: true }]);
         for r in ["refs/heads/agent/x", "refs/mf/queue/x", "refs/heads/main2", "refs/heads/main/x", "main", "refs/tags/main"] {
             assert!(!on(r)[0].publish, "{r} never publishes");
             assert_eq!(on(r)[0].key, main[0].key, "one key: {r} starts from main's base");

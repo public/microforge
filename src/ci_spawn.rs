@@ -1141,7 +1141,13 @@ pub const WARM_TARGET: &str = "/workspace/target";
 /// A warm directory's key (mf-9yp): its repo, job, path, image and toolchain, so a kept build is
 /// only ever started from by a box that would have built the same thing. Not the lockfile: cargo reuses what
 /// a dependency bump leaves unchanged, and a hash here would make every bump a cold build.
+///
+/// wicket takes a key under the zone's `key_prefix` only when its `/`-separated segments are all
+/// non-empty and not `.` or `..`, so the path goes in without its leading slash
+/// (`workspace/target`, not `/workspace/target`, which would make an empty segment and get every
+/// job box refused at start).
 pub fn warm_key(repo: &str, job: &str, path: &str, image: Option<&str>, toolchain: Option<&str>) -> String {
+    let path = path.trim_matches('/');
     format!("mf-ci/v1/{repo}/{job}/{path}/{}/{}", image.unwrap_or("default-image"), toolchain.unwrap_or("default-toolchain"))
 }
 
