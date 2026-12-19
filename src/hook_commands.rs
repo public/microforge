@@ -119,11 +119,23 @@ pub fn run_post_receive() -> Result<()> {
         if !user.is_empty() {
             crate::store::set_branch_owner(&crate::store::open(&root)?, &repo, refname, &user)?;
         }
+        // The wicket caller the server verified for this push (mf-dlf.7), beside the pusher's name.
+        record_pusher_caller(&root, &repo, refname, std::env::var("MF_CALLER").ok(), std::env::var("MF_CALLER_SESSION").ok());
         let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone(), scheduled: vec![] };
         spool_job(&root, &job)?;
         println!("microforge: CI queued for {refname} at {}", &new[..12]);
     }
     Ok(())
+}
+
+/// Records the wicket caller the server verified for a push (`MF_CALLER`, `MF_CALLER_SESSION`) as
+/// the branch's pusher (mf-dlf.7); nothing when the request carried no good `Wicket-Caller`.
+pub(crate) fn record_pusher_caller(root: &std::path::Path, repo: &str, refname: &str, principal: Option<String>, session: Option<String>) {
+    let Some(principal) = principal.filter(|p| !p.is_empty()) else { return };
+    let session = session.filter(|s| !s.is_empty());
+    if let Err(e) = crate::store::open(root).and_then(|c| crate::store::set_branch_caller(&c, repo, refname, "pusher", &principal, session.as_deref(), false)) {
+        eprintln!("mf: recording {refname}'s pusher {principal}: {e:#}");
+    }
 }
 
 /// Releases a pushed tag's builds (mf-wgx.13) and says so; a failure is said, for a retry, since

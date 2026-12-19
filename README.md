@@ -320,6 +320,32 @@ than `max_lifetime_s`. The actor is the `agent` claim (a plain name, never `runn
 `sub`; it is audited as that, and the sub is recorded as its wicket identity on first use (never
 replacing a link already there, and only when the sub's last path segment is that name: the `agent` claim is the issuer's word, so a JWT can't claim another actor's name for its sub), so CI and review notices reach it with no `mf identity add`.
 
+### Who is calling: wicket's `Wicket-Caller` (mf-dlf.7)
+
+Wicket's egress can add `Wicket-Caller` to a request to mf (its zone's inject rule `caller: true`, protocol 51): a signed
+envelope naming the calling agent (its spiffe id) and, when it has one, its session. mf verifies it and records the
+caller per branch: the last push's, the last review request's, and the first verdict's (the reviewer). It is attribution,
+never authorization: the mf token still decides what a request may do, and a missing, forged, expired or misdirected
+header is logged and ignored. In mf.toml (read per request):
+
+```toml
+[auth.caller]
+aud = ["home1.local:20000"]      # the host:port names mf is served under; the envelope's aud must be one
+skew_s = 60
+[[auth.caller.jwks]]             # wicket's issuer key, pasted from its /.well-known/jwks.json
+kty = "OKP"
+crv = "Ed25519"
+kid = "..."
+x = "..."
+```
+
+The identity JWS in the envelope must verify against a pasted key (EdDSA, `wicket-identity`, unexpired), the envelope
+against the identity's `cnf` key, and its `method` and `path` (no query) must be the request's, within `skew_s` of its
+`iat`. There is no `jti` dedupe: the `jti` is logged with the caller. A branch's notices (CI finished, review changes,
+behind main, merged) go to the requester's caller, else the pusher's, else the old rules (requester, assignee, pusher via
+`mf identity`); a re-request after a verdict goes to the reviewer's. They carry the session too (`send_message`'s `session`,
+with `if_gone: agent`) only with `[wake] sessions = true`, to be set once every wicket node speaks protocol 51.
+
 Never put a token in a remote URL: `bd` copies the URL into
 `.beads/config.yaml`, which is tracked. Use `mf` as git's credential helper
 instead. Configure it globally, since `bd sync` (and `bd dolt push`) runs git

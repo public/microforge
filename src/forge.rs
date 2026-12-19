@@ -935,6 +935,7 @@ impl Forge {
             eprintln!("mf: {repo_name}: recording the verdict on {full}'s review ref: {e:#}");
         }
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
+        self.record_review_caller(p, repo_name, &full, verdict);
         mark_queue_dirty(&self.root.dir, repo_name);
         // Do not hold the write lock across the merge queue's own lock (mf-wbi.4).
         drop(_g);
@@ -2420,8 +2421,27 @@ impl Forge {
             eprintln!("mf: {repo_name}: recording the review on {full}'s review ref: {e:#}");
         }
         self.audit(repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": review.verdict }));
+        self.record_review_caller(p, repo_name, full, &review.verdict);
         mark_queue_dirty(&self.root.dir, repo_name);
         Ok(())
+    }
+
+    /// The verified wicket caller of the request that made a review event (mf-dlf.7), kept for who
+    /// to tell: a request's caller is the branch's requester; the first verdict's is its reviewer,
+    /// (when the poster is one of the repo's reviewers) and stays, so later requests also go to that session. None when the request carried no good
+    /// `Wicket-Caller`: nothing is recorded and today's rules apply.
+    fn record_review_caller(&self, p: &Principal, repo_name: &str, full: &str, verdict: &str) {
+        let Some(c) = crate::caller::current() else { return };
+        let (role, keep) = match verdict {
+            "request" => ("requester", false),
+            // Only one of the repo's configured reviewers is a reviewer: any other token's verdict
+            // is no review, and mustn't capture the role.
+            "approve" | "changes" if self.repo(repo_name).is_ok_and(|r| crate::repoconf::RepoConfig::load_or_default(&r).reviewers.iter().any(|a| *a == p.actor())) => ("reviewer", true),
+            _ => return,
+        };
+        if let Err(e) = crate::store::open(&self.root.dir).and_then(|db| crate::store::set_branch_caller(&db, repo_name, full, role, &c.principal, c.session.as_deref(), keep)) {
+            eprintln!("mf: recording {full}'s {role} {}: {e:#}", c.principal);
+        }
     }
 
     /// Mark the branch's head as a draft (work in progress) so a green head doesn't ask the

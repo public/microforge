@@ -260,6 +260,10 @@ fn handle(forge: &Forge, mut req: Request) {
         principal.read_only = true;
     }
 
+    // Who is calling, as wicket's egress says (mf-dlf.7): attribution for the push and review events
+    // this request makes, never authorization. A missing or bad header changes nothing.
+    let _caller = crate::caller::serving(crate::caller::from_header(&forge.root, req.header("Wicket-Caller"), req.method().as_str(), &path));
+
     // A read-only token reads: GET and HEAD, and git's fetch (a POST to git-upload-pack), and
     // nothing that writes.
     if principal.read_only {
@@ -1174,6 +1178,8 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         // The branches this token may push (mf-ufy.3), for the update hook; empty: any but main.
         .env("MF_PUSH", p.push.as_ref().map(|v| serde_json::to_string(v).unwrap()).unwrap_or_default())
         .env("MF_NO_MERGE", if p.no_merge { "1" } else { "" })
+        .env("MF_CALLER", crate::caller::current().map(|c| c.principal).unwrap_or_default())
+        .env("MF_CALLER_SESSION", crate::caller::current().and_then(|c| c.session).unwrap_or_default())
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "core.hooksPath")
         .env("GIT_CONFIG_VALUE_0", &hooks);

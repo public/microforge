@@ -7,6 +7,7 @@ mod base;
 mod beads;
 mod change_requests;
 mod ci;
+mod caller;
 mod ci_line;
 mod ci_nodes;
 mod ci_publish;

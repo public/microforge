@@ -7491,3 +7491,74 @@ fn a_read_scope_fetches_another_repo_but_never_writes_to_it() {
     assert!(!mf(&s, &dev, &["token", "add", "--agent", "sub", "--read-repos", "*", "--expires", "1h"]).status.success());
     ok(&mf(&s, &dev, &["token", "add", "--agent", "sub", "--read-repos", "theirs", "--expires", "1h"]));
 }
+
+#[test]
+fn a_wicket_caller_header_is_recorded_on_a_review_request_when_valid_and_ignored_when_forged() {
+    // mf-dlf.7: attribution from wicket's egress, never authorization. A request with a good
+    // Wicket-Caller records its agent and session as the branch's requester; a forged, misdirected
+    // or absent one changes nothing, and the request goes through on its mf token as before.
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let b64 = |v: &[u8]| B64.encode(v);
+    let key = || Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap().as_ref()).unwrap();
+    let jws = |k: &Ed25519KeyPair, h: serde_json::Value, p: serde_json::Value| {
+        let msg = format!("{}.{}", b64(h.to_string().as_bytes()), b64(p.to_string().as_bytes()));
+        format!("{msg}.{}", b64(k.sign(msg.as_bytes()).as_ref()))
+    };
+    let (issuer, agent) = (key(), key());
+    let now = chrono::Utc::now().timestamp();
+    let sub = "spiffe://t/t/default/z/wicket-dev/a/dev1";
+    let wid = jws(&issuer, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-identity", "kid": "k1" }), serde_json::json!({ "sub": sub, "run": "run_7", "iat": now - 5, "exp": now + 300, "cnf": { "jwk": { "kty": "OKP", "crv": "Ed25519", "x": b64(agent.public_key().as_ref()) } } }));
+    let header = |k: &Ed25519KeyPair, path: &str, session: &str| {
+        jws(k, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-message", "wid": wid }), serde_json::json!({ "aud": "forge.test:1", "method": "POST", "path": path, "session": session, "iat": now, "jti": "j" }))
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    let p = root.join("mf.toml");
+    let mut conf = std::fs::read_to_string(&p).unwrap();
+    conf.push_str(&format!("\n[auth.caller]\naud = [\"forge.test:1\"]\n[[auth.caller.jwks]]\nkty = \"OKP\"\ncrv = \"Ed25519\"\nkid = \"k1\"\nx = \"{}\"\n", b64(issuer.public_key().as_ref())));
+    std::fs::write(&p, conf).unwrap();
+    ok(&mf(&s, &owner, &["repo", "create", "sc"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/sc.git", s.url.replace("http://", &format!("http://x:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "base"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    // One branch per case: a second request on the same head is no new event.
+    for b in ["none", "forged", "misdirected", "good"] {
+        ok(&git(&work, &["checkout", "-q", "-B", &format!("agent/mf-dlf7-{b}"), "base"]));
+        std::fs::write(work.join(format!("{b}.txt")), b).unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", b]));
+        ok(&git(&work, &["push", "-q", "origin", &format!("agent/mf-dlf7-{b}")]));
+    }
+
+    let path = "/api/repos/sc/request";
+    let db = || rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    let recorded = || -> Vec<(String, String, Option<String>, String)> {
+        let c = db();
+        let mut st = c.prepare("SELECT role, principal, session, git_ref FROM branch_callers WHERE repo = 'sc' ORDER BY git_ref").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect()
+    };
+    let request = |b: &str, h: Option<String>| {
+        let mut r = ureq::post(&format!("{}{path}", s.url)).set("Authorization", &format!("Bearer {owner}"));
+        if let Some(h) = h {
+            r = r.set("Wicket-Caller", &h);
+        }
+        r.send_json(serde_json::json!({ "ref": format!("agent/mf-dlf7-{b}") })).map_or_else(|e| format!("{e}"), |r| r.status().to_string())
+    };
+    // None, forged (another agent key), and signed for another path: ignored, and the request is fine.
+    assert_eq!(request("none", None), "200");
+    assert_eq!(request("forged", Some(header(&key(), path, "s1"))), "200", "a header signed by a key the identity doesn't name is ignored, not refused");
+    assert_eq!(request("misdirected", Some(header(&agent, "/api/repos/sc/approve", "s1"))), "200");
+    assert_eq!(recorded(), vec![], "nothing recorded from absent, forged or misdirected headers");
+    // A good one.
+    assert_eq!(request("good", Some(header(&agent, path, "review-1"))), "200");
+    assert_eq!(recorded(), vec![("requester".to_string(), sub.to_string(), Some("review-1".to_string()), "refs/heads/agent/mf-dlf7-good".to_string())]);
+}

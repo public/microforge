@@ -226,6 +226,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     // provider, e.g. ("dev1", "wicket", "spiffe://…/a/dev1"); and who last pushed each branch.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS identities (actor TEXT NOT NULL, provider TEXT NOT NULL, subject TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (actor, provider))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS branch_owner (repo TEXT NOT NULL, git_ref TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
+    // The verified wicket caller of a branch's pusher, review requester and reviewer (mf-dlf.7).
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS branch_callers (repo TEXT NOT NULL, git_ref TEXT NOT NULL, role TEXT NOT NULL, principal TEXT NOT NULL, session TEXT, at TEXT NOT NULL, PRIMARY KEY (repo, git_ref, role))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS schedule_fired (repo TEXT NOT NULL, workflow TEXT NOT NULL, minute TEXT NOT NULL, PRIMARY KEY (repo, workflow, minute))")).with_context(|| format!("setting up {}", path.display()))?;
     // Scoped tokens (mf-ufy.3): the branches it may push (JSON list of patterns), and no merging.
     retry_busy(|| add_column(&c, "tokens", "push", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
@@ -1705,6 +1707,24 @@ pub fn set_branch_owner(c: &Connection, repo: &str, git_ref: &str, actor: &str) 
 pub fn branch_owner(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {
     match c.query_row("SELECT actor FROM branch_owner WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref], |r| r.get(0)) {
         Ok(s) => Ok(Some(s)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A verified wicket caller recorded for a branch in a role: `pusher` (the last push), `requester`
+/// (the last review request) or `reviewer` (the first verdict). The newest of a role replaces the
+/// older, except a reviewer, which stays (see `keep`).
+pub fn set_branch_caller(c: &Connection, repo: &str, git_ref: &str, role: &str, principal: &str, session: Option<&str>, keep: bool) -> Result<()> {
+    let verb = if keep { "INSERT OR IGNORE" } else { "INSERT OR REPLACE" };
+    c.execute(&format!("{verb} INTO branch_callers (repo, git_ref, role, principal, session, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"), params![repo, git_ref, role, principal, session, chrono::Utc::now().to_rfc3339()])?;
+    Ok(())
+}
+
+/// The wicket caller recorded for a branch in a role: (principal, session).
+pub fn branch_caller(c: &Connection, repo: &str, git_ref: &str, role: &str) -> Result<Option<(String, Option<String>)>> {
+    match c.query_row("SELECT principal, session FROM branch_callers WHERE repo = ?1 AND git_ref = ?2 AND role = ?3", params![repo, git_ref, role], |r| Ok((r.get(0)?, r.get(1)?))) {
+        Ok(v) => Ok(Some(v)),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
     }

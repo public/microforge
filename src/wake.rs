@@ -116,8 +116,10 @@ pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fie
     let Some(issue) = crate::base::issue_of(full_ref) else { return };
     let Some(gateway) = gateway(root) else { return };
     let to = crate::store::open(&root.dir).ok().and_then(|c| {
-        let owner = crate::store::branch_owner(&c, repo, full_ref).ok().flatten()?;
-        crate::store::identity(&c, &owner, WICKET).ok().flatten()
+        recorded_to(root, &c, repo, full_ref).or_else(|| {
+            let owner = crate::store::branch_owner(&c, repo, full_ref).ok().flatten()?;
+            crate::store::identity(&c, &owner, WICKET).ok().flatten()
+        })
     });
     let Some(to) = to else { return };
     let mut body = serde_json::json!({
@@ -131,7 +133,7 @@ pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fie
     }
     let what = format!("{kind} on {} for {to}", body["branch"].as_str().unwrap_or("?"));
     std::thread::spawn(move || {
-        match crate::ci_spawn::call(&gateway, "send_message", serde_json::json!({ "to": to, "body": body }), Duration::from_secs(30)) {
+        match crate::ci_spawn::call(&gateway, "send_message", send_args(&to, &body), Duration::from_secs(30)) {
             // Its first lines say where it went and its receipt (routed, or held and why).
             Ok(said) => eprintln!("mf: told {what}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
             Err(e) => eprintln!("mf: telling {what}: {e:#}"),
@@ -148,8 +150,7 @@ pub fn merged(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &str, prev
     std::thread::spawn(move || {
         let Some(issue) = crate::issues::merge_issue(&root, &repo, &full_ref, &sha, previous_main.as_deref()) else { return };
         let Ok(c) = crate::store::open(&root.dir) else { return };
-        let Some(owner) = owner_of(&root, &c, &repo, &full_ref, Some(&issue)) else { return };
-        let Some(to) = crate::store::identity(&c, &owner, WICKET).ok().flatten() else { return };
+        let Some((owner, to)) = route_of(&root, &c, &repo, &full_ref, Some(&issue)) else { return };
         let branch = full_ref.trim_start_matches("refs/heads/");
         let message = format!("merged: {branch} at {sha}; take your next bead");
         let body = serde_json::json!({
@@ -159,6 +160,60 @@ pub fn merged(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &str, prev
         });
         send_each(&gateway, &format!("merged on {branch}"), vec![(to, body)]);
     });
+}
+
+/// A message's recipient with a session: `<spiffe id>#<session>` (a spiffe id has no `#`).
+const SESSION_SEP: char = '#';
+
+/// `to` split into the recipient and its session, if it names one.
+fn split_target(to: &str) -> (&str, Option<&str>) {
+    match to.split_once(SESSION_SEP) {
+        Some((t, s)) => (t, Some(s)),
+        None => (to, None),
+    }
+}
+
+/// The `send_message` arguments for `to` (which may carry a session) and `body`.
+fn send_args(to: &str, body: &serde_json::Value) -> serde_json::Value {
+    let (t, session) = split_target(to);
+    match session {
+        // `if_gone: agent`: a finished session's notice goes to its agent instead (wicket's slice D).
+        Some(s) => serde_json::json!({ "to": t, "body": body, "session": s, "if_gone": "agent" }),
+        None => serde_json::json!({ "to": t, "body": body }),
+    }
+}
+
+/// Whether notices go to the session that asked for them: `[wake] sessions = true`, once every
+/// wicket node speaks protocol 51 and `send_message` takes `session` and `if_gone` (mf-dlf.7).
+fn sessions_on(root: &Root) -> bool {
+    wake_config(root).get("sessions").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Who to tell for a branch and the owner's name for the message (mf-dlf.7): the caller wicket
+/// verified on the branch's last review request, else on its last push (their agent, and their
+/// session when `[wake] sessions` is on), else `owner_of`'s rules with the owner's linked identity.
+pub(crate) fn route_of(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str, issue: Option<&str>) -> Option<(String, String)> {
+    if let Some(to) = recorded_to(root, c, repo, full_ref) {
+        let owner = owner_of(root, c, repo, full_ref, issue).unwrap_or_else(|| split_target(&to).0.to_string());
+        return Some((owner, to));
+    }
+    let owner = owner_of(root, c, repo, full_ref, issue)?;
+    let to = crate::store::identity(c, &owner, WICKET).ok().flatten()?;
+    Some((owner, to))
+}
+
+/// The recipient of the caller wicket verified on the branch's last review request, else its last
+/// push: the agent, with its session when `[wake] sessions` is on.
+fn recorded_to(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str) -> Option<String> {
+    recorded_role_to(root, c, repo, full_ref, "requester").or_else(|| recorded_role_to(root, c, repo, full_ref, "pusher"))
+}
+
+/// The recipient of the caller recorded for the branch in `role`.
+fn recorded_role_to(root: &Root, c: &rusqlite::Connection, repo: &str, full_ref: &str, role: &str) -> Option<String> {
+    crate::store::branch_caller(c, repo, full_ref, role).ok().flatten().map(|(principal, session)| match session {
+        Some(s) if sessions_on(root) => format!("{principal}{SESSION_SEP}{s}"),
+        _ => principal,
+    })
 }
 
 /// Who a branch's owner is for mf-wbi.1's notices and these (mf-wbi.2): the agent in the branch's
@@ -235,8 +290,7 @@ pub fn review_changes(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &s
     std::thread::spawn(move || {
         let Ok(c) = crate::store::open(&root.dir) else { return };
         let issue = crate::base::issue_of(&full_ref);
-        let Some(owner) = owner_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { return };
-        let Some(to) = crate::store::identity(&c, &owner, WICKET).ok().flatten() else { return };
+        let Some((owner, to)) = route_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { return };
         let branch = full_ref.trim_start_matches("refs/heads/");
         let (text, truncated) = first_lines(&comments, 12, 2000);
         let read = format!("mf review show {branch}");
@@ -293,8 +347,7 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
                 continue;
             }
             let issue = crate::base::issue_of(&full_ref);
-            let Some(owner) = owner_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { continue };
-            let Some(to) = crate::store::identity(&c, &owner, WICKET).ok().flatten() else { continue };
+            let Some((owner, to)) = route_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { continue };
             let branch = full_ref.trim_start_matches("refs/heads/");
             let main12 = &main[..12.min(main.len())];
             let why = format!("main moved to {main12}; {branch} conflicts with it in {} and can no longer merge as is", state.conflicts.join(", "));
@@ -421,6 +474,14 @@ pub fn review_requested(root: &Root, repo: &str, full_ref: &str, sha: &str, ci: 
     let mut to: Vec<String> = config.reviewers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
     to.sort();
     to.dedup();
+    // Once a reviewer's session has given a verdict on this branch, its later requests are told to
+    // that session (mf-dlf.7) in place of its agent's default one, and still to the other
+    // reviewers: one reviewer's agent being gone must not leave nobody told.
+    if let Some(r) = recorded_role_to(root, &c, repo, full_ref, "reviewer") {
+        let agent = split_target(&r).0.to_string();
+        to.retain(|t| *t != agent);
+        to.push(r);
+    }
     let body = serde_json::json!({
         "kind": "review_requested", "repo": repo, "branch": full_ref.trim_start_matches("refs/heads/"),
         "issue": crate::base::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
@@ -573,8 +634,9 @@ pub fn ci_finished(root: &Root, repo: &str, full_ref: &str, note: &crate::base::
         if crate::store::ci_finished_told(&c, &repo, &full_ref, &note.sha).unwrap_or(true) {
             return;
         }
-        let Some(owner) = notice_owner(&root, &c, &repo, &full_ref) else { return };
-        let Some(to) = crate::store::identity(&c, &owner, WICKET).ok().flatten() else { return };
+        let recorded = recorded_to(&root, &c, &repo, &full_ref);
+        let Some(owner) = notice_owner(&root, &c, &repo, &full_ref).or_else(|| recorded.as_ref().map(|t| split_target(t).0.to_string())) else { return };
+        let Some(to) = recorded.or_else(|| crate::store::identity(&c, &owner, WICKET).ok().flatten()) else { return };
         let branch = full_ref.trim_start_matches("refs/heads/");
         let issue = crate::base::issue_of(&full_ref);
         let (summary, truncated) = clip_lines(note.summary.as_deref().unwrap_or(""), 12, 2000);
@@ -959,7 +1021,7 @@ fn send_each(gateway: &str, what: &str, to: Vec<(String, serde_json::Value)>) {
     let (gateway, what) = (gateway.to_string(), what.to_string());
     std::thread::spawn(move || {
         for (t, b) in to {
-            match crate::ci_spawn::call(&gateway, "send_message", serde_json::json!({ "to": t, "body": b }), Duration::from_secs(30)) {
+            match crate::ci_spawn::call(&gateway, "send_message", send_args(&t, &b), Duration::from_secs(30)) {
                 Ok(said) => eprintln!("mf: told {what} for {t}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
                 Err(e) => eprintln!("mf: telling {what} for {t}: {e:#}"),
             }
@@ -1180,6 +1242,136 @@ mod tests {
         assert!(comments.starts_with("1. line 1\n2. line 2") && !comments.contains("15. line 15"), "the first lines, not all of it: {b}");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(got.lock().unwrap().len(), 1, "nobody else was told: {:?}", got.lock().unwrap());
+    }
+
+    fn caller(agent: &str, session: Option<&str>) -> crate::caller::Caller {
+        crate::caller::Caller { principal: format!("spiffe://t/t/default/z/z/a/{agent}"), session: session.map(str::to_string), run: None }
+    }
+
+    #[test]
+    fn a_push_and_a_review_request_record_the_verified_caller_and_none_without_one() {
+        // mf-dlf.7 (a): the caller wicket verified is kept per branch, by role.
+        let f = fx();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let branch = "agent/mf-5-rec";
+        f.commit(branch, Some("main"), "work");
+        let full = format!("refs/heads/{branch}");
+        f.forge.request_review(&f.owner, "r", branch, None, None).unwrap();
+        assert_eq!(crate::store::branch_caller(&c, "r", &full, "requester").unwrap(), None, "no verified caller: nothing recorded");
+        {
+            let _g = crate::caller::serving(Some(caller("dev1", Some("s1"))));
+            f.forge.request_review(&f.owner, "r", branch, Some("again".into()), None).unwrap();
+        }
+        assert_eq!(crate::store::branch_caller(&c, "r", &full, "requester").unwrap(), Some(("spiffe://t/t/default/z/z/a/dev1".into(), Some("s1".into()))));
+        crate::hook_commands::record_pusher_caller(&f.forge.root.dir, "r", &full, Some("spiffe://t/t/default/z/z/a/dev2".into()), Some("s9".into()));
+        assert_eq!(crate::store::branch_caller(&c, "r", &full, "pusher").unwrap(), Some(("spiffe://t/t/default/z/z/a/dev2".into(), Some("s9".into()))));
+        crate::hook_commands::record_pusher_caller(&f.forge.root.dir, "r", &full, None, None);
+        crate::hook_commands::record_pusher_caller(&f.forge.root.dir, "r", &full, Some(String::new()), None);
+        assert_eq!(crate::store::branch_caller(&c, "r", &full, "pusher").unwrap().unwrap().0, "spiffe://t/t/default/z/z/a/dev2", "an absent caller leaves the last one");
+    }
+
+    #[test]
+    fn the_requesters_session_is_told_before_the_pushers_and_both_before_the_old_rules() {
+        // mf-dlf.7 (c), through a merge notice: requester session, then pusher session, then the
+        // requester/assignee/pusher rules and their linked identity.
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\nsessions = true\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        let route = |branch: &str| {
+            let full = format!("refs/heads/{branch}");
+            route_of(&f.forge.root, &c, "r", &full, Some("mf-5")).map(|(_, to)| to)
+        };
+        let branch = "agent/mf-5-order";
+        f.commit(branch, Some("main"), "work");
+        let full = format!("refs/heads/{branch}");
+        crate::store::set_branch_owner(&c, "r", &full, "dev1").unwrap();
+        assert_eq!(route(branch).as_deref(), Some("spiffe://t/z/wicket-dev/a/dev1"), "the old rules, as before");
+        crate::store::set_branch_caller(&c, "r", &full, "pusher", "spiffe://t/t/default/z/z/a/pusher", Some("ps"), false).unwrap();
+        assert_eq!(route(branch).as_deref(), Some("spiffe://t/t/default/z/z/a/pusher#ps"), "the pusher's session beats the rules");
+        crate::store::set_branch_caller(&c, "r", &full, "requester", "spiffe://t/t/default/z/z/a/req", Some("rs"), false).unwrap();
+        assert_eq!(route(branch).as_deref(), Some("spiffe://t/t/default/z/z/a/req#rs"), "the requester's beats the pusher's");
+        // The wire: the session and the fallback to the agent.
+        assert_eq!(send_args("spiffe://x#rs", &serde_json::json!({})), serde_json::json!({ "to": "spiffe://x", "body": {}, "session": "rs", "if_gone": "agent" }));
+        assert_eq!(send_args("spiffe://x", &serde_json::json!({})), serde_json::json!({ "to": "spiffe://x", "body": {} }));
+        // With sessions off (wicket not at protocol 51), the agent only.
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        assert_eq!(route(branch).as_deref(), Some("spiffe://t/t/default/z/z/a/req"));
+        let _ = got;
+    }
+
+    #[test]
+    fn two_sessions_sharing_one_token_hear_only_their_own_branchs_notices() {
+        // mf-dlf.7 (d): two sessions of one agent request review on two branches with one mf token;
+        // each branch's changes verdict goes to the session that asked for it, nobody else's.
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\nsessions = true\n")).unwrap();
+        for (branch, session) in [("agent/mf-6-a", "sess-a"), ("agent/mf-7-b", "sess-b")] {
+            f.commit(branch, Some("main"), branch);
+            let _g = crate::caller::serving(Some(caller("dev1", Some(session))));
+            f.forge.request_review(&f.owner, "r", branch, None, None).unwrap();
+        }
+        f.forge.review(&f.owner, "r", "agent/mf-6-a", "changes", Some("fix a".into())).unwrap();
+        let sent = crate::testfx::messages(&got, 1);
+        std::thread::sleep(Duration::from_millis(300));
+        let sent2 = got.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent2.len(), 1, "one notice, to one session: {sent2:?}");
+        assert_eq!((sent[0]["to"].as_str(), sent[0]["session"].as_str(), sent[0]["if_gone"].as_str()), (Some("spiffe://t/t/default/z/z/a/dev1"), Some("sess-a"), Some("agent")), "{:?}", sent[0]);
+        f.forge.review(&f.owner, "r", "agent/mf-7-b", "changes", Some("fix b".into())).unwrap();
+        let sent = crate::testfx::messages(&got, 2);
+        assert_eq!(sent[1]["session"].as_str(), Some("sess-b"), "{sent:?}");
+        assert_eq!(sent[1]["body"]["branch"].as_str(), Some("agent/mf-7-b"));
+    }
+
+    #[test]
+    fn a_re_request_after_changes_also_goes_to_the_reviewer_session_that_gave_the_first_verdict() {
+        // mf-dlf.7 (e): a configured reviewer's first verdict records its (agent, session); the next
+        // request on the branch is told to that session in place of its agent's default one, and
+        // still to the other reviewers. A verdict from anyone else records nothing and a later
+        // reviewer's doesn't move it.
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\nsessions = true\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\", \"rev2\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "rev1", WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
+        crate::store::identity_set(&c, "rev2", WICKET, "spiffe://t/z/wicket-review/a/rev2").unwrap();
+        let as_agent = |a: &str| Principal { user: "alex".into(), role: Role::Agent, agent: Some(a.into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        // A reviewer's caller is its linked identity, as wicket's identity names it.
+        let rev_caller = |a: &str, s: &str| crate::caller::Caller { principal: format!("spiffe://t/z/wicket-review/a/{a}"), session: Some(s.into()), run: None };
+        let branch = "agent/mf-8-rr";
+        let full = format!("refs/heads/{branch}");
+        f.commit(branch, Some("main"), "work");
+        f.forge.request_review(&f.owner, "r", branch, None, None).unwrap();
+        assert_eq!(crate::testfx::messages(&got, 2).len(), 2, "the first request goes to both reviewers");
+        // The branch's own author, or any other token, is no reviewer: its verdict records nothing.
+        {
+            let _g = crate::caller::serving(Some(caller("author", Some("as"))));
+            f.forge.review(&as_agent("author"), "r", branch, "changes", Some("my own note".into())).unwrap();
+        }
+        assert_eq!(crate::store::branch_caller(&c, "r", &full, "reviewer").unwrap(), None, "a non-reviewer's verdict captures nothing");
+        {
+            let _g = crate::caller::serving(Some(rev_caller("rev2", "rv-1")));
+            f.forge.review(&as_agent("rev2"), "r", branch, "changes", Some("fix it".into())).unwrap();
+        }
+        {
+            let _g = crate::caller::serving(Some(rev_caller("rev1", "rv-9")));
+            f.forge.review(&as_agent("rev1"), "r", branch, "changes", Some("and this".into())).unwrap();
+        }
+        assert_eq!(crate::store::branch_caller(&c, "r", &full, "reviewer").unwrap(), Some(("spiffe://t/z/wicket-review/a/rev2".into(), Some("rv-1".into()))), "the first reviewer verdict's session stays");
+        std::thread::sleep(Duration::from_millis(500));
+        let before = got.lock().unwrap().len();
+        f.commit(branch, Some(branch), "more");
+        f.forge.request_review(&f.owner, "r", branch, None, None).unwrap();
+        crate::testfx::messages(&got, before + 2);
+        std::thread::sleep(Duration::from_millis(500));
+        let all = got.lock().unwrap().clone();
+        let mut new: Vec<(String, Option<String>)> = all[before..].iter().filter(|m| m["body"]["kind"] == "review_requested").map(|m| (m["to"].as_str().unwrap().to_string(), m["session"].as_str().map(str::to_string))).collect();
+        new.sort();
+        assert_eq!(new, vec![("spiffe://t/z/wicket-review/a/rev1".to_string(), None), ("spiffe://t/z/wicket-review/a/rev2".to_string(), Some("rv-1".to_string()))], "{all:?}");
     }
 
     #[test]

@@ -115,6 +115,10 @@ pub fn load(root: &Root) -> Result<Vec<Issuer>> {
     struct Auth {
         #[serde(default)]
         oidc: Vec<Issuer>,
+        /// `[auth.caller]` (caller.rs, mf-dlf.7) is read there.
+        #[serde(default)]
+        #[allow(dead_code)]
+        caller: Option<toml::Value>,
     }
     let a: Auth = v.try_into().with_context(|| format!("{}: [auth]", root.config.display()))?;
     for i in &a.oidc {
@@ -208,9 +212,9 @@ pub fn looks_like_jwt(t: &str) -> bool {
 
 /// One public key of a JWKS.
 #[derive(Debug, Clone, Deserialize)]
-struct Jwk {
+pub(crate) struct Jwk {
     kty: String,
-    kid: Option<String>,
+    pub(crate) kid: Option<String>,
     alg: Option<String>,
     #[serde(rename = "use")]
     use_: Option<String>,
@@ -219,6 +223,13 @@ struct Jwk {
     y: Option<String>,
     n: Option<String>,
     e: Option<String>,
+}
+
+impl Jwk {
+    /// An Ed25519 public key from its base64url `x` (a `cnf` key of a wicket identity, mf-dlf.7).
+    pub(crate) fn ed25519(x: &str) -> Jwk {
+        Jwk { kty: "OKP".into(), kid: None, alg: None, use_: None, crv: Some("Ed25519".into()), x: Some(x.into()), y: None, n: None, e: None }
+    }
 }
 
 #[derive(Default)]
@@ -303,7 +314,7 @@ fn keys_for(i: &Issuer, kid: Option<&str>) -> Result<Vec<Jwk>> {
     }
 }
 
-fn verify_sig(alg: &str, k: &Jwk, msg: &[u8], sig: &[u8]) -> bool {
+pub(crate) fn verify_sig(alg: &str, k: &Jwk, msg: &[u8], sig: &[u8]) -> bool {
     use ring::signature as s;
     let dec = |v: &Option<String>| v.as_deref().and_then(|v| B64.decode(v).ok());
     match (alg, k.kty.as_str()) {
