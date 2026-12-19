@@ -21,5 +21,6 @@ jobs:
           else
             cargo nextest run --offline --locked --profile ci --cargo-quiet -E 'not binary(e2e)' || status=$?
           fi
-          cp target/nextest/ci/junit.xml "$MF_OUT/junit.xml" || true
+          mkdir -p "$MF_OUT/artifacts"
+          cp target/nextest/ci/junit.xml "$MF_OUT/artifacts/junit.xml" || true
           exit "$status"

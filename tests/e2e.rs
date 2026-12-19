@@ -67,6 +67,55 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// One HTTP call recorded by a fake server: method, path and JSON body.
+type Call = (String, String, serde_json::Value);
+
+/// A Vec a fake server thread appends to, with a condition wait: tests wait on the condition
+/// with a deadline instead of polling on a sleep.
+struct WaitVec<T> {
+    inner: std::sync::Mutex<Vec<T>>,
+    cv: std::sync::Condvar,
+}
+
+impl<T> Default for WaitVec<T> {
+    fn default() -> Self {
+        Self { inner: std::sync::Mutex::new(Vec::new()), cv: std::sync::Condvar::new() }
+    }
+}
+
+impl<T> std::ops::Deref for WaitVec<T> {
+    type Target = std::sync::Mutex<Vec<T>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<T: std::fmt::Debug> WaitVec<T> {
+    fn push(&self, v: T) {
+        self.inner.lock().unwrap().push(v);
+        self.cv.notify_all();
+    }
+
+    fn wait<R>(&self, what: &str, timeout: Duration, mut f: impl FnMut(&Vec<T>) -> Option<R>) -> R {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            if let Some(r) = f(&g) {
+                return r;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "never: {what}: {:?}", *g);
+            let (next, _) = self.cv.wait_timeout(g, left).unwrap();
+            g = next;
+        }
+    }
+
+    fn wait_until(&self, what: &str, timeout: Duration, mut f: impl FnMut(&Vec<T>) -> bool) {
+        self.wait(what, timeout, |v| f(v).then_some(()));
+    }
+}
+
 fn start(root: &Path) -> Server {
     let sandboxed = bwrap_works();
     if !sandboxed {
@@ -1446,15 +1495,14 @@ fn the_signed_mf_cli_is_served_with_no_token_and_verifies_with_the_pinned_key_an
     let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
     ok(&mf(&s, &owner, &["-R", "microforge", "ci", "wait", "agent/mf-smm-build", "--timeout", "180"]));
     ok(&mf(&s, &owner, &["-R", "microforge", "merge", "agent/mf-smm-build"]));
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        let o = mf(&s, &owner, &["-R", "microforge", "package", "show", "mf-main", &sha, "--json"]);
-        if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("mf.sig") {
-            break;
+    wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
+        let published = api_get(&s, &owner, &format!("/api/repos/microforge/packages/mf-main/{sha}")).is_some_and(|v| v.to_string().contains("mf.sig"));
+        if published {
+            Ok(())
+        } else {
+            Err(format!("signed mf-main {sha} never published"))
         }
-        assert!(Instant::now() < deadline, "signed mf-main {sha} never published");
-        std::thread::sleep(Duration::from_millis(300));
-    }
+    });
     let pkg_file = |file: &str| -> Vec<u8> {
         let r = ureq::get(&format!("{}/api/repos/microforge/packages/mf-main/{sha}/{file}", s.url))
             .set("Authorization", &format!("Bearer {owner}"))
@@ -1476,15 +1524,18 @@ fn the_signed_mf_cli_is_served_with_no_token_and_verifies_with_the_pinned_key_an
     assert_ne!(bin, std::fs::read(MF).unwrap(), "not the running server's binary");
     // The real workflow shape: a signed publish, an independent gating job, and a dependent job
     // that fetches the signed package; the dependent sees it (no A-needs-B/B-waits-for-A deadlock).
-    let deadline_deploy = Instant::now() + Duration::from_secs(30);
-    while !deploy_fetched.exists() {
-        if Instant::now() >= deadline_deploy {
+    let deploy_deadline = Instant::now() + Duration::from_secs(30);
+    wait_for(Duration::from_secs(30), Duration::from_millis(25), || {
+        if deploy_fetched.exists() {
+            Ok(())
+        } else if Instant::now() >= deploy_deadline {
             let note = String::from_utf8_lossy(&mf(&s, &owner, &["-R", "microforge", "commit", &sha, "--json"]).stdout).to_string();
             let log = mf(&s, &owner, &["-R", "microforge", "ci", "log", &sha, "--job", "build/deploy"]).stdout;
-            panic!("the dependent deploy job never fetched the signed CLI; note: {note}; log: {}", String::from_utf8_lossy(&log));
+            Err(format!("the dependent deploy job never fetched the signed CLI; note: {note}; log: {}", String::from_utf8_lossy(&log)))
+        } else {
+            Err("the dependent deploy job has not fetched the signed CLI yet".to_string())
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    });
     assert_eq!(std::fs::read(&deploy_fetched).unwrap(), bin, "deploy fetched the signed published build");
     let sig = get("/api/cli/mf.sig").unwrap().into_string().unwrap();
     assert_eq!(sig, published_sig);
@@ -1549,19 +1600,14 @@ fn the_signed_mf_cli_is_served_with_no_token_and_verifies_with_the_pinned_key_an
         head
     };
     let wait_files = |version: &str, signed: bool| -> serde_json::Value {
-        let deadline = Instant::now() + Duration::from_secs(180);
-        loop {
-            let o = mf(&s, &owner, &["-R", "microforge", "package", "show", "mf-main", version, "--json"]);
-            if o.status.success() {
-                let v = json(&o);
+        wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
+            let ready = api_get(&s, &owner, &format!("/api/repos/microforge/packages/mf-main/{version}")).is_some_and(|v| {
                 let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
-                if files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed {
-                    return v;
-                }
-            }
-            assert!(Instant::now() < deadline, "mf-main {version} never published (signed={signed})");
-            std::thread::sleep(Duration::from_millis(300));
-        }
+                files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed
+            });
+            if ready { Ok(()) } else { Err(format!("mf-main {version} never published (signed={signed})")) }
+        });
+        json(&mf(&s, &owner, &["-R", "microforge", "package", "show", "mf-main", version, "--json"]))
     };
     // The merge that removes sign was built by main's still-signing workflow: signed.
     let signed2 = merge_branch("agent/mf-smm-remove-sign", NO_SIGN.as_bytes());
@@ -1624,19 +1670,13 @@ fn build_sh_requires_a_signature_only_when_the_commit_declares_one() {
     const BODY: &str = "jobs:\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho mf build\\n' > dist/mf\n          chmod 755 dist/mf\n          (cd dist && sha256sum mf > mf.sha256)\n    publish:\n      package: mf-main\n      version: ${MF_SHA}\n      files: [dist/mf, dist/mf.sha256]\n";
     const SIGN: &str = "jobs:\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho mf build\\n' > dist/mf\n          chmod 755 dist/mf\n          (cd dist && sha256sum mf > mf.sha256)\n    publish:\n      package: mf-main\n      version: ${MF_SHA}\n      files: [dist/mf, dist/mf.sha256]\n      sign: [dist/mf]\n";
     let wait_pkg = |version: &str, signed: bool| {
-        let deadline = Instant::now() + Duration::from_secs(180);
-        loop {
-            let o = mf(&s, &owner, &["-R", "microforge", "package", "show", "mf-main", version, "--json"]);
-            if o.status.success() {
-                let v = json(&o);
+        wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
+            let ready = api_get(&s, &owner, &format!("/api/repos/microforge/packages/mf-main/{version}")).is_some_and(|v| {
                 let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
-                if files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed {
-                    return;
-                }
-            }
-            assert!(Instant::now() < deadline, "mf-main {version} never published (signed={signed})");
-            std::thread::sleep(Duration::from_millis(300));
-        }
+                files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed
+            });
+            if ready { Ok(()) } else { Err(format!("mf-main {version} never published (signed={signed})")) }
+        });
     };
     let merge_wf = |branch: &str, wf: &str, first: bool| -> String {
         if first {
@@ -2732,12 +2772,11 @@ fn a_signed_build_waits_for_the_whole_run_and_a_superseded_run_takes_the_newer_o
     let note = |sha: &str| json(&mf(&s, &owner, &["-R", "sg", "commit", sha, "--json"]));
     let suite = |sha: &str| note(sha)["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == "e2e/suite").cloned().unwrap_or_default();
     let published = |sha: &str| mf(&s, &owner, &["-R", "sg", "package", "show", "w-main", sha, "--json"]).status.success();
+    let api_note = |sha: &str| api_get(&s, &owner, &format!("/api/repos/sg/commits/{sha}")).unwrap_or_default();
+    let api_suite = |sha: &str| api_note(sha)["ci"]["jobs"].as_array().into_iter().flatten().find(|j| j["job"] == "e2e/suite").cloned().unwrap_or_default();
+    let api_published = |sha: &str| api_get(&s, &owner, &format!("/api/repos/sg/packages/w-main/{sha}")).is_some();
     let wait_for = |what: &str, f: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !f() {
-            assert!(Instant::now() < deadline, "never: {what}");
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        crate::wait_for(Duration::from_secs(60), Duration::from_millis(100), || f().then_some(()).ok_or_else(|| format!("never: {what}")));
     };
     let land = |branch: &str, verdict: &str| -> String {
         std::fs::write(work.join("VERDICT"), verdict).unwrap();
@@ -2749,7 +2788,7 @@ fn a_signed_build_waits_for_the_whole_run_and_a_superseded_run_takes_the_newer_o
         assert_eq!(json(&mf(&s, &owner, &["-R", "sg", "ci", "wait", branch, "--timeout", "60", "--json"]))["ci"]["status"], "pass");
         ok(&mf(&s, &owner, &["-R", "sg", "merge", branch]));
         let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
-        wait_for("its e2e queued", &|| suite(&sha)["status"] == "running");
+        wait_for("its e2e queued", &|| api_suite(&sha)["status"] == "running");
         sha
     };
     let runner = || {
@@ -2760,29 +2799,29 @@ fn a_signed_build_waits_for_the_whole_run_and_a_superseded_run_takes_the_newer_o
 
     // A's build passed and its e2e waits for a runner: nothing is signed or published yet.
     let a = land("agent/a", "pass");
-    wait_for("A's build done", &|| note(&a)["ci"]["jobs"].as_array().unwrap().iter().any(|j| j["job"] == "build/build" && j["status"] == "pass"));
+    wait_for("A's build done", &|| api_note(&a)["ci"]["jobs"].as_array().unwrap().iter().any(|j| j["job"] == "build/build" && j["status"] == "pass"));
     assert!(!published(&a), "published before its e2e ran");
     // B lands: A's e2e is superseded, and A's run is pending on B's, still unpublished.
     let b = land("agent/b", "fail");
-    wait_for("A pending", &|| note(&a)["ci"]["status"] == "pending");
+    wait_for("A pending", &|| api_note(&a)["ci"]["status"] == "pending");
     assert_eq!(suite(&a)["status"], "pending", "{}", note(&a));
     assert!(!published(&a));
     // B's e2e fails: B fails, A takes its outcome, and neither is ever signed or published.
     assert!(runner().contains(&b[..12]));
-    wait_for("B failed", &|| note(&b)["ci"]["status"] == "fail");
-    wait_for("A took B's outcome", &|| note(&a)["ci"]["status"] == "fail");
+    wait_for("B failed", &|| api_note(&b)["ci"]["status"] == "fail");
+    wait_for("A took B's outcome", &|| api_note(&a)["ci"]["status"] == "fail");
     assert_eq!(suite(&a)["status"], "fail", "{}", note(&a));
     assert!(!published(&a) && !published(&b));
     // C and D pass: C's e2e superseded by D's, which passes; both are signed and published.
     let c = land("agent/c", "pass");
     let d = land("agent/d", "pass");
-    wait_for("C pending", &|| note(&c)["ci"]["status"] == "pending");
+    wait_for("C pending", &|| api_note(&c)["ci"]["status"] == "pending");
     assert!(!published(&c) && !published(&d));
     assert!(runner().contains(&d[..12]));
-    wait_for("D passed", &|| note(&d)["ci"]["status"] == "pass");
-    wait_for("C passed with D", &|| note(&c)["ci"]["status"] == "pass");
-    wait_for("D published", &|| published(&d));
-    wait_for("C published", &|| published(&c));
+    wait_for("D passed", &|| api_note(&d)["ci"]["status"] == "pass");
+    wait_for("C passed with D", &|| api_note(&c)["ci"]["status"] == "pass");
+    wait_for("D published", &|| api_published(&d));
+    wait_for("C published", &|| api_published(&c));
     let files = json(&mf(&s, &owner, &["-R", "sg", "package", "show", "w-main", &d, "--json"]));
     let names: Vec<&str> = files["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["w-x.tar.gz", "w-x.tar.gz.sig"], "signed");
@@ -3011,15 +3050,39 @@ fn a_publishing_job_with_a_dependent_waits_for_its_gate_and_publishes_nothing_if
     assert!(!published(), "nothing may be published after its gate failed");
 }
 
+/// Wait on a condition with a deadline, retrying with a short backoff; the last failure's
+/// detail is reported on timeout so a slow run still says what was missing.
+fn wait_for<R>(timeout: Duration, max_pause: Duration, mut check: impl FnMut() -> Result<R, String>) -> R {
+    let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(10).min(max_pause);
+    loop {
+        match check() {
+            Ok(v) => return v,
+            Err(why) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "timed out after {timeout:?}: {why}");
+                std::thread::sleep(left.min(pause));
+                pause = (pause * 2).min(max_pause);
+            }
+        }
+    }
+}
+
+/// GET a server API path with a token, without spawning the mf CLI, for waiting on state.
+fn api_get(s: &Server, tok: &str, path: &str) -> Option<serde_json::Value> {
+    let r = ureq::get(&format!("{}{}", s.url, path)).set("Authorization", &format!("Bearer {tok}")).call().ok()?;
+    r.into_json().ok()
+}
+
 /// What the fake bd serve received: each POST's path and JSON body.
-type Received = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+type Received = std::sync::Arc<WaitVec<(String, serde_json::Value)>>;
 
 /// A stand-in for bd serve's comment endpoint: every POST's path and JSON body, as received.
 fn fake_bd_serve() -> (String, Received) {
     use std::io::{BufRead, Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
-    let got = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let got: Received = Default::default();
     let g = got.clone();
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
@@ -3044,7 +3107,7 @@ fn fake_bd_serve() -> (String, Received) {
             let mut body = vec![0; len];
             let _ = r.read_exact(&mut body);
             if method == "POST" {
-                g.lock().unwrap().push((path, serde_json::from_slice(&body).unwrap_or_default()));
+                g.push((path, serde_json::from_slice(&body).unwrap_or_default()));
                 let _ = (&s).write_all(b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
             } else {
                 let _ = (&s).write_all(b"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 21\r\nconnection: close\r\n\r\n{\"error\":\"not here\"}");
@@ -3078,7 +3141,7 @@ fn a_merge_closes_its_issue_and_tells_its_owner_unless_it_is_an_epic_or_has_open
     ] {
         issues.lock().unwrap().insert(id.into(), serde_json::json!({ "id": id, "title": id, "status": status, "issue_type": kind, "assignee": assignee }));
     }
-    let closes: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> = Default::default();
+    let closes = std::sync::Arc::new(WaitVec::<(String, serde_json::Value)>::default());
     let (is, cl) = (issues.clone(), closes.clone());
     std::thread::spawn(move || {
         for mut r in server.incoming_requests() {
@@ -3101,7 +3164,7 @@ fn a_merge_closes_its_issue_and_tells_its_owner_unless_it_is_an_epic_or_has_open
                     }
                 } else if method == "POST" && path.ends_with(":close") {
                     let id = path.trim_start_matches("/v0/beads/issues/").trim_end_matches(":close").to_string();
-                    cl.lock().unwrap().push((id.clone(), body.clone()));
+                    cl.push((id.clone(), body.clone()));
                     if let Some(v) = is.get_mut(&id) {
                         v["status"] = serde_json::json!("closed");
                     }
@@ -3151,11 +3214,8 @@ fn a_merge_closes_its_issue_and_tells_its_owner_unless_it_is_an_epic_or_has_open
     let sha22 = land("feature/plain", "work\n\nPart of mf-22.");
     let sha23 = land("agent/mf-23-done", "child is already closed");
     let close_for = |id: &str| closes.lock().unwrap().iter().find(|(i, _)| i == id).map(|(_, b)| b.clone());
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while closes.lock().unwrap().len() < 3 {
-        assert!(Instant::now() < deadline, "closes so far: {:?}", closes.lock().unwrap());
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    closes.wait_until("the expected closes", Duration::from_secs(120), |v| v.len() >= 3);
+    // Negative window: give any close the rules forbid time to arrive.
     std::thread::sleep(Duration::from_secs(1));
     let mut closed: Vec<String> = closes.lock().unwrap().iter().map(|(i, _)| i.clone()).collect();
     closed.sort();
@@ -3166,11 +3226,7 @@ fn a_merge_closes_its_issue_and_tells_its_owner_unless_it_is_an_epic_or_has_open
     assert_eq!(close_for("mf-9").unwrap()["actor"], "microforge");
     assert!(close_for("mf-20").is_none(), "an epic stays open");
     assert!(close_for("mf-21").is_none(), "an issue with an open child stays open");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while got.lock().unwrap().len() < 5 {
-        assert!(Instant::now() < deadline, "messages: {:?}", got.lock().unwrap());
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    got.wait_until("the merged notices", Duration::from_secs(120), |v| v.len() >= 5);
     let calls = got.lock().unwrap().clone();
     let merged = |branch: &str| calls.iter().find(|(tool, a)| tool == "send_message" && a["body"]["kind"] == "merged" && a["body"]["branch"] == branch).cloned();
     let m9 = merged("agent/mf-9-close").unwrap_or_else(|| panic!("no merged notice for mf-9: {calls:?}"));
@@ -3210,11 +3266,8 @@ fn mf_writes_merges_and_ci_changes_on_the_branchs_issue() {
         let _ = mf(&s, &owner, &["-R", "is", "ci", "wait", branch, "--timeout", "180"]);
     };
     let comments = |n: usize| {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while got.lock().unwrap().len() < n {
-            assert!(Instant::now() < deadline, "only {:?}", got.lock().unwrap());
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        got.wait_until("comments", Duration::from_secs(120), |v| v.len() >= n);
+        // Negative window: a duplicate or stray comment after the expected one still fails.
         std::thread::sleep(Duration::from_millis(500));
         got.lock().unwrap().clone()
     };
@@ -3252,7 +3305,7 @@ fn mf_writes_merges_and_ci_changes_on_the_branchs_issue() {
 }
 
 /// A stand-in for wicket's gateway: each MCP tools/call it gets (tool name, arguments).
-type GatewayCalls = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+type GatewayCalls = std::sync::Arc<WaitVec<(String, serde_json::Value)>>;
 
 fn fake_gateway() -> (String, GatewayCalls) {
     use std::io::{BufRead, Read, Write};
@@ -3276,7 +3329,7 @@ fn fake_gateway() -> (String, GatewayCalls) {
             let mut body = vec![0; len];
             let _ = r.read_exact(&mut body);
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            g.lock().unwrap().push((v["params"]["name"].as_str().unwrap_or("").to_string(), v["params"]["arguments"].clone()));
+            g.push((v["params"]["name"].as_str().unwrap_or("").to_string(), v["params"]["arguments"].clone()));
             let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "sent to its live run\nreceipt: {\"state\":\"routed\"}" }] } }).to_string();
             let _ = (&s).write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
         }
@@ -3313,15 +3366,14 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
         let _ = a(&["ci", "wait", branch, "--timeout", "60"]);
         ok(&a(&["merge", "--queue", "--force", branch]));
         let bare = root.join("repos/red.git");
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
+        wait_for(Duration::from_secs(60), Duration::from_millis(100), || {
             let main = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["log", "-1", "--format=%s", "main"]).output().unwrap());
             if main.trim() == branch {
-                break;
+                Ok(())
+            } else {
+                Err(format!("{branch} never merged"))
             }
-            assert!(Instant::now() < deadline, "{branch} never merged: {}", ok(&a(&["queue"])));
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        });
         ok(&git(&work, &["fetch", "-q", "origin"]));
     };
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-1-base"]));
@@ -3337,15 +3389,10 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
     ok(&mf(&s, &owner, &["-R", "red", "merge", "agent/mf-1-base"]));
     ok(&git(&work, &["fetch", "-q", "origin"]));
     let main_msgs = |n: usize| -> Vec<(String, serde_json::Value)> {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let v: Vec<(String, serde_json::Value)> = got.lock().unwrap().iter().filter(|(_, a)| a["body"]["kind"].as_str().is_some_and(|k| k.starts_with("main_"))).map(|(_, a)| (a["to"].as_str().unwrap_or("").to_string(), a["body"].clone())).collect();
-            if v.len() >= n {
-                return v;
-            }
-            assert!(Instant::now() < deadline, "only {} main messages: {v:?}", v.len());
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        got.wait("main messages", Duration::from_secs(60), |v| {
+            let main: Vec<(String, serde_json::Value)> = v.iter().filter(|(_, a)| a["body"]["kind"].as_str().is_some_and(|k| k.starts_with("main_"))).map(|(_, a)| (a["to"].as_str().unwrap_or("").to_string(), a["body"].clone())).collect();
+            (main.len() >= n).then_some(main)
+        })
     };
     land("agent/mf-2-breaks", &|| std::fs::write(work.join("broken"), "x").unwrap());
     let m = main_msgs(2);
@@ -3361,15 +3408,7 @@ fn a_red_main_tells_the_merges_queuer_and_the_repos_watchers() {
     assert!(said("spiffe://t/z/wicket-dev/a/dev1").contains("If one of these commits is yours") && said("spiffe://t/z/wicket-dev/a/dev1").contains("mf merge --queue --first"), "{m:?}");
     assert!(said("spiffe://t/z/wicket-review/a/reviewer").contains("If no one has claimed") && said("spiffe://t/z/wicket-review/a/reviewer").contains("suspects:"), "{m:?}");
     // Still red when the follow-up is due (2 s here) and no issue claimed: both are told again.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        let n = got.lock().unwrap().iter().filter(|(_, a)| a["body"]["kind"] == "main_still_red").count();
-        if n >= 2 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no follow-up: {:?}", got.lock().unwrap());
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    got.wait_until("the main_still_red follow-ups", Duration::from_secs(120), |v| v.iter().filter(|(_, a)| a["body"]["kind"] == "main_still_red").count() >= 2);
     got.lock().unwrap().retain(|(_, a)| a["body"]["kind"] != "main_still_red");
     assert_eq!(m[0].1["range"][0]["branch"], "agent/mf-2-breaks", "{m:?}");
     assert_eq!(m[0].1["range"][0]["owner"], "dev1", "{m:?}");
@@ -3485,13 +3524,9 @@ fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
         let _ = mf(&s, &owner, &["-R", "wk", "ci", "wait", branch, "--timeout", "180"]);
     };
     let messages = |n: usize| -> Vec<serde_json::Value> {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while got.lock().unwrap().len() < n {
-            assert!(Instant::now() < deadline, "only {} messages", got.lock().unwrap().len());
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        let calls = got.wait("messages", Duration::from_secs(120), |v| (v.len() >= n).then(|| v.clone()));
+        // Negative window: a duplicate or misdirected message after the expected one still fails.
         std::thread::sleep(Duration::from_millis(300));
-        let calls = got.lock().unwrap().clone();
         for (tool, args) in &calls {
             assert_eq!((tool.as_str(), args["to"].as_str()), ("send_message", Some("spiffe://t/z/wicket-dev/a/dev1")), "{args}");
         }
@@ -3535,7 +3570,7 @@ fn mf_tells_a_branchs_owner_through_its_linked_wicket_identity() {
 
 /// A stand-in for bd serve's issue routes (mf-pvx.7): creates answer `{"id": "is-<n>"}`, a GET
 /// answers each issue's status (closed once listed in the second value), comments are recorded.
-type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
+type Calls = std::sync::Arc<WaitVec<Call>>;
 
 fn fake_bd_issues() -> (String, Calls, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, Read, Write};
@@ -3577,7 +3612,7 @@ fn fake_bd_issues() -> (String, Calls, std::sync::Arc<std::sync::Mutex<Vec<Strin
                 }
                 _ => serde_json::json!({}),
             };
-            g.lock().unwrap().push((method, path, serde_json::from_slice(&body).unwrap_or_default()));
+            g.push((method, path, serde_json::from_slice(&body).unwrap_or_default()));
             let a = answer.to_string();
             let _ = (&s).write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{a}", a.len()).as_bytes());
         }
@@ -3623,45 +3658,42 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
         ok(&mf(&s, &owner, &["-R", "mn", "merge", &format!("agent/mf-{n}-x")]));
         ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string()
     };
-    let comments = |id: &str| calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == &format!("/v0/beads/issues/{id}/comments")).count();
-    let creates = || calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == "/v0/beads/issues").count();
+    let comments_of = |v: &[Call], id: &str| v.iter().filter(|(m, p, _)| m == "POST" && p == &format!("/v0/beads/issues/{id}/comments")).count();
+    let creates_of = |v: &[Call]| v.iter().filter(|(m, p, _)| m == "POST" && p == "/v0/beads/issues").count();
+    let comments = |id: &str| comments_of(&calls.lock().unwrap(), id);
+    let creates = || creates_of(&calls.lock().unwrap());
     // Filing comes after main's run, off its path; each filing ends with its comment.
-    let until = |what: &str, f: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !f() {
-            assert!(Instant::now() < deadline, "never: {what}: {:?}", calls.lock().unwrap());
-            std::thread::sleep(Duration::from_millis(100));
-        }
+    let until = |what: &str, f: &dyn Fn(&[Call]) -> bool| {
+        calls.wait_until(what, Duration::from_secs(120), |v| f(v));
     };
     // Not opted in: a failing main files nothing.
     let sha = land(0, &[]);
     // Main's run ends before the next merge opts in (filing reads main's config when it ends).
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        let n = json(&mf(&s, &owner, &["-R", "mn", "commit", &sha, "--json"]));
+    wait_for(Duration::from_secs(120), Duration::from_millis(100), || {
+        let n = api_get(&s, &owner, &format!("/api/repos/mn/commits/{sha}")).unwrap_or_default();
         if n["ci"]["ref"] == "refs/heads/main" && matches!(n["ci"]["status"].as_str(), Some("pass" | "fail" | "error")) {
             assert_eq!(n["ci"]["status"], "fail", "{n}");
-            break;
+            Ok(())
+        } else {
+            Err(format!("main's run never ended: {n}"))
         }
-        assert!(Instant::now() < deadline, "main's run never ended: {n}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    });
     // (A filing that came late would also show as one create too many, or a comment too many on
     // is-1, after the next step.)
     assert_eq!(creates(), 0, "off unless main's .mf/config.toml says so");
     // Opted in (on main): the next failure files a bug, and the one after only comments on it.
     land(1, &[(".mf/config.toml", "file_main_failures = true\n")]);
-    until("the bug filed and commented on", &|| comments("is-1") >= 1);
+    until("the bug filed and commented on", &|v| comments_of(v, "is-1") >= 1);
     assert_eq!(creates(), 1, "{:?}", calls.lock().unwrap());
     let made = calls.lock().unwrap().iter().find(|(m, p, _)| m == "POST" && p == "/v0/beads/issues").unwrap().2.clone();
     assert_eq!((made["external_ref"].as_str(), made["issue_type"].as_str()), (Some("ci:main/suite"), Some("bug")), "{made}");
     assert_eq!(comments("is-1"), 1);
     land(2, &[]);
-    until("a second comment", &|| comments("is-1") >= 2);
+    until("a second comment", &|v| comments_of(v, "is-1") >= 2);
     assert_eq!((creates(), comments("is-1")), (1, 2), "one bug, a comment for each failing run");
     // A pass comments, and closes nothing.
     land(3, &[("MAIN_OK", "")]);
-    until("a third comment", &|| comments("is-1") >= 3);
+    until("a third comment", &|v| comments_of(v, "is-1") >= 3);
     assert_eq!(comments("is-1"), 3);
     let last = calls.lock().unwrap().iter().rev().find(|(_, p, _)| p == "/v0/beads/issues/is-1/comments").unwrap().2.clone();
     assert!(last["text"].as_str().unwrap().contains("passes on main"), "{last}");
@@ -3675,12 +3707,8 @@ fn a_failure_on_main_files_one_bug_comments_on_it_and_a_pass_doesnt_close_it() {
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-4-x"]));
     assert!(mf(&s, &owner, &["-R", "mn", "ci", "wait", "agent/mf-4-x", "--timeout", "180"]).status.success());
     ok(&mf(&s, &owner, &["-R", "mn", "merge", "agent/mf-4-x"]));
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while creates() < 2 {
-        assert!(Instant::now() < deadline, "no new bug after the first was closed: {:?}", calls.lock().unwrap());
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    until("the new bug commented on", &|| comments("is-2") >= 1);
+    calls.wait_until("no new bug after the first was closed", Duration::from_secs(120), |v| creates_of(v) >= 2);
+    until("the new bug commented on", &|v| comments_of(v, "is-2") >= 1);
     // A whole landing later, nothing more came of the steps before: no stray bug, comment or close.
     assert_eq!((creates(), comments("is-1"), comments("is-2")), (2, 3, 1), "{:?}", calls.lock().unwrap());
     assert!(!calls.lock().unwrap().iter().any(|(_, p, _)| p.ends_with(":close") && p.starts_with("/v0/beads/issues/is-")), "nothing closes the filed bug");
@@ -4050,18 +4078,11 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     assert!(!listed.contains("w-main"), "{listed}");
     // Merged: main's run builds again and publishes the version, the archive signed.
     ok(&a(&["merge", "agent/mf-70-build"]));
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let info = loop {
-        let o = a(&["package", "show", "w-main", &sha, "--json"]);
-        if o.status.success() {
-            let v = json(&o);
-            if v["files"].as_array().is_some_and(|f| f.len() == 3) {
-                break v;
-            }
-        }
-        assert!(Instant::now() < deadline, "main's run never published w-main {sha}");
-        std::thread::sleep(Duration::from_millis(300));
-    };
+    wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
+        let published = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{sha}")).is_some_and(|v| v["files"].as_array().is_some_and(|f| f.len() == 3));
+        if published { Ok(()) } else { Err(format!("main's run never published w-main {sha}")) }
+    });
+    let info = json(&a(&["package", "show", "w-main", &sha, "--json"]));
     let mut names: Vec<String> = info["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
     names.sort();
     assert_eq!(names, ["w-1-x.tar.gz", "w-1-x.tar.gz.sha256", "w-1-x.tar.gz.sig"]);
@@ -4098,18 +4119,11 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     let steer = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
     assert!(a(&["ci", "wait", "agent/mf-72-steer", "--timeout", "180"]).status.success(), "agent/mf-72-steer\'s CI didn\'t pass in time (mf-8db: under load it can take minutes)");
     ok(&a(&["merge", "agent/mf-72-steer"]));
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let info = loop {
-        let o = a(&["package", "show", "w-main", &steer, "--json"]);
-        if o.status.success() {
-            let v = json(&o);
-            if v["files"].as_array().is_some_and(|f| f.len() == 3) {
-                break v;
-            }
-        }
-        assert!(Instant::now() < deadline, "main's run never published w-main {steer}");
-        std::thread::sleep(Duration::from_millis(300));
-    };
+    wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
+        let published = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{steer}")).is_some_and(|v| v["files"].as_array().is_some_and(|f| f.len() == 3));
+        if published { Ok(()) } else { Err(format!("main's run never published w-main {steer}")) }
+    });
+    let info = json(&a(&["package", "show", "w-main", &steer, "--json"]));
     let mut names: Vec<String> = info["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
     names.sort();
     assert_eq!(names, ["w-1-x.tar.gz", "w-1-x.tar.gz.sha256", "w-1-x.tar.gz.sig"], "signed as main had it: the sha256 file unsigned");
@@ -4134,16 +4148,16 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     let sha2 = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
     assert!(a(&["ci", "wait", "agent/mf-71-again", "--timeout", "180"]).status.success(), "agent/mf-71-again\'s CI didn\'t pass in time (mf-8db: under load it can take minutes)");
     ok(&a(&["merge", "agent/mf-71-again"]));
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        let st = json(&a(&["commit", &sha2, "--json"]));
+    wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
+        let st = api_get(&s, &tok, &format!("/api/repos/rel/commits/{sha2}")).unwrap_or_default();
         if st["ci"]["ref"] == "refs/heads/main" && st["ci"]["status"] != "running" && st["ci"]["status"] != "queued" {
-            assert_eq!(st["ci"]["status"], "pass", "{st}");
-            break;
+            Ok(())
+        } else {
+            Err(format!("main's run of {sha2} never finished: {st}"))
         }
-        assert!(Instant::now() < deadline, "main's run of {sha2} never finished: {st}");
-        std::thread::sleep(Duration::from_millis(300));
-    }
+    });
+    let st = json(&a(&["commit", &sha2, "--json"]));
+    assert_eq!(st["ci"]["status"], "pass", "{st}");
     assert!(!a(&["package", "show", "w-main", &sha2]).status.success(), "nothing published without a key");
     let run = json(&a(&["commit", &sha2, "--json"]))["ci"]["run"].as_u64().unwrap();
     let log = ok(&a(&["ci", "log", &run.to_string(), "--job", "build/build"]));
@@ -4187,11 +4201,14 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
         assert!(a(&["ci", "wait", branch, "--timeout", "180"]).status.success(), "{branch}'s CI");
         ok(&a(&["merge", branch]));
         // Signed, not only begun: the version appears with its first file, its .sig comes last.
-        let deadline = Instant::now() + Duration::from_secs(180);
-        while !String::from_utf8_lossy(&a(&["package", "show", "w-main", &c]).stdout).contains(".sig") {
-            assert!(Instant::now() < deadline, "{c} never published and signed");
-            std::thread::sleep(Duration::from_millis(300));
-        }
+        wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
+            let signed = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{c}")).is_some_and(|v| v.to_string().contains(".sig"));
+            if signed {
+                Ok(())
+            } else {
+                Err(format!("{c} never published and signed"))
+            }
+        });
         c
     };
     let x = bump("agent/mf-73-v020", "0.2.0");
@@ -4370,12 +4387,14 @@ fn the_merge_queue_squashes_a_branch_that_merged_main_and_says_why_it_dropped_on
     ok(&a(&["merge", "--queue", "--force", "agent/mf-61-feature"]));
     let bare = root.join("repos/sqm.git");
     let g = |args: &[&str]| ok(&Command::new("git").arg("--git-dir").arg(&bare).args(args).output().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(120);
     // The subject is the last commit's title (Alex, mf-cu4); the body keeps every commit's message.
-    while g(&["log", "-1", "--format=%s", "main"]).trim() != "fix: the feature's edge (mf-61)" {
-        assert!(Instant::now() < deadline, "it never merged: {}", ok(&a(&["queue"])));
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    wait_for(Duration::from_secs(120), Duration::from_millis(100), || {
+        if g(&["log", "-1", "--format=%s", "main"]).trim() == "fix: the feature's edge (mf-61)" {
+            Ok(())
+        } else {
+            Err(format!("it never merged: {}", ok(&a(&["queue"]))))
+        }
+    });
     // One commit on main's previous head, with the resolved tree, Ada's, every message but the merge's.
     assert_eq!(g(&["rev-list", "--count", "main~1..main"]).trim(), "1");
     assert_eq!(g(&["log", "-1", "--format=%P", "main"]).split_whitespace().count(), 1, "not a merge");
@@ -4396,15 +4415,18 @@ fn the_merge_queue_squashes_a_branch_that_merged_main_and_says_why_it_dropped_on
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-63-clash"]));
     wait("agent/mf-63-clash");
     ok(&a(&["merge", "--queue", "--force", "agent/mf-63-clash"]));
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let q = ok(&a(&["queue"]));
-        if q.contains("dropped from the merge queue: conflicts with main: shared") {
-            break;
+    wait_for(Duration::from_secs(60), Duration::from_millis(50), || {
+        let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        let why: Option<String> = db.query_row("SELECT why FROM merge_queue WHERE git_ref = 'refs/heads/agent/mf-63-clash'", [], |r| r.get(0)).ok();
+        match why {
+            Some(w) if w.contains("conflicts with main: shared") => Ok(()),
+            Some(w) => Err(format!("no drop reason shown yet: {w}")),
+            None => Err("no merge queue entry for the branch yet".to_string()),
         }
-        assert!(Instant::now() < deadline, "no drop reason shown: {q}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    });
+    let q = ok(&a(&["queue"]));
+    assert!(q.contains("dropped from the merge queue: conflicts with main: shared"), "no drop reason shown: {q}");
 }
 
 #[test]
@@ -4453,25 +4475,23 @@ fn the_merge_queue_tests_stacked_candidates_at_once_and_drops_only_the_failing_o
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect()
     };
     // All three candidates are built and tested at once, stacked.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    wait_for(Duration::from_secs(60), Duration::from_millis(50), || {
         let r = rows();
         if r.iter().filter(|(_, st, _)| st == "rebased").count() == 3 {
             assert!(r[2].2.starts_with("the run of 3 branches"), "the top is the batch's test, in words: {r:?}");
-            break;
+            Ok(())
+        } else {
+            Err(format!("the three candidates were never built together: {r:?}"))
         }
-        assert!(Instant::now() < deadline, "the three candidates were never built together: {r:?}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let r = loop {
+    });
+    let r = wait_for(Duration::from_secs(120), Duration::from_millis(50), || {
         let r = rows();
         if r.iter().all(|(_, st, _)| st == "merged" || st == "dropped") {
-            break r;
+            Ok(r)
+        } else {
+            Err(format!("the queue never finished: {r:?}"))
         }
-        assert!(Instant::now() < deadline, "the queue never finished: {r:?}");
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    });
     let states: Vec<(&str, &str)> = r.iter().map(|(g, st, _)| (g.rsplit('-').next().unwrap(), st.as_str())).collect();
     assert_eq!(states, [("a", "merged"), ("b", "dropped"), ("c", "merged")], "{r:?}");
     assert!(r[1].2.contains("CI didn't pass"), "{r:?}");
@@ -4524,17 +4544,16 @@ fn a_merge_queue_run_stops_at_its_first_failed_job_and_a_branch_run_finishes_eve
     ok(&a(&["merge", "--queue", "--force", "agent/mf-96-a", "agent/mf-96-b"]));
     // b's candidate (main, a and b): early fails, slow is already running and finishes, late
     // never starts.
-    let deadline = Instant::now() + Duration::from_secs(150);
-    let why = loop {
+    let why = wait_for(Duration::from_secs(150), Duration::from_millis(100), || {
         let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
         db.busy_timeout(Duration::from_secs(10)).unwrap();
         let r: (String, String) = db.query_row("SELECT state, why FROM merge_queue WHERE git_ref = 'refs/heads/agent/mf-96-b'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         if r.0 == "dropped" {
-            break r.1;
+            Ok(r.1)
+        } else {
+            Err(format!("b's failing candidate never dropped it: {r:?}"))
         }
-        assert!(Instant::now() < deadline, "b's failing candidate never dropped it: {r:?}");
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    });
     assert!(why.contains("CI didn't pass"), "{why}");
     // The drop names the failing candidate: "CI didn't pass for its candidate <sha12>, run N".
     let cand = why.split("candidate ").nth(1).and_then(|w| w.split(',').next()).unwrap_or_else(|| panic!("{why}")).to_string();
@@ -5793,40 +5812,40 @@ fn a_restart_during_a_queued_branchs_test_doesnt_drop_it_from_the_queue() {
     });
     ok(&mf(&s, &tok, &["-R", "rq", "merge", "--queue", "--force", "agent/mf-91-b"]));
     let bare = root.join("repos/rq.git");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    wait_for(Duration::from_secs(60), Duration::from_millis(100), || {
         let o = Command::new("git").arg("--git-dir").arg(&bare).args(["for-each-ref", "--format=%(objectname)", "refs/mf/queue"]).output().unwrap();
         let cand = String::from_utf8_lossy(&o.stdout).trim().to_string();
         if !cand.is_empty() {
             let n = Command::new("git").arg("--git-dir").arg(&bare).args(["notes", "--ref", "refs/notes/ci", "show", &cand]).output().unwrap();
             let v: serde_json::Value = serde_json::from_slice(&n.stdout).unwrap_or_default();
             if v["status"] == "running" && v["jobs"][0]["status"] == "running" {
-                break;
+                return Ok(());
             }
         }
-        assert!(Instant::now() < deadline, "the candidate's run never started");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        Err("the candidate's run never started".to_string())
+    });
     drop(s); // killed mid-run, as a restart does
-    let s = start(&root); // a fresh mf.toml without SLOW
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
+    let _s = start(&root); // a fresh mf.toml without SLOW
+    wait_for(Duration::from_secs(90), Duration::from_millis(100), || {
         let main = ok(&Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "main"]).output().unwrap());
         let b = Command::new("git").arg("--git-dir").arg(&bare).args(["rev-parse", "--verify", "--quiet", "agent/mf-91-b"]).output().unwrap();
         // A merged branch is archived out of refs/heads/ (mf-dlf.6); a dropped branch stays.
         if !b.status.success() {
-            break;
+            return Ok(());
         }
         let b = String::from_utf8_lossy(&b.stdout);
         let merged = Command::new("git").arg("--git-dir").arg(&bare).args(["merge-base", "--is-ancestor", b.trim(), main.trim()]).status().unwrap().success();
         if merged {
-            break;
+            return Ok(());
         }
-        let q = ok(&mf(&s, &tok, &["-R", "rq", "queue"]));
-        assert!(!q.contains("dropped") && !q.contains("didn't pass"), "the restart dropped it: {q}");
-        assert!(Instant::now() < deadline, "b never merged after the restart: {q}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        let row: Option<(String, String)> = db.query_row("SELECT state, why FROM merge_queue WHERE git_ref = 'refs/heads/agent/mf-91-b'", [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        if let Some((state, why)) = &row {
+            assert!(state != "dropped" && !why.contains("didn't pass"), "the restart dropped it: state={state} why={why}");
+        }
+        Err(format!("b never merged after the restart: {row:?}"))
+    });
 }
 
 #[test]

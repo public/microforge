@@ -6,5 +6,5 @@ status-level = "fail"
 final-status-level = "fail"
 
 [profile.ci.junit]
-path = "target/nextest/ci/junit.xml"
+path = "junit.xml"
 store-failure-output = true
