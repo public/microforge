@@ -66,6 +66,8 @@ pub struct Item {
     pub blocked_since: Option<Instant>,
     /// The last refusal's own text.
     pub last: Option<String>,
+    /// The (repo, run, job) it is the box of, when it is a job's.
+    pub label: Option<(String, u64, String)>,
 }
 
 impl Item {
@@ -170,11 +172,11 @@ impl Line {
 
     /// A job joins the list. `since` and `blocked_since` carry over when it rejoins after a box that
     /// ended before it ran.
-    pub fn join(self: &Arc<Line>, class: u8, age: u64, size: String, since: Instant, blocked_since: Option<Instant>) -> u64 {
+    pub fn join(self: &Arc<Line>, class: u8, age: u64, size: String, since: Instant, blocked_since: Option<Instant>, label: Option<(String, u64, String)>) -> u64 {
         let mut st = self.st.lock().unwrap();
         st.next += 1;
         let id = st.next;
-        st.order.items.push(Item { id, class, age, since, size, blocked_since, last: None });
+        st.order.items.push(Item { id, class, age, since, size, blocked_since, last: None, label });
         st.slots.insert(id, Slot::default());
         st.kicks += 1;
         if !st.running {
@@ -237,7 +239,7 @@ impl Line {
             .sorted(now)
             .into_iter()
             .map(|i| (["main", "queue", "branch"][i.rank_class(now).min(2) as usize], i))
-            .map(|(class, i)| serde_json::json!({ "class": class, "waited_s": now.saturating_duration_since(i.since).as_secs(), "size": i.size, "refused": i.last }))
+            .map(|(class, i)| serde_json::json!({ "class": class, "waited_s": now.saturating_duration_since(i.since).as_secs(), "size": i.size, "refused": i.last, "repo": i.label.as_ref().map(|l| l.0.clone()), "run": i.label.as_ref().map(|l| l.1), "job": i.label.as_ref().map(|l| l.2.clone()) }))
             .collect()
     }
 
@@ -310,6 +312,20 @@ static LINES: OnceLock<Mutex<std::collections::HashMap<String, Arc<Line>>>> = On
 /// The line for jobs asking `gateway` for boxes.
 pub fn line_for(gateway: &str) -> Arc<Line> {
     LINES.get_or_init(Default::default).lock().unwrap().entry(gateway.to_string()).or_insert_with(Line::new).clone()
+}
+
+/// Where a run's first job stands in line (mf-8o9.2): its place (1 is next), what its box needs and
+/// the last refusal's text, or None when none of the run's jobs is in a line.
+pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String>)> {
+    let now = Instant::now();
+    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap().values().cloned().collect()).unwrap_or_default();
+    lines
+        .iter()
+        .filter_map(|l| {
+            let st = l.st.lock().unwrap();
+            st.order.sorted(now).into_iter().enumerate().find(|(_, i)| i.label.as_ref().is_some_and(|(r, n, _)| r == repo && *n == run)).map(|(k, i)| (k + 1, i.size, i.last))
+        })
+        .min_by_key(|(k, ..)| *k)
 }
 
 /// Every line's jobs in order, for `/api/ci/drain` and the queue page (mf-8o9.1).

@@ -1,6 +1,6 @@
 # CI admission: one ordered list of jobs instead of five queues
 
-Status: agreed with Alex on 2026-12-18 (decisions at the end). Part 1 is built (mf-8o9.1, ci_line.rs); parts 2-4 are not. It is
+Status: agreed with Alex on 2026-12-18 (decisions at the end). Parts 1 and 2 are built (mf-8o9.1, mf-8o9.2: ci_line.rs, a run is queued until its first box starts); parts 3 and 4 are not. It is
 mf-8o9 under mf-h19. Nothing here is built unless it says so. The first step toward it, one ordered
 line for job slots, is merged (c45200ce, 2026-12-16).
 

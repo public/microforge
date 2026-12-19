@@ -2,7 +2,7 @@ use super::*;
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 fn item(id: u64, class: u8, age: u64, since: Instant) -> Item {
-    Item { id, class, age, since, size: String::new(), blocked_since: None, last: None }
+    Item { id, class, age, since, size: String::new(), blocked_since: None, last: None, label: None }
 }
 
 fn no_room() -> Answer {
@@ -239,7 +239,7 @@ fn jobs_waiting_on_a_shared_fetch_do_not_keep_the_fetch_box_out_of_the_line() {
         })
         .collect();
     // The job that runs the fetch box takes its turn and starts it, with the cap not reached.
-    let id = line.join(2, 1, "4g/4".into(), Instant::now(), None);
+    let id = line.join(2, 1, "4g/4".into(), Instant::now(), None, None);
     let l = line.clone();
     let s = started.clone();
     let fetcher = std::thread::spawn(move || {
@@ -262,7 +262,7 @@ fn the_line_hands_each_job_its_turn_in_order_and_a_started_box_leaves_it() {
     let order = Arc::new(Mutex::new(vec![]));
     let t = Instant::now();
     // Joined branch, queue, main: they are offered main, queue, branch.
-    let ids: Vec<(u64, &str)> = [("branch", 2u8), ("queue", 1), ("main", 0)].iter().map(|(n, c)| (line.join(*c, 1, "1g/1".into(), t, None), *n)).collect();
+    let ids: Vec<(u64, &str)> = [("branch", 2u8), ("queue", 1), ("main", 0)].iter().map(|(n, c)| (line.join(*c, 1, "1g/1".into(), t, None, None), *n)).collect();
     let hs: Vec<_> = ids
         .into_iter()
         .map(|(id, name)| {
@@ -288,8 +288,8 @@ fn the_line_hands_each_job_its_turn_in_order_and_a_started_box_leaves_it() {
 #[test]
 fn the_list_shows_each_jobs_class_wait_size_and_last_refusal_in_order() {
     let line = Line::new();
-    let a = line.join(2, 1, "2g/2".into(), Instant::now(), None);
-    let b = line.join(0, 2, "7g/6".into(), Instant::now(), None);
+    let a = line.join(2, 1, "2g/2".into(), Instant::now(), None, None);
+    let b = line.join(0, 2, "7g/6".into(), Instant::now(), None, None);
     let l = line.clone();
     // The main job is asked first and refused: the loop keeps its text.
     let h = std::thread::spawn(move || {

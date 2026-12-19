@@ -199,8 +199,12 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
                 continue;
             }
         };
+        // A run is queued until its first box starts (mf-8o9.2) and turns running a tick later, so one
+        // whose box is already up can still read queued: adoption decides from wicket's answer and
+        // the recorded boxes (running_box below), not from the note's word, and a queued run with
+        // no running box is stopped and queued again, as before.
         let note = match forge.ci_note(&repo, &sha) {
-            Ok(Some(n)) if n.status == "running" => n,
+            Ok(Some(n)) if matches!(n.status.as_str(), "running" | "queued") => n,
             _ => {
                 for b in &boxes {
                     stop_unadopted_box(feed, &c, b);
@@ -238,6 +242,11 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         }
         let mut resume_note = note;
         resume_note.worker = Some(me().to_string());
+        // Its boxes run, whatever the note said when the old server stopped.
+        resume_note.status = "running".into();
+        for j in resume_note.jobs.iter_mut().filter(|j| j.status == "queued" && running_box(&j.job)) {
+            j.status = "running".into();
+        }
         if let Err(e) = crate::forge::InProcess::new(forge).post_result(&name, &resume_note) {
             eprintln!("mf ci: {name}@{sha}: taking over its boxes: {e:?}");
             for b in &boxes {
@@ -455,6 +464,19 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             // for room ran nothing that could have brought the server down (2026-12-13: a night of
             // restarts ended 15 waiting runs as errors no one reran).
             let again = note.pushed_by.as_deref() != Some("schedule") && cut.iter().all(|j| j.box_started.is_none() || j.attempt.unwrap_or(1) < REQUEUE_MAX);
+            // A run that never had a box was only waiting for one (mf-8o9.2): nothing of it was cut
+            // off, so it isn't marked or counted as interrupted. It is queued again, as it was.
+            // (A scheduled run, which `again` leaves out, is marked as before: its job can't be built
+            // from its note, since a rerun would plan other workflows.)
+            let never_started = note.status == "queued" && cut.iter().all(|j| j.box_started.is_none());
+            if again && never_started {
+                if !waiting.contains(&(name.clone(), sha.clone())) {
+                    let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
+                    crate::forge::enqueue(forge, &job)?;
+                }
+                eprintln!("mf ci: {name}@{}: run {} was still waiting for a box; queued again", &sha[..12.min(sha.len())], note.run);
+                continue;
+            }
             if again {
                 for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
                     j.status = "queued".into();

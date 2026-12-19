@@ -675,7 +675,9 @@ fn a_one_shot_runner_waits_for_a_run_still_being_planned() {
         held.push(ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string());
     }
     let deadline = Instant::now() + Duration::from_secs(120);
-    while !held.iter().all(|h| note(h)["ci"]["status"] == "running") {
+    // Claimed and planned (their jobs are listed): with one job slot only one run's box runs, and
+    // the other's run is queued until its first one does (mf-8o9.2).
+    while !held.iter().all(|h| note(h)["ci"]["worker"].is_string() && note(h)["ci"]["jobs"].as_array().is_some_and(|j| !j.is_empty())) {
         assert!(Instant::now() < deadline, "the two holds never took both workers: {} {}", note(&held[0]), note(&held[1]));
         std::thread::sleep(Duration::from_millis(200));
     }

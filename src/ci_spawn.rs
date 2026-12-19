@@ -105,6 +105,12 @@ pub fn box_started_now() {
     });
 }
 
+/// The jobs of `repo`'s run `run` whose boxes have started running and whose outcome isn't written
+/// to the note yet (mf-8o9.2): the note turns them, and its run, from queued to running.
+pub(crate) fn boxes_started(repo: &str, run: u64) -> Vec<String> {
+    BOX_STARTED.lock().unwrap().iter().filter(|(r, n, ..)| r == repo && *n == run).map(|(_, _, j, _)| j.clone()).collect()
+}
+
 /// Marks this thread's job as `job` of `repo`'s run `run`, for `box_started_now`.
 pub(crate) fn set_current_job(repo: &str, run: u64, job: &str) {
     CURRENT_JOB.with(|c| *c.borrow_mut() = Some((repo.into(), run, job.into())));
@@ -1527,6 +1533,8 @@ struct Seat {
     age: u64,
     size: String,
     since: Instant,
+    /// The job it is the box of: (repo, run, job).
+    label: Option<(String, u64, String)>,
     id: Option<u64>,
     /// Its turn has come and it hasn't answered yet.
     turn_open: bool,
@@ -1534,12 +1542,12 @@ struct Seat {
 
 impl Seat {
     fn new(gateway: &str, child: &Child) -> Seat {
-        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), id: None, turn_open: false }
+        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false }
     }
 
     /// Waits up to `poll` for its turn, joining the line first if it isn't on it.
     fn wait_turn(&mut self, poll: Duration) -> bool {
-        let id = *self.id.get_or_insert_with(|| self.line.join(self.class, self.age, self.size.clone(), self.since, None));
+        let id = *self.id.get_or_insert_with(|| self.line.join(self.class, self.age, self.size.clone(), self.since, None, self.label.clone()));
         let mine = self.line.wait_turn(id, poll);
         self.turn_open |= mine;
         mine

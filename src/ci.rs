@@ -314,8 +314,9 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
             // From here this run's note is due: until it's written, a read sees the run before's, so the
             // flight must name the run that is coming.
             in_flight_stage(&job.repo, &job.sha, Stage::Run(run));
+            // Queued until its first job's box starts (mf-8o9.2): a run is running when a box is.
             let note = CiNote {
-                status: "running".into(),
+                status: "queued".into(),
                 run,
                 sha: job.sha.clone(),
                 git_ref: job.git_ref.clone(),
@@ -517,7 +518,19 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
     let cancelled: Arc<Mutex<Option<String>>> = Arc::default();
     let _live = LiveRun::add(&job.repo, &job.sha, &job.git_ref, queue_run, &stop_flag, &cancelled);
     let stopped_summary = || cancelled.lock().unwrap().clone().unwrap_or_else(|| ci_spawn::STOPPED.to_string());
+    let admitted = std::sync::atomic::AtomicBool::new(false);
+    let ids: Vec<String> = plan.iter().map(|j| j.id.clone()).collect();
     std::thread::scope(|sc| -> Result<()> {
+        // However the scope ends, the follower stops.
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool, std::thread::Thread);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.1.unpark();
+            }
+        }
+        let follower = sc.spawn(|| follow_admission(&job.repo, run, &ids, &note_m, &write_m, &admitted));
+        let _done = Done(&admitted, follower.thread().clone());
         let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
         let mut started = vec![false; plan.len()];
         let mut running = 0usize;
@@ -589,7 +602,16 @@ fn run_commit_after_verdict(forge: &Forge, job: &Job, spool: Option<i64>, resume
                         let old_started = note_m.lock().unwrap().jobs[i].started.clone();
                         if adopted.is_none() {
                             let mut n = note_m.lock().unwrap();
-                            n.jobs[i].status = "running".into();
+                            // A spawn box's job is running once its box has started, which the run's follower
+                            // sees (follow_admission); until then it waits in the line, queued (mf-8o9.2).
+                            // Another sandbox starts its process at once.
+                            if !(matches!(settings.sandbox, Sandbox::Spawn(_)) && profile.runner.is_none()) {
+                                n.jobs[i].status = "running".into();
+                                if n.status == "queued" {
+                                    n.status = "running".into();
+                                    n.summary = None;
+                                }
+                            }
                             n.jobs[i].started = Some(now());
                             if let Err(e) = write_m(&n) {
                                 eprintln!("mf ci: {}@{}: writing the CI note for job {}: {e}", job.repo, &job.sha[..12.min(job.sha.len())], pj.id);
@@ -2743,6 +2765,59 @@ pub(crate) struct JobCtx<'a> {
 
 
 
+/// While a run is queued, follows it through admission (mf-8o9.2): a job whose box has started is
+/// running, and the run with it; until then the note says where its first job stands in the line
+/// ("3rd in line: needs 4g/4; ...") and the last refusal. Stops with the run's jobs.
+fn follow_admission(repo: &str, run: u64, ids: &[String], note_m: &Mutex<CiNote>, write_m: &dyn Fn(&CiNote) -> Result<()>, stop: &std::sync::atomic::AtomicBool) {
+    let tick = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
+    let say_every = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+    let mut said_at: Option<Instant> = None;
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        // Woken early when the run's scope ends, so it isn't held up by a tick.
+        std::thread::park_timeout(tick);
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let started = ci_spawn::boxes_started(repo, run);
+        let mut n = note_m.lock().unwrap();
+        let mut dirty = false;
+        for (i, id) in ids.iter().enumerate() {
+            if started.contains(id) && n.jobs[i].status == "queued" && n.jobs[i].run.is_none() {
+                n.jobs[i].status = "running".into();
+                dirty = true;
+            }
+        }
+        if dirty && n.status == "queued" {
+            n.status = "running".into();
+            n.summary = None;
+        } else if n.status == "queued" && said_at.is_none_or(|t| t.elapsed() >= say_every) {
+            said_at = Some(Instant::now());
+            if let Some((place, size, last)) = crate::ci_line::waiting_for(repo, run) {
+                let ord = match (place % 100, place % 10) {
+                    (11..=13, _) => "th",
+                    (_, 1) => "st",
+                    (_, 2) => "nd",
+                    (_, 3) => "rd",
+                    _ => "th",
+                };
+                let text = match last {
+                    Some(l) => format!("{place}{ord} in line: needs {size}; {}", l.chars().take(200).collect::<String>()),
+                    None => format!("{place}{ord} in line: needs {size}"),
+                };
+                if n.summary.as_deref() != Some(text.as_str()) {
+                    n.summary = Some(text);
+                    dirty = true;
+                }
+            }
+        }
+        if dirty
+            && let Err(e) = write_m(&n)
+        {
+            eprintln!("mf ci: {repo} run {run}: writing the queued note: {e:#}");
+        }
+    }
+}
+
 /// The checkout's tracked regular files that are LFS pointers, as (path in the checkout, oid).
 ///
 /// `git ls-files` names the blobs and `git cat-file --batch-check` their sizes, so a file too big
@@ -3902,6 +3977,58 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn a_box_up_before_its_note_turned_running_is_adopted_not_stopped() {
+        // mf-8o9.2 review: a run is queued until follow_admission flips it, up to a tick after its
+        // box started. A restart in that window adopts the running box as it did when the note said
+        // running, rather than stopping it and losing its progress.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, _run, _done) = crate::ci_spawn::restart_gateway(feed, children.path().to_path_buf());
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit_file("agent/mf-8o9-adopt", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        let go = children.path().join("go");
+        let script = format!("echo before-the-restart > \"$MF_BOX/started\"\nwhile [ ! -e {go} ]; do sleep 0.05; done\necho after-the-restart\nexit 0\n", go = go.display());
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), &script);
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        record.worker = "old:gone".into();
+        crate::store::spawn_box_add(&crate::store::open(&f.forge.root.dir).unwrap(), &record).unwrap();
+        wait_for("the old box to fetch its payload and run", || children.path().join("started").exists().then_some(()));
+        feed.drop_slot(&record.secret);
+        // The note as it reads between the box starting and the follower's tick: still queued.
+        let mut n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        n.status = "queued".into();
+        n.jobs[0].status = "queued".into();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        // Its feed slot is the new server's before the box is let finish: what it sends meanwhile
+        // would reach no slot.
+        wait_for("the run to be taken over", || f.forge.ci_note(&f.bare, &sha).ok().flatten().filter(|n| n.worker.as_deref() == Some(me()) && n.status == "running"));
+        std::fs::write(&go, "").unwrap();
+        let note = wait_for("the adopted job's verdict", || {
+            let n = f.forge.ci_note(&f.bare, &sha).ok().flatten()?;
+            (n.status != "running" && n.status != "queued").then_some(n)
+        });
+        assert_eq!((note.status.as_str(), note.run), ("pass", 42), "the same run, adopted, not a new one: {note:?}");
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
+        assert!(log.contains("after-the-restart"), "{log}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::spool_waiting(&c).unwrap().len(), 0, "not queued again");
+        drop(holder);
+    }
+
+    #[test]
     fn a_box_that_ended_before_the_restart_is_queued_again() {
         // mf-vgm: wicket says the box ended while mf was down and it never posted a status. The
         // restarted mf requeues the run as it did before adoption existed.
@@ -4246,6 +4373,27 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn a_restart_requeues_a_run_that_never_had_a_box_without_marking_or_counting_it() {
+        // mf-8o9.2: a queued run only waited for a box, so nothing of it was cut off: it goes back
+        // to the spool as it was, with no "the server stopped during this run" and no count.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/never", Some("main"), "never");
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "queued", "run": 8, "sha": sha, "ref": "refs/heads/agent/never", "started": "2000-01-01T00:00:00Z",
+            "log": "mf ci log 8", "pushed_by": "alex", "summary": "2nd in line: needs 4g/4",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "queued", "attempt": REQUEUE_MAX, "started": "2000-01-01T00:00:00Z" }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        let (marked, _) = interrupted(&f.forge, chrono::Utc::now(), &[]).unwrap();
+        assert_eq!(marked, 0, "waiting for a box is not an interruption");
+        let after = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!((after.status.as_str(), after.summary.as_deref(), after.jobs[0].status.as_str()), ("queued", Some("2nd in line: needs 4g/4"), "queued"), "{after:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::spool_waiting(&c).unwrap().iter().any(|j| j.sha == sha), "it is in the spool again");
+    }
+
+    #[test]
     fn a_job_whose_setup_fails_twice_ends_as_mfs_own_error_in_its_summary_and_its_result() {
         // mf-cgr: mf's own setup failing twice is still mf's, never the job's. The summary says so
         // and the job's result says `mf_setup`, which the merge queue reads to test a candidate
@@ -4279,6 +4427,82 @@ right: 2</failure></testcase>
         assert!(asks.lock().unwrap().is_empty(), "no box was ever spawned: the failure was mf's setup, before it");
         let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
         assert_eq!(log.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {log}");
+    }
+
+    #[test]
+    fn a_spawn_run_is_queued_until_its_first_box_starts_and_then_running() {
+        // mf-8o9.2: a run is "running" when a box is, not when a worker claimed it. Its box is
+        // spawned but not at its job (the gate), so the note says queued; once it runs, running.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let gate = Arc::new(ci_spawn::SpawnGate::shut());
+        let (gw, spawns) = ci_spawn::passing_gateway(feed, t.path().join("boxes"), &fake_fetch_bin(t.path(), 0), Some(gate.clone()));
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  slow:\n    runs-on: default\n    steps:\n      - run: 'sleep 4'\n";
+        let sha = f.commit_file("agent/mf-8o9-queued", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-8o9-queued".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let note = || f.forge.ci_note(&f.bare, &sha).unwrap();
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| run_commit(&f.forge, &job, None).unwrap());
+            until("the box to be spawned", || !spawns.lock().unwrap().is_empty());
+            std::thread::sleep(Duration::from_millis(500));
+            let n = note().expect("the run's note is written when it is planned");
+            assert_eq!((n.status.as_str(), n.jobs[0].status.as_str()), ("queued", "queued"), "no box has started: {n:?}");
+            gate.open();
+            until("the job to be running", || note().is_some_and(|n| n.status == "running" && n.jobs[0].status == "running"));
+            h.join().unwrap();
+        });
+        assert_eq!(note().unwrap().status, "pass");
+    }
+
+    #[test]
+    fn a_queued_run_says_where_its_first_job_stands_in_line_and_turns_running_with_its_box() {
+        // mf-8o9.2: the note's summary, while the run waits, is the job's place and the last refusal.
+        let gw = "http://queued-run-test.invalid/mcp";
+        let line = crate::ci_line::line_for(gw);
+        let (repo, run) = ("r-line", 91u64);
+        let me = line.join(2, 5, "4g/4".into(), Instant::now(), None, Some((repo.into(), run, "ci/t".into())));
+        let ahead = line.join(0, 1, "2g/2".into(), Instant::now(), None, Some(("other".into(), 7, "j".into())));
+        // The job ahead is refused for room; the loop keeps its text.
+        assert!(line.wait_turn(ahead, Duration::from_secs(5)));
+        line.answer(ahead, crate::ci_line::Answer::Refused(crate::ci_line::Refusal::NoRoom, "no node has room".into()));
+        let note: CiNote = serde_json::from_value(serde_json::json!({
+            "status": "queued", "run": run, "sha": "a".repeat(40), "ref": "refs/heads/x", "started": "2026-12-19T00:00:00Z", "log": "mf ci log 91",
+            "jobs": [{ "job": "ci/t", "runs_on": "default", "status": "queued", "attempt": 1 }],
+        }))
+        .unwrap();
+        let note_m = Mutex::new(note);
+        let writes = Mutex::new(vec![]);
+        let write = |n: &CiNote| {
+            writes.lock().unwrap().push((n.status.clone(), n.summary.clone()));
+            Ok(())
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ids = vec!["ci/t".to_string()];
+        std::thread::scope(|sc| {
+            sc.spawn(|| follow_admission(repo, run, &ids, &note_m, &write, &stop));
+            until("its place to be said", || note_m.lock().unwrap().summary.as_deref().is_some_and(|s| s.starts_with("2nd in line: needs 4g/4")));
+            assert_eq!(note_m.lock().unwrap().status, "queued", "still queued while it waits");
+            // Its box starts running: the job and the run are running, and the place is no more.
+            set_current_job(repo, run, "ci/t");
+            box_started_now();
+            clear_current_job();
+            until("the run to be running", || note_m.lock().unwrap().status == "running");
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let n = note_m.lock().unwrap();
+        assert_eq!((n.status.as_str(), n.jobs[0].status.as_str(), n.summary.as_deref()), ("running", "running", None), "{n:?}");
+        take_box_started(repo, run, "ci/t");
+        line.leave(me);
+        line.leave(ahead);
     }
 
     #[test]

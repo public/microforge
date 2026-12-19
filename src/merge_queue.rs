@@ -963,6 +963,8 @@ fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
         "fail" | "error" => "failed",
         "running" if box_started.is_none() => "queued for room",
         "running" => "running",
+        // Started, no box yet: it waits in the line for its turn (mf-8o9.2).
+        "queued" if j.started.is_some() => "queued for room",
         "queued" => "queued",
         other => other,
     };
