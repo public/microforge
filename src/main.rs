@@ -24,6 +24,7 @@ mod forge;
 mod git;
 mod hooks;
 mod hook_commands;
+mod grants;
 mod identity_api;
 mod http;
 mod lfs;
@@ -347,6 +348,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: IdentityCmd,
     },
+    /// Grants (mf-hz1.2): which role a principal has on a repo: read, write, maintain or admin.
+    /// `mf grant add fpdev1 maintain`. Owners and the repo's admins only.
+    Grant {
+        #[command(subcommand)]
+        cmd: GrantCmd,
+    },
     /// List or create repos.
     Repo {
         #[command(subcommand)]
@@ -569,6 +576,27 @@ enum DbCmd {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum GrantCmd {
+    /// Give a principal (an agent's name, or a person) a role on the repo (-R): read (fetch),
+    /// write (push agent/*, run CI, request review), maintain (approve, merge, queue) or admin
+    /// (grants, settings). A repeat replaces the principal's grant.
+    Add {
+        principal: String,
+        role: String,
+        /// Branch patterns a write or maintain grant may push (default for write: agent/*).
+        #[arg(long)]
+        push: Vec<String>,
+        /// When it ends: 30d, 12h, an RFC 3339 time. Default: never.
+        #[arg(long)]
+        expires: Option<String>,
+    },
+    /// The repo's grants.
+    List,
+    /// Take a principal's grant on the repo away.
+    Rm { principal: String },
 }
 
 #[derive(Subcommand)]
@@ -1406,6 +1434,9 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Identity { cmd: IdentityCmd::Add { actor, provider, subject } } => client()?.identity_add(actor, provider, subject)?,
         Cmd::Identity { cmd: IdentityCmd::List { actor } } => client()?.identity_list(actor.as_deref())?,
         Cmd::Identity { cmd: IdentityCmd::Remove { actor, provider } } => client()?.identity_remove(actor, provider)?,
+        Cmd::Grant { cmd: GrantCmd::Add { principal, role, push, expires } } => client()?.grant_add(&repo()?, principal, role, push, expires.as_deref())?,
+        Cmd::Grant { cmd: GrantCmd::List } => client()?.grant_list(&repo()?)?,
+        Cmd::Grant { cmd: GrantCmd::Rm { principal } } => client()?.grant_rm(&repo()?, principal)?,
         Cmd::Repo { cmd: RepoCmd::List } => client()?.repo_list()?,
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
         Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,

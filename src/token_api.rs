@@ -114,7 +114,7 @@ pub fn valid_push(s: &str) -> bool {
 }
 
 /// Whether pattern `w` allows no branch that `m` doesn't.
-fn push_within(w: &str, m: &str) -> bool {
+pub(crate) fn push_within(w: &str, m: &str) -> bool {
     match (w.strip_suffix('*'), m.strip_suffix('*')) {
         (_, None) => w == m,
         (Some(wp), Some(mp)) => wp.starts_with(mp),
@@ -133,7 +133,10 @@ fn details(id: &str, user: &str, o: &NewToken, by: &Principal) -> Value {
 /// `POST /api/tokens`: the new token, once, with its id and limits.
 pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, body: &Value) -> Result<Value, Error> {
     let now = chrono::Utc::now();
-    let o = limits(p, body, now)?;
+    let mut o = limits(p, body, now)?;
+    // The minter's grants cap the new token on every repo it covers (mf-hz1.2): minting never
+    // raises a grant, whatever flags the body asks for.
+    crate::grants::clamp_mint(root, p, &mut o)?;
     // Caps (mf-gah.4): a leaked or looping agent token can't fill the store with tokens.
     let users = root.users()?;
     let mine: Vec<_> = users.tokens.iter().filter(|t| t.user == p.user && !t.expired_at(now)).collect();
@@ -151,7 +154,7 @@ pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, body: &Val
             p.user
         )));
     }
-    let token = root.add_token(&p.user, Role::Agent, &o).map_err(|e| bad(format!("{e:#}")))?;
+    let token = root.add_token_minted(&p.user, Role::Agent, &o).map_err(|e| bad(format!("{e:#}")))?;
     let id = config::hash_token(&token)[..12].to_string();
     crate::audit::append_file(&root.audit_path(), &p.actor(), "token_add", details(&id, &p.user, &o, p))?;
     Ok(json!({

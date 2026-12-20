@@ -71,6 +71,42 @@ impl Client {
         Ok(())
     }
 
+    pub fn grant_add(&self, repo: &str, principal: &str, role: &str, push: &[String], expires: Option<&str>) -> Result<()> {
+        let mut body = json!({ "principal": principal, "role": role });
+        if !push.is_empty() {
+            body["push"] = json!(push);
+        }
+        if let Some(e) = expires {
+            body["expires"] = e.into();
+        }
+        let v = self.post(&format!("/api/repos/{}/grants", enc(repo)), body)?;
+        self.print(&v, |v| format!("{} is {} on {}", v["principal"].as_str().unwrap_or(""), v["role"].as_str().unwrap_or(""), v["repo"].as_str().unwrap_or("")));
+        Ok(())
+    }
+
+    pub fn grant_list(&self, repo: &str) -> Result<()> {
+        let v = self.get(&format!("/api/repos/{}/grants", enc(repo)))?;
+        self.print(&v, |v| {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .map(|g| {
+                    let push = g["push"].as_array().map(|p| format!(", pushes {}", p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))).unwrap_or_default();
+                    let exp = g["expires"].as_str().map(|e| format!(", expires {e}")).unwrap_or_default();
+                    format!("{} {} on {}{push}{exp}", g["principal"].as_str().unwrap_or(""), g["role"].as_str().unwrap_or(""), g["repo"].as_str().unwrap_or(""))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        Ok(())
+    }
+
+    pub fn grant_rm(&self, repo: &str, principal: &str) -> Result<()> {
+        let v = self.call("DELETE", &format!("/api/repos/{}/grants/{}", enc(repo), enc(principal)), None)?.into_json::<Value>()?;
+        self.print(&v, |_| format!("{principal} has no grant on {repo} now"));
+        Ok(())
+    }
+
     pub fn token_revoke(&self, id: &str) -> Result<()> {
         let v = self.call("DELETE", &format!("/api/tokens/{}", enc(id)), None)?.into_json::<Value>()?;
         self.print(&v, |v| format!("revoked {}", v["revoked"].as_str().unwrap_or("")));

@@ -294,6 +294,41 @@ approval, review verdict, tag, publish, token or administration. A developer is 
 scoped token mints only tokens as narrow (patterns within its own; `--no-merge` kept), and every
 push and merge is recorded as `<agent> for <person>`.
 
+### Grants (mf-hz1.2)
+
+mf manages no accounts, only grants: "this principal has this role on this repo" (`*` for all).
+Roles, each including the one before: `read` (fetch and read), `write` (push `agent/*` or its own
+patterns, run CI, request review), `maintain` (approve, review verdicts, merge and queue merges)
+and `admin` (the repo's grants, settings, tags; an owner's powers on that repo).
+
+```
+mf -R sc grant add fpdev1 maintain          # --push 'agent/*' --expires 30d
+mf -R sc grant list
+mf -R sc grant rm fpdev1
+```
+
+Only an owner or the repo's admin changes grants; each change is audited. A principal is the
+actor records name (a token's agent, else its person). Tokens made before grants migrated once to
+the equivalent grant (owner: admin, agent: maintain, `--no-merge`: write, `--read-only`: read, `--repos`
+and `--read-repos` per repo), and a new token writes its own. A request's rights are its principal's
+grant on the repo (the repo's own grant beats `*`); the token's flags only narrow them, so a second
+token of the same principal never widens. A principal with tokens and no grant on a repo reaches
+nothing there; one mf holds no token for (an ID token's) keeps its rule's flags until given grants (an ID token's person is on its own flags everywhere:
+mf records nothing to cap them by).
+
+- `admin` lifts only an owner-role token: an agent's token with an `admin` grant is capped at
+  `maintain`, as a token's own flags always cap its grant. Give an owner's token admin.
+- A repo's own grant that expired is no access, not a fall back to `*`.
+- Requests about no one repo read the grants too: tokens, identities and repo creation take the
+  token's flags capped by the principal's best grant; an owner's powers there (identities,
+  `mf repo import` needs admin, `mf repo create` maintain) need the role on `*`; a principal with
+  tokens and no live grant gets nothing but `whoami`. Repo lists show the repos it may read.
+- Minting a token over the API is capped by the minter's grant on every repo the new token covers
+  (read mints nothing, write mints only no-merge tokens within its push patterns) and never
+  raises a grant: only a principal mf has no grant or token for gets grants, equal to the new
+  token, so naming an existing or removed principal revives and widens nothing.
+- `mf hook` tag checks read the role the server set from the resolved grant (`MF_ROLE`, `MF_NO_MERGE`).
+
 ### OIDC ID tokens (mf-9o4)
 
 mf also takes a JWT ID token from a trusted issuer, as `Authorization: Bearer` or as git's Basic

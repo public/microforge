@@ -298,6 +298,16 @@ impl Root {
 
     /// Mint a token, store only its hash, and return the token itself once.
     pub fn add_token(&self, user: &str, role: Role, opts: &NewToken) -> Result<String> {
+        self.add_token_with(user, role, opts, true)
+    }
+
+    /// A token minted over the API (mf-hz1.2): its principal gets grants only if it is new to mf
+    /// and never more than the minter holds; an existing principal's grants are never raised.
+    pub fn add_token_minted(&self, user: &str, role: Role, opts: &NewToken) -> Result<String> {
+        self.add_token_with(user, role, opts, false)
+    }
+
+    fn add_token_with(&self, user: &str, role: Role, opts: &NewToken, raise: bool) -> Result<String> {
         let agent = opts.agent.as_deref();
         let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
         if !name_ok(user) {
@@ -334,7 +344,7 @@ impl Root {
             read_only: opts.read_only,
             push: opts.push.clone(),
             no_merge: opts.no_merge,
-        })?;
+        }, raise)?;
         Ok(token)
     }
 

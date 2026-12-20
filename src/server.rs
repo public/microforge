@@ -246,18 +246,25 @@ fn handle(forge: &Forge, mut req: Request) {
             return;
         }
     };
-    // A token limited to some repos reaches no other, by git or the API.
-    // A repo it may only read (read_repos, mf-hz1.1) is reached as by a read-only token: the
-    // checks below then refuse every write to it.
+    // What the caller's grants allow on the repo in the path (mf-hz1.2): its role sets what the
+    // checks below read (read-only, no-merge, the branches it pushes, owner for an admin). A
+    // principal with no grant at all keeps its token's flags. No grant on the repo: 403.
     let mut principal = principal;
     if let Some(r) = repo_in_path(&path)
-        && !principal.may_use(&r)
+        && let Err(why) = crate::grants::resolve(&forge.root, &mut principal, &r)
     {
-        if !principal.may_read(&r) {
-            let _ = req.respond(error_resp(Error::Forbidden(format!("this token may not use the repo {r:?}"))));
-            return;
-        }
-        principal.read_only = true;
+        let _ = req.respond(error_resp(Error::Forbidden(why)));
+        return;
+    }
+    // A request about no one repo (tokens, identities, creating a repo): the token's flags, capped
+    // by its best grant, and an owner's powers only with an admin grant on `*`. whoami answers
+    // even a principal whose grants are gone, so it can see why.
+    if repo_in_path(&path).is_none()
+        && path != "/api/whoami"
+        && let Err(why) = crate::grants::resolve_global(&forge.root, &mut principal)
+    {
+        let _ = req.respond(error_resp(Error::Forbidden(why)));
+        return;
     }
 
     // Who is calling, as wicket's egress says (mf-dlf.7): attribution for the push and review events
@@ -804,6 +811,9 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             let first = if body.get("first").and_then(Value::as_bool).unwrap_or(false) { crate::merge_queue::first(forge, p, r, &refs)? } else { vec![] };
             json_resp(200, &json!({ "added": added, "when_green": pending, "first": first, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
         }
+        (Post, ["api", "repos", r, "grants"]) => json_resp(201, &crate::grants::add(&forge.root, p, r, body)?),
+        (Get, ["api", "repos", r, "grants"]) => json_resp(200, &crate::grants::list_json(&forge.root, r)?),
+        (Delete, ["api", "repos", r, "grants", who]) => json_resp(200, &crate::grants::remove(&forge.root, p, r, who)?),
         (Post, ["api", "identities"]) => json_resp(201, &crate::identity_api::add(&forge.root, p, body)?),
         (Get, ["api", "identities"]) => json_resp(200, &crate::identity_api::list(&forge.root, query_param(query, "actor").as_deref())?),
         (Delete, ["api", "identities", actor, provider]) => json_resp(200, &crate::identity_api::remove(&forge.root, p, actor, provider)?),
@@ -841,13 +851,14 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 }
             };
             if let Value::Array(items) = &mut q {
-                items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_read(r)));
+                items.retain(|i| i["repo"].as_str().is_some_and(|r| crate::grants::may_read(&forge.root, p, r)));
             }
             json_resp(200, &q)
         }
-        (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?.into_iter().filter(|r| p.may_read(r)).collect::<Vec<_>>())),
+        (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?.into_iter().filter(|r| crate::grants::may_read(&forge.root, p, r)).collect::<Vec<_>>())),
         (Get, ["api", "needs"]) => json_resp(200, &forge.needs(p)?),
         (Post, ["api", "repos", "import"]) => {
+            crate::grants::require_star(&forge.root, p, crate::grants::GrantRole::Admin)?;
             let branches: Vec<String> = body
                 .get("branches")
                 .and_then(Value::as_array)
@@ -855,7 +866,10 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
                 .unwrap_or_default();
             json_resp(201, &forge.repo_import(p, &need(body, query, "name")?, &need(body, query, "from")?, &branches)?)
         }
-        (Post, ["api", "repos"]) => json_resp(201, &forge.repo_create(p, &need(body, query, "name")?)?),
+        (Post, ["api", "repos"]) => {
+            crate::grants::require_star(&forge.root, p, crate::grants::GrantRole::Maintain)?;
+            json_resp(201, &forge.repo_create(p, &need(body, query, "name")?)?)
+        }
         // The repo's session rules, from main only (mf-tj0.2): null without .mf/prime.md.
         (Get, ["api", "repos", r, "prime"]) => {
             let repo = forge.repo(r)?;

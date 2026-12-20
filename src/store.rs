@@ -235,6 +235,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     // Read scope (mf-hz1.1): repos a token may only read (JSON list; `*` for all).
     retry_busy(|| add_column(&c, "tokens", "read_repos", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
+    // Grants (mf-hz1.2): tokens' flags become grants, once.
+    retry_busy(|| crate::grants::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
+    crate::grants::migrate(&c).with_context(|| format!("migrating tokens to grants in {}", path.display()))?;
     import_spool_files(&c, root)?;
     SET_UP.lock().unwrap().get_or_insert_with(Default::default).insert(path);
     Ok(c)
@@ -345,8 +348,22 @@ pub fn tokens(c: &Connection) -> Result<Vec<TokenEntry>> {
     Ok(v)
 }
 
-pub fn add(c: &Connection, t: &TokenEntry) -> Result<()> {
-    insert(c, t)
+/// Inserts a token and records its flags as its principal's grants (mf-hz1.2). `raise` is for a
+/// token an operator makes locally; a token minted over the API (`raise` false) only gives grants
+/// to a principal mf has no grant or token for, so it never raises or revives anyone's.
+pub fn add(c: &Connection, t: &TokenEntry, raise: bool) -> Result<()> {
+    if raise {
+        insert(c, t)?;
+        return crate::grants::for_token(c, t);
+    }
+    let fresh = crate::grants::is_new_principal(c, &t.agent.clone().unwrap_or_else(|| t.user.clone()))?;
+    insert(c, t)?;
+    if fresh { crate::grants::for_token(c, t) } else { Ok(()) }
+}
+
+#[cfg(test)]
+pub fn insert_for_test(c: &Connection, t: &TokenEntry) {
+    insert(c, t).unwrap();
 }
 
 /// Remove the one token whose hash starts with `prefix`, in one transaction.

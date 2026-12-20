@@ -846,6 +846,82 @@ fn a_developer_token_pushes_its_branches_and_never_merges_and_a_reviewer_merges(
 }
 
 #[test]
+fn a_grants_role_decides_what_a_principal_may_do_on_a_repo() {
+    // mf-hz1.2: four roles replace token flags. One token (read-only, so read everywhere) whose
+    // principal is given each role on `sc` in turn; `other` it never gets a grant on.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "sc"]));
+    ok(&mf(&s, &owner, &["repo", "create", "other"]));
+    let fp = ok(&mf(&s, &owner, &["token", "add", "--agent", "fpdev1", "--repos", "sc", "--expires", "1d"])).trim().to_string();
+    // The token's flags became a grant: maintain on sc. The owner narrows it to read.
+    assert!(ok(&mf(&s, &owner, &["-R", "sc", "grant", "list"])).contains("fpdev1 maintain on sc"));
+    ok(&mf(&s, &owner, &["-R", "sc", "grant", "add", "fpdev1", "read"]));
+    let work = tmp.path().join("work");
+    let remote = |t: &str, r: &str| format!("{}/git/{r}.git", s.url.replace("http://", &format!("http://x:{t}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote(&owner, "sc")]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-hz-grant"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "grant"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/mf-hz-grant"]));
+    let ci = json(&mf(&s, &owner, &["-R", "sc", "ci", "wait", "agent/mf-hz-grant", "--timeout", "60", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let push_as_fp = |branch: &str| git(&work, &["push", &remote(&fp, "sc"), &format!("agent/mf-hz-grant:{branch}")]);
+
+    // read: fetches and reads; pushes, review requests, merges, grants and CI runs are refused.
+    ok(&git(&work, &["ls-remote", &remote(&fp, "sc")]));
+    assert!(!push_as_fp("agent/fp-read").status.success());
+    refused_says(&mf(&s, &fp, &["-R", "sc", "review", "request", "agent/mf-hz-grant"]), "read-only");
+    refused_says(&mf(&s, &fp, &["-R", "sc", "merge", "agent/mf-hz-grant"]), "read-only");
+    refused_says(&mf(&s, &fp, &["-R", "sc", "grant", "add", "fpdev1", "admin"]), "grants");
+
+    // write: pushes agent/* only, requests review, runs CI; never merges or approves.
+    ok(&mf(&s, &owner, &["-R", "sc", "grant", "add", "fpdev1", "write"]));
+    ok(&push_as_fp("agent/fp-write"));
+    assert!(!push_as_fp("feature/x").status.success());
+    ok(&mf(&s, &fp, &["-R", "sc", "review", "request", "agent/mf-hz-grant"]));
+    ok(&mf(&s, &fp, &["-R", "sc", "ci", "run", "agent/mf-hz-grant"]));
+    refused_says(&mf(&s, &fp, &["-R", "sc", "merge", "--queue", "agent/mf-hz-grant"]), "--no-merge");
+    refused_says(&mf(&s, &fp, &["-R", "sc", "approve", "agent/mf-hz-grant"]), "--no-merge");
+    refused_says(&mf(&s, &fp, &["-R", "sc", "grant", "add", "fpdev1", "admin"]), "grants");
+    // No grant on `other`: nothing there, not even a fetch.
+    assert!(!git(&work, &["ls-remote", &remote(&fp, "other")]).status.success());
+
+    // maintain: approves and merges, and still manages no grants.
+    ok(&mf(&s, &owner, &["-R", "sc", "grant", "add", "fpdev1", "maintain"]));
+    refused_says(&mf(&s, &fp, &["-R", "sc", "grant", "add", "fpdev1", "admin"]), "grants");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = json(&mf(&s, &fp, &["-R", "sc", "ci", "status", "agent/mf-hz-grant", "--json"]));
+        if st["ci"]["status"] == "pass" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the rerun never passed: {st}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    ok(&mf(&s, &fp, &["-R", "sc", "merge", "agent/mf-hz-grant"]));
+
+    // admin: a person's token manages the repo's grants; only on the repos it is admin of.
+    let carol = token(&root, "carol", "owner");
+    ok(&mf(&s, &owner, &["-R", "sc", "grant", "add", "carol", "maintain"]));
+    ok(&mf(&s, &owner, &["-R", "other", "grant", "add", "carol", "read"]));
+    refused_says(&mf(&s, &carol, &["-R", "sc", "grant", "add", "newdev", "write"]), "grants");
+    ok(&mf(&s, &owner, &["-R", "sc", "grant", "add", "carol", "admin"]));
+    ok(&mf(&s, &carol, &["-R", "sc", "grant", "add", "newdev", "write", "--expires", "1d"]));
+    let listed = ok(&mf(&s, &carol, &["-R", "sc", "grant", "list"]));
+    assert!(listed.contains("newdev write on sc") && listed.contains("carol admin on sc"), "{listed}");
+    refused_says(&mf(&s, &carol, &["-R", "other", "grant", "add", "newdev", "write"]), "grants");
+    ok(&mf(&s, &carol, &["-R", "sc", "grant", "rm", "newdev"]));
+
+    // Without its grant on sc, its token reaches nothing there.
+    ok(&mf(&s, &owner, &["-R", "sc", "grant", "rm", "fpdev1"]));
+    refused_says(&mf(&s, &fp, &["-R", "sc", "review", "request", "agent/mf-hz-grant"]), "no grant");
+}
+
+#[test]
 fn two_deploys_on_a_one_slot_runner_never_wait_on_each_other() {
     // mf-7b2.28: 2026-12-02 a deploy job held the only deploy runner while its drain waited for the
     // next commit's run, whose deploy job was queued behind it on that runner. Now a drain leaves
