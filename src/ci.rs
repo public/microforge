@@ -5505,8 +5505,8 @@ right: 2</failure></testcase>
     #[test]
     fn a_green_branch_run_requests_review_itself_and_a_draft_does_not() {
         // mf-wbi.3: in a repo with reviewers, a passing head with no verdict records itself as
-        // requested and tells the reviewers, with the commit message as notes; a draft head
-        // tells nobody.
+        // requested with the commit message as notes (and wakes no standing reviewer, mf-dlf.8); a
+        // draft head isn't requested.
         let f = crate::testfx::fx();
         let (url, got) = crate::testfx::fake_gateway();
         std::fs::write(
@@ -5522,14 +5522,9 @@ right: 2</failure></testcase>
         let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", workflow);
         let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
         run_commit(&f.forge, &job, None).unwrap();
-        let sent = crate::testfx::messages(&got, 1);
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        let b = &sent[0]["body"];
-        assert_eq!(
-            (sent[0]["to"].as_str(), b["kind"].as_str(), b["branch"].as_str(), b["sha"].as_str(), b["ci"].as_str()),
-            (Some("spiffe://t/z/wicket-review/a/rev1"), Some("review_requested"), Some(branch), Some(sha.as_str()), Some("pass")),
-            "{sent:?}"
-        );
+        // Recorded as requested, with no standing reviewer woken (mf-dlf.8).
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(got.lock().unwrap().is_empty(), "{:?}", got.lock().unwrap());
         let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|r| r["ref"] == format!("refs/heads/{branch}")).cloned().unwrap();
         assert_eq!((row["requested"].as_bool(), row["note"].as_str()), (Some(true), Some(".mf/workflows/ci.yml")), "{row}");
 
@@ -5540,7 +5535,7 @@ right: 2</failure></testcase>
         let djob = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{draft}"), sha: dsha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
         run_commit(&f.forge, &djob, None).unwrap();
         std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(got.lock().unwrap().len(), 1, "a draft green head tells nobody: {:?}", got.lock().unwrap());
+        assert!(got.lock().unwrap().is_empty(), "a draft green head tells nobody: {:?}", got.lock().unwrap());
         assert_ne!(f.forge.review_show("r", draft).unwrap()["requested"], true);
     }
 

@@ -8,7 +8,7 @@
 //! ignore_branches = ["__dolt_*", "archive/*"]
 //! # Who hears when main goes red, and when it's green again (actors with a linked identity).
 //! main_watchers = ["reviewer"]
-//! # Who hears of every review request (actors with a linked identity, as main_watchers).
+//! # Whose verdict counts as a reviewer's (not woken by requests: the developer spawns the reviewer).
 //! reviewers = ["reviewer"]
 //! # Where an issue id in a branch name links: a template with {issue} (mf-gs3).
 //! issue_url = "https://beads.example/microforge/{issue}"
@@ -39,8 +39,9 @@ pub struct RepoConfig {
     /// commit is told too, every time.
     #[serde(default)]
     pub main_watchers: Vec<String>,
-    /// Actors told of every review request (mf-a2w): a reviewer picks their work from mf instead of
-    /// polling the queue. Each hears at their linked wicket identity, as main_watchers do.
+    /// Actors whose verdict is a reviewer's (mf-a2w): it counts for the gate, the auto-queue on
+    /// approve and the branch's recorded reviewer session. They are not woken by a request: a
+    /// branch's own reviewer, spawned by its developer, hears later requests (mf-dlf.8).
     #[serde(default)]
     pub reviewers: Vec<String>,
     /// Where an issue id parsed from a branch name links (mf-gs3): a template with `{issue}`,

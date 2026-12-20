@@ -90,8 +90,9 @@
    The owner then takes its next assigned bead, or says `lane empty`.
 
    In a repo with `reviewers` (`.mf/config.toml`), a head whose CI passes and has no verdict
-   counts as review requested by itself: mf records it once per head and tells the reviewers, with
-   the head commit's message as notes (mf-wbi.3). On every wake the reviewer runs
+   counts as review requested by itself: mf records it once per head, with the head commit's
+   message as notes (mf-wbi.3). No standing reviewer is woken (mf-dlf.8): the developer spawns the
+   branch's reviewer, and mf tells later requests to the session that gave the first verdict. On every wake the reviewer runs
    `mf queue --needs-review` once mf-dlf.3 is deployed (before it lands, the same rows are
    filtered from `mf queue --json`), the sweep of green heads with no verdict and unanswered
    requests, oldest first, drafts and merged branches left out, and reviews each. `mf watch --all`
@@ -133,7 +134,7 @@ In a repo with `reviewers`, comparing evidence is one step: `mf review approve` 
 when its own CI passes instead of waiting for another command. A branch whose merge changes
 human-only paths is not auto-queued (it needs a passkey instead). The queue read's reconcile tick
 catches an approved green branch that stayed unqueued and not waiting on `--when-green` for 15
-minutes: once per head it wakes the repo's reviewers, or, when the merge changes human-only paths
+minutes: once per head it wakes the branch's own reviewer session (none if it never gave a verdict), or, when the merge changes human-only paths
 and needs a passkey, the repo's `main_watchers` and mf's `[wake] owners` with a branch link. The
 queue row and page say `queues when green` and `needs a passkey` for those waits.
 

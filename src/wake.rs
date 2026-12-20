@@ -13,7 +13,7 @@
 //! `review_requested` or `behind_main`), `repo`, `branch`, `issue`, `work` (`<repo>#<issue>`),
 //! `sha`, and per kind `status`, `summary` and `run` (ci), `status` and failing `jobs`
 //! (ci_finished), `verdict` and `by` (review), `by` (merged). Only branches naming an issue
-//! (`agent/<issue>-…`) are told; a review request (mf-wbi.3) also tells the repo's reviewers, and
+//! (`agent/<issue>-…`) are told; a review request (mf-wbi.3) also tells the branch's own reviewer session (mf-dlf.8), and
 //! a branch head's CI result (mf-wbi.3) and a changes-requested verdict (mf-wbi.2) go to the
 //! branch's owner (the latest review request's agent, else the issue's assignee, else its last
 //! pusher) with the verdict's first lines and `mf review show <branch>`.
@@ -33,9 +33,11 @@
 //! their Beads `issues`. Once per red streak each (a new failing commit's own people each time);
 //! `main_green` to all of them when it recovers.
 //!
-//! A review request (mf-a2w) tells the repo's `reviewers` (`.mf/config.toml`): kind
-//! `review_requested`, with `repo`, `branch`, `issue`, `sha`, the head's `ci` state and
-//! `requested_at`, so a reviewer picks their work from mf rather than polling the queue.
+//! A review request (mf-a2w) tells the branch's own reviewer (mf-dlf.8): kind `review_requested`,
+//! with `repo`, `branch`, `issue`, `sha`, the head's `ci` state and `requested_at`, to the session
+//! that gave the branch's first verdict (mf-dlf.7). No standing reviewer is woken: the repo's
+//! `reviewers` (`.mf/config.toml`) say whose verdict counts, and a request before any verdict
+//! tells no one (the developer who spawned the reviewer hands it the branch).
 //!
 //! When a repo's queue drops several candidates in a row on one failure line (mf-7iv), its
 //! `main_watchers` hear kind `queue_stuck`, with `repo`, the first `line`, `drops`, `runs` and
@@ -460,9 +462,9 @@ pub fn queue_notice(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &s
     });
 }
 
-/// A review was asked for on a branch (mf-a2w): tell the repo's `reviewers` (`.mf/config.toml`) at
-/// their linked wicket identities, as a red main tells its `main_watchers`, so a reviewer picks the
-/// work from what mf says is ready rather than polling the queue.
+/// A review was asked for on a branch (mf-a2w): tell the branch's own reviewer, the session that
+/// gave its first verdict (mf-dlf.7). The repo's `reviewers` (`.mf/config.toml`) are who may give
+/// verdicts, not who is woken: no standing reviewer hears a request (mf-dlf.8).
 pub fn review_requested(root: &Root, repo: &str, full_ref: &str, sha: &str, ci: Option<&str>, at: &str) {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
     let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
@@ -471,17 +473,11 @@ pub fn review_requested(root: &Root, repo: &str, full_ref: &str, sha: &str, ci: 
     }
     let Some(gateway) = gateway(root) else { return };
     let Ok(c) = crate::store::open(&root.dir) else { return };
-    let mut to: Vec<String> = config.reviewers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
-    to.sort();
-    to.dedup();
-    // Once a reviewer's session has given a verdict on this branch, its later requests are told to
-    // that session (mf-dlf.7) in place of its agent's default one, and still to the other
-    // reviewers: one reviewer's agent being gone must not leave nobody told.
-    if let Some(r) = recorded_role_to(root, &c, repo, full_ref, "reviewer") {
-        let agent = split_target(&r).0.to_string();
-        to.retain(|t| *t != agent);
-        to.push(r);
-    }
+    // No standing reviewer hears a request (mf-dlf.8): a branch is reviewed by the reviewer its
+    // developer spawned, which is known only once it has given a verdict (mf-dlf.7). Later
+    // requests on the branch go to that session alone; the first one is the developer's to hand over.
+    let Some(r) = recorded_role_to(root, &c, repo, full_ref, "reviewer") else { return };
+    let to = vec![r];
     let body = serde_json::json!({
         "kind": "review_requested", "repo": repo, "branch": full_ref.trim_start_matches("refs/heads/"),
         "issue": crate::base::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
@@ -500,8 +496,8 @@ fn branch_link(root: &Root, repo: &str, full_ref: &str) -> String {
     }
 }
 
-/// An approved green branch nobody queued (mf-wbi.4): tell the repo's reviewers, through the same
-/// reviewer identities and gateway as `review_requested`, so a reviewer can queue it. Returns
+/// An approved green branch nobody queued (mf-wbi.4): tell the branch's own reviewer session, as
+/// `review_requested` does (mf-dlf.8), so a reviewer can queue it. Returns
 /// whether at least one message was queued for send (so the sweep only marks heads that were told).
 pub fn review_merge_ready(root: &Root, repo: &str, full_ref: &str, sha: &str) -> bool {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return false };
@@ -511,12 +507,9 @@ pub fn review_merge_ready(root: &Root, repo: &str, full_ref: &str, sha: &str) ->
     }
     let Some(gateway) = gateway(root) else { return false };
     let Ok(c) = crate::store::open(&root.dir) else { return false };
-    let mut to: Vec<String> = config.reviewers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
-    to.sort();
-    to.dedup();
-    if to.is_empty() {
-        return false;
-    }
+    // Only the branch's own reviewer session (its first verdict recorded it), never a standing one (mf-dlf.8).
+    let Some(r) = recorded_role_to(root, &c, repo, full_ref, "reviewer") else { return false };
+    let to = vec![r];
     let branch = full_ref.trim_start_matches("refs/heads/");
     let issue = crate::base::issue_of(full_ref);
     let text = format!("approved and green, not queued: {branch}");
@@ -1157,9 +1150,10 @@ mod tests {
     }
 
     #[test]
-    fn a_review_request_tells_each_of_the_repos_reviewers_at_their_identity() {
-        // mf-a2w (5): a reviewer picks their work from mf, so a request messages each of the repo's
-        // reviewers (`.mf/config.toml`), as a red main messages its main_watchers.
+    fn a_review_request_wakes_no_standing_reviewer() {
+        // mf-dlf.8: `reviewers` (`.mf/config.toml`) says whose verdict counts, not whom to wake: a
+        // branch is reviewed by the reviewer its developer spawned. An explicit request tells no
+        // linked reviewer, whatever the head's CI.
         let f = crate::testfx::fx();
         let (url, got) = fake_gateway();
         std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
@@ -1167,28 +1161,13 @@ mod tests {
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::identity_set(&c, "rev1", WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
         crate::store::identity_set(&c, "rev2", WICKET, "spiffe://t/z/wicket-review/a/rev2").unwrap();
-        // A request on a head whose CI is red: the reviewer hears what it is, whatever the CI.
         let sha = f.commit("agent/mf-7-rq", Some("main"), "work");
         f.note_on(&sha, "refs/heads/agent/mf-7-rq", "fail", 3, "2026-12-09T20:00:00Z");
         f.forge.request_review(&f.owner, "r", "agent/mf-7-rq", None, None).unwrap();
-        let at = crate::review::of_branch(&f.bare, "refs/heads/agent/mf-7-rq").unwrap().unwrap().2.verdicts.last().unwrap().at.clone();
-        // The messages go off the request's thread: wait on them, not on a guess.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let sent = loop {
-            let sent = got.lock().unwrap().clone();
-            if sent.len() >= 2 {
-                break sent;
-            }
-            assert!(std::time::Instant::now() < deadline, "only {} message(s): {sent:?}", sent.len());
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let mut by_to: Vec<(&str, &serde_json::Value)> = sent.iter().map(|m| (m["to"].as_str().unwrap_or(""), &m["body"])).collect();
-        by_to.sort_by_key(|(to, _)| *to);
-        let to: Vec<&str> = by_to.iter().map(|(to, _)| *to).collect();
-        assert_eq!(to, ["spiffe://t/z/wicket-review/a/rev1", "spiffe://t/z/wicket-review/a/rev2"], "each linked reviewer once, nobody unlinked: {sent:?}");
-        for (to, body) in by_to {
-            assert_eq!((body["kind"].as_str(), body["repo"].as_str(), body["branch"].as_str(), body["issue"].as_str(), body["sha"].as_str(), body["ci"].as_str(), body["requested_at"].as_str()), (Some("review_requested"), Some("r"), Some("agent/mf-7-rq"), Some("mf-7"), Some(sha.as_str()), Some("fail"), Some(at.as_str())), "{to}: {body}");
-        }
+        // Still recorded as requested (the work list and the sweep read it), only nobody is woken.
+        assert_eq!(f.forge.review_show("r", "agent/mf-7-rq").unwrap()["requested"], true);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(got.lock().unwrap().is_empty(), "no standing reviewer is told: {:?}", got.lock().unwrap());
     }
 
     #[test]
@@ -1327,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn a_re_request_after_changes_also_goes_to_the_reviewer_session_that_gave_the_first_verdict() {
+    fn a_re_request_after_changes_goes_only_to_the_reviewer_session_that_gave_the_first_verdict() {
         // mf-dlf.7 (e): a configured reviewer's first verdict records its (agent, session); the next
         // request on the branch is told to that session in place of its agent's default one, and
         // still to the other reviewers. A verdict from anyone else records nothing and a later
@@ -1346,7 +1325,8 @@ mod tests {
         let full = format!("refs/heads/{branch}");
         f.commit(branch, Some("main"), "work");
         f.forge.request_review(&f.owner, "r", branch, None, None).unwrap();
-        assert_eq!(crate::testfx::messages(&got, 2).len(), 2, "the first request goes to both reviewers");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(got.lock().unwrap().is_empty(), "the first request wakes no standing reviewer (mf-dlf.8): {:?}", got.lock().unwrap());
         // The branch's own author, or any other token, is no reviewer: its verdict records nothing.
         {
             let _g = crate::caller::serving(Some(caller("author", Some("as"))));
@@ -1366,12 +1346,12 @@ mod tests {
         let before = got.lock().unwrap().len();
         f.commit(branch, Some(branch), "more");
         f.forge.request_review(&f.owner, "r", branch, None, None).unwrap();
-        crate::testfx::messages(&got, before + 2);
+        crate::testfx::messages(&got, before + 1);
         std::thread::sleep(Duration::from_millis(500));
         let all = got.lock().unwrap().clone();
         let mut new: Vec<(String, Option<String>)> = all[before..].iter().filter(|m| m["body"]["kind"] == "review_requested").map(|m| (m["to"].as_str().unwrap().to_string(), m["session"].as_str().map(str::to_string))).collect();
         new.sort();
-        assert_eq!(new, vec![("spiffe://t/z/wicket-review/a/rev1".to_string(), None), ("spiffe://t/z/wicket-review/a/rev2".to_string(), Some("rv-1".to_string()))], "{all:?}");
+        assert_eq!(new, vec![("spiffe://t/z/wicket-review/a/rev2".to_string(), Some("rv-1".to_string()))], "only the branch's own reviewer session hears it, no standing reviewer: {all:?}");
     }
 
     #[test]
@@ -1572,16 +1552,8 @@ mod tests {
         f.git(&["commit", "--amend", "-q", "-m", "add the feature", "-m", "tested: unit"]);
         let sha = f.publish(branch);
         assert!(f.forge.auto_request_review("r", &format!("refs/heads/{branch}"), &sha).unwrap());
-        let sent = crate::testfx::messages(&got, 1);
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        let m = &sent[0];
-        assert_eq!(m["to"], "spiffe://t/z/wicket-review/a/rev1", "{m:?}");
-        let b = &m["body"];
-        assert_eq!(
-            (b["kind"].as_str(), b["branch"].as_str(), b["issue"].as_str(), b["sha"].as_str(), b["ci"].as_str()),
-            (Some("review_requested"), Some(branch), Some("mf-9"), Some(sha.as_str()), Some("pass")),
-            "{b}"
-        );
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(got.lock().unwrap().is_empty(), "no standing reviewer is woken (mf-dlf.8): {:?}", got.lock().unwrap());
         // It shows as requested, with the head commit's message as its notes.
         let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|r| r["ref"] == format!("refs/heads/{branch}")).cloned().unwrap();
         assert_eq!((row["requested"].as_bool(), row["note"].as_str()), (Some(true), Some("add the feature\n\ntested: unit")), "{row}");
@@ -1589,14 +1561,14 @@ mod tests {
         // Once per head: a rerun or sweep doesn't request again or message again.
         assert!(!f.forge.auto_request_review("r", &format!("refs/heads/{branch}"), &sha).unwrap());
         std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(got.lock().unwrap().len(), 1, "once per head: {:?}", got.lock().unwrap());
+        assert!(got.lock().unwrap().is_empty(), "once per head: {:?}", got.lock().unwrap());
         // -m on an already requested head only updates its notes, with no second message.
         let v = f.forge.request_review(&f.owner, "r", branch, Some("tested: full suite".into()), None).unwrap();
         assert_eq!(v["already"], true, "{v}");
         let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|r| r["ref"] == format!("refs/heads/{branch}")).cloned().unwrap();
         assert_eq!(row["note"], "tested: full suite", "{row}");
         std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(got.lock().unwrap().len(), 1, "-m adds notes without another message: {:?}", got.lock().unwrap());
+        assert!(got.lock().unwrap().is_empty(), "-m adds notes without a message: {:?}", got.lock().unwrap());
         // A draft green head asks nobody; a new head (draft cleared) does; an explicit request
         // ends a draft too.
         let draft = "agent/mf-10-draft";
@@ -1605,22 +1577,18 @@ mod tests {
         assert_eq!((v["draft"].as_bool(), v["sha"].as_str()), (Some(true), Some(draft_sha.as_str())), "{v}");
         assert!(!f.forge.auto_request_review("r", &format!("refs/heads/{draft}"), &draft_sha).unwrap());
         std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(got.lock().unwrap().len(), 1, "a draft green head tells nobody: {:?}", got.lock().unwrap());
+        assert!(got.lock().unwrap().is_empty(), "a draft green head tells nobody: {:?}", got.lock().unwrap());
         // Pushing a new head starts undrafted; its green CI requests review.
         let next = f.commit_file(draft, None, "next.txt", "next");
         assert!(f.forge.auto_request_review("r", &format!("refs/heads/{draft}"), &next).unwrap());
-        let sent = crate::testfx::messages(&got, 2);
-        assert_eq!(sent.len(), 2, "{sent:?}");
-        assert_eq!((sent[1]["body"]["branch"].as_str(), sent[1]["body"]["sha"].as_str()), (Some(draft), Some(next.as_str())), "{sent:?}");
-        // An explicit request on a draft head ends the draft and tells the reviewers.
+        // An explicit request on a draft head ends the draft.
         let draft2 = "agent/mf-10-draft2";
-        let sha2 = f.commit_file(draft2, Some("main"), "wip2.txt", "wip");
+        f.commit_file(draft2, Some("main"), "wip2.txt", "wip");
         f.forge.review_draft(&f.owner, "r", draft2, true).unwrap();
         let v = f.forge.request_review(&f.owner, "r", draft2, None, None).unwrap();
         assert_eq!(v["already"], false, "{v}");
-        let sent = crate::testfx::messages(&got, 3);
-        assert_eq!(sent.len(), 3, "{sent:?}");
-        assert_eq!(sent[2]["body"]["sha"], sha2.as_str(), "{sent:?}");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(got.lock().unwrap().is_empty(), "{:?}", got.lock().unwrap());
         assert_eq!(f.forge.review_show("r", draft2).unwrap()["requested"], true);
     }
 

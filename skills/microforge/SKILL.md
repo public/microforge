@@ -93,7 +93,7 @@ Beads server, so claims and closes are seen by everyone at once: there is nothin
    fix: **the commit message is the review notes**. End the message with `Part of <id>.`.
 4. **Push, then hibernate.** `git push -u origin <branch>`, then hibernate (do not wait on
    CI). CI runs on the head; mf wakes you with one of the notices below and wakes the repo's
-   reviewers when a green head has no verdict. While awake in a long session waiting on the
+   your branch's reviewer when a green head has no verdict (the one you spawned; a green head with no verdict wakes no standing reviewer). While awake in a long session waiting on the
    branch, `mf watch --branch <branch>` streams its events live; on every wake, run `mf queue`
    once as the sweep. While work is unfinished, `mf review draft <branch>` keeps a green head
    from asking reviewers; a new push or `mf review request` ends the draft.
@@ -112,16 +112,17 @@ details for that kind. Act on it, push a fix if one is needed, then hibernate ag
 | `merged` | The branch landed on `main` as `sha`; mf closed the bead the branch or commits named and tells you `merged: <branch> at <sha>; take your next bead`. | Take the next bead with `bd ready --assignee <your agent name> --claim`, or say `lane empty` to your starter and hibernate. When the server has mf-dlf.6, the merged branch is archived under `refs/mf/merged/<name>/<sha12>`, not deleted; restore it with plain git: `git push origin refs/mf/merged/<name>/<sha12>:refs/heads/<name>` (before mf-dlf.6 lands, the branch stays in `refs/heads/`). |
 
 A `ci_finished` with `status` pass needs no merge from you when the repo has reviewers: mf
-treats a green head with no verdict as a review request and tells them, with the commit
-message as notes. Keep the final commit message accurate; update the request notes with
+treats a green head with no verdict as a review request, with the commit
+message as notes. It wakes no standing reviewer: you spawn your branch's reviewer. Keep the final commit message accurate; update the request notes with
 `mf review request <branch> -m "tested: ...; not run: ..."` if they changed. If the repo has
 no `reviewers`, queue the green branch yourself with `mf merge --queue <branch>` and hibernate.
 
 ## Reviewer
 
-When the repo's `.mf/config.toml` names you in `reviewers`, you are a standing reviewer. mf
-wakes you with a `review_requested` notice when a head is green and has no verdict, or when
-someone requests review explicitly; a `changes` verdict or a queue drop also wakes the
+When the repo's `.mf/config.toml` names you in `reviewers`, your verdicts count as a
+reviewer's. There are no standing reviewers (mf-dlf.8): the developer spawns your box for one
+branch. mf wakes the session that gave a branch's first verdict with a `review_requested` notice
+when the branch is requested again; a `changes` verdict or a queue drop also wakes the
 people who must act (mf-wbi.2).
 
 **On every wake, run `mf queue --needs-review` and review each branch it lists** (oldest

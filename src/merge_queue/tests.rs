@@ -1507,10 +1507,10 @@
     }
 
     #[test]
-    fn an_approved_green_unqueued_branch_tells_its_reviewers_once_after_the_wait() {
-        // mf-wbi.4: the sweep tells the repo's reviewers once per head after an approved branch
-        // has been green and unqueued for 15 minutes, and never on every queue tick; a fresh one
-        // waits.
+    fn an_approved_green_unqueued_branch_tells_its_own_reviewer_once_after_the_wait() {
+        // mf-wbi.4: the sweep tells the branch's own reviewer (its first verdict's session,
+        // mf-dlf.8: never a standing one) once per head after an approved branch has been green and
+        // unqueued for 15 minutes, and never on every queue tick; a fresh one waits.
         let f = fx();
         let (url, got) = crate::testfx::fake_gateway();
         std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
@@ -1521,6 +1521,11 @@
         let sha = f.commit(branch, Some("main"), "work");
         f.note_on(&sha, "refs/heads/agent/mf-42-green", "pass", 22, "2026-12-01T00:00:00Z");
         f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        crate::store::set_branch_caller(&c, "r", "refs/heads/agent/mf-42-green", "reviewer", "spiffe://t/z/dev-reviewer/a/rev-42", None, true).unwrap();
+        // An old one nobody's reviewer ever answered (no recorded reviewer): no standing reviewer hears.
+        let orphan = f.commit("agent/mf-42-orphan", Some("main"), "orphan");
+        f.note_on(&orphan, "refs/heads/agent/mf-42-orphan", "pass", 24, "2026-12-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", "agent/mf-42-orphan", "approve", None, true).unwrap();
         // A fresh approved green unqueued branch is not told yet.
         let fresh_branch = "agent/mf-42-fresh";
         let fresh = f.commit(fresh_branch, Some("main"), "fresh");
@@ -1529,7 +1534,7 @@
         let _ = f.forge.queue(Some("r")).unwrap();
         let sent = crate::testfx::messages(&got, 1);
         assert_eq!(sent.len(), 1, "only the old branch was told: {sent:?}");
-        assert_eq!(sent[0]["to"], "spiffe://t/z/wicket-review/a/rev1", "{sent:?}");
+        assert_eq!(sent[0]["to"], "spiffe://t/z/dev-reviewer/a/rev-42", "{sent:?}");
         let b = &sent[0]["body"];
         assert_eq!((b["repo"].as_str(), b["branch"].as_str(), b["sha"].as_str()), (Some("r"), Some(branch), Some(sha.as_str())), "{b}");
         assert_eq!(b["kind"].as_str(), Some("merge_ready"), "{b}");

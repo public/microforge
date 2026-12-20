@@ -2,9 +2,10 @@
 # Beads keeps Dolt's bookkeeping branches here; they aren't code.
 ignore_branches = ["__dolt_*"]
 # Every branch is reviewed by reading before it joins the merge queue (Alex, 2026-12-13): a review
-# request (`mf review request`) messages mf-reviewer, which approves and queues it with
-# `mf merge --queue --when-green` (mf-6ub), or answers with findings. It also hears first when a run
-# on main fails (main_failed) and when main is green.
+# request (`mf review request`) is answered by the reviewer its developer spawns, which approves and
+# queues it with `mf merge --queue --when-green` (mf-6ub), or answers with findings. `reviewers` says
+# whose verdict counts (and gates); nobody standing is woken by a request (mf-dlf.8). main_watchers
+# hears when a run on main fails (main_failed) and when main is green: Alex decides who watches main.
 reviewers = ["mf-reviewer"]
 main_watchers = ["mf-reviewer"]
 # Before a batch's run starts, the merge queue waits this long for more branches to join it
