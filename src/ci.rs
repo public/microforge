@@ -2744,6 +2744,16 @@ pub(crate) struct SpawnKept {
     pub(crate) out_tar: std::path::PathBuf,
 }
 
+/// git for a job's checkout, with an identity of its own. A checkout writes the HEAD reflog, which
+/// names the committer; with none configured git looks the machine's name up, and in a box with no
+/// network of its own that lookup waits out its 5 s timeout, once per git command that writes a
+/// ref (mf-8sr.7: 5 s of every CI run in the e2e tests, 12 s of a branch run's 6 s to its box).
+fn checkout_git() -> Command {
+    let mut c = Command::new("git");
+    c.env("GIT_COMMITTER_NAME", "microforge").env("GIT_COMMITTER_EMAIL", "mf@localhost").env("GIT_AUTHOR_NAME", "microforge").env("GIT_AUTHOR_EMAIL", "mf@localhost");
+    c
+}
+
 /// One job: a fresh checkout, the job's steps as a script outside it, run in
 /// the sandbox with the profile's paths and env.
 ///
@@ -2762,7 +2772,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     // writes) can't remove a file mid-copy, which left jobs side by side
     // finding their commit missing. It also shares no object files with it.
     let run_git = |args: &[&str], dir: Option<&Path>| -> Result<()> {
-        let mut c = Command::new("git");
+        let mut c = checkout_git();
         if let Some(d) = dir {
             c.arg("-C").arg(d);
         }
@@ -2983,6 +2993,18 @@ pub(crate) use tests::after_claim;
 
 #[cfg(test)]
 mod tests {
+
+    /// A job's checkout names its committer itself (mf-8sr.7): without one git looks the host's
+    /// name up for the HEAD reflog, which waits 5 s in a box with no network.
+    #[test]
+    fn a_jobs_checkout_git_has_an_identity_of_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let ident = |mut c: std::process::Command| {
+            let o = c.args(["var", "GIT_COMMITTER_IDENT"]).env("HOME", t.path()).env("GIT_CONFIG_NOSYSTEM", "1").env_remove("EMAIL").output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert!(ident(checkout_git()).starts_with("microforge <mf@localhost> "), "{}", ident(checkout_git()));
+    }
 
     #[test]
     fn recovery_leaves_a_live_workers_directories_and_runs_alone() {
@@ -4201,12 +4223,30 @@ right: 2</failure></testcase>
         // when it is written, so it settles once every run has joined).
         let order = || -> Vec<String> { [4, 0, 1, 2, 3].iter().map(|&i| place(&shas[i]).unwrap_or_default()).collect() };
         until("the places to settle: main, queue, then branches oldest first", || order() == ["1st", "2nd", "3rd", "4th", "5th"]);
-        // Only the first two (the test's PREPARE_AHEAD) have a checkout: the rest wait with nothing on disk.
+        // The window: the first two (the test's PREPARE_AHEAD) have a checkout and the rest wait with
+        // nothing on disk, until a prepared job's seat is refused for room (here, always): it then
+        // keeps its checkout but gives up its window place, and the next job prepares. A checkout
+        // takes milliseconds, so how long exactly two stand is not something to observe (it was, only
+        // while each checkout waited out git's 5 s host-name lookup: mf-8sr.7). What holds whatever
+        // the speed: the checkouts never pass PREPARE_TOTAL, and a run waiting behind them has none
+        // until one is made for it, so five runs end with five checkouts, one each.
         let checkouts = || std::fs::read_dir(f.forge.root.work_dir()).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
-        until("the first two jobs to be prepared", || checkouts() == 2);
+        let mut most = 0;
+        until("every waiting run to have its checkout, one each", || {
+            // Threads first, then checkouts. A job takes its thread just before its checkout exists, so at
+            // most a window's worth can be mid-checkout. That a waiting job holds no thread at all is
+            // proven in ci_line/tests.rs (a_ticket_asked_by_callback_is_granted_without_a_thread_waiting_for_it).
+            let threads = ci_spawn::job_threads_now();
+            let made = checkouts();
+            assert!(threads <= made + crate::ci_line::PREPARE_AHEAD, "a waiting job holds no thread: {threads} job threads, {made} checkouts");
+            most = most.max(made);
+            assert!(most <= crate::ci_line::PREPARE_TOTAL, "more checkouts than the bound: {most}");
+            checkouts() == shas.len()
+        });
+        assert!(most <= shas.len(), "a run has one checkout, not {most}");
         std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(checkouts(), 2, "no third checkout while the first two wait");
-        // mf-8o9.3.2: and no thread either: the others wait as a place in the line, and the two prepared
+        assert_eq!(checkouts(), shas.len(), "no further checkout while the five wait");
+        // mf-8o9.3.2: and no thread either: the others wait as a place in the line, and the prepared
         // ones wait for their turn parked in it (a turn starts a thread only while it asks for room).
         until("no job thread while every job waits", || ci_spawn::job_threads_now() == 0);
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4250,13 +4290,15 @@ right: 2</failure></testcase>
         let d = { let (forge, stop) = (forge.clone(), stop.clone()); std::thread::spawn(move || crate::ci_workers::run_dispatcher(forge, 256, stop)) };
         let status = |sha: &str| f.forge.ci_note(&f.bare, sha).ok().flatten().map(|n| (n.status, n.summary));
         let checkouts = || std::fs::read_dir(f.forge.root.work_dir()).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
-        until("the first two jobs to be prepared", || checkouts() == 2 && shas.iter().all(|s| status(s).is_some_and(|(st, _)| st == "queued")));
+        // The first two are prepared at least. How many more depends on the speed of a checkout (a job
+        // refused for room keeps its checkout but gives up its window place, and the next prepares: it
+        // was exactly two only while each checkout waited out git's 5 s host-name lookup, mf-8sr.7).
+        until("the first two jobs to be prepared", || checkouts() >= 2 && shas.iter().all(|s| status(s).is_some_and(|(st, _)| st == "queued")));
         until("the prepared jobs to wait for their turn with no thread", || ci_spawn::job_threads_now() == 0);
         // Its branch moves on: the third run is nobody's, and ends at the sweep, with no thread to notice.
         f.commit_file("agent/s3", None, "later.txt", "x");
         assert_eq!(cancel_unneeded(&f.forge), 1);
         until("the stopped run to end superseded", || status(&shas[2]).is_some_and(|(st, _)| st == "superseded"));
-        assert_eq!(checkouts(), 2, "it never prepared");
         // A prepared job parked for its turn ends too when its run is stopped: the line's walk ends it,
         // its checkout goes, and no thread was waiting for it.
         f.commit_file("agent/s1", Some("agent/s1"), "later.txt", "x");
