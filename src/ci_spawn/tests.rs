@@ -746,6 +746,50 @@
         let a = asks.lock().unwrap();
         assert_eq!(a[0].4, json!([{ "path": "/workspace/target", "key": warm[0].key, "publish": false }]));
         assert!(a[1].4.is_null(), "no warm directories: no zone.warm: {:?}", a[1].4);
+        // Each job's log says what it asked for (mf-9yp.2).
+        let log = |i: usize| std::fs::read_to_string(root.path().join(format!("log{i}"))).unwrap();
+        let (with, without) = (log(0), log(1));
+        assert!(with.contains("microforge: warm: asked for /workspace/target (key mf-ci/v1/r/j/workspace/target/") && with.contains("read-only"), "{with}");
+        assert!(without.contains("microforge: warm: none asked for"), "{without}");
+    }
+
+    #[test]
+    fn the_warm_report_says_what_was_asked_what_wicket_refused_and_what_spawn_said() {
+        let main = warm_dirs("r", "j", None, None, crate::base::MAIN);
+        let r = warm_report(&main, &main, "started run_1");
+        assert!(r.contains("asked for /workspace/target (key mf-ci/v1/r/j/workspace/target/default-image/default-toolchain, publishes when the box ends)"), "{r}");
+        assert!(!r.contains("spawn's answer"), "spawn said nothing of warm: {r}");
+        let branch = warm_dirs("r", "j", None, None, "refs/heads/agent/x");
+        assert!(warm_report(&branch, &branch, "").contains("read-only: its writes are discarded"));
+        // The fallback of b051875: asked, refused, started without.
+        let r = warm_report(&branch, &[], "");
+        assert!(r.contains("asked for /workspace/target") && r.contains("wicket refused it") && r.contains("starts cold"), "{r}");
+        assert!(warm_report(&[], &[], "").contains("none asked for"));
+        let r = warm_report(&main, &main, "run_1 started\nwarm base mounted: 812 MiB, 3h old\nnode ovh");
+        assert!(r.ends_with("spawn's answer: warm base mounted: 812 MiB, 3h old"), "{r}");
+    }
+
+    #[test]
+    fn the_warm_probe_reports_a_directory_at_job_start() {
+        let d = tempfile::tempdir().unwrap();
+        let full = d.path().join("target");
+        std::fs::create_dir_all(full.join("release")).unwrap();
+        std::fs::write(full.join("release/a"), vec![b'x'; 4096]).unwrap();
+        std::fs::write(full.join("b"), "y").unwrap();
+        let empty = d.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let gone = d.path().join("gone");
+        let script = warm_probe(&[full.to_str().unwrap(), empty.to_str().unwrap(), gone.to_str().unwrap()]);
+        let out = std::process::Command::new("bash").arg("-c").arg(&script).output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].starts_with(&format!("microforge: warm: {} at job start: mounted=no, 2 file(s), ", full.display())) && lines[0].ends_with(" KiB"), "{out}");
+        assert!(lines[1].contains("mounted=no, 0 file(s)"), "{out}");
+        assert_eq!(lines[2], format!("microforge: warm: {} at job start: absent", gone.display()));
+        assert_eq!(warm_probe(&[]), "");
+        // A path with a quote stays one word.
+        assert!(warm_probe(&["/a'b"]).contains(r"'/a'\''b'"));
     }
 
     #[test]

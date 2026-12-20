@@ -3181,6 +3181,8 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         // this path, so cargo rebuilds only what changed since.
         if profile.warm_target {
             prelude = git_lines_first(&prelude, &format!("export CARGO_TARGET_DIR={}\n", ci_spawn::WARM_TARGET));
+            // What the box finds there at start says whether a base was mounted (mf-9yp.2).
+            prelude = git_lines_first(&prelude, &ci_spawn::warm_probe(&[ci_spawn::WARM_TARGET]));
         }
         if let Some(p) = publish {
             prelude = with_publish_upload(&prelude, "\"$MF_BOX\"", &p.files);

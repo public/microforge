@@ -1163,6 +1163,53 @@ pub fn warm_dirs(repo: &str, job: &str, image: Option<&str>, toolchain: Option<&
     vec![Warm { path: WARM_TARGET.into(), key: warm_key(repo, job, WARM_TARGET, image, toolchain), publish: git_ref == crate::base::MAIN }]
 }
 
+/// What a job's log and mf's server log say of a box's warm directories once it has started
+/// (mf-9yp.2): which it asked for (path, key, publish or read-only), or that wicket refused them and
+/// the box started without (the retry's fallback), and whatever spawn's answer itself says of warm.
+/// Whether a base was mounted is the box's own report (`warm_probe`): spawn's answer names none.
+pub fn warm_report(asked: &[Warm], kept: &[Warm], said: &str) -> String {
+    let list = |w: &[Warm]| {
+        w.iter()
+            .map(|w| format!("{} (key {}, {})", w.path, w.key, if w.publish { "publishes when the box ends" } else { "read-only: its writes are discarded" }))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut s = if asked.is_empty() {
+        "microforge: warm: none asked for (this job has no warm directory): this build starts cold".to_string()
+    } else if kept.is_empty() {
+        format!("microforge: warm: asked for {} but wicket refused it, so the box started without any: this build starts cold", list(asked))
+    } else {
+        format!("microforge: warm: asked for {}; whether a base was mounted is in the box's first lines below", list(kept))
+    };
+    // Spawn's own words on warm, if its answer has any: wicket may say more than mf can guess.
+    let signal: Vec<&str> = said.lines().filter(|l| l.to_ascii_lowercase().contains("warm")).take(3).collect();
+    if !signal.is_empty() {
+        let t: String = signal.join(" | ").chars().take(300).collect();
+        s.push_str(&format!("\nmicroforge: warm: spawn's answer: {t}"));
+    }
+    s
+}
+
+/// Shell lines for the top of a job box's run.sh (mf-9yp.2): at job start, whether each warm
+/// directory is a mount, and how many files and KiB it holds. An empty or absent one is a cold start.
+pub fn warm_probe(paths: &[&str]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let list = paths.iter().map(|p| format!("'{}'", p.replace('\'', r"'\''"))).collect::<Vec<_>>().join(" ");
+    format!(
+        r#"for d in {list}; do
+  if [ -d "$d" ]; then
+    m=no; grep -qs " $d " /proc/self/mountinfo && m=yes
+    echo "microforge: warm: $d at job start: mounted=$m, $(find "$d" -type f 2>/dev/null | wc -l) file(s), $(du -sk "$d" 2>/dev/null | cut -f1) KiB"
+  else
+    echo "microforge: warm: $d at job start: absent"
+  fi
+done
+"#
+    )
+}
+
 /// The `warm` list of a spawn's zone.
 fn warm_json(warm: &[Warm]) -> Value {
     warm.iter().map(|w| json!({ "path": w.path, "key": w.key, "publish": w.publish })).collect()
@@ -1824,6 +1871,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
     if !child.nodes.only.is_empty() {
         args["only"] = json!(child.nodes.only);
     }
+    let asked: Vec<Warm> = child.warm.to_vec();
     let said = loop {
         match call(&r.gateway, "spawn", args.clone(), Duration::from_secs(60)) {
             Ok(s) => break s,
@@ -1859,6 +1907,12 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
         if tests::crash_after_spawn(&rec.job.sha) {
             panic!("test: the server stops after its box's spawn");
         }
+    }
+    if child.job_box {
+        let line = warm_report(&asked, child.warm, &said);
+        eprintln!("mf ci: job box {}: {}", child.name, line.replace('\n', " | "));
+        let mut f = log.lock().unwrap();
+        append_log_best_effort(&mut f, &format!("{line}\n"));
     }
     // The node it ran on: spawn's answer names it, or its run_finished does later (mf-30k).
     feed.set_node(secret, node_of_answer(&said));
