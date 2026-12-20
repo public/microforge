@@ -379,6 +379,34 @@ fn only_the_first_jobs_may_prepare_and_the_next_one_when_a_box_starts() {
 }
 
 #[test]
+fn a_ticket_asked_by_callback_is_granted_without_a_thread_waiting_for_it() {
+    // mf-8o9.3.2: the first PREPARE_AHEAD tickets are granted at once, in the line's order, the next
+    // when a place is given back; a ticket given up before its grant never runs it.
+    let line = Line::new();
+    let granted = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let ask = |name: &'static str, class: u8, age: u64| {
+        let g = granted.clone();
+        line.take_ticket_cb(class, age, None, Box::new(move || g.lock().unwrap().push(name)))
+    };
+    let a = ask("a", 2, 10);
+    let b = ask("b", 2, 11);
+    let c = ask("c", 2, 12);
+    let d = ask("d", 2, 13);
+    assert_eq!(*granted.lock().unwrap(), ["a", "b"], "the window is two, oldest first");
+    // Main's job arrives behind them: the two prepared keep their places.
+    let m = ask("m", 0, 14);
+    assert_eq!(*granted.lock().unwrap(), ["a", "b"]);
+    line.release_ticket(a);
+    assert_eq!(*granted.lock().unwrap(), ["a", "b", "m"], "the freed place goes to main's job, ahead of c and d");
+    line.release_ticket(c);
+    line.release_ticket(b);
+    assert_eq!(*granted.lock().unwrap(), ["a", "b", "m", "d"], "c gave up before its grant: it never runs");
+    line.release_ticket(d);
+    line.release_ticket(m);
+    assert_eq!(granted.lock().unwrap().len(), 4);
+}
+
+#[test]
 fn jobs_refused_for_room_give_up_their_window_place_but_keep_their_checkout_up_to_a_bound() {
     // mf-8o9.3 review: prepared jobs that wicket keeps refusing for room must not fill the window and
     // stop a smaller job behind them from preparing and being offered a box.

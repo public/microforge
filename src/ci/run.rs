@@ -143,6 +143,16 @@ struct State {
     deferred: bool,
     /// When the queued note last said its place in line.
     said_at: Option<Instant>,
+    /// Jobs started but waiting for the line to let them prepare (mf-8o9.3.2): no thread of theirs,
+    /// no checkout; only their place in the line, which a stop gives back.
+    waiting: HashMap<usize, Waiting>,
+}
+
+/// A job that waits in the line to prepare its box.
+struct Waiting {
+    ticket: ci_spawn::PrepareTicket,
+    /// When it started waiting: its duration counts from here.
+    queued_at: Instant,
 }
 
 /// A run in progress: everything its jobs and its verdict need, shared by the threads of the jobs
@@ -256,7 +266,7 @@ impl Run {
             resume_boxes: p.resume_boxes,
             t0: p.t0,
             after_verdict: Mutex::new(Some(p.after_verdict)),
-            st: Mutex::new(State { note: p.note, machine: Machine::new(jobs), released: false, concluded: false, deferred: false, said_at: None }),
+            st: Mutex::new(State { note: p.note, machine: Machine::new(jobs), released: false, concluded: false, deferred: false, said_at: None, waiting: HashMap::new() }),
             live: Mutex::new(None),
             done: Mutex::new(None),
             done_cv: Condvar::new(),
@@ -290,10 +300,18 @@ impl Run {
     /// Something happened (the run starts, a job ended, the run was stopped, a thread is free): move
     /// the run forward, and conclude it if that was the end.
     pub(super) fn event(self: &Arc<Run>) {
-        let done = {
+        let (done, unrun) = {
             let mut st = self.st.lock().unwrap();
-            self.step(&mut st)
+            let done = self.step(&mut st);
+            // A stopped run's jobs still waiting for the line end unrun: no thread of theirs notices.
+            let unrun: Vec<(usize, Waiting)> = if self.stop.load(SeqCst) { st.waiting.drain().collect() } else { Vec::new() };
+            (done, unrun)
         };
+        for (i, w) in unrun {
+            let Waiting { ticket, queued_at } = w;
+            drop(ticket);
+            self.end_unrun(i, queued_at);
+        }
         if done {
             self.conclude();
         }
@@ -310,8 +328,16 @@ impl Run {
         let gate = Gate { stopped, may_publish: self.may_publish, released: st.released, signed_ready: &ready };
         let shape = Shape { plan: &self.plan, builds_alongside: &self.builds_alongside, consumes_signed: &self.consumes_signed };
         let me = Arc::clone(self);
-        let State { note, machine, .. } = st;
-        let step = machine.advance(&shape, note, &gate, &mut |i| me.launch(i));
+        let State { note, machine, waiting, .. } = st;
+        let mut step = machine.advance(&shape, note, &gate, &mut |i| me.launch(i, waiting));
+        // A job that waits in the line has started, as far as its note goes (the thread of the
+        // others says so when it begins).
+        for &i in &step.started {
+            if self.waits_for_grant(i) {
+                note.jobs[i].started = Some(now());
+                step.dirty = true;
+            }
+        }
         if step.dirty
             && let Err(e) = self.write(&st.note)
         {
@@ -330,11 +356,65 @@ impl Run {
     }
 
     /// A thread for job `i`, within the process's bound: false (it waits, and is asked again) past it.
-    fn launch(self: &Arc<Run>, i: usize) -> bool {
+    fn launch(self: &Arc<Run>, i: usize, waiting: &mut HashMap<usize, Waiting>) -> bool {
+        if self.waits_for_grant(i) {
+            // No thread until the line lets the job prepare (its checkout, its payload).
+            let me = Arc::clone(self);
+            let Sandbox::Spawn(r) = &self.settings.sandbox else { unreachable!("waits_for_grant says a spawn sandbox") };
+            let label = (self.job.repo.clone(), self.run, self.plan[i].id.clone());
+            let ticket = ci_spawn::ask_to_prepare(&r.gateway, self.job_class(), self.job_age(), label, Box::new(move || me.granted(i)));
+            waiting.insert(i, Waiting { ticket, queued_at: Instant::now() });
+            return true;
+        }
         let Some(slot) = ci_spawn::job_thread() else { return false };
         let run = Arc::clone(self);
-        std::thread::spawn(move || run.job_thread(i, slot));
+        std::thread::spawn(move || run.job_thread(i, slot, None));
         true
+    }
+
+    /// Whether job `i` waits in the line for its turn to prepare, with no thread: a job of a spawn
+    /// sandbox's own box (a runner's, an adopted box's and a local process's start at once).
+    fn waits_for_grant(&self, i: usize) -> bool {
+        let pj = &self.plan[i];
+        matches!(self.settings.sandbox, Sandbox::Spawn(_)) && self.settings.profiles[&pj.runs_on].runner.is_none() && !self.resume_boxes.contains_key(&pj.id)
+    }
+
+    /// Main's jobs, then a merge queue candidate's, then a branch's get a slot and room first, each
+    /// oldest first (mf-126, mf-h19, mf-8o9.1): their place in the line.
+    fn job_class(&self) -> u8 {
+        if self.job.git_ref == MAIN { 0 } else if self.job.pushed_by == "mf-queue" { 1 } else { ci_spawn::CLASS_BRANCH }
+    }
+
+    fn job_age(&self) -> u64 {
+        self.spool.map_or(u64::MAX, |s| s.max(0) as u64)
+    }
+
+    /// The line lets job `i` prepare: a thread takes it from here (called by whichever thread freed
+    /// its place, holding none of the line's locks, so it only starts the thread).
+    fn granted(self: &Arc<Run>, i: usize) {
+        let slot = ci_spawn::job_thread_granted();
+        let run = Arc::clone(self);
+        std::thread::spawn(move || {
+            let waiting = run.st.lock().unwrap().waiting.remove(&i);
+            // Gone: the run was stopped and its event ended the job unrun.
+            if let Some(w) = waiting {
+                run.job_thread(i, slot, Some(w));
+            }
+        });
+    }
+
+    /// A job that never got its box because its run was stopped meanwhile.
+    fn end_unrun(self: &Arc<Run>, i: usize, queued_at: Instant) {
+        let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
+        let profile = &self.settings.profiles[&pj.runs_on];
+        let timeout = match pj.timeout_minutes {
+            Some(m) => profile.timeout.min(Duration::from_secs(m * 60)),
+            None => profile.timeout,
+        };
+        let log = log_file(&self.logs, run, Some(&pj.id));
+        let stopped_summary = || self.stopped_summary();
+        let verdict = judge_job(&JobEnd { forge: &self.forge, job, run, pj, log: &log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, Err(anyhow::anyhow!("{}", ci_spawn::STOPPED)));
+        self.job_ended(i, verdict, queued_at, None);
     }
 
     /// A job's box (or process) has started running: the job, and the run with it, turn running.
@@ -385,23 +465,29 @@ impl Run {
     }
 
     /// One job's thread, from its start to its verdict.
-    fn job_thread(self: Arc<Run>, i: usize, slot: ci_spawn::JobThread) {
-        let _thread_slot = slot;
+    fn job_thread(self: Arc<Run>, i: usize, slot: ci_spawn::JobThread, granted: Option<Waiting>) {
+        let thread_slot = slot;
         let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
         let forge: &Forge = &self.forge;
         let (settings, repo, main, work_dir, logs) = (&self.settings, &self.repo, &self.main, &self.work_dir, &self.logs);
-        let spool = self.spool;
         let stop = &self.stop;
         let profile = &settings.profiles[&pj.runs_on];
         let adopted = self.resume_boxes.get(&pj.id).cloned();
         let hold_publish = hold_publish(&self.plan, pj);
         // Main's jobs, then a merge queue candidate's, then a branch's get a slot and
         // room first, each oldest first (mf-126, mf-h19, mf-8o9.1): its place in the line.
-        ci_spawn::set_job_class(if job.git_ref == MAIN { 0 } else if job.pushed_by == "mf-queue" { 1 } else { ci_spawn::CLASS_BRANCH });
-        ci_spawn::set_job_age(spool.map_or(u64::MAX, |s| s.max(0) as u64));
+        ci_spawn::set_job_class(self.job_class());
+        ci_spawn::set_job_age(self.job_age());
+        // A job the line let prepare keeps its place until its box starts, and its time counts from
+        // when it began to wait.
+        let queued_at = granted.as_ref().map(|w| w.queued_at);
+        let was_granted = granted.is_some();
+        if let Some(w) = granted {
+            ci_spawn::keep_prepare_ticket(w.ticket);
+        }
         // A runner's job (mf-chb.9) runs elsewhere, and a spawn box waits in the line
         // for its turn instead: only a sandbox mf starts the processes of takes a slot.
-        let _slot = (profile.runner.is_none() && !matches!(settings.sandbox, Sandbox::Spawn(_))).then(crate::ci_spawn::take_slot).flatten();
+        let line_slot = (profile.runner.is_none() && !matches!(settings.sandbox, Sandbox::Spawn(_))).then(crate::ci_spawn::take_slot).flatten();
         ci_spawn::set_run_stop(Some(Arc::clone(stop)));
         let timeout = match &adopted {
             Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),
@@ -414,7 +500,7 @@ impl Run {
             let st = self.st.lock().unwrap();
             (st.note.jobs[i].started.clone(), st.note.jobs[i].attempt.unwrap_or(1))
         };
-        if adopted.is_none() {
+        if adopted.is_none() && !was_granted {
             let mut st = self.st.lock().unwrap();
             let n = &mut st.note;
             // A spawn box's job is running once its box has started, which `box_started` records;
@@ -443,7 +529,7 @@ impl Run {
                 };
                 Instant::now() - Duration::from_secs(age)
             }
-            _ => Instant::now(),
+            _ => queued_at.unwrap_or_else(Instant::now),
         };
         let log = match &adopted {
             Some(b) => std::path::PathBuf::from(&b.log),
@@ -471,6 +557,7 @@ impl Run {
                 // On a spawn sandbox its checkout is made once it is among the line's first jobs, so
                 // a flood of waiting runs holds nothing on disk (mf-8o9.3).
                 if let Sandbox::Spawn(r) = &settings.sandbox
+                    && !was_granted
                     && !ci_spawn::wait_to_prepare(&r.gateway, &|| stop.load(SeqCst))
                 {
                     return Err(anyhow::anyhow!("{}", ci_spawn::STOPPED));
@@ -498,6 +585,9 @@ impl Run {
         };
         let stopped_summary = || self.stopped_summary();
         let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, queue_run: self.queue_run, stop, stopped_summary: &stopped_summary }, outcome);
+        // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
+        drop(line_slot);
+        drop(thread_slot);
         self.job_ended(i, verdict, jt, box_started);
     }
 
@@ -628,14 +718,16 @@ impl Run {
 
     /// Says where the run's first job stands in the line, if it is still queued (mf-8o9.2). Called by
     /// the line as its offering loop walks: nothing waits on the run's behalf.
-    fn refresh_place(&self) {
+    /// When it said it too recently, how long until it may again: the refresher asks again then, so
+    /// a change inside the throttle is not left stale until the line's next event.
+    fn refresh_place(&self) -> Option<Duration> {
         let mut st = self.st.lock().unwrap();
         if st.concluded || st.note.status != "queued" {
-            return;
+            return None;
         }
         let say_every = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
-        if st.said_at.is_some_and(|t| t.elapsed() < say_every) {
-            return;
+        if let Some(t) = st.said_at.filter(|t| t.elapsed() < say_every) {
+            return Some(say_every - t.elapsed());
         }
         st.said_at = Some(Instant::now());
         if say_place(&mut st.note, &self.job.repo, self.run)
@@ -643,6 +735,7 @@ impl Run {
         {
             eprintln!("mf ci: {} run {}: writing the queued note: {e:#}", self.job.repo, self.run);
         }
+        None
     }
 }
 
@@ -717,8 +810,16 @@ pub(crate) fn refresh_queued() {
             r.pending = false;
         }
         let runs: Vec<Arc<Run>> = QUEUED.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+        let mut again: Option<Duration> = None;
         for r in runs {
-            r.refresh_place();
+            if let Some(w) = r.refresh_place() {
+                again = Some(again.map_or(w, |a| a.min(w)));
+            }
+        }
+        // A run that said its place too recently is asked again once it may.
+        if let Some(w) = again {
+            std::thread::sleep(w);
+            REFRESH.lock().unwrap().pending = true;
         }
     });
 }

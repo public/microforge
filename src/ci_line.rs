@@ -177,6 +177,9 @@ struct State {
     running: bool,
     /// Bumped whenever a box ends or a job joins, so the loop walks at once.
     kicks: u64,
+    /// What to run when a ticket that asked by callback may prepare (mf-8o9.3.2): no thread of the
+    /// job waits for it.
+    grants: std::collections::HashMap<u64, Box<dyn FnOnce() + Send>>,
 }
 
 impl State {
@@ -186,17 +189,21 @@ impl State {
     /// ticket whose job has a seat that wicket last refused for room holds its checkout but not a
     /// window place, so a job behind it may prepare and be offered (BestEffortFIFO).
     fn may_prepare(&self, id: u64, now: Instant) -> bool {
+        let (sorted, ids) = self.unprepared_places(now);
+        sorted.iter().any(|t| t.id == id && t.prepared) || ids.contains(&id)
+    }
+
+    /// The tickets in order, and the ids of the unprepared ones that may prepare now.
+    fn unprepared_places(&self, now: Instant) -> (Vec<Item>, Vec<u64>) {
         let sorted = self.tickets.sorted(now);
-        if sorted.iter().any(|t| t.id == id && t.prepared) {
-            return true;
-        }
         let refused = |t: &Item| t.label.is_some() && self.order.items.iter().any(|s| s.no_room && s.label == t.label);
         // A prepared ticket keeps its checkout whatever arrives after it, so it counts however the
         // order changes; only the unprepared ones are ranked for the places left.
         let held = sorted.iter().filter(|t| t.prepared).count();
         let active = sorted.iter().filter(|t| t.prepared && !refused(t)).count();
         let free = PREPARE_AHEAD.saturating_sub(active).min(PREPARE_TOTAL.saturating_sub(held));
-        sorted.iter().filter(|t| !t.prepared).take(free).any(|t| t.id == id)
+        let ids = sorted.iter().filter(|t| !t.prepared).take(free).map(|t| t.id).collect();
+        (sorted, ids)
     }
 }
 
@@ -288,6 +295,41 @@ impl Line {
         id
     }
 
+    /// As `take_ticket`, but no thread waits for the place: `grant` runs (on whichever thread frees
+    /// the place, holding no lock of the line, and so briefly and without blocking) once the job
+    /// may prepare, which marks it prepared (mf-8o9.3.2). Its place is given back by
+    /// `release_ticket`, which also forgets a `grant` that never ran.
+    pub fn take_ticket_cb(self: &Arc<Line>, class: u8, age: u64, label: Option<(String, u64, String)>, grant: Box<dyn FnOnce() + Send>) -> u64 {
+        let id = self.take_ticket(class, age, label);
+        self.st.lock().unwrap().grants.insert(id, grant);
+        self.grant_ready();
+        id
+    }
+
+    /// Runs the grants of the tickets that may prepare now, each once, after marking them prepared.
+    fn grant_ready(&self) {
+        let ready: Vec<Box<dyn FnOnce() + Send>> = {
+            let mut st = self.st.lock().unwrap();
+            if st.grants.is_empty() {
+                return;
+            }
+            let ids = st.unprepared_places(Instant::now()).1;
+            let mut ready = Vec::new();
+            for id in ids {
+                if let Some(g) = st.grants.remove(&id) {
+                    if let Some(t) = st.tickets.items.iter_mut().find(|t| t.id == id) {
+                        t.prepared = true;
+                    }
+                    ready.push(g);
+                }
+            }
+            ready
+        };
+        for g in ready {
+            g();
+        }
+    }
+
     /// Waits up to `poll` until the job's place is among the first PREPARE_AHEAD: true when it is.
     pub fn wait_prepare(&self, id: u64, poll: Duration) -> bool {
         let until = Instant::now() + poll;
@@ -312,7 +354,11 @@ impl Line {
     pub fn release_ticket(&self, id: u64) {
         let mut st = self.st.lock().unwrap();
         st.tickets.items.retain(|i| i.id != id);
+        st.grants.remove(&id);
         self.cv.notify_all();
+        drop(st);
+        // The place it frees goes to the next that asked by callback.
+        self.grant_ready();
     }
 
     /// A box ended: room may have freed.
@@ -375,6 +421,7 @@ impl Line {
             // A refusal for room frees (or a cleared one takes back) a place in the prepare window.
             self.cv.notify_all();
             drop(st);
+            self.grant_ready();
             crate::ci::refresh_queued();
         }
     }

@@ -4184,12 +4184,61 @@ right: 2</failure></testcase>
         until("the first two jobs to be prepared", || checkouts() == 2);
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(checkouts(), 2, "no third checkout while the first two wait");
+        // mf-8o9.3.2: and no thread either: only the two prepared jobs have one (the others wait as a
+        // place in the line), whatever else this process runs.
+        assert!(ci_spawn::job_threads_now() <= 2, "a waiting job holds no thread: {} job threads", ci_spawn::job_threads_now());
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         d.join().unwrap();
         // The runs give up waiting now, so none outlives the test (the sweeps of other tests count
         // the process's live runs).
         crate::ci_spawn::set_test_room_wait(&gw, Duration::ZERO);
         until("the runs to end", || shas.iter().all(|s| f.forge.ci_note(&f.bare, s).ok().flatten().is_some_and(|n| !matches!(n.status.as_str(), "queued" | "running"))));
+    }
+
+    #[test]
+    fn a_run_stopped_while_its_job_waits_for_its_place_ends_without_a_thread() {
+        // mf-8o9.3.2: a job waiting in the line to prepare is a place in it, not a thread: when its
+        // run is stopped (its branch moved on) the run's own event ends it unrun, and the place goes
+        // to the next run.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (gw, _st) = crate::ci_spawn::capacity_gateway(feed.port, 0, t.path().join("boxes"));
+        feed.offer_to_children(&gw).unwrap();
+        crate::ci_spawn::set_test_room_wait(&gw, Duration::from_secs(120));
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        // Three branch runs, oldest first: the test's window (two) has the first two; the third waits.
+        let mut shas = vec![];
+        for (i, branch) in ["agent/s1", "agent/s2", "agent/s3"].into_iter().enumerate() {
+            let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &format!("{workflow}# {i}\n"));
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+            crate::forge::enqueue(&f.forge, &job).unwrap();
+            shas.push(sha);
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let d = { let (forge, stop) = (forge.clone(), stop.clone()); std::thread::spawn(move || crate::ci_workers::run_dispatcher(forge, 256, stop)) };
+        let status = |sha: &str| f.forge.ci_note(&f.bare, sha).ok().flatten().map(|n| (n.status, n.summary));
+        let checkouts = || std::fs::read_dir(f.forge.root.work_dir()).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
+        until("the first two jobs to be prepared", || checkouts() == 2 && shas.iter().all(|s| status(s).is_some_and(|(st, _)| st == "queued")));
+        assert!(ci_spawn::job_threads_now() <= 2, "{} job threads", ci_spawn::job_threads_now());
+        // Its branch moves on: the third run is nobody's, and ends at the sweep, with no thread to notice.
+        f.commit_file("agent/s3", None, "later.txt", "x");
+        assert_eq!(cancel_unneeded(&f.forge), 1);
+        until("the stopped run to end superseded", || status(&shas[2]).is_some_and(|(st, _)| st == "superseded"));
+        assert_eq!(checkouts(), 2, "it never prepared");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        d.join().unwrap();
+        crate::ci_spawn::set_test_room_wait(&gw, Duration::ZERO);
+        until("the runs to end", || shas.iter().all(|s| status(s).is_some_and(|(st, _)| !matches!(st.as_str(), "queued" | "running"))));
     }
 
     #[test]
@@ -4286,8 +4335,10 @@ right: 2</failure></testcase>
         let gw = "http://queued-run-test.invalid/mcp";
         let line = crate::ci_line::line_for(gw);
         let (repo, run) = ("r-line", 91u64);
-        let me = line.join(2, 5, "4g/4".into(), Instant::now(), None, Some((repo.into(), run, "ci/t".into())));
+        // `ahead` joins first: were the offering loop's walk to see `me` alone, it would offer it a turn nobody
+        // answers, and `ahead`'s would wait for the answer's timeout under load.
         let ahead = line.join(0, 1, "2g/2".into(), Instant::now(), None, Some(("other".into(), 7, "j".into())));
+        let me = line.join(2, 5, "4g/4".into(), Instant::now(), None, Some((repo.into(), run, "ci/t".into())));
         // The job ahead is refused for room; the loop keeps its text.
         assert!(line.wait_turn(ahead, Duration::from_secs(5)));
         line.answer(ahead, crate::ci_line::Answer::Refused(crate::ci_line::Refusal::NoRoom, "no node has room".into()));

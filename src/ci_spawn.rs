@@ -105,6 +105,19 @@ pub(crate) fn job_thread() -> Option<JobThread> {
     job_thread_in(&JOB_THREADS, &JOB_THREADS_SAID, MAX_JOB_THREADS)
 }
 
+/// How many job threads there are now.
+#[cfg(test)]
+pub(crate) fn job_threads_now() -> usize {
+    JOB_THREADS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A job thread's place for a job the line granted to prepare: counted, but never refused (the line's
+/// window bounds these, and a granted job that found no place would hold its checkout for nothing).
+pub(crate) fn job_thread_granted() -> JobThread {
+    JOB_THREADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    JobThread(&JOB_THREADS)
+}
+
 pub(crate) fn job_thread_in(count: &'static std::sync::atomic::AtomicUsize, said: &std::sync::atomic::AtomicBool, max: usize) -> Option<JobThread> {
     use std::sync::atomic::Ordering::SeqCst;
     if count.fetch_add(1, SeqCst) >= max {
@@ -1665,6 +1678,21 @@ pub(crate) fn wait_to_prepare(gateway: &str, stopped: &dyn Fn() -> bool) -> bool
             return true;
         }
     }
+}
+
+/// A job asks to prepare its box on `gateway`'s line without a thread to wait for it (mf-8o9.3.2):
+/// `grant` runs when its place comes (see `Line::take_ticket_cb`). The ticket is the job's place:
+/// dropping it gives it back, and `keep_prepare_ticket` hands it to the job's thread once granted.
+pub(crate) fn ask_to_prepare(gateway: &str, class: u8, age: u64, label: (String, u64, String), grant: Box<dyn FnOnce() + Send>) -> PrepareTicket {
+    let line = crate::ci_line::line_for(gateway);
+    let id = line.take_ticket_cb(class.min(CLASS_BRANCH), age, Some(label), grant);
+    PrepareTicket { line, id }
+}
+
+/// This thread's job holds `ticket` (granted to it by callback), until its job box starts or
+/// `release_prepare` is called.
+pub(crate) fn keep_prepare_ticket(ticket: PrepareTicket) {
+    TICKET.with(|t| *t.borrow_mut() = Some(ticket));
 }
 
 /// Gives this thread's place among those preparing back (idempotent).
