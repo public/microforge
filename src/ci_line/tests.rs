@@ -1,5 +1,6 @@
 use super::*;
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 fn item(id: u64, class: u8, age: u64, since: Instant) -> Item {
     Item { id, class, age, since, size: String::new(), blocked_since: None, last: None, no_room: false, prepared: false, label: None }
@@ -258,11 +259,19 @@ fn jobs_waiting_on_a_shared_fetch_do_not_keep_the_fetch_box_out_of_the_line() {
 
 #[test]
 fn the_line_hands_each_job_its_turn_in_order_and_a_started_box_leaves_it() {
-    let line = Line::new();
+    // The line walks once every job has joined (mf-1a9): a walk between the joins would offer the
+    // branch job first, as the only one there.
+    static HELD: AtomicBool = AtomicBool::new(true);
+    fn held() -> bool {
+        HELD.load(SeqCst)
+    }
+    let line = Line::with_draining(held);
     let order = Arc::new(Mutex::new(vec![]));
     let t = Instant::now();
     // Joined branch, queue, main: they are offered main, queue, branch.
     let ids: Vec<(u64, &str)> = [("branch", 2u8), ("queue", 1), ("main", 0)].iter().map(|(n, c)| (line.join(*c, 1, "1g/1".into(), t, None, None), *n)).collect();
+    HELD.store(false, SeqCst);
+    line.kick();
     let hs: Vec<_> = ids
         .into_iter()
         .map(|(id, name)| {
@@ -287,9 +296,17 @@ fn the_line_hands_each_job_its_turn_in_order_and_a_started_box_leaves_it() {
 
 #[test]
 fn the_list_shows_each_jobs_class_wait_size_and_last_refusal_in_order() {
-    let line = Line::new();
+    // As above (mf-1a9): a walk before the main job joined would offer the branch job a turn nobody
+    // answers, and the main job's would wait for the answer's timeout.
+    static HELD: AtomicBool = AtomicBool::new(true);
+    fn held() -> bool {
+        HELD.load(SeqCst)
+    }
+    let line = Line::with_draining(held);
     let a = line.join(2, 1, "2g/2".into(), Instant::now(), None, None);
     let b = line.join(0, 2, "7g/6".into(), Instant::now(), None, None);
+    HELD.store(false, SeqCst);
+    line.kick();
     let l = line.clone();
     // The main job is asked first and refused: the loop keeps its text.
     let h = std::thread::spawn(move || {

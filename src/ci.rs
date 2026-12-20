@@ -4339,8 +4339,10 @@ right: 2</failure></testcase>
         // answers, and `ahead`'s would wait for the answer's timeout under load.
         let ahead = line.join(0, 1, "2g/2".into(), Instant::now(), None, Some(("other".into(), 7, "j".into())));
         let me = line.join(2, 5, "4g/4".into(), Instant::now(), None, Some((repo.into(), run, "ci/t".into())));
-        // The job ahead is refused for room; the loop keeps its text.
-        assert!(line.wait_turn(ahead, Duration::from_secs(5)));
+        // The job ahead is refused for room; the loop keeps its text. Its turn comes on the loop's first
+        // walk: the wait is for that, however long a loaded machine takes to get there (mf-1a9), not a
+        // budget the loop's answer timeout (5s in tests) can use up.
+        assert!(line.wait_turn(ahead, Duration::from_secs(120)), "the job ahead was never offered its turn");
         line.answer(ahead, crate::ci_line::Answer::Refused(crate::ci_line::Refusal::NoRoom, "no node has room".into()));
         let mut n: CiNote = serde_json::from_value(serde_json::json!({
             "status": "queued", "run": run, "sha": "a".repeat(40), "ref": "refs/heads/x", "started": "2026-12-19T00:00:00Z", "log": "mf ci log 91",
