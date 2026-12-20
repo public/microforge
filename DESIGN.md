@@ -201,10 +201,12 @@ is still process-local, and why it's safe while there is one process:
 | `ci/run.rs` `QUEUED` | the runs whose queued note says their place in line, refreshed by the line's walk (mf-8o9.3.2) | one process runs every run | the place read from a shared line |
 | `ci/run.rs` `DEFERRED` | runs with a job that found no thread (the 256 bound), asked again by one ticker | one process runs every job | per-worker bounds |
 | `ci_spawn.rs` `TEST_ROOM_WAIT` | (tests only) a gateway's room wait, where a test needs it longer | tests | tests |
+| `ci_spawn.rs` `TEST_GRACE` | (tests only) a gateway's grace past a job's timeout, where a test drives a box's deadline (mf-8o9.3.5) | tests | tests |
 | `ci_spawn.rs` `BOX_FLAG` | per job thread, the flag its box raises when it has started, which the run's follower reads (mf-8o9.2) | a thread-local of the job's own thread | none needed |
 | `ci_spawn.rs` `ME` | this process's id for spool claims | per process by design | already per process |
 | `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |
 | `ci_spawn.rs` `ENDED` | ends of child boxes this process started | per process by design | per worker |
+| `ci_spawn.rs` `TICKERS` | one ticker per wicket gateway: the running job boxes this process started, watched by one ticking thread and one reading wicket's messages, with no thread per box (mf-8o9.3.5) | one process starts and watches every job box | a box's end read from wicket by whichever process holds its record, if two processes ever spawn boxes |
 | `http.rs` `RT` | the HTTP runtime | per process by design | none needed |
 | `client.rs` `PROXIED`, `DIRECT` | the CLI's HTTP agents | the client, not the server | none needed |
 | `oidc.rs` `CACHE` | each trusted OIDC issuer's JWKS (and its jwks_uri), with when it was fetched and last tried, so a request's JWT is checked without a fetch and a refresh is at most one per `jwks_min_refresh_s` (mf-9o4) | each process fetches its own; keys are a cache of the issuer's published ones, not a decision | none needed |

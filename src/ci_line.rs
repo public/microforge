@@ -286,10 +286,15 @@ impl Line {
         let mut st = self.st.lock().unwrap();
         match st.slots.get(&id).map(|s| s.turn) {
             Some(false) => {
-                st.waiters.insert(id, w);
+                // A job parks once per wait: a waiter already there would be a second wait for the
+                // same place. Dropped outside the lock if it ever were: its seat's drop comes back here.
+                let replaced = st.waiters.insert(id, w);
+                debug_assert!(replaced.is_none(), "a second waiter parked for place {id}");
                 // A walk asks it at once whether it is still worth waiting for.
                 st.kicks += 1;
                 self.cv.notify_all();
+                drop(st);
+                drop(replaced);
             }
             Some(true) => {
                 drop(st);

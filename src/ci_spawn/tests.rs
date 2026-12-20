@@ -1640,3 +1640,235 @@
         let needle = concat!("crate::ci", "::");
         assert!(!src.contains(needle), "ci_spawn.rs must not reach back into ci.rs (mf-3s4)");
     }
+
+    /// A gateway whose boxes are the test's own (mf-8o9.3.5): `spawn` only records the box's run id
+    /// and secret, `await_message` hands out the ends a test queued, and the test plays each box
+    /// against the feed (`Script::fetch`, `Script::exit`).
+    pub(crate) struct Script {
+        spawns: Mutex<Vec<(String, String)>>,
+        ends: Mutex<std::collections::VecDeque<String>>,
+        feed_port: u16,
+    }
+
+    impl Script {
+        /// The (run id, secret) of the box spawned `i`th, once it has been.
+        fn spawned(&self, i: usize) -> Option<(String, String)> {
+            self.spawns.lock().unwrap().get(i).cloned()
+        }
+
+        fn count(&self) -> usize {
+            self.spawns.lock().unwrap().len()
+        }
+
+        /// The box fetches its payload, as its bootstrap does.
+        fn fetch(&self, secret: &str) {
+            let mut body = vec![];
+            use std::io::Read as _;
+            ureq::get(&format!("http://127.0.0.1:{}/job/{secret}/payload", self.feed_port)).call().unwrap().into_reader().read_to_end(&mut body).unwrap();
+            assert!(!body.is_empty(), "a payload");
+        }
+
+        /// The box posts its exit status.
+        fn exit(&self, secret: &str, code: i32) {
+            ureq::post(&format!("http://127.0.0.1:{}/job/{secret}/exit", self.feed_port)).send_string(&code.to_string()).unwrap();
+        }
+
+        /// wicket says the box ended, with `cause`.
+        fn ended(&self, run: &str, cause: &str) {
+            self.ends.lock().unwrap().push_back(format!(r#"{{"kind":"run_finished","run":"{run}","node":"n1","status":"failed","cause":"{cause}"}}"#));
+        }
+    }
+
+    fn script_gateway(feed: &Feed) -> (String, Arc<Script>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let s = Arc::new(Script { spawns: Mutex::new(vec![]), ends: Mutex::new(Default::default()), feed_port: feed.port });
+        let s2 = s.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        let run = test_run_id();
+                        s2.spawns.lock().unwrap().push((run.clone(), cmd[6].clone()));
+                        format!("started {run} on node n1")
+                    }
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "await_message" => {
+                        let m = s2.ends.lock().unwrap().pop_front();
+                        if m.is_none() {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        m.unwrap_or_else(|| "no message".into())
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), s)
+    }
+
+    /// Waits up to a minute for `ok`, however loaded the machine.
+    fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let t0 = Instant::now();
+        while !ok() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A parked job box of a test (mf-8o9.3.5): its end, once it has one, and how often its run heard
+    /// that its box started.
+    struct ParkedJob {
+        end: std::sync::mpsc::Receiver<Result<BoxEnd>>,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Parks job `name`'s box on `r`'s gateway as a granted job's thread does, and returns at once.
+    fn park_job(r: &SpawnRunner, feed: &'static Feed, root: &Path, name: &str, timeout: Duration) -> ParkedJob {
+        let dir = job_dir("true");
+        let log = dir.path().with_extension("log");
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = started.clone();
+        set_current_job("r-ticker", 1, name);
+        set_box_hook(Some(Arc::new(move || {
+            s.fetch_add(1, Ordering::SeqCst);
+        })));
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A size of these tests' own: nothing else asks this gateway's line for room.
+        let c = Child { name: "mf-ci-ticker", image: None, memory: "321m", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
+        run_parked(r, feed, &c, dir.path(), &log, timeout, None, None, root, Box::new(move |end, slot| {
+            drop(slot);
+            tx.send(end).ok();
+        }));
+        set_box_hook(None);
+        clear_current_job();
+        ParkedJob { end: rx, started, _dir: dir }
+    }
+
+    impl ParkedJob {
+        fn ended(&self) -> Result<BoxEnd> {
+            self.end.recv_timeout(Duration::from_secs(60)).expect("the job's box to end")
+        }
+    }
+
+    fn ticker_runner(start_timeout: Duration) -> (SpawnRunner, &'static Feed, Arc<Script>) {
+        let feed: &'static Feed = Box::leak(Box::new(Feed::start(0).unwrap()));
+        let (gw, script) = script_gateway(feed);
+        feed.offer_to_children(&gw).unwrap();
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None, git: Default::default() };
+        (r, feed, script)
+    }
+
+    #[test]
+    fn the_ticker_ends_a_running_box_by_its_status_and_no_thread_waits_for_it() {
+        // mf-8o9.3.5: a job box that runs is a record its gateway's ticker watches. It fetches its
+        // payload (its run hears it started), posts its status, and the job ends with it.
+        let (r, feed, script) = ticker_runner(Duration::from_secs(30));
+        let root = tempfile::tempdir().unwrap();
+        for (i, code) in [0, 1].into_iter().enumerate() {
+            let job = park_job(&r, feed, root.path(), &format!("exit-{code}"), Duration::from_secs(60));
+            until("its box to be spawned", || script.count() > i);
+            let (_, secret) = script.spawned(i).unwrap();
+            until("the ticker to watch it", || ticker_for(&r.gateway).watching() == 1);
+            script.fetch(&secret);
+            until("its run to hear its box started", || job.started.load(Ordering::SeqCst) == 1);
+            script.exit(&secret, code);
+            let end = job.ended().unwrap();
+            assert_eq!((end.ended, end.node.as_deref()), (Ended::Exited(code), Some("n1")));
+            assert_eq!(job.started.load(Ordering::SeqCst), 1, "once");
+            assert!(feed.slots.lock().unwrap().get(&secret).is_none(), "its slot in the feed goes with it");
+        }
+        until("the ticker to watch nothing", || ticker_for(&r.gateway).watching() == 0);
+    }
+
+    #[test]
+    fn the_ticker_times_out_a_box_past_its_deadline() {
+        let (r, feed, script) = ticker_runner(Duration::from_secs(30));
+        set_test_grace(&r.gateway, Duration::from_millis(500));
+        let root = tempfile::tempdir().unwrap();
+        let job = park_job(&r, feed, root.path(), "deadline", Duration::from_secs(1));
+        until("its box to be spawned", || script.count() == 1);
+        script.fetch(&script.spawned(0).unwrap().1);
+        let end = job.ended().unwrap();
+        assert_eq!(end.ended, Ended::TimedOut, "its timeout is the job's own: not run again");
+        assert_eq!(script.count(), 1);
+    }
+
+    #[test]
+    fn the_ticker_ends_a_box_that_never_fetches_and_it_runs_once_more() {
+        // A box that never fetches its payload is the infrastructure's: run once more elsewhere, then
+        // reported (mf-o1k, mf-30k).
+        let (r, feed, script) = ticker_runner(Duration::from_secs(1));
+        let root = tempfile::tempdir().unwrap();
+        let job = park_job(&r, feed, root.path(), "never", Duration::from_secs(60));
+        let end = job.ended().unwrap();
+        assert!(matches!(&end.ended, Ended::Box(why) if why.contains("never fetched its payload")), "{:?}", end.ended);
+        assert_eq!(script.count(), 2, "run once more, then reported");
+        assert_eq!(job.started.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_ticker_ends_a_box_wicket_says_ended_without_a_status() {
+        let (r, feed, script) = ticker_runner(Duration::from_secs(30));
+        let root = tempfile::tempdir().unwrap();
+        let job = park_job(&r, feed, root.path(), "lost", Duration::from_secs(60));
+        until("its box to be spawned", || script.count() == 1);
+        let (run, secret) = script.spawned(0).unwrap();
+        script.fetch(&secret);
+        script.ended(&run, "node lost");
+        // Its end, five seconds on, is the infrastructure's: a second box, which passes.
+        until("its second box to be spawned", || script.count() == 2);
+        let (_, second) = script.spawned(1).unwrap();
+        script.fetch(&second);
+        script.exit(&second, 0);
+        assert_eq!(job.ended().unwrap().ended, Ended::Exited(0));
+    }
+
+    #[test]
+    fn a_box_that_ends_for_want_of_room_before_it_fetches_waits_in_line_again() {
+        // mf-8o9.3.5: its payload and place are kept, and its next turn asks for a box again.
+        let (r, feed, script) = ticker_runner(Duration::from_secs(30));
+        let root = tempfile::tempdir().unwrap();
+        let job = park_job(&r, feed, root.path(), "no-room", Duration::from_secs(60));
+        until("its box to be spawned", || script.count() == 1);
+        let (run, _) = script.spawned(0).unwrap();
+        script.ended(&run, "its box didn't start: no room on this node");
+        until("a box to be asked for again", || script.count() == 2);
+        let (_, secret) = script.spawned(1).unwrap();
+        script.fetch(&secret);
+        script.exit(&secret, 0);
+        assert_eq!(job.ended().unwrap().ended, Ended::Exited(0));
+        assert_eq!(job.started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn twenty_running_boxes_hold_no_job_thread() {
+        // mf-8o9.3.5's bound: the threads that watch N running boxes don't grow with N. Every one of
+        // the twenty has fetched its payload and runs; none has a job thread (other tests' jobs may
+        // hold some for a moment, so the count is read until it is low, not once).
+        const N: usize = 20;
+        let (r, feed, script) = ticker_runner(Duration::from_secs(60));
+        let root = tempfile::tempdir().unwrap();
+        let jobs: Vec<ParkedJob> = (0..N).map(|i| park_job(&r, feed, root.path(), &format!("many-{i}"), Duration::from_secs(120))).collect();
+        until("every box to be spawned", || script.count() == N);
+        for i in 0..N {
+            script.fetch(&script.spawned(i).unwrap().1);
+        }
+        until("every box to run", || jobs.iter().all(|j| j.started.load(Ordering::SeqCst) == 1));
+        let ticker = ticker_for(&r.gateway);
+        until("the twenty running boxes to hold no job thread", || ticker.watching() == N && job_threads_now() <= 2);
+        assert!(jobs.iter().all(|j| j.end.try_recv().is_err()), "every box still runs");
+        for i in 0..N {
+            script.exit(&script.spawned(i).unwrap().1, 0);
+        }
+        for j in &jobs {
+            assert_eq!(j.ended().unwrap().ended, Ended::Exited(0));
+        }
+    }

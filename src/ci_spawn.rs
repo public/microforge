@@ -719,6 +719,8 @@ fn mark_fetched(slots: &Mutex<HashMap<String, Slot>>, secret: &str) {
     if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
         s.fetched = true;
     }
+    drop(g);
+    feed_event();
 }
 
 /// Git's fetch of one of this forge's repos for a box (mf-zpy): only the repos its job may read,
@@ -961,6 +963,8 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
             if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
                 s.exit = s.exit.or(code);
             }
+            drop(g);
+            feed_event();
             respond_best_effort(req, crate::http::Response::from_string("ok\n"));
         }
         _ => {
@@ -1805,6 +1809,29 @@ pub(crate) fn set_test_room_wait(gateway: &str, wait: Duration) {
     g.push((gateway.to_string(), wait));
 }
 
+/// (tests only) The grace past a job's timeout for the boxes of a gateway, where a test drives a
+/// box's deadline (mf-8o9.3.5) and can't wait GRACE for it.
+#[cfg(test)]
+static TEST_GRACE: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_grace(gateway: &str, grace: Duration) {
+    let mut g = TEST_GRACE.lock().unwrap();
+    g.retain(|(k, _)| k != gateway);
+    g.push((gateway.to_string(), grace));
+}
+
+/// How long past its timeout a box of `gateway` has: GRACE, or a test's own.
+fn grace(gateway: &str) -> Duration {
+    #[cfg(test)]
+    if let Some((_, g)) = TEST_GRACE.lock().unwrap().iter().find(|(k, _)| k == gateway) {
+        return *g;
+    }
+    #[cfg(not(test))]
+    let _ = gateway;
+    GRACE
+}
+
 #[cfg(test)]
 fn test_room_wait(gateway: &str, default: Duration) -> Duration {
     TEST_ROOM_WAIT.lock().unwrap().iter().find(|(g, _)| g == gateway).map_or(default, |(_, w)| *w)
@@ -1815,7 +1842,7 @@ fn test_room_wait(gateway: &str, default: Duration) -> Duration {
 pub const ROOM_WAIT_MAX: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(12 * 3600) };
 
 #[allow(clippy::too_many_arguments)]
-fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mutex<File>, timeout: Duration, room_wait: Duration, record: Option<&BoxRecord>) -> Result<Ended> {
+fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Arc<Mutex<File>>, timeout: Duration, room_wait: Duration, record: Option<&BoxRecord>) -> Result<Ended> {
     let since = Instant::now();
     // A spawn refused for its memory_reserve clears it here, so the retry and any later room
     // retry carry none, and the refusal is logged once (mf-a0a).
@@ -1868,39 +1895,54 @@ fn not_run(since: Instant, why: &str) -> anyhow::Error {
 
 /// The job's turn has come (its seat's turn is open): it asks wicket for its box. Some(end): the box
 /// ran and ended; None: no room, so it keeps its place and waits for its next turn; an error ends it.
+/// This thread waits for the box's end (a fetch box's, a canary's); a parked job box's is the
+/// ticker's (`Waiting::on_turn`, mf-8o9.3.5).
 #[allow(clippy::too_many_arguments)]
-fn take_turn(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Mutex<File>, timeout: Duration, seat: &mut Seat, record: Option<&BoxRecord>, since: Instant, room_wait: Duration, no_room_said: &mut Option<(String, Instant)>) -> Result<Option<Ended>> {
+fn take_turn(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Arc<Mutex<File>>, timeout: Duration, seat: &mut Seat, record: Option<&BoxRecord>, since: Instant, room_wait: Duration, no_room_said: &mut Option<(String, Instant)>) -> Result<Option<Ended>> {
     // A drain (mf-8o9.4) takes no new box: if our turn was already handed out as the drain
     // turned on, give it back without asking wicket; the line offers it once the drain is off.
     if crate::ci_drain::draining() {
-        seat.refused("CI is draining: no new runs start");
+        seat.refused(DRAINING);
         return Ok(None);
     }
-    // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
-    // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
-    let deadline = Instant::now() + timeout + GRACE;
-    match try_child(r, feed, child, secret, log, timeout, deadline, seat, record, since)? {
+    let t = match ask_for_box(r, feed, child, secret, log, timeout, seat, record, since)? {
+        Asked::Running(mut w) => watch_here(r, feed, &mut w),
+        Asked::NoRoom(why) => Try::NoRoom(why),
+    };
+    match t {
         Try::Ended(e) => Ok(Some(e)),
         Try::NoRoom(why) => {
-            // It keeps its place in the line (its refusal is the loop's to read).
-            seat.refused(&why);
-            #[cfg(test)]
-            let room_wait = test_room_wait(&r.gateway, room_wait);
-            if since.elapsed() + crate::ci_line::OFFER_EVERY >= room_wait {
-                return Err(not_run(since, &why.chars().take(300).collect::<String>()));
-            }
-            // One line for the phase, not one per attempt (mf-7n5), but with the reason
-            // visible: the refusal's own text, again when it changes or every ten minutes.
-            let detail: String = why.chars().take(300).collect();
-            let say = no_room_said.as_ref().is_none_or(|(last, at)| last != &detail || at.elapsed() >= NO_ROOM_DETAIL_EVERY);
-            if say {
-                let mut f = log.lock().unwrap();
-                append_log_best_effort(&mut f, &format!("microforge: no room on the node for the job's box yet; it keeps its place in line and is offered room whenever a box ends, and every {}s; its timeout starts with its box ({detail})\n", crate::ci_line::OFFER_EVERY.as_secs()));
-                *no_room_said = Some((detail, Instant::now()));
-            }
+            no_room_yet(&r.gateway, seat, log, since, room_wait, no_room_said, &why)?;
             Ok(None)
         }
     }
+}
+
+/// What a turn given back for a drain says (mf-8o9.4).
+const DRAINING: &str = "CI is draining: no new runs start";
+
+/// Wicket had no room for a job's box (`why`): it keeps its place in the line, and its log says so
+/// once for the phase; an error once its wait for room (`room_wait` since `since`) is over.
+fn no_room_yet(gateway: &str, seat: &mut Seat, log: &Mutex<File>, since: Instant, room_wait: Duration, no_room_said: &mut Option<(String, Instant)>, why: &str) -> Result<()> {
+    // It keeps its place in the line (its refusal is the loop's to read).
+    seat.refused(why);
+    #[cfg(test)]
+    let room_wait = test_room_wait(gateway, room_wait);
+    #[cfg(not(test))]
+    let _ = gateway;
+    if since.elapsed() + crate::ci_line::OFFER_EVERY >= room_wait {
+        return Err(not_run(since, &why.chars().take(300).collect::<String>()));
+    }
+    // One line for the phase, not one per attempt (mf-7n5), but with the reason
+    // visible: the refusal's own text, again when it changes or every ten minutes.
+    let detail: String = why.chars().take(300).collect();
+    let say = no_room_said.as_ref().is_none_or(|(last, at)| last != &detail || at.elapsed() >= NO_ROOM_DETAIL_EVERY);
+    if say {
+        let mut f = log.lock().unwrap();
+        append_log_best_effort(&mut f, &format!("microforge: no room on the node for the job's box yet; it keeps its place in line and is offered room whenever a box ends, and every {}s; its timeout starts with its box ({detail})\n", crate::ci_line::OFFER_EVERY.as_secs()));
+        *no_room_said = Some((detail, Instant::now()));
+    }
+    Ok(())
 }
 
 /// A job box's spec, owned: for a box whose wait outlives the thread that asked for it (mf-8o9.3.2).
@@ -2004,15 +2046,16 @@ impl JobLocals {
 }
 
 /// What a job whose box waits with no thread does with the box's end: run on whichever thread ends
-/// it (the job's box ran, or its wait was over).
-pub(crate) type BoxDone = Box<dyn FnOnce(Result<BoxEnd>) + Send>;
+/// it (the job's box ran, or its wait was over), with that thread's place under MAX_JOB_THREADS when
+/// it has one, for the job to give back before its run's bookkeeping (mf-8o9.3.5).
+pub(crate) type BoxDone = Box<dyn FnOnce(Result<BoxEnd>, Option<JobThread>) + Send>;
 
 /// A job's own box, run as `run_retrying` runs it (one more box on another node after an
 /// infrastructure end, one more try of mf's own setup), but with no thread waiting for its turn in
-/// the line (mf-8o9.3.2): this thread packs its payload and parks it; the line's turn starts a
-/// thread that asks wicket for its box; a stopped run or a wait for room run out ends it at the
-/// line's next walk. `done` gets its end. The job's own thread-locals (its class, job, run, hooks and
-/// prepare ticket) go with it.
+/// the line (mf-8o9.3.2) or for its end (mf-8o9.3.5): this thread packs its payload and parks it;
+/// the line's turn starts a thread that asks wicket for its box and hands it to its gateway's
+/// ticker; a stopped run or a wait for room run out ends it at the line's next walk. `done` gets
+/// its end. The job's own thread-locals (its class, job, run, hooks and prepare ticket) go with it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_parked(r: &SpawnRunner, feed: &'static Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, root: &Path, done: BoxDone) {
     let mut spec = ChildSpec::of(child);
@@ -2035,10 +2078,9 @@ pub(crate) fn run_parked(r: &SpawnRunner, feed: &'static Feed, child: &Child, bo
         locals: JobLocals::take(),
         retried_setup: false,
         second: false,
-        from: log_len(log),
         done: Some(done),
     };
-    p.start();
+    p.start(None);
 }
 
 /// A parked job box, across its attempts.
@@ -2058,14 +2100,13 @@ struct Parked {
     retried_setup: bool,
     /// This is the box run again after an infrastructure end (mf-30k).
     second: bool,
-    /// Where this attempt's part of the job's log begins.
-    from: u64,
     done: Option<BoxDone>,
 }
 
 impl Parked {
-    /// Begins an attempt (its payload, its slot) and parks it in the line, or ends the job.
-    fn start(mut self) {
+    /// Begins an attempt (its payload, its slot) and parks it in the line, or ends the job. `slot`:
+    /// this thread's place under MAX_JOB_THREADS, if it has one, for `end`.
+    fn start(mut self, slot: Option<JobThread>) {
         self.locals.enter();
         let begun = loop {
             let child = self.spec.child();
@@ -2089,7 +2130,7 @@ impl Parked {
             Ok(a) => a,
             Err(e) => {
                 self.locals.leave();
-                self.end(Err(e));
+                self.end(Err(e), slot);
                 return;
             }
         };
@@ -2097,25 +2138,23 @@ impl Parked {
             let mut f = att.log.lock().unwrap();
             append_log_best_effort(&mut f, &format!("microforge: job box waiting for room since {}\n", crate::base::now()));
         }
-        let mut seat = Seat::new(&self.r.gateway, &self.spec.child());
-        let id = seat.join();
-        let line = Arc::clone(&seat.line);
+        let seat = Seat::new(&self.r.gateway, &self.spec.child());
         self.locals.leave();
-        line.park(id, Box::new(Waiting { p: self, att, seat, since: Instant::now(), no_room_said: None }));
+        Waiting { p: self, att, seat, since: Instant::now(), no_room_said: None }.park();
     }
 
     /// The attempt is over: the job ends with it, or (an infrastructure end, the first time) runs
     /// once more on another node.
-    fn finish(mut self, att: Attempt, ended: Result<Ended>) {
+    fn finish(mut self, att: Attempt, ended: Result<Ended>, slot: Option<JobThread>) {
         let end = match end_attempt(self.feed, att, ended) {
             Ok(end) => end,
-            Err(e) => return self.end(Err(e)),
+            Err(e) => return self.end(Err(e), slot),
         };
-        let Some(why) = job_infrastructure(&end.ended) else { return self.end(Ok(end)) };
+        let Some(why) = job_infrastructure(&end.ended) else { return self.end(Ok(end), slot) };
         record_failure(&self.root, end.node.as_deref(), &why);
         // A second infrastructure end, or one after mf's setup had its retry, is the job's result.
         if self.second || self.retried_setup {
-            return self.end(Ok(end));
+            return self.end(Ok(end), slot);
         }
         let line = match &end.node {
             Some(n) => format!("microforge: retried on {n}: {why}\n"),
@@ -2137,13 +2176,12 @@ impl Parked {
             remove_file_best_effort(&p.with_extension("toobig"));
         }
         self.second = true;
-        self.from = log_len(&self.log_path);
-        self.start();
+        self.start(slot);
     }
 
-    fn end(mut self, end: Result<BoxEnd>) {
+    fn end(mut self, end: Result<BoxEnd>, slot: Option<JobThread>) {
         if let Some(done) = self.done.take() {
-            done(end);
+            done(end, slot);
         }
     }
 }
@@ -2153,7 +2191,7 @@ impl Drop for Parked {
         // Never dropped unended in practice; if it were (a panic), its job still ends, on a thread of
         // its own since this may be under a lock of the line.
         if let Some(done) = self.done.take() {
-            std::thread::spawn(move || done(Err(anyhow::anyhow!("mf: its job box's wait for room was dropped"))));
+            std::thread::spawn(move || done(Err(anyhow::anyhow!("mf: its job box's wait for room was dropped")), Some(job_thread_granted())));
         }
     }
 }
@@ -2168,15 +2206,30 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Its turn: it asks wicket for its box, and parks again (no room) or ends.
-    fn on_turn(mut self) {
+    /// Waits for its turn in the line, joining it again if its seat left it (a box that ended for
+    /// want of room before it fetched its payload).
+    fn park(mut self) {
+        let id = self.seat.join();
+        let line = Arc::clone(&self.seat.line);
+        line.park(id, Box::new(self));
+    }
+
+    /// Its turn: it asks wicket for its box, and hands the box to its gateway's ticker, parks again
+    /// (no room) or ends. `slot`: this thread's place, given up once the box runs.
+    fn on_turn(mut self, slot: JobThread) {
         if self.p.locals.stopped() {
-            return self.over(anyhow::anyhow!("{STOPPED}"));
+            return self.over(anyhow::anyhow!("{STOPPED}"), Some(slot));
+        }
+        self.seat.turn_open = true;
+        // A drain (mf-8o9.4) takes no new box: the turn goes back, and the line offers it again
+        // once the drain is off.
+        if crate::ci_drain::draining() {
+            self.seat.refused(DRAINING);
+            return self.park();
         }
         self.p.locals.enter();
-        self.seat.turn_open = true;
         let mut child = self.p.spec.child();
-        let res = take_turn(&self.p.r, self.p.feed, &mut child, &self.att.secret, &self.att.log, self.p.timeout, &mut self.seat, self.att.record.as_ref(), self.since, self.p.room_wait, &mut self.no_room_said);
+        let asked = ask_for_box(&self.p.r, self.p.feed, &mut child, &self.att.secret, &self.att.log, self.p.timeout, &mut self.seat, self.att.record.as_ref(), self.since);
         // A refused memory reserve or warm directory stays dropped for its next turns (mf-a0a, mf-9yp).
         let (reserve, cold) = (child.memory_reserve, child.warm.is_empty());
         self.p.spec.memory_reserve = reserve;
@@ -2184,37 +2237,52 @@ impl Waiting {
             self.p.spec.warm.clear();
         }
         self.p.locals.leave();
-        match res {
-            Ok(None) => {
-                let (line, id) = (Arc::clone(&self.seat.line), self.seat.id);
-                match id {
-                    Some(id) => line.park(id, Box::new(self)),
-                    None => self.over(anyhow::anyhow!("mf: its job box lost its place in line")),
-                }
+        match asked {
+            // Its box runs with no thread of its own: the ticker watches it (mf-8o9.3.5).
+            Ok(Asked::Running(watch)) => {
+                drop(slot);
+                ticker_for(&self.p.r.gateway).watch(Running { waiting: self, watch });
             }
-            Ok(Some(e)) => {
+            Ok(Asked::NoRoom(why)) => self.no_room(&why, Some(slot)),
+            Err(e) => self.over(e, Some(slot)),
+        }
+    }
+
+    /// Wicket had no room for its box: it waits for its next turn, or ends once its wait is over.
+    fn no_room(mut self, why: &str, slot: Option<JobThread>) {
+        match no_room_yet(&self.p.r.gateway, &mut self.seat, &self.att.log, self.since, self.p.room_wait, &mut self.no_room_said, why) {
+            Ok(()) => {
+                drop(slot);
+                self.park();
+            }
+            Err(e) => self.over(e, slot),
+        }
+    }
+
+    /// Its box is over (`step` said what it came to): the job ends with it, or it waits for room
+    /// again when the box ended for want of room before it fetched its payload.
+    fn box_over(self, t: Try, slot: JobThread) {
+        match t {
+            Try::Ended(e) => {
                 let Waiting { p, att, seat, .. } = self;
                 drop(seat);
-                p.finish(att, Ok(e));
+                p.finish(att, Ok(e), Some(slot));
             }
-            Err(e) => self.over(e),
+            Try::NoRoom(why) => self.no_room(&why, Some(slot)),
         }
     }
 
     /// Its wait is over with `why`: it leaves the line and the job ends.
-    fn over(self, why: anyhow::Error) {
+    fn over(self, why: anyhow::Error, slot: Option<JobThread>) {
         let Waiting { p, att, seat, .. } = self;
         drop(seat);
-        p.finish(att, Err(why));
+        p.finish(att, Err(why), slot);
     }
 }
 
 impl crate::ci_line::Waiter for Waiting {
     fn turn(self: Box<Self>) {
-        std::thread::spawn(move || {
-            let _slot = job_thread_granted();
-            self.on_turn();
-        });
+        std::thread::spawn(move || self.on_turn(job_thread_granted()));
     }
 
     fn expired(&self) -> bool {
@@ -2223,21 +2291,350 @@ impl crate::ci_line::Waiter for Waiting {
 
     fn give_up(self: Box<Self>) {
         std::thread::spawn(move || {
-            let _slot = job_thread_granted();
+            let slot = job_thread_granted();
             let why = wait_over(&self.p.r.gateway, self.p.locals.stopped(), self.since, self.p.room_wait).unwrap_or_else(|| anyhow::anyhow!("mf: its job box left the line"));
-            self.over(why);
+            self.over(why, Some(slot));
         });
+    }
+}
+
+/// A job box wicket started, watched by its gateway's ticker with no thread of its own (mf-8o9.3.5).
+struct Running {
+    waiting: Waiting,
+    watch: Watch,
+}
+
+impl Running {
+    fn step(&mut self, now: Instant) -> Option<Try> {
+        let Running { waiting, watch } = self;
+        let locals = &mut waiting.p.locals;
+        step(watch, waiting.p.feed, now, &mut || {
+            // The run's hook, with the job's thread-locals, as the job's own thread would call it.
+            locals.enter();
+            box_started_now();
+            locals.leave();
+        })
+    }
+}
+
+/// How often the ticker looks at its boxes when nothing has happened: for their deadlines, their
+/// start timeouts and the status a box may post after its end is known.
+const TICK: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_millis(500) };
+
+/// The most a ticker's reader waits after the gateway failed to answer, doubling from 2 s.
+const READ_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Every running job box of one gateway, and the two threads that watch them all (mf-8o9.3.5): one
+/// steps each box when the feed hears from one (a payload fetched, a status posted), when wicket
+/// says a box ended, and every TICK; the other alone reads wicket's messages, filing each box's
+/// end. Each ends when it has nothing to watch. A box that is over goes to a short thread of its
+/// own, which reads its results and ends its job.
+struct Ticker {
+    gateway: String,
+    st: Mutex<Ticking>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct Ticking {
+    boxes: Vec<Running>,
+    /// The ticking thread has the boxes out to step them.
+    stepping: bool,
+    /// Whether the ticking thread runs.
+    ticking: bool,
+    /// Whether the reading thread runs.
+    reading: bool,
+    /// Bumped by each feed event and each end read, so the ticking thread looks again at once.
+    events: u64,
+    /// The reader's gateway failures in a row.
+    failures: u32,
+}
+
+static TICKERS: Mutex<Vec<Arc<Ticker>>> = Mutex::new(Vec::new());
+
+/// `gateway`'s ticker, made on first use.
+fn ticker_for(gateway: &str) -> Arc<Ticker> {
+    let mut g = TICKERS.lock().unwrap();
+    if let Some(t) = g.iter().find(|t| t.gateway == gateway) {
+        return Arc::clone(t);
+    }
+    let t = Arc::new(Ticker { gateway: gateway.to_string(), st: Mutex::new(Ticking::default()), cv: Condvar::new() });
+    g.push(Arc::clone(&t));
+    t
+}
+
+/// A box fetched its payload or posted its status: every ticker looks again now.
+fn feed_event() {
+    let tickers: Vec<Arc<Ticker>> = TICKERS.lock().unwrap().clone();
+    for t in tickers {
+        t.kick();
+    }
+}
+
+impl Ticker {
+    fn kick(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.events = st.events.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    /// Watches a box wicket has started, until it is over.
+    fn watch(self: &Arc<Self>, b: Running) {
+        let mut st = self.st.lock().unwrap();
+        st.boxes.push(b);
+        st.events = st.events.wrapping_add(1);
+        self.start_threads(&mut st);
+        self.cv.notify_all();
+    }
+
+    /// Starts the ticking thread while it has boxes, and the reading thread while a box's end is
+    /// still to be read.
+    fn start_threads(self: &Arc<Self>, st: &mut Ticking) {
+        if !st.ticking && !st.boxes.is_empty() {
+            st.ticking = true;
+            let t = Arc::clone(self);
+            std::thread::spawn(move || t.tick());
+        }
+        if !st.reading && st.boxes.iter().any(|b| b.watch.awaits_end()) {
+            st.reading = true;
+            let t = Arc::clone(self);
+            std::thread::spawn(move || t.read());
+        }
+    }
+
+    /// How many boxes it watches now (tests).
+    #[cfg(test)]
+    fn watching(&self) -> usize {
+        self.st.lock().unwrap().boxes.len()
+    }
+
+    fn tick(self: Arc<Self>) {
+        /// A panic here drops the boxes it had out (each one's job then ends as an error) and must
+        /// not leave the ticker thinking it still ticks: the next box watched starts a new thread.
+        struct Unwind<'a>(&'a Ticker);
+        impl Drop for Unwind<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut st = self.0.st.lock().unwrap_or_else(|e| e.into_inner());
+                    st.ticking = false;
+                    st.stepping = false;
+                }
+            }
+        }
+        let _unwind = Unwind(&self);
+        loop {
+            let (boxes, seen) = {
+                let mut st = self.st.lock().unwrap();
+                if st.boxes.is_empty() {
+                    st.ticking = false;
+                    return;
+                }
+                st.stepping = true;
+                (std::mem::take(&mut st.boxes), st.events)
+            };
+            let now = Instant::now();
+            let (mut keep, mut over) = (Vec::with_capacity(boxes.len()), vec![]);
+            for mut b in boxes {
+                match b.step(now) {
+                    Some(t) => over.push((b, t)),
+                    None => keep.push(b),
+                }
+            }
+            {
+                let mut st = self.st.lock().unwrap();
+                st.boxes.append(&mut keep);
+                st.stepping = false;
+                self.start_threads(&mut st);
+            }
+            // Reading its results and ending its job is work: a short thread of its own, never the
+            // ticker's.
+            for (b, t) in over {
+                std::thread::spawn(move || b.waiting.box_over(t, job_thread_granted()));
+            }
+            let st = self.st.lock().unwrap();
+            if st.events == seen && !st.boxes.is_empty() {
+                drop(self.cv.wait_timeout(st, TICK).unwrap());
+            }
+        }
+    }
+
+    /// Reads wicket's messages while a box's end is still to be read: the only thread of this
+    /// gateway's running job boxes that does. A gateway that doesn't answer is asked again after a
+    /// backoff, said in the log the first time and every 30th; meanwhile each box still ends by
+    /// its status, its deadline or its start timeout.
+    fn read(self: Arc<Self>) {
+        loop {
+            {
+                let mut st = self.st.lock().unwrap();
+                if !st.stepping && !st.boxes.iter().any(|b| b.watch.awaits_end()) {
+                    st.reading = false;
+                    return;
+                }
+            }
+            match read_ends(&self.gateway, "its running job boxes") {
+                Ok(()) => {
+                    let mut st = self.st.lock().unwrap();
+                    if st.failures > 0 {
+                        eprintln!("mf ci: the gateway answers again after {} failures to read the running job boxes' ends", st.failures);
+                        st.failures = 0;
+                    }
+                    st.events = st.events.wrapping_add(1);
+                    self.cv.notify_all();
+                }
+                Err(e) => {
+                    let n = {
+                        let mut st = self.st.lock().unwrap();
+                        st.failures = st.failures.saturating_add(1);
+                        st.failures
+                    };
+                    if n == 1 || n % 30 == 0 {
+                        eprintln!("mf ci: reading the running job boxes' ends from the gateway (failure {n} in a row; each box still ends by its status, deadline or start timeout): {e:#}");
+                    }
+                    std::thread::sleep(Duration::from_secs(1u64 << n.min(5)).min(READ_BACKOFF_MAX));
+                }
+            }
+        }
     }
 }
 
 /// How long wicket keeps a CI child's run files once it ends.
 const CHILD_FILES_RETENTION: &str = "1h";
 
-/// `seat`: the job's place in the line, given up as soon as wicket starts its box: the room is its
-/// then, and the next job in line is offered the next (held to the job's end, it let one job of a
-/// size run at a time, 2026-12-05).
+/// What asking wicket for a box came to.
+enum Asked {
+    /// It started: what to watch for its end.
+    Running(Watch),
+    /// Its node had no room for the box (wicket's "no room on this node"): worth trying again.
+    NoRoom(String),
+}
+
+/// A started box mf waits on, with no thread of its own (mf-8o9.3.5): `step` reads what has
+/// happened to it, on whichever thread looks (the ticker's, or the thread that asked for a fetch
+/// box or a canary).
+struct Watch {
+    secret: String,
+    /// Its wicket run, if spawn's answer named one: its run_finished is filed under it.
+    run: Option<String>,
+    log: Arc<Mutex<File>>,
+    job_box: bool,
+    /// Past this its job has timed out: its timeout and GRACE from its start.
+    deadline: Instant,
+    /// Past this, a box that hasn't fetched its payload never will (`start_timeout`).
+    start_by: Instant,
+    start_timeout: Duration,
+    /// When its run_finished was read, and what it said: its status may still be on its way.
+    ended_at: Option<(Instant, String)>,
+    /// Its box has fetched its payload: it runs.
+    started: bool,
+}
+
+/// How long after a box's end is known mf waits for the status it may still be posting.
+const STATUS_AFTER_END: Duration = Duration::from_secs(5);
+
+impl Watch {
+    fn kind(&self) -> &'static str {
+        if self.job_box { "job" } else { "fetch" }
+    }
+
+    /// Whether its end is still to be read from wicket's messages (await_message).
+    fn awaits_end(&self) -> bool {
+        self.ended_at.is_none()
+    }
+}
+
+/// One look at a started box at `now`: Some(what it came to) once it is over, None while it runs.
+/// `on_started` runs once, when a job box is first seen to have fetched its payload. It reads the
+/// feed and the box ends filed from wicket's messages; it never waits.
+fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) -> Option<Try> {
+    let fetched = feed.fetched(&w.secret);
+    // Its box has its job: it runs from here (waiting for room ends), as the queue page shows.
+    // A fetch box's fetch is still waiting for the job, not the job running (mf-og6).
+    if fetched && !w.started {
+        w.started = true;
+        {
+            let mut f = w.log.lock().unwrap();
+            append_log_best_effort(&mut f, &format!("microforge: {} box fetched its payload at {}: it runs from here\n", w.kind(), crate::base::now()));
+        }
+        if w.job_box {
+            on_started();
+        }
+    }
+    if let Some(c) = feed.exit(&w.secret) {
+        return Some(Try::Ended(Ended::Exited(c)));
+    }
+    // Only this box's own end: whichever thread reads a message files a run_finished under the runs
+    // it names, and each box looks for its own. Without a run id from spawn, mf waits for the
+    // status or the deadline.
+    if w.ended_at.is_none()
+        && let Some(m) = w.run.as_deref().and_then(ended_message)
+    {
+        feed.note_node(&w.secret, node_of_end(&m));
+        w.ended_at = Some((now, m));
+    }
+    if let Some((at, why)) = &w.ended_at {
+        if !fetched && no_room(why) {
+            return Some(Try::NoRoom(why.clone()));
+        }
+        // Its status may still be on its way after the box's end is known.
+        if now.saturating_duration_since(*at) > STATUS_AFTER_END {
+            return Some(Try::Ended(Ended::Box(why.clone())));
+        }
+    }
+    if now >= w.deadline {
+        return Some(Try::Ended(Ended::TimedOut));
+    }
+    if w.ended_at.is_none() && !fetched && now >= w.start_by {
+        return Some(Try::Ended(Ended::Box(format!(
+            "its box ({}) never fetched its payload within {}s of starting: it didn't start, or can't reach the job feed",
+            w.run.as_deref().unwrap_or("no run id"),
+            w.start_timeout.as_secs()
+        ))));
+    }
+    None
+}
+
+/// Reads wicket's next message for this box's children for up to two seconds, filing a
+/// run_finished under the runs it names. Err: the gateway didn't answer.
+fn read_ends(gateway: &str, waiting_for: &str) -> Result<()> {
+    let m = call(gateway, "await_message", json!({ "timeout_seconds": 2 }), Duration::from_secs(15))?;
+    if m.contains("run_finished") {
+        file_ended(&m);
+    } else if m.contains("message_id") {
+        eprintln!("mf ci: a message while waiting for {waiting_for}, not its end: {}", m.chars().take(300).collect::<String>());
+    }
+    Ok(())
+}
+
+/// Waits on this thread for a started box to be over (a fetch box's, a canary's).
+fn watch_here(r: &SpawnRunner, feed: &Feed, w: &mut Watch) -> Try {
+    let job_box = w.job_box;
+    let mut on_started = || {
+        if job_box {
+            box_started_now();
+        }
+    };
+    loop {
+        if let Some(t) = step(w, feed, Instant::now(), &mut on_started) {
+            return t;
+        }
+        if w.awaits_end() {
+            if read_ends(&r.gateway, w.run.as_deref().unwrap_or("its box")).is_err() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Asks wicket for a job's box. `seat`: the job's place in the line, given up as soon as wicket
+/// starts its box: the room is its then, and the next job in line is offered the next (held to the
+/// job's end, it let one job of a size run at a time, 2026-12-05). Its time starts with its box
+/// (mf-1t0): waiting for room took none of it.
 #[allow(clippy::too_many_arguments)]
-fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Mutex<File>, timeout: Duration, deadline: Instant, seat: &mut Seat, record: Option<&BoxRecord>, room_since: Instant) -> Result<Try> {
+fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Arc<Mutex<File>>, timeout: Duration, seat: &mut Seat, record: Option<&BoxRecord>, room_since: Instant) -> Result<Asked> {
+    // Waits of an hour and more for wicket's test boxes used to end those jobs as failures, no test run.
+    let deadline = Instant::now() + timeout + grace(&r.gateway);
     let kind = if child.job_box { "job" } else { "fetch" };
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
@@ -2303,7 +2700,7 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
                     z.remove("warm");
                 }
             }
-            Err(e) if no_room(&format!("{e:#}")) => return Ok(Try::NoRoom(format!("{e:#}"))),
+            Err(e) if no_room(&format!("{e:#}")) => return Ok(Asked::NoRoom(format!("{e:#}"))),
             Err(e) => return Err(e).context("starting the job's box"),
         }
     };
@@ -2329,65 +2726,17 @@ fn try_child(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
         let on = feed.node(secret).map(|n| format!(" on node {n}")).unwrap_or_default();
         append_log_best_effort(&mut f, &format!("microforge: got room for its {kind} box at {} after waiting {}s: {kind} box {}{on}\n", crate::base::now(), room_since.elapsed().as_secs(), run.as_deref().unwrap_or("(no run id in the answer)")));
     }
-    let start_by = Instant::now() + r.start_timeout;
-    let mut ended_at: Option<(Instant, String)> = None;
-    let mut started = false;
-    loop {
-        // Its box has its job: it runs from here (waiting for room ends), as the queue page shows.
-        // A fetch box's fetch is still waiting for the job, not the job running (mf-og6).
-        if feed.fetched(secret) && !started {
-            started = true;
-            {
-                let mut f = log.lock().unwrap();
-                append_log_best_effort(&mut f, &format!("microforge: {kind} box fetched its payload at {}: it runs from here\n", crate::base::now()));
-            }
-            if child.job_box {
-                box_started_now();
-            }
-        }
-        if let Some(c) = feed.exit(secret) {
-            return Ok(Try::Ended(Ended::Exited(c)));
-        }
-        if let Some((at, why)) = &ended_at {
-            if !feed.fetched(secret) && no_room(why) {
-                return Ok(Try::NoRoom(why.clone()));
-            }
-            // Its status may still be on its way after the box's end is known.
-            if at.elapsed() > Duration::from_secs(5) {
-                return Ok(Try::Ended(Ended::Box(why.clone())));
-            }
-        }
-        if Instant::now() >= deadline {
-            return Ok(Try::Ended(Ended::TimedOut));
-        }
-        if ended_at.is_none() && !feed.fetched(secret) && Instant::now() >= start_by {
-            return Ok(Try::Ended(Ended::Box(format!(
-                "its box ({}) never fetched its payload within {}s of starting: it didn't start, or can't reach the job feed",
-                run.as_deref().unwrap_or("no run id"),
-                r.start_timeout.as_secs()
-            ))));
-        }
-        if ended_at.is_none() {
-            // Only this job's own end: whichever job's thread reads a message files
-            // a run_finished under the runs it names, and each job looks for its own.
-            // Without a run id from spawn, mf waits for the status or the deadline.
-            if let Some(m) = run.as_deref().and_then(ended_message) {
-                feed.note_node(secret, node_of_end(&m));
-                ended_at = Some((Instant::now(), m));
-                continue;
-            }
-            match call(&r.gateway, "await_message", json!({ "timeout_seconds": 2 }), Duration::from_secs(15)) {
-                Ok(m) if m.contains("run_finished") => file_ended(&m),
-                Ok(m) if m.contains("message_id") => {
-                    eprintln!("mf ci: a message while waiting for {}, not its end: {}", run.as_deref().unwrap_or("its box"), m.chars().take(300).collect::<String>());
-                }
-                Ok(_) => {}
-                Err(_) => std::thread::sleep(Duration::from_secs(2)),
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    }
+    Ok(Asked::Running(Watch {
+        secret: secret.to_string(),
+        run,
+        log: Arc::clone(log),
+        job_box: child.job_box,
+        deadline,
+        start_by: Instant::now() + r.start_timeout,
+        start_timeout: r.start_timeout,
+        ended_at: None,
+        started: false,
+    }))
 }
 
 /// The children wicket says this run still has, by run id: true while a box runs, false once it

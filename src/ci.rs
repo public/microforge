@@ -2733,8 +2733,9 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
 }
 
 /// What a job whose box waits for its turn with no thread (mf-8o9.3.2) does with the box's end:
-/// called on whichever thread ends it, with what `execute` kept for reading it.
-pub(crate) type ParkThen = Box<dyn FnOnce(Result<ci_spawn::BoxEnd>, SpawnKept) + Send>;
+/// called on whichever thread ends it, with what `execute` kept for reading it, and that thread's
+/// place under MAX_JOB_THREADS if it has one (mf-8o9.3.5), given back before the run's bookkeeping.
+pub(crate) type ParkThen = Box<dyn FnOnce(Result<ci_spawn::BoxEnd>, SpawnKept, Option<ci_spawn::JobThread>) + Send>;
 
 /// What `execute` keeps for a parked job box's end: its working directory (removed when this is
 /// dropped) and where the box's uploads go.
@@ -2875,7 +2876,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         if let Some(then) = park.take() {
             let result = publish.map(|_| sent.clone());
             let kept = SpawnKept { _tmp: tmp, sent, out_tar: out_tar.clone() };
-            ci_spawn::run_parked(r, feed, &child, &boxdir, log_path, timeout, result.as_deref(), Some(&out_tar), &ctx.forge.root.dir, Box::new(move |end| then(end, kept)));
+            ci_spawn::run_parked(r, feed, &child, &boxdir, log_path, timeout, result.as_deref(), Some(&out_tar), &ctx.forge.root.dir, Box::new(move |end, slot| then(end, kept, slot)));
             return Ok(Outcome::Exited(0));
         }
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);

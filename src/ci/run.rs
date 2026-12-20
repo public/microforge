@@ -553,7 +553,7 @@ impl Run {
         // A granted job's box waits for its turn with no thread: its end comes to `parked_end`.
         let mut park: Option<ParkThen> = was_granted.then(|| {
             let (me, log) = (Arc::clone(&self), log.clone());
-            Box::new(move |end: Result<ci_spawn::BoxEnd>, kept: SpawnKept| me.parked_end(i, attempt, jt, &log, timeout, end, kept)) as ParkThen
+            Box::new(move |end: Result<ci_spawn::BoxEnd>, kept: SpawnKept, slot: Option<ci_spawn::JobThread>| me.parked_end(i, attempt, jt, &log, timeout, end, kept, slot)) as ParkThen
         });
         let outcome = match (&adopted, &profile.runner) {
             (Some(b), _) => match &settings.sandbox {
@@ -614,9 +614,10 @@ impl Run {
     }
 
     /// A parked job box's end (mf-8o9.3.2), on whichever thread ended it: read as `execute` reads a
-    /// box's end, judged, and the run moves on.
+    /// box's end, judged, and the run moves on. `slot`: that thread's place under MAX_JOB_THREADS,
+    /// given back before the run's bookkeeping, as `job_thread` gives its own (mf-8o9.3.5).
     #[allow(clippy::too_many_arguments)]
-    fn parked_end(self: &Arc<Run>, i: usize, attempt: u32, jt: Instant, log: &std::path::Path, timeout: Duration, end: Result<ci_spawn::BoxEnd>, kept: SpawnKept) {
+    fn parked_end(self: &Arc<Run>, i: usize, attempt: u32, jt: Instant, log: &std::path::Path, timeout: Duration, end: Result<ci_spawn::BoxEnd>, kept: SpawnKept, slot: Option<ci_spawn::JobThread>) {
         let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
         let forge: &Forge = &self.forge;
         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty() };
@@ -627,6 +628,8 @@ impl Run {
         let box_started = take_box_started(&job.repo, run, &pj.id);
         let stopped_summary = || self.stopped_summary();
         let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, outcome);
+        // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
+        drop(slot);
         self.job_ended(i, verdict, jt, box_started);
     }
 
