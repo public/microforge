@@ -1,0 +1,754 @@
+//! A run as a record of its jobs' states, moved forward by events (mf-8o9.3.2, research 05 part 3).
+//!
+//! A run no longer has a thread of its own that loops over its jobs and waits for each to end. It
+//! is a [`Machine`] (which jobs have started, which are running) over the run's note (each job's
+//! status), and two events move it: a job's box (or process) ending ([`Run::job_ended`], which
+//! judges the outcome with the job-result handler, `judge_job`) and a job becoming ready, which is
+//! the same step: every event runs [`Machine::advance`], which skips the jobs whose needs failed,
+//! starts those whose needs passed, and says when nothing more can happen. The run's verdict is
+//! written by whichever event finishes the last job ([`Run::conclude`]).
+//!
+//! The machine is plain data over a note, so a test drives a whole run with events and no threads,
+//! boxes or gateway; the driver around it (`Run`) adds the locks, the note's writes and the threads
+//! of jobs that are running.
+
+use super::*;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::Weak;
+
+/// What the run's shape says about its jobs: needs, and which wait on what (computed once when the
+/// run is planned).
+pub(super) struct Shape<'a> {
+    pub(super) plan: &'a [PlannedJob],
+    /// A publishing job on main builds alongside the run's gating jobs, not after its needs (mf-1l4).
+    pub(super) builds_alongside: &'a [bool],
+    /// A job that needs a signed publish's package waits for the signed publish to be released.
+    pub(super) consumes_signed: &'a [bool],
+}
+
+/// What a step may know of the world outside the note.
+pub(super) struct Gate<'a> {
+    /// Why the run was stopped (a merge queue run's first failure, a cancelled run), once it was.
+    pub(super) stopped: Option<String>,
+    /// Whether a job here may publish: a run on main, of a commit on main (mf-22u).
+    pub(super) may_publish: bool,
+    /// Whether the held signed files have gone out (mf-3mx).
+    pub(super) released: bool,
+    /// Whether job `i`'s signed publisher has been released, for the jobs that consume one.
+    pub(super) signed_ready: &'a dyn Fn(usize, &CiNote) -> bool,
+}
+
+/// What a step did, for its caller to act on.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Step {
+    /// The jobs it started, in order.
+    pub(super) started: Vec<usize>,
+    /// Jobs it wanted to start but `start` refused (the process's thread bound): ask again soon.
+    pub(super) deferred: bool,
+    /// The note changed (a job skipped, the rest left unrun): write it.
+    pub(super) dirty: bool,
+    /// No job is running and none can start: the run is over, every job has its status.
+    pub(super) done: bool,
+}
+
+/// Which jobs of a run have started and how many are running.
+#[derive(Debug)]
+pub(super) struct Machine {
+    started: Vec<bool>,
+    running: usize,
+}
+
+impl Machine {
+    pub(super) fn new(jobs: usize) -> Machine {
+        Machine { started: vec![false; jobs], running: 0 }
+    }
+
+    /// A job's box (or process) ended: one fewer is running.
+    pub(super) fn ended(&mut self) {
+        self.running = self.running.saturating_sub(1);
+    }
+
+    #[cfg(test)]
+    pub(super) fn running(&self) -> usize {
+        self.running
+    }
+
+    /// One pass over the jobs, in plan order: the same rules the run's own thread applied each time
+    /// a job ended, now run on each event. `start(i)` starts job `i` and says whether it could.
+    pub(super) fn advance(&mut self, shape: &Shape, n: &mut CiNote, gate: &Gate, start: &mut dyn FnMut(usize) -> bool) -> Step {
+        let mut step = Step::default();
+        for (i, pj) in shape.plan.iter().enumerate() {
+            if self.started[i] {
+                continue;
+            }
+            if n.jobs[i].run.is_some() {
+                self.started[i] = true; // passed in an earlier run
+                continue;
+            }
+            if let Some(why) = &gate.stopped {
+                n.jobs[i].status = "skipped".into();
+                n.jobs[i].summary = Some(why.clone());
+                self.started[i] = true;
+                step.dirty = true;
+                continue;
+            }
+            let need = |name: &String| n.jobs.iter().find(|r| &r.job == name).map(|r| r.status.clone());
+            let states: Vec<(String, Option<String>)> = if shape.builds_alongside[i] { vec![] } else { pj.needs.iter().map(|x| (x.clone(), need(x))).collect() };
+            if let Some((x, _)) = states.iter().find(|(_, st)| !matches!(st.as_deref(), Some("pass") | Some("queued") | Some("running"))) {
+                n.jobs[i].status = "skipped".into();
+                n.jobs[i].summary = Some(format!("needs {x}, which did not pass"));
+                self.started[i] = true;
+                step.dirty = true;
+                continue;
+            }
+            if !states.iter().all(|(_, st)| st.as_deref() == Some("pass")) {
+                continue; // waits on a need still queued or running
+            }
+            if gate.may_publish && shape.consumes_signed[i] && !gate.released && !(gate.signed_ready)(i, n) {
+                continue; // waits for the signed package it needs to be released
+            }
+            if !start(i) {
+                step.deferred = true;
+                continue;
+            }
+            self.started[i] = true;
+            self.running += 1;
+            step.started.push(i);
+        }
+        if self.running == 0 && !step.deferred {
+            // Nothing running and nothing more can start: a need that never started (e.g. one the
+            // plan lacks) leaves its job unrun.
+            for i in 0..shape.plan.len() {
+                if !self.started[i] {
+                    n.jobs[i].status = "skipped".into();
+                    n.jobs[i].summary = Some("its needs never ran".into());
+                    step.dirty = true;
+                }
+            }
+            step.done = true;
+        }
+        step
+    }
+}
+
+/// A run's whole state behind one lock.
+struct State {
+    note: CiNote,
+    machine: Machine,
+    /// The held signed files have gone out (mf-3mx).
+    released: bool,
+    /// The run's verdict is being (or has been) written: once.
+    concluded: bool,
+    /// A job waits for a thread; the ticker asks again.
+    deferred: bool,
+    /// When the queued note last said its place in line.
+    said_at: Option<Instant>,
+}
+
+/// A run in progress: everything its jobs and its verdict need, shared by the threads of the jobs
+/// that are running and by the events that move it.
+pub(super) struct Run {
+    pub(super) forge: Arc<Forge>,
+    pub(super) job: Job,
+    pub(super) spool: Option<i64>,
+    pub(super) run: u64,
+    pub(super) repo: PathBuf,
+    pub(super) branch: String,
+    pub(super) settings: Settings,
+    pub(super) main: Option<String>,
+    pub(super) work_dir: PathBuf,
+    pub(super) logs: PathBuf,
+    pub(super) plan: Vec<PlannedJob>,
+    pub(super) may_publish: bool,
+    pub(super) builds_alongside: Vec<bool>,
+    pub(super) consumes_signed: Vec<bool>,
+    pub(super) consumer_publishers: Vec<Vec<usize>>,
+    pub(super) signed_consumers: Vec<String>,
+    /// Jobs that don't gate the run: continue-on-error ones (mf-pvx.9).
+    pub(super) not_gating: Vec<String>,
+    pub(super) queue_run: bool,
+    pub(super) stop: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) cancelled: Arc<Mutex<Option<String>>>,
+    pub(super) resume_boxes: HashMap<String, crate::store::SpawnBox>,
+    pub(super) t0: Instant,
+    /// Run once the verdict is written and the spool row released (a test holds it there).
+    pub(super) after_verdict: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    st: Mutex<State>,
+    /// Keeps the run listed for the sweep (`cancel_unneeded`) while it lives.
+    live: Mutex<Option<crate::ci_drain::LiveGuard>>,
+    /// The run's end: its result, once concluded.
+    done: Mutex<Option<Result<()>>>,
+    done_cv: Condvar,
+}
+
+/// How a run is started from planning.
+pub(super) struct Planned {
+    pub(super) forge: Arc<Forge>,
+    pub(super) job: Job,
+    pub(super) spool: Option<i64>,
+    pub(super) run: u64,
+    pub(super) repo: PathBuf,
+    pub(super) branch: String,
+    pub(super) settings: Settings,
+    pub(super) main: Option<String>,
+    pub(super) work_dir: PathBuf,
+    pub(super) logs: PathBuf,
+    pub(super) plan: Vec<PlannedJob>,
+    pub(super) may_publish: bool,
+    pub(super) builds_alongside: Vec<bool>,
+    pub(super) consumes_signed: Vec<bool>,
+    pub(super) consumer_publishers: Vec<Vec<usize>>,
+    pub(super) signed_consumers: Vec<String>,
+    pub(super) not_gating: Vec<String>,
+    pub(super) queue_run: bool,
+    pub(super) resume_boxes: HashMap<String, crate::store::SpawnBox>,
+    pub(super) t0: Instant,
+    pub(super) note: CiNote,
+    pub(super) after_verdict: Box<dyn FnOnce() + Send>,
+}
+
+/// Runs whose queued note says their place in line: the line's offering loop refreshes them as it
+/// walks, so no thread of the run's own does.
+static QUEUED: Mutex<Vec<Weak<Run>>> = Mutex::new(Vec::new());
+/// Runs with a job that found no thread (the process's bound): the ticker asks them again.
+static DEFERRED: Mutex<Deferred> = Mutex::new(Deferred { runs: Vec::new(), ticking: false });
+
+static REFRESH: Mutex<Refresh> = Mutex::new(Refresh { pending: false, running: false });
+
+struct Refresh {
+    pending: bool,
+    running: bool,
+}
+
+struct Deferred {
+    runs: Vec<Weak<Run>>,
+    ticking: bool,
+}
+
+const TICK: Duration = Duration::from_millis(500);
+
+impl Run {
+    pub(super) fn new(p: Planned) -> Arc<Run> {
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled: Arc<Mutex<Option<String>>> = Arc::default();
+        let jobs = p.plan.len();
+        let run = Arc::new(Run {
+            forge: p.forge,
+            job: p.job,
+            spool: p.spool,
+            run: p.run,
+            repo: p.repo,
+            branch: p.branch,
+            settings: p.settings,
+            main: p.main,
+            work_dir: p.work_dir,
+            logs: p.logs,
+            plan: p.plan,
+            may_publish: p.may_publish,
+            builds_alongside: p.builds_alongside,
+            consumes_signed: p.consumes_signed,
+            consumer_publishers: p.consumer_publishers,
+            signed_consumers: p.signed_consumers,
+            not_gating: p.not_gating,
+            queue_run: p.queue_run,
+            stop: stop_flag,
+            cancelled,
+            resume_boxes: p.resume_boxes,
+            t0: p.t0,
+            after_verdict: Mutex::new(Some(p.after_verdict)),
+            st: Mutex::new(State { note: p.note, machine: Machine::new(jobs), released: false, concluded: false, deferred: false, said_at: None }),
+            live: Mutex::new(None),
+            done: Mutex::new(None),
+            done_cv: Condvar::new(),
+        });
+        // Listed while it runs, so the sweep (`cancel_unneeded`) can stop a run nobody needs (mf-b5a):
+        // its wake moves the run forward once the stop is set, as a job's end does.
+        let weak = Arc::downgrade(&run);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(r) = weak.upgrade() {
+                r.event();
+            }
+        });
+        *run.live.lock().unwrap() = Some(crate::ci_drain::LiveRun::add(&run.job.repo, &run.job.sha, &run.job.git_ref, run.queue_run, &run.stop, &run.cancelled, wake));
+        QUEUED.lock().unwrap().push(Arc::downgrade(&run));
+        run
+    }
+
+    fn stopped_summary(&self) -> String {
+        self.cancelled.lock().unwrap().clone().unwrap_or_else(|| ci_spawn::STOPPED.to_string())
+    }
+
+    fn write(&self, n: &CiNote) -> Result<()> {
+        crate::forge::InProcess::new(&self.forge).post_result(&self.job.repo, n)
+    }
+
+    /// Starts the run: its first step. Jobs whose needs are met start now.
+    pub(super) fn start(self: &Arc<Run>) {
+        self.event();
+    }
+
+    /// Something happened (the run starts, a job ended, the run was stopped, a thread is free): move
+    /// the run forward, and conclude it if that was the end.
+    pub(super) fn event(self: &Arc<Run>) {
+        let done = {
+            let mut st = self.st.lock().unwrap();
+            self.step(&mut st)
+        };
+        if done {
+            self.conclude();
+        }
+    }
+
+    /// One pass of the machine under the lock; true when the run is over and this call is the one
+    /// to conclude it.
+    fn step(self: &Arc<Run>, st: &mut State) -> bool {
+        if st.concluded {
+            return false;
+        }
+        let stopped = self.stop.load(SeqCst).then(|| self.stopped_summary());
+        let ready = |i: usize, n: &CiNote| signed_publish_ready(&self.forge, &self.job.repo, &self.job.sha, self.run, n, &self.plan, &self.consumer_publishers[i]);
+        let gate = Gate { stopped, may_publish: self.may_publish, released: st.released, signed_ready: &ready };
+        let shape = Shape { plan: &self.plan, builds_alongside: &self.builds_alongside, consumes_signed: &self.consumes_signed };
+        let me = Arc::clone(self);
+        let State { note, machine, .. } = st;
+        let step = machine.advance(&shape, note, &gate, &mut |i| me.launch(i));
+        if step.dirty
+            && let Err(e) = self.write(&st.note)
+        {
+            eprintln!("mf ci: {}@{}: writing the CI note: {e:#}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())]);
+        }
+        if step.deferred && !st.deferred {
+            st.deferred = true;
+            defer(self);
+        } else if !step.deferred {
+            st.deferred = false;
+        }
+        if step.done {
+            st.concluded = true;
+        }
+        step.done
+    }
+
+    /// A thread for job `i`, within the process's bound: false (it waits, and is asked again) past it.
+    fn launch(self: &Arc<Run>, i: usize) -> bool {
+        let Some(slot) = ci_spawn::job_thread() else { return false };
+        let run = Arc::clone(self);
+        std::thread::spawn(move || run.job_thread(i, slot));
+        true
+    }
+
+    /// A job's box (or process) has started running: the job, and the run with it, turn running.
+    pub(super) fn box_started(&self, i: usize) {
+        let mut st = self.st.lock().unwrap();
+        let st = &mut *st;
+        if mark_box_started(&mut st.note, i)
+            && let Err(e) = self.write(&st.note)
+        {
+            eprintln!("mf ci: {}@{}: writing the running note: {e:#}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())]);
+        }
+    }
+
+    /// A job's end, judged by the job-result handler: its verdict is on the note, and the run moves
+    /// forward.
+    fn job_ended(self: &Arc<Run>, i: usize, v: JobVerdict, jt: Instant, box_started: Option<String>) {
+        {
+            let mut st = self.st.lock().unwrap();
+            let n = &mut st.note;
+            let JobVerdict { status, summary, steps, mf_setup, warnings } = v;
+            n.jobs[i].status = status.into();
+            n.jobs[i].summary = Some(summary);
+            n.jobs[i].steps = steps;
+            n.jobs[i].mf_setup = mf_setup.then_some(true);
+            n.jobs[i].warnings = warnings;
+            let total = jt.elapsed().as_secs();
+            let (waited_s, ran_s) = split_seconds(total, n.jobs[i].started.as_deref(), box_started.as_deref());
+            n.jobs[i].duration_s = Some(total);
+            n.jobs[i].waited_s = Some(waited_s);
+            n.jobs[i].ran_s = Some(ran_s);
+            n.jobs[i].box_started = box_started;
+            if let Err(e) = self.write(n) {
+                eprintln!("mf ci: {}@{}: writing the CI note for job {}: {e}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.plan[i].id);
+            }
+            st.machine.ended();
+            // Signed files held (mf-3mx) go out once every gating job passed (Wicket, 2026-12-04): a
+            // continue-on-error job still running doesn't hold them.
+            if !st.released && held_dir(&self.forge, &self.job.repo, &self.job.sha).exists() && st.note.jobs.iter().filter(|j| !self.not_gating.contains(&j.job) && !(self.may_publish && self.signed_consumers.contains(&j.job))).all(|j| j.status == "pass") {
+                // Released under the run's lock: a concurrent event (another job's end, the ticker)
+                // must not see `released` and start a consumer before the files have gone out.
+                let mut gates = st.note.clone();
+                gates.status = "pass".into();
+                release_held(&self.forge, &self.job.repo, &self.repo, &gates);
+                st.released = true;
+            }
+        }
+        self.event();
+    }
+
+    /// One job's thread, from its start to its verdict.
+    fn job_thread(self: Arc<Run>, i: usize, slot: ci_spawn::JobThread) {
+        let _thread_slot = slot;
+        let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
+        let forge: &Forge = &self.forge;
+        let (settings, repo, main, work_dir, logs) = (&self.settings, &self.repo, &self.main, &self.work_dir, &self.logs);
+        let spool = self.spool;
+        let stop = &self.stop;
+        let profile = &settings.profiles[&pj.runs_on];
+        let adopted = self.resume_boxes.get(&pj.id).cloned();
+        let hold_publish = hold_publish(&self.plan, pj);
+        // Main's jobs, then a merge queue candidate's, then a branch's get a slot and
+        // room first, each oldest first (mf-126, mf-h19, mf-8o9.1): its place in the line.
+        ci_spawn::set_job_class(if job.git_ref == MAIN { 0 } else if job.pushed_by == "mf-queue" { 1 } else { ci_spawn::CLASS_BRANCH });
+        ci_spawn::set_job_age(spool.map_or(u64::MAX, |s| s.max(0) as u64));
+        // A runner's job (mf-chb.9) runs elsewhere, and a spawn box waits in the line
+        // for its turn instead: only a sandbox mf starts the processes of takes a slot.
+        let _slot = (profile.runner.is_none() && !matches!(settings.sandbox, Sandbox::Spawn(_))).then(crate::ci_spawn::take_slot).flatten();
+        ci_spawn::set_run_stop(Some(Arc::clone(stop)));
+        let timeout = match &adopted {
+            Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),
+            None => match pj.timeout_minutes {
+                Some(m) => profile.timeout.min(Duration::from_secs(m * 60)),
+                None => profile.timeout,
+            },
+        };
+        let (old_started, attempt) = {
+            let st = self.st.lock().unwrap();
+            (st.note.jobs[i].started.clone(), st.note.jobs[i].attempt.unwrap_or(1))
+        };
+        if adopted.is_none() {
+            let mut st = self.st.lock().unwrap();
+            let n = &mut st.note;
+            // A spawn box's job is running once its box has started, which `box_started` records;
+            // until then it waits in the line, queued (mf-8o9.2). Another sandbox starts its process at once.
+            if !(matches!(settings.sandbox, Sandbox::Spawn(_)) && profile.runner.is_none()) {
+                n.jobs[i].status = "running".into();
+                if n.status == "queued" {
+                    n.status = "running".into();
+                    n.summary = None;
+                }
+            }
+            n.jobs[i].started = Some(now());
+            if let Err(e) = self.write(n) {
+                eprintln!("mf ci: {}@{}: writing the CI note for job {}: {e}", job.repo, &job.sha[..12.min(job.sha.len())], pj.id);
+            }
+        }
+        // An adopted job's time began with its box in the old server.
+        let jt = match &old_started {
+            Some(s) if adopted.is_some() => {
+                let age = match chrono::DateTime::parse_from_rfc3339(s) {
+                    Ok(t) => (chrono::Utc::now().timestamp() - t.timestamp()).max(0) as u64,
+                    Err(e) => {
+                        eprintln!("mf ci: {}@{}: unreadable job {} start time {s:?}: {e}", job.repo, &job.sha[..12.min(job.sha.len())], pj.id);
+                        0
+                    }
+                };
+                Instant::now() - Duration::from_secs(age)
+            }
+            _ => Instant::now(),
+        };
+        let log = match &adopted {
+            Some(b) => std::path::PathBuf::from(&b.log),
+            None => log_file(logs, run, Some(&pj.id)),
+        };
+        set_current_job(&job.repo, run, &pj.id);
+        let weak = Arc::downgrade(&self);
+        ci_spawn::set_box_hook(Some(Arc::new(move || {
+            if let Some(r) = weak.upgrade() {
+                r.box_started(i);
+            }
+        })));
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
+        let publish = pj.publish.as_ref().filter(|_| self.may_publish);
+        let outcome = match (&adopted, &profile.runner) {
+            (Some(b), _) => match &settings.sandbox {
+                Sandbox::Spawn(r) => match ci_spawn::Feed::shared(r.feed_port).and_then(|feed| ci_spawn::adopt_child(r, feed, b, &forge.root.dir)) {
+                    Ok(end) => spawn_box_result(&ctx, pj, &log, timeout, publish, b.result.as_ref().map(std::path::PathBuf::from).as_deref(), b.out.as_ref().map(std::path::PathBuf::from).as_deref(), end),
+                    Err(e) => Err(e),
+                },
+                _ => Err(anyhow::anyhow!("a spawned box was recorded for a server no longer using sandbox = \"spawn\"")),
+            },
+            (None, Some(_)) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
+            (None, None) => ci_spawn::with_box_job(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, run, &pj.id, || {
+                // On a spawn sandbox its checkout is made once it is among the line's first jobs, so
+                // a flood of waiting runs holds nothing on disk (mf-8o9.3).
+                if let Sandbox::Spawn(r) = &settings.sandbox
+                    && !ci_spawn::wait_to_prepare(&r.gateway, &|| stop.load(SeqCst))
+                {
+                    return Err(anyhow::anyhow!("{}", ci_spawn::STOPPED));
+                }
+                execute(&ctx, pj, &log, &settings.sandbox, profile, timeout)
+            }),
+        };
+        ci_spawn::release_prepare();
+        // An adopted box's working directory was the old server's tempdir; its files
+        // are read now, so it can go as a finished job's does.
+        if let Some(b) = &adopted {
+            let boxdir = std::path::PathBuf::from(&b.dir);
+            if let Some(tmp) = boxdir.parent()
+                && tmp.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mf-ci-"))
+            {
+                remove_dir_best_effort(tmp);
+            }
+        }
+        // When its box started running: kept on the job, no longer live.
+        clear_current_job();
+        ci_spawn::set_box_hook(None);
+        let box_started = match &adopted {
+            Some(b) => chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339()),
+            None => take_box_started(&job.repo, run, &pj.id),
+        };
+        let stopped_summary = || self.stopped_summary();
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, queue_run: self.queue_run, stop, stopped_summary: &stopped_summary }, outcome);
+        self.job_ended(i, verdict, jt, box_started);
+    }
+
+    /// The run's verdict, once its last job is done: written, the spool row released, and everyone
+    /// told. The result goes to whoever waits for it.
+    fn conclude(self: &Arc<Run>) {
+        let result = self.conclude_inner();
+        // No longer listed, queued or live.
+        self.live.lock().unwrap().take();
+        QUEUED.lock().unwrap().retain(|w| w.upgrade().is_some_and(|r| !Arc::ptr_eq(&r, self)));
+        *self.done.lock().unwrap() = Some(result);
+        self.done_cv.notify_all();
+    }
+
+    /// Waits for the run's verdict: its result. For callers that want a run to block (the worker
+    /// pools, tests); a run itself needs no thread to wait.
+    pub(super) fn wait(&self) -> Result<()> {
+        let mut d = self.done.lock().unwrap();
+        loop {
+            if let Some(r) = d.take() {
+                return r;
+            }
+            d = self.done_cv.wait(d).unwrap();
+        }
+    }
+
+    fn conclude_inner(self: &Arc<Run>) -> Result<()> {
+        let (forge, job, repo, run, branch, spool) = (&*self.forge, &self.job, &self.repo, self.run, self.branch.as_str(), self.spool);
+        let mut note = self.st.lock().unwrap().note.clone();
+        // A job marked continue-on-error (mf-pvx.9) keeps its own verdict but doesn't decide the run's.
+        let allowed: Vec<String> = self.plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.clone()).collect();
+        // A job a newer main commit's run took over (mf-chb.9) is pending on it (mf-3mx), unless that
+        // run has its verdict already.
+        settle_pending(forge, &job.repo, repo, &mut note)?;
+        let (status, summary) = verdict(&note, &allowed);
+        // A run cancelled as unneeded (mf-b5a) is no verdict on its commit: `superseded`.
+        let (status, summary) = match self.cancelled.lock().unwrap().clone() {
+            Some(why) if status != "pass" => ("superseded", why),
+            _ => (status, summary),
+        };
+        finish_note(&mut note, self.t0, status, summary.clone());
+        self.write(&note)?;
+        // When this run was first queued, read while its spool row is still there (the release below
+        // removes it).
+        let queued_at = match status {
+            "pass" => match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_added(&c, &job.repo, &job.sha)) {
+                Ok(added) => added,
+                Err(e) => {
+                    eprintln!("mf ci: {}@{}: reading when the run was queued: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
+                    None
+                }
+            },
+            _ => None,
+        };
+        // The run has concluded. Let a rerun of this commit be claimed now, not after the bookkeeping
+        // below, which another run need not wait for (mf-61h). Its jobs are all done, and its verdict is
+        // written, so no second worker can run this commit beside it.
+        if let Some(id) = spool {
+            spool_finished(forge, id);
+        }
+        if let Some(after) = self.after_verdict.lock().unwrap().take() {
+            after();
+        }
+        // A passed run's waiting and running times, apart, for the queue page's estimates: waiting is in
+        // the queue (from when it was first spooled) and for room (until its first box ran); running is
+        // from its first box to its end.
+        if status == "pass"
+            && let Ok(c) = crate::store::open(&forge.root.dir)
+        {
+            let t = |s: &str| match chrono::DateTime::parse_from_rfc3339(s) {
+                Ok(d) => Some(d.timestamp()),
+                Err(e) => {
+                    eprintln!("mf ci: {}@{}: unreadable run time {s:?}: {e}", job.repo, &job.sha[..12.min(job.sha.len())]);
+                    None
+                }
+            };
+            let (started, end) = (t(&note.started), chrono::Utc::now().timestamp());
+            let queued = queued_at.as_deref().and_then(t).or(started);
+            let first_box = note.jobs.iter().filter(|j| j.run.is_none()).filter_map(|j| j.box_started.as_deref().and_then(t)).min().or(started);
+            if let (Some(q), Some(b)) = (queued, first_box) {
+                let kind = match (job.git_ref == MAIN, job.pushed_by == "mf-queue") {
+                    (true, _) => crate::store::RUN_MAIN,
+                    (false, true) => crate::store::RUN_QUEUE,
+                    (false, false) => crate::store::RUN_BRANCH,
+                };
+                if let Err(e) = crate::store::run_time_add(&c, &job.repo, kind, (b - q).max(0) as u64, (end - b).max(0) as u64, end) {
+                    eprintln!("mf ci: {}@{}: recording run timing: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
+                }
+            }
+        }
+        concluded(forge, &job.repo, repo, &note);
+        // A branch's CI on its issue, when its state changed (mf-pvx.6).
+        // Failures on main filed on the repo's Beads, when main's .mf/config.toml asks (mf-pvx.7).
+        if job.git_ref == MAIN {
+            crate::issues::main_finished(&forge.root, &job.repo, &note);
+            // And the merge's queuer, and the repo's main watchers, told (main has no branch owner).
+            crate::wake::main_finished(&forge.root, &job.repo, &note);
+        }
+        if job.git_ref != MAIN {
+            crate::issues::ci_finished(&forge.root, &job.repo, &job.git_ref, &note);
+            // A reviewer's --when-green request queues the branch now, or lapses (mf-6ub).
+            if let Err(e) = crate::merge_queue::when_green_ci(forge, &job.repo, &job.git_ref, &note.sha, &note.status) {
+                eprintln!("mf ci: {}@{}: a --when-green request: {e:#}", job.repo, &note.sha[..12.min(note.sha.len())]);
+            }
+        }
+
+        // A failure on a branch already put up for review needs the owner to know
+        // the request is stale; failures on unrequested work are the agent's.
+        let ever_requested = match forge.ever_requested(repo, &job.sha) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("mf ci: {}@{}: checking whether review was requested: {e}", job.repo, &job.sha[..12.min(job.sha.len())]);
+                false
+            }
+        };
+        if status != "pass" && status != "superseded" && ever_requested {
+            let issue = crate::base::issue_of(&job.git_ref);
+            crate::notify::send(&forge.root, crate::notify::Event {
+                kind: "ci_failed",
+                repo: &job.repo,
+                git_ref: &job.git_ref,
+                issue: issue.as_deref(),
+                message: format!("CI {status} on {}/{branch} (run {run}, {summary}), which is up for review", job.repo),
+            });
+        }
+        Ok(())
+    }
+
+    /// Says where the run's first job stands in the line, if it is still queued (mf-8o9.2). Called by
+    /// the line as its offering loop walks: nothing waits on the run's behalf.
+    fn refresh_place(&self) {
+        let mut st = self.st.lock().unwrap();
+        if st.concluded || st.note.status != "queued" {
+            return;
+        }
+        let say_every = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+        if st.said_at.is_some_and(|t| t.elapsed() < say_every) {
+            return;
+        }
+        st.said_at = Some(Instant::now());
+        if say_place(&mut st.note, &self.job.repo, self.run)
+            && let Err(e) = self.write(&st.note)
+        {
+            eprintln!("mf ci: {} run {}: writing the queued note: {e:#}", self.job.repo, self.run);
+        }
+    }
+}
+
+/// The job's box has started: it, and its run, are running (mf-8o9.2). True when the note changed.
+pub(super) fn mark_box_started(n: &mut CiNote, i: usize) -> bool {
+    if n.jobs[i].status != "queued" || n.jobs[i].run.is_some() {
+        return false;
+    }
+    n.jobs[i].status = "running".into();
+    if n.status == "queued" {
+        n.status = "running".into();
+        n.summary = None;
+    }
+    true
+}
+
+/// While a run is queued, its summary says where its first job stands in the line ("3rd in line:
+/// needs 4g/4; ...") and the last refusal (mf-8o9.2). True when the note changed.
+pub(super) fn say_place(n: &mut CiNote, repo: &str, run: u64) -> bool {
+    let Some((place, size, last)) = crate::ci_line::waiting_for(repo, run) else { return false };
+    let ord = match (place % 100, place % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    let text = match last {
+        Some(l) => format!("{place}{ord} in line: needs {size}; {}", l.chars().take(200).collect::<String>()),
+        None => format!("{place}{ord} in line: needs {size}"),
+    };
+    if n.summary.as_deref() == Some(text.as_str()) {
+        return false;
+    }
+    n.summary = Some(text);
+    true
+}
+
+/// A run's verdict on its note, with its timings: `t0` is when the run began.
+pub(super) fn finish_note(note: &mut CiNote, t0: Instant, status: &str, summary: String) {
+    note.status = status.into();
+    note.summary = Some(summary);
+    let total = t0.elapsed().as_secs();
+    // The run's first job box: a kept job's box ran in an earlier run, so it isn't this
+    // run's wait. With no box at all, all of its time was waiting.
+    let first_box = note.jobs.iter().filter(|j| j.run.is_none()).filter_map(|j| j.box_started.as_deref()).min();
+    let (waited_s, ran_s) = split_seconds(total, Some(&note.started), first_box);
+    note.duration_s = Some(total);
+    note.waited_s = Some(waited_s);
+    note.ran_s = Some(ran_s);
+}
+
+/// The line has changed (a job joined, a turn was answered): every queued run says its place anew.
+/// The line's own threads only flag it: one refresher thread (coalescing, so a burst of changes is one
+/// pass) takes the runs' locks and writes the notes, so the line's offering walk never waits on a forge write.
+pub(crate) fn refresh_queued() {
+    {
+        let mut r = REFRESH.lock().unwrap();
+        r.pending = true;
+        if r.running {
+            return;
+        }
+        r.running = true;
+    }
+    std::thread::spawn(|| loop {
+        {
+            let mut r = REFRESH.lock().unwrap();
+            if !r.pending {
+                r.running = false;
+                return;
+            }
+            r.pending = false;
+        }
+        let runs: Vec<Arc<Run>> = QUEUED.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+        for r in runs {
+            r.refresh_place();
+        }
+    });
+}
+
+/// A run's job found no thread: a ticker asks the run again until one is free, instead of a thread
+/// of its own that sleeps. One ticker for the process, which ends when nothing is deferred.
+fn defer(run: &Arc<Run>) {
+    let mut d = DEFERRED.lock().unwrap();
+    d.runs.push(Arc::downgrade(run));
+    if !d.ticking {
+        d.ticking = true;
+        std::thread::spawn(|| loop {
+            std::thread::sleep(TICK);
+            let runs: Vec<Arc<Run>> = {
+                let mut d = DEFERRED.lock().unwrap();
+                let runs: Vec<Arc<Run>> = std::mem::take(&mut d.runs).iter().filter_map(Weak::upgrade).collect();
+                if runs.is_empty() {
+                    d.ticking = false;
+                    return;
+                }
+                runs
+            };
+            for r in runs {
+                // A run asks again from its own step, which defers it once more if need be.
+                r.st.lock().unwrap().deferred = false;
+                r.event();
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

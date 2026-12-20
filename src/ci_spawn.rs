@@ -128,12 +128,11 @@ thread_local! {
 /// The job this thread runs has its box running now (a spawned box fetched its job, or a local
 /// process started). Once per job.
 pub fn box_started_now() {
-    // The run's follower is told (mf-8o9.2): its note turns the job, and the run, to running.
-    BOX_FLAG.with(|f| {
-        if let Some(flag) = f.borrow().as_ref() {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
+    // The run is told (mf-8o9.2): its note turns the job, and the run, to running.
+    let hook = BOX_HOOK.with(|f| f.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
     CURRENT_JOB.with(|c| {
         if let Some((repo, run, job)) = c.borrow().clone() {
             let mut v = BOX_STARTED.lock().unwrap();
@@ -145,13 +144,16 @@ pub fn box_started_now() {
 }
 
 thread_local! {
-    /// Set when this thread's job's box has started running (mf-8o9.2).
-    static BOX_FLAG: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+    /// Called when this thread's job's box has started running (mf-8o9.2): the run's handler for it.
+    static BOX_HOOK: std::cell::RefCell<Option<BoxHook>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Gives this thread's job a flag `box_started_now` raises, which the run's follower reads.
-pub(crate) fn set_box_flag(flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
-    BOX_FLAG.with(|f| *f.borrow_mut() = flag);
+/// What a run does when its job's box starts: its job, and the run with it, turn running.
+pub(crate) type BoxHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Gives this thread's job the hook `box_started_now` calls.
+pub(crate) fn set_box_hook(hook: Option<BoxHook>) {
+    BOX_HOOK.with(|f| *f.borrow_mut() = hook);
 }
 
 /// Marks this thread's job as `job` of `repo`'s run `run`, for `box_started_now`.

@@ -22,6 +22,8 @@ pub(crate) struct LiveRun {
     pub(crate) stop: Arc<std::sync::atomic::AtomicBool>,
     /// Why it was cancelled, once it has been.
     pub(crate) cancelled: Arc<Mutex<Option<String>>>,
+    /// Moves the run on once it is stopped: its waiting jobs are skipped by the next step.
+    pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 pub(crate) static LIVE: Mutex<Vec<LiveRun>> = Mutex::new(Vec::new());
@@ -36,8 +38,8 @@ impl Drop for LiveGuard {
 }
 
 impl LiveRun {
-    pub(crate) fn add(repo: &str, sha: &str, git_ref: &str, queue: bool, stop: &Arc<std::sync::atomic::AtomicBool>, cancelled: &Arc<Mutex<Option<String>>>) -> LiveGuard {
-        LIVE.lock().unwrap().push(LiveRun { repo: repo.into(), sha: sha.into(), git_ref: git_ref.into(), queue, since: Instant::now(), stop: Arc::clone(stop), cancelled: Arc::clone(cancelled) });
+    pub(crate) fn add(repo: &str, sha: &str, git_ref: &str, queue: bool, stop: &Arc<std::sync::atomic::AtomicBool>, cancelled: &Arc<Mutex<Option<String>>>, wake: Arc<dyn Fn() + Send + Sync>) -> LiveGuard {
+        LIVE.lock().unwrap().push(LiveRun { repo: repo.into(), sha: sha.into(), git_ref: git_ref.into(), queue, since: Instant::now(), stop: Arc::clone(stop), cancelled: Arc::clone(cancelled), wake });
         LiveGuard(Arc::clone(stop))
     }
 }
@@ -77,11 +79,17 @@ pub fn cancel_unneeded(forge: &Forge) -> usize {
             }
             format!("superseded: {} no longer points at {}", git_ref.trim_start_matches("refs/heads/"), &sha[..12.min(sha.len())])
         };
+        // The wakes run after the lock: a run moving forward may itself list or unlist runs.
+        let mut wakes = vec![];
         for l in LIVE.lock().unwrap().iter().filter(|l| l.repo == repo_name && l.sha == sha && l.git_ref == git_ref && l.queue == queue) {
             *l.cancelled.lock().unwrap() = Some(why.clone());
             l.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            wakes.push(Arc::clone(&l.wake));
             eprintln!("mf ci: {repo_name}@{}: {why}: its run is stopped", &sha[..12.min(sha.len())]);
             n += 1;
+        }
+        for w in wakes {
+            w();
         }
     }
     n

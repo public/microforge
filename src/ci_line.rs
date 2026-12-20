@@ -233,6 +233,9 @@ impl Line {
             std::thread::spawn(move || line.offering());
         }
         self.cv.notify_all();
+        drop(st);
+        // The queued runs say their places anew (mf-8o9.3.2: no thread of theirs follows the line).
+        crate::ci::refresh_queued();
         id
     }
 
@@ -280,6 +283,8 @@ impl Line {
         let id = st.next;
         st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), blocked_since: None, last: None, no_room: false, prepared: false, label });
         self.cv.notify_all();
+        drop(st);
+        crate::ci::refresh_queued();
         id
     }
 
@@ -369,6 +374,8 @@ impl Line {
             }
             // A refusal for room frees (or a cleared one takes back) a place in the prepare window.
             self.cv.notify_all();
+            drop(st);
+            crate::ci::refresh_queued();
         }
     }
 

@@ -230,7 +230,7 @@ fn hook_root(root: &str, config: Option<std::ffi::OsString>) -> crate::config::R
 }
 
 /// One queued CI job, as a file in the spool.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub repo: String,
     #[serde(rename = "ref")]

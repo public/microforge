@@ -1345,7 +1345,7 @@ mod tests {
         // mf-78k: /healthz used to bypass dispatch, so it said ok while every request was 503.
         use std::io::Write;
         let f = crate::testfx::fx();
-        let mut forge = f.forge;
+        let mut forge = Arc::into_inner(f.forge).unwrap();
         forge.limits.max_requests = 1;
         let forge = Arc::new(forge);
         let srv = serve_for_test(forge.clone());
@@ -1373,7 +1373,7 @@ mod tests {
         let db = f.forge.root.dir.join(crate::store::FILE);
         let _ = std::fs::remove_file(&db);
         std::fs::create_dir(&db).unwrap();
-        let srv = serve_for_test(Arc::new(f.forge));
+        let srv = serve_for_test(f.forge);
         let (code, body) = http_get(srv.addr, "/healthz");
         assert_eq!(code, 503, "an unreadable store is unhealthy: {body}");
         assert!(body.contains("mf is unhealthy"), "{body}");

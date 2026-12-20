@@ -197,6 +197,8 @@ is still process-local, and why it's safe while there is one process:
 | `ci_drain.rs` `TURN_SINCE`, `TURN_COOLDOWN_UNTIL` | when the turn was taken, and until when none may be (mf-7b2.28): a turn holds CI at most TURN_MAX, then none for TURN_COOLDOWN | one server to drain | the turn row's times |
 | `caller.rs` `CONFIGS` `LOGGED` | mf.toml's `[auth.caller]` by file mtime, and when each caller or refusal line was last logged (mf-dlf.7), so a request carrying `Wicket-Caller` neither parses mf.toml nor logs a line each | each process reads and logs for itself; a cache and a log throttle, not a decision | none needed |
 | `ci_spawn.rs` `JOB_THREADS` `JOB_THREADS_SAID` | how many job threads run across every run (a sanity bound, 256) and whether the bound was said in the log (mf-8o9.3) | one process runs every job | per-worker bounds |
+| `ci/run.rs` `QUEUED` | the runs whose queued note says their place in line, refreshed by the line's walk (mf-8o9.3.2) | one process runs every run | the place read from a shared line |
+| `ci/run.rs` `DEFERRED` | runs with a job that found no thread (the 256 bound), asked again by one ticker | one process runs every job | per-worker bounds |
 | `ci_spawn.rs` `TEST_ROOM_WAIT` | (tests only) a gateway's room wait, where a test needs it longer | tests | tests |
 | `ci_spawn.rs` `BOX_FLAG` | per job thread, the flag its box raises when it has started, which the run's follower reads (mf-8o9.2) | a thread-local of the job's own thread | none needed |
 | `ci_spawn.rs` `ME` | this process's id for spool claims | per process by design | already per process |

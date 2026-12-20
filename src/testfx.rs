@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 /// into it directly (no server, no hooks).
 pub struct Fx {
     pub d: tempfile::TempDir,
-    pub forge: Forge,
+    pub forge: Arc<Forge>,
     pub owner: Principal,
     pub bare: std::path::PathBuf,
 }
@@ -18,7 +18,7 @@ pub fn fx() -> Fx {
     let d = tempfile::tempdir().unwrap();
     let root = crate::config::Root::new(d.path().join("root"));
     root.ensure().unwrap();
-    let forge = Forge::new(root);
+    let forge = Arc::new(Forge::new(root));
     let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.repo_create(&owner, "r").unwrap();
     let bare = forge.repo("r").unwrap();
