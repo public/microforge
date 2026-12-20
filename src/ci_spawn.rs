@@ -1291,6 +1291,25 @@ pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Pat
 /// a canary's is its own, so a node with no room doesn't hold the canaries up for hours.
 #[allow(clippy::too_many_arguments)]
 fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, room_wait: Duration) -> Result<BoxEnd> {
+    let stop = if child.job_box { run_stop() } else { None };
+    let a = begin_attempt(feed, child, boxdir, log, timeout, result, mf_out, BOX_JOB.with(|c| c.borrow().clone()), stop)?;
+    let ended = run_child(r, feed, child, &a.secret, &a.log, timeout, room_wait, a.record.as_ref());
+    end_attempt(feed, a, ended)
+}
+
+/// One box's attempt, ready to wait for room: its payload packed, its slot in the feed, and what a
+/// restart needs to adopt it.
+struct Attempt {
+    secret: String,
+    log: Arc<Mutex<File>>,
+    tarball: std::path::PathBuf,
+    record: Option<BoxRecord>,
+}
+
+/// Packs a box's payload and gives it a slot in the feed. `job`: whose job it is, recorded so a
+/// restart adopts its box (mf-vgm: only a box a job's own thread started); `stop`: its run's stop flag.
+#[allow(clippy::too_many_arguments)]
+fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, job: Option<BoxJob>, stop: Option<Arc<std::sync::atomic::AtomicBool>>) -> Result<Attempt> {
     // Beside the box directory, not in it, so the tarball doesn't pack itself.
     let tarball = boxdir.with_extension("tar");
     pack(boxdir, &tarball)?;
@@ -1298,9 +1317,8 @@ fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: 
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop: if child.job_box { run_stop() } else { None } });
-    // What a restart needs to adopt it (mf-vgm): only a box a job's own thread started is recorded.
-    let record = BOX_JOB.with(|c| c.borrow().clone()).map(|job| BoxRecord {
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop });
+    let record = job.map(|job| BoxRecord {
         job,
         job_box: child.job_box,
         boxdir: boxdir.to_path_buf(),
@@ -1309,13 +1327,17 @@ fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: 
         result: result.map(|p| p.to_path_buf()),
         out: mf_out.map(|p| p.to_path_buf()),
     });
-    let ended = run_child(r, feed, child, &secret, &log, timeout, room_wait, record.as_ref());
-    if let Some(rec) = &record {
-        rec.ended(&secret);
+    Ok(Attempt { secret, log, tarball, record })
+}
+
+/// The attempt is over: its slot and payload go, and its end is said with the node it ran on.
+fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>) -> Result<BoxEnd> {
+    if let Some(rec) = &a.record {
+        rec.ended(&a.secret);
     }
-    let node = feed.node(&secret);
-    feed.slots.lock().unwrap().remove(&secret);
-    remove_file_best_effort(&tarball);
+    let node = feed.node(&a.secret);
+    feed.slots.lock().unwrap().remove(&a.secret);
+    remove_file_best_effort(&a.tarball);
     ended.map(|ended| BoxEnd { ended, node })
 }
 
@@ -1723,9 +1745,14 @@ impl Seat {
         Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false }
     }
 
+    /// Joins the line, if it isn't on it: its place's id.
+    fn join(&mut self) -> u64 {
+        *self.id.get_or_insert_with(|| self.line.join(self.class, self.age, self.size.clone(), self.since, None, self.label.clone()))
+    }
+
     /// Waits up to `poll` for its turn, joining the line first if it isn't on it.
     fn wait_turn(&mut self, poll: Duration) -> bool {
-        let id = *self.id.get_or_insert_with(|| self.line.join(self.class, self.age, self.size.clone(), self.since, None, self.label.clone()));
+        let id = self.join();
         let mine = self.line.wait_turn(id, poll);
         self.turn_open |= mine;
         mine
@@ -1793,7 +1820,6 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
     // A spawn refused for its memory_reserve clears it here, so the retry and any later room
     // retry carry none, and the refusal is logged once (mf-a0a).
     let mut child = *child;
-    let not_run = |why: &str| anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60);
     let kind = if child.job_box { "job" } else { "fetch" };
     // The job log says when it began waiting for room, so a long wait reads as one (mf-og6).
     {
@@ -1807,48 +1833,400 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Mu
         // Its run already failed (a merge queue run, mf-b5a): it doesn't ask for a box at all. A
         // fetch box is never stopped with its run: other runs' jobs share it (mf-3i7), and would end
         // with the stopped run's end. Its job stops when the fetch is done and asks for its own box.
-        if child.job_box && run_stopped() {
-            return Err(anyhow::anyhow!("{STOPPED}"));
-        }
-        #[cfg(test)]
-        let room_wait = test_room_wait(&r.gateway, room_wait);
-        if since.elapsed() >= room_wait {
-            return Err(not_run("it waited in line for its turn"));
+        if let Some(over) = wait_over(&r.gateway, child.job_box && run_stopped(), since, room_wait) {
+            return Err(over);
         }
         // Wait for its turn in the line: the offering loop asks each job in order, from main's down.
         if !seat.wait_turn(ROOM_TURN_POLL) {
             continue;
         }
-        // A drain (mf-8o9.4) takes no new box: if our turn was already handed out as the drain
-        // turned on, give it back without asking wicket; the line offers it once the drain is off.
-        if crate::ci_drain::draining() {
-            seat.refused("CI is draining: no new runs start");
-            continue;
+        match take_turn(r, feed, &mut child, secret, log, timeout, &mut seat, record, since, room_wait, &mut no_room_said)? {
+            Some(e) => return Ok(e),
+            None => continue,
         }
-        // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
-        // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
-        let deadline = Instant::now() + timeout + GRACE;
-        match try_child(r, feed, &mut child, secret, log, timeout, deadline, &mut seat, record, since)? {
-            Try::Ended(e) => return Ok(e),
-            Try::NoRoom(why) => {
-                // It keeps its place in the line (its refusal is the loop's to read).
-                seat.refused(&why);
-                #[cfg(test)]
-                let room_wait = test_room_wait(&r.gateway, room_wait);
-                if since.elapsed() + crate::ci_line::OFFER_EVERY >= room_wait {
-                    return Err(not_run(&why.chars().take(300).collect::<String>()));
+    }
+}
+
+/// Whether a job waiting for room no longer waits: its run was stopped (`stopped`), or its wait for
+/// room (`room_wait` since `since`) has run out. The error it ends with.
+fn wait_over(gateway: &str, stopped: bool, since: Instant, room_wait: Duration) -> Option<anyhow::Error> {
+    if stopped {
+        return Some(anyhow::anyhow!("{STOPPED}"));
+    }
+    #[cfg(test)]
+    let room_wait = test_room_wait(gateway, room_wait);
+    #[cfg(not(test))]
+    let _ = gateway;
+    (since.elapsed() >= room_wait).then(|| not_run(since, "it waited in line for its turn"))
+}
+
+/// A job that waited `since` for room and got none: an error saying so (an error, rerun with `mf ci
+/// run`, never a test failure: mf-1t0).
+fn not_run(since: Instant, why: &str) -> anyhow::Error {
+    anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60)
+}
+
+/// The job's turn has come (its seat's turn is open): it asks wicket for its box. Some(end): the box
+/// ran and ended; None: no room, so it keeps its place and waits for its next turn; an error ends it.
+#[allow(clippy::too_many_arguments)]
+fn take_turn(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Mutex<File>, timeout: Duration, seat: &mut Seat, record: Option<&BoxRecord>, since: Instant, room_wait: Duration, no_room_said: &mut Option<(String, Instant)>) -> Result<Option<Ended>> {
+    // A drain (mf-8o9.4) takes no new box: if our turn was already handed out as the drain
+    // turned on, give it back without asking wicket; the line offers it once the drain is off.
+    if crate::ci_drain::draining() {
+        seat.refused("CI is draining: no new runs start");
+        return Ok(None);
+    }
+    // The job's time starts with its box (mf-1t0): waiting for room took none of it. Waits of an
+    // hour and more for wicket's test boxes used to end those jobs as failures, no test run.
+    let deadline = Instant::now() + timeout + GRACE;
+    match try_child(r, feed, child, secret, log, timeout, deadline, seat, record, since)? {
+        Try::Ended(e) => Ok(Some(e)),
+        Try::NoRoom(why) => {
+            // It keeps its place in the line (its refusal is the loop's to read).
+            seat.refused(&why);
+            #[cfg(test)]
+            let room_wait = test_room_wait(&r.gateway, room_wait);
+            if since.elapsed() + crate::ci_line::OFFER_EVERY >= room_wait {
+                return Err(not_run(since, &why.chars().take(300).collect::<String>()));
+            }
+            // One line for the phase, not one per attempt (mf-7n5), but with the reason
+            // visible: the refusal's own text, again when it changes or every ten minutes.
+            let detail: String = why.chars().take(300).collect();
+            let say = no_room_said.as_ref().is_none_or(|(last, at)| last != &detail || at.elapsed() >= NO_ROOM_DETAIL_EVERY);
+            if say {
+                let mut f = log.lock().unwrap();
+                append_log_best_effort(&mut f, &format!("microforge: no room on the node for the job's box yet; it keeps its place in line and is offered room whenever a box ends, and every {}s; its timeout starts with its box ({detail})\n", crate::ci_line::OFFER_EVERY.as_secs()));
+                *no_room_said = Some((detail, Instant::now()));
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// A job box's spec, owned: for a box whose wait outlives the thread that asked for it (mf-8o9.3.2).
+#[derive(Debug, Clone)]
+struct ChildSpec {
+    name: String,
+    image: Option<String>,
+    memory: String,
+    cpus: u32,
+    job_box: bool,
+    avoid: Vec<String>,
+    prefer: Vec<String>,
+    only: Vec<String>,
+    git: Option<GitReads>,
+    memory_reserve: Option<u64>,
+    warm: Vec<Warm>,
+}
+
+impl ChildSpec {
+    fn of(c: &Child) -> ChildSpec {
+        ChildSpec {
+            name: c.name.into(),
+            image: c.image.map(Into::into),
+            memory: c.memory.into(),
+            cpus: c.cpus,
+            job_box: c.job_box,
+            avoid: c.nodes.avoid.to_vec(),
+            prefer: c.nodes.prefer.to_vec(),
+            only: c.nodes.only.to_vec(),
+            git: c.git.cloned(),
+            memory_reserve: c.memory_reserve,
+            warm: c.warm.to_vec(),
+        }
+    }
+
+    fn child(&self) -> Child<'_> {
+        Child {
+            name: &self.name,
+            image: self.image.as_deref(),
+            memory: &self.memory,
+            cpus: self.cpus,
+            reach: &[],
+            job_box: self.job_box,
+            nodes: Nodes { avoid: &self.avoid, prefer: &self.prefer, only: &self.only },
+            git: self.git.as_ref(),
+            memory_reserve: self.memory_reserve,
+            warm: &self.warm,
+        }
+    }
+}
+
+/// A job thread's own state (its class and age, its job, its run's hooks, its prepare ticket),
+/// carried to each thread that takes the job's box up while it has no thread (mf-8o9.3.2).
+struct JobLocals {
+    class: u8,
+    age: u64,
+    job: Option<(String, u64, String)>,
+    hook: Option<BoxHook>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    box_job: Option<BoxJob>,
+    ticket: Option<PrepareTicket>,
+}
+
+impl JobLocals {
+    /// This thread's, its prepare ticket taken from it.
+    fn take() -> JobLocals {
+        JobLocals {
+            class: JOB_CLASS.get(),
+            age: JOB_AGE.get(),
+            job: CURRENT_JOB.with(|c| c.borrow().clone()),
+            hook: BOX_HOOK.with(|f| f.borrow().clone()),
+            stop: run_stop(),
+            box_job: BOX_JOB.with(|c| c.borrow().clone()),
+            ticket: TICKET.with(|t| t.borrow_mut().take()),
+        }
+    }
+
+    /// Makes them this thread's, until `leave`.
+    fn enter(&mut self) {
+        JOB_CLASS.set(self.class);
+        JOB_AGE.set(self.age);
+        CURRENT_JOB.with(|c| *c.borrow_mut() = self.job.clone());
+        BOX_HOOK.with(|f| *f.borrow_mut() = self.hook.clone());
+        RUN_STOP.with(|s| *s.borrow_mut() = self.stop.clone());
+        BOX_JOB.with(|c| *c.borrow_mut() = self.box_job.clone());
+        TICKET.with(|t| *t.borrow_mut() = self.ticket.take());
+    }
+
+    /// Takes them back from this thread (its ticket is gone once its job box started).
+    fn leave(&mut self) {
+        self.ticket = TICKET.with(|t| t.borrow_mut().take());
+        CURRENT_JOB.with(|c| *c.borrow_mut() = None);
+        BOX_HOOK.with(|f| *f.borrow_mut() = None);
+        RUN_STOP.with(|s| *s.borrow_mut() = None);
+        BOX_JOB.with(|c| *c.borrow_mut() = None);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// What a job whose box waits with no thread does with the box's end: run on whichever thread ends
+/// it (the job's box ran, or its wait was over).
+pub(crate) type BoxDone = Box<dyn FnOnce(Result<BoxEnd>) + Send>;
+
+/// A job's own box, run as `run_retrying` runs it (one more box on another node after an
+/// infrastructure end, one more try of mf's own setup), but with no thread waiting for its turn in
+/// the line (mf-8o9.3.2): this thread packs its payload and parks it; the line's turn starts a
+/// thread that asks wicket for its box; a stopped run or a wait for room run out ends it at the
+/// line's next walk. `done` gets its end. The job's own thread-locals (its class, job, run, hooks and
+/// prepare ticket) go with it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_parked(r: &SpawnRunner, feed: &'static Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, root: &Path, done: BoxDone) {
+    let mut spec = ChildSpec::of(child);
+    for n in avoid_or_empty(root, None) {
+        if !spec.avoid.contains(&n) {
+            spec.avoid.push(n);
+        }
+    }
+    let p = Parked {
+        r: r.clone(),
+        feed,
+        spec,
+        boxdir: boxdir.to_path_buf(),
+        log_path: log.to_path_buf(),
+        timeout,
+        result: result.map(Path::to_path_buf),
+        mf_out: mf_out.map(Path::to_path_buf),
+        root: root.to_path_buf(),
+        room_wait: ROOM_WAIT_MAX,
+        locals: JobLocals::take(),
+        retried_setup: false,
+        second: false,
+        from: log_len(log),
+        done: Some(done),
+    };
+    p.start();
+}
+
+/// A parked job box, across its attempts.
+struct Parked {
+    r: SpawnRunner,
+    feed: &'static Feed,
+    spec: ChildSpec,
+    boxdir: std::path::PathBuf,
+    log_path: std::path::PathBuf,
+    timeout: Duration,
+    result: Option<std::path::PathBuf>,
+    mf_out: Option<std::path::PathBuf>,
+    root: std::path::PathBuf,
+    room_wait: Duration,
+    locals: JobLocals,
+    /// mf's own setup failed once and was tried again (mf-cgr): the one retry is spent.
+    retried_setup: bool,
+    /// This is the box run again after an infrastructure end (mf-30k).
+    second: bool,
+    /// Where this attempt's part of the job's log begins.
+    from: u64,
+    done: Option<BoxDone>,
+}
+
+impl Parked {
+    /// Begins an attempt (its payload, its slot) and parks it in the line, or ends the job.
+    fn start(mut self) {
+        self.locals.enter();
+        let begun = loop {
+            let child = self.spec.child();
+            let stop = self.locals.stop.clone();
+            match begin_attempt(self.feed, &child, &self.boxdir, &self.log_path, self.timeout, self.result.as_deref(), self.mf_out.as_deref(), self.locals.box_job.clone(), stop) {
+                Ok(a) => break Ok(a),
+                // mf's own setup failing (packing the payload, say) never started the box, so it isn't
+                // the job's: it gets the one retry an infrastructure end gets (mf-cgr).
+                Err(e) if is_setup_failure(&e) && !self.retried_setup && !self.second => {
+                    self.retried_setup = true;
+                    let line = format!("microforge: retried: mf's own setup failed: {e:#}\n");
+                    match std::fs::OpenOptions::new().create(true).append(true).open(&self.log_path) {
+                        Ok(mut f) => append_log_best_effort(&mut f, &line),
+                        Err(e) => eprintln!("mf ci: opening {} to log a retry: {e}", self.log_path.display()),
+                    }
                 }
-                // One line for the phase, not one per attempt (mf-7n5), but with the reason
-                // visible: the refusal's own text, again when it changes or every ten minutes.
-                let detail: String = why.chars().take(300).collect();
-                let say = no_room_said.as_ref().is_none_or(|(last, at)| last != &detail || at.elapsed() >= NO_ROOM_DETAIL_EVERY);
-                if say {
-                    let mut f = log.lock().unwrap();
-                    append_log_best_effort(&mut f, &format!("microforge: no room on the node for the job's box yet; it keeps its place in line and is offered room whenever a box ends, and every {}s; its timeout starts with its box ({detail})\n", crate::ci_line::OFFER_EVERY.as_secs()));
-                    no_room_said = Some((detail, Instant::now()));
-                }
+                Err(e) => break Err(e),
+            }
+        };
+        let att = match begun {
+            Ok(a) => a,
+            Err(e) => {
+                self.locals.leave();
+                self.end(Err(e));
+                return;
+            }
+        };
+        {
+            let mut f = att.log.lock().unwrap();
+            append_log_best_effort(&mut f, &format!("microforge: job box waiting for room since {}\n", crate::base::now()));
+        }
+        let mut seat = Seat::new(&self.r.gateway, &self.spec.child());
+        let id = seat.join();
+        let line = Arc::clone(&seat.line);
+        self.locals.leave();
+        line.park(id, Box::new(Waiting { p: self, att, seat, since: Instant::now(), no_room_said: None }));
+    }
+
+    /// The attempt is over: the job ends with it, or (an infrastructure end, the first time) runs
+    /// once more on another node.
+    fn finish(mut self, att: Attempt, ended: Result<Ended>) {
+        let end = match end_attempt(self.feed, att, ended) {
+            Ok(end) => end,
+            Err(e) => return self.end(Err(e)),
+        };
+        let Some(why) = job_infrastructure(&end.ended) else { return self.end(Ok(end)) };
+        record_failure(&self.root, end.node.as_deref(), &why);
+        // A second infrastructure end, or one after mf's setup had its retry, is the job's result.
+        if self.second || self.retried_setup {
+            return self.end(Ok(end));
+        }
+        let line = match &end.node {
+            Some(n) => format!("microforge: retried on {n}: {why}\n"),
+            None => format!("microforge: retried: {why}\n"),
+        };
+        match std::fs::OpenOptions::new().append(true).open(&self.log_path) {
+            Ok(mut f) => append_log_best_effort(&mut f, &line),
+            Err(e) => eprintln!("mf ci: opening {} to log a retry: {e}", self.log_path.display()),
+        }
+        // The failed node too, and any node that became suspect since the first spawn.
+        for n in end.node.into_iter().chain(avoid_or_empty(&self.root, None)) {
+            if !self.spec.avoid.contains(&n) {
+                self.spec.avoid.push(n);
             }
         }
+        // What the failed box sent is not the retried box's.
+        for p in [self.result.as_deref(), self.mf_out.as_deref()].into_iter().flatten() {
+            remove_file_best_effort(p);
+            remove_file_best_effort(&p.with_extension("toobig"));
+        }
+        self.second = true;
+        self.from = log_len(&self.log_path);
+        self.start();
+    }
+
+    fn end(mut self, end: Result<BoxEnd>) {
+        if let Some(done) = self.done.take() {
+            done(end);
+        }
+    }
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        // Never dropped unended in practice; if it were (a panic), its job still ends, on a thread of
+        // its own since this may be under a lock of the line.
+        if let Some(done) = self.done.take() {
+            std::thread::spawn(move || done(Err(anyhow::anyhow!("mf: its job box's wait for room was dropped"))));
+        }
+    }
+}
+
+/// A parked job box waiting for its turn in the line, with no thread.
+struct Waiting {
+    p: Parked,
+    att: Attempt,
+    seat: Seat,
+    since: Instant,
+    no_room_said: Option<(String, Instant)>,
+}
+
+impl Waiting {
+    /// Its turn: it asks wicket for its box, and parks again (no room) or ends.
+    fn on_turn(mut self) {
+        if self.p.locals.stopped() {
+            return self.over(anyhow::anyhow!("{STOPPED}"));
+        }
+        self.p.locals.enter();
+        self.seat.turn_open = true;
+        let mut child = self.p.spec.child();
+        let res = take_turn(&self.p.r, self.p.feed, &mut child, &self.att.secret, &self.att.log, self.p.timeout, &mut self.seat, self.att.record.as_ref(), self.since, self.p.room_wait, &mut self.no_room_said);
+        // A refused memory reserve or warm directory stays dropped for its next turns (mf-a0a, mf-9yp).
+        let (reserve, cold) = (child.memory_reserve, child.warm.is_empty());
+        self.p.spec.memory_reserve = reserve;
+        if cold {
+            self.p.spec.warm.clear();
+        }
+        self.p.locals.leave();
+        match res {
+            Ok(None) => {
+                let (line, id) = (Arc::clone(&self.seat.line), self.seat.id);
+                match id {
+                    Some(id) => line.park(id, Box::new(self)),
+                    None => self.over(anyhow::anyhow!("mf: its job box lost its place in line")),
+                }
+            }
+            Ok(Some(e)) => {
+                let Waiting { p, att, seat, .. } = self;
+                drop(seat);
+                p.finish(att, Ok(e));
+            }
+            Err(e) => self.over(e),
+        }
+    }
+
+    /// Its wait is over with `why`: it leaves the line and the job ends.
+    fn over(self, why: anyhow::Error) {
+        let Waiting { p, att, seat, .. } = self;
+        drop(seat);
+        p.finish(att, Err(why));
+    }
+}
+
+impl crate::ci_line::Waiter for Waiting {
+    fn turn(self: Box<Self>) {
+        std::thread::spawn(move || {
+            let _slot = job_thread_granted();
+            self.on_turn();
+        });
+    }
+
+    fn expired(&self) -> bool {
+        self.p.locals.stopped() || wait_over(&self.p.r.gateway, false, self.since, self.p.room_wait).is_some()
+    }
+
+    fn give_up(self: Box<Self>) {
+        std::thread::spawn(move || {
+            let _slot = job_thread_granted();
+            let why = wait_over(&self.p.r.gateway, self.p.locals.stopped(), self.since, self.p.room_wait).unwrap_or_else(|| anyhow::anyhow!("mf: its job box left the line"));
+            self.over(why);
+        });
     }
 }
 

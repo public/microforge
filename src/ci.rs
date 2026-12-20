@@ -2732,9 +2732,25 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
     })
 }
 
+/// What a job whose box waits for its turn with no thread (mf-8o9.3.2) does with the box's end:
+/// called on whichever thread ends it, with what `execute` kept for reading it.
+pub(crate) type ParkThen = Box<dyn FnOnce(Result<ci_spawn::BoxEnd>, SpawnKept) + Send>;
+
+/// What `execute` keeps for a parked job box's end: its working directory (removed when this is
+/// dropped) and where the box's uploads go.
+pub(crate) struct SpawnKept {
+    _tmp: tempfile::TempDir,
+    pub(crate) sent: std::path::PathBuf,
+    pub(crate) out_tar: std::path::PathBuf,
+}
+
 /// One job: a fresh checkout, the job's steps as a script outside it, run in
 /// the sandbox with the profile's paths and env.
-fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration) -> Result<Outcome> {
+///
+/// `park`: on a spawn sandbox, the job's box waits for its turn with no thread (mf-8o9.3.2): once
+/// its payload is packed, `execute` takes `park` (leaving None), parks the box in the line and
+/// returns at once; `park` then gets the box's end, and the Outcome returned means nothing.
+fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration, park: &mut Option<ParkThen>) -> Result<Outcome> {
     std::fs::create_dir_all(ctx.work)?;
     let tmp = tempfile::Builder::new().prefix(&work_prefix(me())).tempdir_in(ctx.work)?;
     // A box's /workspace is a copy of `box/`: its checkout, script and prelude, nothing else.
@@ -2846,6 +2862,12 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref(), memory_reserve, warm: &warm };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
+        if let Some(then) = park.take() {
+            let result = publish.map(|_| sent.clone());
+            let kept = SpawnKept { _tmp: tmp, sent, out_tar: out_tar.clone() };
+            ci_spawn::run_parked(r, feed, &child, &boxdir, log_path, timeout, result.as_deref(), Some(&out_tar), &ctx.forge.root.dir, Box::new(move |end| then(end, kept)));
+            return Ok(Outcome::Exited(0));
+        }
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
         // a real exit code is the job's own failure, and is reported as it is.
         let end = ci_spawn::run_retrying(r, feed, &child, &boxdir, log_path, timeout, publish.map(|_| sent.as_path()), Some(&out_tar), &ctx.forge.root.dir, |e, _| ci_spawn::job_infrastructure(e))?;
@@ -4184,9 +4206,9 @@ right: 2</failure></testcase>
         until("the first two jobs to be prepared", || checkouts() == 2);
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(checkouts(), 2, "no third checkout while the first two wait");
-        // mf-8o9.3.2: and no thread either: only the two prepared jobs have one (the others wait as a
-        // place in the line), whatever else this process runs.
-        assert!(ci_spawn::job_threads_now() <= 2, "a waiting job holds no thread: {} job threads", ci_spawn::job_threads_now());
+        // mf-8o9.3.2: and no thread either: the others wait as a place in the line, and the two prepared
+        // ones wait for their turn parked in it (a turn starts a thread only while it asks for room).
+        until("no job thread while every job waits", || ci_spawn::job_threads_now() == 0);
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         d.join().unwrap();
         // The runs give up waiting now, so none outlives the test (the sweeps of other tests count
@@ -4229,12 +4251,19 @@ right: 2</failure></testcase>
         let status = |sha: &str| f.forge.ci_note(&f.bare, sha).ok().flatten().map(|n| (n.status, n.summary));
         let checkouts = || std::fs::read_dir(f.forge.root.work_dir()).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
         until("the first two jobs to be prepared", || checkouts() == 2 && shas.iter().all(|s| status(s).is_some_and(|(st, _)| st == "queued")));
-        assert!(ci_spawn::job_threads_now() <= 2, "{} job threads", ci_spawn::job_threads_now());
+        until("the prepared jobs to wait for their turn with no thread", || ci_spawn::job_threads_now() == 0);
         // Its branch moves on: the third run is nobody's, and ends at the sweep, with no thread to notice.
         f.commit_file("agent/s3", None, "later.txt", "x");
         assert_eq!(cancel_unneeded(&f.forge), 1);
         until("the stopped run to end superseded", || status(&shas[2]).is_some_and(|(st, _)| st == "superseded"));
         assert_eq!(checkouts(), 2, "it never prepared");
+        // A prepared job parked for its turn ends too when its run is stopped: the line's walk ends it,
+        // its checkout goes, and no thread was waiting for it.
+        f.commit_file("agent/s1", Some("agent/s1"), "later.txt", "x");
+        assert_eq!(cancel_unneeded(&f.forge), 1);
+        until("the prepared run to end superseded", || status(&shas[0]).is_some_and(|(st, _)| st == "superseded"));
+        until("its checkout to go", || checkouts() == 1);
+        until("no job thread left", || ci_spawn::job_threads_now() == 0);
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         d.join().unwrap();
         crate::ci_spawn::set_test_room_wait(&gw, Duration::ZERO);

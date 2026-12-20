@@ -496,3 +496,91 @@ fn a_job_that_prepared_keeps_its_place_when_a_better_ranked_job_arrives() {
     line.release_ticket(a);
     assert!(line.wait_prepare(m, poll), "its turn comes when a box starts");
 }
+
+/// A test waiter: its turn is answered by a thread of its own (refused for room `refuse` times, then
+/// started), or it gives up once `over` is set; what happened goes to `said`.
+struct TestWaiter {
+    line: Arc<Line>,
+    id: u64,
+    refuse: usize,
+    over: Arc<std::sync::atomic::AtomicBool>,
+    said: Arc<Mutex<Vec<String>>>,
+}
+
+impl Waiter for TestWaiter {
+    fn turn(self: Box<Self>) {
+        std::thread::spawn(move || {
+            let mut w = *self;
+            w.said.lock().unwrap().push(format!("turn {}", w.id));
+            if w.refuse == 0 {
+                w.line.answer(w.id, Answer::Started);
+                w.line.leave(w.id);
+                return;
+            }
+            w.refuse -= 1;
+            let (line, id) = (Arc::clone(&w.line), w.id);
+            line.answer(id, no_room());
+            line.park(id, Box::new(w));
+        });
+    }
+
+    fn expired(&self) -> bool {
+        self.over.load(SeqCst)
+    }
+
+    fn give_up(self: Box<Self>) {
+        self.said.lock().unwrap().push(format!("gave up {}", self.id));
+        self.line.leave(self.id);
+    }
+}
+
+#[test]
+fn a_parked_job_is_offered_its_turn_with_no_thread_waiting_and_gives_up_when_its_wait_is_over() {
+    // mf-8o9.3.2: a job that waits for its turn as a parked waiter is offered it as a waiting thread
+    // would be: refused for room it parks again and is offered again; started, it leaves the line. One
+    // whose wait is over gives up at the next walk, never offered a turn.
+    let line = Line::with_draining(|| false);
+    let said: Arc<Mutex<Vec<String>>> = Default::default();
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let a = line.join(0, 1, "1g/1".into(), Instant::now(), None, None);
+    line.park(a, Box::new(TestWaiter { line: Arc::clone(&line), id: a, refuse: 2, over: Arc::new(Default::default()), said: said.clone() }));
+    let until = Instant::now() + Duration::from_secs(30);
+    while !line.snapshot().is_empty() {
+        assert!(Instant::now() < until, "the parked job never started: {:?}", said.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*said.lock().unwrap(), vec![format!("turn {a}"), format!("turn {a}"), format!("turn {a}")], "refused twice, then started");
+    said.lock().unwrap().clear();
+    // A job that is never offered a turn (it waits behind one whose turn is answered by nobody) gives
+    // up when its wait is over.
+    let blocker = line.join(0, 1, "1g/1".into(), Instant::now(), None, None);
+    let b = line.join(2, 2, "1g/1".into(), Instant::now(), None, None);
+    line.park(b, Box::new(TestWaiter { line: Arc::clone(&line), id: b, refuse: usize::MAX, over: over.clone(), said: said.clone() }));
+    assert!(line.wait_turn(blocker, Duration::from_secs(5)));
+    over.store(true, SeqCst);
+    line.kick();
+    let until = Instant::now() + Duration::from_secs(30);
+    while !said.lock().unwrap().contains(&format!("gave up {b}")) {
+        assert!(Instant::now() < until, "the job whose wait was over never gave up: {:?}", said.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    line.answer(blocker, Answer::Started);
+    line.leave(blocker);
+}
+
+#[test]
+fn a_job_parked_while_its_turn_is_open_takes_it_at_once() {
+    // mf-8o9.3.2: the turn may come while the job's last thread is ending (it answered, and parks
+    // again): parking then takes the turn at once, rather than leaving it unanswered.
+    let line = Line::with_draining(|| false);
+    let said: Arc<Mutex<Vec<String>>> = Default::default();
+    let a = line.join(0, 1, "1g/1".into(), Instant::now(), None, None);
+    assert!(line.wait_turn(a, Duration::from_secs(5)), "its turn opens while no waiter is parked");
+    line.park(a, Box::new(TestWaiter { line: Arc::clone(&line), id: a, refuse: 0, over: Arc::new(Default::default()), said: said.clone() }));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !line.snapshot().is_empty() {
+        assert!(Instant::now() < until, "the open turn was never taken: {:?}", said.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*said.lock().unwrap(), vec![format!("turn {a}")]);
+}

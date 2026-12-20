@@ -312,6 +312,12 @@ impl Run {
             drop(ticket);
             self.end_unrun(i, queued_at);
         }
+        // Its jobs whose boxes wait for a turn with no thread end at the line's next walk: now.
+        if self.stop.load(SeqCst)
+            && let Sandbox::Spawn(r) = &self.settings.sandbox
+        {
+            crate::ci_line::line_for(&r.gateway).kick();
+        }
         if done {
             self.conclude();
         }
@@ -544,6 +550,11 @@ impl Run {
         })));
         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
         let publish = pj.publish.as_ref().filter(|_| self.may_publish);
+        // A granted job's box waits for its turn with no thread: its end comes to `parked_end`.
+        let mut park: Option<ParkThen> = was_granted.then(|| {
+            let (me, log) = (Arc::clone(&self), log.clone());
+            Box::new(move |end: Result<ci_spawn::BoxEnd>, kept: SpawnKept| me.parked_end(i, attempt, jt, &log, timeout, end, kept)) as ParkThen
+        });
         let outcome = match (&adopted, &profile.runner) {
             (Some(b), _) => match &settings.sandbox {
                 Sandbox::Spawn(r) => match ci_spawn::Feed::shared(r.feed_port).and_then(|feed| ci_spawn::adopt_child(r, feed, b, &forge.root.dir)) {
@@ -562,9 +573,20 @@ impl Run {
                 {
                     return Err(anyhow::anyhow!("{}", ci_spawn::STOPPED));
                 }
-                execute(&ctx, pj, &log, &settings.sandbox, profile, timeout)
+                // Its run was stopped as the line let it prepare: it makes no checkout.
+                if was_granted && stop.load(SeqCst) {
+                    return Err(anyhow::anyhow!("{}", ci_spawn::STOPPED));
+                }
+                execute(&ctx, pj, &log, &settings.sandbox, profile, timeout, &mut park)
             }),
         };
+        // Its box waits for its turn with no thread (mf-8o9.3.2): `parked_end` takes the job from there.
+        if was_granted && park.is_none() {
+            clear_current_job();
+            ci_spawn::set_box_hook(None);
+            ci_spawn::set_run_stop(None);
+            return;
+        }
         ci_spawn::release_prepare();
         // An adopted box's working directory was the old server's tempdir; its files
         // are read now, so it can go as a finished job's does.
@@ -588,6 +610,23 @@ impl Run {
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(line_slot);
         drop(thread_slot);
+        self.job_ended(i, verdict, jt, box_started);
+    }
+
+    /// A parked job box's end (mf-8o9.3.2), on whichever thread ended it: read as `execute` reads a
+    /// box's end, judged, and the run moves on.
+    #[allow(clippy::too_many_arguments)]
+    fn parked_end(self: &Arc<Run>, i: usize, attempt: u32, jt: Instant, log: &std::path::Path, timeout: Duration, end: Result<ci_spawn::BoxEnd>, kept: SpawnKept) {
+        let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
+        let forge: &Forge = &self.forge;
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty() };
+        let publish = pj.publish.as_ref().filter(|_| self.may_publish);
+        let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, publish.map(|_| kept.sent.as_path()), Some(&kept.out_tar), end));
+        // Its checkout goes once its box's files are read.
+        drop(kept);
+        let box_started = take_box_started(&job.repo, run, &pj.id);
+        let stopped_summary = || self.stopped_summary();
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, outcome);
         self.job_ended(i, verdict, jt, box_started);
     }
 

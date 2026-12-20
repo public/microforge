@@ -180,6 +180,23 @@ struct State {
     /// What to run when a ticket that asked by callback may prepare (mf-8o9.3.2): no thread of the
     /// job waits for it.
     grants: std::collections::HashMap<u64, Box<dyn FnOnce() + Send>>,
+    /// The jobs waiting for their turn with no thread (mf-8o9.3.2, slice 3): the turn, or giving up,
+    /// is theirs to act on when it comes.
+    waiters: std::collections::HashMap<u64, Box<dyn Waiter>>,
+}
+
+/// A job waiting in the line for its turn with no thread of its own (mf-8o9.3.2): the line runs
+/// `turn` when the offering loop gives it its turn, and `give_up` when a walk finds it `expired`.
+/// Both run on the line's own threads, holding none of its locks: they only start a thread, which
+/// answers the turn (`answer`), parks the job again (`park`) or ends it.
+pub trait Waiter: Send {
+    /// Its turn has come: it must answer it, as a thread waiting in `wait_turn` would.
+    fn turn(self: Box<Self>);
+    /// Whether it gives up waiting now (its run was stopped, its wait for room ran out). Asked under
+    /// the line's lock: it must only read flags and clocks.
+    fn expired(&self) -> bool;
+    /// It gave up: it ends, leaving the line.
+    fn give_up(self: Box<Self>);
 }
 
 impl State {
@@ -262,6 +279,29 @@ impl Line {
         }
     }
 
+    /// Job `id` (joined) waits for its turn with no thread: `w.turn` runs when it comes, at once if
+    /// its turn is open already (offered while its last thread was ending), and `w.give_up` once a
+    /// walk finds it expired, or if it has left the line.
+    pub fn park(&self, id: u64, w: Box<dyn Waiter>) {
+        let mut st = self.st.lock().unwrap();
+        match st.slots.get(&id).map(|s| s.turn) {
+            Some(false) => {
+                st.waiters.insert(id, w);
+                // A walk asks it at once whether it is still worth waiting for.
+                st.kicks += 1;
+                self.cv.notify_all();
+            }
+            Some(true) => {
+                drop(st);
+                w.turn();
+            }
+            None => {
+                drop(st);
+                w.give_up();
+            }
+        }
+    }
+
     /// Answers its turn.
     pub fn answer(&self, id: u64, a: Answer) {
         let mut st = self.st.lock().unwrap();
@@ -278,7 +318,11 @@ impl Line {
         let blocked = st.order.items.iter().find(|i| i.id == id).and_then(|i| i.blocked_since);
         st.order.items.retain(|i| i.id != id);
         st.slots.remove(&id);
+        let parked = st.waiters.remove(&id);
         self.cv.notify_all();
+        drop(st);
+        // Dropped outside the lock: a waiter owns its seat, whose drop comes back here.
+        drop(parked);
         blocked
     }
 
@@ -396,6 +440,16 @@ impl Line {
                 }
                 seen = st.kicks;
             }
+            // Jobs waiting with no thread whose wait is over (their run stopped, their wait for room
+            // ran out) end now, whether or not a turn is offered (mf-8o9.3.2).
+            let expired: Vec<Box<dyn Waiter>> = {
+                let mut st = self.st.lock().unwrap();
+                let ids: Vec<u64> = st.waiters.iter().filter(|(_, w)| w.expired()).map(|(id, _)| *id).collect();
+                ids.iter().filter_map(|id| st.waiters.remove(id)).collect()
+            };
+            for w in expired {
+                w.give_up();
+            }
             // Draining (mf-8o9.4): offer nothing while it lasts; a kick or the lease ending wakes
             // this loop again, and already-running boxes keep finishing.
             if (self.draining)() {
@@ -433,6 +487,12 @@ impl Line {
         s.turn = true;
         s.answer = None;
         self.cv.notify_all();
+        // A job waiting with no thread starts one to answer (mf-8o9.3.2).
+        if let Some(w) = st.waiters.remove(&id) {
+            drop(st);
+            w.turn();
+            st = self.st.lock().unwrap();
+        }
         let until = Instant::now() + ANSWER_WITHIN;
         loop {
             match st.slots.get_mut(&id) {
