@@ -8,9 +8,9 @@ program:
   # HTTP API for a database (wk-6ynry.11), internal name bd-<db>.beads, for accept_from's boxes.
   # --project-id: each repo's .beads/metadata.json project_id, for clients that pin it.
   # --require-tls (mf-7b2.26): every Dolt client speaks TLS; boxes go through bd serve.
-  command: [./beads-start, --public, --require-tls, --db, microforge, --db, wicket, --db, ma, --db, footprint, --db, pen, --db, ducat, --scotty, beads.prol.etari.at, --b9s, alexs@prol.etari.at,
-            --serve, wicket=8090, --serve, microforge=8091, --serve, ma=8092, --serve, footprint=8093, --serve, ducat=8094, --serve, pen=8095, --front, 8443,
-            --project-id, wicket=b689692d-9757-43c3-abdb-f9d6e62cd2db, --project-id, microforge=2fbfcc19-ee1b-4f88-90de-87ed907c0e8d, --project-id, ma=2884376e-9809-4c1c-bbab-fe21590237d0, --project-id, footprint=210c784a-b474-49a5-be3b-075ceaf02c27, --project-id, ducat=9e490df3-1728-400f-b46e-cde7fd9ee25d, --project-id, pen=ddba56df-2bc0-402e-bbbb-7fd97c0e210f]
+  command: [./beads-start, --public, --require-tls, --db, microforge, --db, wicket, --db, ma, --db, footprint, --db, pen, --db, ducat, --db, oval, --scotty, beads.prol.etari.at, --b9s, alexs@prol.etari.at,
+            --serve, wicket=8090, --serve, microforge=8091, --serve, ma=8092, --serve, footprint=8093, --serve, ducat=8094, --serve, pen=8095, --serve, oval=8096, --front, 8443,
+            --project-id, wicket=b689692d-9757-43c3-abdb-f9d6e62cd2db, --project-id, microforge=2fbfcc19-ee1b-4f88-90de-87ed907c0e8d, --project-id, ma=2884376e-9809-4c1c-bbab-fe21590237d0, --project-id, footprint=210c784a-b474-49a5-be3b-075ceaf02c27, --project-id, ducat=9e490df3-1728-400f-b46e-cde7fd9ee25d, --project-id, pen=ddba56df-2bc0-402e-bbbb-7fd97c0e210f, --project-id, oval=c44995c4-2d3f-46b3-bade-1c70dfa48dee]
   source: program
   # digest: sha256:…
   secrets:
@@ -31,16 +31,16 @@ zone:
   # from the refs/dolt clone/pull/push sync that beads-start stopped doing in mf-8i1.2; they are
   # unused and can be dropped when the zone's reach is next changed and its names re-approved.
   reach:
-    - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**", "/git/ma.git/**", "/git/footprint.git/**", "/git/ducat.git/**", "/git/pen.git/**"], allow_dangerous: true }
+    - { host: home1.local, methods: [GET, HEAD, POST], paths: ["/git/microforge.git/**", "/git/wicket.git/**", "/git/ma.git/**", "/git/footprint.git/**", "/git/ducat.git/**", "/git/pen.git/**", "/git/oval.git/**"], allow_dangerous: true }
     # Only the dump endpoint, PUT only; never /git/** (mf-8i1.1 review).
     - host: home1.local
       methods: [PUT]
-      paths: ["/api/repos/microforge/beads-dump", "/api/repos/wicket/beads-dump", "/api/repos/ma/beads-dump", "/api/repos/footprint/beads-dump", "/api/repos/ducat/beads-dump", "/api/repos/pen/beads-dump"]
+      paths: ["/api/repos/microforge/beads-dump", "/api/repos/wicket/beads-dump", "/api/repos/ma/beads-dump", "/api/repos/footprint/beads-dump", "/api/repos/ducat/beads-dump", "/api/repos/pen/beads-dump", "/api/repos/oval/beads-dump"]
       allow_dangerous: true
   inject:
     - { host: home1.local, header: Authorization, format: "Basic {basic:mf}", secret: mf-beads-sync }
   # Boxes that may connect to its ports: mf itself (it comments on issues, mf-tj0.7), mf's and wicket's development zones, and mf's reviewer (Alex 2026-12-16: agents talking to Beads shouldn't ask).
-  accept_from: [mf, mf-dev, mf-dev-pi, mf-dev-sonnet, mf-review, wicket-dev, wicket-review, ducat-dev]
+  accept_from: [mf, mf-dev, mf-dev-pi, mf-dev-sonnet, mf-review, wicket-dev, wicket-review, ducat-dev, oval-coordinator]
   volumes:
     - { name: beads-data, path: /volumes/beads, persist: node, keep: true }
   # 2g: dolt and the web UI (node) side by side. Reserves its mean, not its limit (2026-12-16: a

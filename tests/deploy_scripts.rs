@@ -81,3 +81,83 @@ fn the_beads_dump_and_restore_round_trip_works() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dump and restore round trip checked: 2 issues"), "{stdout}");
 }
+
+#[test]
+fn beads_manifest_names_oval_and_serves_every_database_it_lists() {
+    // mf-8zc: oval's Beads database is served like pen's and ducat's. Every --db needs its own
+    // --serve port and --project-id for bd serve and the HTTPS front, its dump-upload path in
+    // the zone's reach, and its name in the docs (pen once lacked --serve and the front said 404).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let raw = std::fs::read_to_string(root.join("deploy/wicket/beads/beads.yaml")).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+    let cmd: Vec<String> = doc
+        .get("program")
+        .and_then(|p| p.get("command"))
+        .and_then(|c| c.as_sequence())
+        .expect("beads.yaml has program.command")
+        .iter()
+        .map(|v| {
+            if let Some(s) = v.as_str() {
+                s.to_string()
+            } else if let Some(n) = v.as_i64() {
+                n.to_string()
+            } else {
+                panic!("program.command entries are strings or numbers: {v:?}")
+            }
+        })
+        .collect();
+    let mut dbs = Vec::new();
+    let mut serves = std::collections::BTreeMap::new();
+    let mut project_ids = std::collections::BTreeMap::new();
+    let mut i = 0;
+    while i < cmd.len() {
+        match cmd[i].as_str() {
+            "--db" => {
+                dbs.push(cmd[i + 1].clone());
+                i += 2;
+            }
+            "--serve" => {
+                let (db, port) = cmd[i + 1].split_once('=').expect("--serve <db>=<port>");
+                serves.insert(db.to_string(), port.to_string());
+                i += 2;
+            }
+            "--project-id" => {
+                let (db, id) = cmd[i + 1].split_once('=').expect("--project-id <db>=<id>");
+                project_ids.insert(db.to_string(), id.to_string());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let zone = doc.get("zone").expect("beads.yaml has a zone");
+    let mut paths = Vec::new();
+    for rule in zone.get("reach").and_then(|r| r.as_sequence()).expect("zone.reach is a list") {
+        if let Some(ps) = rule.get("paths").and_then(|p| p.as_sequence()) {
+            paths.extend(ps.iter().map(|p| p.as_str().expect("paths are strings").to_string()));
+        }
+    }
+    let accept: Vec<String> = zone
+        .get("accept_from")
+        .and_then(|a| a.as_sequence())
+        .expect("zone.accept_from is a list")
+        .iter()
+        .map(|a| a.as_str().expect("accept_from entries are strings").to_string())
+        .collect();
+    let readme = std::fs::read_to_string(root.join("deploy/wicket/beads/README.md")).unwrap();
+    let restore = std::fs::read_to_string(root.join("deploy/RESTORE.md")).unwrap();
+    let names = |text: &str, name: &str| text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|w| w == name);
+    for db in &dbs {
+        assert!(serves.contains_key(db), "{db}: --db without --serve (the HTTPS front would 404)");
+        assert!(project_ids.contains_key(db), "{db}: --db without --project-id");
+        assert!(paths.iter().any(|p| p == &format!("/git/{db}.git/**")), "{db}: no /git/{db}.git/** in zone.reach");
+        assert!(paths.iter().any(|p| p == &format!("/api/repos/{db}/beads-dump")), "{db}: no dump path in zone.reach");
+        assert!(names(&readme, db), "deploy/wicket/beads/README.md does not name {db}");
+        assert!(names(&restore, db), "deploy/RESTORE.md does not name {db}");
+        let port = serves.get(db).unwrap();
+        assert!(restore.contains(&format!("--serve {db}={port}")), "deploy/RESTORE.md's restore example lacks --serve {db}={port}");
+    }
+    assert!(dbs.iter().any(|d| d == "oval"), "oval is one of the Beads databases");
+    assert_eq!(serves.get("oval").map(String::as_str), Some("8096"), "oval's bd serve port");
+    assert_eq!(project_ids.get("oval").map(String::as_str), Some("c44995c4-2d3f-46b3-bade-1c70dfa48dee"), "oval's project id");
+    assert!(accept.iter().any(|a| a == "oval-coordinator"), "the Beads zone accepts oval-coordinator's boxes");
+}

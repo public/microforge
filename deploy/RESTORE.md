@@ -15,7 +15,7 @@ this store, and it ends with a forge that serves every repository it held.
 | `restore.sh` | Rebuilds a data root from a backup tarball (below). |
 | `restore-beads.sh` | Loads the Beads database dumps in a restored root (`beads/<repo>.sql.gz`) into a fresh Dolt server and starts `bd serve` for each database. See "Beads databases" below. |
 | `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. |
-| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen) and - in a manual/host backup - the CI logs. mf serve's own backups are `.tar.zst` (zstd written by mf itself) and keep CI logs out of the tarball; they are separate objects below. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
+| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen, oval) and - in a manual/host backup - the CI logs. mf serve's own backups are `.tar.zst` (zstd written by mf itself) and keep CI logs out of the tarball; they are separate objects below. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
 | `mf-backup-<UTC time>.tar.zst.manifest` (or `.tar.gz.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file and current CI log object in the store, and of `RESTORE.md`, `restore.sh`, `restore-beads.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
 | `logs/<repo>/<log file>.zst` | Each finished CI log, zstd-compressed by mf and uploaded once (again only if it changed). A log mf deleted locally leaves the store after a seven-day grace, when other logs remain, within a 10% per-backup cap, and once no kept backup manifest still lists it (so older kept backups stay restorable). The newest manifest lists every current log object's size and sha256. |
@@ -153,7 +153,7 @@ the newest Beads database dumps to `<new-root>/beads/`.
 
 ## 3a. Beads databases
 
-Each night the Beads box dumps every Beads database (microforge, wicket, ma, footprint, ducat, pen)
+Each night the Beads box dumps every Beads database (microforge, wicket, ma, footprint, ducat, pen, oval)
 with `dolt dump`, compresses it with gzip, and PUTs it to mf at `/api/repos/<repo>/beads-dump`;
 mf stores it as `beads/<repo>.sql.gz` in the data root, so every backup tarball carries it to this
 store with the same signed manifest and 14-backup retention as the rest of mf's state.
@@ -170,6 +170,7 @@ BD=$HOME/restore/bd
 sh restore-beads.sh --dolt "$DOLT" --bd "$BD" --dolt-port 3306 \
   --serve wicket=8090 --serve microforge=8091 --serve ma=8092 \
   --serve footprint=8093 --serve ducat=8094 --serve pen=8095 \
+  --serve oval=8096 \
   ~/restore/root ~/restore/beads-root
 ```
 

@@ -19,8 +19,8 @@ Once:
 4. Approve its public name once: `wicket names list`, then `wicket names approve <n-…>`.
 
 It serves one database per `--db <repo>` in beads.yaml's command (microforge, wicket, ma,
-footprint, ducat and pen), each named after its repo. Each database must already be on the kept
-volume (`/volumes/beads/<repo>`): restored from a backup dump with `deploy/restore-beads.sh` or
+footprint, ducat, pen and oval), each named after its repo. Each database must already be on the
+kept volume (`/volumes/beads/<repo>`): restored from a backup dump with `deploy/restore-beads.sh` or
 moved from a clone's Dolt directory. Since mf-8i1.2 `beads-start` no longer clones, pulls or
 pushes mf's git refs (there is no `refs/dolt` sync); the nightly logical dumps below are its
 backup. The `mf-beads-sync` token now only authenticates those dump uploads; it must reach every
