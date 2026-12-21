@@ -1842,7 +1842,7 @@ impl Forge {
             // whose head's CI has already concluded is applied, before this answer reads the
             // requests (mf-6ub).
             let heads: std::collections::HashMap<String, String> = all_branches.iter().cloned().collect();
-            if let Err(e) = crate::merge_queue::sweep_when_green(self, &name, &heads) {
+            if let Err(e) = crate::merge_queue::sweep_when_green(self, &name, &heads, false) {
                 eprintln!("mf queue: {name}: a --when-green request: {e:#}");
             }
             if let Err(e) = crate::merge_queue::sweep_merge_ready(self, &name, &repo, main.as_deref(), &conf, &base.branches, &base.ci_notes, &base.review_notes) {

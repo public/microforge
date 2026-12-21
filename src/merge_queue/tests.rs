@@ -1386,7 +1386,16 @@
                 rusqlite::params![format!("refs/heads/{branch}"), sha],
             ).unwrap();
         }
-        let _ = f.forge.queue(Some("r")).unwrap();
+        // A read leaves a passed request while FILE is held (mf-6mp0), and FILE is process-wide:
+        // under `cargo test` another test may hold it, so read again until one finds it free.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let _ = f.forge.queue(Some("r")).unwrap();
+            if when_green_requests(&f.forge).unwrap().is_empty() || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the queue read applied both requests");
         let e = f.entry("agent/wg");
         assert_eq!((e.git_ref.as_str(), e.state.as_str()), ("refs/heads/agent/wg", "queued"), "the passed head was queued: {e:?}");
@@ -1612,7 +1621,11 @@
                 let ok = f.forge.queue_for(Some("r"), "alex").is_ok() && f.forge.queue(Some("r")).is_ok();
                 done_tx.send(ok).unwrap();
             });
-            let waited = done_rx.recv_timeout(Duration::from_secs(5));
+            // FILE stays held until this wait ends, so a read that waited for it could never send
+            // before the deadline: the deadline only bounds how long the failure takes. 5 s was a
+            // timing check that load broke (mf-6mp0: 8.3 s in CI run 5872, and run 6015), though
+            // these reads never take FILE.
+            let waited = done_rx.recv_timeout(Duration::from_secs(60));
             release_tx.send(()).unwrap();
             match waited {
                 Ok(true) => {}
@@ -1621,6 +1634,47 @@
             }
         });
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_queue_read_leaves_a_due_when_green_request_to_the_worker_while_step_holds_the_lock() {
+        // mf-6mp0: a queue read that applied a --when-green request whose CI had passed queued its
+        // head under FILE, so the read waited for step's whole pass. It now leaves the request
+        // while FILE is held, and the worker's tick after the step queues it, with no later read
+        // and no CI event.
+        let f = fx();
+        let passed = f.commit("agent/wg", Some("main"), "wg");
+        f.note_on(&passed, "refs/heads/agent/wg", "pass", 31, "2026-12-13T21:00:00Z");
+        db(&f.forge)
+            .unwrap()
+            .execute(
+                "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES ('r', 'refs/heads/agent/wg', ?1, 'alex', NULL, '2026-12-13T21:01:00Z')",
+                rusqlite::params![passed],
+            )
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _g = FILE.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| done_tx.send(f.forge.queue(Some("r")).is_ok()).unwrap());
+            // As above: FILE is held until this wait ends, so a read that waited never sends.
+            let waited = done_rx.recv_timeout(Duration::from_secs(60));
+            release_tx.send(()).unwrap();
+            assert_eq!(waited, Ok(true), "a queue read with a due --when-green request waited for the step lock");
+        });
+        holder.join().unwrap();
+        assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1, "the read left the request in place");
+        assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != "refs/heads/agent/wg"), "nothing queued while FILE was held");
+        sweep_when_green_all(&f.forge).unwrap();
+        assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the worker's tick applied it");
+        let e = f.entry("agent/wg");
+        assert_eq!(e.state, "queued", "the passed head was queued by the tick: {e:?}");
     }
 
     #[test]

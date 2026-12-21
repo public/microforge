@@ -263,7 +263,14 @@ pub fn add_when_green(forge: &Forge, p: &Principal, repo: &str, refs: &[String])
 }
 
 fn add_inner(forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
-    let _g = FILE.lock().unwrap();
+    let g = FILE.lock().unwrap();
+    add_locked(&g, forge, repo, branches, force, by, on_behalf_of, when_green)
+}
+
+/// `add_inner` for a caller that already holds FILE (`_held`): the queue read's sweep, which only
+/// takes it when it is free (mf-6mp0).
+#[allow(clippy::too_many_arguments)]
+fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let refs = crate::refs::BareRefs::new(&r);
     let ci = crate::ci_results::CiNotes::new(forge, &r);
@@ -380,6 +387,11 @@ fn take_when_green(forge: &Forge, repo: &str, git_ref: &str, sha: &str) -> Resul
 /// A run on a branch concluded (mf-6ub): queue a branch whose `--when-green` request named this
 /// head when it passed, or lapse the request and tell its requester when it failed.
 pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status: &str) -> Result<Option<Entry>> {
+    when_green_ci_with(forge, repo, git_ref, sha, status, None)
+}
+
+/// `when_green_ci`, queueing a passed head under `held` (FILE, already taken) when given.
+fn when_green_ci_with(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status: &str, held: Option<&std::sync::MutexGuard<'_, ()>>) -> Result<Option<Entry>> {
     if !matches!(status, "pass" | "fail" | "error") {
         return Ok(None);
     }
@@ -398,7 +410,11 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
                 crate::wake::when_green_lapsed(&forge.root, &w, "its head moved before its CI passed; ask again on the new head");
                 return Ok(None);
             }
-            match add_inner(forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false) {
+            let added = match held {
+                Some(g) => add_locked(g, forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false),
+                None => add_inner(forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false),
+            };
+            match added {
                 Ok((mut added, _)) => {
                     crate::base::mark_queue_dirty(&forge.root.dir, repo);
                     Ok(added.pop())
@@ -420,7 +436,12 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
 /// concluded CI note (the race with a run concluding, or a verdict a restart lost), and lapse one
 /// whose head moved or whose branch is gone, telling its requester. `heads` is the repo's branch
 /// ref to head, as the queue read it.
-pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::HashMap<String, String>) -> Result<()> {
+///
+/// A queue read never waits for FILE, which `step` holds for its whole pass (mf-wbi.4, mf-6mp0):
+/// queueing a passed head takes it, so the read (`wait` false) applies such a request only when
+/// FILE is free and otherwise leaves it in place. The merge-queue worker's tick
+/// (`sweep_when_green_all`, after each step) applies it then, with no read or CI event needed.
+pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::HashMap<String, String>, wait: bool) -> Result<()> {
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let ci = crate::ci_results::CiNotes::new(forge, &r);
     for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo) {
@@ -443,10 +464,42 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
         if let Ok(Some(n)) = ci.result(&w.sha)
             && n.sha == w.sha
             && matches!(n.status.as_str(), "pass" | "fail" | "error")
-            && let Err(e) = when_green_ci(forge, repo, &w.git_ref, &w.sha, &n.status)
         {
-                    eprintln!("mf queue: {repo}: applying a --when-green request: {e:#}");
+            let applied = if wait {
+                when_green_ci(forge, repo, &w.git_ref, &w.sha, &n.status)
+            } else {
+                match FILE.try_lock() {
+                    Ok(g) => when_green_ci_with(forge, repo, &w.git_ref, &w.sha, &n.status, Some(&g)),
+                    // step holds it: the worker's tick applies this request after that step.
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                    Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
                 }
+            };
+            if let Err(e) = applied {
+                eprintln!("mf queue: {repo}: applying a --when-green request: {e:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The merge-queue worker's sweep of every repo's `--when-green` requests (mf-6mp0), after each
+/// step: a request a queue read skipped while step held FILE is applied here, and a lapsed one
+/// told, even if no read and no CI event comes.
+pub fn sweep_when_green_all(forge: &Forge) -> Result<()> {
+    let mut repos: Vec<String> = when_green_requests(forge)?.into_iter().map(|w| w.repo).collect();
+    repos.sort();
+    repos.dedup();
+    for repo in repos {
+        let r = forge.repo(&repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let refs = crate::refs::BareRefs::new(&r);
+        let mut heads = std::collections::HashMap::new();
+        for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo) {
+            if let Some(head) = refs.resolve(&w.git_ref)? {
+                heads.insert(w.git_ref, head);
+            }
+        }
+        sweep_when_green(forge, &repo, &heads, true)?;
     }
     Ok(())
 }
@@ -1991,6 +2044,9 @@ pub fn spawn(forge: std::sync::Arc<Forge>) {
         crate::serve_lock::as_leader(|| {
             if let Err(e) = step(&forge) {
                 eprintln!("mf merge queue: {e:#}");
+            }
+            if let Err(e) = sweep_when_green_all(&forge) {
+                eprintln!("mf merge queue: a --when-green request: {e:#}");
             }
         });
         std::thread::sleep(Duration::from_secs(3));
