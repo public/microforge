@@ -1735,6 +1735,28 @@
     }
 
     #[test]
+    fn a_repo_whose_when_green_sweep_fails_does_not_hold_up_the_next() {
+        // mf-id0z: sweep_when_green_all returned at the first repo that errored, so a repo sorted
+        // after it waited while the error lasted. Repo "a" (sorted first) has no repository.
+        let f = fx();
+        let passed = f.commit("agent/wg", Some("main"), "wg");
+        f.note_on(&passed, "refs/heads/agent/wg", "pass", 31, "2026-12-13T21:00:00Z");
+        let c = db(&f.forge).unwrap();
+        for repo in ["a", "r"] {
+            c.execute(
+                "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES (?1, 'refs/heads/agent/wg', ?2, 'alex', NULL, '2026-12-13T21:01:00Z')",
+                rusqlite::params![repo, passed],
+            )
+            .unwrap();
+        }
+        let swept = sweep_when_green_all(&f.forge);
+        assert_eq!(f.entry("agent/wg").state, "queued", "repo r's due request was applied in the same pass");
+        let err = swept.expect_err("repo a's error is said");
+        assert!(format!("{err:#}").starts_with("a: "), "it names the repo: {err:#}");
+        assert!(when_green_requests(&f.forge).unwrap().iter().all(|w| w.repo == "a"), "only repo a's request is left");
+    }
+
+    #[test]
     fn an_issue_filtered_queue_read_leaves_other_issues_when_green_requests_alone() {
         // mf-vknc: `mf resolve`'s read (queue_issue) gave the --when-green sweep only the issue's
         // branches as heads, so every other issue's request lapsed as "its branch is gone".

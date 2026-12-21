@@ -490,18 +490,31 @@ pub fn sweep_when_green_all(forge: &Forge) -> Result<()> {
     let mut repos: Vec<String> = when_green_requests(forge)?.into_iter().map(|w| w.repo).collect();
     repos.sort();
     repos.dedup();
+    // One repo's error doesn't hold up the repos after it (mf-id0z: it returned at the first, so
+    // a repo sorted after one that kept failing waited as long as the failure lasted). Each is
+    // said, and the pass goes on.
+    let mut failed = vec![];
     for repo in repos {
-        let r = forge.repo(&repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let refs = crate::refs::BareRefs::new(&r);
-        let mut heads = std::collections::HashMap::new();
-        for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo) {
-            if let Some(head) = refs.resolve(&w.git_ref)? {
-                heads.insert(w.git_ref, head);
+        let swept = (|| -> Result<()> {
+            let r = forge.repo(&repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let refs = crate::refs::BareRefs::new(&r);
+            let mut heads = std::collections::HashMap::new();
+            for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo) {
+                if let Some(head) = refs.resolve(&w.git_ref)? {
+                    heads.insert(w.git_ref, head);
+                }
             }
+            sweep_when_green(forge, &repo, &heads, true)
+        })();
+        if let Err(e) = swept {
+            failed.push(format!("{repo}: {e:#}"));
         }
-        sweep_when_green(forge, &repo, &heads, true)?;
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        bail!("{}", failed.join("; "))
+    }
 }
 
 fn rfc3339_time(s: &str) -> Option<i64> {
