@@ -4,6 +4,37 @@
 use std::path::Path;
 use std::process::Command;
 
+/// Processes still alive that reference a `test-restore.sh` temp directory, in their command line
+/// or environment. bd serve's `bd db-proxy-child` daemonizes into its own session, so matching the
+/// test's path catches leaks that a parent-pid check would miss.
+fn leftover_beads_restore_processes() -> Vec<String> {
+    let mut left = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return left };
+    let me = std::process::id().to_string();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+        let exe = cmd.split_whitespace().next().unwrap_or("");
+        let is_bd_or_dolt = exe == "bd" || exe == "dolt" || exe.ends_with("/bd") || exe.ends_with("/dolt");
+        if !is_bd_or_dolt {
+            continue;
+        }
+        let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        let env = String::from_utf8_lossy(&env);
+        if cmd.contains("beads-restore-test.") || env.contains("beads-restore-test.") {
+            left.push(format!("pid {pid}: {}", cmd.trim()));
+        }
+    }
+    left
+}
+
 #[test]
 fn the_ci_image_advisory_database_pin_check_passes() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -80,6 +111,12 @@ fn the_beads_dump_and_restore_round_trip_works() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dump and restore round trip checked: 2 issues"), "{stdout}");
+    let leftover = leftover_beads_restore_processes();
+    assert!(
+        leftover.is_empty(),
+        "test-restore.sh left bd/dolt processes behind:\n{}",
+        leftover.join("\n"),
+    );
 }
 
 #[test]

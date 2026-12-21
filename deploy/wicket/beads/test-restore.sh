@@ -20,12 +20,62 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/beads-restore-test.XXXXXX")
 HOME="$tmp/home"
 export HOME
 mkdir -p "$HOME"
+# Mark everything these tests start (live dolt, restore-beads.sh, bd serve and its daemonized
+# bd db-proxy-child) so teardown stops every one by pid and waits before removing the directory.
+BEADS_RESTORE_TEST_TMP=$tmp
+export BEADS_RESTORE_TEST_TMP
 pids=
-cleanup() {
-  trap - EXIT HUP INT TERM
-  for p in $pids; do kill "$p" 2>/dev/null || true; done
+marked=
+collect_marked() {
+  marked=
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" != "$$" ] || continue
+    [ -r "$d/environ" ] || continue
+    if tr '\000' '\n' < "$d/environ" 2>/dev/null | grep -qxF "BEADS_RESTORE_TEST_TMP=$tmp"; then
+      marked="$marked $pid"
+    fi
+  done
+  return 0
+}
+stop_children() {
+  collect_marked
+  for p in $pids $marked; do kill "$p" 2>/dev/null || true; done
+  i=0
+  while [ -n "$marked" ] && [ "$i" -lt 30 ]; do
+    sleep 0.1
+    collect_marked
+    i=$((i + 1))
+  done
+  if [ -n "$marked" ] || [ -n "$pids" ]; then
+    for p in $pids $marked; do kill -9 "$p" 2>/dev/null || true; done
+  fi
   wait 2>/dev/null || true
-  rm -rf "$tmp"
+  i=0
+  while [ -n "$marked" ] && [ "$i" -lt 30 ]; do
+    collect_marked
+    [ -n "$marked" ] || break
+    sleep 0.1
+    collect_marked
+    i=$((i + 1))
+  done
+  collect_marked
+  return 0
+}
+cleanup() {
+  code=$?
+  trap - EXIT HUP INT TERM
+  rm -f "$tmp/restored/ready" 2>/dev/null || true
+  stop_children
+  if [ -n "$marked" ]; then
+    echo "test-restore: left bd/dolt processes behind:$marked" >&2
+    if [ "$code" = 0 ]; then code=1; fi
+  fi
+  if ! rm -rf "$tmp"; then
+    echo "test-restore: could not remove $tmp" >&2
+    if [ "$code" = 0 ]; then code=1; fi
+  fi
+  exit "$code"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP

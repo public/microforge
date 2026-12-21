@@ -66,12 +66,58 @@ for gz in "$src"/*.sql.gz; do [ -f "$gz" ] && found=1; done
 [ -n "$found" ] || { echo "restore-beads: no *.sql.gz dumps in $src" >&2; exit 1; }
 
 mkdir -p "$root/dolt-data" "$root/bd" "$root/logs"
+# Mark every process we start so teardown can find descendants that daemonize into their own
+# session (bd serve's `bd db-proxy-child --root <root>/...` does) and stop them by pid too.
+BEADS_RESTORE_MARK=$root
+export BEADS_RESTORE_MARK
 children=
+marked=
+collect_marked() {
+  marked=
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" != "$$" ] || continue
+    [ -r "$d/environ" ] || continue
+    if tr '\000' '\n' < "$d/environ" 2>/dev/null | grep -qxF "BEADS_RESTORE_MARK=$root"; then
+      marked="$marked $pid"
+    fi
+  done
+  return 0
+}
+stop_children() {
+  collect_marked
+  for p in $children $marked; do kill "$p" 2>/dev/null || true; done
+  i=0
+  while [ -n "$marked" ] && [ "$i" -lt 30 ]; do
+    sleep 0.1
+    collect_marked
+    i=$((i + 1))
+  done
+  if [ -n "$marked" ] || [ -n "$children" ]; then
+    for p in $children $marked; do kill -9 "$p" 2>/dev/null || true; done
+  fi
+  wait 2>/dev/null || true
+  i=0
+  while [ -n "$marked" ] && [ "$i" -lt 30 ]; do
+    collect_marked
+    [ -n "$marked" ] || break
+    sleep 0.1
+    collect_marked
+    i=$((i + 1))
+  done
+  collect_marked
+  return 0
+}
 cleanup() {
+  code=$?
   trap - EXIT HUP INT TERM
   rm -f "$root/ready"
-  for p in $children; do kill "$p" 2>/dev/null || true; done
-  wait 2>/dev/null || true
+  stop_children
+  if [ -n "$marked" ]; then
+    echo "restore-beads: left processes behind:$marked" >&2
+    if [ "$code" = 0 ]; then code=1; fi
+  fi
+  exit "$code"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
