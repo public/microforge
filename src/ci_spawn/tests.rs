@@ -1960,3 +1960,35 @@ fn an_adopted_boxs_deadline_counts_from_its_recorded_start() {
     assert_eq!(adopted_deadline(0, limit, 5_000, now), now + limit, "no start recorded: the old rule, from now");
     assert_eq!(adopted_deadline(6_000, limit, 5_000, now), now + limit, "a start in the future (the clock moved back): from now");
 }
+
+#[test]
+fn no_more_than_checkouts_max_check_out_at_once() {
+    // mf-my1p: twelve jobs asking at once get CHECKOUTS_MAX places, the rest wait. The places are a
+    // `Slots`, so a freed one goes in the line's order (a_freed_local_job_slot_goes_to_the_first_waiting_job_in_the_lines_order).
+    let now = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let threads: Vec<_> = (0..12)
+        .map(|i| {
+            let (now, most, order) = (Arc::clone(&now), Arc::clone(&most), Arc::clone(&order));
+            let t = std::thread::spawn(move || {
+                set_job_class(CLASS_BRANCH);
+                set_job_age(i);
+                let _p = checkout_place();
+                order.lock().unwrap().push(i);
+                let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(n, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                now.fetch_sub(1, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            t
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let most = most.load(Ordering::SeqCst);
+    assert!(most <= CHECKOUTS_MAX, "{most} at once, bound {CHECKOUTS_MAX}");
+    assert_eq!(order.lock().unwrap().len(), 12, "every job got a place in the end");
+}

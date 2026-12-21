@@ -93,6 +93,46 @@ pub(crate) fn take_slot() -> Option<impl Drop> {
     Some(SLOTS.get()?.take(JOB_CLASS.get(), JOB_AGE.get()))
 }
 
+/// The most job checkouts (clone and checkout) mf runs at once, across every sandbox and run
+/// (mf-my1p). Each reads the repo's whole pack: in a gVisor box that costs about its size in the
+/// box's memory while it runs (+557 MiB for one clone of microforge's 385 MB pack, +1156 MiB for
+/// three at once), so the 16 a restart let prepare together passed mf's 2 GiB within two minutes of
+/// each start (2026-12-20/21: OOM-killed 70 times). A payload pack (tar) streams, +2 MiB even for
+/// a 1.3 GB tree, and takes no place.
+pub(crate) const CHECKOUTS_MAX: usize = 2;
+
+static CHECKOUTS: OnceLock<Slots> = OnceLock::new();
+/// Waits for one of CHECKOUTS_MAX places to check out a job, held until dropped. Given in the
+/// line's order (this thread's job's class and age, as `take_slot`), so a branch's jobs never take
+/// the places ahead of main's or a merge-queue candidate's.
+pub(crate) fn checkout_place() -> impl Drop {
+    CHECKOUTS.get_or_init(|| Slots::new(CHECKOUTS_MAX)).take(JOB_CLASS.get(), JOB_AGE.get())
+}
+
+/// (tests only) Per repo, the checkouts `execute` has under way now and the most at once, counted
+/// by execute itself around its clone, independently of the places (mf-my1p review).
+#[cfg(test)]
+static CHECKOUTS_SEEN: Mutex<Option<HashMap<std::path::PathBuf, (usize, usize)>>> = Mutex::new(None);
+
+/// (tests) A checkout of `repo` begins (`true`) or ends.
+#[cfg(test)]
+pub(crate) fn checkout_seen(repo: &std::path::Path, begins: bool) {
+    let mut g = CHECKOUTS_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let e = g.get_or_insert_with(HashMap::new).entry(repo.to_path_buf()).or_default();
+    if begins {
+        e.0 += 1;
+        e.1 = e.1.max(e.0);
+    } else {
+        e.0 -= 1;
+    }
+}
+
+/// (tests) The most checkouts of `repo` at once.
+#[cfg(test)]
+pub(crate) fn checkouts_peak(repo: &std::path::Path) -> usize {
+    CHECKOUTS_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|m| m.get(repo)).map_or(0, |e| e.1)
+}
+
 pub(crate) use crate::ci_line::CLASS_BRANCH;
 
 thread_local! {

@@ -2783,6 +2783,22 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         }
         Ok(())
     };
+    // One of a few at once, in the line's order (mf-my1p): each clone reads the repo's whole pack
+    // into the box's memory.
+    let place = ci_spawn::checkout_place();
+    #[cfg(test)]
+    let _seen = {
+        // Counted apart from the places, and held a moment so jobs that start together overlap.
+        struct Seen<'a>(&'a Path);
+        impl Drop for Seen<'_> {
+            fn drop(&mut self) {
+                ci_spawn::checkout_seen(self.0, false);
+            }
+        }
+        ci_spawn::checkout_seen(ctx.repo, true);
+        std::thread::sleep(Duration::from_millis(50));
+        Seen(ctx.repo)
+    };
     run_git(&["clone", "--quiet", "--no-local", "--no-checkout", &ctx.repo.to_string_lossy(), &work.to_string_lossy()], None)?;
     // A merge queue candidate (mf-grr.6) is on no branch, only under refs/mf/queue: fetch it by id.
     let have = Command::new("git").arg("-C").arg(&work).args(["cat-file", "-e", &format!("{}^{{commit}}", ctx.sha)]).status().is_ok_and(|s| s.success());
@@ -2798,6 +2814,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     if let Some(m) = ctx.main {
         run_git(&["branch", "--force", "main", m], Some(&work))?;
     }
+    #[cfg(test)]
+    drop(_seen);
+    drop(place);
     let script = boxdir.join("job.sh");
 
     let mut env = profile.env.clone();
@@ -5965,6 +5984,34 @@ right: 2</failure></testcase>
         let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
         run_commit(&f.forge, &job, None).unwrap();
         f.forge.ci_note(&f.bare, &sha).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_runs_many_jobs_check_out_a_few_at_a_time() {
+        // mf-my1p: each checkout reads the repo's whole pack into the box's memory (+557 MiB for one
+        // clone of microforge, +1156 MiB for three at once, in a gVisor box), so however many jobs
+        // start together, at most CHECKOUTS_MAX check out at once. Six jobs with no slot
+        // bound (tests set none) all start together, and all pass.
+        let f = crate::testfx::fx();
+        std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 8\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
+        let workflow: String = std::iter::once("jobs:\n".to_string()).chain((0..6).map(|i| format!("  j{i}:\n    steps:\n      - run: test -f .mf/workflows/ci.yml\n"))).collect();
+        let sha = f.commit_file("agent/mf-my1p", Some("main"), ".mf/workflows/ci.yml", &workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-my1p".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        // Every place held here: no job may begin its clone until one is given back. (The test's
+        // prepare window is CHECKOUTS_MAX too, so contention alone wouldn't show a missing place.)
+        let held: Vec<_> = (0..ci_spawn::CHECKOUTS_MAX).map(|_| ci_spawn::checkout_place()).collect();
+        let forge = f.forge.clone();
+        let run = std::thread::spawn(move || run_commit(&forge, &job, None));
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(ci_spawn::checkouts_peak(&f.bare), 0, "a job checked out with no place free");
+        drop(held);
+        run.join().unwrap().unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "pass", "{note:?}");
+        assert_eq!(note.jobs.len(), 6, "{note:?}");
+        // Counted by execute around its clone, apart from the places.
+        let peak = ci_spawn::checkouts_peak(&f.bare);
+        assert!((1..=ci_spawn::CHECKOUTS_MAX).contains(&peak), "checkouts at once: {peak}, bound {}", ci_spawn::CHECKOUTS_MAX);
     }
 
     #[test]
