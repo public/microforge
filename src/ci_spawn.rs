@@ -496,12 +496,30 @@ sampler=$!
 # failure). While the job runs the box asks every 10 s; 410 means stop: the job's own process group
 # ends (never anything else of the box's), and mf records the job as stopped, not failed. The
 # watchdog ends with the job: one left behind once killed every process of a CI box whose port
-# another server took (2026-12-13).
+# another server took (2026-12-13). A link cut under it (mf restarted, wicket updated) is made
+# again: on the old one it never heard a restarted mf's 410, and the job ran to its end beside
+# its rerun (mf-k6rk, 2026-12-21: run 8021's box after mf's 09:37 restart).
+# Bounded, from the last 200: a feed that answers 404 for this box (mf has no record of it: a
+# restart queued its run again) for gone_max seconds, or nothing mf-like for lost_max, ends the job
+# as a 410 does; a blip shorter than that only links again. ($dir/.mf-watch may set them: tests.)
 jobpid="$dir/.mf-job.pid"
-( while sleep 10 && [ -s "$jobpid" ]; do
-    [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --noproxy '*' "$u/alive" 2>/dev/null)" = 410 ] || continue
+gone_max=300 lost_max=1800
+[ -r "$dir/.mf-watch" ] && . "$dir/.mf-watch"
+( gone=0 lost=0
+  while sleep 10 && [ -s "$jobpid" ]; do
+    a=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --noproxy '*' "$u/alive" 2>/dev/null)
+    case "$a" in
+      200) gone=0 lost=0; continue ;;
+      410) why="its run had already failed" ;;
+      404) gone=$((gone + 10)) lost=$((lost + 10)); relink
+           [ "$gone" -ge "$gone_max" ] || continue
+           why="mf has had no record of it for ${gone}s (a restarted mf queued its run again)" ;;
+      *) gone=0 lost=$((lost + 10)); relink
+         [ "$lost" -ge "$lost_max" ] || continue
+         why="no answer from mf for ${lost}s" ;;
+    esac
     j=$(cat "$jobpid" 2>/dev/null) && [ -n "$j" ] || exit 0
-    say "mf stopped this job: its run had already failed"
+    say "mf stopped this job: $why"
     kill -TERM -- "-$j" 2>/dev/null; sleep 5; kill -KILL -- "-$j" 2>/dev/null; exit 0
   done ) &
 watchdog=$!

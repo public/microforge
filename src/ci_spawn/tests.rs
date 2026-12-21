@@ -411,6 +411,122 @@
         assert!(connects.load(Ordering::SeqCst) >= 2, "it linked again");
     }
 
+    /// A box running `script` whose first link is cut once the job touches `cut-now`; later
+    /// connects answer `later(n)` (the n-th connect, from 1). `watch` goes in $dir/.mf-watch.
+    /// Returns whether the job ran to its end (it touches ran-to-its-end), how long the box took,
+    /// and how many connects it made.
+    fn watched_box(script: &str, watch: &str, stop_on_cut: bool, later: impl Fn(usize, u16) -> String + Send + 'static) -> (bool, Duration, usize) {
+        let feed = Feed::start(0).unwrap();
+        let (link, cut) = cuttable_link(feed.port);
+        let boxdir = job_dir(script);
+        std::fs::write(boxdir.path().join(".mf-watch"), watch).unwrap();
+        let childdir = tempfile::tempdir().unwrap();
+        let logdir = tempfile::tempdir().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+        let (feed_port, dir, connects) = (feed.port, childdir.path().to_path_buf(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let n = connects.clone();
+        let done = Arc::new(Mutex::new(None::<Instant>));
+        let d = done.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let text = match v["params"]["name"].as_str().unwrap() {
+                    "spawn" => {
+                        let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+                        let mut args = cmd[3..].to_vec();
+                        args[4] = dir.display().to_string();
+                        let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let d = d.clone();
+                        std::thread::spawn(move || {
+                            child.wait().ok();
+                            *d.lock().unwrap() = Some(Instant::now());
+                        });
+                        "started run_01watched".to_string()
+                    }
+                    "connect" => match n.fetch_add(1, Ordering::SeqCst) {
+                        0 => format!("linked: parent at 127.0.0.1:{link}"),
+                        k => later(k, feed_port),
+                    },
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "await_message" => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        "no message".to_string()
+                    }
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
+        let stop = Arc::new(AtomicBool::new(false));
+        set_run_stop(Some(stop.clone()));
+        let t0 = Instant::now();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while !childdir.path().join("cut-now").exists() && t0.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                cut.store(true, Ordering::SeqCst);
+                if stop_on_cut {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            });
+            // Its result is not the point (a box mf lost posts nowhere): the box's own end is.
+            let _ = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(70), None, None);
+        });
+        set_run_stop(None);
+        while done.lock().unwrap().is_none() && t0.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let took = done.lock().unwrap().map(|t| t.duration_since(t0)).unwrap_or(Duration::MAX);
+        // (The box removes its own copy of the job's log as it ends: the job leaves a mark.)
+        let ran = childdir.path().join("ran-to-its-end").exists();
+        (ran, took, connects.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_stopped_jobs_box_whose_link_was_cut_links_again_and_stops() {
+        // mf-k6rk (2026-12-21): after mf's restart the box of run 8021 kept asking `alive` on its
+        // old link, never heard the restarted mf's 410, and its job ran to its end beside the
+        // run's rerun. The watchdog links again, hears the 410 and stops the job.
+        let (ran, took, connects) = watched_box("touch \"$MF_BOX/cut-now\"; sleep 45; touch \"$MF_BOX/ran-to-its-end\"; exit 3", "", true, |_, feed| format!("linked: parent at 127.0.0.1:{feed}"));
+        assert!(!ran && took < Duration::from_secs(44), "stopped well before its 45 s: {took:?}");
+        assert!(connects >= 2, "it linked again");
+    }
+
+    #[test]
+    fn a_box_mf_has_no_record_of_stops_its_job_after_a_while() {
+        // mf-k6rk review: a box whose feed answers 404 (mf has no slot for it: a restart queued its
+        // run again) ran on beside its rerun. Past gone_max it stops itself.
+        let gone = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gone_port = gone.server_addr().to_ip().unwrap().port();
+        std::thread::spawn(move || {
+            for req in gone.incoming_requests() {
+                req.respond(tiny_http::Response::from_string("no such job").with_status_code(404)).ok();
+            }
+        });
+        // (The box itself lives on a while after, trying to post its status somewhere: its job is
+        // what must not run on.)
+        let (ran, _, _) = watched_box("touch \"$MF_BOX/cut-now\"; sleep 50; touch \"$MF_BOX/ran-to-its-end\"; exit 3", "gone_max=20 lost_max=600", false, move |_, _| format!("linked: parent at 127.0.0.1:{gone_port}"));
+        assert!(!ran, "a box mf has no record of stops its job");
+    }
+
+    #[test]
+    fn a_blip_shorter_than_its_bound_stops_no_job() {
+        // A blip (no address for a while) shorter than lost_max, then mf again: the job runs on.
+        let t0 = Instant::now();
+        let (ran, _, _) = watched_box("touch \"$MF_BOX/cut-now\"; sleep 30; touch \"$MF_BOX/ran-to-its-end\"; exit 3", "gone_max=20 lost_max=40", false, move |_, feed| {
+            if t0.elapsed() < Duration::from_secs(18) { "no link now".to_string() } else { format!("linked: parent at 127.0.0.1:{feed}") }
+        });
+        assert!(ran, "a blip shorter than its bound stops nothing");
+    }
+
     fn job_dir(script: &str) -> tempfile::TempDir {
         let t = tempfile::tempdir().unwrap();
         std::fs::create_dir(t.path().join("work")).unwrap();
