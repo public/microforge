@@ -471,10 +471,7 @@ pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync:
                 live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let (f, l) = (forge.clone(), live.clone());
                 let run = move || {
-                    if let Err(e) = run_commit(&f, &job, Some(id)) {
-                        eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
-                    }
-                    spool_finished(&f, id);
+                    run_taken(&f, &job, id);
                     // Still running until here, for a drain or a deploy: what follows the verdict is
                     // lost if mf restarts in the middle of it.
                     flight_done(id);
@@ -496,6 +493,71 @@ pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync:
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
+    }
+}
+
+/// Runs spool row `id`'s commit, then lets the row go; a run that ended in an error is seen to
+/// (`after_failed_run`) first.
+pub(crate) fn run_taken(forge: &Arc<Forge>, job: &Job, id: i64) {
+    if let Err(e) = run_commit(forge, job, Some(id)) {
+        eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
+        after_failed_run(forge, job, id, &e);
+    }
+    spool_finished(forge, id);
+}
+
+/// How many times a run that ended in an error of mf's own goes back in the spool before its note
+/// is marked with that error instead (mf-my3c).
+pub(crate) const PUT_BACK_MAX: i64 = 2;
+
+/// A run whose thread ended in an error with no verdict written (mf-my3c, 2026-12-21: a stale lock
+/// on wicket's CI notes failed every note write; each run's thread errored, its spool row was
+/// deleted and its note said "queued" for good, so nothing ever ran it again). Its spool row goes
+/// back, at the back of the spool, up to PUT_BACK_MAX times; after that its note says the error, so
+/// its owner hears of it and `mf ci run` reruns it, and if even that can't be written the row goes
+/// back regardless, so a run is never left "queued" with no row. Whether it wrote its verdict is
+/// decided by its own run number: the commit's older verdict (a rerun, main after a merge) is not
+/// this run's.
+pub(crate) fn after_failed_run(forge: &Forge, job: &Job, id: i64, err: &anyhow::Error) {
+    let short = &job.sha[..12.min(job.sha.len())];
+    let this = crate::ci_drain::flight_run(id);
+    let repo = forge.repo(&job.repo).ok();
+    let note = repo.as_ref().and_then(|r| forge.ci_note(r, &job.sha).ok().flatten()).filter(|n| n.sha == job.sha);
+    let unfinished = |n: &CiNote| matches!(n.status.as_str(), "queued" | "running" | "pending");
+    if note.as_ref().is_some_and(|n| Some(n.run) == this && !unfinished(n)) {
+        return;
+    }
+    let put_back = |capped: bool| -> Result<Option<i64>> {
+        let c = crate::store::open(&forge.root.dir)?;
+        match crate::store::spool_failures(&c, id)? {
+            Some(n) if !capped || n < PUT_BACK_MAX => crate::store::spool_put_back(&c, id),
+            _ => Ok(None),
+        }
+    };
+    match put_back(true) {
+        Ok(Some(n)) => return eprintln!("mf ci: {}@{short}: its run ended in an error of mf's own; put back in the spool ({} of {PUT_BACK_MAX} times)", job.repo, n + 1),
+        Ok(None) => {}
+        Err(e) => eprintln!("mf ci: {}@{short}: putting its run back in the spool: {e:#}", job.repo),
+    }
+    // Put back as often as it may be: its note says why, if it is left saying queued or running.
+    let (Some(repo), Some(mut n)) = (repo, note.filter(|n| unfinished(n))) else {
+        return eprintln!("mf ci: {}@{short}: its run ended in an error of mf's own ({err:#}), put back {PUT_BACK_MAX} times already: given up (mf ci run reruns it)", job.repo);
+    };
+    let (why, was) = (format!("mf couldn't run this: {err:#} (mf ci run reruns it)"), n.status.clone());
+    for j in n.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
+        j.status = "error".into();
+        j.summary = Some(why.clone());
+        j.mf_setup = Some(true);
+    }
+    n.status = "error".into();
+    n.summary = Some(why);
+    match crate::forge::InProcess::new(forge).post_result(&job.repo, &n) {
+        Ok(()) => concluded(forge, &job.repo, &repo, &n),
+        // Never a "queued" note with no row: back in the spool, whatever the count.
+        Err(e) => match put_back(false) {
+            Ok(_) => eprintln!("mf ci: {}@{short}: run {} still says {was} and its note can't be written ({e:#}): put back in the spool again", job.repo, n.run),
+            Err(x) => eprintln!("mf ci: {}@{short}: run {} still says {was}, its note can't be written ({e:#}) and it can't go back in the spool ({x:#}): a restart queues it again", job.repo, n.run),
+        },
     }
 }
 
@@ -837,4 +899,76 @@ pub(crate) fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
         }
     }
     Ok(Some((id, job)))
+}
+
+#[cfg(test)]
+mod failed_run_tests {
+    use super::*;
+
+    fn fresh_lock(bare: &Path) -> std::path::PathBuf {
+        let lock = bare.join("refs/notes/ci.lock");
+        std::fs::write(&lock, "").unwrap();
+        lock
+    }
+
+    #[test]
+    fn a_run_whose_note_cannot_be_written_goes_back_in_the_spool_then_says_why() {
+        // mf-my3c (2026-12-21): a lock left on wicket's refs/notes/ci failed every CI note write.
+        // Each run's thread errored, the dispatcher deleted its spool row and its note said
+        // "queued" for good: 13 wicket runs no one would ever run again. Now the run goes back in
+        // the spool while it may, and then its note says the error.
+        let f = crate::testfx::fx();
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let sha = f.commit("agent/locked", Some("main"), "locked");
+        f.note_on(&sha, "refs/heads/agent/locked", "queued", 7, "2026-12-21T05:18:00Z");
+        let job = Job { repo: "r".into(), git_ref: "refs/heads/agent/locked".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::forge::enqueue(&forge, &job).unwrap();
+        let c = crate::store::open(&forge.root.dir).unwrap();
+        let (id, taken) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
+        assert_eq!(taken.sha, sha);
+        let lock = fresh_lock(&f.bare);
+        run_taken(&forge, &taken, id);
+        let waiting = crate::store::spool_waiting(&c).unwrap();
+        assert!(waiting.iter().any(|j| j.sha == sha), "the run is back in the spool, not lost");
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "queued");
+
+        // Put back as often as it may be: then its note says the error (here written once the lock
+        // is gone), and nothing is left waiting.
+        std::fs::remove_file(&lock).unwrap();
+        let (id, _) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
+        c.execute("UPDATE spool SET failures = ?1 WHERE id = ?2", rusqlite::params![PUT_BACK_MAX, id]).unwrap();
+        after_failed_run(&forge, &job, id, &anyhow::anyhow!("refs/notes/ci: not written"));
+        crate::ci::spool_finished(&forge, id);
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "error", "{n:?}");
+        assert!(n.summary.as_deref().is_some_and(|s| s.contains("not written") && s.contains("mf ci run")), "{n:?}");
+        assert!(n.jobs.iter().all(|j| j.status == "error" && j.mf_setup == Some(true)), "{n:?}");
+        assert!(!crate::store::spool_waiting(&c).unwrap().iter().any(|j| j.sha == sha), "{:?}", crate::store::spool_waiting(&c));
+
+        // The commit's older verdict is not this run's (a rerun, main after a merge): a run that
+        // couldn't write its first note goes back in the spool.
+        f.note_on(&sha, "refs/heads/agent/locked", "fail", 9, "2026-12-21T06:00:00Z");
+        crate::forge::enqueue(&forge, &job).unwrap();
+        let (id, taken) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
+        // As take() leaves it: the flight plan_run names its run number in.
+        IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: sha.clone(), stage: Stage::Planning, spool: Some(id) });
+        let lock = fresh_lock(&f.bare);
+        run_taken(&forge, &taken, id);
+        flight_done(id);
+        assert!(crate::store::spool_waiting(&c).unwrap().iter().any(|j| j.sha == sha), "a rerun on a passed commit is back in the spool");
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().run, 9);
+
+        // Out of put-backs with a note saying queued that can't be written either: still back in
+        // the spool, never "queued" with no row.
+        std::fs::remove_file(&lock).unwrap();
+        f.note_on(&sha, "refs/heads/agent/locked", "queued", 10, "2026-12-21T06:00:00Z");
+        let (id, _) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
+        c.execute("UPDATE spool SET failures = ?1 WHERE id = ?2", rusqlite::params![PUT_BACK_MAX, id]).unwrap();
+        let lock = fresh_lock(&f.bare);
+        after_failed_run(&forge, &job, id, &anyhow::anyhow!("refs/notes/ci: not written"));
+        crate::ci::spool_finished(&forge, id);
+        assert!(crate::store::spool_waiting(&c).unwrap().iter().any(|j| j.sha == sha), "back in the spool though its note can't say why");
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "queued");
+        std::fs::remove_file(&lock).unwrap();
+    }
 }

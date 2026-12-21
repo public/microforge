@@ -212,9 +212,112 @@ pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool
 /// alike (a SHA-256 repo refuses 40 zeros as an id).
 pub fn update_ref(repo: &Path, full_ref: &str, new: &str, old: &str, msg: &str) -> Result<()> {
     let old = if is_null(old) { "" } else { old };
-    let mut c = git(repo);
-    c.args(["update-ref", "-m", msg, full_ref, new, old]);
-    run(c).map(|_| ())
+    let attempt = || {
+        let mut c = git(repo);
+        c.args(["update-ref", "-m", msg, full_ref, new, old]);
+        run(c).map(|_| ())
+    };
+    match attempt() {
+        // A lock a killed git left behind is cleared, once, and the update tried again (mf-my3c).
+        Err(e) if clear_stale_lock(repo, &format!("{e:#}")).is_some() => attempt(),
+        r => r,
+    }
+}
+
+/// How old a ref's lock file must be before mf takes it for one a killed git process left behind
+/// (mf-my3c). git holds a ref lock (`<ref>.lock`, `packed-refs.lock`) only while it writes that one
+/// ref, milliseconds; it never removes one its killed process left, so every later update of the ref
+/// fails with "File exists".
+pub const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When git's error `err` says it couldn't take a lock file in `repo` because one exists, and that
+/// file is older than STALE_LOCK, removes it and says so in the log. Returns the file removed.
+/// (2026-12-21: an OOM loop killed a git writing wicket's refs/notes/ci; its lock stayed, every CI
+/// note write for wicket failed, and every wicket run ended still saying "queued".)
+pub fn clear_stale_lock(repo: &Path, err: &str) -> Option<std::path::PathBuf> {
+    let path = stale_lock_path(repo, err)?;
+    let age = || std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok();
+    if age()? < STALE_LOCK {
+        return None;
+    }
+    // Once more just before: another caller may have cleared it and a live git taken it since.
+    let age = age().filter(|a| *a >= STALE_LOCK)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            eprintln!("mf git: removed {} ({}s old): a git process that held it is gone, and while it stayed every update of that ref failed (mf-my3c)", path.display(), age.as_secs());
+            Some(path)
+        }
+        Err(e) => {
+            eprintln!("mf git: {} is {}s old and blocks every update of its ref, but can't be removed: {e}", path.display(), age.as_secs());
+            None
+        }
+    }
+}
+
+/// At `mf serve`'s start, before anything of this process runs git (mf-my3c): removes every git lock
+/// file in the repos under `repos_dir` made before `before` (the moment the data root became this
+/// server's): `*.lock` in a repo's own directory (packed-refs.lock, gc.log.lock, HEAD.lock,
+/// config.lock) and anywhere under its `refs/` (notes, mf-tmp, mf/base, branches). Only one server
+/// holds a data root and git runs as its child, so a lock older than this server is a dead
+/// process's. Each removal is logged. Returns the files removed.
+pub fn clear_stale_locks(repos_dir: &Path, before: std::time::SystemTime) -> Vec<std::path::PathBuf> {
+    fn locks_under(dir: &Path, deep: bool, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let (p, ft) = (e.path(), e.file_type());
+            if ft.as_ref().is_ok_and(|t| t.is_dir()) {
+                if deep {
+                    locks_under(&p, true, out);
+                }
+            } else if p.extension().is_some_and(|x| x == "lock") {
+                out.push(p);
+            }
+        }
+    }
+    let mut removed = vec![];
+    let Ok(rd) = std::fs::read_dir(repos_dir) else { return removed };
+    for repo in rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.extension().is_some_and(|x| x == "git")) {
+        let mut found = vec![];
+        locks_under(&repo, false, &mut found);
+        locks_under(&repo.join("refs"), true, &mut found);
+        for lock in found {
+            let Ok(t) = std::fs::metadata(&lock).and_then(|m| m.modified()) else { continue };
+            // Older than the server by STALE_LOCK too: a git outside it (mf archive, a dead
+            // server's orphaned child) holds a ref lock for milliseconds, never a minute.
+            if t + STALE_LOCK >= before {
+                continue;
+            }
+            // gc holds gc.log.lock while it runs: not while gc.pid names a live process.
+            if lock.file_name().is_some_and(|n| n == "gc.log.lock") && gc_running(&repo) {
+                continue;
+            }
+            let when = chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            match std::fs::remove_file(&lock) {
+                Ok(()) => {
+                    eprintln!("mf serve: removed {} (from {when}, before this server): a git process that held it is gone, and while it stayed every update of what it locks failed (mf-my3c)", lock.display());
+                    removed.push(lock);
+                }
+                Err(e) => eprintln!("mf serve: {} (from {when}) is a dead git's lock, but can't be removed: {e}", lock.display()),
+            }
+        }
+    }
+    removed
+}
+
+/// Whether `repo`'s gc.pid names a process that is alive on this host.
+fn gc_running(repo: &Path) -> bool {
+    let Ok(s) = std::fs::read_to_string(repo.join("gc.pid")) else { return false };
+    s.split_whitespace().next().and_then(|p| p.parse::<u32>().ok()).is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+}
+
+/// The lock file git's error names ("Unable to create '<path>.lock': File exists."), when it is one
+/// inside `repo`.
+fn stale_lock_path(repo: &Path, err: &str) -> Option<std::path::PathBuf> {
+    let rest = &err[err.find("Unable to create '")? + "Unable to create '".len()..];
+    let path = std::path::PathBuf::from(&rest[..rest.find("': File exists")?]);
+    let inside = |p: &Path| p.canonicalize().ok();
+    let (dir, root) = (inside(path.parent()?)?, inside(repo)?);
+    (path.extension().is_some_and(|x| x == "lock") && dir.starts_with(&root)).then_some(path)
 }
 
 /// Every full ref in `repo` and the object it points at, sorted by refname.
@@ -351,6 +454,7 @@ pub fn note_update(repo: &Path, notes_ref: &str, sha: &str, mut f: impl FnMut(Op
     // A private ref for this write, removed on every way out, including a panic in `f` (a
     // ref must never outlive its write: 2026-12-11, a stray refs/notes/mf-tmp ref under load).
     let tmp = TempRef::new(repo, format!("refs/notes/mf-tmp/{}-{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())));
+    let mut last = None;
     for _ in 0..CAS_TRIES {
         let old = resolve(repo, notes_ref)?;
         match &old {
@@ -372,12 +476,16 @@ pub fn note_update(repo: &Path, notes_ref: &str, sha: &str, mut f: impl FnMut(Op
         let Some(body) = f(note_show(repo, &tmp.name, sha)?) else { return Ok(None) };
         note_add_on(repo, &tmp.name, sha, &body)?;
         let new = resolve(repo, &tmp.name)?.context("the notes commit just made")?;
-        if update_ref(repo, notes_ref, &new, old.as_deref().unwrap_or(ZERO), "mf notes").is_ok() {
-            return Ok(Some(body));
+        match update_ref(repo, notes_ref, &new, old.as_deref().unwrap_or(ZERO), "mf notes") {
+            Ok(()) => return Ok(Some(body)),
+            Err(e) => last = Some(e),
         }
         cas_backoff();
     }
-    bail!("{notes_ref}: another writer kept moving it ({CAS_TRIES} tries)")
+    // What git said the last time: a lock no one releases reads as itself, not as a busy writer
+    // (mf-my3c: "another writer kept moving it" hid a stale lock for hours).
+    let last = last.map(|e| format!("{e:#}")).unwrap_or_default();
+    bail!("{notes_ref}: not written after {CAS_TRIES} tries; the last: {last}")
 }
 
 /// A notes writer's private ref, deleted however the write ends. A failed delete is retried:
@@ -971,5 +1079,97 @@ mod cas_tests {
         assert!(panicked.is_err(), "the closure panicked");
         assert_eq!(sh(w, &["for-each-ref", "refs/notes/mf-tmp/"]), "", "the panic left no private ref");
         assert_eq!(note_show(&repo, "refs/notes/t", &sha).unwrap().as_deref(), Some("base"), "and changed no note");
+    }
+}
+
+#[cfg(test)]
+mod stale_lock_tests {
+    use super::*;
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let o = Command::new("git").current_dir(dir).args(args)
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    fn aged(path: &Path, secs: u64) {
+        std::fs::write(path, "").unwrap();
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn a_note_write_clears_a_lock_a_killed_git_left_but_never_a_fresh_one() {
+        // mf-my3c (2026-12-21): an OOM loop killed a git writing wicket's refs/notes/ci and left
+        // refs/notes/ci.lock. git never removes it, so every CI note write for wicket failed (50
+        // tries, "another writer kept moving it") and every wicket run ended still "queued".
+        let d = tempfile::tempdir().unwrap();
+        let w = d.path();
+        sh(w, &["init", "-q", "-b", "main"]);
+        sh(w, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let c = sh(w, &["rev-parse", "HEAD"]);
+        let repo = w.join(".git");
+        note_write(&repo, crate::base::CI_NOTES, &c, "first").unwrap();
+        let lock = repo.join("refs/notes/ci.lock");
+
+        // A lock a git holds now (fresh) is a writer at work: never removed, and the failure says
+        // what git said, the lock, not a busy writer.
+        aged(&lock, 0);
+        let err = format!("{:#}", note_write(&repo, crate::base::CI_NOTES, &c, "fresh").unwrap_err());
+        assert!(err.contains("ci.lock") && err.contains("File exists"), "the failure names the lock: {err}");
+        assert!(lock.exists(), "a fresh lock stays");
+        assert_eq!(note_show(&repo, crate::base::CI_NOTES, &c).unwrap().as_deref(), Some("first"));
+
+        // One older than STALE_LOCK is a killed git's: removed, and the write goes through.
+        aged(&lock, STALE_LOCK.as_secs() + 5);
+        note_write(&repo, crate::base::CI_NOTES, &c, "after").unwrap();
+        assert!(!lock.exists(), "the stale lock is gone");
+        assert_eq!(note_show(&repo, crate::base::CI_NOTES, &c).unwrap().as_deref(), Some("after"));
+
+        // Only a lock file inside the repo, named by git's error, is ever touched.
+        let outside = d.path().join("elsewhere.lock");
+        aged(&outside, STALE_LOCK.as_secs() + 5);
+        let said = format!("fatal: Unable to create '{}': File exists.", outside.display());
+        assert_eq!(clear_stale_lock(&repo, &said), None);
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn a_starting_server_removes_the_locks_dead_gits_left_and_no_newer_one() {
+        // mf-my3c: wicket.git held refs/notes/ci.lock, two refs/notes/mf-tmp/*.lock, a
+        // refs/mf/base/*.lock and gc.log.lock from the OOM loop, all older than the server.
+        let d = tempfile::tempdir().unwrap();
+        let repos = d.path().join("repos");
+        let w = repos.join("w.git");
+        sh(d.path(), &["init", "-q", "--bare", w.to_str().unwrap()]);
+        let old = STALE_LOCK.as_secs() * 10;
+        let stale = ["refs/notes/ci.lock", "refs/notes/mf-tmp/2-d1e7260944a3.lock", "refs/mf/base/9fa0.lock", "gc.log.lock", "packed-refs.lock"];
+        for l in stale {
+            std::fs::create_dir_all(w.join(l).parent().unwrap()).unwrap();
+            aged(&w.join(l), old);
+        }
+        // Not a lock, and not where git keeps ref locks: left alone.
+        aged(&w.join("objects/info.lock"), old);
+        aged(&w.join("description"), old);
+        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        // Newer than the server's start, or older by less than STALE_LOCK: someone's at work.
+        aged(&w.join("refs/heads/agent.lock"), 0);
+        aged(&w.join("refs/heads/live.lock"), 10);
+        // gc.log.lock while gc.pid names a live process (this one) stays.
+        let g = repos.join("g.git");
+        sh(d.path(), &["init", "-q", "--bare", g.to_str().unwrap()]);
+        aged(&g.join("gc.log.lock"), old);
+        std::fs::write(g.join("gc.pid"), format!("{} host", std::process::id())).unwrap();
+        let mut removed = clear_stale_locks(&repos, since);
+        removed.sort();
+        let mut want: Vec<std::path::PathBuf> = stale.iter().map(|l| w.join(l)).collect();
+        want.sort();
+        assert_eq!(removed, want);
+        assert!(stale.iter().all(|l| !w.join(l).exists()));
+        assert!(w.join("refs/heads/agent.lock").exists() && w.join("objects/info.lock").exists() && w.join("description").exists());
+        assert!(w.join("refs/heads/live.lock").exists(), "a lock 5 s older than the server, under STALE_LOCK, stays");
+        assert!(g.join("gc.log.lock").exists(), "a running gc's lock stays");
     }
 }

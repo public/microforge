@@ -214,6 +214,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     // How many restarts have put the row's run back (mf-w82b): a cap, and its place in line.
     retry_busy(|| add_column(&c, "spool", "requeues", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
+    // How many times the row's run ended in an error mf caused and was put back (mf-my3c).
+    retry_busy(|| add_column(&c, "spool", "failures", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // The LFS objects each repo holds (mf-1l2.1): the store has them all, its own copies are
     // canonical, and a repo serves only the oids recorded for it. `seen` is when a GC pass last
@@ -970,6 +972,35 @@ pub fn spool_claim(c: &Connection, me: &str, upto: i64) -> Result<Option<(i64, J
 pub fn spool_unclaim(c: &Connection, id: i64) -> Result<()> {
     c.execute("UPDATE spool SET claimed_by = NULL WHERE id = ?1", [id])?;
     Ok(())
+}
+
+/// A claimed run that ended in an error of mf's own goes back to waiting, at the back of the spool,
+/// its `failures` counted (mf-my3c). At the back on purpose: a `--first` (first_at) is dropped, so a
+/// run that keeps failing doesn't hold the front. Returns how many times it had failed before; None when the row
+/// is gone already (its run released it with a verdict).
+pub fn spool_put_back(c: &Connection, id: i64) -> Result<Option<i64>> {
+    let Some(failures) = c.query_row("SELECT failures FROM spool WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).optional()? else { return Ok(None) };
+    c.execute_batch("SAVEPOINT put_back")?;
+    let moved = c
+        .execute(
+            "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, failures)
+             SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues, failures + 1 FROM spool WHERE id = ?1",
+            [id],
+        )
+        .and_then(|_| c.execute("DELETE FROM spool WHERE id = ?1", [id]));
+    match moved {
+        Ok(_) => c.execute_batch("RELEASE put_back")?,
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK TO put_back; RELEASE put_back");
+            return Err(e.into());
+        }
+    }
+    Ok(Some(failures))
+}
+
+/// How many times spool row `id`'s run failed on mf's own error (mf-my3c); None without the row.
+pub fn spool_failures(c: &Connection, id: i64) -> Result<Option<i64>> {
+    Ok(c.query_row("SELECT failures FROM spool WHERE id = ?1", [id], |r| r.get(0)).optional()?)
 }
 
 /// A claimed job is done (or given up): its row goes.

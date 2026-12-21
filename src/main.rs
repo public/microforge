@@ -1061,6 +1061,9 @@ fn run(cli: Cli) -> Result<i32> {
             // One server per data root (mf-74s), before anything touches it.
             let timing = serve_lock::timing();
             serve_lock::acquire(&root.dir, timing)?.keep(timing);
+            // Git locks a killed git left (mf-my3c: an OOM loop's, on wicket's CI notes, stopped its
+            // CI for hours): anything older than this moment is no process of this server's.
+            git::clear_stale_locks(&root.repos_dir(), std::time::SystemTime::now());
             // A start after a run that ended for no deploy tells the owner (mf-zow), once the root
             // is ours: two servers starting at once would tell of each other.
             restart::on_start(&root);

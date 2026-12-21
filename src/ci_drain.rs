@@ -139,6 +139,14 @@ pub(crate) fn in_flight_stage(repo: &str, sha: &str, stage: Stage) {
     }
 }
 
+/// The run number spool row `id`'s flight is writing, once it has one (mf-my3c).
+pub(crate) fn flight_run(id: i64) -> Option<u64> {
+    IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|f| f.spool == Some(id)).and_then(|f| match f.stage {
+        Stage::Run(n) => Some(n),
+        _ => None,
+    })
+}
+
 /// The repos with a run a worker has taken and not finished (adopted after a restart too): runs
 /// that may yet queue a runner's job (mf-nfh).
 pub fn in_flight_repos() -> Vec<String> {
