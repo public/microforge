@@ -4132,6 +4132,90 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn a_restart_with_one_box_running_and_one_gone_starts_the_gone_job_again_and_concludes() {
+        // mf-ddwu (review of mf-8o9.3.3): end to end, not just adopt_boxes' result. mf restarts
+        // with one job's box still running and the other's box gone while it was down: the
+        // running box is adopted, the gone job is queued again and gets a new box through the
+        // line and ticker, both jobs end and the run concludes.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, spawns) = multi_restart_gateway(feed, children.path().to_path_buf());
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n  gone:\n    runs-on: default\n    steps:\n      - run: 'echo the-gone-job-ran-again'\n";
+        let sha = f.commit_file("agent/mf-vgm", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let go = children.path().join("go");
+        let script = format!("echo started > \"$MF_BOX/started\"\nwhile [ ! -e {go} ]; do sleep 0.05; done\necho after-the-restart\nexit 0\n", go = go.display());
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), &script);
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut up = wait_for_record(&f.forge.root.dir, &sha);
+        up.worker = "old:gone".into();
+        // The other job's box: recorded, but wicket no longer lists it (it ended while mf was down).
+        let gone = crate::store::SpawnBox {
+            secret: "ddwu-gone".into(),
+            run_id: "run_old_ddwu_gone".into(),
+            job: "ci/gone".into(),
+            log: children.path().join("gone.log").display().to_string(),
+            dir: children.path().join("gone-dir").display().to_string(),
+            tarball: None,
+            result: None,
+            out: None,
+            ..up.clone()
+        };
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::spawn_box_add(&c, &up).unwrap();
+        crate::store::spawn_box_add(&c, &gone).unwrap();
+        drop(c);
+        wait_for("the old box to fetch its payload and run", || children.path().join("box0/started").exists().then_some(()));
+        feed.drop_slot(&up.secret);
+        let started = chrono::Utc::now().to_rfc3339();
+        let note: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "running", "run": 42, "sha": sha, "ref": "refs/heads/agent/mf-vgm", "started": started,
+            "log": "mf ci log 42", "pushed_by": "alex", "worker": "old:gone",
+            "jobs": [
+                { "job": "ci/test", "runs_on": "default", "status": "running", "attempt": 1, "started": started, "box_started": started },
+                { "job": "ci/gone", "runs_on": "default", "status": "running", "attempt": 1, "started": started, "box_started": started }
+            ]
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &note).unwrap();
+        // The restart.
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        assert!(matches!(feed_alive(feed, "ddwu-gone"), Err(ureq::Error::Status(410, _))), "the gone box's record is stopped");
+        feed.drop_slot("ddwu-gone");
+        // The gone job gets a new box (through the line: jobs = 1, so once the adopted box's permit
+        // is free) while the adopted one runs on to its end.
+        std::fs::write(&go, "").unwrap();
+        let done = wait_for("the resumed run's verdict", || {
+            let n = f.forge.ci_note(&f.bare, &sha).ok().flatten()?;
+            (n.status != "running" && n.status != "queued").then_some(n)
+        });
+        assert_eq!(done.status, "pass", "{done:?}");
+        assert_eq!(done.run, 42, "the run went on, not queued again as a new one: {done:?}");
+        let by_job = |j: &str| done.jobs.iter().find(|x| x.job == j).map(|x| x.status.clone());
+        assert_eq!((by_job("ci/test").as_deref(), by_job("ci/gone").as_deref()), (Some("pass"), Some("pass")), "{done:?}");
+        assert_eq!(spawns.lock().unwrap().len(), 2, "one new box, for the gone job only: {:?}", *spawns.lock().unwrap());
+        let logs = f.forge.root.logs_dir().join("r");
+        let up_log = std::fs::read_to_string(log_file(&logs, 42, Some("ci/test"))).unwrap();
+        assert!(up_log.contains("adopted its job's box") && up_log.contains("after-the-restart"), "{up_log}");
+        let gone_log = std::fs::read_to_string(log_file(&logs, 42, Some("ci/gone"))).unwrap();
+        assert!(gone_log.contains("the-gone-job-ran-again"), "the gone job ran in its new box: {gone_log}");
+        assert_eq!(gone_log.matches("the-gone-job-ran-again").count(), 1, "and ran once: {gone_log}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::spawn_boxes(&c).unwrap().is_empty(), "all records are gone once the run ends");
+        drop(holder);
+    }
+
+    #[test]
     fn an_unadopted_box_is_told_410_and_ends_its_job() {
         // mf-6ti review: a box that is not adopted must really stop. The feed answers its own
         // `alive` polling with 410 (the mf-b5a watchdog path), so the running job ends; no wicket
