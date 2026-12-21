@@ -1840,8 +1840,9 @@ impl Forge {
             let requested_refs = &base.requested_refs;
             // A --when-green request whose head moved (or whose branch is gone) lapses, and one
             // whose head's CI has already concluded is applied, before this answer reads the
-            // requests (mf-6ub).
-            let heads: std::collections::HashMap<String, String> = all_branches.iter().cloned().collect();
+            // requests (mf-6ub). Against every branch's head, not only the ones an issue filter
+            // kept: a branch outside the filter isn't gone (mf-vknc).
+            let heads: std::collections::HashMap<String, String> = base.branches.iter().cloned().collect();
             if let Err(e) = crate::merge_queue::sweep_when_green(self, &name, &heads, false) {
                 eprintln!("mf queue: {name}: a --when-green request: {e:#}");
             }

@@ -1678,6 +1678,32 @@
     }
 
     #[test]
+    fn an_issue_filtered_queue_read_leaves_other_issues_when_green_requests_alone() {
+        // mf-vknc: `mf resolve`'s read (queue_issue) gave the --when-green sweep only the issue's
+        // branches as heads, so every other issue's request lapsed as "its branch is gone".
+        let f = fx();
+        let mine = f.commit("agent/mf-41-mine", Some("main"), "mine");
+        let other = f.commit("agent/mf-42-other", Some("main"), "other");
+        let c = db(&f.forge).unwrap();
+        for (branch, sha) in [("agent/mf-41-mine", &mine), ("agent/mf-42-other", &other)] {
+            c.execute(
+                "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES ('r', ?1, ?2, 'alex', NULL, '2026-12-13T21:01:00Z')",
+                rusqlite::params![format!("refs/heads/{branch}"), sha],
+            )
+            .unwrap();
+        }
+        let _ = f.forge.queue_issue(Some("r"), "mf-41").unwrap();
+        let left: Vec<String> = when_green_requests(&f.forge).unwrap().into_iter().map(|w| w.git_ref).collect();
+        assert!(left.contains(&"refs/heads/agent/mf-42-other".to_string()), "another issue's request stays: {left:?}");
+        assert!(left.contains(&"refs/heads/agent/mf-41-mine".to_string()), "the issue's own pending request stays: {left:?}");
+        // And it still does its job: when the other branch's CI passes, it is queued.
+        f.note_on(&other, "refs/heads/agent/mf-42-other", "pass", 33, "2026-12-13T21:02:00Z");
+        let queued = when_green_ci(&f.forge, "r", "refs/heads/agent/mf-42-other", &other, "pass").unwrap();
+        assert!(queued.is_some(), "the surviving request queues the branch once its CI passes");
+        assert_eq!(f.entry("agent/mf-42-other").state, "queued");
+    }
+
+    #[test]
     fn a_merge_ready_notice_that_cannot_be_sent_is_not_retried_on_every_read() {
         // mf-wbi.4 review: with no gateway the notice cannot be sent; without remembering the
         // attempt, every later queue read repeats human_only_changes and a send for that head.
