@@ -11,7 +11,7 @@
 //! The order and the walk are plain data ([`Order`]), so a test drives them with a fake wicket and
 //! a clock of its own; [`Line`] only adds the threads' handshake around them.
 
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A branch job's class: after main's (0) and a merge queue candidate's (1).
@@ -224,6 +224,9 @@ impl State {
     }
 }
 
+// Every lock of a line recovers from poison (mf-w82b): a seat's or ticket's drop takes it, and a
+// panic in a drop while another unwinds aborts the whole server, which then restarts into the same
+// state. A line whose holder panicked is still a list of jobs; a panic is logged where it happens.
 /// A line of jobs for one wicket (one gateway): the threads' side and the offering loop's.
 pub struct Line {
     st: Mutex<State>,
@@ -245,16 +248,16 @@ impl Line {
     /// A job joins the list. `since` and `blocked_since` carry over when it rejoins after a box that
     /// ended before it ran.
     pub fn join(self: &Arc<Line>, class: u8, age: u64, size: String, since: Instant, blocked_since: Option<Instant>, label: Option<(String, u64, String)>) -> u64 {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.next += 1;
         let id = st.next;
         st.order.items.push(Item { id, class, age, since, size, blocked_since, last: None, no_room: false, prepared: false, label });
         st.slots.insert(id, Slot::default());
         st.kicks += 1;
         if !st.running {
-            st.running = true;
             let line = Arc::clone(self);
-            std::thread::spawn(move || line.offering());
+            // Without a thread, the next job to join tries again (mf-w82b).
+            st.running = crate::ci_spawn::try_spawn("a line's offering", move || line.offering()).is_ok();
         }
         self.cv.notify_all();
         drop(st);
@@ -265,7 +268,7 @@ impl Line {
 
     /// Waits up to `poll` for this job's turn. True: it is its turn, and it must answer.
     pub fn wait_turn(&self, id: u64, poll: Duration) -> bool {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         let until = Instant::now() + poll;
         loop {
             if st.slots.get(&id).is_some_and(|s| s.turn) {
@@ -275,7 +278,7 @@ impl Line {
             if left.is_zero() {
                 return false;
             }
-            st = self.cv.wait_timeout(st, left).unwrap().0;
+            st = self.cv.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
@@ -283,7 +286,7 @@ impl Line {
     /// its turn is open already (offered while its last thread was ending), and `w.give_up` once a
     /// walk finds it expired, or if it has left the line.
     pub fn park(&self, id: u64, w: Box<dyn Waiter>) {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         match st.slots.get(&id).map(|s| s.turn) {
             Some(false) => {
                 // A job parks once per wait: a waiter already there would be a second wait for the
@@ -309,7 +312,7 @@ impl Line {
 
     /// Answers its turn.
     pub fn answer(&self, id: u64, a: Answer) {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(s) = st.slots.get_mut(&id) {
             s.turn = false;
             s.answer = Some(a);
@@ -319,7 +322,7 @@ impl Line {
 
     /// The job leaves the list (it has its box, or gave up); returns its block's start.
     pub fn leave(&self, id: u64) -> Option<Instant> {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         let blocked = st.order.items.iter().find(|i| i.id == id).and_then(|i| i.blocked_since);
         st.order.items.retain(|i| i.id != id);
         st.slots.remove(&id);
@@ -334,7 +337,7 @@ impl Line {
     /// A job asks to prepare its box (check out, pack): its place among those asking, by class and
     /// commit age. It holds the place until `release_ticket`.
     pub fn take_ticket(self: &Arc<Line>, class: u8, age: u64, label: Option<(String, u64, String)>) -> u64 {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.next += 1;
         let id = st.next;
         st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), blocked_since: None, last: None, no_room: false, prepared: false, label });
@@ -350,7 +353,7 @@ impl Line {
     /// `release_ticket`, which also forgets a `grant` that never ran.
     pub fn take_ticket_cb(self: &Arc<Line>, class: u8, age: u64, label: Option<(String, u64, String)>, grant: Box<dyn FnOnce() + Send>) -> u64 {
         let id = self.take_ticket(class, age, label);
-        self.st.lock().unwrap().grants.insert(id, grant);
+        self.st.lock().unwrap_or_else(PoisonError::into_inner).grants.insert(id, grant);
         self.grant_ready();
         id
     }
@@ -358,7 +361,7 @@ impl Line {
     /// Runs the grants of the tickets that may prepare now, each once, after marking them prepared.
     fn grant_ready(&self) {
         let ready: Vec<Box<dyn FnOnce() + Send>> = {
-            let mut st = self.st.lock().unwrap();
+            let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
             if st.grants.is_empty() {
                 return;
             }
@@ -382,7 +385,7 @@ impl Line {
     /// Waits up to `poll` until the job's place is among the first PREPARE_AHEAD: true when it is.
     pub fn wait_prepare(&self, id: u64, poll: Duration) -> bool {
         let until = Instant::now() + poll;
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             let now = Instant::now();
             if st.may_prepare(id, now) {
@@ -395,13 +398,13 @@ impl Line {
             if left.is_zero() {
                 return false;
             }
-            st = self.cv.wait_timeout(st, left).unwrap().0;
+            st = self.cv.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
     /// The job's box has started, or it gave up: the next one may prepare.
     pub fn release_ticket(&self, id: u64) {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.tickets.items.retain(|i| i.id != id);
         st.grants.remove(&id);
         self.cv.notify_all();
@@ -412,7 +415,7 @@ impl Line {
 
     /// A box ended: room may have freed.
     pub fn kick(&self) {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.kicks += 1;
         self.cv.notify_all();
     }
@@ -420,7 +423,7 @@ impl Line {
     /// The jobs in order, for display.
     pub fn snapshot(&self) -> Vec<serde_json::Value> {
         let now = Instant::now();
-        let st = self.st.lock().unwrap();
+        let st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.order
             .sorted(now)
             .into_iter()
@@ -434,21 +437,21 @@ impl Line {
         let mut seen = 0;
         loop {
             {
-                let mut st = self.st.lock().unwrap();
+                let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
                 if st.order.items.is_empty() {
                     st.running = false;
                     return;
                 }
                 if st.kicks == seen {
                     let wait = if (self.draining)() { DRAIN_CHECK_EVERY } else { OFFER_EVERY };
-                    st = self.cv.wait_timeout_while(st, wait, |s| s.kicks == seen && !s.order.items.is_empty()).unwrap().0;
+                    st = self.cv.wait_timeout_while(st, wait, |s| s.kicks == seen && !s.order.items.is_empty()).unwrap_or_else(PoisonError::into_inner).0;
                 }
                 seen = st.kicks;
             }
             // Jobs waiting with no thread whose wait is over (their run stopped, their wait for room
             // ran out) end now, whether or not a turn is offered (mf-8o9.3.2).
             let expired: Vec<Box<dyn Waiter>> = {
-                let mut st = self.st.lock().unwrap();
+                let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
                 let ids: Vec<u64> = st.waiters.iter().filter(|(_, w)| w.expired()).map(|(id, _)| *id).collect();
                 ids.iter().filter_map(|id| st.waiters.remove(id)).collect()
             };
@@ -460,7 +463,7 @@ impl Line {
             if (self.draining)() {
                 continue;
             }
-            let mut order = self.st.lock().unwrap().order.clone();
+            let mut order = self.st.lock().unwrap_or_else(PoisonError::into_inner).order.clone();
             order.walk(Instant::now(), &mut |item| {
                 if (self.draining)() {
                     Answer::Refused(Refusal::Transient, "CI is draining: no new runs start".into())
@@ -469,7 +472,7 @@ impl Line {
                 }
             });
             // What the walk learned (refusals, blocks) stays with the jobs still waiting.
-            let mut st = self.st.lock().unwrap();
+            let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
             for i in order.items {
                 if let Some(mine) = st.order.items.iter_mut().find(|m| m.id == i.id) {
                     mine.blocked_since = i.blocked_since;
@@ -487,7 +490,7 @@ impl Line {
 
     /// Gives job `id` its turn and waits for its answer.
     fn offer(&self, id: u64) -> Answer {
-        let mut st = self.st.lock().unwrap();
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(s) = st.slots.get_mut(&id) else { return Answer::Left };
         s.turn = true;
         s.answer = None;
@@ -496,7 +499,7 @@ impl Line {
         if let Some(w) = st.waiters.remove(&id) {
             drop(st);
             w.turn();
-            st = self.st.lock().unwrap();
+            st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         }
         let until = Instant::now() + ANSWER_WITHIN;
         loop {
@@ -521,7 +524,7 @@ impl Line {
                 }
                 return Answer::Refused(Refusal::Transient, "its job thread didn't answer its turn".into());
             }
-            st = self.cv.wait_timeout(st, left).unwrap().0;
+            st = self.cv.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 }
@@ -531,19 +534,19 @@ static LINES: OnceLock<Mutex<std::collections::HashMap<String, Arc<Line>>>> = On
 
 /// The line for jobs asking `gateway` for boxes.
 pub fn line_for(gateway: &str) -> Arc<Line> {
-    LINES.get_or_init(Default::default).lock().unwrap().entry(gateway.to_string()).or_insert_with(Line::new).clone()
+    LINES.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner).entry(gateway.to_string()).or_insert_with(Line::new).clone()
 }
 
 /// Where a run's first job stands in line (mf-8o9.2): its place (1 is next), what its box needs and
 /// the last refusal's text, or None when none of the run's jobs is in a line.
 pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String>)> {
     let now = Instant::now();
-    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap().values().cloned().collect()).unwrap_or_default();
+    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()).unwrap_or_default();
     let mine = |i: &Item| i.label.as_ref().is_some_and(|(r, n, _)| r == repo && *n == run);
     lines
         .iter()
         .filter_map(|l| {
-            let st = l.st.lock().unwrap();
+            let st = l.st.lock().unwrap_or_else(PoisonError::into_inner);
             // Its place among every job still waiting for its box, those not yet prepared included
             // (the tickets); what it needs and why it was refused come from its seat, once it has one.
             let place = st.tickets.sorted(now).iter().position(mine).map(|k| k + 1);
@@ -560,14 +563,14 @@ pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String
 
 /// Every line's jobs in order, for `/api/ci/drain` and the queue page (mf-8o9.1).
 pub fn waiting() -> Vec<serde_json::Value> {
-    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap().values().cloned().collect()).unwrap_or_default();
+    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()).unwrap_or_default();
     lines.iter().flat_map(|l| l.snapshot()).collect()
 }
 
 /// Wakes every line's offering loop: called when the drain turns on, off, or its lease lapses,
 /// so the loop pauses or resumes without waiting for its fallback tick (mf-8o9.4).
 pub fn kick_all() {
-    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap().values().cloned().collect()).unwrap_or_default();
+    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()).unwrap_or_default();
     for l in lines {
         l.kick();
     }

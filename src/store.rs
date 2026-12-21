@@ -212,6 +212,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS watch_events (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, git_ref TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, at TEXT NOT NULL)")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE INDEX IF NOT EXISTS watch_events_repo ON watch_events (repo, id)")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    // How many restarts have put the row's run back (mf-w82b): a cap, and its place in line.
+    retry_busy(|| add_column(&c, "spool", "requeues", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // The LFS objects each repo holds (mf-1l2.1): the store has them all, its own copies are
     // canonical, and a repo serves only the oids recorded for it. `seen` is when a GC pass last
@@ -964,6 +966,12 @@ pub fn spool_claim(c: &Connection, me: &str, upto: i64) -> Result<Option<(i64, J
     }
 }
 
+/// A claimed job goes back to waiting, in its own row (mf-w82b: the dispatcher had no thread for it).
+pub fn spool_unclaim(c: &Connection, id: i64) -> Result<()> {
+    c.execute("UPDATE spool SET claimed_by = NULL WHERE id = ?1", [id])?;
+    Ok(())
+}
+
 /// A claimed job is done (or given up): its row goes.
 pub fn spool_done(c: &Connection, id: i64) -> Result<()> {
     c.execute("DELETE FROM spool WHERE id = ?1", [id])?;
@@ -1415,21 +1423,73 @@ pub fn spawn_boxes(c: &Connection) -> Result<Vec<SpawnBox>> {
     Ok(v)
 }
 
+/// How a restart cut a run off, for `spool_requeue` (mf-w82b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requeue {
+    /// It never had a box, and the restart came soon after it was taken: it may be what stopped
+    /// the server. Counted; from the second time it goes to the back.
+    Quick,
+    /// It never had a box, and it had waited a while (a deploy cut its wait short, mf-8o9.2): its
+    /// count starts again, and it keeps its place.
+    Waited,
+    /// Its box had started: REQUEUE_MAX counts that (mf-26g), not this. It keeps its place.
+    Started,
+}
+
 /// A run a restart cut off goes back to waiting in its own spool row (mf-8o9.3.3): the rows of
 /// `repo`@`sha` claimed by a worker not in `alive` are claimed by none again, keeping their id (its
 /// place among runs of its class, and in the line) and any `--first`. True when the run now waits
 /// in the spool, by that row or one already waiting; false when it holds none and must be added.
-pub fn spool_requeue(c: &Connection, repo: &str, sha: &str, alive: &[String]) -> Result<bool> {
-    let claimed: Vec<(i64, String)> = {
-        let mut st = c.prepare("SELECT id, claimed_by FROM spool WHERE repo = ?1 AND sha = ?2 AND claimed_by IS NOT NULL")?;
-        st.query_map(params![repo, sha], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+///
+/// `how` says what counts (`requeues`) and whether it keeps its place. A run cut off soon after it
+/// was taken, before its box, keeps it only the first time: kept at the front, a run that stops
+/// the server would be taken first after every restart (mf-w82b, 2026-12-21: a restart loop). From
+/// the second time its row goes to the back of the spool (a new id, `--first` dropped).
+pub fn spool_requeue(c: &Connection, repo: &str, sha: &str, alive: &[String], how: Requeue) -> Result<bool> {
+    let claimed: Vec<(i64, String, i64)> = {
+        let mut st = c.prepare("SELECT id, claimed_by, requeues FROM spool WHERE repo = ?1 AND sha = ?2 AND claimed_by IS NOT NULL")?;
+        st.query_map(params![repo, sha], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
     };
-    for (id, by) in claimed {
-        if !alive.contains(&by) {
-            c.execute("UPDATE spool SET claimed_by = NULL WHERE id = ?1", [id])?;
+    for (id, by, requeues) in claimed {
+        if alive.contains(&by) {
+            continue;
+        }
+        match how {
+            Requeue::Started => {
+                c.execute("UPDATE spool SET claimed_by = NULL WHERE id = ?1", [id])?;
+            }
+            Requeue::Waited => {
+                c.execute("UPDATE spool SET claimed_by = NULL, requeues = 0 WHERE id = ?1", [id])?;
+            }
+            Requeue::Quick if requeues == 0 => {
+                c.execute("UPDATE spool SET claimed_by = NULL, requeues = 1 WHERE id = ?1", [id])?;
+            }
+            Requeue::Quick => {
+                c.execute_batch("SAVEPOINT spool_back")?;
+                let moved = c
+                    .execute(
+                        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues)
+                         SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues + 1 FROM spool WHERE id = ?1",
+                        [id],
+                    )
+                    .and_then(|_| c.execute("DELETE FROM spool WHERE id = ?1", [id]));
+                match moved {
+                    Ok(_) => c.execute_batch("RELEASE spool_back")?,
+                    Err(e) => {
+                        let _ = c.execute_batch("ROLLBACK TO spool_back; RELEASE spool_back");
+                        return Err(e.into());
+                    }
+                }
+            }
         }
     }
     Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE repo = ?1 AND sha = ?2 AND claimed_by IS NULL", params![repo, sha], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// How many times restarts have put `repo`@`sha`'s run back in the spool (mf-w82b): the most any
+/// of its rows says, 0 with none.
+pub fn spool_requeues(c: &Connection, repo: &str, sha: &str) -> Result<i64> {
+    Ok(c.query_row("SELECT COALESCE(MAX(requeues), 0) FROM spool WHERE repo = ?1 AND sha = ?2", params![repo, sha], |r| r.get(0))?)
 }
 
 /// The spool row of a run mf is taking over after a restart, now claimed by `me` (so recovery's

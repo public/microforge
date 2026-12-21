@@ -11,7 +11,7 @@
 
 use crate::ci_drain::{IN_FLIGHT, InFlight, Stage, cancel_unneeded, in_flight_stage};
 mod run;
-pub(crate) use run::refresh_queued;
+pub(crate) use run::{kick_deferred, refresh_queued};
 use crate::ci_publish::{held_dir, hold_publish, publish_from_main_before, publish_or_hold, release_held, signed_publish_ready};
 use crate::ci_settings::{BoxSpec, Profile, Sandbox, Settings};
 use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, take_box_started};
@@ -4333,6 +4333,201 @@ right: 2</failure></testcase>
         assert_eq!(waiting, vec![first.clone(), later], "the cut-off run first, once");
         let (again, j) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
         assert_eq!((again, j.sha), (id, first), "in the row it had: its place");
+    }
+
+    /// A run of `sha` claimed by a worker now gone, with a note as that worker left it: queued,
+    /// its box never started, taken `ago` before the restart (mf-w82b).
+    fn cut_before_its_box(f: &crate::testfx::Fx, c: &rusqlite::Connection, sha: &str, run: u64, ago: Duration) {
+        let (_, j) = crate::store::spool_claim(c, "old:gone", i64::MAX).unwrap().unwrap();
+        assert_eq!(j.sha, sha, "the cut-off run is the one claimed");
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "queued", "run": run, "sha": sha, "ref": "refs/heads/agent/cut", "started": (chrono::Utc::now() - chrono::Duration::from_std(ago).unwrap()).to_rfc3339(),
+            "log": format!("mf ci log {run}"), "pushed_by": "alex", "worker": "old:gone",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "queued", "attempt": 1, "started": "2000-01-01T00:00:00Z" }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        interrupted(&f.forge, chrono::Utc::now(), &[me().to_string()]).unwrap();
+        crate::store::spool_drop_claims_but(c, &[me().to_string()]).unwrap();
+    }
+
+    /// A spawn-sandbox run of one passing job whose threads named in `refused` the OS refuses,
+    /// for the whole run (`for_a_while` None) or its first moments (mf-w82b): it still passes.
+    fn a_spawn_run_passes_with_threads_refused(refused: &'static [&'static str], for_a_while: Option<Duration>) {
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (gw, spawns) = ci_spawn::passing_gateway(feed, t.path().join("boxes"), &fake_fetch_bin(t.path(), 0), None);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        let sha = f.commit_file("agent/mf-w82b-refused", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-w82b-refused".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let refusal = ci_spawn::refuse_spawn(refused);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                run_commit(&f.forge, &job, None).unwrap();
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            if let Some(d) = for_a_while {
+                std::thread::sleep(d);
+                drop(refusal);
+                // As the dispatcher does on each pass: what the refusal left unstarted starts.
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    crate::ci::kick_deferred();
+                    ci_spawn::kick_tickers();
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            h.join().unwrap();
+        });
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "pass", "refused {refused:?}");
+        assert_eq!(spawns.lock().unwrap().len(), 1, "one job box, asked for once");
+    }
+
+    #[test]
+    fn a_job_boxs_turn_and_its_end_with_no_thread_run_where_they_are() {
+        // mf-w82b: Waiting::turn and the ticker's end of a box run inline when refused a thread.
+        a_spawn_run_passes_with_threads_refused(&["a job box's turn", "an ended job box"], None);
+    }
+
+    #[test]
+    fn a_granted_job_with_no_thread_is_granted_again_once_there_is_one() {
+        // mf-w82b review: left alone it held its prepare place and its run never ended.
+        a_spawn_run_passes_with_threads_refused(&["a granted job"], Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_ticker_with_no_thread_starts_once_there_is_one() {
+        // mf-w82b: the ticker's started flags stay false, and the next event or the dispatcher's
+        // kick (its box's last event may have come meanwhile) starts it.
+        a_spawn_run_passes_with_threads_refused(&["a ticker", "a ticker's reader"], Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_local_job_with_no_thread_waits_and_runs_once_there_is_one_even_with_no_deferred_ticker() {
+        // mf-w82b review: launch's refusal deferred the run, whose ticker was a bare spawn under the
+        // run's lock. Both refused: the run waits, nothing panics, and the dispatcher's kick starts
+        // the ticker once threads come back.
+        let f = crate::testfx::fx();
+        std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        let sha = f.commit_file("agent/mf-w82b-launch", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-w82b-launch".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let refusal = ci_spawn::refuse_spawn(&["a job", "the deferred runs' ticker"]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                run_commit(&f.forge, &job, None).unwrap();
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst), "it waits while refused");
+            drop(refusal);
+            // As the dispatcher does on each pass.
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                crate::ci::kick_deferred();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            h.join().unwrap();
+        });
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "pass");
+    }
+
+    /// Well within QUICK_CUT: a restart soon after the run was taken.
+    const SOON: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_run_that_waited_long_before_each_restart_is_queued_again_however_many_there_were() {
+        // mf-w82b review: deploys hours apart cutting a long wait short aren't a loop (the
+        // 2026-12-13 night mf-8o9.2 fixed). Only restarts soon after the run was taken count.
+        let f = crate::testfx::fx();
+        let cut = f.commit("agent/cut", Some("main"), "cut");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::spool_add(&c, &crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/cut".into(), sha: cut.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] }).unwrap();
+        // Two quick ones count; a long wait starts the count again.
+        cut_before_its_box(&f, &c, &cut, 1, SOON);
+        cut_before_its_box(&f, &c, &cut, 2, SOON);
+        for run in 3..=(4 + crate::ci_workers::NEVER_STARTED_MAX as u64) {
+            cut_before_its_box(&f, &c, &cut, run, crate::ci_workers::QUICK_CUT * 2);
+            assert!(crate::store::spool_holds(&c, "r", &cut).unwrap(), "restart {run} after a long wait: queued again");
+            assert_eq!(crate::store::spool_requeues(&c, "r", &cut).unwrap(), 0, "its count starts again");
+        }
+    }
+
+    #[test]
+    fn a_run_whose_box_had_started_keeps_its_place_and_its_restarts_count_only_against_requeue_max() {
+        // mf-w82b review: the started-box path (mf-26g) went through the same spool_requeue, so it
+        // bumped the quick-restart count and went to the back from its second time.
+        let f = crate::testfx::fx();
+        let cut = f.commit("agent/cut", Some("main"), "cut");
+        let later = f.commit("agent/later", Some("main"), "later");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::store::spool_add(&c, &job("agent/cut", &cut)).unwrap();
+        crate::store::spool_add(&c, &job("agent/later", &later)).unwrap();
+        for (run, attempt) in [(1u64, 1u32), (2, 2)] {
+            let (_, j) = crate::store::spool_claim(&c, "old:gone", i64::MAX).unwrap().unwrap();
+            assert_eq!(j.sha, cut);
+            let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+                "status": "running", "run": run, "sha": cut, "ref": "refs/heads/agent/cut", "started": chrono::Utc::now().to_rfc3339(),
+                "log": format!("mf ci log {run}"), "pushed_by": "alex", "worker": "old:gone",
+                "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "running", "attempt": attempt, "started": chrono::Utc::now().to_rfc3339(), "box_started": chrono::Utc::now().to_rfc3339() }],
+            }))
+            .unwrap();
+            f.forge.write_ci_note(&f.bare, &n).unwrap();
+            interrupted(&f.forge, chrono::Utc::now() + chrono::Duration::seconds(1), &[me().to_string()]).unwrap();
+            crate::store::spool_drop_claims_but(&c, &[me().to_string()]).unwrap();
+            let waiting: Vec<String> = crate::store::spool_waiting(&c).unwrap().into_iter().map(|j| j.sha).collect();
+            assert_eq!(waiting, vec![cut.clone(), later.clone()], "restart {run}: it keeps its place");
+            assert_eq!(crate::store::spool_requeues(&c, "r", &cut).unwrap(), 0, "restart {run}: not a quick-restart count");
+        }
+    }
+
+    #[test]
+    fn a_run_a_restart_cut_off_again_goes_to_the_back_of_the_spool() {
+        // mf-w82b: kept at the front, a run that stops the server would be taken first after every
+        // restart. The first requeue keeps its place; the second sends it behind what came later.
+        let f = crate::testfx::fx();
+        let cut = f.commit("agent/cut", Some("main"), "cut");
+        let later = f.commit("agent/later", Some("main"), "later");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::store::spool_add(&c, &job("agent/cut", &cut)).unwrap();
+        crate::store::spool_add(&c, &job("agent/later", &later)).unwrap();
+        let waiting = |c: &rusqlite::Connection| crate::store::spool_waiting(c).unwrap().into_iter().map(|j| j.sha).collect::<Vec<_>>();
+        cut_before_its_box(&f, &c, &cut, 1, SOON);
+        assert_eq!(waiting(&c), vec![cut.clone(), later.clone()], "the first time, it keeps its place");
+        cut_before_its_box(&f, &c, &cut, 2, SOON);
+        assert_eq!(waiting(&c), vec![later, cut.clone()], "the second time, it goes to the back");
+        assert_eq!(crate::store::spool_requeues(&c, "r", &cut).unwrap(), 2, "its count goes with it");
+    }
+
+    #[test]
+    fn a_run_cut_off_before_its_box_on_every_restart_ends_after_the_cap_and_says_why() {
+        // mf-w82b (2026-12-21): a run that never got a box was queued again on every restart with
+        // no cap (REQUEUE_MAX counts started boxes only), so one that stops the server looped.
+        let f = crate::testfx::fx();
+        let cut = f.commit("agent/cut", Some("main"), "cut");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::spool_add(&c, &crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/cut".into(), sha: cut.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] }).unwrap();
+        for run in 1..=crate::ci_workers::NEVER_STARTED_MAX as u64 {
+            cut_before_its_box(&f, &c, &cut, run, SOON);
+            assert!(crate::store::spool_holds(&c, "r", &cut).unwrap(), "restart {run}: queued again");
+        }
+        cut_before_its_box(&f, &c, &cut, 99, SOON);
+        assert!(!crate::store::spool_holds(&c, "r", &cut).unwrap(), "past the cap it isn't queued again");
+        let n = f.forge.ci_note(&f.bare, &cut).unwrap().unwrap();
+        let why = crate::ci_workers::restarts_before_a_box();
+        assert_eq!((n.status.as_str(), n.summary.as_deref()), ("error", Some(why.as_str())), "{n:?}");
+        assert_eq!(n.jobs[0].summary.as_deref(), Some(why.as_str()), "{n:?}");
     }
 
     #[test]

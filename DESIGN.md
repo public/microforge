@@ -213,6 +213,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci_spawn.rs` `TEST_ROOM_WAIT` | (tests only) a gateway's room wait, where a test needs it longer | tests | tests |
 | `ci_spawn.rs` `TEST_GRACE` | (tests only) a gateway's grace past a job's timeout, where a test drives a box's deadline (mf-8o9.3.5) | tests | tests |
 | `ci_spawn.rs` `REFUSE_LOG` | (tests only) the feeds whose next log stream is answered 404, as one with no slot for the job (mf-p6n) | tests | tests |
+| `ci_spawn.rs` `REFUSE_SPAWN` | (tests only) the threads `try_spawn` refuses, by what they are for, as the OS refuses one at its limit (mf-w82b) | tests | tests |
 | `ci_spawn.rs` `BOX_FLAG` | per job thread, the flag its box raises when it has started, which the run's follower reads (mf-8o9.2) | a thread-local of the job's own thread | none needed |
 | `ci_spawn.rs` `ME` | this process's id for spool claims | per process by design | already per process |
 | `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |

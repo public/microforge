@@ -198,6 +198,9 @@ pub(super) struct Run {
     live: Mutex<Option<crate::ci_drain::LiveGuard>>,
     /// The run's end: its result, once concluded.
     done: Mutex<Option<Result<()>>>,
+    /// Jobs granted their place whose thread the OS refused (mf-w82b): the deferred ticker grants
+    /// them again, outside every lock. Apart from `st`, since a grant may come under it.
+    regrant: Mutex<Vec<usize>>,
     done_cv: Condvar,
 }
 
@@ -283,6 +286,7 @@ impl Run {
             st: Mutex::new(State { note: p.note, machine, released: false, concluded: false, deferred: false, said_at: None, waiting: HashMap::new() }),
             live: Mutex::new(None),
             done: Mutex::new(None),
+            regrant: Mutex::new(Vec::new()),
             done_cv: Condvar::new(),
         });
         // Listed while it runs, so the sweep (`cancel_unneeded`) can stop a run nobody needs (mf-b5a):
@@ -388,8 +392,9 @@ impl Run {
         }
         let Some(slot) = ci_spawn::job_thread() else { return false };
         let run = Arc::clone(self);
-        std::thread::spawn(move || run.job_thread(i, slot, None));
-        true
+        // Without a thread the job waits as for a free one: its slot goes back, and it is asked
+        // again (mf-w82b).
+        ci_spawn::try_spawn("a job", move || run.job_thread(i, slot, None)).is_ok()
     }
 
     /// Whether job `i` waits in the line for its turn to prepare, with no thread: a job of a spawn
@@ -414,13 +419,21 @@ impl Run {
     fn granted(self: &Arc<Run>, i: usize) {
         let slot = ci_spawn::job_thread_granted();
         let run = Arc::clone(self);
-        std::thread::spawn(move || {
+        let take = move || {
             let waiting = run.st.lock().unwrap().waiting.remove(&i);
             // Gone: the run was stopped and its event ended the job unrun.
             if let Some(w) = waiting {
                 run.job_thread(i, slot, Some(w));
             }
-        });
+        };
+        // Not run here without a thread: a grant can run under this run's own lock (ask_to_prepare
+        // from launch). The deferred ticker grants it again, outside every lock (mf-w82b): left
+        // alone it would hold its prepare place, and the run would never end.
+        if ci_spawn::try_spawn("a granted job", take).is_err() {
+            eprintln!("mf ci: {}@{}: run {}'s job {} was granted its place but has no thread: it is granted again shortly", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.run, self.plan[i].id);
+            self.regrant.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(i);
+            defer(self);
+        }
     }
 
     /// A job that never got its box because its run was stopped meanwhile.
@@ -892,7 +905,7 @@ pub(crate) fn refresh_queued() {
         }
         r.running = true;
     }
-    std::thread::spawn(|| loop {
+    let refresher = || loop {
         {
             let mut r = REFRESH.lock().unwrap();
             if !r.pending {
@@ -913,7 +926,11 @@ pub(crate) fn refresh_queued() {
             std::thread::sleep(w);
             REFRESH.lock().unwrap().pending = true;
         }
-    });
+    };
+    // Without a thread the change stays pending, and the next change tries again (mf-w82b).
+    if ci_spawn::try_spawn("the queued runs' refresher", refresher).is_err() {
+        REFRESH.lock().unwrap().running = false;
+    }
 }
 
 /// A run's job found no thread: a ticker asks the run again until one is free, instead of a thread
@@ -921,26 +938,43 @@ pub(crate) fn refresh_queued() {
 fn defer(run: &Arc<Run>) {
     let mut d = DEFERRED.lock().unwrap();
     d.runs.push(Arc::downgrade(run));
-    if !d.ticking {
-        d.ticking = true;
-        std::thread::spawn(|| loop {
-            std::thread::sleep(TICK);
-            let runs: Vec<Arc<Run>> = {
-                let mut d = DEFERRED.lock().unwrap();
-                let runs: Vec<Arc<Run>> = std::mem::take(&mut d.runs).iter().filter_map(Weak::upgrade).collect();
-                if runs.is_empty() {
-                    d.ticking = false;
-                    return;
-                }
-                runs
-            };
-            for r in runs {
-                // A run asks again from its own step, which defers it once more if need be.
-                r.st.lock().unwrap().deferred = false;
-                r.event();
-            }
-        });
+    start_deferred_ticker(&mut d);
+}
+
+/// Starts the deferred runs' ticker if runs wait and none ticks: the dispatcher calls it on each
+/// pass too, so a ticker the OS once refused a thread starts later (mf-w82b).
+pub(crate) fn kick_deferred() {
+    start_deferred_ticker(&mut DEFERRED.lock().unwrap());
+}
+
+fn start_deferred_ticker(d: &mut Deferred) {
+    if d.ticking || d.runs.is_empty() {
+        return;
     }
+    let ticker = || loop {
+        std::thread::sleep(TICK);
+        let runs: Vec<Arc<Run>> = {
+            let mut d = DEFERRED.lock().unwrap();
+            let runs: Vec<Arc<Run>> = std::mem::take(&mut d.runs).iter().filter_map(Weak::upgrade).collect();
+            if runs.is_empty() {
+                d.ticking = false;
+                return;
+            }
+            runs
+        };
+        for r in runs {
+            // Grants whose thread was refused, again, holding no lock (mf-w82b).
+            let regrant = std::mem::take(&mut *r.regrant.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            for i in regrant {
+                r.granted(i);
+            }
+            // A run asks again from its own step, which defers it once more if need be.
+            r.st.lock().unwrap().deferred = false;
+            r.event();
+        }
+    };
+    // Without a thread, the next defer or the dispatcher's next pass tries again (mf-w82b).
+    d.ticking = ci_spawn::try_spawn("the deferred runs' ticker", ticker).is_ok();
 }
 
 #[cfg(test)]

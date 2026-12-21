@@ -38,7 +38,8 @@ struct SlotGuard<'a>(&'a Slots);
 
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap() += 1;
+        // Never a panic in a drop (mf-w82b): during an unwind it would abort the whole server.
+        *self.0.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
         self.0.freed.notify_one();
     }
 }
@@ -97,6 +98,53 @@ pub(crate) struct JobThread(&'static std::sync::atomic::AtomicUsize);
 impl Drop for JobThread {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// (tests only) The threads `try_spawn` refuses, by what they are for, as the OS refuses a thread
+/// at its limit: a test refuses the paths it checks, wherever they run.
+#[cfg(test)]
+pub(crate) static REFUSE_SPAWN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// (tests only) Refuses `what`'s threads until the guard goes.
+#[cfg(test)]
+pub(crate) fn refuse_spawn(what: &'static [&'static str]) -> impl Drop {
+    struct Allow(&'static [&'static str]);
+    impl Drop for Allow {
+        fn drop(&mut self) {
+            REFUSE_SPAWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|w| !self.0.contains(w));
+        }
+    }
+    REFUSE_SPAWN.lock().unwrap().extend_from_slice(what);
+    Allow(what)
+}
+
+/// Starts `f` on a thread of its own, or gives it back when the OS refuses one (mf-w82b): a
+/// refused `std::thread::spawn` panics, and in a drop, or a burst of them after a restart that
+/// requeued every run, that brought the whole server down. The caller decides what then: run it
+/// where it is, try again later, or drop it.
+pub(crate) fn try_spawn<F: FnOnce() + Send + 'static>(what: &'static str, f: F) -> Result<(), F> {
+    #[cfg(test)]
+    if REFUSE_SPAWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&what) {
+        eprintln!("mf ci: no thread for {what}: refused (test)");
+        return Err(f);
+    }
+    let cell = Arc::new(Mutex::new(Some(f)));
+    let theirs = Arc::clone(&cell);
+    match std::thread::Builder::new().spawn(move || {
+        let f = theirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(f) = f {
+            f();
+        }
+    }) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            eprintln!("mf ci: no thread for {what}: {e}");
+            match cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                Some(f) => Err(f),
+                None => Ok(()),
+            }
+        }
     }
 }
 
@@ -2217,7 +2265,11 @@ impl Drop for Parked {
         // Never dropped unended in practice; if it were (a panic), its job still ends, on a thread of
         // its own since this may be under a lock of the line.
         if let Some(done) = self.done.take() {
-            std::thread::spawn(move || done(Err(anyhow::anyhow!("mf: its job box's wait for room was dropped")), Some(job_thread_granted())));
+            // Not run here without a thread: this may be under a lock of the line that `done`
+            // takes. The job is then left unended, which the log says (mf-w82b).
+            if try_spawn("a dropped job box's end", move || done(Err(anyhow::anyhow!("mf: its job box's wait for room was dropped")), Some(job_thread_granted()))).is_err() {
+                eprintln!("mf ci: a dropped job box's end has no thread: its job is left unended");
+            }
         }
     }
 }
@@ -2308,7 +2360,10 @@ impl Waiting {
 
 impl crate::ci_line::Waiter for Waiting {
     fn turn(self: Box<Self>) {
-        std::thread::spawn(move || self.on_turn(job_thread_granted()));
+        // The line calls it holding none of its locks: without a thread, the turn is taken here.
+        if let Err(f) = try_spawn("a job box's turn", move || self.on_turn(job_thread_granted())) {
+            f();
+        }
     }
 
     fn expired(&self) -> bool {
@@ -2316,11 +2371,15 @@ impl crate::ci_line::Waiter for Waiting {
     }
 
     fn give_up(self: Box<Self>) {
-        std::thread::spawn(move || {
+        // As `turn`: called holding none of the line's locks, so it may end here.
+        let end = move || {
             let slot = job_thread_granted();
             let why = wait_over(&self.p.r.gateway, self.p.locals.stopped(), self.since, self.p.room_wait).unwrap_or_else(|| anyhow::anyhow!("mf: its job box left the line"));
             self.over(why, Some(slot));
-        });
+        };
+        if let Err(f) = try_spawn("a job box giving up its wait", end) {
+            f();
+        }
     }
 }
 
@@ -2397,7 +2456,10 @@ impl Drop for Adopted {
     fn drop(&mut self) {
         // Never dropped unended in practice; if it were (a panic in the ticker), its job still ends.
         if let Some(done) = self.done.take() {
-            std::thread::spawn(move || done(Err(anyhow::anyhow!("mf: the wait for its adopted box was dropped")), Some(job_thread_granted())));
+            // As Parked's: never run here, where a lock it takes may be held (mf-w82b).
+            if try_spawn("a dropped adopted box's end", move || done(Err(anyhow::anyhow!("mf: the wait for its adopted box was dropped")), Some(job_thread_granted()))).is_err() {
+                eprintln!("mf ci: a dropped adopted box's end has no thread: its job is left unended");
+            }
         }
     }
 }
@@ -2436,6 +2498,16 @@ struct Ticking {
 }
 
 static TICKERS: Mutex<Vec<Arc<Ticker>>> = Mutex::new(Vec::new());
+
+/// Starts any ticker whose thread the OS refused while it has boxes (mf-w82b): the dispatcher
+/// calls it on each pass, since a box whose last event came meanwhile brings no other.
+pub(crate) fn kick_tickers() {
+    let tickers: Vec<Arc<Ticker>> = TICKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    for t in tickers {
+        let mut st = t.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        t.start_threads(&mut st);
+    }
+}
 
 /// `gateway`'s ticker, made on first use.
 fn ticker_for(gateway: &str) -> Arc<Ticker> {
@@ -2476,14 +2548,13 @@ impl Ticker {
     /// still to be read.
     fn start_threads(self: &Arc<Self>, st: &mut Ticking) {
         if !st.ticking && !st.boxes.is_empty() {
-            st.ticking = true;
             let t = Arc::clone(self);
-            std::thread::spawn(move || t.tick());
+            // Without a thread, the next box watched or event tries again (mf-w82b).
+            st.ticking = try_spawn("a ticker", move || t.tick()).is_ok();
         }
         if !st.reading && st.boxes.iter().any(|b| b.watch().awaits_end()) {
-            st.reading = true;
             let t = Arc::clone(self);
-            std::thread::spawn(move || t.read());
+            st.reading = try_spawn("a ticker's reader", move || t.read()).is_ok();
         }
     }
 
@@ -2543,7 +2614,10 @@ impl Ticker {
             // Reading its results and ending its job is work: a short thread of its own, never the
             // ticker's.
             for (b, t) in over {
-                std::thread::spawn(move || b.over(t, job_thread_granted()));
+                // Without a thread, the ticker ends it itself (it holds no lock here).
+                if let Err(f) = try_spawn("an ended job box", move || b.over(t, job_thread_granted())) {
+                    f();
+                }
             }
             let st = self.st.lock().unwrap();
             if st.events == seen && !st.boxes.is_empty() {

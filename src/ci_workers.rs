@@ -337,6 +337,21 @@ fn say_unadopted(forge: &Forge, records: &[crate::store::SpawnBox], why: &str) {
 /// What gone workers left: their runs marked interrupted, their claims dropped, their jobs'
 /// working directories removed; then they're forgotten. Leftovers naming no worker (from an
 /// older mf) count as gone when they're older than this server.
+/// Recovery's threads (mf-w82b): a refused thread is asked for again for a while, then the work
+/// runs on recovery's own thread, which holds no lock (it waits for it rather than lose it).
+fn spawn_or_wait(what: &'static str, f: impl FnOnce() + Send + 'static) {
+    let mut f = f;
+    for _ in 0..if cfg!(test) { 3 } else { 30 } {
+        match ci_spawn::try_spawn(what, f) {
+            Ok(()) => return,
+            Err(back) => f = back,
+        }
+        std::thread::sleep(Duration::from_millis(if cfg!(test) { 10 } else { 1000 }));
+    }
+    eprintln!("mf ci: still no thread for {what}: recovery runs it itself");
+    f();
+}
+
 pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) {
     let (alive, gone) = match workers_now(forge) {
         Ok(w) => w,
@@ -349,7 +364,7 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
     // that ends meanwhile posts its status to a feed that knows it (mf-vgm).
     for a in box_adoptions {
         let f = forge.clone();
-        std::thread::spawn(move || {
+        spawn_or_wait("a run whose box the restart adopted", move || {
             if let Err(e) = resume_run(&f, &a.repo, &a.sha, a.resume) {
                 eprintln!("mf ci: {}@{}: finishing a run whose box the restart adopted: {e:#}", a.repo, &a.sha[..12.min(a.sha.len())]);
             }
@@ -359,7 +374,7 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
         Ok((_, adopted)) => {
             for (name, sha) in adopted {
                 let f = forge.clone();
-                std::thread::spawn(move || {
+                spawn_or_wait("an adopted run", move || {
                     if let Err(e) = adopt(&f, &name, &sha) {
                         eprintln!("mf ci: {name}@{}: finishing an adopted run: {e:#}", &sha[..12.min(sha.len())]);
                     }
@@ -475,6 +490,9 @@ pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync:
     let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut said = false;
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        // A deferred runs' ticker the OS once refused a thread starts now (mf-w82b).
+        crate::ci::kick_deferred();
+        ci_spawn::kick_tickers();
         if live.load(std::sync::atomic::Ordering::SeqCst) >= max {
             if !std::mem::replace(&mut said, true) {
                 eprintln!("mf ci: {max} runs are in flight: the rest wait in the spool (mf-8o9.3's sanity bound)");
@@ -486,17 +504,26 @@ pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync:
         match take(&forge) {
             Ok(Some((id, job))) => {
                 live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (forge, live) = (forge.clone(), live.clone());
-                std::thread::spawn(move || {
-                    if let Err(e) = run_commit(&forge, &job, Some(id)) {
+                let (f, l) = (forge.clone(), live.clone());
+                let run = move || {
+                    if let Err(e) = run_commit(&f, &job, Some(id)) {
                         eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
                     }
-                    spool_finished(&forge, id);
+                    spool_finished(&f, id);
                     // Still running until here, for a drain or a deploy: what follows the verdict is
                     // lost if mf restarts in the middle of it.
                     flight_done(id);
+                    l.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                };
+                // Without a thread its claim goes back, and it is taken again (mf-w82b).
+                if ci_spawn::try_spawn("a run", run).is_err() {
                     live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                });
+                    if let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_unclaim(&c, id)) {
+                        eprintln!("mf ci: giving back spool row {id}'s claim: {e:#}");
+                    }
+                    flight_done(id);
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(300)),
             Err(e) => {
@@ -516,6 +543,20 @@ pub const REQUEUED: &str = "the server stopped during this run: it runs again";
 /// How many times a job may be cut off by a restart and queued again (mf-26g): a job that itself
 /// brings the server down ends as an error, not in a loop.
 pub(crate) const REQUEUE_MAX: u32 = 3;
+
+/// How many restarts may put back a run that never got a box (mf-w82b): one that is cut off each
+/// time before its box starts may be what stops the server, and REQUEUE_MAX, which counts only
+/// started boxes, never ends it (2026-12-21: a restart loop, the same runs requeued each start).
+pub(crate) const NEVER_STARTED_MAX: i64 = 3;
+
+/// A restart this soon after a run was taken counts toward NEVER_STARTED_MAX (mf-w82b): a loop
+/// restarts within seconds, a deploy minutes or hours apart.
+pub(crate) const QUICK_CUT: Duration = Duration::from_secs(300);
+
+/// What such a run says once it ends.
+pub(crate) fn restarts_before_a_box() -> String {
+    format!("not run: the server stopped {NEVER_STARTED_MAX} times within minutes of taking this run, before its box started (it may be what stopped it); mf ci run reruns it")
+}
 
 /// At startup, before the worker takes a job: a note still `queued` or
 /// `running` belongs to a run the previous server never finished (it was
@@ -573,15 +614,28 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             // (A scheduled run, which `again` leaves out, is marked as before: its job can't be built
             // from its note, since a rerun would plan other workflows.)
             let never_started = note.status == "queued" && cut.iter().all(|j| j.box_started.is_none());
-            if again && never_started {
+            // ...but only so many times in quick succession (mf-w82b): a run cut off soon after it was
+            // taken, each time, may be what stops the server, and past the cap it ends below with
+            // its own reason. One that waited longer (a deploy cutting its wait short) counts afresh.
+            let quick = chrono::DateTime::parse_from_rfc3339(&note.started).is_ok_and(|t| since.signed_duration_since(t) < chrono::Duration::from_std(QUICK_CUT).unwrap_or_default());
+            let requeues = match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_requeues(&c, &name, &sha)) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("mf ci: {name}@{}: reading how often run {} was put back: {e:#}", &sha[..12.min(sha.len())], note.run);
+                    0
+                }
+            };
+            let capped = never_started && quick && requeues >= NEVER_STARTED_MAX;
+            if again && never_started && !capped {
                 if !waiting.contains(&(name.clone(), sha.clone())) {
                     let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
-                    crate::forge::requeue(forge, &job, alive)?;
+                    let how = if quick { crate::store::Requeue::Quick } else { crate::store::Requeue::Waited };
+                    crate::forge::requeue(forge, &job, alive, how)?;
                 }
                 eprintln!("mf ci: {name}@{}: run {} was still waiting for a box; queued again", &sha[..12.min(sha.len())], note.run);
                 continue;
             }
-            if again {
+            if again && !capped {
                 for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
                     j.status = "queued".into();
                     j.summary = Some(REQUEUED.into());
@@ -591,8 +645,9 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
                 crate::forge::InProcess::new(forge).post_result(&name, &note)?;
                 if !waiting.contains(&(name.clone(), sha.clone())) {
                     let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
-                    // In the row it had, so it keeps its place in the spool and the line (mf-8o9.3.3).
-                    crate::forge::requeue(forge, &job, alive)?;
+                    // In the row it had, so it keeps its place in the spool and the line (mf-8o9.3.3);
+                    // REQUEUE_MAX counts it, not the spool row (mf-w82b).
+                    crate::forge::requeue(forge, &job, alive, crate::store::Requeue::Started)?;
                 }
                 eprintln!("mf ci: {name}@{}: run {} was interrupted; queued again", &sha[..12.min(sha.len())], note.run);
                 n += 1;
@@ -600,15 +655,20 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             }
             for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
                 j.summary = Some(match j.status.as_str() {
+                    _ if capped => restarts_before_a_box(),
                     "running" => INTERRUPTED.into(),
                     _ => "not run: the server stopped during this run".into(),
                 });
                 j.status = "error".into();
             }
             note.status = "error".into();
-            note.summary = Some(INTERRUPTED.into());
+            note.summary = Some(if capped { restarts_before_a_box() } else { INTERRUPTED.into() });
             crate::forge::InProcess::new(forge).post_result(&name, &note)?;
-            eprintln!("mf ci: {name}@{}: run {} was interrupted; marked error", &sha[..12.min(sha.len())], note.run);
+            if capped {
+                eprintln!("mf ci: {name}@{}: run {} was put back {requeues} times without a box; marked error", &sha[..12.min(sha.len())], note.run);
+            } else {
+                eprintln!("mf ci: {name}@{}: run {} was interrupted; marked error", &sha[..12.min(sha.len())], note.run);
+            }
             concluded(forge, &name, &repo, &note);
             n += 1;
         }

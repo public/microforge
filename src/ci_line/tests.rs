@@ -584,3 +584,39 @@ fn a_job_parked_while_its_turn_is_open_takes_it_at_once() {
     }
     assert_eq!(*said.lock().unwrap(), vec![format!("turn {a}")]);
 }
+
+#[test]
+fn a_line_whose_lock_was_poisoned_still_takes_leaves_answers_and_tickets() {
+    // mf-w82b: a seat's and a ticket's drop take the line's lock. Poisoned by a panic, its unwrap
+    // panicked, and a panic in a drop during an unwind aborts the whole server.
+    let line = Line::with_draining(|| true);
+    let id = line.join(2, 1, String::new(), Instant::now(), None, None);
+    let ticket = line.take_ticket(2, 1, None);
+    let l = Arc::clone(&line);
+    let _ = std::thread::spawn(move || {
+        let _g = l.st.lock().unwrap();
+        panic!("test: a holder of the line's lock panics");
+    })
+    .join();
+    assert!(line.st.is_poisoned(), "the lock is poisoned");
+    line.answer(id, Answer::Left);
+    line.leave(id);
+    line.release_ticket(ticket);
+    line.kick();
+    assert!(line.snapshot().is_empty(), "the line still works: {:?}", line.snapshot());
+}
+
+#[test]
+fn a_line_with_no_thread_for_its_offering_says_so_and_the_next_join_starts_it() {
+    // mf-w82b: std::thread::spawn panics when the OS refuses a thread, and the line started its
+    // offering thread that way, under its lock.
+    let line = Line::with_draining(|| true);
+    let refused = crate::ci_spawn::refuse_spawn(&["a line's offering"]);
+    let first = line.join(2, 1, String::new(), Instant::now(), None, None);
+    drop(refused);
+    assert!(!line.st.lock().unwrap().running, "no offering thread is said to run");
+    let second = line.join(2, 2, String::new(), Instant::now(), None, None);
+    assert!(line.st.lock().unwrap().running, "the next join starts it");
+    line.leave(first);
+    line.leave(second);
+}
