@@ -2946,8 +2946,16 @@ fn a_signed_build_waits_only_for_gating_jobs_and_a_schedule_runs_on_mains_head()
     // (a) The build passed and the continue-on-error suite waits for a runner: the signed build is
     // out already.
     wait_for("the signed build published", 180, &|| mf(&s, &owner, &["-R", "nt", "package", "show", "w-main", &sha]).status.success());
-    assert_eq!(job("e2e/full").unwrap()["status"], "running", "the suite still waits for its runner");
-    assert!(job("nightly/check").is_none(), "main's push run doesn't run it either");
+    // One snapshot of main's push run's note. The every-minute schedule may fire between the
+    // merge and that run's start (mf-cwv1: a minute boundary there on a loaded box): main's push
+    // run then keeps the scheduled run's nightly/check, marked with that run. What must hold
+    // whatever the clock does is that main's push run never runs it itself.
+    let n = note();
+    let job = |id: &str| n["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned();
+    assert_eq!(job("e2e/full").unwrap()["status"], "running", "the suite still waits for its runner: {n}");
+    if let Some(nightly) = job("nightly/check") {
+        assert!(nightly["run"].as_u64().is_some_and(|r| r != n["ci"]["run"].as_u64().unwrap()), "main's push run doesn't run it either; it may only keep the schedule's: {n}");
+    }
     // The suite ends; the run concludes. (b) The schedule then runs on main's head (every minute
     // here), keeping the run's results beside its own.
     let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.host", "--repos", "nt", "--expires", "1d"])).trim().to_string();
@@ -2968,7 +2976,11 @@ fn a_signed_build_waits_only_for_gating_jobs_and_a_schedule_runs_on_mains_head()
     assert_eq!(n["ci"]["status"], "pass", "{n}");
     let job = |id: &str| n["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned();
     assert!(job("build/build").is_some_and(|j| j["status"] == "pass") && job("e2e/full").is_some_and(|j| j["status"] == "pass"), "the commit's own results kept: {n}");
-    let log = ok(&mf(&s, &owner, &["-R", "nt", "ci", "log", &n["ci"]["run"].to_string(), "--job", "nightly/check"]));
+    // Its log is in the run that ran it: the note's own, or the scheduled run main's push run kept
+    // it from.
+    let nightly = job("nightly/check").unwrap();
+    let ran_in = nightly["run"].as_u64().or(n["ci"]["run"].as_u64()).unwrap();
+    let log = ok(&mf(&s, &owner, &["-R", "nt", "ci", "log", &ran_in.to_string(), "--job", "nightly/check"]));
     assert!(log.contains("nightly-ran"), "{log}");
 }
 
