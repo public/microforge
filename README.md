@@ -655,10 +655,13 @@ git config --global credential.https://home1.local:20000.helper \
   since-when, where they last failed and their issue.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
-- Up to `[ci] jobs` CI jobs run at once, across all runs: several commits'
-  runs side by side, and within a run every job whose `needs` have passed (a publishing job on
-  main with no dependent job builds at once, its `needs` only gating its publish until the
-  gating jobs pass; see Signed releases).
+- Several commits' runs go side by side, and within a run every job whose `needs` have passed
+  goes at once (a publishing job on main with no dependent job builds at once, its `needs` only
+  gating its publish until the gating jobs pass; see Signed releases). `[ci] jobs` bounds only
+  the job processes mf starts itself (`bwrap`, `none`, `wicket run`), across all runs, and a
+  freed one goes to the waiting job first in the line's order: main's, then a merge-queue
+  candidate's, then a branch's, each oldest first. A spawn sandbox's boxes wait in the line for
+  wicket's room instead, and a runner's jobs run elsewhere; neither counts against it.
   Two pushes of the same commit never run at once (they share its note).
 - A job that passed for a commit never runs again for it. `mf merge` queues a
   run for `main`, which runs only the jobs `main` adds (a workflow filtered to

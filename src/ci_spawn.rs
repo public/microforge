@@ -29,9 +29,43 @@ use std::time::{Duration, Instant};
 /// At most [ci] jobs processes at once for the sandboxes where mf starts them itself (`bwrap`,
 /// `none`, `wicket run`); a spawn sandbox has no such count: its boxes are bounded by wicket's
 /// `max_children` and its nodes' room, in the order of the line (ci_line.rs, mf-8o9.1).
+///
+/// With no worker pool (mf-8o9.3.4) every run in flight may wait here, so a freed slot goes to the
+/// first waiting job in the line's order: main's, then a merge-queue candidate's, then a branch's,
+/// each oldest first, and in arrival order among equals.
 struct Slots {
-    free: Mutex<usize>,
+    st: Mutex<SlotsState>,
     freed: Condvar,
+}
+
+#[derive(Default)]
+struct SlotsState {
+    free: usize,
+    /// The jobs waiting for a slot: (class, commit age, arrival).
+    waiting: Vec<(u8, u64, u64)>,
+    arrivals: u64,
+}
+
+impl Slots {
+    fn new(jobs: usize) -> Slots {
+        Slots { st: Mutex::new(SlotsState { free: jobs, ..Default::default() }), freed: Condvar::new() }
+    }
+
+    /// Waits for a slot, in order (see `Slots`).
+    fn take(&self, class: u8, age: u64) -> SlotGuard<'_> {
+        let mut st = self.st.lock().unwrap();
+        st.arrivals += 1;
+        let me = (class, age, st.arrivals);
+        st.waiting.push(me);
+        while !(st.free > 0 && st.waiting.iter().min() == Some(&me)) {
+            st = self.freed.wait(st).unwrap();
+        }
+        st.waiting.retain(|w| *w != me);
+        st.free -= 1;
+        // Another slot may be free for the next in order.
+        self.freed.notify_all();
+        SlotGuard(self)
+    }
 }
 
 struct SlotGuard<'a>(&'a Slots);
@@ -39,29 +73,24 @@ struct SlotGuard<'a>(&'a Slots);
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         // Never a panic in a drop (mf-w82b): during an unwind it would abort the whole server.
-        *self.0.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-        self.0.freed.notify_one();
+        self.0.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).free += 1;
+        self.0.freed.notify_all();
     }
 }
 
 static SLOTS: OnceLock<Slots> = OnceLock::new();
 
 pub(crate) fn set_slots(jobs: usize) {
-    if SLOTS.set(Slots { free: Mutex::new(jobs), freed: Condvar::new() }).is_err() {
+    if SLOTS.set(Slots::new(jobs)).is_err() {
         // best effort because the slots are a process-wide singleton; a later setup keeps the first.
         eprintln!("mf ci: job slots are already set; keeping the existing ones");
     }
 }
 
 /// One of the job slots of a local sandbox, or none when no worker made them (tests).
+/// In the order of this thread's job's class and age (`set_job_class`, `set_job_age`).
 pub(crate) fn take_slot() -> Option<impl Drop> {
-    let s = SLOTS.get()?;
-    let mut free = s.free.lock().unwrap();
-    while *free == 0 {
-        free = s.freed.wait(free).unwrap();
-    }
-    *free -= 1;
-    Some(SlotGuard(s))
+    Some(SLOTS.get()?.take(JOB_CLASS.get(), JOB_AGE.get()))
 }
 
 pub(crate) use crate::ci_line::CLASS_BRANCH;

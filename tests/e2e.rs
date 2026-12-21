@@ -689,8 +689,6 @@ fn a_one_shot_runner_waits_for_a_run_still_being_planned() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let owner = token(&root, "alex", "owner");
-    // One job at a time, and two blocked jobs: both of the server's workers are then busy, so
-    // main's run waits in the spool, unplanned, as it can on a server busy with other commits.
     let ci = "sandbox = \"none\"\njobs = 1\ntimeout_s = 120\n[profile.deploy]\nrunner = true\nrepos = [\"dj\"]\nworkflows = [\"deploy\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[profile.deploy.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n";
     let s = start_with(&root, ci, false);
     ok(&mf(&s, &owner, &["repo", "create", "dj"]));
@@ -711,26 +709,10 @@ fn a_one_shot_runner_waits_for_a_run_still_being_planned() {
     assert_eq!(json(&mf(&s, &owner, &["-R", "dj", "ci", "wait", "agent/mf-nfh-deploy", "--timeout", "60", "--json"]))["ci"]["status"], "pass");
     let sha = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
     let note = |sha: &str| json(&mf(&s, &owner, &["-R", "dj", "commit", sha, "--json"]));
-    // Two branches whose one job waits for a file: each holds one of the server's two workers.
-    let release = tmp.path().join("release");
-    let mut held = vec![];
-    for n in ["one", "two"] {
-        let branch = format!("agent/mf-nfh-hold-{n}");
-        ok(&git(&work, &["checkout", "-q", "-B", &branch, "agent/mf-nfh-deploy"]));
-        std::fs::write(work.join(".mf/workflows/hold.yml"), format!("jobs:\n  hold:\n    steps:\n      - run: |\n          while [ ! -e {} ]; do sleep 0.2; done\n          echo released\n", release.display())).unwrap();
-        ok(&git(&work, &["add", "-A"]));
-        ok(&git(&work, &["commit", "-q", "-m", &format!("hold {n}")]));
-        ok(&git(&work, &["push", "-q", "origin", &branch]));
-        held.push(ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string());
-    }
-    let deadline = Instant::now() + Duration::from_secs(120);
-    // Claimed and planned (their jobs are listed): with one job slot only one run's box runs, and
-    // the other's run is queued until its first one does (mf-8o9.2).
-    while !held.iter().all(|h| note(h)["ci"]["worker"].is_string() && note(h)["ci"]["jobs"].as_array().is_some_and(|j| !j.is_empty())) {
-        assert!(Instant::now() < deadline, "the two holds never took both workers: {} {}", note(&held[0]), note(&held[1]));
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    // Merged now: its run is spooled, and no worker is free to plan it.
+    // A drain (mf-ils) keeps main's run in the spool, unplanned, as a server busy with other
+    // commits once did through its worker pool (mf-8o9.3.4 removed that pool).
+    ok(&mf(&s, &owner, &["ci", "drain"]));
+    // Merged now: its run is spooled, and nothing plans it while CI drains.
     ok(&mf(&s, &owner, &["-R", "dj", "merge", "agent/mf-nfh-deploy"]));
     let rtok = ok(&mf(&s, &owner, &["token", "add", "--agent", "runner.deploy", "--repos", "dj", "--expires", "1d"])).trim().to_string();
     let mut runner = Command::new(MF)
@@ -768,8 +750,8 @@ fn a_one_shot_runner_waits_for_a_run_still_being_planned() {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the runner stopped instead of waiting for main's run to be planned: {} / {}", reader.join().unwrap_or_default(), note(&sha)),
         }
     }
-    // The workers are free to plan it now.
-    std::fs::write(&release, "").unwrap();
+    // CI goes on: it is planned now.
+    ok(&mf(&s, &owner, &["ci", "drain", "--off"]));
     let deadline = Instant::now() + Duration::from_secs(120);
     while !started.exists() {
         assert!(Instant::now() < deadline, "the deploy job never started: {}", note(&sha));

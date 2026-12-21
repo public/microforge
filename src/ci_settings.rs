@@ -29,7 +29,9 @@ use crate::ci_spawn::{self, SpawnRunner};
 #[serde(deny_unknown_fields)]
 struct CiConfig {
     timeout_s: Option<u64>,
-    /// The most CI jobs this server runs at once, across all runs.
+    /// The most job processes this server starts itself at once, across all runs (bwrap, none,
+    /// wicket run). It bounds nothing else (mf-8o9.3.4): runs aren't held back by it, and a spawn
+    /// sandbox's boxes wait in the line for wicket's room.
     jobs: Option<usize>,
     sandbox: Option<String>,
     wicket: Option<WicketConfig>,

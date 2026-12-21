@@ -1916,3 +1916,36 @@
             assert_eq!(j.ended().unwrap().ended, Ended::Exited(0));
         }
     }
+
+#[test]
+fn a_freed_local_job_slot_goes_to_the_first_waiting_job_in_the_lines_order() {
+    // mf-8o9.3.4: with no worker pool, every run in flight may wait for one of [ci] jobs' slots. A
+    // freed slot goes to main's job first, then a merge-queue candidate's, then a branch's, each
+    // oldest first, not to whichever thread wakes first.
+    let slots: &'static Slots = Box::leak(Box::new(Slots::new(1)));
+    let held = slots.take(CLASS_BRANCH, 1);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let waiters = [("branch, older", CLASS_BRANCH, 5), ("queue", 1, 9), ("branch, newer", CLASS_BRANCH, 7), ("main", 0, 20)];
+    let threads: Vec<_> = waiters
+        .iter()
+        .map(|&(name, class, age)| {
+            let order = Arc::clone(&order);
+            let t = std::thread::spawn(move || {
+                let g = slots.take(class, age);
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+                drop(g);
+            });
+            // Each waits before the next arrives.
+            while slots.st.lock().unwrap().waiting.iter().all(|w| (w.0, w.1) != (class, age)) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            t
+        })
+        .collect();
+    drop(held);
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(*order.lock().unwrap(), vec!["main", "queue", "branch, older", "branch, newer"]);
+}

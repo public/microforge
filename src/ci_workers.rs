@@ -1,9 +1,9 @@
-//! The worker pool, and what a restart does with the runs it interrupted (mf-b38.4, split out of
-//! ci.rs): starting workers and taking the spool's commits, which workers are alive, adopting the
-//! job boxes that outlived the old process, requeueing or marking the runs a restart stopped,
-//! sweeping their directories, and what a deploy may restart over. It runs ci.rs's runs; ci.rs
-//! knows nothing of it. It changes with restarts and deploys, not with how a run is planned or a
-//! job executed.
+//! The CI worker, and what a restart does with the runs it interrupted (mf-b38.4, split out of
+//! ci.rs): the dispatcher taking the spool's commits (mf-8o9.3.4: no pool of workers), which
+//! workers are alive, adopting the job boxes that outlived the old process, requeueing or marking
+//! the runs a restart stopped, sweeping their directories, and what a deploy may restart over. It
+//! runs ci.rs's runs; ci.rs knows nothing of it. It changes with restarts and deploys, not with how
+//! a run is planned or a job executed.
 
 use crate::base::{CiNote, JobResult};
 use crate::ci::{Outcome, Resume, SUPERSEDED, await_remote, concluded, continue_on_error_jobs, resume_run, run_commit, settle_pending, verdict, would_run};
@@ -21,13 +21,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The worker: as many runs at once as [ci] jobs allows (each run's
-/// jobs share the same `jobs` permits), each taking the next commit from the
-/// spool.
+/// The worker: one dispatcher taking each commit from the spool into a run of its own, up to
+/// `MAX_RUNS` at once; `jobs` sets only the slots of the processes mf starts itself
+/// (`ci_spawn::set_slots`, mf-8o9.3.4).
 pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
     crate::ci_spawn::set_slots(jobs);
-    // Off the server's own thread, so it listens at once; the workers start
-    // only once the sweep is done, so none of them takes a job first.
+    // Off the server's own thread, so it listens at once; the dispatcher starts
+    // only once the sweep is done, so it takes no job first.
     let since = chrono::Utc::now();
     // This worker's heartbeat (mf-chb.3), first thing, so no recovery takes it for gone.
     let beat = |f: &Forge| crate::store::open(&f.root.dir).and_then(|c| crate::store::worker_beat(&c, me(), crate::serve_lock::holder(), chrono::Utc::now().timestamp()));
@@ -56,7 +56,8 @@ pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
         // Recovery is the leader's alone (mf-chb.5), and touches only what this worker or a
         // gone one left (mf-chb.3): never a live peer's runs, claims or directories.
         crate::serve_lock::as_leader(|| recover(&forge, since));
-        start_workers(forge, jobs);
+        // Then this thread is the dispatcher, in every sandbox (mf-8o9.3.4: no worker pool).
+        run_dispatcher(forge, MAX_RUNS, Arc::new(std::sync::atomic::AtomicBool::new(false)));
     });
 }
 
@@ -441,51 +442,15 @@ pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[Str
     Ok(n)
 }
 
-/// Commits in progress at once, per job permit: a commit whose jobs wait for room (mf-c4s) leaves
-/// its worker busy, so twice as many workers as permits let other commits start meanwhile. Boxes
-/// stay bounded by the permits (and wicket's max_children and the nodes' room).
-pub(crate) const WORKERS_PER_PERMIT: usize = 2;
-
-/// The most runs in flight at once on a spawn sandbox (mf-8o9.3): a sanity bound far above real
-/// load, said in the log when it is hit.
+/// The most runs in flight at once (mf-8o9.3): a sanity bound far above real load, said in the log
+/// when it is hit.
 pub(crate) const MAX_RUNS: usize = 256;
 
-pub(crate) fn start_workers(forge: Arc<Forge>, jobs: usize) {
-    // A spawn sandbox has no run limit but the process's own (mf-8o9.3, interim; research 05's part
-    // 3 replaces a thread per run with box-ended events): a run waits in the ordered line for a
-    // box, not in the spool for a worker. The sandboxes where mf starts the processes itself
-    // (bwrap, none, wicket run) keep `jobs` x WORKERS_PER_PERMIT runs, which their slots bound.
-    if matches!(crate::ci_settings::Settings::load(&forge.root).map(|s| s.sandbox), Ok(crate::ci_settings::Sandbox::Spawn(_))) {
-        std::thread::spawn(move || run_dispatcher(forge, MAX_RUNS, Arc::new(std::sync::atomic::AtomicBool::new(false))));
-        return;
-    }
-    for _ in 0..jobs * WORKERS_PER_PERMIT {
-        let forge = forge.clone();
-        std::thread::spawn(move || {
-            loop {
-                match take(&forge) {
-                    Ok(Some((id, job))) => {
-                        if let Err(e) = run_commit(&forge, &job, Some(id)) {
-                            eprintln!("mf ci: {}@{}: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
-                        }
-                        spool_finished(&forge, id);
-                        // Still running until here, for a drain or a deploy: what follows the
-                        // verdict (issue comments, wake events, a red main's issue) is lost if mf
-                        // restarts in the middle of it.
-                        flight_done(id);
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(300)),
-                    Err(e) => {
-                        eprintln!("mf ci: {e:#}");
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                }
-            }
-        });
-    }
-}
-
 /// Takes commits from the spool, each into a thread of its own, up to `max` runs at once, until `stop`.
+/// It is how every sandbox takes runs (mf-8o9.3.4: the worker pool, `[ci] jobs` x 2 threads that
+/// each ran one commit, and its `start_workers` are gone). A run's jobs wait for what bounds them:
+/// a spawn box in its gateway's line, a process mf starts itself (bwrap, none, wicket run) for one
+/// of the `[ci] jobs` slots (`ci_spawn::take_slot`, in the line's order).
 pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync::atomic::AtomicBool>) {
     let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut said = false;
