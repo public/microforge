@@ -1,6 +1,6 @@
 #!/bin/sh
-# Round-trip check for the nightly Beads dumps (mf-8i1.1): load a real Beads SQL fixture (bd
-# 1.4.0-rc.4, two issues and two comments on brt-a1) into a Dolt sql-server, run beads-dump
+# Round-trip check for the nightly Beads dumps (mf-8i1.1): load a real Beads SQL fixture (schema
+# v74, two issues and two comments on brt-a1) into a Dolt sql-server, run beads-dump
 # while it is live, restore the compressed dump into a fresh Dolt server with restore-beads.sh,
 # and check the issue count and brt-a1's comments through both SQL and bd serve. bd serve is
 # checked wherever bd is installed; the CI image doesn't carry bd, so there the SQL half of the

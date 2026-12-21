@@ -41,7 +41,7 @@ home1 in ~/.config/beads/http-tokens (0600). A client connects with
 `bd connect https://home1.local:<port>/<db> --ca-file ~/.config/beads/tls/ca.pem`, its token as
 `password` under `[home1.local:<port>]` in ~/.config/beads/credentials.
 
-bd is 1.4.0-rc.4 (schema v74) everywhere that opens these databases: home1's /usr/local/bin/bd,
+bd is 1.4.0 everywhere that opens these databases: home1's /usr/local/bin/bd,
 the box's program/bd, and agents' boxes (prepare.sh copies home1's). bd 1.3.x is locked out of
 them. A bd 1.4 workspace confirms the server once with `BEADS_DOLT_SERVER_HOST=home1.local` in its
 environment (pinned in ~/.config/beads/trusted-endpoints.json).

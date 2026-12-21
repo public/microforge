@@ -161,7 +161,7 @@ store with the same signed manifest and 14-backup retention as the rest of mf's 
 To load the restored dumps into a fresh Dolt server and serve each database with `bd serve` (needs
 `dolt`, `bd`, `gzip` and `curl`): `dolt` is in the restored `microforge` repository at
 `deploy/wicket/beads/program/dolt`; `bd` is the Beads CLI binary the Beads box and home1 run
-(1.4.0-rc.4; build or copy it with `deploy/wicket/beads/build.sh`, or copy it from home1's
+(1.4.0; build or copy it with `deploy/wicket/beads/build.sh`, or copy it from home1's
 `/usr/local/bin/bd`; it is not in the backup):
 
 ```sh
