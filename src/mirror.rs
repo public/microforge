@@ -884,14 +884,36 @@ mod tests {
         server.join().unwrap();
         assert_eq!(results.len(), 2);
         let err = format!("{:#}", results[0].1.as_ref().unwrap_err());
+        // Only run_bounded's deadline says "timed out" (git giving up by itself, through the low-speed
+        // limit, says "failed"): the push was killed by its limit.
         assert!(err.contains("timed out after 1s"), "{err}");
-        assert!(elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(8), "elapsed {elapsed:?}");
+        // At its own 1s limit, not the default 300s (mf-9l7b): no wall-clock cap near the limit,
+        // which a loaded machine exceeds (11.96s for both pushes in run 6027), only one far from
+        // it. run_bounded_kills_the_group_at_the_limit checks the kill's timing on its own.
+        let default = Duration::from_secs(DEFAULT_PUSH_TIMEOUT_SECONDS);
+        assert!(elapsed >= Duration::from_secs(1) && elapsed < default / 2, "elapsed {elapsed:?}");
         assert!(results[1].1.is_ok(), "the second mirror still pushes after the timeout: {:?}", results[1].1);
         assert!(crate::git::refs(&good).unwrap().iter().any(|(r, _)| r == "refs/heads/main"), "second mirror got main");
         let st = status(&root, &[bad, ok]).unwrap();
         assert_eq!(st[0].failures, 1);
         assert!(st[0].last_error.as_deref().is_some_and(|e| e.contains("timed out")), "{:?}", st[0].last_error);
         assert_eq!(st[1].failures, 0);
+    }
+
+    #[test]
+    fn run_bounded_kills_the_group_at_the_limit() {
+        // mf-9l7b: the limit itself, with no git or network in it. A group whose processes would
+        // run 60s is killed (SIGKILL) at 1s; the bound on the time is half of the 60s, so only a
+        // missing kill fails it, not a loaded machine.
+        use std::os::unix::process::ExitStatusExt;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 60 & sleep 60"]);
+        let started = std::time::Instant::now();
+        let (status, _, _, timed_out) = run_bounded(cmd, 1).unwrap();
+        let elapsed = started.elapsed();
+        assert!(timed_out, "the limit was hit");
+        assert_eq!(status.signal(), Some(9), "killed by the limit, not ended by itself: {status:?}");
+        assert!(elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(30), "elapsed {elapsed:?}");
     }
 
     #[test]
