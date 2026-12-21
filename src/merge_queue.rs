@@ -1468,6 +1468,48 @@ fn spool_candidate(forge: &Forge, e: &Entry) -> Result<()> {
     crate::hooks::spool_job(&forge.root.dir, &job)
 }
 
+/// How long a candidate's run may say "queued" or "running" with nothing behind it before the
+/// queue spools it again (mf-kf7v).
+pub(crate) const ORPHANED_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Spools again each candidate whose run has said "queued" or "running" for ORPHANED_AFTER with
+/// no spool row, no run of this process's in flight, and no other live worker named on it
+/// (mf-kf7v, 2026-12-21: wicket's batch waited hours on run 7736, whose jobs no restart picked up
+/// again). A new run of it keeps the jobs that passed.
+fn respool_orphans(forge: &Forge, name: &str, ci: &dyn CiResults, q: &[Entry], stack: &[usize], st: &[Option<String>]) -> Result<()> {
+    let pending: Vec<(usize, String)> = stack.iter().enumerate().filter(|(k, _)| matches!(st[*k].as_deref(), Some("queued") | Some("running"))).filter_map(|(_, &i)| q[i].sha.clone().map(|s| (i, s))).collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let c = crate::store::open(&forge.root.dir)?;
+    // Unknown live workers are no evidence that none runs it: respool nothing this step.
+    let alive = crate::ci_workers::workers_now(forge).map(|(a, _)| a)?;
+    let me = crate::ci_spawn::me();
+    for (i, cand) in pending {
+        // One candidate that can't be looked at or spooled doesn't hold the others (or the step).
+        let one = || -> Result<()> {
+            let Some(n) = ci.result(&cand)? else { return Ok(()) };
+            let since = chrono::DateTime::parse_from_rfc3339(&n.started).map(|t| chrono::Utc::now().signed_duration_since(t));
+            if !since.is_ok_and(|d| d > chrono::Duration::from_std(ORPHANED_AFTER).unwrap_or_default()) {
+                return Ok(());
+            }
+            if crate::store::spool_holds(&c, name, &cand)? || crate::ci_drain::in_flight_now(name, &cand) {
+                return Ok(());
+            }
+            // Another live worker's run is its own to finish.
+            if n.worker.as_deref().is_some_and(|w| w != me && alive.iter().any(|a| a == w)) {
+                return Ok(());
+            }
+            eprintln!("mf merge queue: {name}: candidate {} of {} has said {} since {} (run {}) with no run in flight or spooled: spooling it again (mf-kf7v)", &cand[..12.min(cand.len())], q[i].git_ref, n.status, n.started, n.run);
+            spool_candidate(forge, &q[i])
+        };
+        if let Err(e) = one() {
+            eprintln!("mf merge queue: {name}: candidate {}: checking whether its run is orphaned: {e:#}", &cand[..12.min(cand.len())]);
+        }
+    }
+    Ok(())
+}
+
 /// Whether a run that started at `started` began before `added` (both RFC 3339); unknown is no.
 fn started_before(started: &str, added: &str) -> bool {
     match (chrono::DateTime::parse_from_rfc3339(started), chrono::DateTime::parse_from_rfc3339(added)) {
@@ -2029,6 +2071,10 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
     let retesting = drop_failed_front(forge, name, seams, &repo, q, &chain, merged)?;
     let stack = rebuild_open_candidates(forge, name, seams, &repo, q, idx, main.as_deref(), &mut batch)?;
     let (st, lo, fail) = pick_ci_state(seams.ci, q, &stack)?;
+    // A backstop: its failure never stops the step (the merges, the batch) it backs up.
+    if let Err(e) = respool_orphans(forge, name, seams.ci, q, &stack, &st) {
+        eprintln!("mf merge queue: {name}: looking for orphaned candidates' runs: {e:#}; none respooled this step");
+    }
     let run = choose_run(lo, fail, stack.len());
     let claiming = tell_batch_failure(forge, name, seams, &repo, q, &stack, lo, fail)?;
     let run = if claiming.is_some() { None } else { run };

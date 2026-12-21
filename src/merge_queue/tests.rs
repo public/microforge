@@ -735,6 +735,54 @@
     }
 
     #[test]
+    fn a_candidate_whose_run_no_one_runs_is_spooled_again_after_a_while() {
+        // mf-kf7v (2026-12-21): wicket's candidate said "queued" for hours, its jobs in no line and
+        // its run in no spool row, so the queue waited on it forever. Past ORPHANED_AFTER with
+        // nothing behind it, the queue spools it again; a recent one, or one in flight, it leaves.
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.note(&head, "queued", 7, "2020-01-01T00:00:00Z");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&head), 1, "an orphaned candidate's run is spooled again");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&head), 1, "once");
+
+        let f = fx();
+        let head = f.commit("agent/c", Some("main"), "c");
+        f.note(&head, "queued", 8, &chrono::Utc::now().to_rfc3339());
+        f.queue("agent/c");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&head), 0, "a run queued a moment ago is left to its worker");
+
+        let f = fx();
+        let head = f.commit("agent/d", Some("main"), "d");
+        f.note(&head, "running", 9, "2020-01-01T00:00:00Z");
+        crate::ci_drain::IN_FLIGHT.lock().unwrap().push(crate::ci_drain::InFlight { repo: "r".into(), sha: head.clone(), stage: crate::ci_drain::Stage::Run(9), spool: None });
+        f.queue("agent/d");
+        step(&f.forge).unwrap();
+        crate::ci_drain::IN_FLIGHT.lock().unwrap().retain(|x| x.sha != head);
+        assert_eq!(f.spooled(&head), 0, "a run this process has in flight is left to it");
+
+        // A run under another worker that is alive (fresh heartbeat) is its own; once that worker
+        // is gone (stale heartbeat), it is orphaned.
+        let f = fx();
+        let head = f.commit("agent/e", Some("main"), "e");
+        f.note(&head, "running", 10, "2020-01-01T00:00:00Z");
+        let mut n = f.forge.ci_note(&f.bare, &head).unwrap().unwrap();
+        n.worker = Some("other:live".into());
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::worker_beat(&c, "other:live", None, chrono::Utc::now().timestamp()).unwrap();
+        f.queue("agent/e");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&head), 0, "a live worker's run is left to it");
+        crate::store::worker_beat(&c, "other:live", None, chrono::Utc::now().timestamp() - 3600).unwrap();
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&head), 1, "a gone worker's run is spooled again");
+    }
+
+    #[test]
     fn a_candidate_waiting_for_a_worker_is_spooled_once() {
         // 2026-12-06: the queue spooled its candidate again on every step; 459 copies piled up.
         let f = fx();

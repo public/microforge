@@ -4579,6 +4579,28 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn a_repo_recovery_cannot_read_leaves_the_other_repos_runs_recovered() {
+        // mf-kf7v: recovery stopped at the first repo or run it couldn't handle (`?` in its loop),
+        // so every run after it stayed "queued" with no spool row, restart after restart
+        // (2026-12-21: wicket's merge-queue candidate, run 7736). Each is recovered on its own.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/waiting", Some("main"), "waiting");
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "queued", "run": 8, "sha": sha, "ref": "refs/heads/agent/waiting", "started": "2000-01-01T00:00:00Z",
+            "log": "mf ci log 8", "pushed_by": "mf-queue", "worker": "old:gone",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "queued", "started": "2000-01-01T00:00:00Z" }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        // A directory in repos/ that is no repo mf can name, listed before "r".
+        std::fs::create_dir_all(f.forge.root.repos_dir().join("a b.git")).unwrap();
+        let (marked, _) = interrupted(&f.forge, chrono::Utc::now(), &[]).unwrap();
+        assert_eq!(marked, 0, "waiting for a box is not an interruption");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::spool_waiting(&c).unwrap().iter().any(|j| j.sha == sha), "r's waiting run is in the spool again");
+    }
+
+    #[test]
     fn a_restart_requeues_a_run_that_never_had_a_box_without_marking_or_counting_it() {
         // mf-8o9.2: a queued run only waited for a box, so nothing of it was cut off: it goes back
         // to the spool as it was, with no "the server stopped during this run" and no count.

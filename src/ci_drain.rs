@@ -121,6 +121,11 @@ pub(crate) struct InFlight {
 
 pub(crate) static IN_FLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
 
+/// Whether this process has a run of `repo`@`sha` in flight (mf-kf7v).
+pub(crate) fn in_flight_now(repo: &str, sha: &str) -> bool {
+    IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|f| f.repo == repo && f.sha == sha)
+}
+
 /// Done with spool row `id`: its flight goes, and only its own.
 pub(crate) fn flight_done(id: i64) {
     IN_FLIGHT.lock().unwrap().retain(|f| f.spool != Some(id));
