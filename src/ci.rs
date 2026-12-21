@@ -1851,6 +1851,21 @@ thread_local! {
     static GIT_READS: std::cell::RefCell<Option<ci_spawn::GitReads>> = const { std::cell::RefCell::new(None) };
 }
 
+/// A job box's warm directories (mf-9yp.1): the ones its workflow declares (`warm: []`, none), else
+/// its runner profile's warm cargo target directory (`warm_target`), with `CARGO_TARGET_DIR` set.
+fn warm_declared(job: &PlannedJob, profile: &Profile) -> Vec<workflow::WarmDir> {
+    match &job.warm {
+        Some(w) => w.clone(),
+        None if profile.warm_target => vec![workflow::WarmDir { path: ci_spawn::WARM_TARGET.into(), env: Some("CARGO_TARGET_DIR".into()) }],
+        None => vec![],
+    }
+}
+
+/// Whether one of two paths is the other or inside it.
+fn paths_meet(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 /// `lines` put after a run.sh's `#!` line, before the rest (mf-zpy's git setup); as is when empty.
 fn git_lines_first(script: &str, lines: &str) -> String {
     if lines.is_empty() {
@@ -2849,12 +2864,24 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         GIT_READS.with(|g| *g.borrow_mut() = git_reads.clone());
         let mut prelude = box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays);
         prelude = git_lines_first(&prelude, &r.git.box_lines(git_reads.as_ref()));
-        // A warm cargo build directory (mf-9yp): wicket mounts the key's last published build at
-        // this path, so cargo rebuilds only what changed since.
-        if profile.warm_target {
-            prelude = git_lines_first(&prelude, &format!("export CARGO_TARGET_DIR={}\n", ci_spawn::WARM_TARGET));
+        // Warm directories (mf-9yp): wicket mounts each key's last published build at its path, so
+        // cargo rebuilds only what changed since. The job's own `warm:` (mf-9yp.1), else its
+        // profile's warm cargo target directory.
+        let warm_decl = warm_declared(job, profile);
+        // A path the profile links or copies into the box is the profile's: a warm mount there
+        // would fight it, so that directory starts without one.
+        let (warm_decl, clash): (Vec<_>, Vec<_>) = warm_decl.into_iter().partition(|w| !profile.ro_binds.iter().chain(&profile.overlays).any(|(_, at)| paths_meet(Path::new(&w.path), at)));
+        for w in &clash {
+            setup_retrying(log_path, || crate::ci_worker::append_log(log_path, format!("microforge: warm: {} is where the runner profile puts a path of its own: no warm directory there\n", w.path).as_bytes()))?;
+        }
+        let exports: String = warm_decl.iter().filter_map(|w| w.env.as_ref().map(|k| format!("export {k}={}\n", w.path))).collect();
+        if !exports.is_empty() {
+            prelude = git_lines_first(&prelude, &exports);
+        }
+        if !warm_decl.is_empty() {
             // What the box finds there at start says whether a base was mounted (mf-9yp.2).
-            prelude = git_lines_first(&prelude, &ci_spawn::warm_probe(&[ci_spawn::WARM_TARGET]));
+            let paths: Vec<&str> = warm_decl.iter().map(|w| w.path.as_str()).collect();
+            prelude = git_lines_first(&prelude, &ci_spawn::warm_probe(&paths));
         }
         if let Some(p) = publish {
             prelude = with_publish_upload(&prelude, "\"$MF_BOX\"", &p.files);
@@ -2883,8 +2910,10 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 None
             }
         };
-        // Only a run on main publishes a new base (never a branch's: its build scripts are untrusted).
-        let mut warm = if profile.warm_target { ci_spawn::warm_dirs(ctx.repo_name, &job.id, profile.boxed.image.as_deref(), env.get("RUSTUP_TOOLCHAIN").map(String::as_str), ctx.git_ref) } else { vec![] };
+        // Only a run on main publishes a new base (never a branch's: its build scripts are untrusted),
+        // whatever its workflow declares.
+        let warm_paths: Vec<&str> = warm_decl.iter().map(|w| w.path.as_str()).collect();
+        let mut warm = ci_spawn::warm_dirs_at(ctx.repo_name, &job.id, &warm_paths, profile.boxed.image.as_deref(), env.get("RUSTUP_TOOLCHAIN").map(String::as_str), ctx.git_ref);
         // And of a commit that is on main (mf-22u), as a publishing job's files are.
         for w in &mut warm {
             w.publish &= ctx.may_publish;
@@ -5013,6 +5042,54 @@ right: 2</failure></testcase>
         assert!(!run_sh(1).contains("CARGO_TARGET_DIR"), "{}", run_sh(1));
     }
 
+    #[test]
+    fn a_jobs_declared_warm_directories_reach_its_box_keyed_by_mf_and_published_only_on_main() {
+        // mf-9yp.1: a job's `warm:` replaces its profile's default; `warm: []` turns it off; a
+        // branch declaring warm directories publishes none of them.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let boxes = f.d.path().join("boxes");
+        let (gw, asks) = crate::ci_spawn::box_gateway(feed, boxes.clone(), [plan(), plan(), plan(), plan(), plan(), plan()]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\nRUSTUP_TOOLCHAIN = \"1.90\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n[ci.profile.warm]\nwarm_target = true\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = |n: u32| {
+            format!(
+                "# {n}\njobs:\n  a:\n    runs-on: warm\n    steps:\n      - run: 'true'\n  b:\n    runs-on: warm\n    needs: a\n    warm: []\n    steps:\n      - run: 'true'\n  c:\n    needs: b\n    warm:\n      - {{ path: target, env: CARGO_TARGET_DIR }}\n      - node_modules\n    steps:\n      - run: 'true'\n"
+            )
+        };
+        let branch = f.commit_file("agent/mf-9yp.1-warm", Some("main"), ".mf/workflows/ci.yml", &workflow(1));
+        let main = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &workflow(2));
+        for (git_ref, sha) in [("refs/heads/agent/mf-9yp.1-warm", branch), ("refs/heads/main", main)] {
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+            run_commit(&f.forge, &job, None).unwrap();
+        }
+        let a = asks.lock().unwrap().clone();
+        assert_eq!(a.len(), 6, "{a:?}");
+        let key = |job: &str, path: &str| format!("mf-ci/v1/r/ci/{job}/workspace/{path}/default-image/1.90");
+        for (run, publish) in [(0, false), (1, true)] {
+            let (ja, jb, jc) = (&a[run * 3].4, &a[run * 3 + 1].4, &a[run * 3 + 2].4);
+            assert_eq!(ja, &serde_json::json!([{ "path": "/workspace/target", "key": key("a", "target"), "publish": publish }]), "none declared: the profile's default");
+            assert!(jb.is_null(), "warm: [] turns the profile's default off: {jb:?}");
+            assert_eq!(
+                jc,
+                &serde_json::json!([{ "path": "/workspace/target", "key": key("c", "target"), "publish": publish }, { "path": "/workspace/node_modules", "key": key("c", "node_modules"), "publish": publish }]),
+                "a profile without warm_target gets what the job declares"
+            );
+        }
+        let run_sh = |i: usize| std::fs::read_to_string(boxes.join(format!("box{i}/run.sh"))).unwrap();
+        assert!(run_sh(0).contains("export CARGO_TARGET_DIR=/workspace/target"), "{}", run_sh(0));
+        assert!(!run_sh(1).contains("CARGO_TARGET_DIR") && !run_sh(1).contains("microforge: warm:"), "{}", run_sh(1));
+        assert!(run_sh(2).contains("export CARGO_TARGET_DIR=/workspace/target"), "{}", run_sh(2));
+        assert!(run_sh(2).contains("for d in '/workspace/target' '/workspace/node_modules'; do"), "both are probed: {}", run_sh(2));
+    }
+
     /// A profile with `fetch = true`, as `[ci]` and `[ci.profile.*]` give one.
     fn fetch_profile() -> Profile {
         Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, warm_target: false, prefer: vec![], only: vec![] }
@@ -5399,7 +5476,7 @@ right: 2</failure></testcase>
     use crate::ci_workers::{REQUEUE_MAX, REQUEUED, adopt_boxes, interrupted, owner_gone, recover, sweep_work, take};
 
     fn job(id: &str) -> PlannedJob {
-        PlannedJob { id: id.into(), runs_on: "default".into(), lfs: false, needs: vec![], env: BTreeMap::new(), timeout_minutes: None, continue_on_error: false, publish: None, steps: vec![], notice: None }
+        PlannedJob { id: id.into(), runs_on: "default".into(), lfs: false, needs: vec![], env: BTreeMap::new(), timeout_minutes: None, continue_on_error: false, publish: None, warm: None, steps: vec![], notice: None }
     }
 
     #[test]

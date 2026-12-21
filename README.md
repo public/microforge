@@ -610,6 +610,20 @@ git config --global credential.https://home1.local:20000.helper \
   fetch box keeps nothing warm. mf's own zone must declare the same path and key (wicket refuses
   a warm entry its parent doesn't declare): turn it on only once it does. A fresh checkout's new
   mtimes make cargo rebuild the workspace's own crates, not the registry's.
+- **A job's own warm directories (`warm:`, sandbox = "spawn", mf-9yp.1):** a job in
+  `.mf/workflows/*.yml` may say which directories are worth keeping warm, as `warm: [target]` (a
+  path under `/workspace`, beside the checkout `/workspace/work`) or
+  `warm: [{ path: /workspace/target, env: CARGO_TARGET_DIR }]` (`env` names a variable the job
+  gets set to the path). It replaces its profile's `warm_target` default; `warm: []` turns that
+  off. Paths are as wicket takes them (absolute under `/workspace`, segments of `a-z`, `0-9`, `_`
+  and `-`, a leading `.` allowed), never mf's own (`work`, `out`, `job.sh`, `run.sh`, `.mf*`), none
+  twice or inside another, at most 4. The workflow names the directory, nothing else: mf builds
+  the key (`mf-ci/v1/<repo>/<job>/<path>/<image>/<toolchain>`) and decides whether a run publishes
+  as for `warm_target`, so a branch's workflow can name a warm directory but never publish one.
+  Each path must also be declared in mf's own zone (a `key_prefix` entry for that path, as
+  `deploy/wicket/mf.yaml` has for `/workspace/target`): wicket refuses one it doesn't, and the job
+  then starts cold, saying so. A path the runner profile links or copies into the box is the
+  profile's: no warm directory there.
 - **On main, only the newest commit's runner jobs run (mf-chb.9).** When a main commit queues a
   runner job, the same job still waiting for a runner for an older main commit of that repo is
   skipped ("superseded by a newer main commit"): the newer commit holds everything before it. The

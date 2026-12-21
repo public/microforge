@@ -30,6 +30,8 @@
 //!     needs: [lint]
 //!     timeout-minutes: 30              # capped by the profile
 //!     env: { RUST_BACKTRACE: "1" }
+//!     warm:                            # kept warm between runs (spawn sandbox; mf-9yp.1)
+//!       - { path: target, env: CARGO_TARGET_DIR }   # /workspace/target; [] turns the profile's off
 //!     steps:
 //!       - name: tests
 //!         run: cargo test --offline --locked
@@ -170,6 +172,85 @@ pub struct Job {
     /// being brought to green, such as new suites.
     #[serde(rename = "continue-on-error", default)]
     pub continue_on_error: bool,
+    /// Directories its job box keeps warm between runs (mf-9yp.1): left out, the runner profile's
+    /// default (`warm_target`); `[]`, none.
+    pub warm: Option<Vec<WarmEntry>>,
+}
+
+/// One of a job's `warm:` entries (mf-9yp.1): a path (`target`, under `/workspace`; or
+/// `/workspace/target`), or `{ path, env }`, where `env` names a variable the job gets set to it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum WarmEntry {
+    Path(String),
+    Dir(WarmSpec),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmSpec {
+    pub path: String,
+    pub env: Option<String>,
+}
+
+/// A warm directory a job declared, checked: its absolute path in the box, and the variable set to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WarmDir {
+    pub path: String,
+    pub env: Option<String>,
+}
+
+/// How many warm directories a job may declare.
+pub const WARM_MAX: usize = 4;
+
+/// What a job box keeps beside its checkout under `/workspace`, which a warm directory mounted
+/// over would hide: the checkout (`work`), `$MF_OUT` (`out`), its scripts, and mf's own `.mf-*`.
+const WARM_RESERVED: [&str; 4] = ["work", "out", "job.sh", "run.sh"];
+
+/// A job's `warm:` entries, checked (mf-9yp.1): each path as wicket takes a warm path (absolute
+/// under `/workspace`, segments of `[a-z0-9_-]`, a leading `.` allowed, at most 255 bytes), a
+/// relative one taken under `/workspace`; none of mf's own paths in the box; no path twice or
+/// inside another; each `env` a shell variable name, none twice; at most [`WARM_MAX`].
+fn check_warm(entries: &[WarmEntry]) -> Result<Vec<WarmDir>> {
+    if entries.len() > WARM_MAX {
+        bail!("{} directories: at most {WARM_MAX}", entries.len());
+    }
+    let mut out: Vec<WarmDir> = vec![];
+    for e in entries {
+        let (path, env) = match e {
+            WarmEntry::Path(p) => (p.as_str(), None),
+            WarmEntry::Dir(d) => (d.path.as_str(), d.env.clone()),
+        };
+        let abs = if path.starts_with('/') { path.trim_end_matches('/').to_string() } else { format!("/workspace/{}", path.trim_end_matches('/')) };
+        let Some(rest) = abs.strip_prefix("/workspace/") else { bail!("{path:?}: a warm directory is under /workspace") };
+        let segment_ok = |s: &str| {
+            let s = s.strip_prefix('.').unwrap_or(s);
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        };
+        if abs.len() > 255 || !rest.split('/').all(segment_ok) {
+            bail!("{path:?}: a warm directory's path is segments of a-z, 0-9, '_' or '-' (a leading '.' allowed) under /workspace, at most 255 bytes");
+        }
+        let top = rest.split('/').next().unwrap_or_default();
+        if WARM_RESERVED.contains(&top) || top.starts_with(".mf") {
+            bail!("{path:?}: /workspace/{top} is mf's own in the job box");
+        }
+        if let Some(k) = &env
+            && !valid_env_key(k)
+        {
+            bail!("{path:?}: env {k:?} is not a shell variable name");
+        }
+        for o in &out {
+            let inside = |a: &str, b: &str| a == b || a.starts_with(&format!("{b}/"));
+            if inside(&abs, &o.path) || inside(&o.path, &abs) {
+                bail!("{path:?}: the same directory as, or nested with, {:?}", o.path);
+            }
+            if env.is_some() && env == o.env {
+                bail!("{path:?}: env {:?} is set for {:?} already", env.as_deref().unwrap_or_default(), o.path);
+            }
+        }
+        out.push(WarmDir { path: abs, env });
+    }
+    Ok(out)
 }
 
 /// `publish:` in a job (mf-22u): when the job passes in a run on the repo's main, mf publishes
@@ -249,6 +330,8 @@ pub struct PlannedJob {
     pub continue_on_error: bool,
     pub steps: Vec<PlannedStep>,
     pub publish: Option<Publish>,
+    /// Its declared warm directories (mf-9yp.1): None, the runner profile's default.
+    pub warm: Option<Vec<WarmDir>>,
     /// What mf says at the top of the job's log: why it runs as it does (mf-spl.6).
     pub notice: Option<String>,
 }
@@ -371,6 +454,10 @@ pub fn plan_for(files: &[(String, String)], branch: &str, trigger: Trigger) -> R
                 publish: match &j.publish {
                     None => None,
                     Some(p) => Some(check_publish(p).with_context(|| format!("{DIR}/{stem}.yml: job {id:?}: publish"))?),
+                },
+                warm: match &j.warm {
+                    None => None,
+                    Some(w) => Some(check_warm(w).with_context(|| format!("{DIR}/{stem}.yml: job {id:?}: warm"))?),
                 },
                 notice: None,
                 steps: j
@@ -553,6 +640,49 @@ jobs:
         assert_eq!(p[1].env["A"], "1");
         assert_eq!(p[0].steps[0].name, "fmt");
         assert_eq!(p[1].steps[0].name, "step 1");
+    }
+
+    #[test]
+    fn a_job_declares_its_warm_directories() {
+        // mf-9yp.1: the repo says what's worth keeping warm; mf keys and publishes it.
+        let wf = |warm: &str| format!("jobs:\n  t:\n    steps:\n      - run: 'true'\n{warm}");
+        let warm = |w: &str| plan(&[("ci".into(), wf(w))], "main").map(|p| p[0].warm.clone());
+        assert_eq!(warm("").unwrap(), None, "none declared: the profile's default");
+        assert_eq!(warm("    warm: []\n").unwrap(), Some(vec![]), "[] turns it off");
+        let d = |p: &str, e: Option<&str>| WarmDir { path: p.into(), env: e.map(Into::into) };
+        assert_eq!(warm("    warm: [target]\n").unwrap(), Some(vec![d("/workspace/target", None)]), "a relative path is under /workspace");
+        assert_eq!(
+            warm("    warm:\n      - { path: /workspace/target, env: CARGO_TARGET_DIR }\n      - .cache/npm\n      - node_modules/\n").unwrap(),
+            Some(vec![d("/workspace/target", Some("CARGO_TARGET_DIR")), d("/workspace/.cache/npm", None), d("/workspace/node_modules", None)])
+        );
+        let bad = |w: &str| format!("{:#}", warm(w).unwrap_err());
+        for (w, says) in [
+            ("    warm: [/tmp/target]\n", "under /workspace"),
+            ("    warm: [/workspace]\n", "under /workspace"),
+            ("    warm: [/workspacex/t]\n", "under /workspace"),
+            ("    warm: [../etc]\n", "segments of"),
+            ("    warm: [a/./b]\n", "segments of"),
+            ("    warm: [a//b]\n", "segments of"),
+            ("    warm: [Target]\n", "segments of"),
+            ("    warm: ['a b']\n", "segments of"),
+            ("    warm: [work]\n", "mf's own"),
+            ("    warm: [work/target]\n", "mf's own"),
+            ("    warm: [out]\n", "mf's own"),
+            ("    warm: [.mf-cache]\n", "mf's own"),
+            ("    warm: [target, /workspace/target]\n", "the same directory"),
+            ("    warm: [cache, cache/npm]\n", "nested"),
+            ("    warm: [cache/npm, cache]\n", "nested"),
+            ("    warm: [a, b, c, d, e]\n", "at most 4"),
+            ("    warm: [{ path: a, env: X }, { path: b, env: X }]\n", "set for"),
+            ("    warm: [{ path: a, env: 'not-a-name' }]\n", "not a shell variable name"),
+        ] {
+            let e = bad(w);
+            assert!(e.contains(says) && e.contains("job \"t\": warm"), "{w}: {e}");
+        }
+        let long = format!("    warm: [{}]\n", "a".repeat(250));
+        assert!(bad(&long).contains("at most 255 bytes"));
+        assert!(warm("    warm: [{ path: a, key: k }]\n").is_err(), "a workflow names no key: mf builds it");
+        assert!(warm("    warm: [{ path: a, publish: true }]\n").is_err(), "nor whether it publishes");
     }
 
     #[test]

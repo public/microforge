@@ -1157,12 +1157,12 @@
     /// A gateway for the boxes one run starts: each spawn runs the bootstrap here, in a directory
     /// of its own, as its plan says. Every spawn's `avoid` and `only` are kept, so a test sees
     /// what mf asked for.
-    pub(crate) fn box_gateway(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2]) -> (String, Arc<Mutex<Vec<BoxAsk>>>) {
+    pub(crate) fn box_gateway<const N: usize>(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; N]) -> (String, Arc<Mutex<Vec<BoxAsk>>>) {
         box_gateway_refusing(feed, base, plans, None)
     }
 
     /// `box_gateway`, with its first spawn refused with `refusal` (mf-a0a's reserve fallback test).
-    fn box_gateway_refusing(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; 2], refusal: Option<&'static str>) -> (String, Arc<Mutex<Vec<BoxAsk>>>) {
+    fn box_gateway_refusing<const N: usize>(feed: &Feed, base: std::path::PathBuf, plans: [BoxPlan; N], refusal: Option<&'static str>) -> (String, Arc<Mutex<Vec<BoxAsk>>>) {
         let mut refusal = refusal;
         let feed_port = feed.port;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();

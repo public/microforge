@@ -1321,8 +1321,22 @@ pub fn warm_key(repo: &str, job: &str, path: &str, image: Option<&str>, toolchai
 /// teardown calls warmdir::box_ended unconditionally), so a main run that fails or is killed
 /// mid-build still becomes the next base. That is safe for a cargo target directory: cargo writes a
 /// unit's fingerprint only once the unit is built, and rebuilds what lacks a valid one.
+#[cfg(test)]
 pub fn warm_dirs(repo: &str, job: &str, image: Option<&str>, toolchain: Option<&str>, git_ref: &str) -> Vec<Warm> {
-    vec![Warm { path: WARM_TARGET.into(), key: warm_key(repo, job, WARM_TARGET, image, toolchain), publish: git_ref == crate::base::MAIN }]
+    warm_dirs_at(repo, job, &[WARM_TARGET], image, toolchain, git_ref)
+}
+
+/// `warm_dirs` for the directories at `paths` (a job's own `warm:`, mf-9yp.1): each keyed by its
+/// path too, and published as [`warm_publishes`] says, whatever the workflow asked.
+pub fn warm_dirs_at(repo: &str, job: &str, paths: &[&str], image: Option<&str>, toolchain: Option<&str>, git_ref: &str) -> Vec<Warm> {
+    let publish = warm_publishes(git_ref);
+    paths.iter().map(|p| Warm { path: (*p).into(), key: warm_key(repo, job, p, image, toolchain), publish }).collect()
+}
+
+/// Whether a run on `git_ref` publishes its job boxes' warm directories: mf's policy, the one place
+/// it is decided (a workflow names directories, never whether they publish).
+pub fn warm_publishes(git_ref: &str) -> bool {
+    git_ref == crate::base::MAIN
 }
 
 /// What a job's log and mf's server log say of a box's warm directories once it has started
