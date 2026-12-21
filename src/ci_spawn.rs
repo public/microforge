@@ -2985,7 +2985,7 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
         Err(e) => return done(forget_adopted(feed, b, root, Err(e)), None),
     };
     let timeout = Duration::from_secs(b.timeout_s.max(0) as u64);
-    let deadline = Instant::now() + timeout + grace(&r.gateway);
+    let deadline = adopted_deadline(b.started, timeout + grace(&r.gateway), chrono::Utc::now().timestamp(), Instant::now());
     let watch = Watch {
         secret: b.secret.clone(),
         run: (!b.run_id.is_empty()).then(|| b.run_id.clone()),
@@ -2999,6 +2999,15 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
         started: true,
     };
     ticker_for(&r.gateway).watch(Box::new(Adopted { feed, b: b.clone(), root: root.to_path_buf(), watch, done: Some(done) }));
+}
+
+/// When an adopted box's time is up (mf-0uzg): `limit` (its timeout and grace) from its recorded
+/// start, as if no restart had happened, so a box that hangs across restarts isn't given its whole
+/// timeout again by each one. With no start recorded (0), or one in the future (a clock moved
+/// back), its time counts from now, as before.
+fn adopted_deadline(started: i64, limit: Duration, now_unix: i64, now: Instant) -> Instant {
+    let ran = if started > 0 { Duration::from_secs(now_unix.saturating_sub(started).max(0) as u64) } else { Duration::ZERO };
+    now + limit.saturating_sub(ran)
 }
 
 /// An adopted box's slot in the feed, with the secret it knows, and its log said so.

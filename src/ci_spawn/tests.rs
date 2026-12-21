@@ -1949,3 +1949,14 @@ fn a_freed_local_job_slot_goes_to_the_first_waiting_job_in_the_lines_order() {
     }
     assert_eq!(*order.lock().unwrap(), vec!["main", "queue", "branch, older", "branch, newer"]);
 }
+
+#[test]
+fn an_adopted_boxs_deadline_counts_from_its_recorded_start() {
+    // mf-0uzg: a restart doesn't give an adopted box its whole timeout again.
+    let now = Instant::now();
+    let limit = Duration::from_secs(60);
+    assert_eq!(adopted_deadline(1_000, limit, 1_020, now), now + Duration::from_secs(40), "20s of its 60 were used before the restart");
+    assert_eq!(adopted_deadline(1_000, limit, 5_000, now), now, "started long ago: its time is up at once");
+    assert_eq!(adopted_deadline(0, limit, 5_000, now), now + limit, "no start recorded: the old rule, from now");
+    assert_eq!(adopted_deadline(6_000, limit, 5_000, now), now + limit, "a start in the future (the clock moved back): from now");
+}

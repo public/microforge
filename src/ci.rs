@@ -3722,6 +3722,54 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn a_box_started_long_ago_times_out_at_once_when_a_restart_adopts_it() {
+        // mf-0uzg: an adopted box's time counts from its recorded start, not from the restart. A box
+        // whose spawn was answered an hour ago, with a 60s timeout, is past it: the restart that
+        // adopts it ends its job as timed out at once, instead of giving it 60s (and grace) again.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, _run, _done) = crate::ci_spawn::restart_gateway(feed, children.path().to_path_buf());
+        // A fresh timeout from the restart would be 60s and this grace: far past the wait below.
+        crate::ci_spawn::set_test_grace(&gw, Duration::from_secs(60));
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit_file("agent/mf-0uzg", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        let go = children.path().join("go");
+        // It hangs until the test ends it.
+        let script = format!("echo before-the-restart > \"$MF_BOX/started\"\nwhile [ ! -e {go} ]; do sleep 0.05; done\nexit 0\n", go = go.display());
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), &script);
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        record.worker = "old:gone".into();
+        record.started = chrono::Utc::now().timestamp() - 3600;
+        crate::store::spawn_box_add(&crate::store::open(&f.forge.root.dir).unwrap(), &record).unwrap();
+        wait_for("the old box to fetch its payload and run", || children.path().join("started").exists().then_some(()));
+        feed.drop_slot(&record.secret);
+
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let restarted = Instant::now();
+        recover(&forge, chrono::Utc::now());
+        let note = wait_for("the adopted job's verdict", || {
+            let n = f.forge.ci_note(&f.bare, &sha).ok().flatten()?;
+            (n.status != "running" && n.status != "queued").then_some(n)
+        });
+        let took = restarted.elapsed();
+        std::fs::write(&go, "").unwrap();
+        assert_eq!(note.jobs[0].status, "fail", "{note:?}");
+        assert!(note.jobs[0].summary.as_deref().is_some_and(|s| s.contains("timed out")), "{note:?}");
+        assert!(took < Duration::from_secs(60), "timed out at once, not after a fresh timeout: {took:?}");
+        drop(holder);
+    }
+
+    #[test]
     fn a_box_up_before_its_note_turned_running_is_adopted_not_stopped() {
         // mf-8o9.2 review: a run is queued until follow_admission flips it, up to a tick after its
         // box started. A restart in that window adopts the running box as it did when the note said
