@@ -148,14 +148,24 @@ box directory and the upload paths. The record goes when mf sees the box end.
 
 At start, before `interrupted` marks runs and before a stopped worker's claims are dropped, the
 new mf listens on the same `[ci.spawn] feed_port` and asks wicket (`children`) which recorded runs
-still run. A run whose every unfinished job has a running job box is taken over rather than queued:
-its note names this worker, its spool row stays claimed, and a resume thread continues the same
-run from the old note (`run_commit` with an adopted box per job), waiting on each box's log and
-exit through a feed slot with the secret the box already knows, then writing the job result and
-the run's verdict as it would have. The sweep keeps an adopted box's working directory. A box
-wicket says has ended was never adopted: its record goes, and the run is queued again as any
-restart's was. Fetch boxes don't outlive mf (no job thread would come back for their result), so
-their runs are queued again. Runner jobs keep their own takeover (mf-7b2.27).
+still run. A run is never queued again while one of its boxes runs (mf-8o9.3.3): a run with at
+least one open job whose job box still runs is taken over. Its note names this worker, its spool
+row stays claimed, and the same run continues from the old note (`resume_run`). Each running box
+gets a feed slot again with the secret it already knows, and its gateway's ticker watches it as
+it watches a box this process started (`Adopted`, beside mf-8o9.3.5's `Running`): no job thread
+waits for it, and its end goes to `Run::adopted_end`, which reads its results and writes the job's
+verdict as it would have. The run's other open jobs (their box ended while mf was down, or was
+never recorded) are queued again inside the resumed run and start new boxes through the line;
+their old boxes are stopped (the feed answers their `alive` with 410) and their records go. Jobs
+that already have a verdict on the note never start again (`Machine::resumed`). The sweep keeps an
+adopted box's working directory. A run with no running job box left is queued again as any
+restart's was, in the spool row its gone worker had claimed, so it keeps its place. Fetch boxes
+don't outlive mf (no job would come back for their result), so they are stopped. Runner jobs keep
+their own takeover (mf-7b2.27).
+
+`children` is asked three times, a few seconds apart, before a restart gives up on adoption. If it
+gives up, the runs are queued again, and never silently: each run's audit log gets a
+`ci_unadopted` event and each job box's log a line saying why.
 
 ## What one process may still assume (mf-chb.7)
 

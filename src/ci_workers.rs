@@ -174,11 +174,15 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
     if let Err(e) = feed.offer_to_children(&r.gateway) {
         eprintln!("mf ci: offering the job feed to the boxes a stopped server started: {e:#}");
     }
-    let running = match ci_spawn::children_running(r) {
+    let running = match children_retrying(r) {
         Ok(m) => m,
         Err(e) => {
-            // Wicket didn't say: no box is safe to adopt, and the runs are queued again.
-            eprintln!("mf ci: asking wicket for the boxes a stopped server started: {e:#}");
+            // Wicket didn't say, however often asked: no box is safe to adopt, and the runs are
+            // queued again. Never silently (mf-8o9.3.3): each run's audit log and each box's job log
+            // say why.
+            let why = format!("the restarted server couldn't ask wicket which of its boxes still run ({e:#}): they were stopped and the run queued again");
+            eprintln!("mf ci: {why}");
+            say_unadopted(forge, &records, &why);
             for b in &records {
                 stop_unadopted_box(feed, &c, b);
             }
@@ -230,11 +234,13 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         // No recorded job box for this job: either it was waiting for room, or the old mf died
         // between wicket answering its spawn and the spawn_boxes record being written. Neither can
         // be adopted; starting it again is no worse than the old whole-run requeue, which did too.
-        let no_box_record = |job: &str| !boxes.iter().any(|b| b.job_box && b.job == job);
-        let adoptable = !open.is_empty() && open.iter().any(|job| running_box(job)) && open.iter().all(|job| running_box(job) || no_box_record(job));
+        // A job whose box ended while mf was down (its status went to a feed that is gone) starts
+        // again too, in the resumed run: a run is never queued again while one of its boxes runs
+        // (mf-8o9.3.3; it used to be, and the running boxes were stopped).
+        let adoptable = open.iter().any(|job| running_box(job));
         if !adoptable {
-            // A box that ended meanwhile, or a run with no running box left, is queued again as
-            // any restart's run was; its boxes are stopped so they don't outlive their feed.
+            // A run with no running box left is queued again as any restart's run was; its boxes
+            // are stopped so they don't outlive their feed.
             for b in &boxes {
                 stop_unadopted_box(feed, &c, b);
             }
@@ -244,8 +250,14 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         resume_note.worker = Some(me().to_string());
         // Its boxes run, whatever the note said when the old server stopped.
         resume_note.status = "running".into();
-        for j in resume_note.jobs.iter_mut().filter(|j| j.status == "queued" && running_box(&j.job)) {
-            j.status = "running".into();
+        for j in resume_note.jobs.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")) {
+            if running_box(&j.job) {
+                j.status = "running".into();
+            } else {
+                // It starts again in the resumed run: queued until its new box runs.
+                j.status = "queued".into();
+                j.box_started = None;
+            }
         }
         if let Err(e) = crate::forge::InProcess::new(forge).post_result(&name, &resume_note) {
             eprintln!("mf ci: {name}@{sha}: taking over its boxes: {e:?}");
@@ -277,6 +289,49 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         adoptions.push(BoxAdoption { repo: name, sha, resume: Resume { note: resume_note, boxes: adopted, spool } });
     }
     (adoptions, keep)
+}
+
+/// How often, and how far apart, a restart asks wicket which boxes still run before it gives up.
+const CHILDREN_TRIES: u32 = 3;
+const CHILDREN_BACKOFF: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(5) };
+
+/// wicket's `children`, asked again after a failure (mf-8o9.3.3): a gateway briefly away must not
+/// cost the restart every running box.
+fn children_retrying(r: &ci_spawn::SpawnRunner) -> Result<HashMap<String, bool>> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match ci_spawn::children_running(r) {
+            Ok(m) => return Ok(m),
+            Err(e) if tries >= CHILDREN_TRIES => return Err(e.context(format!("asked {tries} times"))),
+            Err(e) => {
+                eprintln!("mf ci: asking wicket for the boxes a stopped server started (try {tries} of {CHILDREN_TRIES}): {e:#}");
+                std::thread::sleep(CHILDREN_BACKOFF * tries);
+            }
+        }
+    }
+}
+
+/// Says why a restart adopted none of these boxes: in each run's audit log (`ci_unadopted`) and in
+/// each job box's job log.
+fn say_unadopted(forge: &Forge, records: &[crate::store::SpawnBox], why: &str) {
+    let mf = crate::config::Principal { user: "mf".into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    let mut runs: Vec<(&str, &str, i64)> = records.iter().map(|b| (b.repo.as_str(), b.sha.as_str(), b.run)).collect();
+    runs.sort();
+    runs.dedup();
+    for (name, sha, run) in runs {
+        match forge.repo(name) {
+            Ok(repo) => {
+                forge.audit(&repo, &mf, "ci_unadopted", serde_json::json!({ "sha": sha, "run": run, "why": why }));
+            }
+            Err(e) => eprintln!("mf ci: {name}: auditing its unadopted boxes: {e:?}"),
+        }
+    }
+    for b in records.iter().filter(|b| b.job_box) {
+        if let Err(e) = crate::ci_worker::append_log(Path::new(&b.log), format!("microforge: {why}\n").as_bytes()) {
+            eprintln!("mf ci: {}: saying why its box wasn't adopted: {e:#}", b.log);
+        }
+    }
 }
 
 /// What gone workers left: their runs marked interrupted, their claims dropped, their jobs'

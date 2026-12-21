@@ -2267,7 +2267,7 @@ impl Waiting {
             // Its box runs with no thread of its own: the ticker watches it (mf-8o9.3.5).
             Ok(Asked::Running(watch)) => {
                 drop(slot);
-                ticker_for(&self.p.r.gateway).watch(Running { waiting: self, watch });
+                ticker_for(&self.p.r.gateway).watch(Box::new(Running { waiting: self, watch }));
             }
             Ok(Asked::NoRoom(why)) => self.no_room(&why, Some(slot)),
             Err(e) => self.over(e, Some(slot)),
@@ -2324,13 +2324,27 @@ impl crate::ci_line::Waiter for Waiting {
     }
 }
 
+/// A box its gateway's ticker watches with no thread of its own: a job box this process started
+/// (mf-8o9.3.5) or one a restart adopted (mf-8o9.3.3).
+trait Watched: Send {
+    fn watch(&self) -> &Watch;
+    /// One look at it (`step`): what it came to, once it is over.
+    fn step(&mut self, now: Instant) -> Option<Try>;
+    /// It is over: on a short thread of its own, with that thread's place under MAX_JOB_THREADS.
+    fn over(self: Box<Self>, t: Try, slot: JobThread);
+}
+
 /// A job box wicket started, watched by its gateway's ticker with no thread of its own (mf-8o9.3.5).
 struct Running {
     waiting: Waiting,
     watch: Watch,
 }
 
-impl Running {
+impl Watched for Running {
+    fn watch(&self) -> &Watch {
+        &self.watch
+    }
+
     fn step(&mut self, now: Instant) -> Option<Try> {
         let Running { waiting, watch } = self;
         let locals = &mut waiting.p.locals;
@@ -2340,6 +2354,51 @@ impl Running {
             box_started_now();
             locals.leave();
         })
+    }
+
+    fn over(self: Box<Self>, t: Try, slot: JobThread) {
+        self.waiting.box_over(t, slot);
+    }
+}
+
+/// A job box a restarted mf adopted (mf-vgm), watched by its gateway's ticker like one it started
+/// (mf-8o9.3.3): no thread waits for it. Its run already knows it started.
+struct Adopted {
+    feed: &'static Feed,
+    b: crate::store::SpawnBox,
+    root: std::path::PathBuf,
+    watch: Watch,
+    done: Option<BoxDone>,
+}
+
+impl Watched for Adopted {
+    fn watch(&self) -> &Watch {
+        &self.watch
+    }
+
+    fn step(&mut self, now: Instant) -> Option<Try> {
+        step(&mut self.watch, self.feed, now, &mut || {})
+    }
+
+    fn over(mut self: Box<Self>, t: Try, slot: JobThread) {
+        // An adopted box had fetched its payload, so no end of it is for want of room.
+        let ended = match t {
+            Try::Ended(e) => e,
+            Try::NoRoom(why) => Ended::Box(why),
+        };
+        let end = forget_adopted(self.feed, &self.b, &self.root, Ok(ended));
+        if let Some(done) = self.done.take() {
+            done(end, Some(slot));
+        }
+    }
+}
+
+impl Drop for Adopted {
+    fn drop(&mut self) {
+        // Never dropped unended in practice; if it were (a panic in the ticker), its job still ends.
+        if let Some(done) = self.done.take() {
+            std::thread::spawn(move || done(Err(anyhow::anyhow!("mf: the wait for its adopted box was dropped")), Some(job_thread_granted())));
+        }
     }
 }
 
@@ -2363,7 +2422,7 @@ struct Ticker {
 
 #[derive(Default)]
 struct Ticking {
-    boxes: Vec<Running>,
+    boxes: Vec<Box<dyn Watched>>,
     /// The ticking thread has the boxes out to step them.
     stepping: bool,
     /// Whether the ticking thread runs.
@@ -2405,7 +2464,7 @@ impl Ticker {
     }
 
     /// Watches a box wicket has started, until it is over.
-    fn watch(self: &Arc<Self>, b: Running) {
+    fn watch(self: &Arc<Self>, b: Box<dyn Watched>) {
         let mut st = self.st.lock().unwrap();
         st.boxes.push(b);
         st.events = st.events.wrapping_add(1);
@@ -2421,7 +2480,7 @@ impl Ticker {
             let t = Arc::clone(self);
             std::thread::spawn(move || t.tick());
         }
-        if !st.reading && st.boxes.iter().any(|b| b.watch.awaits_end()) {
+        if !st.reading && st.boxes.iter().any(|b| b.watch().awaits_end()) {
             st.reading = true;
             let t = Arc::clone(self);
             std::thread::spawn(move || t.read());
@@ -2433,6 +2492,15 @@ impl Ticker {
     fn watching(&self) -> usize {
         self.st.lock().unwrap().boxes.len()
     }
+}
+
+/// How many boxes `gateway`'s ticker watches now (tests).
+#[cfg(test)]
+pub(crate) fn watched_now(gateway: &str) -> usize {
+    ticker_for(gateway).watching()
+}
+
+impl Ticker {
 
     fn tick(self: Arc<Self>) {
         /// A panic here drops the boxes it had out (each one's job then ends as an error) and must
@@ -2475,7 +2543,7 @@ impl Ticker {
             // Reading its results and ending its job is work: a short thread of its own, never the
             // ticker's.
             for (b, t) in over {
-                std::thread::spawn(move || b.waiting.box_over(t, job_thread_granted()));
+                std::thread::spawn(move || b.over(t, job_thread_granted()));
             }
             let st = self.st.lock().unwrap();
             if st.events == seen && !st.boxes.is_empty() {
@@ -2492,7 +2560,7 @@ impl Ticker {
         loop {
             {
                 let mut st = self.st.lock().unwrap();
-                if !st.stepping && !st.boxes.iter().any(|b| b.watch.awaits_end()) {
+                if !st.stepping && !st.boxes.iter().any(|b| b.watch().awaits_end()) {
                     st.reading = false;
                     return;
                 }
@@ -2805,17 +2873,43 @@ fn parse_children(said: &str) -> HashMap<String, bool> {
 }
 
 /// Adopts a box a restarted mf found still running (mf-vgm): re-creates its slot in the feed with
-/// the secret it already knows, waits for its exit as `run_child` does, then forgets its record.
-pub fn adopt_child(r: &SpawnRunner, feed: &Feed, b: &crate::store::SpawnBox, root: &Path) -> Result<BoxEnd> {
+/// the secret it already knows, and hands the box to its gateway's ticker, which watches it as it
+/// watches a box this process started (mf-8o9.3.3): no thread waits for it. `done` gets its end
+/// once its record is forgotten.
+pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::store::SpawnBox, root: &Path, done: BoxDone) {
+    let log = match adopt_slot(feed, b) {
+        Ok(log) => log,
+        Err(e) => return done(forget_adopted(feed, b, root, Err(e)), None),
+    };
+    let timeout = Duration::from_secs(b.timeout_s.max(0) as u64);
+    let deadline = Instant::now() + timeout + grace(&r.gateway);
+    let watch = Watch {
+        secret: b.secret.clone(),
+        run: (!b.run_id.is_empty()).then(|| b.run_id.clone()),
+        log,
+        job_box: true,
+        deadline,
+        // It fetched its payload under the old server: no start timeout is left to it.
+        start_by: deadline,
+        start_timeout: r.start_timeout,
+        ended_at: None,
+        started: true,
+    };
+    ticker_for(&r.gateway).watch(Box::new(Adopted { feed, b: b.clone(), root: root.to_path_buf(), watch, done: Some(done) }));
+}
+
+/// An adopted box's slot in the feed, with the secret it knows, and its log said so.
+fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox) -> Result<Arc<Mutex<File>>> {
     let log_path = std::path::PathBuf::from(&b.log);
     let f = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| anyhow::anyhow!("opening {}: {e}", log_path.display()))?;
+    let log = Arc::new(Mutex::new(f));
     let payload = b.tarball.clone().map(std::path::PathBuf::from).unwrap_or_default();
     // Its log may have been partly streamed before the restart: it is asked what mf has, and
     // starts from zero here so a broken stream sends the whole job log again rather than losing
     // its tail. A little duplication is better than a log with a hole in it.
     feed.slots.lock().unwrap().insert(b.secret.clone(), Slot {
         payload: Arc::new(payload),
-        log: Arc::new(Mutex::new(f)),
+        log: Arc::clone(&log),
         exit: None,
         fetched: true,
         result: b.result.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
@@ -2827,53 +2921,23 @@ pub fn adopt_child(r: &SpawnRunner, feed: &Feed, b: &crate::store::SpawnBox, roo
         // fetches again, and if it does it is refused, not given more.
         git: None,
     });
-    match std::fs::OpenOptions::new().append(true).open(&log_path) {
-        Ok(mut f) => append_log_best_effort(&mut f, &format!("microforge: adopted its job's box {} after a restart at {}: it is still running\n", b.run_id, crate::base::now())),
-        Err(e) => eprintln!("mf ci: opening {} for an adopted box's log: {e}", log_path.display()),
+    {
+        let mut f = log.lock().unwrap();
+        append_log_best_effort(&mut f, &format!("microforge: adopted its job's box {} after a restart at {}: it is still running\n", b.run_id, crate::base::now()));
     }
-    let ended = wait_adopted(r, feed, &b.secret, &b.run_id, Duration::from_secs(b.timeout_s.max(0) as u64));
+    Ok(log)
+}
+
+/// An adopted box is over: its slot and record go, and its end is said with the node it ran on.
+fn forget_adopted(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, ended: Result<Ended>) -> Result<BoxEnd> {
     let node = feed.node(&b.secret);
     feed.slots.lock().unwrap().remove(&b.secret);
     if let Ok(c) = crate::store::open(root)
-        && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret) {
-            eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
-        }
-    ended.map(|ended| BoxEnd { ended, node })
-}
-
-/// Waits for an adopted box's status or end, as `run_child` does, without spawning it again.
-fn wait_adopted(r: &SpawnRunner, feed: &Feed, secret: &str, run: &str, timeout: Duration) -> Result<Ended> {
-    let deadline = Instant::now() + timeout + GRACE;
-    let mut ended_at: Option<(Instant, String)> = None;
-    loop {
-        if let Some(c) = feed.exit(secret) {
-            return Ok(Ended::Exited(c));
-        }
-        if let Some((at, why)) = &ended_at {
-            // Its status may still be on its way after the box's end is known.
-            if at.elapsed() > Duration::from_secs(5) {
-                return Ok(Ended::Box(why.clone()));
-            }
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
-        }
-        if Instant::now() >= deadline {
-            return Ok(Ended::TimedOut);
-        }
-        if let Some(m) = ended_message(run) {
-            feed.note_node(secret, node_of_end(&m));
-            ended_at = Some((Instant::now(), m));
-            continue;
-        }
-        match call(&r.gateway, "await_message", json!({ "timeout_seconds": 2 }), Duration::from_secs(15)) {
-            Ok(m) if m.contains("run_finished") => file_ended(&m),
-            Ok(m) if m.contains("message_id") => {
-                eprintln!("mf ci: a message while waiting for adopted box {run}, not its end: {}", m.chars().take(300).collect::<String>());
-            }
-            Ok(_) => {}
-            Err(_) => std::thread::sleep(Duration::from_secs(2)),
-        }
+        && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret)
+    {
+        eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
     }
+    ended.map(|ended| BoxEnd { ended, node })
 }
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).

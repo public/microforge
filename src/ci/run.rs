@@ -63,6 +63,16 @@ impl Machine {
         Machine { started: vec![false; jobs], running: 0 }
     }
 
+    /// A run a restart resumed (mf-vgm): a job the old server saw end has its verdict on the note
+    /// and never starts again (mf-8o9.3.3); only its queued and running jobs are the machine's.
+    pub(super) fn resumed(&mut self, n: &CiNote) {
+        for (i, j) in n.jobs.iter().enumerate().take(self.started.len()) {
+            if !matches!(j.status.as_str(), "queued" | "running") {
+                self.started[i] = true;
+            }
+        }
+    }
+
     /// A job's box (or process) ended: one fewer is running.
     pub(super) fn ended(&mut self) {
         self.running = self.running.saturating_sub(1);
@@ -242,6 +252,10 @@ impl Run {
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancelled: Arc<Mutex<Option<String>>> = Arc::default();
         let jobs = p.plan.len();
+        let mut machine = Machine::new(jobs);
+        if !p.resume_boxes.is_empty() {
+            machine.resumed(&p.note);
+        }
         let run = Arc::new(Run {
             forge: p.forge,
             job: p.job,
@@ -266,7 +280,7 @@ impl Run {
             resume_boxes: p.resume_boxes,
             t0: p.t0,
             after_verdict: Mutex::new(Some(p.after_verdict)),
-            st: Mutex::new(State { note: p.note, machine: Machine::new(jobs), released: false, concluded: false, deferred: false, said_at: None, waiting: HashMap::new() }),
+            st: Mutex::new(State { note: p.note, machine, released: false, concluded: false, deferred: false, said_at: None, waiting: HashMap::new() }),
             live: Mutex::new(None),
             done: Mutex::new(None),
             done_cv: Condvar::new(),
@@ -549,20 +563,28 @@ impl Run {
             }
         })));
         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty() };
-        let publish = pj.publish.as_ref().filter(|_| self.may_publish);
+        // An adopted box is watched by its gateway's ticker, as a box this process started is
+        // (mf-8o9.3.3): no thread waits for it, and its end comes to `adopted_end`.
+        if let (Some(b), Sandbox::Spawn(r)) = (&adopted, &settings.sandbox) {
+            clear_current_job();
+            ci_spawn::set_box_hook(None);
+            ci_spawn::set_run_stop(None);
+            let (me, b2, log2) = (Arc::clone(&self), b.clone(), log.clone());
+            let done: ci_spawn::BoxDone = Box::new(move |end, slot| me.adopted_end(i, attempt, jt, &log2, timeout, &b2, end, slot));
+            match ci_spawn::Feed::shared(r.feed_port) {
+                Ok(feed) => ci_spawn::adopt_parked(r, feed, b, &forge.root.dir, done),
+                Err(e) => done(Err(e), Some(thread_slot)),
+            }
+            return;
+        }
         // A granted job's box waits for its turn with no thread: its end comes to `parked_end`.
         let mut park: Option<ParkThen> = was_granted.then(|| {
             let (me, log) = (Arc::clone(&self), log.clone());
             Box::new(move |end: Result<ci_spawn::BoxEnd>, kept: SpawnKept, slot: Option<ci_spawn::JobThread>| me.parked_end(i, attempt, jt, &log, timeout, end, kept, slot)) as ParkThen
         });
         let outcome = match (&adopted, &profile.runner) {
-            (Some(b), _) => match &settings.sandbox {
-                Sandbox::Spawn(r) => match ci_spawn::Feed::shared(r.feed_port).and_then(|feed| ci_spawn::adopt_child(r, feed, b, &forge.root.dir)) {
-                    Ok(end) => spawn_box_result(&ctx, pj, &log, timeout, publish, b.result.as_ref().map(std::path::PathBuf::from).as_deref(), b.out.as_ref().map(std::path::PathBuf::from).as_deref(), end),
-                    Err(e) => Err(e),
-                },
-                _ => Err(anyhow::anyhow!("a spawned box was recorded for a server no longer using sandbox = \"spawn\"")),
-            },
+            // A spawn sandbox's adopted box went to the ticker above.
+            (Some(_), _) => Err(anyhow::anyhow!("a spawned box was recorded for a server no longer using sandbox = \"spawn\"")),
             (None, Some(_)) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
             (None, None) => ci_spawn::with_box_job(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, run, &pj.id, || {
                 // On a spawn sandbox its checkout is made once it is among the line's first jobs, so
@@ -610,6 +632,34 @@ impl Run {
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(line_slot);
         drop(thread_slot);
+        self.job_ended(i, verdict, jt, box_started);
+    }
+
+    /// An adopted box's end (mf-vgm, mf-8o9.3.3), on the short thread its gateway's ticker started:
+    /// read as `execute` reads a box's end, judged, and the run moves on. `slot`: that thread's place
+    /// under MAX_JOB_THREADS, given back before the run's bookkeeping.
+    #[allow(clippy::too_many_arguments)]
+    fn adopted_end(self: &Arc<Run>, i: usize, attempt: u32, jt: Instant, log: &std::path::Path, timeout: Duration, b: &crate::store::SpawnBox, end: Result<ci_spawn::BoxEnd>, slot: Option<ci_spawn::JobThread>) {
+        let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
+        let forge: &Forge = &self.forge;
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty() };
+        let publish = pj.publish.as_ref().filter(|_| self.may_publish);
+        let (sent, out) = (b.result.as_ref().map(std::path::PathBuf::from), b.out.as_ref().map(std::path::PathBuf::from));
+        let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, sent.as_deref(), out.as_deref(), end));
+        // Its working directory was the old server's tempdir; its files are read now, so it can go
+        // as a finished job's does.
+        let boxdir = std::path::PathBuf::from(&b.dir);
+        if let Some(tmp) = boxdir.parent()
+            && tmp.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mf-ci-"))
+        {
+            remove_dir_best_effort(tmp);
+        }
+        // When its box started running, under the old server.
+        let box_started = chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339());
+        let stopped_summary = || self.stopped_summary();
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, outcome);
+        // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
+        drop(slot);
         self.job_ended(i, verdict, jt, box_started);
     }
 
