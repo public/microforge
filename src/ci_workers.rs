@@ -535,7 +535,7 @@ pub(crate) fn after_failed_run(forge: &Forge, job: &Job, id: i64, err: &anyhow::
         }
     };
     match put_back(true) {
-        Ok(Some(n)) => return eprintln!("mf ci: {}@{short}: its run ended in an error of mf's own; put back in the spool ({} of {PUT_BACK_MAX} times)", job.repo, n + 1),
+        Ok(Some(n)) => return eprintln!("mf ci: {}@{short}: its run ended in an error of mf's own ({err:#}); put back in the spool ({} of {PUT_BACK_MAX} times), taken again in {} s", job.repo, n + 1, crate::store::put_back_delay(n)),
         Ok(None) => {}
         Err(e) => eprintln!("mf ci: {}@{short}: putting its run back in the spool: {e:#}", job.repo),
     }
@@ -555,7 +555,7 @@ pub(crate) fn after_failed_run(forge: &Forge, job: &Job, id: i64, err: &anyhow::
         Ok(()) => concluded(forge, &job.repo, &repo, &n),
         // Never a "queued" note with no row: back in the spool, whatever the count.
         Err(e) => match put_back(false) {
-            Ok(_) => eprintln!("mf ci: {}@{short}: run {} still says {was} and its note can't be written ({e:#}): put back in the spool again", job.repo, n.run),
+            Ok(back) => eprintln!("mf ci: {}@{short}: run {} still says {was} and its note can't be written ({e:#}): put back in the spool again, taken again in {} s (/api/ci/drain lists it under held)", job.repo, n.run, crate::store::put_back_delay(back.unwrap_or(0))),
             Err(x) => eprintln!("mf ci: {}@{short}: run {} still says {was}, its note can't be written ({e:#}) and it can't go back in the spool ({x:#}): a restart queues it again", job.repo, n.run),
         },
     }
@@ -934,6 +934,15 @@ mod failed_run_tests {
 
         // Put back as often as it may be: then its note says the error (here written once the lock
         // is gone), and nothing is left waiting.
+        // It waits before it is taken again (mf-61nw), and says so on /api/ci/drain's list.
+        let now = chrono::Utc::now().timestamp();
+        let held = crate::store::spool_held(&c, now).unwrap();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!((held[0].sha.as_str(), held[0].failures), (sha.as_str(), 1));
+        assert!(held[0].not_before >= now + crate::store::put_back_delay(0) - 1, "{held:?}");
+        assert!(crate::store::spool_claim(&c, me(), i64::MAX).unwrap().is_none(), "not taken before its time");
+        let due = || c.execute("UPDATE spool SET not_before = NULL", []).unwrap();
+        due();
         std::fs::remove_file(&lock).unwrap();
         let (id, _) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
         c.execute("UPDATE spool SET failures = ?1 WHERE id = ?2", rusqlite::params![PUT_BACK_MAX, id]).unwrap();
@@ -962,12 +971,17 @@ mod failed_run_tests {
         // the spool, never "queued" with no row.
         std::fs::remove_file(&lock).unwrap();
         f.note_on(&sha, "refs/heads/agent/locked", "queued", 10, "2026-12-21T06:00:00Z");
+        due();
         let (id, _) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
         c.execute("UPDATE spool SET failures = ?1 WHERE id = ?2", rusqlite::params![PUT_BACK_MAX, id]).unwrap();
         let lock = fresh_lock(&f.bare);
         after_failed_run(&forge, &job, id, &anyhow::anyhow!("refs/notes/ci: not written"));
         crate::ci::spool_finished(&forge, id);
         assert!(crate::store::spool_waiting(&c).unwrap().iter().any(|j| j.sha == sha), "back in the spool though its note can't say why");
+        // Past the cap it still waits, and longer each time: no loop every few seconds.
+        let held = crate::store::spool_held(&c, chrono::Utc::now().timestamp()).unwrap();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!(held[0].not_before - chrono::Utc::now().timestamp() >= crate::store::put_back_delay(PUT_BACK_MAX) - 1, "{held:?}");
         assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "queued");
         std::fs::remove_file(&lock).unwrap();
     }

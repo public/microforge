@@ -747,6 +747,19 @@ fn need(body: &Value, query: &str, key: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::BadRequest(format!("missing {key:?}")))
 }
 
+/// The runs put back after an error of mf's own that wait before they're taken again (mf-61nw):
+/// a repo whose runs keep failing (a ref mf can't write) shows here, with when each is due.
+fn held_json(forge: &Forge) -> Vec<Value> {
+    let now = chrono::Utc::now().timestamp();
+    match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_held(&c, now)) {
+        Ok(v) => v.into_iter().map(|h| json!({ "repo": h.repo, "sha": h.sha, "ref": h.git_ref, "failures": h.failures, "due_in_s": h.not_before - now })).collect(),
+        Err(e) => {
+            eprintln!("mf: reading the runs put back: {e:#}");
+            vec![]
+        }
+    }
+}
+
 /// `GET /api/ci/drain`'s answer, and `mf ci drain --status --json`: the runs still going, the
 /// runner-only ones a restart wouldn't cut off apart (mf-7b2.27), the drain's turn and the nodes
 /// CI avoids (mf-30k). One read of each repo's notes for every running run, not one per run
@@ -765,7 +778,7 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
     let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
     let turn = crate::ci_drain::turn(forge)?;
     let nodes = crate::ci_nodes::suspects_json(&forge.root.dir);
-    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "waiting": crate::ci_line::waiting() }))
+    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "waiting": crate::ci_line::waiting(), "held": held_json(forge) }))
 }
 
 /// The longest a CI status request waits for a final result (`wait=`), and how often it looks.

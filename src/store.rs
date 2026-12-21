@@ -216,6 +216,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "requeues", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // How many times the row's run ended in an error mf caused and was put back (mf-my3c).
     retry_busy(|| add_column(&c, "spool", "failures", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
+    // When a put-back row may be taken again, unix seconds (mf-61nw); NULL: at once.
+    retry_busy(|| add_column(&c, "spool", "not_before", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // The LFS objects each repo holds (mf-1l2.1): the store has them all, its own copies are
     // canonical, and a repo serves only the oids recorded for it. `seen` is when a GC pass last
@@ -419,6 +421,7 @@ pub fn mark_ci_finished_seen(c: &Connection, repo: &str, git_ref: &str, sha: &st
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::config::{NewToken, Root};
 
@@ -760,6 +763,31 @@ mod tests {
     }
 
     #[test]
+    fn a_put_back_waits_longer_each_time_up_to_ten_minutes() {
+        // mf-61nw: a run whose repo mf can't write came round every ~10 s with no end.
+        let d: Vec<i64> = (0..9).map(put_back_delay).collect();
+        assert_eq!(d, [10, 20, 40, 80, 160, 320, 600, 600, 600]);
+    }
+
+    #[test]
+    fn a_held_run_holds_no_drain_turn_and_never_waits_past_the_longest_delay() {
+        // mf-61nw review: a held row below a deploy's turn kept before_turn > 0 for its whole
+        // delay; and a wall clock stepped back would have held a row without bound.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        spool_add(&c, &job(&"a".repeat(40))).unwrap();
+        let (id, _) = spool_claim(&c, "w", i64::MAX).unwrap().unwrap();
+        spool_put_back(&c, id).unwrap().unwrap();
+        let turn = spool_last_id(&c).unwrap();
+        assert_eq!(spool_unclaimed_upto(&c, turn).unwrap(), 0, "a held run is no run the turn waits for");
+        assert!(spool_claim(&c, "w", i64::MAX).unwrap().is_none(), "held");
+        let now = chrono::Utc::now().timestamp();
+        c.execute("UPDATE spool SET not_before = ?1", [now + 10_000]).unwrap();
+        assert!(spool_held(&c, now).unwrap().is_empty(), "past the longest delay it isn't held");
+        assert!(spool_claim(&c, "w", i64::MAX).unwrap().is_some(), "a wait past the longest delay (the clock stepped back) is over");
+    }
+
+    #[test]
     fn old_spool_files_and_the_run_counter_are_imported_once() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("spool")).unwrap();
@@ -934,6 +962,10 @@ fn job_row(r: &rusqlite::Row) -> rusqlite::Result<(i64, Job)> {
 /// The order runs leave the spool: those moved first (`--first`, newest move first), then main's
 /// and merge-queue candidates' runs, then branches', each oldest first (Alex 2026-12-12: the merge
 /// queue's batch waited 48 min for a run slot behind branch runs).
+/// A spool row that may be taken now (mf-61nw): not put back to wait, or its wait over, or a wait
+/// past the longest put_back_delay gives (the clock stepped back): never held without bound.
+const DUE: &str = "(not_before IS NULL OR not_before <= CAST(strftime('%s', 'now') AS INTEGER) OR not_before > CAST(strftime('%s', 'now') AS INTEGER) + 600)";
+
 const SPOOL_ORDER: &str = "first_at IS NULL, first_at DESC, NOT (git_ref = 'refs/heads/main' OR pushed_by = 'mf-queue'), id";
 
 /// The first waiting job in [`SPOOL_ORDER`] whose commit no one is running, claimed for `me` in one
@@ -945,6 +977,7 @@ pub fn spool_claim(c: &Connection, me: &str, upto: i64) -> Result<Option<(i64, J
             .query_row(
                 &format!("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool s
                  WHERE claimed_by IS NULL AND s.id <= ?1
+                   AND {DUE}
                    AND NOT EXISTS (SELECT 1 FROM spool t WHERE t.claimed_by IS NOT NULL AND t.repo = s.repo AND t.sha = s.sha)
                  ORDER BY {SPOOL_ORDER} LIMIT 1"),
                 [upto],
@@ -978,14 +1011,19 @@ pub fn spool_unclaim(c: &Connection, id: i64) -> Result<()> {
 /// its `failures` counted (mf-my3c). At the back on purpose: a `--first` (first_at) is dropped, so a
 /// run that keeps failing doesn't hold the front. Returns how many times it had failed before; None when the row
 /// is gone already (its run released it with a verdict).
+///
+/// It is taken again no sooner than put_back_delay(failures) from now (mf-61nw): a run that fails
+/// on a repo mf can't write (a lock no one releases) would otherwise come round every few seconds,
+/// each time holding the note writes of every repo for its tries.
 pub fn spool_put_back(c: &Connection, id: i64) -> Result<Option<i64>> {
     let Some(failures) = c.query_row("SELECT failures FROM spool WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).optional()? else { return Ok(None) };
+    let not_before = chrono::Utc::now().timestamp() + put_back_delay(failures);
     c.execute_batch("SAVEPOINT put_back")?;
     let moved = c
         .execute(
-            "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, failures)
-             SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues, failures + 1 FROM spool WHERE id = ?1",
-            [id],
+            "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, failures, not_before)
+             SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues, failures + 1, ?2 FROM spool WHERE id = ?1",
+            params![id, not_before],
         )
         .and_then(|_| c.execute("DELETE FROM spool WHERE id = ?1", [id]));
     match moved {
@@ -996,6 +1034,30 @@ pub fn spool_put_back(c: &Connection, id: i64) -> Result<Option<i64>> {
         }
     }
     Ok(Some(failures))
+}
+
+/// How long a run put back after its `failures`-th failure waits, in seconds (mf-61nw): 10 s,
+/// doubling each time, at most 10 minutes.
+pub fn put_back_delay(failures: i64) -> i64 {
+    (10i64 << failures.clamp(0, 6)).min(600)
+}
+
+/// A run put back that waits before it may be taken again (mf-61nw), for /api/ci/drain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    pub repo: String,
+    pub sha: String,
+    pub git_ref: String,
+    pub failures: i64,
+    /// Unix seconds.
+    pub not_before: i64,
+}
+
+/// The runs put back that wait now, oldest first.
+pub fn spool_held(c: &Connection, now: i64) -> Result<Vec<Held>> {
+    let mut st = c.prepare("SELECT repo, sha, git_ref, failures, not_before FROM spool WHERE claimed_by IS NULL AND not_before > ?1 AND not_before <= ?1 + 600 ORDER BY id")?;
+    let v = st.query_map([now], |r| Ok(Held { repo: r.get(0)?, sha: r.get(1)?, git_ref: r.get(2)?, failures: r.get(3)?, not_before: r.get(4)? }))?.collect::<rusqlite::Result<_>>()?;
+    Ok(v)
 }
 
 /// How many times spool row `id`'s run failed on mf's own error (mf-my3c); None without the row.
@@ -1340,7 +1402,9 @@ pub fn spool_added(c: &Connection, repo: &str, sha: &str) -> Result<Option<Strin
 
 /// How many spooled commits up to `upto` no worker has taken yet.
 pub fn spool_unclaimed_upto(c: &Connection, upto: i64) -> Result<usize> {
-    Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE claimed_by IS NULL AND id <= ?1", [upto], |r| r.get::<_, i64>(0))? as usize)
+    // A run put back to wait (mf-61nw) isn't one a deploy's turn waits for: it stays in mf.db
+    // across the restart, and a turn that waited for it would wait out its whole delay.
+    Ok(c.query_row(&format!("SELECT COUNT(*) FROM spool WHERE claimed_by IS NULL AND id <= ?1 AND {DUE}"), [upto], |r| r.get::<_, i64>(0))? as usize)
 }
 
 /// Whether the spool holds a run of `sha` in `repo`, waiting or claimed.
@@ -1629,7 +1693,8 @@ pub fn add_column(c: &Connection, table: &str, column: &str, ty: &str) -> rusqli
 /// Move a commit's waiting CI to the front of the spool (mf-62g): the newest moved goes first,
 /// then the rest oldest first. How many entries moved (0: none waits for it).
 pub fn spool_first(c: &Connection, repo: &str, sha: &str, now: i64) -> Result<usize> {
-    Ok(c.execute("UPDATE spool SET first_at = ?1 WHERE claimed_by IS NULL AND repo = ?2 AND sha = ?3", rusqlite::params![now, repo, sha])?)
+    // Moved first, it is due now too (mf-61nw): an operator who fixed what held it needn't wait.
+    Ok(c.execute("UPDATE spool SET first_at = ?1, not_before = NULL WHERE claimed_by IS NULL AND repo = ?2 AND sha = ?3", rusqlite::params![now, repo, sha])?)
 }
 
 /// A job for an outside runner (mf-chb.9): queued, claimed by a runner, then done.
