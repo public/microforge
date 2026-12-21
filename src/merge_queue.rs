@@ -1477,7 +1477,7 @@ fn spool_candidate(forge: &Forge, e: &Entry) -> Result<()> {
     if crate::store::spool_holds(&c, &e.repo, &cand)? {
         return Ok(());
     }
-    let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand, pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![] };
+    let job = crate::hooks::Job { repo: e.repo.clone(), git_ref: e.git_ref.clone(), sha: cand, pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![], candidate: Some(cand_ref(e)) };
     crate::hooks::spool_job(&forge.root.dir, &job)
 }
 

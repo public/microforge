@@ -871,12 +871,16 @@
     }
 
     #[test]
-    fn a_job_boxs_warm_directory_is_keyed_per_repo_job_image_and_toolchain_and_main_alone_publishes() {
+    fn a_job_boxs_warm_directory_is_keyed_per_repo_job_image_and_toolchain_and_main_and_the_queue_alone_publish() {
         // mf-9yp: wicket's zone.warm. A branch reads main's base and discards its writes.
         let on = |git_ref: &str| warm_dirs("wicket", "tests/tests", Some("ci@sha256:ab"), Some("1.90"), git_ref);
         let main = on("refs/heads/main");
         assert_eq!(main, vec![Warm { path: "/workspace/target".into(), key: "mf-ci/v1/wicket/tests/tests/workspace/target/ci@sha256:ab/1.90".into(), publish: true }]);
-        for r in ["refs/heads/agent/x", "refs/mf/queue/x", "refs/heads/main2", "refs/heads/main/x", "main", "refs/tags/main"] {
+        // A merge queue candidate publishes too: main keeps the jobs it passed there and never runs them.
+        for r in ["refs/mf/queue/7", "refs/mf/queue/1234"] {
+            assert_eq!(on(r), main, "{r} publishes main's key");
+        }
+        for r in ["refs/heads/agent/x", "refs/mf/queue/x", "refs/mf/queue/", "refs/mf/queue/7/x", "refs/mf/queue/7x", "refs/mf/queuex/7", "refs/heads/mf/queue/7", "refs/heads/main2", "refs/heads/main/x", "main", "refs/tags/main"] {
             assert!(!on(r)[0].publish, "{r} never publishes");
             assert_eq!(on(r)[0].key, main[0].key, "one key: {r} starts from main's base");
         }

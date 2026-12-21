@@ -702,7 +702,7 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
     let capped = never_started && quick && requeues >= NEVER_STARTED_MAX;
     if again && never_started && !capped {
         if !waiting.contains(&(name.clone(), sha.clone())) {
-            let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
+            let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
             let how = if quick { crate::store::Requeue::Quick } else { crate::store::Requeue::Waited };
             crate::forge::requeue(forge, &job, alive, how)?;
             eprintln!("mf ci: {name}@{}: run {} was still waiting for a box; queued again", &sha[..12.min(sha.len())], note.run);
@@ -720,7 +720,7 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
         note.summary = Some(REQUEUED.into());
         crate::forge::InProcess::new(forge).post_result(&name, &note)?;
         if !waiting.contains(&(name.clone(), sha.clone())) {
-            let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
+            let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
             // In the row it had, so it keeps its place in the spool and the line (mf-8o9.3.3);
             // REQUEUE_MAX counts it, not the spool row (mf-w82b).
             crate::forge::requeue(forge, &job, alive, crate::store::Requeue::Started)?;
@@ -921,7 +921,7 @@ mod failed_run_tests {
         let forge = Arc::new(Forge::new(f.forge.root.clone()));
         let sha = f.commit("agent/locked", Some("main"), "locked");
         f.note_on(&sha, "refs/heads/agent/locked", "queued", 7, "2026-12-21T05:18:00Z");
-        let job = Job { repo: "r".into(), git_ref: "refs/heads/agent/locked".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = Job { repo: "r".into(), git_ref: "refs/heads/agent/locked".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::forge::enqueue(&forge, &job).unwrap();
         let c = crate::store::open(&forge.root.dir).unwrap();
         let (id, taken) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();

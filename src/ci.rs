@@ -253,7 +253,7 @@ pub(crate) fn run_commit(forge: &Arc<Forge>, job: &Job, spool: Option<i64>) -> R
 pub(crate) fn resume_run(forge: &Arc<Forge>, repo_name: &str, sha: &str, resume: Resume) -> Result<()> {
     let spool = resume.spool;
     let note = &resume.note;
-    let job = Job { repo: repo_name.into(), git_ref: note.git_ref.clone(), sha: sha.into(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
+    let job = Job { repo: repo_name.into(), git_ref: note.git_ref.clone(), sha: sha.into(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
     // In flight while it finishes, as a run of this process would be: a drain waits for it, and
     // a status read sees the run it is writing.
     IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.into(), sha: sha.into(), stage: Stage::Run(note.run), spool });
@@ -1204,7 +1204,7 @@ pub fn fire_schedules(forge: &Forge, t: chrono::DateTime<chrono::Utc>) -> Result
             continue;
         }
         eprintln!("mf ci: {name}@{}: scheduled {} for {minute}", &main[..12], fired.join(", "));
-        let job = Job { repo: name, git_ref: MAIN.into(), sha: main, pushed_by: "schedule".into(), on_behalf_of: None, scheduled: fired };
+        let job = Job { repo: name, git_ref: MAIN.into(), sha: main, pushed_by: "schedule".into(), on_behalf_of: None, scheduled: fired, candidate: None };
         crate::forge::enqueue(forge, &job)?;
         queued += 1;
     }
@@ -2313,6 +2313,8 @@ pub(crate) struct JobCtx<'a> {
     pub(crate) repo: &'a Path,
     pub(crate) sha: &'a str,
     pub(crate) git_ref: &'a str,
+    /// A merge queue candidate's run: its candidate ref, as the queue spooled it (mf-9yp).
+    pub(crate) candidate: Option<&'a str>,
     pub(crate) main: Option<&'a str>,
     /// Where the job's working directory goes (MF_ROOT/work).
     pub(crate) work: &'a Path,
@@ -2797,6 +2799,12 @@ pub(crate) struct SpawnKept {
     pub(crate) out_tar: std::path::PathBuf,
 }
 
+/// Whether `candidate` (a merge queue candidate's ref) names `sha` in the bare repo `repo` now
+/// (mf-9yp): a candidate the queue has since replaced or dropped no longer does.
+fn candidate_is(repo: &Path, candidate: &str, sha: &str) -> bool {
+    Command::new("git").arg("--git-dir").arg(repo).args(["rev-parse", "--verify", "--quiet", &format!("{candidate}^{{commit}}")]).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == sha)
+}
+
 /// git for a job's checkout, with an identity of its own. A checkout writes the HEAD reflog, which
 /// names the committer; with none configured git looks the machine's name up, and in a box with no
 /// network of its own that lookup waits out its 5 s timeout, once per git command that writes a
@@ -2955,13 +2963,17 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 None
             }
         };
-        // Only a run on main publishes a new base (never a branch's: its build scripts are untrusted),
-        // whatever its workflow declares.
+        // Only a run on main or of a merge queue candidate publishes a new base (never a branch's:
+        // its build scripts are untrusted), whatever its workflow declares.
         let warm_paths: Vec<&str> = warm_decl.iter().map(|w| w.path.as_str()).collect();
-        let mut warm = ci_spawn::warm_dirs_at(ctx.repo_name, &job.id, &warm_paths, profile.boxed.image.as_deref(), env.get("RUSTUP_TOOLCHAIN").map(String::as_str), ctx.git_ref);
-        // And of a commit that is on main (mf-22u), as a publishing job's files are.
+        // A candidate's run is on its branch's ref, with the candidate ref the queue spooled it
+        // with (never a push's), still naming this commit: only mf writes refs/mf/.
+        let candidate = ctx.candidate.filter(|r| ci_spawn::queue_candidate(r) && candidate_is(ctx.repo, r, ctx.sha));
+        let mut warm = ci_spawn::warm_dirs_at(ctx.repo_name, &job.id, &warm_paths, profile.boxed.image.as_deref(), env.get("RUSTUP_TOOLCHAIN").map(String::as_str), candidate.unwrap_or(ctx.git_ref));
+        // On main, only of a commit that is on main (mf-22u), as a publishing job's files are. A
+        // candidate isn't on main yet: it is the commit main fast-forwards to.
         for w in &mut warm {
-            w.publish &= ctx.may_publish;
+            w.publish &= ctx.may_publish || candidate.is_some();
         }
         let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref(), memory_reserve, warm: &warm };
         let sent = tmp.path().join("publish.tar");
@@ -3733,7 +3745,7 @@ right: 2</failure></testcase>
         note.jobs[0].started = Some(started.clone());
         note.worker = Some("old:gone".into());
         f.forge.write_ci_note(&f.bare, &note).unwrap();
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         assert!(crate::store::spool_claim(&c, "old:gone", i64::MAX).unwrap().is_some(), "the old worker claimed the run");
@@ -4459,7 +4471,7 @@ right: 2</failure></testcase>
         let first = f.commit("agent/cut", Some("main"), "cut");
         let later = f.commit("agent/later", Some("main"), "later");
         let c = crate::store::open(&f.forge.root.dir).unwrap();
-        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::store::spool_add(&c, &job("agent/cut", &first)).unwrap();
         let (id, _) = crate::store::spool_claim(&c, "old:gone", i64::MAX).unwrap().unwrap();
         crate::store::spool_add(&c, &job("agent/later", &later)).unwrap();
@@ -4512,7 +4524,7 @@ right: 2</failure></testcase>
         .unwrap();
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
         let sha = f.commit_file("agent/mf-w82b-refused", Some("main"), ".mf/workflows/ci.yml", workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-w82b-refused".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-w82b-refused".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         let refusal = ci_spawn::refuse_spawn(refused);
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
@@ -4564,7 +4576,7 @@ right: 2</failure></testcase>
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
         let sha = f.commit_file("agent/mf-w82b-launch", Some("main"), ".mf/workflows/ci.yml", workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-w82b-launch".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-w82b-launch".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         let refusal = ci_spawn::refuse_spawn(&["a job", "the deferred runs' ticker"]);
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|sc| {
@@ -4595,7 +4607,7 @@ right: 2</failure></testcase>
         let f = crate::testfx::fx();
         let cut = f.commit("agent/cut", Some("main"), "cut");
         let c = crate::store::open(&f.forge.root.dir).unwrap();
-        crate::store::spool_add(&c, &crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/cut".into(), sha: cut.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] }).unwrap();
+        crate::store::spool_add(&c, &crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/cut".into(), sha: cut.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None }).unwrap();
         // Two quick ones count; a long wait starts the count again.
         cut_before_its_box(&f, &c, &cut, 1, SOON);
         cut_before_its_box(&f, &c, &cut, 2, SOON);
@@ -4614,7 +4626,7 @@ right: 2</failure></testcase>
         let cut = f.commit("agent/cut", Some("main"), "cut");
         let later = f.commit("agent/later", Some("main"), "later");
         let c = crate::store::open(&f.forge.root.dir).unwrap();
-        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::store::spool_add(&c, &job("agent/cut", &cut)).unwrap();
         crate::store::spool_add(&c, &job("agent/later", &later)).unwrap();
         for (run, attempt) in [(1u64, 1u32), (2, 2)] {
@@ -4643,7 +4655,7 @@ right: 2</failure></testcase>
         let cut = f.commit("agent/cut", Some("main"), "cut");
         let later = f.commit("agent/later", Some("main"), "later");
         let c = crate::store::open(&f.forge.root.dir).unwrap();
-        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::store::spool_add(&c, &job("agent/cut", &cut)).unwrap();
         crate::store::spool_add(&c, &job("agent/later", &later)).unwrap();
         let waiting = |c: &rusqlite::Connection| crate::store::spool_waiting(c).unwrap().into_iter().map(|j| j.sha).collect::<Vec<_>>();
@@ -4661,7 +4673,7 @@ right: 2</failure></testcase>
         let f = crate::testfx::fx();
         let cut = f.commit("agent/cut", Some("main"), "cut");
         let c = crate::store::open(&f.forge.root.dir).unwrap();
-        crate::store::spool_add(&c, &crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/cut".into(), sha: cut.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] }).unwrap();
+        crate::store::spool_add(&c, &crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/cut".into(), sha: cut.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None }).unwrap();
         for run in 1..=crate::ci_workers::NEVER_STARTED_MAX as u64 {
             cut_before_its_box(&f, &c, &cut, run, SOON);
             assert!(crate::store::spool_holds(&c, "r", &cut).unwrap(), "restart {run}: queued again");
@@ -4740,7 +4752,7 @@ right: 2</failure></testcase>
         crate::ci_spawn::fail_packing(&f.forge.root.work_dir(), 2, "tar: ./.mf-fetched.tar: file changed as we read it");
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
         let sha = f.commit_file("agent/mf-cgr-setup", Some("main"), ".mf/workflows/ci.yml", workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-cgr-setup".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-cgr-setup".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
         assert_eq!(note.status, "error", "{note:?}");
@@ -4785,7 +4797,7 @@ right: 2</failure></testcase>
                 f.git(&["checkout", "-q", "main"]);
                 f.git(&["merge", "-q", "--ff-only", branch]);
             }
-            let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.clone(), pushed_by: by.into(), on_behalf_of: None, scheduled: vec![] };
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.clone(), pushed_by: by.into(), on_behalf_of: None, scheduled: vec![], candidate: None };
             crate::forge::enqueue(&f.forge, &job).unwrap();
             shas.push(sha);
         }
@@ -4861,7 +4873,7 @@ right: 2</failure></testcase>
         let mut shas = vec![];
         for (i, branch) in ["agent/s1", "agent/s2", "agent/s3"].into_iter().enumerate() {
             let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &format!("{workflow}# {i}\n"));
-            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
             crate::forge::enqueue(&f.forge, &job).unwrap();
             shas.push(sha);
         }
@@ -4914,7 +4926,7 @@ right: 2</failure></testcase>
         let log = t.path().join("job.log");
         std::fs::write(&log, "").unwrap();
         let sha = f.commit("agent/mf-8o9-handler", Some("main"), "x");
-        let run_job = Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-8o9-handler".into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let run_job = Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-8o9-handler".into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         let pj = job("ci/test");
         let stop = std::sync::atomic::AtomicBool::new(false);
         let stopped = || "stopped: its merge queue run had already failed".to_string();
@@ -4964,7 +4976,7 @@ right: 2</failure></testcase>
         .unwrap();
         let workflow = "jobs:\n  slow:\n    runs-on: default\n    steps:\n      - run: 'sleep 4'\n";
         let sha = f.commit_file("agent/mf-8o9-queued", Some("main"), ".mf/workflows/ci.yml", workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-8o9-queued".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-8o9-queued".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         let note = || f.forge.ci_note(&f.bare, &sha).unwrap();
         std::thread::scope(|sc| {
             let h = sc.spawn(|| run_commit(&f.forge, &job, None).unwrap());
@@ -5034,7 +5046,7 @@ right: 2</failure></testcase>
         // Each commit's files differ, so neither run is answered from the other's result.
         let run = |branch: &str| {
             let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &format!("{workflow}# {branch}\n"));
-            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
             run_commit(&f.forge, &job, None).unwrap();
         };
         run("agent/mf-a0a-cold");
@@ -5076,7 +5088,7 @@ right: 2</failure></testcase>
         .unwrap();
         let workflow = "jobs:\n  a:\n    runs-on: warm\n    steps:\n      - run: 'true'\n  b:\n    runs-on: default\n    needs: a\n    steps:\n      - run: 'true'\n";
         let sha = f.commit_file("agent/mf-9yp-warm", Some("main"), ".mf/workflows/ci.yml", workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-9yp-warm".into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-9yp-warm".into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         let a = asks.lock().unwrap().clone();
         assert_eq!(a.len(), 2, "{a:?}");
@@ -5115,7 +5127,7 @@ right: 2</failure></testcase>
         let branch = f.commit_file("agent/mf-9yp.1-warm", Some("main"), ".mf/workflows/ci.yml", &workflow(1));
         let main = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &workflow(2));
         for (git_ref, sha) in [("refs/heads/agent/mf-9yp.1-warm", branch), ("refs/heads/main", main)] {
-            let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
             run_commit(&f.forge, &job, None).unwrap();
         }
         let a = asks.lock().unwrap().clone();
@@ -5136,6 +5148,50 @@ right: 2</failure></testcase>
         assert!(!run_sh(1).contains("CARGO_TARGET_DIR") && !run_sh(1).contains("microforge: warm:"), "{}", run_sh(1));
         assert!(run_sh(2).contains("export CARGO_TARGET_DIR=/workspace/target"), "{}", run_sh(2));
         assert!(run_sh(2).contains("for d in '/workspace/target' '/workspace/node_modules'; do"), "both are probed: {}", run_sh(2));
+    }
+
+    #[test]
+    fn a_merge_queue_candidates_warm_job_publishes_as_mains_does_and_a_branchs_does_not() {
+        // mf-9yp: main keeps the jobs a commit passed on its branch or in the queue and never runs
+        // them, so a job such as ci/test only ever ran read-only and its key stayed empty. The
+        // candidate the queue spools (on its branch's ref, with its candidate ref in the spool row)
+        // publishes; a branch doesn't, even pushed by an actor named mf-queue, and nor does a run
+        // claiming a candidate ref that doesn't name its commit.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [plan(), plan(), plan(), plan()]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n[ci.profile.warm]\nwarm_target = true\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = |n: u32| format!("# {n}\njobs:\n  test:\n    runs-on: warm\n    steps:\n      - run: 'true'\n");
+        let job = |git_ref: &str, sha: String, pushed_by: &str, candidate: Option<&str>| crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha, pushed_by: pushed_by.into(), on_behalf_of: None, scheduled: vec![], candidate: candidate.map(Into::into) };
+        let branch = f.commit_file("agent/mf-9yp-a", Some("main"), ".mf/workflows/ci.yml", &workflow(1));
+        run_commit(&f.forge, &job("refs/heads/agent/mf-9yp-a", branch, "mf-queue", None), None).unwrap();
+        let forged = f.commit_file("agent/mf-9yp-c", Some("main"), ".mf/workflows/ci.yml", &workflow(2));
+        run_commit(&f.forge, &job("refs/heads/agent/mf-9yp-c", forged, "mf-queue", Some("refs/mf/queue/1")), None).unwrap();
+        // The queue's own path: a queued branch stepped to a candidate, its spooled row run.
+        f.commit_file("agent/mf-9yp-b", Some("main"), ".mf/workflows/ci.yml", &workflow(3));
+        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/mf-9yp-b".to_string()], true).unwrap();
+        crate::merge_queue::step(&f.forge).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let (id, cand) = crate::store::spool_claim(&c, "w", i64::MAX).unwrap().unwrap();
+        crate::store::spool_done(&c, id).unwrap();
+        assert_eq!((cand.git_ref.as_str(), cand.pushed_by.as_str()), ("refs/heads/agent/mf-9yp-b", "mf-queue"), "{cand:?}");
+        assert!(cand.candidate.as_deref().is_some_and(ci_spawn::queue_candidate), "the spool row keeps the candidate ref: {cand:?}");
+        run_commit(&f.forge, &cand, None).unwrap();
+        let main = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &workflow(4));
+        run_commit(&f.forge, &job("refs/heads/main", main, "alex", None), None).unwrap();
+        let a = asks.lock().unwrap().clone();
+        assert_eq!(a.len(), 4, "{a:?}");
+        let publish: Vec<Option<bool>> = a.iter().map(|x| x.4[0]["publish"].as_bool()).collect();
+        assert_eq!(publish, vec![Some(false), Some(false), Some(true), Some(true)], "branch by mf-queue, a candidate ref not naming it, the candidate, main: {a:?}");
+        assert!(a.iter().all(|x| x.4[0]["key"] == a[0].4[0]["key"]), "one key: each starts from the last published base: {a:?}");
     }
 
     /// A profile with `fetch = true`, as `[ci]` and `[ci.profile.*]` give one.
@@ -5708,7 +5764,7 @@ right: 2</failure></testcase>
         let f = crate::testfx::fx();
         let sha = f.commit("main", None, "flight-of-its-own");
         f.note(&sha, "pass", 3, "2026-12-11T00:00:00Z");
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
         let id = crate::store::spool_waiting(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap().len() as i64;
         let decoy = "another-roots-commit-with-the-same-spool-id";
@@ -5729,7 +5785,7 @@ right: 2</failure></testcase>
         let sha = f.commit("main", None, "gc2-nothing");
         f.note(&sha, "pass", 7, "2026-12-06T10:00:00Z");
         let spool = |f: &crate::testfx::Fx, sha: &str| {
-            let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
             crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
         };
         let unflight = |sha: &str| IN_FLIGHT.lock().unwrap().retain(|x| x.repo != "r" || x.sha != sha);
@@ -5778,7 +5834,7 @@ right: 2</failure></testcase>
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: exit 1\n";
         let branch = "agent/mf-61h-claimed";
         let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
         let (id, taken) = take(&f.forge).unwrap().unwrap();
         run_commit(&f.forge, &taken, Some(id)).unwrap();
@@ -5821,7 +5877,7 @@ right: 2</failure></testcase>
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: exit 1\n";
         let sha = f.commit_file("agent/mf-61h-rerun", Some("main"), ".mf/workflows/ci.yml", workflow);
-        let job = |sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-61h-rerun".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = |sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-61h-rerun".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::hooks::spool_job(&f.forge.root.dir, &job(&sha)).unwrap();
         let (id, taken) = take(&f.forge).unwrap().unwrap();
         // Hold the worker just after the verdict is written and its row released, where it used to
@@ -5873,7 +5929,7 @@ right: 2</failure></testcase>
         let (started, go) = (d.path().join("started"), d.path().join("go"));
         let workflow = format!("jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          touch \"{}\"\n          while [ ! -e \"{}\" ]; do sleep 0.05; done\n", started.display(), go.display());
         let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", &workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         std::thread::scope(|sc| {
             let run = sc.spawn(|| run_commit(&f.forge, &job, None).unwrap());
             // Wait for the job's own script to be running (an event, not a guess at a delay),
@@ -5976,7 +6032,7 @@ right: 2</failure></testcase>
             )
         };
         let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", &failing("main", "tests::slow", "src/lib.rs"));
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
         assert_eq!(note.status, "pass", "a test failing on main warns instead of making main red: {note:?}");
@@ -6004,7 +6060,7 @@ right: 2</failure></testcase>
             ".mf/workflows/ci.yml",
             "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite><testcase name=\"tests::slow\" file=\"src/lib.rs\" line=\"8\"/></testsuite>' > \"$MF_OUT/junit.xml\"\n",
         );
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: fixed.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: fixed.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         let fixed_note = f.forge.ci_note(&f.bare, &fixed).unwrap().unwrap();
         assert_eq!(fixed_note.status, "pass", "{fixed_note:?}");
@@ -6023,7 +6079,7 @@ right: 2</failure></testcase>
             "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\">{cases}</testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
         );
         let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", &workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
         assert_eq!(note.status, "fail", "six failures are a broken main: {note:?}");
@@ -6041,7 +6097,7 @@ right: 2</failure></testcase>
         ci_config(&f, None);
         let clean = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"/></testsuite>' > \"$MF_OUT/junit.xml\"\n";
         let sha = f.commit_file("main", None, ".mf/workflows/ci.yml", clean);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
         assert_eq!(note.status, "pass", "{note:?}");
@@ -6106,7 +6162,7 @@ right: 2</failure></testcase>
     fn run_ci_job(f: &crate::testfx::Fx, branch: &str, pointer: &str, workflow: &str) -> crate::base::CiNote {
         let _sha = f.commit_file(branch, Some("main"), "big.bin", pointer);
         let sha = f.commit_file(branch, None, ".mf/workflows/ci.yml", workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         f.forge.ci_note(&f.bare, &sha).unwrap().unwrap()
     }
@@ -6121,7 +6177,7 @@ right: 2</failure></testcase>
         std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"none\"\njobs = 8\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
         let workflow: String = std::iter::once("jobs:\n".to_string()).chain((0..6).map(|i| format!("  j{i}:\n    steps:\n      - run: test -f .mf/workflows/ci.yml\n"))).collect();
         let sha = f.commit_file("agent/mf-my1p", Some("main"), ".mf/workflows/ci.yml", &workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-my1p".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-my1p".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         // Every place held here: no job may begin its clone until one is given back. (The test's
         // prepare window is CHECKOUTS_MAX too, so contention alone wouldn't show a missing place.)
         let held: Vec<_> = (0..ci_spawn::CHECKOUTS_MAX).map(|_| ci_spawn::checkout_place()).collect();
@@ -6267,7 +6323,7 @@ right: 2</failure></testcase>
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: echo boom >&2; exit 3\n";
         let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", workflow);
         crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "dev1").unwrap();
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         let sent = crate::testfx::messages(&got, 1);
         assert_eq!(sent.len(), 1, "{sent:?}");
@@ -6300,7 +6356,7 @@ right: 2</failure></testcase>
         let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
         let branch = "agent/mf-9-green";
         let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &job, None).unwrap();
         // Recorded as requested, with no standing reviewer woken (mf-dlf.8).
         std::thread::sleep(Duration::from_millis(500));
@@ -6312,7 +6368,7 @@ right: 2</failure></testcase>
         let draft = "agent/mf-10-draft";
         let dsha = f.commit_file(draft, Some("main"), ".mf/workflows/ci.yml", workflow);
         f.forge.review_draft(&f.owner, "r", draft, true).unwrap();
-        let djob = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{draft}"), sha: dsha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let djob = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{draft}"), sha: dsha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &djob, None).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert!(got.lock().unwrap().is_empty(), "a draft green head tells nobody: {:?}", got.lock().unwrap());

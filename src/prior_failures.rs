@@ -267,7 +267,7 @@ mod tests {
     /// Runs CI for `sha` as pushed to `git_ref` (by the merge queue when `queue`); its verdict and
     /// its job's log.
     fn run(f: &crate::testfx::Fx, git_ref: &str, sha: &str, queue: bool) -> (String, String) {
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: if queue { "mf-queue" } else { "alex" }.into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: if queue { "mf-queue" } else { "alex" }.into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::ci::run_commit(&f.forge, &job, None).unwrap();
         let note = f.forge.ci_note(&f.bare, sha).unwrap().unwrap();
         let log = std::fs::read_to_string(crate::ci::log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();

@@ -220,6 +220,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "failures", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // When a put-back row may be taken again, unix seconds (mf-61nw); NULL: at once.
     retry_busy(|| add_column(&c, "spool", "not_before", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
+    // A merge queue candidate's ref, for its run's warm directories (mf-9yp).
+    retry_busy(|| add_column(&c, "spool", "candidate", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // The LFS objects each repo holds (mf-1l2.1): the store has them all, its own copies are
     // canonical, and a repo serves only the oids recorded for it. `seen` is when a GC pass last
@@ -453,7 +455,7 @@ mod tests {
     fn a_commit_moved_first_is_claimed_next_then_the_rest_oldest_first() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path()).unwrap();
-        let job = |repo: &str, sha: &str| Job { repo: repo.into(), git_ref: format!("refs/heads/agent/{sha}"), sha: sha.into(), pushed_by: "x".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = |repo: &str, sha: &str| Job { repo: repo.into(), git_ref: format!("refs/heads/agent/{sha}"), sha: sha.into(), pushed_by: "x".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         for (r, s) in [("wicket", "a1"), ("wicket", "a2"), ("microforge", "b1"), ("wicket", "a3")] {
             spool_add(&c, &job(r, s)).unwrap();
         }
@@ -478,7 +480,7 @@ mod tests {
     fn main_and_merge_queue_runs_leave_the_spool_before_branch_runs() {
         let d = tempfile::tempdir().unwrap();
         let c = open(d.path()).unwrap();
-        let job = |git_ref: &str, sha: &str, by: &str| Job { repo: "wicket".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: by.into(), on_behalf_of: None, scheduled: vec![] };
+        let job = |git_ref: &str, sha: &str, by: &str| Job { repo: "wicket".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: by.into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         spool_add(&c, &job("refs/heads/agent/a", "branch1", "alex")).unwrap();
         spool_add(&c, &job("refs/mf/queue/7", "queue1", "mf-queue")).unwrap();
         spool_add(&c, &job("refs/heads/agent/b", "branch2", "alex")).unwrap();
@@ -547,7 +549,7 @@ mod tests {
     }
 
     fn job(sha: &str) -> crate::hooks::Job {
-        crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] }
+        crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None }
     }
 
     /// Workers racing on the spool from separate connections (as separate processes would): every
@@ -894,7 +896,7 @@ mod tests {
         spawn_box_add(&c, &SpawnBox { run_id: "run_01y".into(), started: 11, ..b.clone() }).unwrap();
         assert_eq!(spawn_boxes(&c).unwrap()[0].run_id, "run_01y");
         // A run taken over keeps its spool row, now this worker's.
-        spool_add(&c, &Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: b.sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] }).unwrap();
+        spool_add(&c, &Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: b.sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None }).unwrap();
         let (id, _) = spool_claim(&c, "old:gone", i64::MAX).unwrap().unwrap();
         assert_eq!(spool_reassign(&c, "r", &b.sha, "new:here").unwrap(), Some(id));
         assert_eq!(spool_drop_claims_but(&c, &["new:here".into()]).unwrap(), 0, "the taken-over run's claim stays");
@@ -949,8 +951,8 @@ fn import_spool_files(c: &Connection, root: &Path) -> Result<()> {
 /// Queue a commit's CI.
 pub fn spool_add(c: &Connection, job: &Job) -> Result<()> {
     c.execute(
-        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, scheduled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![job.repo, job.git_ref, job.sha, job.pushed_by, job.on_behalf_of, chrono::Utc::now().to_rfc3339(), (!job.scheduled.is_empty()).then(|| job.scheduled.join(","))],
+        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, scheduled, candidate) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![job.repo, job.git_ref, job.sha, job.pushed_by, job.on_behalf_of, chrono::Utc::now().to_rfc3339(), (!job.scheduled.is_empty()).then(|| job.scheduled.join(",")), job.candidate],
     )?;
     Ok(())
 }
@@ -958,7 +960,7 @@ pub fn spool_add(c: &Connection, job: &Job) -> Result<()> {
 fn job_row(r: &rusqlite::Row) -> rusqlite::Result<(i64, Job)> {
     let scheduled: Option<String> = r.get(6)?;
     let scheduled = scheduled.map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
-    Ok((r.get(0)?, Job { repo: r.get(1)?, git_ref: r.get(2)?, sha: r.get(3)?, pushed_by: r.get(4)?, on_behalf_of: r.get(5)?, scheduled }))
+    Ok((r.get(0)?, Job { repo: r.get(1)?, git_ref: r.get(2)?, sha: r.get(3)?, pushed_by: r.get(4)?, on_behalf_of: r.get(5)?, scheduled, candidate: r.get(7)? }))
 }
 
 /// The order runs leave the spool: those moved first (`--first`, newest move first), then main's
@@ -977,7 +979,7 @@ pub fn spool_claim(c: &Connection, me: &str, upto: i64) -> Result<Option<(i64, J
     let r = (|| -> Result<Option<(i64, Job)>> {
         let next = c
             .query_row(
-                &format!("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool s
+                &format!("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled, candidate FROM spool s
                  WHERE claimed_by IS NULL AND s.id <= ?1
                    AND {DUE}
                    AND NOT EXISTS (SELECT 1 FROM spool t WHERE t.claimed_by IS NOT NULL AND t.repo = s.repo AND t.sha = s.sha)
@@ -1023,8 +1025,8 @@ pub fn spool_put_back(c: &Connection, id: i64) -> Result<Option<i64>> {
     c.execute_batch("SAVEPOINT put_back")?;
     let moved = c
         .execute(
-            "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, failures, not_before)
-             SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues, failures + 1, ?2 FROM spool WHERE id = ?1",
+            "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, failures, not_before, candidate)
+             SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues, failures + 1, ?2, candidate FROM spool WHERE id = ?1",
             params![id, not_before],
         )
         .and_then(|_| c.execute("DELETE FROM spool WHERE id = ?1", [id]));
@@ -1423,7 +1425,7 @@ pub fn spool_repos(c: &Connection) -> Result<Vec<String>> {
 }
 
 pub fn spool_waiting(c: &Connection) -> Result<Vec<Job>> {
-    let mut st = c.prepare(&format!("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled FROM spool WHERE claimed_by IS NULL ORDER BY {SPOOL_ORDER}"))?;
+    let mut st = c.prepare(&format!("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled, candidate FROM spool WHERE claimed_by IS NULL ORDER BY {SPOOL_ORDER}"))?;
     let v = st.query_map([], job_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v.into_iter().map(|(_, j)| j).collect())
 }
@@ -1565,8 +1567,8 @@ pub fn spool_requeue(c: &Connection, repo: &str, sha: &str, alive: &[String], ho
                 c.execute_batch("SAVEPOINT spool_back")?;
                 let moved = c
                     .execute(
-                        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues)
-                         SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues + 1 FROM spool WHERE id = ?1",
+                        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, candidate)
+                         SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues + 1, candidate FROM spool WHERE id = ?1",
                         [id],
                     )
                     .and_then(|_| c.execute("DELETE FROM spool WHERE id = ?1", [id]));

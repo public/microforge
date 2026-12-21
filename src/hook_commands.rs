@@ -121,7 +121,7 @@ pub fn run_post_receive() -> Result<()> {
         }
         // The wicket caller the server verified for this push (mf-dlf.7), beside the pusher's name.
         record_pusher_caller(&root, &repo, refname, std::env::var("MF_CALLER").ok(), std::env::var("MF_CALLER_SESSION").ok());
-        let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone(), scheduled: vec![] };
+        let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone(), scheduled: vec![], candidate: None };
         spool_job(&root, &job)?;
         println!("microforge: CI queued for {refname} at {}", &new[..12]);
     }

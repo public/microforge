@@ -6,7 +6,7 @@
     fn the_in_process_worker_claims_appends_posts_and_publishes() {
         let f = crate::testfx::fx();
         let sha = f.commit("agent/x", Some("main"), "work.txt");
-        let job = Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         enqueue(&f.forge, &job).unwrap();
         let worker = InProcess::new(&f.forge);
         let (id, got) = worker.claim_job("test:1", i64::MAX).unwrap().expect("a queued job");

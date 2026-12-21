@@ -244,6 +244,11 @@ pub struct Job {
     /// A scheduled run's workflows (`on: schedule`): it runs only those, on main's head.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scheduled: Vec<String>,
+    /// A merge queue candidate's run: its candidate ref (`refs/mf/queue/<id>`), set only by the
+    /// queue's spool_candidate and kept in its spool row (mf-9yp), so its job boxes publish their
+    /// warm directories. Nothing a push sets: a push's run has None, whoever pushed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<String>,
 }
 
 /// Queue a CI job: a row in the server's database (mf-chb.1), so every process on the host

@@ -283,7 +283,7 @@ use super::*;
         let sha = f.commit("agent/w", Some("main"), "w");
         let row = |f: &crate::testfx::Fx| f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/w").cloned().unwrap();
         // Waiting: since it was spooled, with no run started.
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/w".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/w".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
         let b = row(&f);
         assert_eq!(b["waiting_on"], "ci", "{b}");

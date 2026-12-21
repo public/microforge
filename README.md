@@ -603,13 +603,18 @@ git config --global credential.https://home1.local:20000.helper \
 - **A warm cargo target directory (sandbox = "spawn", mf-9yp):** `warm_target = true` on a profile
   asks wicket's warm directories (wk-mb5un) for `/workspace/target` in each of its job boxes and
   sets `CARGO_TARGET_DIR` to it. The key is repo, job, path, image and toolchain (the profile's
-  `RUSTUP_TOOLCHAIN`), not the lockfile: cargo reuses what hasn't changed. Only a run on main of a
-  commit on main publishes; a branch or merge-queue run starts from main's base and its writes are
-  discarded. Wicket saves a publishing box's directory whatever its exit status, so a main run that
-  dies mid-build still becomes the base; cargo rebuilds any unit without a complete fingerprint. A
-  fetch box keeps nothing warm. mf's own zone must declare the same path and key (wicket refuses
-  a warm entry its parent doesn't declare): turn it on only once it does. A fresh checkout's new
-  mtimes make cargo rebuild the workspace's own crates, not the registry's.
+  `RUSTUP_TOOLCHAIN`), not the lockfile: cargo reuses what hasn't changed. A run on main of a
+  commit on main publishes, and so does a merge queue candidate's (the commit main fast-forwards
+  to): main keeps the jobs a commit passed in the queue and never runs them again, so a job like
+  `ci/test` would otherwise never publish. A candidate's run is known by the candidate ref
+  (`refs/mf/queue/<id>`) the queue alone records in its spool row, which must still name the
+  commit when the job starts; no push sets it, whoever pushes. A branch's run starts from the last
+  base and its writes are discarded. Wicket saves a publishing box's directory whatever its exit
+  status, so a main run or candidate that dies mid-build still becomes the base; cargo rebuilds
+  any unit without a complete fingerprint. A fetch box keeps nothing warm. mf's own zone must
+  declare the same path and key (wicket refuses a warm entry its parent doesn't declare): turn it
+  on only once it does. A fresh checkout's new mtimes make cargo rebuild the workspace's own
+  crates, not the registry's.
 - **A job's own warm directories (`warm:`, sandbox = "spawn", mf-9yp.1):** a job in
   `.mf/workflows/*.yml` may say which directories are worth keeping warm, as `warm: [target]` (a
   path under `/workspace`, beside the checkout `/workspace/work`) or

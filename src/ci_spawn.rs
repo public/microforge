@@ -1332,8 +1332,18 @@ pub fn warm_key(repo: &str, job: &str, path: &str, image: Option<&str>, toolchai
 }
 
 /// The job box's warm directories (mf-9yp): its cargo build directory, published only by a run on
-/// main: `git_ref` is exactly `refs/heads/main`. A branch, a merge queue candidate
-/// (`refs/mf/queue/..`) and a lookalike (`refs/heads/main2`) read the base and write nothing.
+/// main (`git_ref` is exactly `refs/heads/main`) or of a merge queue candidate
+/// (`refs/mf/queue/<id>`, see [`queue_candidate`]). A branch and a lookalike (`refs/heads/main2`,
+/// `refs/mf/queue/x`) read the base and write nothing. A candidate's run is on its branch's ref:
+/// execute passes the candidate ref the queue spooled it with (hooks::Job::candidate), and only
+/// while that ref still names the run's commit.
+///
+/// The candidate publishes because main never runs the jobs it already passed there: main keeps
+/// a commit's passed jobs and runs only its own (build, deploy), so a job such as `ci/test` ran
+/// only on branches and candidates and its key was never published (mf-9yp: every `ci/test` box
+/// mounted an empty base). A candidate is the commit main fast-forwards to, of approved branches,
+/// and only mf makes its ref (the update hook refuses pushes under `refs/mf/`); a dropped
+/// candidate's build may still become the base, which is as safe for cargo as a failed main run.
 ///
 /// Wicket saves a publishing box's layer when the box ends, whatever its exit status (nodesrv's
 /// teardown calls warmdir::box_ended unconditionally), so a main run that fails or is killed
@@ -1354,7 +1364,13 @@ pub fn warm_dirs_at(repo: &str, job: &str, paths: &[&str], image: Option<&str>, 
 /// Whether a run on `git_ref` publishes its job boxes' warm directories: mf's policy, the one place
 /// it is decided (a workflow names directories, never whether they publish).
 pub fn warm_publishes(git_ref: &str) -> bool {
-    git_ref == crate::base::MAIN
+    git_ref == crate::base::MAIN || queue_candidate(git_ref)
+}
+
+/// Whether `git_ref` is a merge queue candidate's ref, as the queue names it: `refs/mf/queue/<id>`
+/// with a numeric id (merge_queue's `cand_ref`).
+pub fn queue_candidate(git_ref: &str) -> bool {
+    git_ref.strip_prefix("refs/mf/queue/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What a job's log and mf's server log say of a box's warm directories once it has started

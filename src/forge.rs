@@ -1103,7 +1103,7 @@ impl Forge {
         let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main, "human_only": human_only, "approval": approval, "archived": archived }));
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
-        let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![] };
+        let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![], candidate: None };
         if let Err(e) = crate::hooks::spool_job(&self.root.dir, &job) {
             eprintln!("mf merge: queueing main's run: {e:#}");
         }
@@ -2202,7 +2202,7 @@ impl Forge {
             _ => self.spooled()?.contains(&(repo_name.to_string(), sha.clone())),
         };
         if !busy {
-            let job = crate::hooks::Job { repo: repo_name.into(), git_ref: full.clone(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![] };
+            let job = crate::hooks::Job { repo: repo_name.into(), git_ref: full.clone(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![], candidate: None };
             crate::hooks::spool_job(&self.root.dir, &job)?;
         }
         // To the front of the spool (mf-62g), if it waits there; a run already going stays as is.
