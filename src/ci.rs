@@ -3708,7 +3708,7 @@ right: 2</failure></testcase>
         let f = fetch_cfg(&t.path().join("seed"));
         let feed = ci_spawn::Feed::start(0).unwrap();
         let (gw, asks) = box_gateway(&feed, t.path().join("boxes"), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, warm_target: false, prefer: vec![], only: vec![] };
         let out = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", 7, &log, root.path()).unwrap();
@@ -3763,7 +3763,7 @@ right: 2</failure></testcase>
         let _ = childdir;
         ci_spawn::crash_next_spawn(&sha);
         let h = std::thread::spawn(move || {
-            let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default() };
+            let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default(), local_node: None };
             let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None, memory_reserve: None, warm: &[] };
             ci_spawn::with_box_job(&root, "r", "refs/heads/agent/mf-vgm", &sha, run, "ci/test", || {
                 let _ = ci_spawn::run(&r, feed, &c, &boxdir, &log, Duration::from_secs(60), None, None);
@@ -5096,10 +5096,10 @@ right: 2</failure></testcase>
             "jobs": [{ "job": "ci/t", "runs_on": "default", "status": "queued", "attempt": 1 }],
         }))
         .unwrap();
-        assert!(run::say_place(&mut n, repo, run), "the place is said");
-        assert_eq!(n.summary.as_deref(), Some("2nd in line: needs 4g/4"), "{n:?}");
+        assert!(run::say_place(&mut n, repo, run, None), "the place is said");
+        assert_eq!(n.summary.as_deref(), Some("2nd in line: needs 4 CPUs, 4 GB"), "{n:?}");
         assert_eq!(n.status, "queued", "still queued while it waits");
-        assert!(!run::say_place(&mut n, repo, run), "the same words are no change");
+        assert!(!run::say_place(&mut n, repo, run, None), "the same words are no change");
         // Its box starts running: the job and the run are running, and the place is no more.
         assert!(run::mark_box_started(&mut n, 0));
         assert_eq!((n.status.as_str(), n.jobs[0].status.as_str(), n.summary.as_deref()), ("running", "running", None), "{n:?}");
@@ -5301,7 +5301,7 @@ right: 2</failure></testcase>
     fn a_fetch(gw: &str, feed: &ci_spawn::Feed, f: &ci_spawn::Fetch, work: &Path, boxdir: &Path, log: &Path, root: &Path, run: u64) -> Result<Option<Outcome>> {
         std::fs::create_dir_all(boxdir).unwrap();
         std::fs::write(log, "").unwrap();
-        let r = SpawnRunner { gateway: gw.to_string(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default() };
+        let r = SpawnRunner { gateway: gw.to_string(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         fetch_crates(&r, f, feed, work, boxdir, &fetch_profile(), "wf/job", run, log, root)
     }

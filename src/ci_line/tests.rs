@@ -288,10 +288,10 @@ fn the_line_hands_each_job_its_turn_in_order_and_a_started_box_leaves_it() {
     }
     assert_eq!(*order.lock().unwrap(), ["main", "queue", "branch"]);
     let until = Instant::now() + Duration::from_secs(5);
-    while !line.snapshot().is_empty() && Instant::now() < until {
+    while !line.snapshot(None).is_empty() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(line.snapshot().is_empty(), "started boxes left the line");
+    assert!(line.snapshot(None).is_empty(), "started boxes left the line");
 }
 
 #[test]
@@ -316,7 +316,7 @@ fn the_list_shows_each_jobs_class_wait_size_and_last_refusal_in_order() {
     h.join().unwrap();
     let until = Instant::now() + Duration::from_secs(5);
     let shown = loop {
-        let s = line.snapshot();
+        let s = line.snapshot(None);
         if s[0]["refused"].is_string() || Instant::now() > until {
             break s;
         }
@@ -364,10 +364,10 @@ fn a_drain_pauses_offering_even_when_room_frees_until_it_is_turned_off() {
     assert!(h.join().unwrap(), "the waiting job was offered once the drain was off");
     assert!(*offered.lock().unwrap());
     let until = Instant::now() + Duration::from_secs(5);
-    while !line.snapshot().is_empty() && Instant::now() < until {
+    while !line.snapshot(None).is_empty() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(line.snapshot().is_empty(), "the started job left the line");
+    assert!(line.snapshot(None).is_empty(), "the started job left the line");
 }
 
 #[test]
@@ -456,7 +456,7 @@ fn jobs_refused_for_room_give_up_their_window_place_but_keep_their_checkout_up_t
         }));
         // Its refusal is seen by the line before the next job asks.
         let until = Instant::now() + Duration::from_secs(5);
-        while !line.snapshot().iter().any(|s| s["run"] == n && s["refused"].is_string()) {
+        while !line.snapshot(None).iter().any(|s| s["run"] == n && s["refused"].is_string()) {
             assert!(Instant::now() < until, "big job {n} was never refused");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -545,7 +545,7 @@ fn a_parked_job_is_offered_its_turn_with_no_thread_waiting_and_gives_up_when_its
     let a = line.join(0, 1, "1g/1".into(), Instant::now(), None, None);
     line.park(a, Box::new(TestWaiter { line: Arc::clone(&line), id: a, refuse: 2, over: Arc::new(Default::default()), said: said.clone() }));
     let until = Instant::now() + Duration::from_secs(30);
-    while !line.snapshot().is_empty() {
+    while !line.snapshot(None).is_empty() {
         assert!(Instant::now() < until, "the parked job never started: {:?}", said.lock().unwrap());
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -578,7 +578,7 @@ fn a_job_parked_while_its_turn_is_open_takes_it_at_once() {
     assert!(line.wait_turn(a, Duration::from_secs(5)), "its turn opens while no waiter is parked");
     line.park(a, Box::new(TestWaiter { line: Arc::clone(&line), id: a, refuse: 0, over: Arc::new(Default::default()), said: said.clone() }));
     let until = Instant::now() + Duration::from_secs(10);
-    while !line.snapshot().is_empty() {
+    while !line.snapshot(None).is_empty() {
         assert!(Instant::now() < until, "the open turn was never taken: {:?}", said.lock().unwrap());
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -603,7 +603,7 @@ fn a_line_whose_lock_was_poisoned_still_takes_leaves_answers_and_tickets() {
     line.leave(id);
     line.release_ticket(ticket);
     line.kick();
-    assert!(line.snapshot().is_empty(), "the line still works: {:?}", line.snapshot());
+    assert!(line.snapshot(None).is_empty(), "the line still works: {:?}", line.snapshot(None));
 }
 
 #[test]

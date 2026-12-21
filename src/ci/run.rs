@@ -835,7 +835,11 @@ impl Run {
             return Some(say_every - t.elapsed());
         }
         st.said_at = Some(Instant::now());
-        if say_place(&mut st.note, &self.job.repo, self.run)
+        let local = match &self.settings.sandbox {
+            Sandbox::Spawn(r) => r.local_node.as_deref(),
+            _ => None,
+        };
+        if say_place(&mut st.note, &self.job.repo, self.run, local)
             && let Err(e) = self.write(&st.note)
         {
             eprintln!("mf ci: {} run {}: writing the queued note: {e:#}", self.job.repo, self.run);
@@ -858,8 +862,8 @@ pub(super) fn mark_box_started(n: &mut CiNote, i: usize) -> bool {
 }
 
 /// While a run is queued, its summary says where its first job stands in the line ("3rd in line:
-/// needs 4g/4; ...") and the last refusal (mf-8o9.2). True when the note changed.
-pub(super) fn say_place(n: &mut CiNote, repo: &str, run: u64) -> bool {
+/// needs 4 CPUs, 4 GB; ...") and the last refusal in words (mf-8o9.2, mf-8h24). True when the note changed.
+pub(super) fn say_place(n: &mut CiNote, repo: &str, run: u64, local: Option<&str>) -> bool {
     let Some((place, size, last)) = crate::ci_line::waiting_for(repo, run) else { return false };
     let ord = match (place % 100, place % 10) {
         (11..=13, _) => "th",
@@ -869,8 +873,8 @@ pub(super) fn say_place(n: &mut CiNote, repo: &str, run: u64) -> bool {
         _ => "th",
     };
     let text = match last {
-        Some(l) => format!("{place}{ord} in line: needs {size}; {}", l.chars().take(200).collect::<String>()),
-        None => format!("{place}{ord} in line: needs {size}"),
+        Some(l) => format!("{place}{ord} in line: {}; {}", crate::ci_line::words::needs(&size), crate::ci_line::words::refusal(&l, local).chars().take(300).collect::<String>()),
+        None => format!("{place}{ord} in line: {}", crate::ci_line::words::needs(&size)),
     };
     if n.summary.as_deref() == Some(text.as_str()) {
         return false;

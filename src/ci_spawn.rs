@@ -405,6 +405,9 @@ pub struct SpawnRunner {
     /// `[ci.spawn] git_reads` and `git_urls` (mf-zpy): what each repo's CI boxes may fetch of this
     /// forge's git, read-only, through the job feed.
     pub git: GitConfig,
+    /// `[ci.spawn] local_node`: what people call wicket's built-in node "local" (e.g. "home1"),
+    /// for the waiting list's words (mf-8h24). None: "local".
+    pub local_node: Option<String>,
 }
 
 /// `[ci.spawn.fetch]`. Every field is required.

@@ -397,7 +397,18 @@ function drainLine(drain, id) {
   // The line of jobs waiting for a box, in the order they start (mf-8o9.1): class, how long, what it needs and why it waits.
   const line = (drain && drain.waiting) || [];
   if (line.length) {
-    const p = el('p', 'Waiting for a box, in order: ' + line.slice(0, 8).map((j, k) => (k + 1) + '. ' + (j.job ? j.repo + ' run ' + j.run + ' ' + j.job + ', ' : '') + j.class + ', ' + Math.floor(j.waited_s / 60) + ' min, ' + j.size + (j.refused ? ' (' + j.refused.slice(0, 80) + ')' : '')).join('; ') + (line.length > 8 ? '; and ' + (line.length - 8) + ' more' : '') + '.', 'ma-callout');
+    // One job a line (mf-8h24): who and how long, then what it needs and why wicket said no, in
+    // mf's words (wicket's own text, which the API also gives, isn't shown here).
+    const p = el('div', null, 'ma-callout');
+    p.append(el('p', 'Waiting for a box, in order:'));
+    const ol = el('ol');
+    for (const j of line.slice(0, 8)) {
+      const li = el('li', (j.job ? j.repo + ' ' + j.run + ' ' + j.job + ' ' : '') + '(' + j.class + '), waiting ' + Math.floor(j.waited_s / 60) + ' min');
+      li.append(document.createElement('br'), (j.needs || j.size) + (j.refused ? '; ' + j.refused : ''));
+      ol.append(li);
+    }
+    p.append(ol);
+    if (line.length > 8) p.append(el('p', 'and ' + (line.length - 8) + ' more.'));
     p.dataset.tone = 'live'; said.push(p);
   }
   box.replaceChildren(...said);
@@ -936,6 +947,10 @@ mod tests {
         // mf-30k: the sub line says which nodes CI is kept off, from the drain's own words.
         let queue = super::queue_page();
         assert!(queue.contains("drain.nodes_text"), "the queue's sub line shows the avoided nodes");
+        // mf-8h24: the waiting list is one job a line, in mf's words, never wicket's raw text.
+        assert!(queue.contains("j.needs") && queue.contains("'; ' + j.refused"), "each waiting job says what it needs and why");
+        assert!(!queue.contains("refused_raw"), "wicket's raw text isn't shown");
+        assert!(!queue.contains("j.refused.slice("), "no cut-off refusal");
     }
 
     #[test]

@@ -247,7 +247,7 @@
         let feed = Feed::start(0).unwrap();
         let base = tempfile::tempdir().unwrap();
         let (gw, st) = capacity_gateway(feed.port, cap, base.path().to_path_buf());
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         // A size no other test uses: the room queue is shared by the tests running at once.
         let c = Child { name: "mf-ci-test", image: None, memory: "444m", cpus: 4, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
@@ -286,14 +286,14 @@
         let t0 = Instant::now();
         let (big_end, small_end) = std::thread::scope(|sc| {
             let b = sc.spawn(|| {
-                let r = SpawnRunner { gateway: no_room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+                let r = SpawnRunner { gateway: no_room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
                 let e = run(&r, &feed, &big, bd.path(), &logs.path().join("big"), Duration::from_secs(30), None, None);
                 assert!(format!("{:#}", e.unwrap_err()).contains("not run: no node had room"));
                 t0.elapsed()
             });
             std::thread::sleep(Duration::from_millis(300));
             let s = sc.spawn(|| {
-                let r = SpawnRunner { gateway: room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+                let r = SpawnRunner { gateway: room.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
                 assert_eq!(run(&r, &feed, &small, sd.path(), &logs.path().join("small"), Duration::from_secs(30), None, None).unwrap().ended, Ended::Exited(0));
                 t0.elapsed()
             });
@@ -392,7 +392,7 @@
                 req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
             }
         });
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         let ended = std::thread::scope(|sc| {
@@ -461,7 +461,7 @@
                 req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
             }
         });
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         let stop = Arc::new(AtomicBool::new(false));
@@ -546,7 +546,7 @@
         let (gw, _) = mock_gateway_with(&feed, childdir.path().to_path_buf(), post_status, break_stream);
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), &logp, Duration::from_secs(20), None, None).unwrap().ended;
@@ -581,7 +581,7 @@
         let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), &logp, Duration::from_secs(20), None, None).unwrap().ended;
@@ -627,7 +627,7 @@
         let childdir = tempfile::tempdir().unwrap();
         let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(20), None, None).unwrap().ended;
@@ -695,7 +695,7 @@
         .unwrap();
         let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
         let logdir = tempfile::tempdir().unwrap();
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         feed.offer_to_children(&r.gateway).unwrap();
         let ended = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(20), None, None).unwrap().ended;
@@ -898,7 +898,7 @@
         let feed = Feed::start(0).unwrap();
         let plan = || BoxPlan { spawn: None, end: None, fails: false };
         let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [plan(), plan()]);
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let warm = warm_dirs("r", "j", None, None, "refs/heads/agent/x");
         for (i, w) in [&warm[..], &[][..]].into_iter().enumerate() {
@@ -1013,7 +1013,7 @@
         let fetch_dir = job_dir("true");
         let fetch_children = tempfile::tempdir().unwrap();
         let (fetch_gw, _) = mock_gateway(&feed, fetch_children.path().to_path_buf(), true);
-        let r = SpawnRunner { gateway: fetch_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: fetch_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let fetch = Child { name: "mf-ci-test-fetch", image: None, memory: "1g", cpus: 1, reach: &[], job_box: false, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         with_current_job(repo, run_no, job, || {
@@ -1029,7 +1029,7 @@
         let job_boxdir = job_dir("true");
         let job_children = tempfile::tempdir().unwrap();
         let (job_gw, _) = mock_gateway(&feed, job_children.path().to_path_buf(), true);
-        let r = SpawnRunner { gateway: job_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: job_gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         let child = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         with_current_job(repo, run_no, job, || {
             run(&r, &feed, &child, job_boxdir.path(), &job_log, Duration::from_secs(20), None, None).unwrap()
@@ -1101,7 +1101,7 @@
         let boxdir = job_dir("true");
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None, git: Default::default(), local_node: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         let t0 = Instant::now();
         let ended = run(&r, &feed, &c, boxdir.path(), &logp, timeout, None, None).unwrap();
@@ -1254,7 +1254,7 @@
         let feed = Feed::start(0).unwrap();
         let boxdir = job_dir("true");
         let logdir = tempfile::tempdir().unwrap();
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(200), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(200), fetch: None, git: Default::default(), local_node: None };
         // A size of its own: jobs of one size queue for room together, and other tests use 1g/1.
         let c = Child { name: "mf-ci-test", image: None, memory: "999m", cpus: 9, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         let e = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(1), None, None).unwrap_err();
@@ -1354,7 +1354,7 @@
     }
 
     fn run_job(gw: String, feed: &Feed, root: &Path, dir: &Path, log: &Path) -> BoxEnd {
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         run_retrying(&r, feed, &c, dir, log, Duration::from_secs(30), None, None, root, |e, _| job_infrastructure(e)).unwrap()
@@ -1362,7 +1362,7 @@
 
     /// One box, with no retry after it: how a box alone records its node (mf-30k).
     fn run_one(gw: String, feed: &Feed, dir: &Path, log: &Path) -> BoxEnd {
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         run(&r, feed, &c, dir, log, Duration::from_secs(30), None, None).unwrap()
@@ -1465,7 +1465,7 @@
         let (sent, out) = (root.path().join("publish.tar"), root.path().join("out.tar"));
         std::fs::write(&sent, "from the failed box").unwrap();
         std::fs::write(out.with_extension("toobig"), "").unwrap();
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         let end = run_retrying(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), Some(&sent), Some(&out), root.path(), |e, _| job_infrastructure(e)).unwrap();
@@ -1511,7 +1511,7 @@
         let dir = job_dir("true");
         fail_packing(dir.path(), 2, "tar: ./.mf-fetched.tar: file changed as we read it");
         let log = root.path().join("job.log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
         let e = run_retrying(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None, root.path(), |e, _| job_infrastructure(e)).unwrap_err();
@@ -1558,7 +1558,7 @@
         let feed = Feed::start(0).unwrap();
         let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("local"), end: None, fails: false }]);
         let dir = job_dir("true");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let (prefer, only) = (vec!["local".to_string()], vec!["local".to_string(), "ovh".to_string()]);
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes { prefer: &prefer, only: &only, ..Default::default() }, git: None, memory_reserve: None, warm: &[] };
@@ -1584,7 +1584,7 @@
         let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
         let dir = job_dir("true");
         let log = root.path().join("job.log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: Some(512), warm: &[] };
         let end = run(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None).unwrap();
@@ -1610,7 +1610,7 @@
         let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
         let dir = job_dir("true");
         let log = root.path().join("job.log");
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let warm = warm_dirs("microforge", "ci/test", None, None, "refs/heads/agent/x");
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &warm };
@@ -1654,7 +1654,7 @@
         let (base, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
         let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         assert!(canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap(), "the canary passed on n2");
         let left = crate::ci_nodes::suspects(root.path()).unwrap();
         assert!(left.iter().all(|s| s.node != "n2"), "n2 is back in CI: {left:?}");
@@ -1677,7 +1677,7 @@
         let base = tempfile::tempdir().unwrap();
         let feed = Feed::start(0).unwrap();
         let (gw, _) = capacity_gateway(feed.port, 0, base.path().to_path_buf());
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let t0 = Instant::now();
         let e = canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap_err();
@@ -1697,7 +1697,7 @@
         let feed = Feed::start(0).unwrap();
         // An older wicket (it ignores `only`) placed it on n3, and says so.
         let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n3"), end: Some("n3"), fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None };
         assert!(!canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap(), "a box on n3 didn't test n2");
         assert_eq!(crate::ci_nodes::suspects(root.path()).unwrap().len(), 1, "n2 is still avoided");
     }
@@ -1936,7 +1936,7 @@
         let feed: &'static Feed = Box::leak(Box::new(Feed::start(0).unwrap()));
         let (gw, script) = script_gateway(feed);
         feed.offer_to_children(&gw).unwrap();
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None, git: Default::default() };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None, git: Default::default(), local_node: None };
         (r, feed, script)
     }
 

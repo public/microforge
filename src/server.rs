@@ -749,6 +749,21 @@ fn need(body: &Value, query: &str, key: &str) -> Result<String, Error> {
 
 /// The runs put back after an error of mf's own that wait before they're taken again (mf-61nw):
 /// a repo whose runs keep failing (a ref mf can't write) shows here, with when each is due.
+/// What people call wicket's node "local" (`[ci.spawn] local_node`, mf-8h24), for the waiting
+/// list's words; None when CI doesn't spawn boxes or its config can't be read.
+fn local_node(forge: &Forge) -> Option<String> {
+    match crate::ci_settings::Settings::load(&forge.root) {
+        Ok(s) => match s.sandbox {
+            crate::ci_settings::Sandbox::Spawn(r) => r.local_node,
+            _ => None,
+        },
+        Err(e) => {
+            eprintln!("mf: reading [ci] for the waiting list's node names: {e:#}");
+            None
+        }
+    }
+}
+
 fn held_json(forge: &Forge) -> Vec<Value> {
     let now = chrono::Utc::now().timestamp();
     match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_held(&c, now)) {
@@ -778,7 +793,7 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
     let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
     let turn = crate::ci_drain::turn(forge)?;
     let nodes = crate::ci_nodes::suspects_json(&forge.root.dir);
-    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "waiting": crate::ci_line::waiting(), "held": held_json(forge) }))
+    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "waiting": crate::ci_line::waiting(local_node(forge).as_deref()), "held": held_json(forge) }))
 }
 
 /// The longest a CI status request waits for a final result (`wait=`), and how often it looks.
@@ -1304,6 +1319,31 @@ mod tests {
         assert!(!session_may_read("/git/r.git/info/lfs/objects/abc", &Method::Get), "only a sha256 oid");
         assert!(!session_may_read("/git/r.git/info/refs", &Method::Get), "never git");
         assert!(!session_may_read("/git/r.git/git-upload-pack", &Method::Post), "never git");
+    }
+
+    #[test]
+    fn the_drains_waiting_list_says_a_refusal_by_its_cause_with_local_named() {
+        // mf-8h24: waiting[].refused was wicket's run_finished JSON as it came, which the queue page
+        // cut at 80 characters: never the cause. It is the cause in words now, "local" by its
+        // name; refused_raw keeps wicket's text for the API.
+        let f = crate::testfx::fx();
+        let gw = "http://drain-words-test.invalid/mcp";
+        std::fs::write(
+            &f.forge.root.config,
+            format!("[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = 8471\nstart_timeout_s = 60\nlocal_node = \"home1\"\n"),
+        )
+        .unwrap();
+        let line = crate::ci_line::line_for(gw);
+        let id = line.join(1, 1, "4g/4".into(), std::time::Instant::now(), None, Some(("r-8h24".into(), 8231, "tests/clippy".into())));
+        assert!(line.wait_turn(id, std::time::Duration::from_secs(120)), "its turn");
+        let raw = r#"{"message_id":"m-1","kind":"run_finished","from":{"agent":"mf-ci-tests-clippy","run":"run_01x"},"body":{"status":"failed","cause":"its box didn't start: node local could not start the box: node local: no room on this node for the box: CPU: it asks for 4.0 vCPU, and 2.2 of the node's 16.0 are free","node":"local","refused_for_room":true}}"#;
+        line.answer(id, crate::ci_line::Answer::Refused(crate::ci_line::Refusal::NoRoom, raw.into()));
+        let v = drain_view(&f.forge, false, vec![]).unwrap();
+        let w = v["waiting"].as_array().unwrap().iter().find(|w| w["repo"] == "r-8h24").cloned().unwrap_or_else(|| panic!("{v}"));
+        line.leave(id);
+        assert_eq!(w["refused"], "home1: no room for the box: CPU: it asks for 4.0 vCPU, and 2.2 of the node's 16.0 are free", "{w}");
+        assert_eq!(w["needs"], "needs 4 CPUs, 4 GB", "{w}");
+        assert_eq!(w["refused_raw"], raw, "{w}");
     }
 
     #[test]

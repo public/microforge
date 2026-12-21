@@ -63,6 +63,8 @@ feed_port = 8471
 start_timeout_s = 300
 # This forge's git as CI boxes name it, sent to the job feed instead (mf-zpy).
 git_urls = ["https://home1.local:20000/git/", "https://forge.prol.etari.at/git/"]
+# What we call wicket's built-in node "local", in the waiting list's words (mf-8h24).
+local_node = "home1"
 
 # What each repo's CI boxes may fetch of this forge's git, read-only (mf-zpy). ma's lockfile
 # installs Wet Ink from pen (Alex, 2026-12-12).

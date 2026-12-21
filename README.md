@@ -512,6 +512,12 @@ git config --global credential.https://home1.local:20000.helper \
   an hour is suspect: every spawn avoids it, and every ten minutes a canary box (the CI image
   running `true`, `only: [node]`) tests it, taking it back into CI when one passes. `mf ci drain
   --json` and the queue page name the suspect nodes.
+  The queue page and `/api/ci/drain`'s `waiting` list say why each job still waits in words
+  (mf-8h24): one job a line, what its box needs ("needs 4 CPUs, 7 GB"), and wicket's refusal as
+  its cause (a box a node ended: "home1: no room for the box: CPU: ..."), or, when no node may take
+  it, each node's free room ("no node has room: home1 1.8 CPUs 7.9 GB free, ..."; revoked nodes
+  left out). `[ci.spawn] local_node` names wicket's built-in node "local" there (e.g. "home1").
+  `refused_raw` keeps wicket's own text, for the API only.
 - **Signed releases (mf-22u).** A job may say what it publishes, and mf signs it with a CI
   release key no job holds (`[release]` in `release.toml` beside mf.toml, or in mf.toml; `mf release keygen` makes one):
 

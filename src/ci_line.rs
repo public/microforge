@@ -451,15 +451,16 @@ impl Line {
         self.cv.notify_all();
     }
 
-    /// The jobs in order, for display.
-    pub fn snapshot(&self) -> Vec<serde_json::Value> {
+    /// The jobs in order, for display: what each needs and why it was refused in words (mf-8h24),
+    /// `local` naming wicket's node "local"; `refused_raw` is wicket's own text, for the API only.
+    pub fn snapshot(&self, local: Option<&str>) -> Vec<serde_json::Value> {
         let now = Instant::now();
         let st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.order
             .sorted(now)
             .into_iter()
             .map(|i| (["main", "queue", "branch"][i.rank_class(now).min(2) as usize], i))
-            .map(|(class, i)| serde_json::json!({ "class": class, "waited_s": now.saturating_duration_since(i.since).as_secs(), "size": i.size, "refused": i.last, "repo": i.label.as_ref().map(|l| l.0.clone()), "run": i.label.as_ref().map(|l| l.1), "job": i.label.as_ref().map(|l| l.2.clone()) }))
+            .map(|(class, i)| serde_json::json!({ "class": class, "waited_s": now.saturating_duration_since(i.since).as_secs(), "size": i.size, "needs": words::needs(&i.size), "refused": i.last.as_deref().map(|r| words::refusal(r, local)), "refused_raw": i.last, "repo": i.label.as_ref().map(|l| l.0.clone()), "run": i.label.as_ref().map(|l| l.1), "job": i.label.as_ref().map(|l| l.2.clone()) }))
             .collect()
     }
 
@@ -592,10 +593,11 @@ pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String
         .min_by_key(|(k, ..)| *k)
 }
 
-/// Every line's jobs in order, for `/api/ci/drain` and the queue page (mf-8o9.1).
-pub fn waiting() -> Vec<serde_json::Value> {
+/// Every line's jobs in order, for `/api/ci/drain` and the queue page (mf-8o9.1); `local` names
+/// wicket's node "local" (mf-8h24).
+pub fn waiting(local: Option<&str>) -> Vec<serde_json::Value> {
     let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()).unwrap_or_default();
-    lines.iter().flat_map(|l| l.snapshot()).collect()
+    lines.iter().flat_map(|l| l.snapshot(local)).collect()
 }
 
 /// Wakes every line's offering loop: called when the drain turns on, off, or its lease lapses,
@@ -606,6 +608,8 @@ pub fn kick_all() {
         l.kick();
     }
 }
+
+pub mod words;
 
 #[cfg(test)]
 mod tests;
