@@ -358,7 +358,9 @@ relink() { u=$(bash "$dir/.mf-feed" || echo "$u"); export MF_FEED=$u; }
 export MF_BOX=$dir MF_FEED=$u
 # The job, then the box's memory high-water mark (for sizing profiles), both into the log. The
 # log is kept in the box too, and streamed to mf best-effort: if the link breaks (a wicket update,
-# mf-5nu), the job carries on and the rest of the log goes after it.
+# mf-5nu), the job carries on and the rest of the log goes after it. Whatever the stream's curl did
+# (a 404 from a feed that has no slot for the job yet, as in a restart before adoption, mf-p6n), the
+# pipe is drained after it: left unread, tee died of SIGPIPE and the job's status read 141.
 joblog="$dir/.mf-job.log"
 # gVisor exposes no cgroup memory peak, so a sampler keeps the highest MemTotal - MemAvailable
 # /proc/meminfo shows (every 2 s) as a fallback.
@@ -401,7 +403,7 @@ watchdog=$!
   # Always, and last: mf reads only the log's last line of this kind, so a job can't set its own.
   if read -r ms mc < "$meanf" 2>/dev/null && [ "${mc:-0}" -gt 0 ]; then echo "mf-ci: mean memory $((ms / mc)) MiB (over $mc samples)"; else echo "mf-ci: mean memory unknown (no sample)"; fi
   exit "$c"
-} 2>&1 | tee "$joblog" | { curl -sS --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || { say "log stream broke; the rest of the log goes after the job"; cat >/dev/null; }; }
+} 2>&1 | tee "$joblog" | { curl -sSf --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || say "log stream broke; the rest of the log goes after the job"; cat >/dev/null; }
 code=${PIPESTATUS[0]}
 # What mf hasn't got of the log: tried for a while if the link is down.
 for i in $(seq 30); do
@@ -652,8 +654,10 @@ impl Feed {
                 git: None,
             },
         );
-        // Only a test outlives the slot in seconds; a real box has survive_parent's hour.
-        let ttl = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(3600) };
+        // A real box has survive_parent's hour. A test's is shorter, but long enough that a loaded
+        // machine's recovery still finds the slot answering 410 when the test asks (2 s wasn't:
+        // a_resumed_run_starts_its_waiting_job_as_a_new_box_and_stops_an_unadopted_one, CI run 6010).
+        let ttl = if cfg!(test) { Duration::from_secs(30) } else { Duration::from_secs(3600) };
         std::thread::spawn(move || {
             let deadline = Instant::now() + ttl;
             loop {
@@ -673,6 +677,13 @@ impl Feed {
         });
     }
 
+    /// (tests only) Its next log stream is answered 404, as by a feed that has no slot for the job
+    /// yet (a restart before adoption, mf-p6n); the rest of what it serves is as before.
+    #[cfg(test)]
+    pub(crate) fn refuse_next_log_stream(&self) {
+        REFUSE_LOG.lock().unwrap().push(Arc::as_ptr(&self.slots) as usize);
+    }
+
     /// A test's stand-in for a restart dropping this process's in-memory feed: its port stays (a
     /// restarted mf listens on the same one), but the slot goes.
     #[cfg(test)]
@@ -680,6 +691,10 @@ impl Feed {
         self.slots.lock().unwrap().remove(secret);
     }
 }
+
+/// (tests only) The feeds, by their slots' address, whose next log stream is refused.
+#[cfg(test)]
+static REFUSE_LOG: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn find<'a>(slots: &'a HashMap<String, Slot>, secret: &str) -> Option<&'a Slot> {
     // Compared in constant time, each against the one asked for.
@@ -866,6 +881,17 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
     };
     if what == "payload" {
         mark_fetched(slots, &secret);
+    }
+    // (tests only) A feed that answers a log stream as one with no slot for the job does (mf-p6n).
+    #[cfg(test)]
+    if what == "log" {
+        let mut g = REFUSE_LOG.lock().unwrap();
+        if let Some(i) = g.iter().position(|&p| p == slots as *const _ as usize) {
+            g.remove(i);
+            drop(g);
+            respond_best_effort(req, not_found());
+            return;
+        }
     }
     match what.as_str() {
         "payload" => match File::open(payload.as_path()) {

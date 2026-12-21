@@ -4118,6 +4118,35 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn a_run_a_restart_cut_off_keeps_its_place_in_the_spool() {
+        // mf-8o9.3.3: the run goes back to waiting in the row the gone worker had claimed, so it is
+        // still ahead of a run pushed after it (a new row was the newest, and a branch pushed
+        // meanwhile went first; its place in the line is its row's id).
+        let f = crate::testfx::fx();
+        let first = f.commit("agent/cut", Some("main"), "cut");
+        let later = f.commit("agent/later", Some("main"), "later");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![] };
+        crate::store::spool_add(&c, &job("agent/cut", &first)).unwrap();
+        let (id, _) = crate::store::spool_claim(&c, "old:gone", i64::MAX).unwrap().unwrap();
+        crate::store::spool_add(&c, &job("agent/later", &later)).unwrap();
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "running", "run": 9, "sha": first, "ref": "refs/heads/agent/cut", "started": "2000-01-01T00:00:00Z",
+            "log": "mf ci log 9", "pushed_by": "alex", "worker": "old:gone",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "running", "attempt": 1, "started": "2000-01-01T00:00:00Z", "box_started": "2000-01-01T00:00:01Z" }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        let (marked, _) = interrupted(&f.forge, chrono::Utc::now(), &[me().to_string()]).unwrap();
+        assert_eq!(marked, 1);
+        crate::store::spool_drop_claims_but(&c, &[me().to_string()]).unwrap();
+        let waiting: Vec<String> = crate::store::spool_waiting(&c).unwrap().into_iter().map(|j| j.sha).collect();
+        assert_eq!(waiting, vec![first.clone(), later], "the cut-off run first, once");
+        let (again, j) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
+        assert_eq!((again, j.sha), (id, first), "in the row it had: its place");
+    }
+
+    #[test]
     fn a_restart_requeues_a_run_that_never_had_a_box_without_marking_or_counting_it() {
         // mf-8o9.2: a queued run only waited for a box, so nothing of it was cut off: it goes back
         // to the spool as it was, with no "the server stopped during this run" and no count.

@@ -1415,6 +1415,23 @@ pub fn spawn_boxes(c: &Connection) -> Result<Vec<SpawnBox>> {
     Ok(v)
 }
 
+/// A run a restart cut off goes back to waiting in its own spool row (mf-8o9.3.3): the rows of
+/// `repo`@`sha` claimed by a worker not in `alive` are claimed by none again, keeping their id (its
+/// place among runs of its class, and in the line) and any `--first`. True when the run now waits
+/// in the spool, by that row or one already waiting; false when it holds none and must be added.
+pub fn spool_requeue(c: &Connection, repo: &str, sha: &str, alive: &[String]) -> Result<bool> {
+    let claimed: Vec<(i64, String)> = {
+        let mut st = c.prepare("SELECT id, claimed_by FROM spool WHERE repo = ?1 AND sha = ?2 AND claimed_by IS NOT NULL")?;
+        st.query_map(params![repo, sha], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, by) in claimed {
+        if !alive.contains(&by) {
+            c.execute("UPDATE spool SET claimed_by = NULL WHERE id = ?1", [id])?;
+        }
+    }
+    Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE repo = ?1 AND sha = ?2 AND claimed_by IS NULL", params![repo, sha], |r| r.get::<_, i64>(0))? > 0)
+}
+
 /// The spool row of a run mf is taking over after a restart, now claimed by `me` (so recovery's
 /// drop of a gone worker's claims leaves it be). None when no row waits or runs.
 pub fn spool_reassign(c: &Connection, repo: &str, sha: &str, me: &str) -> Result<Option<i64>> {

@@ -521,7 +521,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             if again && never_started {
                 if !waiting.contains(&(name.clone(), sha.clone())) {
                     let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
-                    crate::forge::enqueue(forge, &job)?;
+                    crate::forge::requeue(forge, &job, alive)?;
                 }
                 eprintln!("mf ci: {name}@{}: run {} was still waiting for a box; queued again", &sha[..12.min(sha.len())], note.run);
                 continue;
@@ -536,7 +536,8 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
                 crate::forge::InProcess::new(forge).post_result(&name, &note)?;
                 if !waiting.contains(&(name.clone(), sha.clone())) {
                     let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![] };
-                    crate::forge::enqueue(forge, &job)?;
+                    // In the row it had, so it keeps its place in the spool and the line (mf-8o9.3.3).
+                    crate::forge::requeue(forge, &job, alive)?;
                 }
                 eprintln!("mf ci: {name}@{}: run {} was interrupted; queued again", &sha[..12.min(sha.len())], note.run);
                 n += 1;

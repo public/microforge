@@ -127,7 +127,7 @@
                             boot = routed;
                         }
                         if break_stream {
-                            let broken = boot.replace("{ curl -sS --noproxy '*' -H 'Expect:' -T - \"$u/log\" >/dev/null ||", "{ false ||");
+                            let broken = boot.replace("{ curl -sSf --noproxy '*' -H 'Expect:' -T - \"$u/log\" >/dev/null ||", "{ false ||");
                             assert_ne!(broken, boot, "the stream's upload is where the test breaks it");
                             boot = broken;
                         }
@@ -450,6 +450,50 @@
         assert_eq!(ended, Ended::Exited(4), "the job ran to its own end, not SIGPIPE: {log}");
         assert!(log.contains("line-1\n") && log.contains("line-200\n"), "the whole log arrived: {log}");
         assert_eq!(log.matches("line-100\n").count(), 1, "nothing sent twice");
+    }
+
+    #[test]
+    fn a_job_whose_log_stream_finds_no_slot_still_ends_with_its_own_status() {
+        // mf-p6n: a feed with no slot for the job (a restarted mf before adoption made it again)
+        // answers the log stream 404. The box goes on draining its output, so the job isn't killed
+        // by SIGPIPE (exit 141), and its whole log goes to the feed after it.
+        let feed = Feed::start(0).unwrap();
+        feed.refuse_next_log_stream();
+        // Output after the stream was answered: what met a closed pipe.
+        let boxdir = job_dir("for i in $(seq 100); do echo line-$i; done; sleep 1; for i in $(seq 101 200); do echo line-$i; done; exit 3");
+        let childdir = tempfile::tempdir().unwrap();
+        let (gw, _) = mock_gateway(&feed, childdir.path().to_path_buf(), true);
+        let logdir = tempfile::tempdir().unwrap();
+        let logp = logdir.path().join("log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default() };
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, warm: &[] };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logp, Duration::from_secs(20), None, None).unwrap().ended;
+        let log = std::fs::read_to_string(&logp).unwrap();
+        assert_eq!(ended, Ended::Exited(3), "the job's own status, not SIGPIPE's 141: {log}");
+        assert!(log.contains("line-1\n") && log.contains("line-200\n"), "the whole log arrived after the job: {log}");
+    }
+
+    #[test]
+    fn the_boxs_log_stream_answered_404_never_kills_the_job_with_sigpipe() {
+        // mf-p6n: the bootstrap's own stream line, against a feed with no slot for the job (a restart
+        // before adoption made it again): the stream is answered 404 at once, and the job writes
+        // after that. Left undrained, tee died on its next write to a pipe nobody read: the box's
+        // copy of the log lost its rest, and a job writing on was killed by SIGPIPE (exit 141). Its
+        // status must be its own (3), and the box keeps its whole log to send after the job.
+        let feed = Feed::start(0).unwrap();
+        let line = BOOT.lines().find(|l| l.starts_with("} 2>&1 | tee \"$joblog\" |")).expect("the bootstrap's stream line");
+        let stream = line.trim_start_matches("} 2>&1 ");
+        let t = tempfile::tempdir().unwrap();
+        let script = format!(
+            "say() {{ echo \"mf-ci: $*\" >&2; }}\nu=http://127.0.0.1:{port}/job/no-such-slot\njoblog={log}\n{{ setsid bash -c 'echo before; sleep 1; echo after; sleep 1; echo again; exit 3' & wait $!; exit $?; }} 2>&1 {stream}\necho \"job=${{PIPESTATUS[0]}}\"\n",
+            port = feed.port,
+            log = t.path().join("job.log").display()
+        );
+        let out = Command::new("bash").arg("-c").arg(&script).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("job=3"), "the job's own status: {said} {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read_to_string(t.path().join("job.log")).unwrap(), "before\nafter\nagain\n", "the box keeps the whole log for after the job");
     }
 
     #[test]

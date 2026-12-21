@@ -3332,6 +3332,16 @@ pub fn drop_claims_but(forge: &Forge, alive: &[String]) -> anyhow::Result<usize>
     crate::store::spool_drop_claims_but(&c, alive)
 }
 
+/// Queue a run a restart cut off again (mf-8o9.3.3): in the spool row a gone worker had claimed,
+/// so it keeps its place, or a new row when the spool holds none for it.
+pub fn requeue(forge: &Forge, job: &Job, alive: &[String]) -> anyhow::Result<()> {
+    let c = crate::store::open(&forge.root.dir)?;
+    if !crate::store::spool_requeue(&c, &job.repo, &job.sha, alive)? {
+        crate::hooks::spool_job(&forge.root.dir, job)?;
+    }
+    Ok(())
+}
+
 /// Queue a CI run (a rescheduled or interrupted run): the forge side writes the spool.
 pub fn enqueue(forge: &Forge, job: &Job) -> anyhow::Result<()> {
     crate::hooks::spool_job(&forge.root.dir, job)
