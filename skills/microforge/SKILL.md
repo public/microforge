@@ -67,6 +67,7 @@ Clone with mf as the credential helper, then let `mf setup` ready the clone:
 ```sh
 git -c credential.helper='!mf git-credential' clone "$MF_URL/git/<repo>.git"
 cd <repo> && mf setup        # mf setup --check says what's missing; --remove undoes it
+fp install-hooks             # fp install-hooks --uninstall takes fp's sections back out
 ```
 
 `mf setup` keeps the credential helper for the clone, checks the repo's Beads config, installs
@@ -74,6 +75,10 @@ this skill, and adds Claude Code hooks that run `mf prime` when a session starts
 compacts (with `BEADS_ACTOR` set to your agent, so `bd` and mf agree on whose claims are whose).
 On an mf clone it also checks git-lfs is installed, sets the clone's LFS filters, and says
 whether the repo's LFS endpoint answers your token (`mf setup --check` lists what is missing).
+
+After `mf setup`, install footprint's git hooks with `fp install-hooks`: it writes marked
+sections into whatever `core.hooksPath` points at, beside existing hooks (including the ones
+`mf setup` installed).
 
 Issues are Beads (`bd`). The repo's `.beads/metadata.json` (from main) points `bd` at the shared
 Beads server, so claims and closes are seen by everyone at once: there is nothing to sync.
