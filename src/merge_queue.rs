@@ -2010,6 +2010,12 @@ fn set_batch_wordings(
     lingering: Option<&Linger>,
 ) -> Result<()> {
     let n = stack.len();
+    // The failed batch run a bisect retest searches (mf-zgot): the top's, or the failure's own
+    // when the top has no failure of its own.
+    let batch = fail.map(|f| {
+        let top = if matches!(st.last().and_then(|s| s.as_deref()), Some("fail" | "error")) { n - 1 } else { f };
+        q[stack[top]].sha.clone().unwrap_or_default()
+    });
     for (k, &i) in stack.iter().enumerate() {
         let e = &mut q[i];
         // In words about the branch and its batch, never commits or "candidates" (Alex,
@@ -2018,6 +2024,12 @@ fn set_batch_wordings(
         let old = e.why.clone();
         let (why, spool) = entry_reason(k, n, st[k].as_deref(), lo, fail, retesting, i, run, claiming, lingering, &old);
         if spool {
+            if let (Some(b), Some(cand)) = (&batch, &e.sha)
+                && b != cand
+                && let Err(err) = crate::prior_failures::record_bisect(&forge.root.dir, &e.repo, cand, b)
+            {
+                eprintln!("mf merge queue: {}: recording {} as a retest of {}: {err:#}; its jobs get no MF_BISECT", e.repo, &cand[..12.min(cand.len())], &b[..12.min(b.len())]);
+            }
             spool_candidate(forge, e)?;
         }
         e.why = why;

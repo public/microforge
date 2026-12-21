@@ -893,6 +893,36 @@ pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::base::StepR
         .collect()
 }
 
+/// A job's prior failures (mf-zgot), written beside its script, and what its log says of them. A
+/// hint that can't be read or written is none: the job runs as it would without one.
+fn prior_failures_for(ctx: &JobCtx, job: &PlannedJob, boxdir: &Path) -> (crate::prior_failures::Hint, String) {
+    let hint = crate::prior_failures::for_job(&ctx.forge.root.dir, ctx.repo_name, ctx.git_ref, ctx.sha, ctx.queue_run, ctx.run, &job.id)
+        .and_then(|h| crate::prior_failures::write(boxdir, &h).map(|said| (h, said)));
+    match hint {
+        Ok((h, said)) => (h, said.map(|s| format!("{s}\n")).unwrap_or_default()),
+        Err(e) => (crate::prior_failures::Hint::default(), format!("microforge: no MF_PRIOR_FAILURES: {e:#}\n")),
+    }
+}
+
+/// The job's MF_BISECT and MF_PRIOR_FAILURES (mf-zgot), and its hint's file if it has one. A
+/// spawn box's directory is $MF_BOX, set by its bootstrap: its prelude says where the file is.
+fn prior_failures_env(prior: &crate::prior_failures::Hint, sandbox: &Sandbox, boxdir: &Path, env: &mut BTreeMap<String, String>) -> Option<PathBuf> {
+    if prior.bisect {
+        env.insert("MF_BISECT".into(), "1".into());
+    }
+    let file = (!prior.tests.is_empty()).then(|| boxdir.join(crate::prior_failures::FILE))?;
+    let inside = match sandbox {
+        Sandbox::Bwrap => Some(format!("/mf/{}", crate::prior_failures::FILE)),
+        Sandbox::Wicket(_) => Some(format!("/workspace/{}", crate::prior_failures::FILE)),
+        Sandbox::Spawn(_) => None,
+        _ => Some(file.display().to_string()),
+    };
+    if let Some(p) = inside {
+        env.insert("MF_PRIOR_FAILURES".into(), p);
+    }
+    Some(file)
+}
+
 /// The longest a runner's job may wait for a runner to take it, and how long a runner may go
 /// without a heartbeat before mf takes it for gone (mf-chb.9).
 const REMOTE_QUEUE_MAX: Duration = Duration::from_secs(6 * 3600);
@@ -2288,6 +2318,8 @@ pub(crate) struct JobCtx<'a> {
     pub(crate) work: &'a Path,
     /// A scheduled run's job: runners take it after the gating ones.
     pub(crate) scheduled: bool,
+    /// A merge queue candidate's run (mf-zgot: its prior failures come from the batch it retests).
+    pub(crate) queue_run: bool,
 }
 
 
@@ -2521,6 +2553,11 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
         let names: Vec<String> = warnings.iter().map(|w| test_label(w.classname.as_deref(), &w.test)).collect();
         let note = format!("pass with warnings: {} ({})", warning_text(flaky, quarantined), names.join(", "));
         summary = if summary == "exit 0" { note } else { format!("{summary}; {note}") };
+    }
+    // What a later retest of this job is told (mf-zgot): its failures that aren't quarantined.
+    let unquarantined: Vec<FailedTest> = failed.iter().filter(|f| !quarantined_titles.contains(&format!("test {} failed", test_label(f.classname.as_deref(), &f.test)))).cloned().collect();
+    if let Err(e) = crate::prior_failures::record_end(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, queue_run, run, &pj.id, status, &unquarantined) {
+        said.push(format!("microforge: recording this job's failed tests for its next run: {e:#}"));
     }
     if job.git_ref == MAIN && (!main_failed.is_empty() || !main_passed.is_empty()) {
         crate::issues::main_tests_finished(&forge.root, &job.repo, &job.sha, run, &pj.id, main_failed, main_new, main_passed);
@@ -2842,6 +2879,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         env.insert("MF_BASE".into(), m.into());
     }
 
+    // Its prior failures (mf-zgot): a file beside job.sh, said in its log, and where the box
+    // finds it (below).
+    let (prior, prior_said) = prior_failures_for(ctx, job, &boxdir);
     // mf's own setup, before the job's box: its log and its files in the box. A failure here is
     // mf's, not the job's, so each is tried once more and a second failure is reported as mf's
     // (mf-cgr); the log says so in the same words a retried box's does.
@@ -2850,9 +2890,11 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         if let Some(n) = &job.notice {
             std::io::Write::write_all(&mut log, format!("{n}\n").as_bytes())?;
         }
+        std::io::Write::write_all(&mut log, prior_said.as_bytes())?;
         Ok(log)
     })?;
     setup_retrying(log_path, || Ok(std::fs::write(&script, workflow::script(job))?))?;
+    let prior_file = prior_failures_env(&prior, sandbox, &boxdir, &mut env);
     let publish = job.publish.as_ref().filter(|_| ctx.may_publish);
     if job.publish.is_some() && !ctx.may_publish {
         setup_retrying(log_path, || crate::ci_worker::append_log(log_path, b"microforge: this job publishes only in a run on main; it publishes nothing here\n"))?;
@@ -2864,6 +2906,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         GIT_READS.with(|g| *g.borrow_mut() = git_reads.clone());
         let mut prelude = box_prelude_in(&env, "\"$MF_BOX\"", &profile.ro_binds, &profile.overlays);
         prelude = git_lines_first(&prelude, &r.git.box_lines(git_reads.as_ref()));
+        if prior_file.is_some() {
+            prelude = git_lines_first(&prelude, &format!("export MF_PRIOR_FAILURES=\"$MF_BOX/{}\"\n", crate::prior_failures::FILE));
+        }
         // Warm directories (mf-9yp): wicket mounts each key's last published build at its path, so
         // cargo rebuilds only what changed since. The job's own `warm:` (mf-9yp.1), else its
         // profile's warm cargo target directory.
@@ -2955,6 +3000,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             c.arg("--bind").arg(&work).arg("/work");
             c.arg("--bind").arg(&out).arg("/mf/out");
             c.arg("--ro-bind").arg(&script).arg("/mf/job.sh");
+            if let Some(p) = &prior_file {
+                c.arg("--ro-bind").arg(p).arg(format!("/mf/{}", crate::prior_failures::FILE));
+            }
             c.args(["--chdir", "/work", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]);
             for (k, v) in &env {
                 c.arg("--setenv").arg(k).arg(v);

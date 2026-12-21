@@ -667,6 +667,29 @@ git config --global credential.https://home1.local:20000.helper \
   one with `mf ci quarantine <test> [--classname <crate>] [-m why]` / `mf ci unquarantine <test>
   [--classname <crate>]`. `mf ci tests` lists the repo's quarantined and flaky tests with
   since-when, where they last failed and their issue.
+- **Prior failures: `MF_PRIOR_FAILURES` and `MF_BISECT` (mf-zgot).** A job may be told which
+  of its tests failed before, so a retest reports them early. `MF_PRIOR_FAILURES` is a path in
+  the job's box to a JSON Lines file, one object per failed test from the job's JUnit report
+  (`$MF_OUT/junit.xml`): `name` (the testcase name) and, when the report has them, `classname`
+  (nextest's binary), `file` (a path in the checkout) and `line`, e.g.
+  `{"classname":"mf","name":"ci::tests::a_test","file":"src/ci.rs","line":42}`. It is set
+  only when there are tests to name, and only for the same job (`<workflow>/<job>`):
+  - in a merge queue bisect retest (a candidate the queue runs to find which branch broke a
+    failed batch), the tests that job failed in the batch's run. Such a run also gets
+    `MF_BISECT=1`, with or without a file; no other run does. A batch's first run, and a batch
+    rebuilt after a drop, get neither, and still run in full before `main` moves.
+  - on a branch run, the tests that job failed in that branch's latest earlier run that failed
+    with a report; a pass of the job on the branch clears them. Never on `main`.
+
+  Tests quarantined (below) are left out. mf never narrows or chooses tests itself: a job that
+  ignores both variables runs as before. A job that uses them runs **all** the named tests
+  first, without stopping at the first failure, and reports every one that still fails (its
+  JUnit report as usual). Then: on a bisect retest (`MF_BISECT=1`), if any of them still failed
+  it stops there, failing, and skips the rest of the suite; if they all passed it runs the full
+  suite. On any other run it always goes on to run the full suite to the end, reporting every
+  failure: the named tests run first only so their failures are known early. Stopping early
+  never turns a failure into a pass, so a retest's verdict is as sound as a full run's. Jobs
+  of an outside runner (`mf runner`) get neither variable yet.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
 - Several commits' runs go side by side, and within a run every job whose `needs` have passed

@@ -1550,7 +1550,16 @@
         assert!(text.contains("queues when green"), "the text queue says it too: {text}");
         // Its CI passes: the queue read's sweep applies the request and queues the branch.
         f.note_on(&sha, "refs/heads/agent/mf-40-wg", "pass", 20, "2026-12-17T10:00:00Z");
-        let _ = f.forge.queue(Some("r")).unwrap();
+        // A read leaves the request to the worker while a step holds FILE, and another test's step
+        // in this process may (mf-zgot's bisect test): read again until it is free.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let _ = f.forge.queue(Some("r")).unwrap();
+            if when_green_requests(&f.forge).unwrap().is_empty() || std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request is done");
         let e = f.entry("agent/mf-40-wg");
         assert_eq!((e.git_ref.as_str(), e.state.as_str()), ("refs/heads/agent/mf-40-wg", "queued"), "{e:?}");

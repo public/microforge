@@ -57,6 +57,7 @@ mod tls;
 mod webauthn;
 mod passkeys;
 mod policy;
+mod prior_failures;
 mod refs;
 mod reviews;
 mod web;
