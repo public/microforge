@@ -248,16 +248,34 @@ impl Line {
     /// A job joins the list. `since` and `blocked_since` carry over when it rejoins after a box that
     /// ended before it ran.
     pub fn join(self: &Arc<Line>, class: u8, age: u64, size: String, since: Instant, blocked_since: Option<Instant>, label: Option<(String, u64, String)>) -> u64 {
+        self.join_as(class, age, size, since, blocked_since, label, None)
+    }
+
+    /// A job joins the list again after its box ended for want of room (`why`) before it ran
+    /// (mf-bbfh): as `join`, but it wakes nobody. It is offered at the next box's end, the next
+    /// job to join, or the loop's [`OFFER_EVERY`], not at once: a node whose reservations were full
+    /// ended box after box wicket's scheduler placed there, each end rejoined and woke the loop, and
+    /// the loop asked again at once (13 boxes in 16 s, runs 8112 and 8113).
+    pub fn join_refused(self: &Arc<Line>, class: u8, age: u64, size: String, since: Instant, label: Option<(String, u64, String)>, why: &str) -> u64 {
+        self.join_as(class, age, size, since, None, label, Some(why))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn join_as(self: &Arc<Line>, class: u8, age: u64, size: String, since: Instant, blocked_since: Option<Instant>, label: Option<(String, u64, String)>, refused: Option<&str>) -> u64 {
         let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.next += 1;
         let id = st.next;
-        st.order.items.push(Item { id, class, age, since, size, blocked_since, last: None, no_room: false, prepared: false, label });
+        st.order.items.push(Item { id, class, age, since, size, blocked_since, last: refused.map(str::to_string), no_room: refused.is_some(), prepared: false, label });
         st.slots.insert(id, Slot::default());
-        st.kicks += 1;
+        if refused.is_none() {
+            st.kicks += 1;
+        }
         if !st.running {
             let line = Arc::clone(self);
+            // A refused job's new loop waits for a kick or OFFER_EVERY before its first walk.
+            let seen = if refused.is_some() { st.kicks } else { st.kicks.wrapping_sub(1) };
             // Without a thread, the next job to join tries again (mf-w82b).
-            st.running = crate::ci_spawn::try_spawn("a line's offering", move || line.offering()).is_ok();
+            st.running = crate::ci_spawn::try_spawn("a line's offering", move || line.offering(seen)).is_ok();
         }
         self.cv.notify_all();
         drop(st);
@@ -286,6 +304,17 @@ impl Line {
     /// its turn is open already (offered while its last thread was ending), and `w.give_up` once a
     /// walk finds it expired, or if it has left the line.
     pub fn park(&self, id: u64, w: Box<dyn Waiter>) {
+        self.park_as(id, w, true)
+    }
+
+    /// As `park`, for a job wicket just refused room (mf-bbfh): it wakes nobody, so its next turn
+    /// comes at the next box's end, the next job to join, or OFFER_EVERY, not at once. Its wait
+    /// was just checked (the refusal's `no_room_yet`), so no walk needs to ask it now.
+    pub fn park_refused(&self, id: u64, w: Box<dyn Waiter>) {
+        self.park_as(id, w, false)
+    }
+
+    fn park_as(&self, id: u64, w: Box<dyn Waiter>, kick: bool) {
         let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         match st.slots.get(&id).map(|s| s.turn) {
             Some(false) => {
@@ -294,8 +323,10 @@ impl Line {
                 let replaced = st.waiters.insert(id, w);
                 debug_assert!(replaced.is_none(), "a second waiter parked for place {id}");
                 // A walk asks it at once whether it is still worth waiting for.
-                st.kicks += 1;
-                self.cv.notify_all();
+                if kick {
+                    st.kicks += 1;
+                    self.cv.notify_all();
+                }
                 drop(st);
                 drop(replaced);
             }
@@ -432,9 +463,9 @@ impl Line {
             .collect()
     }
 
-    /// The offering loop, on its own thread while the list has jobs.
-    fn offering(self: Arc<Line>) {
-        let mut seen = 0;
+    /// The offering loop, on its own thread while the list has jobs: it walks when `kicks` differs
+    /// from `seen`, and every OFFER_EVERY.
+    fn offering(self: Arc<Line>, mut seen: u64) {
         loop {
             {
                 let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);

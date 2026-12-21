@@ -1692,6 +1692,11 @@
         spawns: Mutex<Vec<(String, String)>>,
         ends: Mutex<std::collections::VecDeque<String>>,
         feed_port: u16,
+        /// Each spawn's `avoid`, in order.
+        avoids: Mutex<Vec<Vec<String>>>,
+        /// While set, every box spawned ends at once for want of room on its node, as a node whose
+        /// reservations are full ends a box wicket's scheduler placed there (mf-bbfh).
+        no_room: std::sync::atomic::AtomicBool,
     }
 
     impl Script {
@@ -1726,7 +1731,7 @@
     fn script_gateway(feed: &Feed) -> (String, Arc<Script>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
-        let s = Arc::new(Script { spawns: Mutex::new(vec![]), ends: Mutex::new(Default::default()), feed_port: feed.port });
+        let s = Arc::new(Script { spawns: Mutex::new(vec![]), ends: Mutex::new(Default::default()), feed_port: feed.port, avoids: Mutex::new(vec![]), no_room: Default::default() });
         let s2 = s.clone();
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
@@ -1738,6 +1743,11 @@
                         let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
                         let run = test_run_id();
                         s2.spawns.lock().unwrap().push((run.clone(), cmd[6].clone()));
+                        let avoid = v["params"]["arguments"]["avoid"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect();
+                        s2.avoids.lock().unwrap().push(avoid);
+                        if s2.no_room.load(Ordering::SeqCst) {
+                            s2.ended(&run, "its box didn't start: no room on this node for the box: memory: it reserves 1024 MiB, and 739 MiB can be given");
+                        }
                         format!("started {run} on node n1")
                     }
                     "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
@@ -1890,6 +1900,42 @@
         script.exit(&secret, 0);
         assert_eq!(job.ended().unwrap().ended, Ended::Exited(0));
         assert_eq!(job.started.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_node_that_ends_each_box_for_want_of_room_is_not_asked_again_at_once() {
+        // mf-bbfh: wicket's scheduler placed box after box on node local, whose reservations were
+        // full, and the node ended each at once ("no room on this node"). Each end parked the job
+        // again, whose park woke the line at once: 13 boxes in 16 s (runs 8112, 8113) before one
+        // landed elsewhere. The job now waits for another box's end or the line's next offer, and
+        // its next box avoids the node that had no room.
+        let (r, feed, script) = ticker_runner(Duration::from_secs(30));
+        script.no_room.store(true, Ordering::SeqCst);
+        let root = tempfile::tempdir().unwrap();
+        let job = park_job(&r, feed, root.path(), "churn", Duration::from_secs(60));
+        until("its box to be spawned", || script.count() == 1);
+        let t0 = Instant::now();
+        std::thread::sleep(crate::ci_line::OFFER_EVERY * 4);
+        let (asked, took) = (script.count(), t0.elapsed());
+        // One more ask per offer at most (and one for a walk already under way), not one per end.
+        let most = 2 + (took.as_millis() / crate::ci_line::OFFER_EVERY.as_millis()) as usize;
+        assert!(asked <= most, "{asked} boxes asked for in {took:?}: at most {most}");
+        assert!(asked >= 2, "it is asked again: {asked}");
+        let avoids = script.avoids.lock().unwrap().clone();
+        assert!(avoids[0].is_empty(), "{avoids:?}");
+        assert!(avoids[1..].iter().all(|a| a.iter().any(|n| n == "n1")), "the next boxes avoid the node that had no room: {avoids:?}");
+        // One line for the wait, with wicket's reason, not one per box (each end's message differs).
+        let log = std::fs::read_to_string(job._dir.path().with_extension("log")).unwrap();
+        assert_eq!(log.matches("no room on the node for the job's box yet").count(), 1, "{log}");
+        assert!(log.contains("cause its box didn't start: no room on this node for the box: memory: it reserves 1024 MiB"), "{log}");
+        // Room again: its next box runs.
+        script.no_room.store(false, Ordering::SeqCst);
+        let n = script.count();
+        until("a box with room", || script.count() > n);
+        let (_, secret) = script.spawned(n).unwrap();
+        script.fetch(&secret);
+        script.exit(&secret, 0);
+        assert_eq!(job.ended().unwrap().ended, Ended::Exited(0));
     }
 
     #[test]

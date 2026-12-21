@@ -1897,6 +1897,12 @@ impl Seat {
         *self.id.get_or_insert_with(|| self.line.join(self.class, self.age, self.size.clone(), self.since, None, self.label.clone()))
     }
 
+    /// Joins the line, if it isn't on it, as a job wicket just refused room for `why` (mf-bbfh):
+    /// waking nobody, so it isn't asked again at once.
+    fn join_refused(&mut self, why: &str) -> u64 {
+        *self.id.get_or_insert_with(|| self.line.join_refused(self.class, self.age, self.size.clone(), self.since, self.label.clone(), why))
+    }
+
     /// Waits up to `poll` for its turn, joining the line first if it isn't on it.
     fn wait_turn(&mut self, poll: Duration) -> bool {
         let id = self.join();
@@ -2073,12 +2079,14 @@ fn no_room_yet(gateway: &str, seat: &mut Seat, log: &Mutex<File>, since: Instant
     let room_wait = test_room_wait(gateway, room_wait);
     #[cfg(not(test))]
     let _ = gateway;
+    // A box's end message says its reason after the sender's record, and its message id and run
+    // make each end's first characters differ: its status and cause are the reason (mf-bbfh).
+    let detail = end_words(why);
     if since.elapsed() + crate::ci_line::OFFER_EVERY >= room_wait {
-        return Err(not_run(since, &why.chars().take(300).collect::<String>()));
+        return Err(not_run(since, &detail));
     }
     // One line for the phase, not one per attempt (mf-7n5), but with the reason
     // visible: the refusal's own text, again when it changes or every ten minutes.
-    let detail: String = why.chars().take(300).collect();
     let say = no_room_said.as_ref().is_none_or(|(last, at)| last != &detail || at.elapsed() >= NO_ROOM_DETAIL_EVERY);
     if say {
         let mut f = log.lock().unwrap();
@@ -2361,6 +2369,14 @@ impl Waiting {
         line.park(id, Box::new(self));
     }
 
+    /// Waits for its next turn after wicket had no room for its box (`why`), at spawn or by ending
+    /// it before it ran: as `park`, but its own refusal doesn't wake the line (mf-bbfh).
+    fn park_refused(mut self, why: &str) {
+        let id = self.seat.join_refused(why);
+        let line = Arc::clone(&self.seat.line);
+        line.park_refused(id, Box::new(self));
+    }
+
     /// Its turn: it asks wicket for its box, and hands the box to its gateway's ticker, parks again
     /// (no room) or ends. `slot`: this thread's place, given up once the box runs.
     fn on_turn(mut self, slot: JobThread) {
@@ -2400,7 +2416,7 @@ impl Waiting {
         match no_room_yet(&self.p.r.gateway, &mut self.seat, &self.att.log, self.since, self.p.room_wait, &mut self.no_room_said, why) {
             Ok(()) => {
                 drop(slot);
-                self.park();
+                self.park_refused(why);
             }
             Err(e) => self.over(e, slot),
         }
@@ -2408,14 +2424,24 @@ impl Waiting {
 
     /// Its box is over (`step` said what it came to): the job ends with it, or it waits for room
     /// again when the box ended for want of room before it fetched its payload.
-    fn box_over(self, t: Try, slot: JobThread) {
+    fn box_over(mut self, t: Try, slot: JobThread) {
         match t {
             Try::Ended(e) => {
                 let Waiting { p, att, seat, .. } = self;
                 drop(seat);
                 p.finish(att, Ok(e), Some(slot));
             }
-            Try::NoRoom(why) => self.no_room(&why, Some(slot)),
+            Try::NoRoom(why) => {
+                // The node ended it for want of room though wicket's scheduler placed it there
+                // (mf-bbfh: its reservations were full): its next boxes avoid that node where
+                // another has room. Soft: it is still used when nothing else fits.
+                if let Some(n) = node_of_end(&why)
+                    && !self.p.spec.avoid.contains(&n)
+                {
+                    self.p.spec.avoid.push(n);
+                }
+                self.no_room(&why, Some(slot))
+            }
         }
     }
 
