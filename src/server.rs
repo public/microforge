@@ -5,6 +5,7 @@
 use crate::config::Principal;
 use crate::base::Error;
 use crate::forge::Forge;
+use crate::routes::Route;
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -481,11 +482,22 @@ fn handle(forge: &Forge, mut req: Request) {
         let _ = req.respond(resp.unwrap_or_else(error_resp));
         return;
     }
+    // Every other route is in the routes table (mf-7z5l): found there, its need checked here,
+    // before its body is read or its handler runs. A path that isn't in it has no route.
+    let Some((entry, args)) = crate::routes::find(&method, &path) else {
+        let _ = req.respond(error_resp(Error::NotFound(format!("no route {method} {path}"))));
+        return;
+    };
+    let page = via_session && req.header("X-MF-Page") == Some("1");
+    if let Err(e) = crate::routes::check(&forge.root, entry, &args, &principal, page, &method, &path) {
+        let _ = req.respond(error_resp(e));
+        return;
+    }
     let mut body = String::new();
     let _ = req.as_reader().take(1 << 20).read_to_string(&mut body);
     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
     let own_token = token_from(&req).map(|t| crate::config::hash_token(&t)).unwrap_or_default();
-    let resp = match api(forge, &principal, &own_token, &method, &path, &query, &body) {
+    let resp = match api(forge, &principal, &own_token, entry.route, &args, &method, &query, &body) {
         Ok(r) => r,
         Err(e) => error_resp(e),
     };
@@ -821,43 +833,46 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
 /// The longest a CI status request (`wait=`), or a wait for a repo's change (`changes`), waits.
 const CI_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 
-fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &str, query: &str, body: &Value) -> Result<Resp, Error> {
-    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+/// A route's handler: `route` and its `{name}` segments (`args`, in order) are the routes table's
+/// (crate::routes), whose need the caller has already passed.
+#[allow(clippy::too_many_arguments)]
+fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str], method: &Method, query: &str, body: &Value) -> Result<Resp, Error> {
     use Method::*;
-    Ok(match (method, segs.as_slice()) {
-        (Get, ["api", "whoami"]) => json_resp(200, &json!(p)),
+    Ok(match (route, args) {
+        (Route::Whoami, []) => json_resp(200, &json!(p)),
         // A deploy says it restarts this run, so its successor isn't reported as a crash (mf-zow).
-        (Post, ["api", "serve", "retiring"]) => json_resp(200, &crate::restart::retiring(&forge.root, p, body)?),
-        (Post, ["api", "passkeys", "enrol"]) => json_resp(201, &crate::passkeys::enrol_code(&forge.root, p)?),
-        (Get, ["api", "passkeys"]) => json_resp(200, &crate::passkeys::list(&forge.root, p)?),
-        (Delete, ["api", "passkeys", id]) => json_resp(200, &crate::passkeys::revoke(&forge.root, p, id)?),
-        (Post, ["api", "approvals"]) => json_resp(201, &crate::passkeys::ask_api(&forge.root, p, body)?),
-        (Get, ["api", "approvals", id]) => json_resp(200, &crate::passkeys::status(&forge.root, p, id)?),
-        (Post, ["api", "ci", "runner", "claim"]) => json_resp(200, &crate::runner_api::claim(forge, p, body)?),
-        (Post, ["api", "ci", "runner", "jobs", id, "beat"]) => json_resp(200, &crate::runner_api::beat(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?)?),
-        (Post, ["api", "ci", "runner", "jobs", id, "done"]) => json_resp(200, &crate::runner_api::done(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?, body)?),
+        (Route::ServeRetiring, []) => json_resp(200, &crate::restart::retiring(&forge.root, p, body)?),
+        (Route::PasskeyEnrol, []) => json_resp(201, &crate::passkeys::enrol_code(&forge.root, p)?),
+        (Route::PasskeyList, []) => json_resp(200, &crate::passkeys::list(&forge.root, p)?),
+        (Route::PasskeyRevoke, [id]) => json_resp(200, &crate::passkeys::revoke(&forge.root, p, id)?),
+        (Route::ApprovalAsk, []) => json_resp(201, &crate::passkeys::ask_api(&forge.root, p, body)?),
+        (Route::ApprovalStatus, [id]) => json_resp(200, &crate::passkeys::status(&forge.root, p, id)?),
+        (Route::RunnerClaim, []) => json_resp(200, &crate::runner_api::claim(forge, p, body)?),
+        (Route::RunnerBeat, [id]) => json_resp(200, &crate::runner_api::beat(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?)?),
+        (Route::RunnerDone, [id]) => json_resp(200, &crate::runner_api::done(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?, body)?),
         // A branch's author owns its batch's failure (mf-26o): it is dropped, the rest retested.
-        (Post, ["api", "repos", r, "merge-queue", "own"]) => {
+        (Route::MergeQueueOwn, [r]) => {
             let branch = body.get("ref").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("ref: the branch whose failure it is".into()))?;
             let why = body.get("why").and_then(Value::as_str).unwrap_or_default();
             let e = crate::merge_queue::own(forge, p, r, branch, why).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             json_resp(200, &json!({ "dropped": e }))
         }
-        // An owner pauses and resumes a repo's queue (mf-zy1d).
-        (Post, ["api", "repos", r, "merge-queue", "pause" | "resume"]) if p.role != crate::config::Role::Owner => {
+        // An owner pauses and resumes a repo's queue (mf-zy1d). The table's RepoOwner need checks
+        // the same; the arm keeps its own.
+        (Route::MergeQueuePause | Route::MergeQueueResume, [r]) if p.role != crate::config::Role::Owner => {
             return Err(Error::Forbidden(format!("only an owner may pause or resume {r}'s merge queue")));
         }
-        (Post, ["api", "repos", r, "merge-queue", "pause"]) => {
+        (Route::MergeQueuePause, [r]) => {
             let why = body.get("why").and_then(Value::as_str).unwrap_or_default();
             let paused = crate::merge_queue::pause::pause(forge, p, r, why).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             json_resp(200, &json!({ "paused": paused }))
         }
-        (Post, ["api", "repos", r, "merge-queue", "resume"]) => {
+        (Route::MergeQueueResume, [r]) => {
             let was = crate::merge_queue::pause::resume(forge, p, r).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             json_resp(200, &json!({ "resumed": was }))
         }
-        (Get, ["api", "repos", r, "merge-queue"]) => json_resp(200, &forge.merge_queue_known(Some(r))?),
-        (Post, ["api", "repos", r, "merge-queue"]) => {
+        (Route::RepoMergeQueue, [r]) => json_resp(200, &forge.merge_queue_known(Some(r))?),
+        (Route::MergeQueueAdd, [r]) => {
             let refs: Vec<String> = body.get("refs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             if refs.is_empty() {
                 return Err(Error::BadRequest("refs: the branches to queue".into()));
@@ -873,23 +888,23 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             let first = if body.get("first").and_then(Value::as_bool).unwrap_or(false) { crate::merge_queue::first(forge, p, r, &refs)? } else { vec![] };
             json_resp(200, &json!({ "added": added, "when_green": pending, "first": first, "queue": crate::merge_queue::places(forge).into_iter().filter(|(repo, ..)| repo == r).map(|(_, _, n, e)| json!({ "place": n, "entry": e })).collect::<Vec<_>>() }))
         }
-        (Post, ["api", "repos", r, "grants"]) => json_resp(201, &crate::grants::add(&forge.root, p, r, body)?),
-        (Get, ["api", "repos", r, "grants"]) => json_resp(200, &crate::grants::list_json(&forge.root, r)?),
-        (Delete, ["api", "repos", r, "grants", who]) => json_resp(200, &crate::grants::remove(&forge.root, p, r, who)?),
-        (Post, ["api", "identities"]) => json_resp(201, &crate::identity_api::add(&forge.root, p, body)?),
-        (Get, ["api", "identities"]) => json_resp(200, &crate::identity_api::list(&forge.root, query_param(query, "actor").as_deref())?),
-        (Delete, ["api", "identities", actor, provider]) => json_resp(200, &crate::identity_api::remove(&forge.root, p, actor, provider)?),
-        (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, &forge.limits, p, own_token, body)?),
-        (Get, ["api", "tokens"]) => json_resp(200, &crate::token_api::list(&forge.root, p)?),
-        (Delete, ["api", "tokens", id]) => json_resp(200, &crate::token_api::revoke(&forge.root, p, own_token, id)?),
-        (Get, ["api", "merge-queue"]) => {
+        (Route::GrantAdd, [r]) => json_resp(201, &crate::grants::add(&forge.root, p, r, body)?),
+        (Route::GrantList, [r]) => json_resp(200, &crate::grants::list_json(&forge.root, r)?),
+        (Route::GrantRemove, [r, who]) => json_resp(200, &crate::grants::remove(&forge.root, p, r, who)?),
+        (Route::IdentityAdd, []) => json_resp(201, &crate::identity_api::add(&forge.root, p, body)?),
+        (Route::IdentityList, []) => json_resp(200, &crate::identity_api::list(&forge.root, query_param(query, "actor").as_deref())?),
+        (Route::IdentityRemove, [actor, provider]) => json_resp(200, &crate::identity_api::remove(&forge.root, p, actor, provider)?),
+        (Route::TokenMint, []) => json_resp(201, &crate::token_api::mint(&forge.root, &forge.limits, p, own_token, body)?),
+        (Route::TokenList, []) => json_resp(200, &crate::token_api::list(&forge.root, p)?),
+        (Route::TokenRevoke, [id]) => json_resp(200, &crate::token_api::revoke(&forge.root, p, own_token, id)?),
+        (Route::MergeQueue, []) => {
             let mut q = forge.merge_queue_known(None)?;
             if let Value::Array(items) = &mut q {
                 items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_use(r)));
             }
             json_resp(200, &q)
         }
-        (Get, ["api", "queue"]) => {
+        (Route::Queue, []) => {
             let only = query_param(query, "repo");
             if let Some(r) = only.as_deref().filter(|r| !p.may_read(r)) {
                 return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
@@ -917,9 +932,9 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             }
             json_resp(200, &q)
         }
-        (Get, ["api", "repos"]) => json_resp(200, &json!(forge.repo_list()?.into_iter().filter(|r| crate::grants::may_read(&forge.root, p, r)).collect::<Vec<_>>())),
-        (Get, ["api", "needs"]) => json_resp(200, &forge.needs(p)?),
-        (Post, ["api", "repos", "import"]) => {
+        (Route::Repos, []) => json_resp(200, &json!(forge.repo_list()?.into_iter().filter(|r| crate::grants::may_read(&forge.root, p, r)).collect::<Vec<_>>())),
+        (Route::Needs, []) => json_resp(200, &forge.needs(p)?),
+        (Route::RepoImport, []) => {
             crate::grants::require_star(&forge.root, p, crate::grants::GrantRole::Admin)?;
             let branches: Vec<String> = body
                 .get("branches")
@@ -928,12 +943,12 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
                 .unwrap_or_default();
             json_resp(201, &forge.repo_import(p, &need(body, query, "name")?, &need(body, query, "from")?, &branches)?)
         }
-        (Post, ["api", "repos"]) => {
+        (Route::RepoCreate, []) => {
             crate::grants::require_star(&forge.root, p, crate::grants::GrantRole::Maintain)?;
             json_resp(201, &forge.repo_create(p, &need(body, query, "name")?)?)
         }
         // The repo's session rules, from main only (mf-tj0.2): null without .mf/prime.md.
-        (Get, ["api", "repos", r, "prime"]) => {
+        (Route::Prime, [r]) => {
             let repo = forge.repo(r)?;
             let text = crate::git::read_blob(&repo, &format!("{}:{}", crate::base::MAIN, crate::client::PRIME_PATH))?;
             json_resp(200, &json!({ "repo": r, "path": crate::client::PRIME_PATH, "text": text }))
@@ -941,7 +956,7 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
         // A repo's change generation (mf-i3lj), for `mf wait`: with since=<generation>, answered
         // once it differs or after up to wait=<s> (CI_WAIT_MAX at most), holding no request slot.
         // It reads no git: the waiter looks at the branch itself only once something changed.
-        (Get, ["api", "repos", r, "changes"]) => {
+        (Route::Changes, [r]) => {
             forge.repo(r)?;
             let wait = query_param(query, "wait").and_then(|w| w.parse::<u64>().ok()).map_or(std::time::Duration::ZERO, |w| std::time::Duration::from_secs(w).min(CI_WAIT_MAX));
             let generation = match query_param(query, "since") {
@@ -950,13 +965,13 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             };
             json_resp(200, &json!({ "generation": generation }))
         }
-        (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
-        (Get, ["api", "repos", r, "outcome"]) => {
+        (Route::Status, [r]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
+        (Route::Outcome, [r]) => {
             let target = query_param(query, "ref").or_else(|| query_param(query, "target")).filter(|s| !s.is_empty());
             let since = query_param(query, "since").filter(|s| !s.is_empty());
             json_resp(200, &forge.outcome(r, target.as_deref(), since.as_deref())?)
         }
-        (Get, ["api", "repos", r, "ci"]) => {
+        (Route::Ci, [r]) => {
             let git_ref = need(body, query, "ref")?;
             // One commit's run, as a merge queue candidate's (the queue page links to it).
             if let Some(sha) = query_param(query, "sha") {
@@ -990,7 +1005,7 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             let typical = forge.run_typical(r, st["ref"].as_str().unwrap_or(""), false);
             json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"], "typical": typical_json(typical) }))
         }
-        (Get, ["api", "ci", "drain"]) | (Post, ["api", "ci", "drain"]) => {
+        (Route::DrainView, []) | (Route::DrainSet, []) => {
             if *method == Post && !p.is_person_owner() {
                 return Err(Error::Forbidden("only an owner's own token may start or stop a drain".into()));
             }
@@ -1011,8 +1026,8 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             let (draining, running) = crate::ci_drain::drain_with(if in_turn { None } else { on }, lease);
             json_resp(200, &drain_view(forge, draining, running)?)
         }
-        (Post, ["api", "repos", r, "ci", "run"]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),
-        (Get, ["api", "repos", r, "ci", "artifact", run]) => {
+        (Route::CiRun, [r]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),
+        (Route::CiArtifact, [r, run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
             let (job, path) = (query_param(query, "job"), query_param(query, "path"));
             match forge.run_artifact(r, run, job.as_deref(), path.as_deref())? {
@@ -1020,9 +1035,9 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
                 crate::forge::ArtifactAnswer::File(f, size) => Response::new(200, vec![header("Content-Type", "application/octet-stream")], Box::new(std::fs::File::open(f)?), Some(size)),
             }
         }
-        (Get, ["api", "repos", r, "ci", "branches"]) => json_resp(200, &forge.ci_branches(r)?),
-        (Get, ["api", "repos", r, "tests"]) => json_resp(200, &forge.tests(r)?),
-        (Post, ["api", "repos", r, "quarantine"]) => json_resp(
+        (Route::CiBranches, [r]) => json_resp(200, &forge.ci_branches(r)?),
+        (Route::Tests, [r]) => json_resp(200, &forge.tests(r)?),
+        (Route::Quarantine, [r]) => json_resp(
             200,
             &forge.quarantine_test(
                 p,
@@ -1034,26 +1049,26 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
                 body.get("message").or_else(|| body.get("reason")).and_then(Value::as_str),
             )?,
         ),
-        (Post, ["api", "repos", r, "unquarantine"]) => json_resp(200, &forge.unquarantine_test(p, r, body.get("classname").and_then(Value::as_str), &need(body, query, "test")?)?),
-        (Get, ["ui", "ci", ..]) => html_resp(crate::web::ci_page()),
-        (Get, ["ui", "packages"]) | (Get, ["ui", "packages", ..]) => html_resp(crate::web::packages_page()),
-        (Get, ["ui", "needs"]) => html_resp(crate::web::needs_page()),
-        (Get, ["ui", "queue"]) | (Get, ["ui", "queue", ..]) => html_resp(crate::web::queue_page()),
-        (Get, ["ui", "branches"]) | (Get, ["ui", "branches", ..]) => html_resp(crate::web::branches_page()),
-        (Get, ["api", "repos", r, "ci", "annotations"]) => json_resp(200, &forge.ci_annotations(r, &need(body, query, "ref")?)?),
-        (Get, ["api", "repos", r, "ci", "summary", run]) => {
+        (Route::Unquarantine, [r]) => json_resp(200, &forge.unquarantine_test(p, r, body.get("classname").and_then(Value::as_str), &need(body, query, "test")?)?),
+        (Route::UiCi, []) => html_resp(crate::web::ci_page()),
+        (Route::UiPackages, []) => html_resp(crate::web::packages_page()),
+        (Route::UiNeeds, []) => html_resp(crate::web::needs_page()),
+        (Route::UiQueue, []) => html_resp(crate::web::queue_page()),
+        (Route::UiBranches, []) => html_resp(crate::web::branches_page()),
+        (Route::CiAnnotations, [r]) => json_resp(200, &forge.ci_annotations(r, &need(body, query, "ref")?)?),
+        (Route::CiSummary, [r, run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
             text_resp(200, forge.run_summary(r, run, query_param(query, "job").as_deref())?)
         }
-        (Get, ["api", "repos", r, "ci", "log", run]) => {
+        (Route::CiLog, [r, run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
             let (body, len) = forge.run_log_stream(r, run, query_param(query, "job").as_deref())?;
             Response::new(200, vec![header("Content-Type", "text/plain; charset=utf-8")], Box::new(body), Some(len))
         }
-        (Get, ["api", "repos", r, "diff"]) => json_resp(200, &forge.diff(r, &need(body, query, "ref")?)?),
-        (Get, ["ui", "review", ..]) => html_resp(crate::web::review_page()),
-        (Get, ["api", "repos", r, "review"]) => json_resp(200, &forge.review_show(r, &need(body, query, "ref")?)?),
-        (Post, ["api", "repos", r, "review"]) => {
+        (Route::Diff, [r]) => json_resp(200, &forge.diff(r, &need(body, query, "ref")?)?),
+        (Route::UiReview, []) => html_resp(crate::web::review_page()),
+        (Route::Review, [r]) => json_resp(200, &forge.review_show(r, &need(body, query, "ref")?)?),
+        (Route::ReviewVerdict, [r]) => {
             let comments = body.get("comments").and_then(Value::as_str).map(str::to_string);
             let no_queue = body.get("no_queue").and_then(Value::as_bool).unwrap_or(false);
             let git_ref = need(body, query, "ref")?;
@@ -1061,12 +1076,12 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             let v = if no_queue { forge.review_with_queue(p, r, &git_ref, &verdict, comments, true)? } else { forge.review(p, r, &git_ref, &verdict, comments)? };
             json_resp(200, &v)
         }
-        (Post, ["api", "repos", r, "review", "draft"]) => {
+        (Route::ReviewDraft, [r]) => {
             let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(true);
             json_resp(200, &forge.review_draft(p, r, &need(body, query, "ref")?, draft)?)
         }
-        (Get, ["api", "repos", r, "review", "threads"]) => json_resp(200, &forge.review_threads(r, &need(body, query, "ref")?, query_param(query, "open").is_some_and(|v| v == "1" || v == "true"))?),
-        (Post, ["api", "repos", r, "review", "threads"]) => {
+        (Route::ReviewThreads, [r]) => json_resp(200, &forge.review_threads(r, &need(body, query, "ref")?, query_param(query, "open").is_some_and(|v| v == "1" || v == "true"))?),
+        (Route::ReviewThread, [r]) => {
             let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
             let need_s = |k: &str| s(k).filter(|v| !v.trim().is_empty()).ok_or_else(|| Error::BadRequest(format!("{k}: required")));
             let act = match need(body, query, "act")?.as_str() {
@@ -1092,33 +1107,34 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             };
             json_resp(200, &forge.review_thread(p, r, &need(body, query, "ref")?, act)?)
         }
-        (Post, ["api", "repos", r, "request"]) => {
+        (Route::ReviewRequest, [r]) => {
             let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
             json_resp(200, &forge.request_review(p, r, &need(body, query, "ref")?, s("note"), s("replaces").filter(|x| !x.trim().is_empty()))?)
         }
-        (Post, ["api", "repos", r, "approve"]) => {
+        (Route::Approve, [r]) => {
             let git_ref = need(body, query, "ref")?;
             let no_queue = body.get("no_queue").and_then(Value::as_bool).unwrap_or(false);
             let v = if no_queue { forge.review_with_queue(p, r, &git_ref, "approve", None, true)? } else { forge.approve(p, r, &git_ref)? };
             json_resp(200, &v)
         }
-        (Post, ["api", "repos", r, "merge"]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),
-        (Get, ["api", "repos", r, "audit"]) => json_resp(200, &forge.audit_show(r)?),
-        (Get, ["api", "repos", r, "tags"]) => json_resp(200, &forge.tag_list(r)?),
-        (Post, ["api", "repos", r, "tags"]) => {
+        (Route::Merge, [r]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),
+        (Route::Audit, [r]) => json_resp(200, &forge.audit_show(r)?),
+        (Route::Tags, [r]) => json_resp(200, &forge.tag_list(r)?),
+        (Route::TagCreate, [r]) => {
             let message = body.get("message").and_then(Value::as_str);
             let rev = body.get("rev").and_then(Value::as_str).filter(|r| !r.is_empty());
             json_resp(201, &forge.tag_create(p, r, &need(body, query, "name")?, rev, message)?)
         }
-        (Get, ["api", "repos", r, "commits", rev]) => json_resp(200, &forge.commit(r, rev, query_param(query, "since").as_deref())?),
-        (Get, ["api", "repos", r, "packages"]) => json_resp(200, &forge.package_list(r)?),
-        (Get, ["api", "repos", r, "packages", pkg]) => json_resp(200, &forge.package_versions_view(r, pkg)?),
-        (Get, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &forge.package_version_view(r, pkg, ver)?),
-        (Delete, ["api", "repos", r, "packages", pkg, ver]) => json_resp(200, &forge.package_delete(p, r, pkg, ver)?),
-        (Get, ["api", "repos", r, "pins"]) => json_resp(200, &json!(forge.package_pins(r)?)),
-        (Post, ["api", "repos", r, "pins"]) => json_resp(201, &forge.package_pin(p, r, &need(body, query, "package")?, &need(body, query, "version")?)?),
-        (Delete, ["api", "repos", r, "pins", pkg, ver]) => json_resp(200, &forge.package_unpin(p, r, pkg, ver)?),
-        _ => return Err(Error::NotFound(format!("no route {method} {path}"))),
+        (Route::Commit, [r, rev]) => json_resp(200, &forge.commit(r, rev, query_param(query, "since").as_deref())?),
+        (Route::Packages, [r]) => json_resp(200, &forge.package_list(r)?),
+        (Route::PackageVersions, [r, pkg]) => json_resp(200, &forge.package_versions_view(r, pkg)?),
+        (Route::PackageVersion, [r, pkg, ver]) => json_resp(200, &forge.package_version_view(r, pkg, ver)?),
+        (Route::PackageDelete, [r, pkg, ver]) => json_resp(200, &forge.package_delete(p, r, pkg, ver)?),
+        (Route::Pins, [r]) => json_resp(200, &json!(forge.package_pins(r)?)),
+        (Route::PinAdd, [r]) => json_resp(201, &forge.package_pin(p, r, &need(body, query, "package")?, &need(body, query, "version")?)?),
+        (Route::PinRemove, [r, pkg, ver]) => json_resp(200, &forge.package_unpin(p, r, pkg, ver)?),
+        // A route in the table that no arm above takes (routes::tests walks every one).
+        (route, args) => return Err(Error::NotFound(format!("the route {route:?} has no handler for {args:?}"))),
     })
 }
 

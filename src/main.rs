@@ -67,6 +67,7 @@ mod web;
 mod token_api;
 mod workflow;
 mod review;
+mod routes;
 #[cfg(test)]
 mod testfx;
 
