@@ -443,6 +443,63 @@ pub(crate) mod tests {
         FAKE.with(|f| f.borrow().get(repo).cloned()).unwrap_or_else(|| "git".into())
     }
 
+    /// While it lives, `repo`'s readers answer `info` asks through git but are killed (`kill -9`)
+    /// on any `contents` ask, as mf-my3c's out-of-memory loop killed git processes on 21 Dec: a
+    /// ref still resolves, its file or note can't be read (mf-zyms). On this thread only.
+    pub(crate) struct KilledOnContents {
+        repo: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    pub(crate) fn kill_readers_on_contents(repo: &Path) -> KilledOnContents {
+        kill_readers_on_contents_of(repo, "")
+    }
+
+    /// As [`kill_readers_on_contents`], for `contents` asks whose name contains `part` only.
+    pub(crate) fn kill_readers_on_contents_of(repo: &Path, part: &str) -> KilledOnContents {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prog = dir.path().join("git");
+        // Called as `prog --git-dir <repo> cat-file --batch-command`.
+        // Others are answered as git's own reader would: `contents` as --batch, `info` as
+        // --batch-check.
+        let script = format!(
+            "#!/bin/sh\nwhile read cmd name; do\n  case \"$cmd $name\" in \"contents \"*'{part}'*) kill -9 $$;; esac\n  if [ \"$cmd\" = contents ]; then echo \"$name\" | git --git-dir \"$2\" cat-file --batch; else echo \"$name\" | git --git-dir \"$2\" cat-file --batch-check; fi\ndone\n"
+        );
+        std::fs::write(&prog, script).unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FAKE.with(|f| f.borrow_mut().insert(repo.to_path_buf(), prog.display().to_string()));
+        forget(repo);
+        KilledOnContents { repo: repo.to_path_buf(), _dir: dir }
+    }
+
+    impl Drop for KilledOnContents {
+        fn drop(&mut self) {
+            FAKE.with(|f| f.borrow_mut().remove(&self.repo));
+            forget(&self.repo);
+        }
+    }
+
+    #[test]
+    fn a_read_whose_git_is_killed_is_an_error_never_missing() {
+        // mf-zyms: read_blob and note_show answered None for any unsuccessful git, a kill too.
+        let (_d, repo, head) = repo();
+        {
+            let _k = kill_readers_on_contents(&repo);
+            assert_eq!(crate::git::resolve(&repo, "refs/heads/main").unwrap().as_deref(), Some(head.as_str()), "info still answers");
+            let e = crate::git::read_blob(&repo, "refs/heads/main:f").unwrap_err();
+            assert!(format!("{e:#}").contains("ended"), "{e:#}");
+            assert!(crate::git::read_blob(&repo, "refs/heads/main:nope").is_err(), "a killed read is never \"not there\"");
+            assert!(crate::git::note_show(&repo, "refs/notes/ci", &head).is_err());
+            assert!(crate::git::note_show(&repo, "refs/notes/none", &head).is_err());
+        }
+        // With git alive again: what is there, and what isn't.
+        assert_eq!(crate::git::read_blob(&repo, "refs/heads/main:f").unwrap().as_deref(), Some("one\n"));
+        assert_eq!(crate::git::read_blob(&repo, "refs/heads/main:nope").unwrap(), None);
+        assert!(crate::git::note_show(&repo, "refs/notes/ci", &head).unwrap().is_some());
+        assert_eq!(crate::git::note_show(&repo, "refs/notes/none", &head).unwrap(), None);
+    }
+
     fn sh(dir: &Path, args: &[&str]) -> String {
         let o = Command::new("git").current_dir(dir).args(args).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
         assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));

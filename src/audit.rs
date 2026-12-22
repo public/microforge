@@ -69,7 +69,14 @@ fn next_line(last: Option<&str>, event: &str, who: Map<String, Value>, details: 
 pub fn read(repo: &Path) -> Result<(String, Option<String>)> {
     match git::resolve(repo, AUDIT_REF)? {
         None => Ok((String::new(), None)),
-        Some(head) => Ok((git::read_blob(repo, &format!("{head}:{FILE}"))?.unwrap_or_default(), Some(head))),
+        // A head whose file doesn't read is never an empty log (mf-zyms): an append on "" would
+        // commit a one-line log with seq 1 over the whole history. read_blob is an error when git
+        // fails; a head without the file, or with an empty one, is refused here too.
+        Some(head) => match git::read_blob(repo, &format!("{head}:{FILE}"))? {
+            Some(text) if !text.is_empty() => Ok((text, Some(head))),
+            Some(_) => bail!("{AUDIT_REF} at {} holds an empty {FILE}: refusing to read it as a new log", &head[..12.min(head.len())]),
+            None => bail!("{AUDIT_REF} at {} holds no {FILE}: refusing to read it as a new log", &head[..12.min(head.len())]),
+        },
     }
 }
 
@@ -170,7 +177,7 @@ pub fn verify_repo(repo: &Path, expect: Option<&str>) -> Result<Checked> {
         if git::tree_entries(repo, c)? != [FILE.to_string()] {
             bail!("commit {} of {AUDIT_REF} holds more than {FILE}", &c[..12]);
         }
-        let now = git::read_blob(repo, &format!("{c}:{FILE}"))?.unwrap_or_default();
+        let now = git::read_blob(repo, &format!("{c}:{FILE}"))?.with_context(|| format!("commit {} of {AUDIT_REF} holds no {FILE}", &c[..12]))?;
         let added = now.strip_prefix(&before).with_context(|| format!("commit {} rewrites earlier lines", &c[..12]))?;
         if added.lines().count() != 1 || !added.ends_with('\n') {
             bail!("commit {} adds {} lines, not one", &c[..12], added.lines().count());
@@ -217,4 +224,51 @@ mod tests {
         assert!(verify_lines(&changed, None).unwrap_err().to_string().contains("prev does not match"));
         assert_eq!(verify_lines("", None).unwrap().lines, 0);
     }
+
+    fn owner() -> Principal {
+        Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    }
+
+    #[test]
+    fn a_killed_read_never_rewrites_the_log() {
+        // mf-zyms: read() made a failed read of the head's file an empty log, so the next append
+        // committed a one-line log with seq 1 over the history and verify failed from then on.
+        let f = crate::testfx::fx();
+        let repo = f.bare.clone();
+        let before = verify_repo(&repo, None).unwrap().lines;
+        for i in 0..3 {
+            append(&repo, &owner(), "merge", json!({ "n": i })).unwrap();
+        }
+        let head = git::resolve(&repo, AUDIT_REF).unwrap().unwrap();
+        {
+            let _k = crate::git_reads::tests::kill_readers_on_contents(&repo);
+            assert!(read(&repo).is_err(), "a killed read is an error, not an empty log");
+            let e = append(&repo, &owner(), "merge", json!({ "n": 3 })).unwrap_err();
+            assert!(format!("{e:#}").contains(FILE), "{e:#}");
+            assert!(verify_repo(&repo, None).is_err());
+        }
+        assert_eq!(git::resolve(&repo, AUDIT_REF).unwrap().as_deref(), Some(head.as_str()), "nothing was written");
+        let v = append(&repo, &owner(), "merge", json!({ "n": 3 })).unwrap();
+        assert_eq!(v["seq"].as_u64(), Some(before as u64 + 4), "the log carries on: {v}");
+        assert_eq!(verify_repo(&repo, None).unwrap().lines, before + 4);
+    }
+
+    #[test]
+    fn a_head_without_its_file_or_with_an_empty_one_is_refused_not_restarted() {
+        let f = crate::testfx::fx();
+        let repo = f.bare.clone();
+        append(&repo, &owner(), "merge", json!({})).unwrap();
+        let old = git::resolve(&repo, AUDIT_REF).unwrap().unwrap();
+        for (name, body) in [("other.txt", "x"), (FILE, "")] {
+            let blob = git::write_blob(&repo, body.as_bytes()).unwrap();
+            let tree = git::mktree_one(&repo, name, &blob).unwrap();
+            let c = git::commit_tree(&repo, &tree, Some(&old), "broken").unwrap();
+            let cur = git::resolve(&repo, AUDIT_REF).unwrap().unwrap();
+            git::update_ref(&repo, AUDIT_REF, &c, &cur, "test").unwrap();
+            let e = append(&repo, &owner(), "merge", json!({})).unwrap_err();
+            assert!(format!("{e:#}").contains("refusing"), "{name}: {e:#}");
+            assert_eq!(git::resolve(&repo, AUDIT_REF).unwrap().as_deref(), Some(c.as_str()), "{name}: nothing was written");
+        }
+    }
 }
+

@@ -133,6 +133,24 @@ mod tests {
     use super::{approved_sha, matches};
 
     #[test]
+    fn a_policy_that_cant_be_read_fails_closed() {
+        // mf-zyms: a killed read of main's policy was "no policy", so only .mf/policy.toml was
+        // human-only and a change to .mf/workflows/** merged without a passkey.
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), super::PATH, "human_only = [\".mf/workflows/**\"]\nprotected_tags = [\"rel-*\"]\n");
+        let main = crate::git::resolve(&f.bare, "refs/heads/main").unwrap();
+        let branch = f.commit_file("agent/x", Some("main"), ".mf/workflows/ci.yml", "jobs: {}\n");
+        assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &branch).unwrap(), vec![".mf/workflows/ci.yml".to_string()]);
+        assert!(!super::tag_protected(&f.bare, "v1"));
+        {
+            let _k = crate::git_reads::tests::kill_readers_on_contents(&f.bare);
+            assert!(super::human_only_changes(&f.bare, main.as_deref(), &branch).is_err(), "never an empty list of human-only changes");
+            assert!(super::unresolved_threads_hold(&f.bare), "a policy that can't be read holds");
+            assert!(super::tag_protected(&f.bare, "v1"), "and protects every tag");
+        }
+    }
+
+    #[test]
     fn patterns_match_paths_by_segment() {
         assert!(matches(".mf/workflows/**", ".mf/workflows/ci.yml"));
         assert!(matches(".mf/workflows/**", ".mf/workflows/a/b.yml"));

@@ -2192,6 +2192,43 @@
     }
 
     #[test]
+    fn a_policy_that_cant_be_read_tells_no_one_the_branch_is_merge_ready() {
+        // mf-zyms: the sweep read a failed policy read as "no human-only paths" and told the
+        // reviewers a branch that needs a passkey was ready. It now skips the head.
+        let f = fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\nowners = [\"alex\"]\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        for (actor, id) in [("rev1", "spiffe://t/z/wicket-review/a/rev1"), ("alex", "spiffe://t/z/wicket-owner/a/alex")] {
+            crate::store::identity_set(&c, actor, crate::wake::WICKET, id).unwrap();
+        }
+        let branch = "agent/mf-46-wf";
+        let full = format!("refs/heads/{branch}");
+        let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", "jobs: {}\n");
+        f.note_on(&sha, &full, "pass", 26, "2026-12-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        // The branch's own reviewer session, whom a merge-ready notice goes to (mf-dlf.8).
+        crate::store::set_branch_caller(&c, "r", &full, "reviewer", "spiffe://t/z/wicket-review/a/rev1", None, false).unwrap();
+        // What the queue read gathers, read while git is well.
+        let main = crate::git::resolve(&f.bare, MAIN).unwrap();
+        let note: crate::base::CiNote = serde_json::from_str(&crate::git::note_show(&f.bare, crate::base::CI_NOTES, &sha).unwrap().unwrap()).unwrap();
+        let ci = std::collections::HashMap::from([(sha.clone(), note)]);
+        let reviews = std::collections::HashMap::from([(sha.clone(), f.forge.reviews(&f.bare, &sha).unwrap())]);
+        let conf = crate::repoconf::RepoConfig::load(&f.bare).unwrap();
+        let branches = vec![(full.clone(), sha.clone())];
+        {
+            // Only main's policy can't be read; the repo's config and the rest still can.
+            let _k = crate::git_reads::tests::kill_readers_on_contents_of(&f.bare, crate::policy::PATH);
+            sweep_merge_ready(&f.forge, "r", &f.bare, main.as_deref(), &conf, &branches, &ci, &reviews).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(got.lock().unwrap().is_empty(), "no one was told anything: {:?}", got.lock().unwrap());
+        assert!(!crate::store::merge_ready_told(&c, "r", &full, &sha).unwrap(), "the head is left to be tried again");
+    }
+
+    #[test]
     fn a_merge_ready_notice_that_cannot_be_sent_is_not_retried_on_every_read() {
         // mf-wbi.4 review: with no gateway the notice cannot be sent; without remembering the
         // attempt, every later queue read repeats human_only_changes and a send for that head.

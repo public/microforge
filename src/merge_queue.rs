@@ -573,10 +573,10 @@ fn rfc3339_time(s: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp())
 }
 
-fn human_only_changes_for_sweep(repo_dir: &Path, main: Option<&str>, sha: &str) -> Vec<String> {
+fn human_only_changes_for_sweep(repo_dir: &Path, main: Option<&str>, sha: &str) -> Result<Vec<String>, crate::base::Error> {
     #[cfg(test)]
     tests::note_human_only_check();
-    crate::policy::human_only_changes(repo_dir, main, sha).unwrap_or_default()
+    crate::policy::human_only_changes(repo_dir, main, sha)
 }
 
 /// The queue read's sweep of approved green branches that are neither queued nor waiting on a
@@ -650,7 +650,15 @@ pub fn sweep_merge_ready(
             }
             tried.insert(key.clone(), std::time::Instant::now());
         }
-        let human_only = human_only_changes_for_sweep(repo_dir, main, sha);
+        // A policy that can't be read is never "no human-only paths" (mf-zyms): that would tell
+        // reviewers a branch needing a passkey is ready. The head is tried again later.
+        let human_only = match human_only_changes_for_sweep(repo_dir, main, sha) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("mf queue: {repo}: {full} at {sha}: reading main's policy: {e}");
+                continue;
+            }
+        };
         let sent = if human_only.is_empty() {
             crate::wake::review_merge_ready(&forge.root, repo, full, sha)
         } else {
