@@ -205,6 +205,8 @@ pub enum Error {
     NotFound(String),
     /// The gate said no; the body explains why.
     Refused(Value),
+    /// Retention expired it, and the body says what replaced it (mf-3em2): 410.
+    Gone(Value),
     /// Over a size cap ([serve] max_push_mib): 413.
     TooLarge(String),
     /// Over a count or rate cap ([serve] max_tokens, mints_per_hour): 429.
@@ -232,6 +234,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::BadRequest(m) | Error::Forbidden(m) | Error::NotFound(m) | Error::TooLarge(m) | Error::TooMany(m) | Error::Unavailable(m) => f.write_str(m),
+            Error::Gone(v) => f.write_str(v.get("error").and_then(Value::as_str).unwrap_or("gone")),
             Error::Refused(v) => f.write_str(v.get("error").and_then(Value::as_str).unwrap_or("refused")),
             Error::Internal(e) => write!(f, "{e:#}"),
         }

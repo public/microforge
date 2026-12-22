@@ -49,6 +49,7 @@ fn error_resp(e: Error) -> Resp {
         Error::Forbidden(m) => json_resp(403, &json!({ "error": m })),
         Error::NotFound(m) => json_resp(404, &json!({ "error": m })),
         Error::Refused(v) => json_resp(409, &v),
+        Error::Gone(v) => json_resp(410, &v),
         Error::TooLarge(m) => json_resp(413, &json!({ "error": m })),
         Error::TooMany(m) => json_resp(429, &json!({ "error": m })),
         Error::Unavailable(m) => json_resp(503, &json!({ "error": m })),
@@ -1154,6 +1155,7 @@ fn lfs_error(e: Error) -> Resp {
         Error::TooLarge(m) => (413, m),
         Error::TooMany(m) => (429, m),
         Error::Unavailable(m) => (503, m),
+        Error::Gone(v) => (410, v.get("error").and_then(Value::as_str).unwrap_or("expired").to_string()),
         Error::Refused(v) => (409, v.get("error").and_then(Value::as_str).unwrap_or("refused").to_string()),
         Error::Internal(e) => {
             eprintln!("mf lfs: {e:#}");

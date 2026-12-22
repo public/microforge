@@ -7,7 +7,10 @@
 //! - per package, every version but the newest `versions`, unless it's pinned (`mf package
 //!   pin`), so the build an installation runs is never expired. Each is audited
 //!   (`package_expire`, with its files' sha256), and its files go on mf.db's list for the next
-//!   backup to remove from the store.
+//!   backup to remove from the store. A version fetched within `fetch_days` (default 30) stays
+//!   too, since an image may pin it and still download it (mf-3em2), and a package named
+//!   `*-release` (what a protected tag released) is never expired (mf-jmjj). A fetch of an
+//!   expired version answers 410 and names the version that replaced it.
 //!
 //! Without the table, mf expires nothing and says so at start.
 
@@ -24,6 +27,18 @@ pub struct RetentionConfig {
     pub log_days: u64,
     /// The newest this many versions of each package stay (pinned ones stay as well).
     pub versions: usize,
+    /// A version fetched within this many days stays, past the newest `versions` (mf-3em2).
+    #[serde(default = "default_fetch_days")]
+    pub fetch_days: u64,
+}
+
+fn default_fetch_days() -> u64 {
+    30
+}
+
+/// Tagged releases (`<package>-release`, ci_publish.rs) are kept for good (mf-jmjj).
+fn is_release(package: &str) -> bool {
+    package.ends_with("-release")
 }
 
 impl RetentionConfig {
@@ -32,8 +47,8 @@ impl RetentionConfig {
             None => Ok(None),
             Some(v) => {
                 let c: RetentionConfig = v.try_into().with_context(|| format!("{}: [retention]", root.config.display()))?;
-                if c.log_days == 0 || c.versions == 0 {
-                    bail!("{}: [retention] log_days and versions are at least 1", root.config.display());
+                if c.log_days == 0 || c.versions == 0 || c.fetch_days == 0 {
+                    bail!("{}: [retention] log_days, versions and fetch_days are at least 1", root.config.display());
                 }
                 Ok(Some(c))
             }
@@ -82,6 +97,7 @@ pub fn run_once(forge: &Forge, c: &RetentionConfig, now: SystemTime) -> Result<S
         }
     }
     // Package versions.
+    let fetch_cutoff = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) - (c.fetch_days * 86400) as i64;
     let who = retention_principal();
     let mut expired = vec![];
     for repo in forge.packages.repos().map_err(|e| anyhow::anyhow!("{e:?}"))? {
@@ -90,12 +106,19 @@ pub fn run_once(forge: &Forge, c: &RetentionConfig, now: SystemTime) -> Result<S
         }
         let pins = forge.package_pins(&repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         for package in forge.packages.packages(&repo).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+            if is_release(&package) {
+                continue;
+            }
             let versions = forge.package_versions(&repo, &package).map_err(|e| anyhow::anyhow!("{e:?}"))?;
             for v in versions.iter().skip(c.versions) {
                 if pins.iter().any(|p| p.package == package && p.version == v.version) {
                     continue;
                 }
-                let gone = forge.remove_version(&repo, &package, &v.version).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let fetched = forge.package_fetched_at(&repo, &package, &v.version).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                if fetched.is_some_and(|t| t >= fetch_cutoff) {
+                    continue;
+                }
+                let gone = forge.expire_version(&repo, &package, &v.version).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 forge.audit(
                     &forge.repo(&repo).map_err(|e| anyhow::anyhow!("{e:?}"))?,
                     &who,
@@ -158,7 +181,7 @@ mod tests {
         // An old job's $MF_OUT goes with its log.
         std::fs::create_dir_all(logs.join("1-ci_test.out/x")).unwrap();
         std::fs::File::open(logs.join("1-ci_test.out")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(10 * 86400)).unwrap();
-        let c = RetentionConfig { log_days: 7, versions: 2 };
+        let c = RetentionConfig { log_days: 7, versions: 2, fetch_days: 30 };
         let said = run_once(&forge, &c, SystemTime::now()).unwrap();
         assert!(said.contains("removed 1 CI log") && said.contains("expired 1 package version(s): proj/builds v2"), "{said}");
         assert!(!logs.join("1-ci_test.log").exists() && logs.join("2-ci_test.log").exists());
@@ -175,5 +198,59 @@ mod tests {
         // Unpinned, v1 is past the newest two and goes next time.
         forge.package_unpin(&owner(), "proj", "builds", "v1").unwrap();
         assert!(run_once(&forge, &c, SystemTime::now()).unwrap().contains("proj/builds v1"));
+    }
+
+    fn setup(versions: &[&str], package: &str) -> (tempfile::TempDir, Forge) {
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::config::Root::new(d.path());
+        root.ensure().unwrap();
+        let forge = Forge::new(root);
+        forge.repo_create(&owner(), "proj").unwrap();
+        for v in versions {
+            forge.package_upload(&owner(), "proj", package, v, "mf", &mut format!("build {v}").as_bytes()).unwrap();
+        }
+        (d, forge)
+    }
+
+    #[test]
+    fn a_version_fetched_within_the_window_stays_and_an_expired_one_answers_410_naming_its_replacement() {
+        // mf-3em2: images pin a version and still fetch it.
+        let (d, forge) = setup(&["v1", "v2", "v3", "v4"], "builds");
+        // v1 was fetched just now; v2 was last fetched 40 days ago.
+        forge.package_file("proj", "builds", "v1", "mf").unwrap();
+        let c = crate::store::open(d.path()).unwrap();
+        crate::store::fetched_mark(&c, "proj", "builds", "v2", crate::forge::tests_now_secs() - 40 * 86400).unwrap();
+        let cfg = RetentionConfig { log_days: 7, versions: 2, fetch_days: 30 };
+        let said = run_once(&forge, &cfg, SystemTime::now()).unwrap();
+        assert!(said.contains("expired 1 package version(s): proj/builds v2"), "{said}");
+        let left: Vec<_> = forge.package_versions("proj", "builds").unwrap().into_iter().map(|v| v.version).collect();
+        assert_eq!(left, ["v4", "v3", "v1"]);
+        // Fetching the expired version: 410, naming v4.
+        match forge.package_file("proj", "builds", "v2", "mf") {
+            Err(crate::base::Error::Gone(v)) => {
+                assert_eq!(v["replaced_by"], "v4");
+                assert!(v["error"].as_str().unwrap().contains("expired") && v["error"].as_str().unwrap().contains("v4"), "{v}");
+            }
+            other => panic!("expected 410, got {:?}", other.map(|_| ())),
+        }
+        // A version that never existed stays a plain 404.
+        assert!(matches!(forge.package_file("proj", "builds", "v9", "mf"), Err(crate::base::Error::NotFound(_))));
+        // Past the window, v1 goes too.
+        let later = SystemTime::now() + Duration::from_secs(31 * 86400);
+        assert!(run_once(&forge, &cfg, later).unwrap().contains("proj/builds v1"));
+    }
+
+    #[test]
+    fn release_packages_keep_every_version_past_the_count_while_plain_ones_expire() {
+        // mf-jmjj: tagged releases (<package>-release) never expire.
+        let (_d, forge) = setup(&["1.0", "1.1", "1.2", "1.3"], "wicket-release");
+        for v in ["v1", "v2", "v3", "v4"] {
+            forge.package_upload(&owner(), "proj", "wicket-main", v, "mf", &mut format!("build {v}").as_bytes()).unwrap();
+        }
+        let cfg = RetentionConfig { log_days: 7, versions: 2, fetch_days: 30 };
+        let said = run_once(&forge, &cfg, SystemTime::now()).unwrap();
+        assert!(said.contains("expired 2 package version(s)") && said.contains("proj/wicket-main v1") && said.contains("proj/wicket-main v2"), "{said}");
+        assert_eq!(forge.package_versions("proj", "wicket-release").unwrap().len(), 4);
+        assert_eq!(forge.package_versions("proj", "wicket-main").unwrap().len(), 2);
     }
 }

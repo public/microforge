@@ -3114,6 +3114,16 @@ impl Forge {
         Ok(serde_json::Value::Array(out))
     }
 
+    /// Retention expires a version: `remove_version`, and a record that answers a later fetch with 410
+    /// naming the package's newest version (mf-3em2).
+    pub(crate) fn expire_version(&self, repo: &str, package: &str, version: &str) -> Result<VersionInfo> {
+        let newest = self.package_versions(repo, package)?.into_iter().find(|v| v.version != version).map(|v| v.version);
+        let gone = self.remove_version(repo, package, version)?;
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::expired_add(&c, repo, package, version, now_secs(), newest.as_deref()).map_err(Error::Internal)?;
+        Ok(gone)
+    }
+
     /// A package's versions, newest first.
     pub fn package_versions(&self, repo: &str, package: &str) -> Result<Vec<VersionInfo>> {
         self.check_package(repo, Some(package), None)?;
@@ -3156,9 +3166,31 @@ impl Forge {
     /// A file to download: its reader and size.
     pub fn package_file(&self, repo: &str, package: &str, version: &str, file: &str) -> Result<(Box<dyn Read + Send>, u64)> {
         check("file", file)?;
-        let v = self.package_version(repo, package, version)?;
+        let v = match self.package_version(repo, package, version) {
+            Err(Error::NotFound(m)) => return Err(self.expired_or(repo, package, version, m)),
+            r => r?,
+        };
+        // A fetch keeps the version from retention for its window (mf-3em2).
+        if let Ok(c) = crate::store::open(&self.root.dir) {
+            let _ = crate::store::fetched_mark(&c, repo, package, version, now_secs());
+        }
         let f = v.files.iter().find(|f| f.name == file).ok_or_else(|| Error::NotFound(format!("{package} {version} has no file {file}")))?;
         Ok((self.packages.open_file(repo, package, version, file)?, f.size))
+    }
+
+    /// A missing version's error: 410 naming what replaced it if retention expired it, else the 404 `m`.
+    fn expired_or(&self, repo: &str, package: &str, version: &str, m: String) -> Error {
+        let Ok(c) = crate::store::open(&self.root.dir) else { return Error::NotFound(m) };
+        match crate::store::expired_get(&c, repo, package, version) {
+            Ok(Some((_, by))) => {
+                let said = match &by {
+                    Some(n) => format!("{package} {version} expired (retention); it was replaced by {n}"),
+                    None => format!("{package} {version} expired (retention)"),
+                };
+                Error::Gone(serde_json::json!({ "error": said, "expired": true, "package": package, "version": version, "replaced_by": by }))
+            }
+            _ => Error::NotFound(m),
+        }
     }
 
     /// Store an uploaded file. The body goes to a temporary file first, so the
@@ -3278,6 +3310,12 @@ impl Forge {
         Ok(v)
     }
 
+    /// When a version was last fetched (unix seconds), if ever.
+    pub fn package_fetched_at(&self, repo: &str, package: &str, version: &str) -> Result<Option<i64>> {
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::fetched_at(&c, repo, package, version).map_err(Error::Internal)
+    }
+
     pub fn pin_of(&self, repo: &str, package: &str, version: &str) -> Result<Option<crate::store::Pin>> {
         let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
         let pins = crate::store::pins(&c, repo).map_err(Error::Internal)?;
@@ -3315,6 +3353,15 @@ impl Forge {
         let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
         crate::store::next_package_id(&c, &self.root.dir).map_err(Error::Internal)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn tests_now_secs() -> i64 {
+    now_secs()
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 /// The in-process forge implementation of [`Worker`] (mf-chb.4).

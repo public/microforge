@@ -100,6 +100,8 @@ pub fn open(root: &Path) -> Result<Connection> {
             PRIMARY KEY (repo, package, version)
          );
          CREATE TABLE IF NOT EXISTS package_gone (rel TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS package_fetched (repo TEXT NOT NULL, package TEXT NOT NULL, version TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, package, version));
+         CREATE TABLE IF NOT EXISTS package_expired (repo TEXT NOT NULL, package TEXT NOT NULL, version TEXT NOT NULL, at INTEGER NOT NULL, replaced_by TEXT, PRIMARY KEY (repo, package, version));
          CREATE TABLE IF NOT EXISTS package_hashes (key TEXT PRIMARY KEY, size INTEGER NOT NULL, sha256 TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, beat INTEGER NOT NULL, serve TEXT);
          CREATE TABLE IF NOT EXISTS passkeys (
@@ -2119,6 +2121,35 @@ pub fn pins(c: &Connection, repo: &str) -> Result<Vec<Pin>> {
     let mut st = c.prepare("SELECT repo, package, version, by, at FROM pins WHERE repo = ?1 ORDER BY package, version")?;
     let rows = st.query_map([repo], |r| Ok(Pin { repo: r.get(0)?, package: r.get(1)?, version: r.get(2)?, by: r.get(3)?, at: r.get(4)? }))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// A version's file was fetched at `at` (unix seconds): retention keeps what is still fetched (mf-3em2).
+pub fn fetched_mark(c: &Connection, repo: &str, package: &str, version: &str, at: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO package_fetched (repo, package, version, at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(repo, package, version) DO UPDATE SET at = MAX(at, excluded.at)",
+        params![repo, package, version, at],
+    )?;
+    Ok(())
+}
+
+/// When a version was last fetched (unix seconds), if ever.
+pub fn fetched_at(c: &Connection, repo: &str, package: &str, version: &str) -> Result<Option<i64>> {
+    Ok(c.query_row("SELECT at FROM package_fetched WHERE repo = ?1 AND package = ?2 AND version = ?3", [repo, package, version], |r| r.get(0)).optional()?)
+}
+
+/// Retention expired this version (what replaced it is `replaced_by`): a fetch of it answers 410.
+pub fn expired_add(c: &Connection, repo: &str, package: &str, version: &str, at: i64, replaced_by: Option<&str>) -> Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO package_expired (repo, package, version, at, replaced_by) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![repo, package, version, at, replaced_by],
+    )?;
+    Ok(())
+}
+
+/// Whether retention expired this version: when, and what replaced it.
+pub fn expired_get(c: &Connection, repo: &str, package: &str, version: &str) -> Result<Option<(i64, Option<String>)>> {
+    Ok(c.query_row("SELECT at, replaced_by FROM package_expired WHERE repo = ?1 AND package = ?2 AND version = ?3", [repo, package, version], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
 }
 
 /// Package files (paths under MF_ROOT/packages) whose version was deleted or expired: the next

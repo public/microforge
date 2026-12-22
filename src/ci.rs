@@ -2932,6 +2932,7 @@ fn forge_error_text(e: crate::base::Error) -> String {
     match e {
         BadRequest(m) | Forbidden(m) | NotFound(m) | TooLarge(m) | TooMany(m) | Unavailable(m) => m,
         Refused(v) => v.get("error").and_then(serde_json::Value::as_str).unwrap_or("refused").to_string(),
+        Gone(v) => v.get("error").and_then(serde_json::Value::as_str).unwrap_or("expired").to_string(),
         Internal(e) => format!("{e:#}"),
     }
 }
