@@ -96,6 +96,24 @@ install -m 755 deploy/wicket/deploy.sh ~/.local/share/microforge/wicket/
 
 A restart no longer stops a CI job's box: a job's box survives mf's run (wicket `survive_parent`), mf records it in `mf.db`, and the restarted mf adopts the boxes wicket still runs (mf-vgm; runner jobs keep their own takeover, mf-7b2.27). A box that ended while mf was down, without posting a status, leaves its run queued again as before (`mf ci run` reruns it).
 
+## Who hears of mf's own trouble
+
+`program/mf.toml`'s `[wake] owners = ["alex"]` (mf-qiix; Alex alone) names who mf tells of a failed
+backup (and the first one that works again), a restart that was no deploy, a branch that needs a
+passkey, and every review request (mf-8xx.7). An owner is told only through their linked wicket
+identity, kept in mf.db, so link it once on the running mf (needs an owner token; the principal is
+Alex's wicket identity, `wicket principals` / `whoami` show its `spiffe://…` form):
+
+```sh
+mf identity add alex wicket spiffe://<trust domain>/t/<tenant>/z/<zone>/a/<agent>
+mf identity list        # alex  wicket  spiffe://…
+```
+
+Until then mf only logs "nobody to tell". Dry run of a failed-backup notice: with the identity
+linked, `[backup]` pointed at an unreachable store makes the next attempt send `backup_failed` to
+Alex; the unit test `the_deployed_mf_toml_names_alex_and_a_failed_backup_reaches_him` (src/wake.rs)
+loads this very mf.toml and checks it.
+
 ## What it can't do yet
 
 - **Stay up by itself.** Done: wicket restarts the standing program when it ends (at

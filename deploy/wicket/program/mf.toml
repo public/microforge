@@ -273,3 +273,11 @@ versions = 20
 [web]
 origin = "https://forge.prol.etari.at"
 rp_id = "forge.prol.etari.at"
+
+# Who hears of mf's own trouble (mf-qiix): a failed backup, a restart that was no deploy, a branch
+# that needs a passkey, and every review request (mf-8xx.7). Alex alone (Alex, 2026-12-22). In this
+# box mf reaches the wicket gateway through [ci.spawn]'s, so no `gateway` here. An owner is told
+# only once their wicket identity is linked in mf.db: `mf identity add alex wicket <principal>`
+# (deploy/wicket/README.md, "Who hears of mf"); until then mf logs "nobody to tell".
+[wake]
+owners = ["alex"]

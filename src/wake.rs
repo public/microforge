@@ -585,21 +585,24 @@ pub fn queue_notice(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &s
 }
 
 /// A review was asked for on a branch (mf-a2w): tell the branch's own reviewer, the session that
-/// gave its first verdict (mf-dlf.7). The repo's `reviewers` (`.mf/config.toml`) are who may give
+/// gave its first verdict (mf-dlf.7), and `[wake] owners`. The repo's `reviewers` (`.mf/config.toml`) are who may give
 /// verdicts, not who is woken: no standing reviewer hears a request (mf-dlf.8).
 pub fn review_requested(root: &Root, repo: &str, full_ref: &str, sha: &str, ci: Option<&str>, at: &str) {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
     let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
-    if config.reviewers.is_empty() {
-        return;
-    }
     let Some(gateway) = gateway(root) else { return };
     let Ok(c) = crate::store::open(&root.dir) else { return };
     // No standing reviewer hears a request (mf-dlf.8): a branch is reviewed by the reviewer its
     // developer spawned, which is known only once it has given a verdict (mf-dlf.7). Later
     // requests on the branch go to that session alone; the first one is the developer's to hand over.
-    let Some(r) = recorded_role_to(root, &c, repo, full_ref, "reviewer") else { return };
-    let to = vec![r];
+    let mut to: Vec<String> = vec![];
+    if !config.reviewers.is_empty() {
+        to.extend(recorded_role_to(root, &c, repo, full_ref, "reviewer"));
+    }
+    // And mf.toml's `[wake] owners` (mf-qiix, mf-8xx.7): the people who decide hear every request.
+    to.extend(owners(root));
+    to.sort();
+    to.dedup();
     let body = serde_json::json!({
         "kind": "review_requested", "repo": repo, "branch": full_ref.trim_start_matches("refs/heads/"),
         "issue": crate::base::issue_of(full_ref), "sha": sha, "ci": ci, "requested_at": at,
@@ -1326,6 +1329,48 @@ mod tests {
         assert_eq!(f.forge.review_show("r", "agent/mf-7-rq").unwrap()["requested"], true);
         std::thread::sleep(Duration::from_millis(500));
         assert!(got.lock().unwrap().is_empty(), "no standing reviewer is told: {:?}", got.lock().unwrap());
+    }
+
+    #[test]
+    fn a_review_request_tells_the_wake_owners_even_with_no_reviewer_session() {
+        // mf-qiix, mf-8xx.7: Alex decides on review requests, so `[wake] owners` hear each one.
+        let f = crate::testfx::fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\nowners = [\"alex\"]\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "alex", WICKET, "spiffe://t/z/mf/a/alex").unwrap();
+        f.commit("agent/mf-7-rq", Some("main"), "work");
+        f.forge.request_review(&f.owner, "r", "agent/mf-7-rq", None, None).unwrap();
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["to"], "spiffe://t/z/mf/a/alex");
+        assert_eq!((sent[0]["body"]["kind"].as_str(), sent[0]["body"]["branch"].as_str()), (Some("review_requested"), Some("agent/mf-7-rq")));
+    }
+
+    #[test]
+    fn the_deployed_mf_toml_names_alex_and_a_failed_backup_reaches_him() {
+        // mf-qiix: deploy/wicket/program/mf.toml had no [wake] owners, so a failed backup or a
+        // crash restart told nobody. Loads the file as shipped (only the gateway swapped for a
+        // stand-in), links alex, and sends a backup_failed notice the way backup.rs does.
+        let text = include_str!("../deploy/wicket/program/mf.toml");
+        let mut doc: toml::Value = toml::from_str(text).unwrap();
+        let wake = doc.get_mut("wake").and_then(|w| w.as_table_mut()).expect("mf.toml has a [wake] table");
+        assert_eq!(wake.get("owners").and_then(|o| o.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>()), Some(vec!["alex"]), "Alex is the only owner");
+        let (url, got) = fake_gateway();
+        wake.insert("gateway".into(), toml::Value::String(url));
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        std::fs::write(&root.config, toml::to_string(&doc).unwrap()).unwrap();
+        // Unlinked, there is nobody to tell.
+        assert!(!tell_owner(&root, "backup_failed", serde_json::json!({ "kind": "backup_failed" })));
+        let c = crate::store::open(&root.dir).unwrap();
+        crate::store::identity_set(&c, "alex", WICKET, "spiffe://t/z/mf/a/alex").unwrap();
+        assert!(tell_owner(&root, "backup_failed", serde_json::json!({ "kind": "backup_failed", "error": "No space left on device" })));
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["to"], "spiffe://t/z/mf/a/alex");
+        assert_eq!(sent[0]["body"]["kind"], "backup_failed");
     }
 
     #[test]
