@@ -105,6 +105,8 @@ warm_target = true
 # 4 cpus, as the wicket profile: wicket admits a box only if its cpus fit beside the running ones,
 # so ovh (6 vCPUs) runs at most one of these heavy boxes at a time (Alex, 2026-12-10).
 cpus = 4
+# Compiling mf's unit-test harness peaks at 2.1-2.5 GB in one rustc; 2g OOM-killed it (mf-pte4).
+memory = "3g"
 
 # runs-on: web (mf-xxc; repo ma, a Lit design system). Node and Chromium (CHROME_PATH), no Rust; the
 # fetch box npm-installs each package-lock.json into a cache the job reads offline (npm ci --offline).

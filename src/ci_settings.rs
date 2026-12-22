@@ -675,6 +675,8 @@ mod tests {
         assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
         assert_eq!(s.profiles["wicket"].boxed.memory, "7g");
         assert_eq!(s.profiles["wicket-medium"].boxed.memory, "4g");
+        // mf's own tests: compiling the unit-test harness peaks over 2 GiB (mf-pte4).
+        assert_eq!(s.profiles["rust"].boxed.memory, "3g");
         // The web image has no cargo registry: its profile takes none of [ci]'s binds (mf-xxc),
         // or every job box ends at once (exit 97, "not in this image").
         assert!(s.profiles["web"].ro_binds.is_empty() && s.profiles["web"].overlays.is_empty(), "{:?} {:?}", s.profiles["web"].ro_binds, s.profiles["web"].overlays);
