@@ -25,7 +25,24 @@ use std::time::{Duration, Instant};
 /// Readers kept open per repo between asks.
 pub const POOL: usize = 2;
 /// The longest a reader may take to answer one ask.
-pub const ANSWER_WITHIN: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(10) };
+/// Test builds wait long (mf-f8wm: 2 s failed fixtures on a loaded CI box, run 8731); only the stall
+/// test shortens it, for its own thread, with `STALL_DEADLINE`.
+pub const ANSWER_WITHIN: Duration = if cfg!(test) { Duration::from_secs(60) } else { Duration::from_secs(10) };
+
+#[cfg(test)]
+thread_local! {
+    /// A shorter deadline for this thread's asks (the stall test's).
+    static STALL_DEADLINE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// The deadline of the asks on this thread: `ANSWER_WITHIN`, bar a test's own.
+fn answer_within() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = STALL_DEADLINE.with(|d| d.get()) {
+        return d;
+    }
+    ANSWER_WITHIN
+}
 
 /// An object as a reader found it.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,7 +113,7 @@ impl Reader {
                 self.buf.extend_from_slice(&chunk);
                 Ok(())
             }
-            Err(RecvTimeoutError::Timeout) => bail!("git cat-file didn't answer within {}s", ANSWER_WITHIN.as_secs()),
+            Err(RecvTimeoutError::Timeout) => bail!("git cat-file didn't answer within {}s", answer_within().as_secs()),
             Err(RecvTimeoutError::Disconnected) => bail!("git cat-file ended"),
         }
     }
@@ -120,7 +137,7 @@ impl Reader {
 
     /// One ask, `info` or `contents`, answered in full.
     fn ask(&mut self, what: &str, name: &str) -> Result<Obj> {
-        let until = Instant::now() + ANSWER_WITHIN;
+        let until = Instant::now() + answer_within();
         self.stdin.write_all(format!("{what} {name}\n").as_bytes()).context("asking git cat-file")?;
         self.stdin.flush().context("asking git cat-file")?;
         let head = self.line(until)?;
@@ -517,10 +534,14 @@ pub(crate) mod tests {
         std::fs::set_permissions(&stall, std::fs::Permissions::from_mode(0o755)).unwrap();
         FAKE.with(|f| f.borrow_mut().insert(repo.clone(), stall.display().to_string()));
         forget(&repo);
+        // The one test with a short deadline (mf-f8wm): this thread's asks only.
+        let short = Duration::from_secs(2);
+        STALL_DEADLINE.with(|d| d.set(Some(short)));
         let t = Instant::now();
         let e = commit(&repo, "refs/heads/main").unwrap_err();
+        STALL_DEADLINE.with(|d| d.set(None));
         assert!(format!("{e:#}").contains("didn't answer within"), "{e:#}");
-        assert!(t.elapsed() >= ANSWER_WITHIN && t.elapsed() < ANSWER_WITHIN + Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() >= short && t.elapsed() < short + Duration::from_secs(2), "{:?}", t.elapsed());
         assert!(readers_of(&repo).is_empty(), "the late reader was closed");
 
         // One that dies mid-answer (says a size, sends less): an error.
