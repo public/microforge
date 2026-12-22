@@ -162,8 +162,11 @@ failure and `mf ci log <run>` (mf-wbi.3). A changes-requested verdict goes to th
 (the agent in its latest review request, else the bead's assignee, else its last pusher) with the
 verdict's first lines and `mf review show <branch>` (mf-wbi.2). When main moves past an approved
 branch and it now conflicts with main, its owner hears kind `behind_main`, naming the conflicting
-files, once per main move (mf-wbi.2). A branch only behind main is rebased by the merge queue, and
-one already in the queue has its owner told by the queue (mf-wbi.1), so neither is messaged here.
+files, once per main move (mf-wbi.2). A branch only behind main is rebased by the merge queue, so
+it is not messaged. A queued branch, or one waiting for review, hears the same kind at once when a
+merge makes it conflict, with `queued` and `caused_by` (the merged branch and main's new commit), so
+it can rebase before the queue reaches it: only for a new conflict, never again while it conflicts
+on the same files (mf-agda).
 
 A repo's `.mf/config.toml` may name `reviewers` (actors with a linked wicket identity): each is
 told of every review request, as `main_watchers` are told of a red main. Its message is kind

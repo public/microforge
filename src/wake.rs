@@ -21,9 +21,10 @@
 //! An approved branch that main moves past and that now conflicts also tells its owner
 //! (mf-wbi.2), once per main move, naming conflicting files: kind `behind_main`, with `sha`, `main`,
 //! `behind`, `conflicts`, `needs` and `mf status <branch>`. A branch only behind main is rebased by
-//! the queue, and one already in the queue has its owner told by the queue (mf-wbi.1), so neither is
-//! messaged here. mf.db remembers each (branch, head, main), so polls and restarts do not repeat it,
-//! while a new main commit does.
+//! the queue, so it is not messaged here. mf.db remembers each (branch, head, main), so polls and
+//! restarts do not repeat it, while a new main commit does. A queued or review-waiting branch hears
+//! the same notice, with `queued` and `caused_by` (the merge), only when a merge makes it conflict
+//! on new files (mf-agda), so it rebases before the queue reaches it.
 //!
 //! main has no owner: when a run on main fails, mf tells everyone whose change could have done it,
 //! the owner and queuer of each branch merged since main was last green, and the repo's
@@ -308,13 +309,21 @@ pub fn review_changes(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &s
 
 /// main moved (mf-wbi.2): an approved branch it now moves past with conflicts can no longer merge
 /// as is. Tell each such branch's owner once per main move, naming conflicting files. A branch
-/// only behind main is rebased by the queue, and one already in the queue has its owner told by the
-/// queue (mf-wbi.1), so neither is messaged here. Best effort, off the merge's thread; mf.db
-/// remembers (repo, ref, head, main) only after queuing the message for send, so polls and restarts
-/// do not repeat it, while a new main commit does, and an owner not linked yet is retried.
-pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&str>) {
+/// only behind main is rebased by the queue, so it is not messaged here.
+///
+/// A queued branch, or one waiting for review (mf-agda, Alex 2026-12-21: wicket's wk-1hknd.2 and
+/// wk-8q46x.3 were dropped for conflicts only at their turn), hears at once when a merge makes it
+/// conflict, so it rebases while it is still back in the queue: the same `behind_main` notice, with
+/// `queued` and `caused_by` (the merged branch and the commit main moved to). Only on the change to
+/// conflicting: once per new set of files for its head, nothing while it stays conflicting on the
+/// same files (whatever else merges), and nothing for one that already conflicted on them before
+/// this merge. mf.db keeps the files last told, and forgets them once the branch merges cleanly.
+///
+/// Best effort, off the merge's thread; mf.db remembers what was told only after queuing the
+/// message for send, so polls and restarts do not repeat it, and an owner not linked yet is retried.
+pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&str>, merged_ref: Option<&str>) {
     let Some(gateway) = gateway(root) else { return };
-    let (root, repo, main, previous_main) = (root.clone(), repo.to_string(), main.to_string(), previous_main.map(str::to_string));
+    let (root, repo, main, previous_main, merged_ref) = (root.clone(), repo.to_string(), main.to_string(), previous_main.map(str::to_string), merged_ref.map(str::to_string));
     std::thread::spawn(move || {
         let Ok(repo_dir) = crate::base::repo(&root, &repo) else { return };
         let Ok(branches) = crate::git::branches_not_merged(&repo_dir, &main) else { return };
@@ -325,10 +334,12 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
         let queued = crate::merge_queue::queued_refs(&root, &repo);
         let stored = crate::review::by_commit(&repo_dir).ok().flatten();
         let now = chrono::Utc::now().timestamp();
+        let merged_branch = merged_ref.as_deref().map(|r| r.trim_start_matches("refs/heads/").to_string());
+        let caused_by = serde_json::json!({ "branch": merged_branch, "sha": main });
         let mut out = vec![];
-        let mut told = vec![];
+        let mut told: Vec<(String, String, Option<String>)> = vec![];
         for (full_ref, head) in branches {
-            if full_ref == crate::base::MAIN || queued.contains(&full_ref) {
+            if full_ref == crate::base::MAIN {
                 continue;
             }
             let reviews = crate::review::reviews_for_head(&repo_dir, &full_ref, &head, Some(&main))
@@ -338,40 +349,86 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
                     Some(m) => m.get(&head).cloned().unwrap_or_default(),
                     None => crate::reviews::Reviews::verdicts(&crate::reviews::RepoReviews::new(&repo_dir), &head).unwrap_or_default(),
                 });
-            if !crate::base::approved(&reviews, &head) {
+            let is_queued = queued.contains(&full_ref);
+            // Queued, or waiting for review: told on the change to conflicting (mf-agda).
+            let on_change = is_queued || review_waiting(&reviews);
+            if !on_change && !crate::base::approved(&reviews, &head) {
                 continue;
             }
             let Ok(state) = crate::git::merge_state(&repo_dir, &main, &head) else { continue };
-            if state.behind == 0 || state.conflicts.is_empty() {
+            if state.conflicts.is_empty() {
+                if on_change && let Err(e) = crate::store::set_conflict_told(&c, &repo, &full_ref, &head, None, now) {
+                    eprintln!("mf: {repo}: forgetting {full_ref}'s conflict: {e:#}");
+                }
                 continue;
             }
-            if crate::store::behind_main_told(&c, &repo, &full_ref, &head, &main).unwrap_or(true) {
+            let files = state.conflicts.join("\n");
+            let tell = if on_change {
+                conflict_is_new(&c, &repo, &repo_dir, &full_ref, &head, previous_main.as_deref(), &state.conflicts, now)
+            } else {
+                !crate::store::behind_main_told(&c, &repo, &full_ref, &head, &main).unwrap_or(true)
+            };
+            if !tell {
                 continue;
             }
             let issue = crate::base::issue_of(&full_ref);
             let Some((owner, to)) = route_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { continue };
             let branch = full_ref.trim_start_matches("refs/heads/");
             let main12 = &main[..12.min(main.len())];
-            let why = format!("main moved to {main12}; {branch} conflicts with it in {} and can no longer merge as is", state.conflicts.join(", "));
+            let by = merged_branch.as_deref().map(|b| format!(" (the merge of {b})")).unwrap_or_default();
+            let then = if is_queued { "rebase or merge main and push now, or the queue drops it at its turn" } else { "it can no longer merge as is" };
+            let why = format!("main moved to {main12}{by}; {branch} conflicts with it in {}: {then}", state.conflicts.join(", "));
             let body = serde_json::json!({
                 "kind": "behind_main", "repo": repo, "branch": branch, "issue": issue,
                 "work": issue.as_ref().map(|i| format!("{repo}#{i}")), "sha": head, "head": head,
                 "main": main, "previous_main": previous_main, "behind": state.behind,
-                "conflicts": state.conflicts, "needs": "conflicts",
+                "conflicts": state.conflicts, "needs": "conflicts", "queued": is_queued, "caused_by": caused_by,
                 "why": why, "read": format!("mf status {branch}"),
                 "owner": owner, "told": [{ "actor": owner, "as": "owner" }], "you": "owner",
             });
             out.push((to, body));
-            told.push((full_ref, head));
+            told.push((full_ref, head, on_change.then_some(files)));
         }
         if out.is_empty() {
             return;
         }
         send_each(&gateway, "behind_main", out);
-        for (full_ref, head) in told {
-            let _ = crate::store::mark_behind_main_seen(&c, &repo, &full_ref, &head, &main, now);
+        for (full_ref, head, files) in told {
+            let marked = match files {
+                Some(f) => crate::store::set_conflict_told(&c, &repo, &full_ref, &head, Some(&f), now),
+                None => crate::store::mark_behind_main_seen(&c, &repo, &full_ref, &head, &main, now),
+            };
+            if let Err(e) = marked {
+                eprintln!("mf: {repo}: recording that {full_ref}'s owner was told of its conflict: {e:#}");
+            }
         }
     });
+}
+
+/// Whether a queued or review-waiting branch head's conflict with main on `conflicts` is new
+/// (mf-agda): not the files it was last told of, and not what it already conflicted on before this
+/// merge (with `previous_main`), which is recorded as told without a notice.
+#[allow(clippy::too_many_arguments)]
+fn conflict_is_new(c: &rusqlite::Connection, repo: &str, repo_dir: &std::path::Path, full_ref: &str, head: &str, previous_main: Option<&str>, conflicts: &[String], now: i64) -> bool {
+    let files = conflicts.join("\n");
+    if crate::store::conflict_told(c, repo, full_ref, head).ok().flatten().as_deref() == Some(files.as_str()) {
+        return false;
+    }
+    let before = previous_main.and_then(|m| crate::git::merge_state(repo_dir, m, head).ok());
+    if before.is_some_and(|b| b.conflicts == conflicts) {
+        if let Err(e) = crate::store::set_conflict_told(c, repo, full_ref, head, Some(&files), now) {
+            eprintln!("mf: {repo}: recording {full_ref}'s conflict: {e:#}");
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether a branch waits for review (mf-agda): a review request on it that no verdict (changes or
+/// approve) has answered since. An approved branch is told as before (mf-wbi.2).
+fn review_waiting(reviews: &[crate::base::Review]) -> bool {
+    let Some(asked) = reviews.iter().rposition(|r| r.verdict == "request") else { return false };
+    !reviews[asked..].iter().any(|r| matches!(r.verdict.as_str(), "changes" | "approve"))
 }
 
 /// Tests quarantined after failing on main (mf-wqy.2): tell the commit's author/owner and the
@@ -1446,8 +1503,8 @@ mod tests {
         assert!(b["why"].as_str().unwrap().contains("clash"), "{b}");
         assert_eq!(b["read"].as_str(), Some("mf status feature/behind"), "{b}");
         // Neither repeated calls (polls) nor buying a queue read tell again for this head and main.
-        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main));
-        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main));
+        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main), None);
+        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main), None);
         let _ = f.forge.queue(Some("r"));
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(got.lock().unwrap().len(), 1, "once per main move, not every poll: {:?}", got.lock().unwrap());
@@ -1469,32 +1526,122 @@ mod tests {
     }
 
     #[test]
-    fn an_approved_branch_only_behind_main_or_in_the_queue_sends_nothing() {
-        // mf-wbi.2: a branch only behind main is the queue's to rebase, and one already in the
-        // queue has its owner told by the queue (mf-wbi.1): neither is messaged here.
+    fn an_approved_branch_only_behind_main_sends_nothing() {
+        // mf-wbi.2: a branch only behind main is the queue's to rebase: it is not messaged here.
         let f = fx();
         let (url, got) = fake_gateway();
         std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
-        for branch in ["feature/behind", "feature/queued"] {
-            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "dev1").unwrap();
-        }
+        crate::store::set_branch_owner(&c, "r", "refs/heads/feature/behind", "dev1").unwrap();
         f.commit_file("feature/behind", Some("main"), "behind.txt", "branch");
-        f.commit_file("feature/queued", Some("main"), "clash", "mine");
         f.forge.review(&f.owner, "r", "feature/behind", "approve", None).unwrap();
-        f.forge.review(&f.owner, "r", "feature/queued", "approve", None).unwrap();
-        crate::merge_queue::add(&f.forge, &f.owner, "r", &["feature/queued".to_string()], true).unwrap();
         let old_main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
-        // Main moves: feature/behind is only behind, feature/queued conflicts but is in the queue.
         let a = f.commit_file("agent/mf-30-clash", Some("main"), "clash", "theirs");
         f.note_on(&a, "refs/heads/agent/mf-30-clash", "pass", 1, "2026-12-09T10:00:00Z");
         f.forge.merge(&f.owner, "r", "agent/mf-30-clash").unwrap();
         let main1 = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
-        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main));
+        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main), None);
         let _ = f.forge.queue(Some("r"));
         std::thread::sleep(Duration::from_millis(500));
         assert!(got.lock().unwrap().is_empty(), "nobody was told: {:?}", got.lock().unwrap());
+    }
+
+    /// A fixture whose branches are owned by dev1 (linked to wicket), with a fake gateway.
+    fn conflict_fixture() -> (crate::testfx::Fx, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>, rusqlite::Connection) {
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        (f, got, c)
+    }
+
+    /// Merges `branch` (one commit writing `file` from main) onto main; main's new head.
+    fn merge_one(f: &crate::testfx::Fx, branch: &str, file: &str, body: &str, run: u64) -> String {
+        let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+        let sha = f.commit_file(branch, Some(&main), file, body);
+        f.note_on(&sha, &format!("refs/heads/{branch}"), "pass", run, "2026-12-21T10:00:00Z");
+        f.forge.merge(&f.owner, "r", branch).unwrap();
+        crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_merge_that_makes_a_queued_branch_conflict_tells_its_agent_once_naming_the_files_and_the_merge() {
+        // mf-agda (Alex 2026-12-21): wicket's wk-1hknd.2 and wk-8q46x.3 were dropped for conflicts
+        // only at their turn. A merge that makes a queued branch conflict tells its agent at once,
+        // naming the files and the merge; a queued branch that stays clean hears nothing, and
+        // neither does a repeat check or a later merge while it conflicts on the same files.
+        let (f, got, c) = conflict_fixture();
+        for b in ["agent/mf-40-queued", "agent/mf-41-clean"] {
+            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{b}"), "dev1").unwrap();
+        }
+        let head = f.commit_file("agent/mf-40-queued", Some("main"), "clash", "mine");
+        f.commit_file("agent/mf-41-clean", Some("main"), "clean.txt", "mine");
+        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/mf-40-queued".to_string(), "agent/mf-41-clean".to_string()], true).unwrap();
+        let old_main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+        let main1 = merge_one(&f, "agent/mf-30-clash", "clash", "theirs", 1);
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "only the conflicting branch hears: {sent:?}");
+        assert_eq!(sent[0]["to"], "spiffe://t/z/wicket-dev/a/dev1", "{:?}", sent[0]);
+        let b = &sent[0]["body"];
+        assert_eq!(
+            (b["kind"].as_str(), b["branch"].as_str(), b["sha"].as_str(), b["queued"].as_bool(), b["needs"].as_str()),
+            (Some("behind_main"), Some("agent/mf-40-queued"), Some(head.as_str()), Some(true), Some("conflicts")),
+            "{b}"
+        );
+        assert_eq!(b["conflicts"], serde_json::json!(["clash"]), "{b}");
+        assert_eq!(b["caused_by"], serde_json::json!({ "branch": "agent/mf-30-clash", "sha": main1 }), "the merge that caused it: {b}");
+        let why = b["why"].as_str().unwrap();
+        assert!(why.contains("clash") && why.contains("agent/mf-30-clash"), "{why}");
+        // A repeat check for the same main, and a later merge elsewhere while it still conflicts
+        // on the same file, say nothing.
+        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main), Some("refs/heads/agent/mf-30-clash"));
+        merge_one(&f, "agent/mf-31-other", "other.txt", "x", 2);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(got.lock().unwrap().len(), 1, "once per new conflict: {:?}", got.lock().unwrap());
+    }
+
+    #[test]
+    fn a_review_waiting_branch_hears_of_a_new_conflict_but_not_one_it_already_had() {
+        // mf-agda: a branch waiting for review hears when a merge makes it conflict. One that
+        // already conflicted on the same files before the merge hears nothing (no change), and a
+        // branch that went clean and conflicts again hears again.
+        let (f, got, c) = conflict_fixture();
+        let waiting = "agent/mf-42-waiting";
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{waiting}"), "dev1").unwrap();
+        f.commit_file(waiting, Some("main"), "clash", "mine");
+        f.forge.request_review(&f.owner, "r", waiting, None, None).unwrap();
+        let main1 = merge_one(&f, "agent/mf-30-clash", "clash", "theirs", 1);
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let b = &sent[0]["body"];
+        assert_eq!(b["caused_by"]["sha"].as_str(), Some(main1.as_str()), "{b}");
+        assert_eq!((b["branch"].as_str(), b["queued"].as_bool(), b["caused_by"]["branch"].as_str()), (Some(waiting), Some(false), Some("agent/mf-30-clash")), "{b}");
+        // A second branch asks for review already conflicting with main; an unrelated merge then
+        // changes nothing for it.
+        let late = "agent/mf-43-late";
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{late}"), "dev1").unwrap();
+        f.commit_file(late, Some("main"), "clash", "also mine");
+        f.forge.request_review(&f.owner, "r", late, None, None).unwrap();
+        merge_one(&f, "agent/mf-31-other", "other.txt", "x", 2);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(got.lock().unwrap().len(), 1, "no new conflict for either: {:?}", got.lock().unwrap());
+        // The waiting branch merges main in and resolves (clean), then a merge makes it conflict
+        // on another file: that is new, and it hears.
+        f.git(&["checkout", "-q", waiting]);
+        let main2 = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+        f.git(&["merge", "-q", "-X", "theirs", "-m", "merge main", &main2]);
+        f.publish(waiting);
+        merge_one(&f, "agent/mf-32-noop", "noop.txt", "x", 3);
+        std::thread::sleep(Duration::from_millis(300));
+        f.git(&["checkout", "-q", waiting]);
+        f.commit_file(waiting, None, "second", "mine");
+        f.forge.request_review(&f.owner, "r", waiting, None, None).unwrap();
+        merge_one(&f, "agent/mf-33-second", "second", "theirs", 4);
+        let sent = crate::testfx::messages(&got, 2);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!((sent[1]["body"]["branch"].as_str(), sent[1]["body"]["conflicts"].clone()), (Some(waiting), serde_json::json!(["second"])), "{:?}", sent[1]);
     }
 
     #[test]
@@ -1517,7 +1664,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert!(got.lock().unwrap().is_empty(), "unlinked owner hears nothing yet: {:?}", got.lock().unwrap());
         crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
-        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main));
+        crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main), None);
         let sent = crate::testfx::messages(&got, 1);
         assert_eq!(sent.len(), 1, "retried for the same main once linked: {sent:?}");
         assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["sha"].as_str(), sent[0]["body"]["main"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some(head.as_str()), Some(main1.as_str())), "{sent:?}");

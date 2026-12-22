@@ -1118,7 +1118,7 @@ impl Forge {
         }
         crate::wake::merged(&self.root, repo_name, &full, &sha, &p.actor(), main.as_deref());
         // An approved branch main just moved past hears from its owner wake-up (mf-wbi.2).
-        crate::wake::main_moved(&self.root, repo_name, &sha, main.as_deref());
+        crate::wake::main_moved(&self.root, repo_name, &sha, main.as_deref(), Some(&full));
         // Mirrors configured with on_merge push off the merge's path (mf-msg): the merge never
         // waits for a remote, and a failed push is recorded and retried on the schedule.
         crate::mirror::after_merge(&self.root, repo_name);

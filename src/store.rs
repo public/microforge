@@ -63,6 +63,9 @@ pub fn open(root: &Path) -> Result<Connection> {
          -- Each approved branch main has moved past, once per (ref, head, main) (mf-wbi.2): the
          -- owner is told once per main move, never again on every poll or restart.
          CREATE TABLE IF NOT EXISTS behind_main_seen (repo TEXT NOT NULL, git_ref TEXT NOT NULL, head TEXT NOT NULL, main TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref, head, main));
+         -- The files a queued or review-waiting branch head was last told it conflicts with main on
+         -- (mf-agda): told again only for a new conflict, and cleared once it merges cleanly.
+         CREATE TABLE IF NOT EXISTS conflict_told (repo TEXT NOT NULL, git_ref TEXT NOT NULL, head TEXT NOT NULL, files TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref));
          -- Each approved green branch that was not queued and has been told (mf-wbi.4): the
          -- reviewers (or the passkey owners) hear once per head, never on every queue tick.
          CREATE TABLE IF NOT EXISTS merge_ready_seen (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref, sha));
@@ -1348,6 +1351,28 @@ pub fn mark_behind_main_seen(c: &Connection, repo: &str, git_ref: &str, head: &s
         rusqlite::params![repo, git_ref, head, main, now],
     )?;
     c.execute("DELETE FROM behind_main_seen WHERE at < ?1", [now - 30 * 86400])?;
+    Ok(())
+}
+
+/// The conflicting files a branch head was last told of (mf-agda), joined by newlines: None when
+/// that head has no record (never told, or since clean or pushed again).
+pub fn conflict_told(c: &Connection, repo: &str, git_ref: &str, head: &str) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT files FROM conflict_told WHERE repo = ?1 AND git_ref = ?2 AND head = ?3", rusqlite::params![repo, git_ref, head], |r| r.get(0)).optional()?)
+}
+
+/// Records the files a branch head conflicts on (`Some`, once its notice is queued or when it was
+/// already conflicting on them), or forgets the branch once it merges cleanly (`None`), so its next
+/// conflict is told (mf-agda).
+pub fn set_conflict_told(c: &Connection, repo: &str, git_ref: &str, head: &str, files: Option<&str>, now: i64) -> Result<()> {
+    match files {
+        Some(f) => c.execute(
+            "INSERT INTO conflict_told (repo, git_ref, head, files, at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo, git_ref) DO UPDATE SET head = excluded.head, files = excluded.files, at = excluded.at",
+            rusqlite::params![repo, git_ref, head, f, now],
+        )?,
+        None => c.execute("DELETE FROM conflict_told WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, git_ref])?,
+    };
+    c.execute("DELETE FROM conflict_told WHERE at < ?1", [now - 30 * 86400])?;
     Ok(())
 }
 

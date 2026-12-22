@@ -82,7 +82,8 @@
 
    mf tells the branch's owner through wicket what to act on: `ci_finished` with the failing jobs,
    first failure lines and log command (mf-wbi.3); `review` with a changes-requested verdict, or
-   `behind_main` when an approved branch conflicts with `main` after a merge (mf-wbi.2); and
+   `behind_main` when an approved branch conflicts with `main` after a merge (mf-wbi.2), or a
+   queued or review-waiting one newly does, naming the merge (mf-agda); and
    `queue_dropped`/`queue_requeued` on a merge-queue drop or retest (mf-wbi.1). A merge closes the
    bead the branch or its commits name and sends `merged: <branch> at <sha>; take your next bead`
    (mf-dlf.2); the branch is archived under `refs/mf/merged/<name>/<sha12>` and remains restorable
