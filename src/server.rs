@@ -1471,7 +1471,8 @@ mod tests {
     fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
         use std::io::{Read, Write};
         let mut s = std::net::TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // Only a guard against hanging: a loaded CI box answered in 2.6 s (mf-z4j6).
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
@@ -1519,47 +1520,102 @@ mod tests {
         drop(slow);
     }
 
-    #[test]
-    fn slow_anonymous_bodies_never_hold_the_request_slots() {
-        use std::io::{Read, Write};
+    /// A server whose handler counts the requests that reached dispatch, with `body_total` as the
+    /// anonymous body deadline and `max_requests` slots.
+    ///
+    /// Its mf.db is set up first, as a running server's is: the fixture never opens it, and the
+    /// first open in a process creates it and its schema, which took 2.6 s on a loaded CI box and is
+    /// what made /healthz late in merge-queue batch 8637 (mf-z4j6). The TempDir is returned to
+    /// keep the fixture's files.
+    fn serve_counting(body_total: Duration, max_requests: usize) -> (tempfile::TempDir, Arc<Forge>, crate::http::Server, Arc<std::sync::atomic::AtomicUsize>) {
         let f = crate::testfx::fx();
+        let dir = f.d;
         let mut forge = Arc::into_inner(f.forge).unwrap();
-        forge.limits.max_requests = 4;
+        forge.limits.max_requests = max_requests;
+        forge.root.users().unwrap();
         let forge = Arc::new(forge);
-        let fc = forge.clone();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (fc, n) = (forge.clone(), entered.clone());
         let srv = crate::http::serve(
             "127.0.0.1:0",
             None,
-            crate::http::Timeouts { header: Duration::from_secs(5), io: Duration::from_secs(30), max_conns: 64, anon_per_ip: crate::http::ANON_PER_IP },
-            Arc::new(move |req| dispatch_within(&fc, req, Duration::from_secs(2))),
+            crate::http::Timeouts { header: Duration::from_secs(30), io: Duration::from_secs(120), max_conns: 64, anon_per_ip: crate::http::ANON_PER_IP },
+            Arc::new(move |req| {
+                n.fetch_add(1, Ordering::SeqCst);
+                dispatch_within(&fc, req, body_total)
+            }),
         )
         .unwrap();
+        (dir, forge, srv, entered)
+    }
+
+    /// Opens a connection that promises a 100-byte body for an anonymous route and sends one byte.
+    fn slow_body(addr: std::net::SocketAddr) -> std::net::TcpStream {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "POST /api/signin/finish HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{{").unwrap();
+        s.flush().unwrap();
+        s
+    }
+
+    /// Waits until `n` requests have reached dispatch. Ordered by that event, not by a sleep: on a
+    /// loaded box the requests may take seconds to get there (mf-z4j6).
+    fn await_entered(entered: &std::sync::atomic::AtomicUsize, n: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while entered.load(Ordering::SeqCst) < n {
+            assert!(std::time::Instant::now() < deadline, "only {} of {n} requests reached dispatch", entered.load(Ordering::SeqCst));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn slow_anonymous_bodies_never_hold_the_request_slots() {
+        use std::io::{Read, Write};
+        // mf-z4j6: this asserted that /healthz answered within 1 s of the slow senders, a wall-clock
+        // deadline that failed on a loaded CI box (2.6 s, merge-queue batch 8637): the time was
+        // /healthz creating mf.db, its first open in the process, not the slow senders. What the
+        // test means is that a legitimate request is served while more slow bodies than there are
+        // slots are all pending: so it is ordered by events, under a body deadline far past any
+        // load delay, and asserts no time.
+        let (_dir, forge, srv, entered) = serve_counting(Duration::from_secs(600), 4);
         // More slow senders than there are slots: each promises a body and trickles nothing useful.
-        let mut slow: Vec<std::net::TcpStream> = (0..12)
-            .map(|_| {
-                let mut s = std::net::TcpStream::connect(srv.addr).unwrap();
-                write!(s, "POST /api/signin/finish HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{{").unwrap();
-                s.flush().unwrap();
-                s
-            })
-            .collect();
-        std::thread::sleep(Duration::from_millis(300));
+        let slow: Vec<std::net::TcpStream> = (0..12).map(|_| slow_body(srv.addr)).collect();
+        await_entered(&entered, 12);
         assert_eq!(forge.busy.load(Ordering::SeqCst), 0, "a slow body holds a request slot");
-        let t = std::time::Instant::now();
-        assert_eq!(http_get(srv.addr, "/healthz").0, 200, "a request is served while they dribble");
-        assert!(t.elapsed() < Duration::from_secs(1), "served late: {:?}", t.elapsed());
-        // One that never finishes its body is refused once the total deadline passes.
-        let mut buf = [0u8; 64];
-        slow[0].set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let n = slow[0].read(&mut buf).unwrap();
-        let out = String::from_utf8_lossy(&buf[..n]).to_string();
-        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        // Had they taken slots, 12 would fill the 4 and this would be 503 at once (healthz is a request
+        // like any other, mf-78k), however long it took to answer.
+        let (code, body) = http_get(srv.addr, "/healthz");
+        assert_eq!(code, 200, "a request is served while they dribble: {body}");
+        // ...and they were all still pending when it was: none had an answer.
+        for s in &slow {
+            s.set_nonblocking(true).unwrap();
+            let mut buf = [0u8; 1];
+            let r = (&*s).read(&mut buf);
+            assert!(matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "a slow request was answered before healthz: {r:?}");
+        }
+        assert_eq!(forge.busy.load(Ordering::SeqCst), 0, "a slow body holds a request slot");
         // A body that arrives in time is still handled.
         let mut ok = std::net::TcpStream::connect(srv.addr).unwrap();
         write!(ok, "POST /api/signin/finish HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
         let mut out = String::new();
         ok.read_to_string(&mut out).unwrap();
         assert!(!out.starts_with("HTTP/1.1 408") && out.starts_with("HTTP/1.1 "), "{out}");
+        drop(slow);
+    }
+
+    #[test]
+    fn an_anonymous_body_that_never_finishes_is_refused_at_the_total_deadline() {
+        use std::io::Read;
+        // One that never finishes its body is refused once the total deadline passes. Only that it
+        // is refused is asserted, not how soon (mf-z4j6).
+        let (_dir, _forge, srv, entered) = serve_counting(Duration::from_millis(200), 4);
+        let mut slow = slow_body(srv.addr);
+        await_entered(&entered, 1);
+        let mut buf = [0u8; 64];
+        slow.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let n = slow.read(&mut buf).unwrap();
+        let out = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
     }
 
     #[test]
