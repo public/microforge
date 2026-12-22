@@ -6,20 +6,33 @@
 //! on a schedule and clear gc.log. Without the table, mf does none.
 //!
 //! Pushes and CI checkouts can go on meanwhile: git's gc is safe beside them, a checkout clones
-//! with --no-local (copying objects), and only objects unreachable for `prune_days` go.
+//! with --no-local (copying objects), and only objects unreachable for `prune_hours` go (mf-0m7k:
+//! days were too long; see PRUNE_HOURS_DEFAULT).
 
 use crate::config::Root;
 use anyhow::{Context, Result, bail};
 use std::time::Duration;
 
-/// `[maintenance]` in mf.toml. Every field is required.
+/// Unreachable objects younger than this stay when mf.toml names no prune age (mf-0m7k): days were
+/// too long (a day's merge-tree checks, queue rebuilds and rewritten notes left ~58k loose objects
+/// in wicket.git, past git's 6,700 auto-gc limit), and anything a running step still uses is either
+/// reachable (candidates and in-flight merges hold refs) or written within its run, well under this.
+pub const PRUNE_HOURS_DEFAULT: u64 = 3;
+
+/// `[maintenance]` in mf.toml: `every_hours`, and at most one of `prune_hours` (default
+/// PRUNE_HOURS_DEFAULT) and `prune_days` (the older form).
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaintenanceConfig {
     /// How often each repo is gc'd.
     pub every_hours: u64,
-    /// Unreachable objects older than this go (0: all of them).
-    pub prune_days: u64,
+    /// Unreachable objects older than this many hours go (at least 1).
+    #[serde(default)]
+    pub prune_hours: Option<u64>,
+    /// Unreachable objects older than this many days go (at least 1 in mf.toml; 0, all of them,
+    /// only from code: tests).
+    #[serde(default)]
+    pub prune_days: Option<u64>,
 }
 
 impl MaintenanceConfig {
@@ -31,15 +44,42 @@ impl MaintenanceConfig {
                 if c.every_hours == 0 {
                     bail!("{}: [maintenance] every_hours must be at least 1", root.config.display());
                 }
+                if c.prune_hours.is_some() && c.prune_days.is_some() {
+                    bail!("{}: [maintenance] has prune_hours and prune_days: give one", root.config.display());
+                }
+                // A pass sets gc.pruneExpire to its age, so every auto gc after a push prunes at it:
+                // at 0 that took a queue step's merge-tree/commit-tree objects, or an audit
+                // append's, before their ref was set (mf-0m7k review).
+                if c.prune_hours == Some(0) || c.prune_days == Some(0) {
+                    bail!("{}: [maintenance] prune_hours and prune_days must be at least 1: a running step's new objects aren't referenced yet", root.config.display());
+                }
                 Ok(Some(c))
             }
         }
     }
+
+    /// git's expiry for unreachable objects (`--prune=`, `gc.pruneExpire`).
+    pub fn prune_expire(&self) -> String {
+        match (self.prune_hours, self.prune_days) {
+            (_, Some(0)) => "now".to_string(),
+            (None, Some(d)) => format!("{d}.days.ago"),
+            (h, _) => format!("{}.hours.ago", h.unwrap_or(PRUNE_HOURS_DEFAULT)),
+        }
+    }
 }
 
-/// gc every repo once: what it did, for the log.
+/// Loose objects in a repo, as `git count-objects -v` counts them.
+fn loose_objects(repo: &std::path::Path) -> Option<u64> {
+    let out = std::process::Command::new("git").arg("--git-dir").arg(repo).args(["count-objects", "-v"]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix("count: ")?.trim().parse().ok())
+}
+
+/// gc every repo once: what it did, for the log. Each repo's pass is in its audit log too
+/// (`maintenance`, mf-0m7k): mf serve's stderr goes nowhere in a box, and the deployed pass could
+/// not be seen to run.
 pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
-    let prune = if c.prune_days == 0 { "now".to_string() } else { format!("{}.days.ago", c.prune_days) };
+    let prune = c.prune_expire();
+    let mf = crate::config::Principal { user: "mf".into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     let mut done = vec![];
     let mut failed = vec![];
     let rd = std::fs::read_dir(root.repos_dir()).with_context(|| format!("reading {}", root.repos_dir().display()))?;
@@ -47,13 +87,26 @@ pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
     repos.sort();
     for r in repos {
         let name = r.file_stem().unwrap().to_string_lossy().to_string();
+        // gc.log makes every later auto gc stop and repeat its warning until it's gone: cleared
+        // on every pass, whatever this gc does.
+        let _ = std::fs::remove_file(r.join("gc.log"));
+        // Auto gc between passes prunes at the same age, not git's two weeks; never "now" (only a
+        // config built in code has it), which would race every running step.
+        if prune != "now" {
+            let _ = std::process::Command::new("git").arg("--git-dir").arg(&r).args(["config", "gc.pruneExpire", &prune]).status();
+        }
+        let before = loose_objects(&r);
         let out = std::process::Command::new("git").arg("--git-dir").arg(&r).args(["gc", "--quiet", &format!("--prune={prune}")]).output()?;
-        if out.status.success() {
-            // gc.log makes every later auto gc stop and repeat its warning until it's gone.
-            let _ = std::fs::remove_file(r.join("gc.log"));
-            done.push(name);
-        } else {
-            failed.push(format!("{name} ({})", String::from_utf8_lossy(&out.stderr).trim()));
+        let _ = std::fs::remove_file(r.join("gc.log"));
+        let after = loose_objects(&r);
+        let error = (!out.status.success()).then(|| String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let said = serde_json::json!({ "prune": prune, "loose_before": before, "loose_after": after, "ok": error.is_none(), "error": error });
+        if let Err(e) = crate::audit::append(&r, &mf, "maintenance", said) {
+            eprintln!("mf maintenance: {name}: auditing its pass: {e:#}");
+        }
+        match error {
+            None => done.push(name),
+            Some(e) => failed.push(format!("{name} ({e})")),
         }
     }
     // The same clock runs LFS's GC (mf-1l2.6): an unreferenced object past [lfs] gc_grace_days
@@ -130,10 +183,85 @@ mod tests {
             String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
         };
         std::fs::write(repo.join("gc.log"), "warning: There are too many unreachable loose objects").unwrap();
-        let out = run_once(&root, &MaintenanceConfig { every_hours: 24, prune_days: 0 }).unwrap();
+        let out = run_once(&root, &MaintenanceConfig { every_hours: 24, prune_hours: None, prune_days: Some(0) }).unwrap();
         assert!(out.contains("gc'd 1 repo"), "{out}");
         assert!(!repo.join("gc.log").exists());
         let gone = std::process::Command::new("git").arg("--git-dir").arg(&repo).args(["cat-file", "-e", &blob]).status().unwrap();
         assert!(!gone.success(), "the unreachable object is pruned");
+        let set = std::process::Command::new("git").arg("--git-dir").arg(&repo).args(["config", "gc.pruneExpire"]).output().unwrap();
+        assert!(!set.status.success(), "'now' is never left for auto gc: {}", String::from_utf8_lossy(&set.stdout));
+    }
+
+    fn blob(repo: &std::path::Path, text: &str) -> String {
+        let mut c = std::process::Command::new("git").arg("--git-dir").arg(repo).args(["hash-object", "-w", "--stdin"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        use std::io::Write;
+        c.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
+    }
+
+    /// Sets a loose object's mtime `hours` back: git's prune expiry reads it.
+    fn age(repo: &std::path::Path, oid: &str, hours: u64) {
+        let p = repo.join("objects").join(&oid[..2]).join(&oid[2..]);
+        let t = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+        std::fs::File::open(&p).unwrap().set_modified(t).unwrap();
+    }
+
+    fn exists(repo: &std::path::Path, oid: &str) -> bool {
+        std::process::Command::new("git").arg("--git-dir").arg(repo).args(["cat-file", "-e", oid]).status().unwrap().success()
+    }
+
+    #[test]
+    fn a_pass_prunes_unreachable_objects_past_hours_and_keeps_recent_or_reachable_ones_and_says_so() {
+        // mf-0m7k: prune_days = 3 left a day's ~58k loose objects in wicket.git (gc.log came back).
+        // An hour-scale expiry prunes those, and never what a running step may use: a recent
+        // object no ref names yet, or anything a ref (a candidate, an in-flight merge) reaches.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        let repo = root.repos_dir().join("r.git");
+        sh(d.path(), &["init", "-q", "--bare", repo.to_str().unwrap()]);
+        let old = blob(&repo, "unreachable for 5 hours");
+        age(&repo, &old, 5);
+        let recent = blob(&repo, "written by a step still running");
+        let held = blob(&repo, "an old object a candidate's ref reaches");
+        age(&repo, &held, 5);
+        let tree = {
+            let mut c = std::process::Command::new("git").arg("--git-dir").arg(&repo).args(["mktree"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(format!("100644 blob {held}\tf\n").as_bytes()).unwrap();
+            String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
+        };
+        let commit = sh(d.path(), &["--git-dir", repo.to_str().unwrap(), "commit-tree", &tree, "-m", "candidate"]);
+        sh(d.path(), &["--git-dir", repo.to_str().unwrap(), "update-ref", "refs/mf/candidates/1", &commit]);
+        std::fs::write(repo.join("gc.log"), "warning: There are too many unreachable loose objects").unwrap();
+
+        let c = MaintenanceConfig { every_hours: 3, prune_hours: Some(2), prune_days: None };
+        let out = run_once(&root, &c).unwrap();
+        assert!(out.contains("2.hours.ago"), "{out}");
+        assert!(!exists(&repo, &old), "an unreachable object older than 2 h is pruned");
+        assert!(exists(&repo, &recent), "a recent unreachable object stays");
+        assert!(exists(&repo, &held), "an old object a ref reaches stays");
+        assert!(!repo.join("gc.log").exists(), "gc.log is cleared");
+        assert_eq!(sh(d.path(), &["--git-dir", repo.to_str().unwrap(), "config", "gc.pruneExpire"]), "2.hours.ago", "auto gc between passes prunes at the same age");
+        let (audit, _) = crate::audit::read(&repo).unwrap();
+        let line = audit.lines().find(|l| l.contains("\"maintenance\"")).unwrap_or_else(|| panic!("the pass is in the audit log: {audit}"));
+        assert!(line.contains("\"ok\":true") && line.contains("2.hours.ago") && line.contains("loose_before"), "{line}");
+    }
+
+    #[test]
+    fn prune_age_is_hours_by_default_and_one_form_at_a_time() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        std::fs::write(&root.config, "[maintenance]\nevery_hours = 6\n").unwrap();
+        assert_eq!(MaintenanceConfig::load(&root).unwrap().unwrap().prune_expire(), format!("{PRUNE_HOURS_DEFAULT}.hours.ago"));
+        std::fs::write(&root.config, "[maintenance]\nevery_hours = 24\nprune_days = 3\n").unwrap();
+        assert_eq!(MaintenanceConfig::load(&root).unwrap().unwrap().prune_expire(), "3.days.ago");
+        std::fs::write(&root.config, "[maintenance]\nevery_hours = 6\nprune_hours = 2\nprune_days = 3\n").unwrap();
+        assert!(MaintenanceConfig::load(&root).is_err(), "both forms");
+        std::fs::write(&root.config, "[maintenance]\nevery_hours = 6\nprune_hours = 0\n").unwrap();
+        assert!(MaintenanceConfig::load(&root).is_err(), "0 hours would prune a running step's objects");
+        std::fs::write(&root.config, "[maintenance]\nevery_hours = 6\nprune_days = 0\n").unwrap();
+        assert!(MaintenanceConfig::load(&root).is_err(), "nor 0 days, the older form's 'now'");
     }
 }

@@ -73,7 +73,8 @@ pub fn read(repo: &Path) -> Result<(String, Option<String>)> {
     }
 }
 
-/// Append one event to the repo's log. The caller holds the forge's write lock.
+/// Append one event to the repo's log. Safe without the forge's write lock: a writer that
+/// appended first is chained onto (compare-and-swap on the audit ref).
 pub fn append(repo: &Path, p: &Principal, event: &str, details: Value) -> Result<Value> {
     // Compare-and-swap (mf-chb.2): if another writer appended first, chain onto theirs.
     for _ in 0..git::CAS_TRIES {

@@ -927,6 +927,24 @@ saying "a mirror push is already running"); a merge-time push skips while anothe
 lock and the schedule retries. The remote host must be reachable from mf's zone (in wicket,
 spliced at egress for its credential).
 
+## Repo upkeep
+
+`[maintenance]` in mf.toml has mf serve gc every repo (ten minutes after it starts, then every
+`every_hours`), pruning objects unreachable for `prune_hours` (default 3, at least 1) or, the older
+form, `prune_days` (at least 1); give at most one of the two. Each pass also sets the repo's
+`gc.pruneExpire` to the same age (so git's auto gc between passes prunes at it), clears `gc.log`,
+and writes a `maintenance` event to the repo's audit log with the loose object count before and
+after (`mf audit`). The same pass runs LFS's GC (below). Objects a running step still uses are
+kept: candidates and in-flight merges hold refs, and what a step writes before a ref names it is
+younger than the expiry, which is why neither age may be 0. Without the table mf prunes nothing
+itself, and git keeps unreachable objects two weeks.
+
+```toml
+[maintenance]
+every_hours = 3
+prune_hours = 2
+```
+
 ## Git LFS
 
 Git LFS keeps big files out of git: the commit holds a small pointer, and the bytes travel
@@ -1031,6 +1049,7 @@ stays), then the cache copy. A pass that stops between steps leaves only a manif
 nothing names: kept or removed later, never an object a ref needs. mf serve runs the
 same pass with its `[maintenance]` schedule, beside git gc; without `[maintenance]` run it from
 a timer.
+
 `mf lfs status` shows the cache's size against its cap, the store's object count and bytes (from
 `mf.db`, so it asks the store nothing), and what the last GC pass removed. It also shows the last
 upload summary: every 100 uploads (or a minute with uploads) mf serve writes one stderr line with

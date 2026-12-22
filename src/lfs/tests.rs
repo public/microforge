@@ -836,7 +836,7 @@
         let body = large("old and unreferenced\n");
         let oid = upload(&l, "r", &body);
         set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
-        let said = crate::maintenance::run_once(&f.forge.root, &crate::maintenance::MaintenanceConfig { every_hours: 24, prune_days: 0 }).unwrap();
+        let said = crate::maintenance::run_once(&f.forge.root, &crate::maintenance::MaintenanceConfig { every_hours: 24, prune_hours: None, prune_days: Some(0) }).unwrap();
         assert!(said.contains("lfs: removed 1 object(s)"), "{said}");
         // Its chunk is younger than CHUNK_SWEEP_AGE: it goes with the first pass after that.
         assert!(!has_manifest(&s3, &oid) && has_chunk(&s3, &oid) && !l.cache_path(&oid).exists());

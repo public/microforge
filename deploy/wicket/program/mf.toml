@@ -228,11 +228,13 @@ prefix = "home1/lfs/"
 access_key_id = "00375ac6a7f0ead0000000004"
 secret_file = "/run/secrets/backblaze-microforge"
 
-# Repo upkeep (mf-abr): git gc on every repo once a day, pruning objects unreachable for 3 days,
-# and clearing gc.log, so pushes stop warning "too many unreachable loose objects".
+# Repo upkeep (mf-abr): git gc on every repo, pruning unreachable objects, and clearing gc.log, so
+# pushes stop warning "too many unreachable loose objects". In hours (mf-0m7k): with prune_days = 3
+# wicket.git held a day's ~58k loose objects, past git's 6,700 auto-gc limit. Each pass is in the
+# repo's audit log (`maintenance`).
 [maintenance]
-every_hours = 24
-prune_days = 3
+every_hours = 3
+prune_hours = 2
 
 # Open issues named by commits on main (mf-qqn): once a day, on one standing bead per repo (created
 # if missing), list the issues commits on main name that are still open.

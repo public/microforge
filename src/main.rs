@@ -1080,7 +1080,7 @@ fn run(cli: Cli) -> Result<i32> {
                 mirror::spawn(root.clone(), mirrors);
             }
             if let Some(m) = maintenance::MaintenanceConfig::load(&root)? {
-                eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable for {} day(s)", m.every_hours, m.prune_days);
+                eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable since {}", m.every_hours, m.prune_expire());
                 maintenance::spawn(root.clone(), m);
             }
             if let Some(o) = orphans::OrphansConfig::load(&root)? {
