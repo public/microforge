@@ -972,6 +972,35 @@
     }
 
     #[test]
+    fn a_waiting_jobs_seat_shows_what_its_node_reserves_beside_its_size() {
+        // mf-xpgf: the queue's JSON carries each waiting job's reservation next to its size; a job
+        // with none says it reserves its limit; a reserve wicket refused is dropped from it.
+        let gw = "http://reservation-test.invalid/mcp";
+        let with = Child { name: "j", image: None, memory: "8g", cpus: 4, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: Some(3174), cpus_reserve: Some(0.25), warm: &[] };
+        let none = Child { memory_reserve: None, cpus_reserve: None, ..with };
+        let cpus_only = Child { cpus_reserve: Some(3.0), memory_reserve: None, ..with };
+        assert_eq!(reservation(&with)["text"], "reserves 3.1g/0.25");
+        assert_eq!(reservation(&with)["memory_mb"], 3174);
+        assert_eq!(reservation(&with)["cpus"], 0.25);
+        assert_eq!(reservation(&none)["text"], "reserves its limit");
+        assert!(reservation(&none)["memory_mb"].is_null() && reservation(&none)["cpus"].is_null(), "null: its limit");
+        assert_eq!(reservation(&cpus_only)["text"], "reserves 8g/3", "a memory with no reserve is its limit");
+        assert_eq!(mb_words(512), "512m");
+        assert_eq!(mb_words(4096), "4g");
+        let (mut a, mut b) = (Seat::new(gw, &with), Seat::new(gw, &none));
+        a.join();
+        b.join();
+        let snap = crate::ci_line::line_for(gw).snapshot(None);
+        let texts: Vec<String> = snap.iter().map(|j| j["reserve"]["text"].as_str().unwrap_or("").to_string()).collect();
+        assert!(texts.contains(&"reserves 3.1g/0.25".to_string()) && texts.contains(&"reserves its limit".to_string()), "{snap:?}");
+        assert!(snap.iter().all(|j| j["size"] == "8g/4"), "the size is unchanged: {snap:?}");
+        // The memory reserve was refused and dropped: the line says what it waits for now.
+        a.reserved(&Child { memory_reserve: None, ..with });
+        let texts: Vec<String> = crate::ci_line::line_for(gw).snapshot(None).iter().map(|j| j["reserve"]["text"].as_str().unwrap_or("").to_string()).collect();
+        assert!(texts.contains(&"reserves 8g/0.25".to_string()), "{texts:?}");
+    }
+
+    #[test]
     fn a_box_killed_for_memory_under_its_own_limit_is_the_nodes_not_the_jobs() {
         // mf-a0a review: with boxes reserving below their peak, wicket kills one under node memory
         // pressure; that is infrastructure (run again elsewhere), not the job's own failure.

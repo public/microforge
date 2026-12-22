@@ -404,7 +404,7 @@ function drainLine(drain, id) {
     const ol = el('ol');
     for (const j of line.slice(0, 8)) {
       const li = el('li', (j.job ? j.repo + ' ' + j.run + ' ' + j.job + ' ' : '') + '(' + j.class + '), waiting ' + Math.floor(j.waited_s / 60) + ' min');
-      li.append(document.createElement('br'), (j.needs || j.size) + (j.refused ? '; ' + j.refused : ''));
+      li.append(document.createElement('br'), (j.needs || j.size) + (j.reserve && j.reserve.text ? ', ' + j.reserve.text : '') + (j.refused ? '; ' + j.refused : ''));
       ol.append(li);
     }
     p.append(ol);
@@ -1098,6 +1098,13 @@ mod tests {
             assert!(page.contains("class=\"mf-logo\" href=\"/ui/needs\""), "the logo links home");
             assert!(page.contains("<svg"), "an inline SVG wordmark");
         }
+    }
+
+    #[test]
+    fn the_queue_page_says_what_each_waiting_job_reserves_beside_its_size() {
+        // mf-xpgf: "8g/4 cpus, reserves 3.1g/0.25"; a job with none says it reserves its limit.
+        let page = super::queue_page();
+        assert!(page.contains("(j.needs || j.size) + (j.reserve && j.reserve.text ? ', ' + j.reserve.text : '')"), "the reservation follows the size on each waiting job's line");
     }
 
     #[test]

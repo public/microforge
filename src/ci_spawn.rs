@@ -2267,24 +2267,36 @@ struct Seat {
     id: Option<u64>,
     /// Its turn has come and it hasn't answered yet.
     turn_open: bool,
+    /// What its node reserves for its box, as the queue shows it (mf-xpgf).
+    reserve: Value,
     /// How many of its boxes neither fetched nor ended within the wait cap (mf-kqun).
     cap_hits: u32,
 }
 
 impl Seat {
     fn new(gateway: &str, child: &Child) -> Seat {
-        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false, cap_hits: 0 }
+        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false, reserve: reservation(child), cap_hits: 0 }
     }
 
     /// Joins the line, if it isn't on it: its place's id.
     fn join(&mut self) -> u64 {
-        *self.id.get_or_insert_with(|| self.line.join(self.class, self.age, self.size.clone(), self.since, None, self.label.clone()))
+        let fresh = self.id.is_none();
+        let id = *self.id.get_or_insert_with(|| self.line.join(self.class, self.age, self.size.clone(), self.since, None, self.label.clone()));
+        if fresh {
+            self.line.set_reserve(id, self.reserve.clone());
+        }
+        id
     }
 
     /// Joins the line, if it isn't on it, as a job wicket just refused room for `why` (mf-bbfh):
     /// waking nobody, so it isn't asked again at once.
     fn join_refused(&mut self, why: &str) -> u64 {
-        *self.id.get_or_insert_with(|| self.line.join_refused(self.class, self.age, self.size.clone(), self.since, self.label.clone(), why))
+        let fresh = self.id.is_none();
+        let id = *self.id.get_or_insert_with(|| self.line.join_refused(self.class, self.age, self.size.clone(), self.since, self.label.clone(), why));
+        if fresh {
+            self.line.set_reserve(id, self.reserve.clone());
+        }
+        id
     }
 
     /// Waits up to `poll` for its turn, joining the line first if it isn't on it.
@@ -2307,6 +2319,14 @@ impl Seat {
     }
 
     /// Wicket refused its box: it keeps its place.
+    /// Its box's reservation is now `child`'s (a refused reserve was dropped): the queue says so.
+    fn reserved(&mut self, child: &Child) {
+        self.reserve = reservation(child);
+        if let Some(id) = self.id {
+            self.line.set_reserve(id, self.reserve.clone());
+        }
+    }
+
     fn refused(&mut self, why: &str) {
         if let (true, Some(id)) = (self.turn_open, self.id) {
             self.line.answer(id, crate::ci_line::Answer::Refused(refusal_kind(why), why.to_string()));
@@ -2438,7 +2458,9 @@ fn take_turn(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
         seat.refused(DRAINING);
         return Ok(None);
     }
-    let t = match ask_for_box(r, feed, child, secret, log, timeout, seat, record, since)? {
+    let asked = ask_for_box(r, feed, child, secret, log, timeout, seat, record, since);
+    seat.reserved(child);
+    let t = match asked? {
         Asked::Running(mut w) => watch_here(r, feed, &mut w),
         Asked::NoRoom(why) => Try::NoRoom(why),
     };
@@ -2456,6 +2478,25 @@ fn take_turn(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
             Ok(None)
         }
     }
+}
+
+/// MiB as people say them: 4608 is "4.5g", 512 is "512m".
+fn mb_words(mb: u64) -> String {
+    if mb < 1024 {
+        return format!("{mb}m");
+    }
+    let g = format!("{:.1}", mb as f64 / 1024.0);
+    format!("{}g", g.strip_suffix(".0").unwrap_or(&g))
+}
+
+/// What its node reserves for a box beside its limits (mf-xpgf), for the queue: `memory_mb` and
+/// `cpus` are null where it reserves the limit (wicket's default), and `text` says it.
+fn reservation(child: &Child) -> Value {
+    let text = match (child.memory_reserve, child.cpus_reserve) {
+        (None, None) => "reserves its limit".to_string(),
+        (m, c) => format!("reserves {}/{}", m.map_or_else(|| child.memory.to_string(), mb_words), c.map_or_else(|| child.cpus.to_string(), |c| c.to_string())),
+    };
+    json!({ "memory_mb": child.memory_reserve, "cpus": child.cpus_reserve, "text": text })
 }
 
 /// How many boxes of one job may hit the wait cap before the job fails (mf-kqun).
@@ -2809,6 +2850,7 @@ impl Waiting {
         self.p.locals.enter();
         let mut child = self.p.spec.child();
         let asked = ask_for_box(&self.p.r, self.p.feed, &mut child, &self.att.secret, &self.att.log, self.p.timeout, &mut self.seat, self.att.record.as_ref(), self.since);
+        self.seat.reserved(&child);
         // A refused memory reserve or warm directory stays dropped for its next turns (mf-a0a, mf-9yp).
         let (reserve, cpus, cold) = (child.memory_reserve, child.cpus_reserve, child.warm.is_empty());
         self.p.spec.memory_reserve = reserve;

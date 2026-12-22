@@ -65,6 +65,9 @@ pub struct Item {
     pub since: Instant,
     /// What its box needs, for display.
     pub size: String,
+    /// What its node reserves for its box beside that size (mf-xpgf), for display: `memory_mb` and
+    /// `cpus` are null where it reserves its limit; `text` says it in words. None: not known.
+    pub reserve: Option<serde_json::Value>,
     /// Its first refusal at the front, while it is main's or a queue job: the block runs from here.
     pub blocked_since: Option<Instant>,
     /// The last refusal's own text.
@@ -265,7 +268,7 @@ impl Line {
         let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.next += 1;
         let id = st.next;
-        st.order.items.push(Item { id, class, age, since, size, blocked_since, last: refused.map(str::to_string), no_room: refused.is_some(), prepared: false, label });
+        st.order.items.push(Item { id, class, age, since, size, reserve: None, blocked_since, last: refused.map(str::to_string), no_room: refused.is_some(), prepared: false, label });
         st.slots.insert(id, Slot::default());
         if refused.is_none() {
             st.kicks += 1;
@@ -371,7 +374,7 @@ impl Line {
         let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.next += 1;
         let id = st.next;
-        st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), blocked_since: None, last: None, no_room: false, prepared: false, label });
+        st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), reserve: None, blocked_since: None, last: None, no_room: false, prepared: false, label });
         self.cv.notify_all();
         drop(st);
         crate::ci::refresh_queued();
@@ -451,6 +454,14 @@ impl Line {
         self.cv.notify_all();
     }
 
+    /// Says what its node reserves for the box of item `id` (mf-xpgf): shown beside its size.
+    pub fn set_reserve(&self, id: u64, reserve: serde_json::Value) {
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = st.order.items.iter_mut().find(|i| i.id == id) {
+            i.reserve = Some(reserve);
+        }
+    }
+
     /// The jobs in order, for display: what each needs and why it was refused in words (mf-8h24),
     /// `local` naming wicket's node "local"; `refused_raw` is wicket's own text, for the API only.
     pub fn snapshot(&self, local: Option<&str>) -> Vec<serde_json::Value> {
@@ -460,7 +471,7 @@ impl Line {
             .sorted(now)
             .into_iter()
             .map(|i| (["main", "queue", "branch"][i.rank_class(now).min(2) as usize], i))
-            .map(|(class, i)| serde_json::json!({ "class": class, "waited_s": now.saturating_duration_since(i.since).as_secs(), "size": i.size, "needs": words::needs(&i.size), "refused": i.last.as_deref().map(|r| words::refusal(r, local)), "refused_raw": i.last, "repo": i.label.as_ref().map(|l| l.0.clone()), "run": i.label.as_ref().map(|l| l.1), "job": i.label.as_ref().map(|l| l.2.clone()) }))
+            .map(|(class, i)| serde_json::json!({ "class": class, "waited_s": now.saturating_duration_since(i.since).as_secs(), "size": i.size, "reserve": i.reserve, "needs": words::needs(&i.size), "refused": i.last.as_deref().map(|r| words::refusal(r, local)), "refused_raw": i.last, "repo": i.label.as_ref().map(|l| l.0.clone()), "run": i.label.as_ref().map(|l| l.1), "job": i.label.as_ref().map(|l| l.2.clone()) }))
             .collect()
     }
 

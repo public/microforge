@@ -3,7 +3,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 fn item(id: u64, class: u8, age: u64, since: Instant) -> Item {
-    Item { id, class, age, since, size: String::new(), blocked_since: None, last: None, no_room: false, prepared: false, label: None }
+    Item { id, class, age, since, size: String::new(), reserve: None, blocked_since: None, last: None, no_room: false, prepared: false, label: None }
 }
 
 fn no_room() -> Answer {
