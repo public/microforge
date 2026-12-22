@@ -1161,6 +1161,27 @@
         assert!(!stopped(&current) && !stopped(&main));
     }
 
+    #[test]
+    fn a_queue_that_cannot_be_read_stops_no_queue_run() {
+        // mf-4czk: a failed load was taken for an empty queue, so every live queue run past the
+        // grace was stopped as superseded. Unreadable, the sweep leaves queue runs alone; a branch's
+        // own superseded run is still stopped.
+        let f = fx();
+        f.commit("agent/a", Some("main"), "a");
+        f.queue("agent/a");
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/a").sha.unwrap();
+        let (stop, why) = (std::sync::Arc::default(), std::sync::Arc::default());
+        let _g = crate::ci_drain::LiveRun::add(&f.forge.root.dir, "r", &cand, "refs/heads/agent/a", true, &stop, &why, std::sync::Arc::new(|| {}));
+        let (stop2, why2) = (std::sync::Arc::default(), std::sync::Arc::default());
+        let _g2 = crate::ci_drain::LiveRun::add(&f.forge.root.dir, "r", "0123456789abcdef0123456789abcdef01234567", "refs/heads/agent/a", true, &stop2, &why2, std::sync::Arc::new(|| {}));
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute_batch("ALTER TABLE merge_queue RENAME COLUMN why TO why_gone").unwrap();
+        assert!(crate::merge_queue::load(&f.forge).is_err(), "the fixture makes the queue unreadable");
+        assert_eq!(crate::ci_drain::cancel_unneeded(&f.forge), 0, "nothing is stopped");
+        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst) && !stop2.load(std::sync::atomic::Ordering::SeqCst), "no queue run is stopped, current or not");
+    }
+
     /// A candidate's CI note, with the jobs the queue page reads.
     fn candidate_note(f: &crate::testfx::Fx, sha: &str, status: &str, run: u64, jobs: serde_json::Value) {
         let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({

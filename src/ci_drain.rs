@@ -81,10 +81,14 @@ const CANDIDATE_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else {
 /// (mf-myo.4); then a publishing or deploying job already running finishes. How many it stopped.
 pub fn cancel_unneeded(forge: &Forge) -> usize {
     let mut n = 0;
+    // A queue that can't be read is not an empty one (mf-4czk): with no candidates known, every
+    // live queue run would be stopped as superseded. Queue runs are left alone then.
+    let mut queue_known = true;
     let mut candidates: Vec<(String, String)> = match crate::merge_queue::load(forge) {
         Ok(v) => v.into_iter().filter(|e| e.open() && e.state == "rebased").filter_map(|e| e.sha.map(|s| (e.repo, s))).collect(),
         Err(e) => {
-            eprintln!("mf ci: cancelling unneeded runs: reading the merge queue: {e}");
+            eprintln!("mf ci: cancelling unneeded runs: reading the merge queue: {e}; leaving every queue run alone");
+            queue_known = false;
             vec![]
         }
     };
@@ -124,7 +128,7 @@ pub fn cancel_unneeded(forge: &Forge) -> usize {
         } else if git_ref == MAIN {
             continue;
         } else if queue {
-            if since.elapsed() < CANDIDATE_GRACE || candidates.iter().any(|(r, s)| *r == repo_name && *s == sha) {
+            if !queue_known || since.elapsed() < CANDIDATE_GRACE || candidates.iter().any(|(r, s)| *r == repo_name && *s == sha) {
                 continue;
             }
             format!("superseded: {} is no longer a merge queue candidate", &sha[..12.min(sha.len())])
