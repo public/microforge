@@ -363,13 +363,26 @@ pub struct GitConfig {
 pub struct GitReads {
     pub repos_dir: std::path::PathBuf,
     pub allowed: Vec<String>,
+    /// The job's own repo (its bare repo's directory), the promisor remote of its partial checkout
+    /// (mf-ggmp): its box fetches the blobs it left out, by id, at `<feed>/origin`. Only the job's
+    /// box has one, never its fetch box.
+    pub origin: Option<std::path::PathBuf>,
+}
+
+impl GitReads {
+    /// A job box's reads: `reads` (none, if its repo may fetch no other) and its own repo as the
+    /// origin of its partial checkout (mf-ggmp).
+    pub fn with_origin(reads: Option<GitReads>, repos_dir: &std::path::Path, repo: &std::path::Path) -> GitReads {
+        let reads = reads.unwrap_or(GitReads { repos_dir: repos_dir.to_path_buf(), allowed: vec![], origin: None });
+        GitReads { origin: Some(repo.to_path_buf()), ..reads }
+    }
 }
 
 impl GitConfig {
     /// For a job of `repo`: what it may fetch, or None when nothing.
     pub fn for_repo(&self, repo: &str, repos_dir: &std::path::Path) -> Option<GitReads> {
         let allowed = self.reads.get(repo).filter(|v| !v.is_empty())?;
-        Some(GitReads { repos_dir: repos_dir.to_path_buf(), allowed: allowed.clone() })
+        Some(GitReads { repos_dir: repos_dir.to_path_buf(), allowed: allowed.clone(), origin: None })
     }
 
     /// The lines a box's run.sh starts with so its git (npm's and cargo's git dependencies too)
@@ -612,6 +625,53 @@ struct Slot {
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// What its box may fetch of this forge's git (mf-zpy).
     git: Option<Arc<GitReads>>,
+    /// Its origin fetches under way (mf-ggmp), the slot's alone: one that outlives the slot finds
+    /// it gone and is stopped.
+    origin_fetches: Arc<OriginFetches>,
+}
+
+/// A job box's fetches from its checkout's origin under way (mf-ggmp).
+#[derive(Debug, Default)]
+pub(crate) struct OriginFetches {
+    running: std::sync::atomic::AtomicUsize,
+}
+
+/// How many origin fetches one job's box may have at once (mf-ggmp): git's lazy fetch asks for one
+/// object batch at a time, so two leave room for a second git process. Past it the feed answers 503.
+pub(crate) const ORIGIN_FETCHES_MAX: usize = 2;
+
+/// How long one origin fetch may run (mf-ggmp) before its git is killed: each packs what one lazy
+/// fetch asks for, seconds at most; a want of the whole repo with no filter isn't one.
+const ORIGIN_FETCH_TIME: Duration = Duration::from_secs(300);
+
+/// One origin fetch's place (mf-ggmp): given back when its git ends.
+struct OriginFetch {
+    slot: std::sync::Weak<OriginFetches>,
+}
+
+impl OriginFetch {
+    /// A place among the slot's ORIGIN_FETCHES_MAX, or None when they are all taken.
+    fn take(f: &Arc<OriginFetches>) -> Option<OriginFetch> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if f.running.fetch_add(1, SeqCst) >= ORIGIN_FETCHES_MAX {
+            f.running.fetch_sub(1, SeqCst);
+            return None;
+        }
+        Some(OriginFetch { slot: Arc::downgrade(f) })
+    }
+
+    /// Whether its slot is still in the feed (its job's box hasn't ended).
+    fn live(&self) -> bool {
+        self.slot.strong_count() > 0
+    }
+}
+
+impl Drop for OriginFetch {
+    fn drop(&mut self) {
+        if let Some(f) = self.slot.upgrade() {
+            f.running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 /// What a spawned box is a job of (mf-vgm): the record a restarted mf finds it by. Set by the
@@ -790,6 +850,7 @@ impl Feed {
                 received: Default::default(),
                 stop: Some(stop),
                 git: None,
+                origin_fetches: Default::default(),
             },
         );
         // A real box has survive_parent's hour. A test's is shorter, but long enough that a loaded
@@ -879,12 +940,11 @@ fn mark_fetched(slots: &Mutex<HashMap<String, Slot>>, secret: &str) {
 /// Git's fetch of one of this forge's repos for a box (mf-zpy): only the repos its job may read,
 /// and only a fetch (`info/refs` for git-upload-pack, and git-upload-pack), through `git
 /// http-backend` with receive-pack off. Anything else is refused.
-fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut req: crate::http::Request) {
-    use std::io::{BufRead, Read as _};
+fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, req: crate::http::Request) {
     let refuse = |req: crate::http::Request, code: u16, why: &str| {
         respond_best_effort(req, crate::http::Response::from_string(format!("{why}\n")).with_status_code(code));
     };
-    let Some(git) = git else {
+    let Some(git) = git.filter(|g| !g.allowed.is_empty()) else {
         return refuse(req, 403, "this job may fetch none of this forge's repos ([ci.spawn.git_reads])");
     };
     let Some(name) = repo.strip_suffix(".git") else {
@@ -893,14 +953,84 @@ fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut re
     if !git.allowed.iter().any(|a| a == name) {
         return refuse(req, 403, &format!("this job may not fetch {name} ([ci.spawn.git_reads])"));
     }
-    let post = *req.method() == crate::http::Method::Post;
-    let fetch = (!post && rest == "info/refs" && query.split('&').any(|q| q == "service=git-upload-pack")) || (post && rest == "git-upload-pack");
-    if !fetch {
+    if !is_fetch(&req, rest, query) {
         return refuse(req, 403, "read-only: git fetch only");
     }
     if !git.repos_dir.join(repo).is_dir() {
         return refuse(req, 404, "no such repo");
     }
+    http_backend(&git.repos_dir, repo, rest, query, &[("http.receivepack", "false")], None, req);
+}
+
+/// Whether a request to git's smart HTTP is a fetch: `info/refs` for git-upload-pack, or git-upload-pack.
+fn is_fetch(req: &crate::http::Request, rest: &str, query: &str) -> bool {
+    let post = *req.method() == crate::http::Method::Post;
+    (!post && rest == "info/refs" && query.split('&').any(|q| q == "service=git-upload-pack")) || (post && rest == "git-upload-pack")
+}
+
+/// The job's own repo, the promisor remote of its partial checkout (mf-ggmp): only a fetch, and
+/// with no ref advertised (`hideRefs`), so the box asks for objects by id (allowAnySHA1InWant) and
+/// gets the blobs its checkout left out, as `git show <old>:<file>` or `git diff main` need them.
+/// allowAnySHA1InWant serves any object of the repo by id, including ones no branch reaches (only
+/// refs/mf/* or refs/notes/* do, or nothing until a gc): more than the whole clone held. That is
+/// no more than mf's own git HTTP gives every reader of the repo: protocol v2's upload-pack (git's
+/// default, which http-backend speaks when asked) serves any object by id whatever
+/// allow*SHA1InWant says, and a job's code comes from someone who may read the repo. The setting
+/// is for a v0 client. It lives as the slot does: a secret no longer in the feed is answered 404,
+/// and a fetch still running when its slot goes is killed.
+fn serve_origin(git: Option<&GitReads>, place: Option<OriginFetch>, rest: &str, query: &str, req: crate::http::Request) {
+    let refuse = |req: crate::http::Request, code: u16, why: &str| {
+        respond_best_effort(req, crate::http::Response::from_string(format!("{why}\n")).with_status_code(code));
+    };
+    let Some(repo) = git.and_then(|g| g.origin.as_deref()) else {
+        return refuse(req, 403, "this box's checkout has no origin to fetch from");
+    };
+    if !is_fetch(&req, rest, query) {
+        return refuse(req, 403, "read-only: git fetch only");
+    }
+    let (Some(dir), Some(name)) = (repo.parent(), repo.file_name().and_then(|n| n.to_str())) else {
+        return refuse(req, 404, "no such repo");
+    };
+    if !repo.is_dir() {
+        return refuse(req, 404, "no such repo");
+    }
+    // A bounded few at once, each for a bounded time and only while its box has its slot: each
+    // is a git in mf's own box.
+    let Some(place) = place else {
+        return refuse(req, 503, &format!("this box already has {ORIGIN_FETCHES_MAX} origin fetches under way"));
+    };
+    let config = [
+        ("http.receivepack", "false"),
+        ("uploadpack.allowFilter", "true"),
+        ("uploadpack.allowAnySHA1InWant", "true"),
+        ("uploadpack.hideRefs", "refs"),
+        ("uploadpack.hideRefs", "HEAD"),
+    ];
+    http_backend(dir, name, rest, query, &config, Some(place), req);
+}
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Kills `child`'s process group (it leads one: process_group(0)) and reaps it.
+fn kill_group(child: &mut std::process::Child) {
+    // SAFETY: kill(2) with a negative pid signals that process group; no memory is shared.
+    if unsafe { kill(-(child.id() as i32), 9) } != 0 {
+        eprintln!("mf ci: killing an origin fetch's processes: {}", std::io::Error::last_os_error());
+    }
+    if let Err(e) = child.wait() {
+        eprintln!("mf ci: waiting for a killed origin fetch: {e}");
+    }
+}
+
+/// A fetch from `<dir>/<repo>` through `git http-backend`, with `config` as git's for it. With
+/// `place` (an origin fetch), its git is killed past ORIGIN_FETCH_TIME or once its slot is gone.
+fn http_backend(dir: &std::path::Path, repo: &str, rest: &str, query: &str, config: &[(&str, &str)], place: Option<OriginFetch>, mut req: crate::http::Request) {
+    use std::io::{BufRead, Read as _};
+    let refuse = |req: crate::http::Request, code: u16, why: &str| {
+        respond_best_effort(req, crate::http::Response::from_string(format!("{why}\n")).with_status_code(code));
+    };
     // A fetch's request is its wants and haves: small. Read whole, under a cap.
     const MAX: u64 = 64 << 20;
     let mut body = Vec::new();
@@ -921,15 +1051,16 @@ fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut re
                 }
             },
         )
-        .env("GIT_PROJECT_ROOT", &git.repos_dir)
+        .env("GIT_PROJECT_ROOT", dir)
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("PATH_INFO", format!("/{repo}/{rest}"))
         .env("QUERY_STRING", query)
         .env("REQUEST_METHOD", req.method().as_str())
         .env("CONTENT_LENGTH", body.len().to_string())
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "http.receivepack")
-        .env("GIT_CONFIG_VALUE_0", "false");
+        .env("GIT_CONFIG_COUNT", config.len().to_string());
+    for (i, (k, v)) in config.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), k).env(format!("GIT_CONFIG_VALUE_{i}"), v);
+    }
     if let Some(v) = hdr("Content-Type") {
         cmd.env("CONTENT_TYPE", v);
     }
@@ -938,6 +1069,11 @@ fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut re
     }
     if let Some(v) = hdr("Git-Protocol") {
         cmd.env("GIT_PROTOCOL", v);
+    }
+    if place.is_some() {
+        // Its own process group: git http-backend starts upload-pack, which starts pack-objects,
+        // and killing only the first would leave them packing (mf-ggmp review).
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     }
     let mut child = match cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() {
         Ok(c) => c,
@@ -979,9 +1115,30 @@ fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, mut re
         }
     }
     std::thread::spawn(move || {
-        if let Err(e) = child.wait() {
-            eprintln!("mf ci: waiting for git http-backend: {e}");
+        let Some(place) = place else {
+            if let Err(e) = child.wait() {
+                eprintln!("mf ci: waiting for git http-backend: {e}");
+            }
+            return;
+        };
+        let began = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if began.elapsed() > ORIGIN_FETCH_TIME || !place.live() => {
+                    let why = if place.live() { "ran past its time" } else { "outlived its job's box" };
+                    eprintln!("mf ci: an origin fetch {why}: its git http-backend is killed");
+                    kill_group(&mut child);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => {
+                    eprintln!("mf ci: waiting for git http-backend: {e}");
+                    break;
+                }
+            }
         }
+        drop(place);
     });
     respond_best_effort(req, crate::http::Response::new(code, headers, Box::new(out), None));
 }
@@ -999,6 +1156,17 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
                 respond_best_effort(req, not_found());
             }
             Some(git) => serve_git(git.as_deref(), repo, &rest.join("/"), query, req),
+        }
+        return;
+    }
+    // The job's own repo, for its partial checkout's missing blobs (mf-ggmp): /job/<secret>/origin/...
+    if let ["job", secret, "origin", rest @ ..] = parts.as_slice() {
+        // Its place is taken under the lock, and nothing here holds the slot's OriginFetches: the
+        // slot's going is what stops a fetch still running.
+        let found = find(&slots.lock().unwrap(), secret).map(|s| (s.git.clone(), OriginFetch::take(&s.origin_fetches)));
+        match found {
+            None => respond_best_effort(req, not_found()),
+            Some((git, place)) => serve_origin(git.as_deref(), place, &rest.join("/"), query, req),
         }
         return;
     }
@@ -1515,7 +1683,7 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default() });
     let record = job.map(|job| BoxRecord {
         job,
         job_box: child.job_box,
@@ -3097,7 +3265,7 @@ fn parse_children(said: &str) -> HashMap<String, bool> {
 /// watches a box this process started (mf-8o9.3.3): no thread waits for it. `done` gets its end
 /// once its record is forgotten.
 pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::store::SpawnBox, root: &Path, done: BoxDone) {
-    let log = match adopt_slot(feed, b) {
+    let log = match adopt_slot(feed, b, root) {
         Ok(log) => log,
         Err(e) => return done(forget_adopted(feed, b, root, Err(e)), None),
     };
@@ -3128,11 +3296,12 @@ fn adopted_deadline(started: i64, limit: Duration, now_unix: i64, now: Instant) 
 }
 
 /// An adopted box's slot in the feed, with the secret it knows, and its log said so.
-fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox) -> Result<Arc<Mutex<File>>> {
+fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path) -> Result<Arc<Mutex<File>>> {
     let log_path = std::path::PathBuf::from(&b.log);
     let f = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| anyhow::anyhow!("opening {}: {e}", log_path.display()))?;
     let log = Arc::new(Mutex::new(f));
     let payload = b.tarball.clone().map(std::path::PathBuf::from).unwrap_or_default();
+    let origin = if b.job_box { crate::config::Root::new(root).repo_path(&b.repo).ok() } else { None };
     // Its log may have been partly streamed before the restart: it is asked what mf has, and
     // starts from zero here so a broken stream sends the whole job log again rather than losing
     // its tail. A little duplication is better than a log with a hole in it.
@@ -3147,8 +3316,10 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox) -> Result<Arc<Mutex<File>
         received: Default::default(),
         stop: None,
         // An adopted box's git reads (mf-zpy) aren't recorded: a job past its install rarely
-        // fetches again, and if it does it is refused, not given more.
-        git: None,
+        // fetches again, and if it does it is refused, not given more. A job's box keeps its own
+        // repo as its checkout's origin (mf-ggmp), as it had before the restart.
+        git: origin.map(|o| Arc::new(GitReads { repos_dir: Default::default(), allowed: vec![], origin: Some(o) })),
+        origin_fetches: Default::default(),
     });
     {
         let mut f = log.lock().unwrap();

@@ -714,6 +714,181 @@
         assert!(log.contains("partial"), "{log}");
     }
 
+    /// A data root with one bare repo, `r`, of one commit: its root.
+    fn root_with_repo_r() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let git = |args: &[&str], cwd: &std::path::Path| assert!(Command::new("git").args(args).current_dir(cwd).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q", "-b", "main"], &src);
+        std::fs::write(src.join("README"), "r").unwrap();
+        git(&["add", "."], &src);
+        git(&["commit", "-qm", "a"], &src);
+        git(&["clone", "-q", "--bare", src.to_str().unwrap(), root.path().join("repos/r.git").to_str().unwrap()], root.path());
+        root
+    }
+
+    /// The status the feed answers an origin fetch's first request (`info/refs`) of `secret` with.
+    fn origin_refs(feed: &Feed, secret: &str) -> u16 {
+        match ureq::get(&format!("http://127.0.0.1:{}/job/{secret}/origin/info/refs?service=git-upload-pack", feed.port)).call() {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(c, _)) => c,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn a_boxs_origin_fetches_are_a_few_at_once_and_end_with_its_slot() {
+        // mf-ggmp review: each origin fetch is a git in mf's box. Past ORIGIN_FETCHES_MAX at once
+        // the feed answers 503; a place is given back when its git ends, and one whose slot is
+        // gone is no longer live (its git is killed).
+        let feed = Feed::start(0).unwrap();
+        let root = root_with_repo_r();
+        let fetches: Arc<OriginFetches> = Default::default();
+        let logdir = tempfile::tempdir().unwrap();
+        feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            payload: Arc::new(logdir.path().join("p.tar")),
+            log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            exit: None,
+            fetched: true,
+            result: None,
+            out: None,
+            node: None,
+            received: Default::default(),
+            git: Some(Arc::new(GitReads { repos_dir: root.path().join("repos"), allowed: vec![], origin: Some(root.path().join("repos/r.git")) })),
+            stop: None,
+            origin_fetches: fetches.clone(),
+        });
+        let held: Vec<OriginFetch> = (0..ORIGIN_FETCHES_MAX).map(|_| OriginFetch::take(&fetches).unwrap()).collect();
+        assert_eq!(origin_refs(&feed, "s3cret"), 503, "every place is taken");
+        drop(held);
+        assert_eq!(origin_refs(&feed, "s3cret"), 200, "places given back");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fetches.running.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < deadline, "the fetch's place comes back when its git ends");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let place = OriginFetch::take(&fetches).unwrap();
+        assert!(place.live());
+        feed.slots.lock().unwrap().remove("s3cret");
+        drop(fetches);
+        assert!(!place.live(), "its slot is gone: its git would be killed");
+        assert_eq!(origin_refs(&feed, "s3cret"), 404);
+    }
+
+    /// The pids of processes working in `repo` (cwd or command line): an origin fetch's git
+    /// http-backend, upload-pack and pack-objects.
+    fn working_in(repo: &std::path::Path) -> Vec<String> {
+        let repo_s = repo.to_string_lossy().to_string();
+        std::fs::read_dir("/proc").unwrap().flatten().filter_map(|e| {
+            let pid = e.file_name().to_string_lossy().to_string();
+            pid.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+            let cwd = std::fs::read_link(e.path().join("cwd")).ok();
+            let cmd = std::fs::read(e.path().join("cmdline")).map(|c| String::from_utf8_lossy(&c).replace('\0', " ")).unwrap_or_default();
+            (cwd.is_some_and(|c| c.starts_with(repo)) || cmd.contains(&repo_s)).then(|| format!("{pid}: {cmd}"))
+        }).collect()
+    }
+
+    #[test]
+    fn an_origin_fetch_still_streaming_when_its_slot_goes_is_killed_with_its_children() {
+        // mf-ggmp review: a fetch of the whole repo (no filter) whose box reads none of it blocks
+        // pack-objects on a full pipe. Once its slot goes, git http-backend, upload-pack and
+        // pack-objects all end, and the box's connection is closed.
+        use std::io::{Read as _, Write as _};
+        let feed = Feed::start(0).unwrap();
+        let root = root_with_repo_r();
+        let repo = root.path().join("repos/r.git");
+        // A commit too big for the pipes: 16 MiB that doesn't compress.
+        let src = root.path().join("src");
+        let mut big = vec![0u8; 16 << 20];
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        for b in big.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        std::fs::write(src.join("big"), &big).unwrap();
+        let git = |args: &[&str], cwd: &std::path::Path| {
+            let o = Command::new("git").args(args).current_dir(cwd).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+            assert!(o.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        git(&["add", "big"], &src);
+        git(&["commit", "-qm", "big"], &src);
+        git(&["push", "-q", repo.to_str().unwrap(), "main"], &src);
+        let head = git(&["rev-parse", "HEAD"], &src);
+        let logdir = tempfile::tempdir().unwrap();
+        feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            payload: Arc::new(logdir.path().join("p.tar")),
+            log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            exit: None,
+            fetched: true,
+            result: None,
+            out: None,
+            node: None,
+            received: Default::default(),
+            git: Some(Arc::new(GitReads { repos_dir: root.path().join("repos"), allowed: vec![], origin: Some(repo.clone()) })),
+            stop: None,
+            origin_fetches: Default::default(),
+        });
+        // A v0 stateless fetch of the head, with no filter: everything it reaches.
+        let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
+        let body = format!("{}0000{}", pkt(&format!("want {head}\n")), pkt("done\n"));
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", feed.port)).unwrap();
+        write!(c, "POST /job/s3cret/origin/git-upload-pack HTTP/1.1\r\nHost: feed\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while working_in(&repo).len() < 2 {
+            assert!(Instant::now() < deadline, "the fetch's gits start: {:?}", working_in(&repo));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // It reads nothing: pack-objects waits on a full pipe. Its box ends.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!working_in(&repo).is_empty(), "still packing while its slot is there");
+        feed.slots.lock().unwrap().remove("s3cret");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !working_in(&repo).is_empty() {
+            assert!(Instant::now() < deadline, "every git of the fetch is killed once its slot goes: {:?}", working_in(&repo));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // What the pipes held may still come, then the connection ends: never the whole pack.
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut got = Vec::new();
+        let _ = c.read_to_end(&mut got);
+        assert!(got.len() < 16 << 20, "the whole pack was sent: {} bytes", got.len());
+    }
+
+    #[test]
+    fn an_adopted_job_box_keeps_its_origin_and_an_adopted_fetch_box_has_none() {
+        // mf-ggmp review: after a restart an adopted job box's checkout still fetches its missing
+        // blobs; a fetch box never had an origin.
+        let feed = Feed::start(0).unwrap();
+        let root = root_with_repo_r();
+        let logs = tempfile::tempdir().unwrap();
+        let b = |secret: &str, job_box: bool| crate::store::SpawnBox {
+            secret: secret.into(),
+            worker: "old:gone".into(),
+            run_id: format!("run_{secret}"),
+            repo: "r".into(),
+            git_ref: "refs/heads/agent/x".into(),
+            sha: "0".repeat(40),
+            run: 1,
+            job: "ci/test".into(),
+            log: logs.path().join(secret).display().to_string(),
+            timeout_s: 60,
+            started: 1,
+            dir: logs.path().join(format!("{secret}-dir")).display().to_string(),
+            tarball: None,
+            result: None,
+            out: None,
+            job_box,
+        };
+        adopt_slot(&feed, &b("jobbox", true), root.path()).unwrap();
+        adopt_slot(&feed, &b("fetchbox", false), root.path()).unwrap();
+        assert_eq!(origin_refs(&feed, "jobbox"), 200);
+        assert_eq!(origin_refs(&feed, "fetchbox"), 403);
+    }
+
     /// mf-zpy: a box fetches the repos its job may read (ma's CI installing pen) through the feed,
     /// with git's own URL for this forge rewritten to it, and nothing else: no other repo, no push.
     #[test]
@@ -744,8 +919,9 @@
             out: None,
             node: None,
             received: Default::default(),
-            git: Some(Arc::new(GitReads { repos_dir: repos.clone(), allowed: vec!["pen".into()] })),
+            git: Some(Arc::new(GitReads { repos_dir: repos.clone(), allowed: vec!["pen".into()], origin: None })),
             stop: None,
+            origin_fetches: Default::default(),
         });
         // As a box's run.sh sets it up: the forge's own URL goes to the feed.
         let cfg = GitConfig { urls: vec!["https://home1.local:20000/git/".into()], reads: [("ma".to_string(), vec!["pen".to_string()])].into() };
@@ -816,6 +992,7 @@
             received: Default::default(),
             stop: None,
             git: None,
+            origin_fetches: Default::default(),
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
         assert_eq!(get("/job/s3cret/payload").unwrap().into_string().unwrap(), "payload");
@@ -845,6 +1022,7 @@
             received: Default::default(),
             stop: Some(Arc::clone(&stop)),
             git: None,
+            origin_fetches: Default::default(),
         });
         let alive = || ureq::get(&format!("http://127.0.0.1:{}/job/s3cret/alive", feed.port)).call();
         assert_eq!(alive().unwrap().status(), 200, "a run that still wants its box");

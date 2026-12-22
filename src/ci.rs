@@ -2799,6 +2799,14 @@ pub(crate) struct SpawnKept {
     pub(crate) out_tar: std::path::PathBuf,
 }
 
+/// A partial checkout's origin URL as mf leaves it (mf-ggmp): no URL git can fetch from, so a box
+/// whose run.sh didn't set it fails saying so rather than fetching from somewhere else.
+const ORIGIN_UNSET: &str = "mf-feed:origin-not-set";
+
+/// run.sh's first lines (mf-ggmp): the checkout's origin is the job feed's `origin`, where its
+/// missing blobs come from. Only a partial checkout has an origin to set.
+const ORIGIN_LINES: &str = "# The checkout's missing blobs come from its own repo, through the job feed (mf-ggmp).\nif git -C \"$MF_BOX/work\" config remote.origin.url >/dev/null 2>&1; then git -C \"$MF_BOX/work\" config remote.origin.url \"$MF_FEED/origin\"; fi\n";
+
 /// Whether `candidate` (a merge queue candidate's ref) names `sha` in the bare repo `repo` now
 /// (mf-9yp): a candidate the queue has since replaced or dropped no longer does.
 fn candidate_is(repo: &Path, candidate: &str, sha: &str) -> bool {
@@ -2859,17 +2867,37 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         std::thread::sleep(Duration::from_millis(50));
         Seen(ctx.repo)
     };
-    run_git(&["clone", "--quiet", "--no-local", "--no-checkout", &ctx.repo.to_string_lossy(), &work.to_string_lossy()], None)?;
+    // A spawned box's checkout is partial (mf-ggmp): every commit and tree, and only the blobs its
+    // commit checks out, so its payload is far smaller than the repo's pack. The rest are fetched
+    // when the job reads them (`git show <old>:<file>`, `git diff main`), from its own repo through
+    // the job feed (ci_spawn's serve_origin), for as long as its box has its slot. The other
+    // sandboxes have no feed to fetch from: their checkouts stay whole.
+    let partial = matches!(sandbox, Sandbox::Spawn(_));
+    let repo = ctx.repo.to_string_lossy();
+    let work_s = work.to_string_lossy();
+    let mut clone = vec!["clone", "--quiet", "--no-local", "--no-checkout"];
+    if partial {
+        clone.extend(["--filter=blob:none", "--upload-pack", "git -c uploadpack.allowFilter=true upload-pack"]);
+    }
+    clone.extend([&*repo, &*work_s]);
+    run_git(&clone, None)?;
     // A merge queue candidate (mf-grr.6) is on no branch, only under refs/mf/queue: fetch it by id.
     let have = Command::new("git").arg("-C").arg(&work).args(["cat-file", "-e", &format!("{}^{{commit}}", ctx.sha)]).status().is_ok_and(|s| s.success());
     if !have {
-        run_git(&["fetch", "--quiet", "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true upload-pack", "origin", ctx.sha], Some(&work))?;
+        run_git(&["fetch", "--quiet", "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true -c uploadpack.allowFilter=true upload-pack", "origin", ctx.sha], Some(&work))?;
     }
     run_git(&["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", ctx.sha], Some(&work))?;
     if job.lfs {
         materialize_lfs(ctx, job, &work)?;
     }
     run_git(&["remote", "remove", "origin"], Some(&work))?;
+    if partial {
+        // Its origin again, with no refs to fetch: only the promisor its missing blobs come from.
+        // The box's run.sh points the URL at its feed (ORIGIN_LINES); until then it names nothing.
+        for (k, v) in [("remote.origin.url", ORIGIN_UNSET), ("remote.origin.promisor", "true"), ("remote.origin.partialclonefilter", "blob:none"), ("extensions.partialClone", "origin")] {
+            run_git(&["config", k, v], Some(&work))?;
+        }
+    }
     // A local main, so jobs can compare against it (e.g. "what changed").
     if let Some(m) = ctx.main {
         run_git(&["branch", "--force", "main", m], Some(&work))?;
@@ -2917,6 +2945,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         if prior_file.is_some() {
             prelude = git_lines_first(&prelude, &format!("export MF_PRIOR_FAILURES=\"$MF_BOX/{}\"\n", crate::prior_failures::FILE));
         }
+        prelude = git_lines_first(&prelude, ORIGIN_LINES);
+        // The job's box (never its fetch box) also fetches its checkout's missing blobs (mf-ggmp).
+        let job_git = ci_spawn::GitReads::with_origin(git_reads.clone(), &ctx.forge.root.repos_dir(), ctx.repo);
         // Warm directories (mf-9yp): wicket mounts each key's last published build at its path, so
         // cargo rebuilds only what changed since. The job's own `warm:` (mf-9yp.1), else its
         // profile's warm cargo target directory.
@@ -2975,7 +3006,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         for w in &mut warm {
             w.publish &= ctx.may_publish || candidate.is_some();
         }
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: git_reads.as_ref(), memory_reserve, warm: &warm };
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: Some(&job_git), memory_reserve, warm: &warm };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
         if let Some(then) = park.take() {
@@ -4630,6 +4661,59 @@ right: 2</failure></testcase>
         });
         assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "pass", "refused {refused:?}");
         assert_eq!(spawns.lock().unwrap().len(), 1, "one job box, asked for once");
+    }
+
+    /// Runs one job of `script` in `sandbox` ("spawn" or "none") on a branch whose `old.txt`
+    /// changed from main's two commits back; its run's status and its job logs.
+    fn a_job_reading_history(sandbox: &str, script: &str) -> (String, String) {
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (gw, _spawns) = ci_spawn::passing_gateway(feed, t.path().join("boxes"), &fake_fetch_bin(t.path(), 0), None);
+        let spawn = format!("[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n", port = feed.port);
+        let (spawn, size) = if sandbox == "spawn" { (spawn.as_str(), "memory = \"2g\"\ncpus = 1\n") } else { ("", "") };
+        std::fs::write(&f.forge.root.config, format!("[ci]\nsandbox = \"{sandbox}\"\njobs = 1\ntimeout_s = 60\n{size}[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n{spawn}")).unwrap();
+        f.commit_file("main", None, "old.txt", "main's\n");
+        let branch = "agent/mf-ggmp-history";
+        f.commit_file(branch, Some("main"), "old.txt", "the branch's\n");
+        let workflow = format!("jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n{}", script.lines().map(|l| format!("          {l}\n")).collect::<String>());
+        let sha = f.commit_file(branch, None, ".mf/workflows/ci.yml", &workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        fn files(d: &Path) -> Vec<PathBuf> {
+            std::fs::read_dir(d).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { files(&e.path()) } else { vec![e.path()] }).collect()
+        }
+        let logs: String = files(&f.forge.root.dir.join("logs")).iter().map(|p| std::fs::read_to_string(p).unwrap_or_default()).collect();
+        (f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, logs)
+    }
+
+    #[test]
+    fn a_spawned_jobs_partial_checkout_reads_old_blobs_from_its_origin_through_the_feed() {
+        // mf-ggmp: the box's checkout holds every commit and tree but only its commit's blobs; the
+        // old ones come from its own repo through the job feed, which advertises no ref and takes
+        // no push.
+        let script = r#"set -eux
+test "$(git config remote.origin.promisor)" = true
+test "$(git config remote.origin.url)" = "$MF_FEED/origin"
+git rev-list --objects --missing=print HEAD~2 | grep -q '^?'
+test "$(git show HEAD~2:old.txt)" = "main's"
+git diff --stat main -- old.txt | grep -q old.txt
+git log -p -3 > /dev/null
+test -z "$(git ls-remote origin)"
+! git rev-list --objects --missing=print HEAD~2 | grep '^?.*'"$(git rev-parse HEAD~2:old.txt)"
+! git push origin HEAD:refs/heads/x
+"#;
+        let (status, logs) = a_job_reading_history("spawn", script);
+        assert_eq!(status, "pass", "{logs}");
+    }
+
+    #[test]
+    fn a_local_jobs_checkout_stays_whole() {
+        // mf-ggmp: a sandbox with no feed (here none; bwrap and wicket alike) has nothing to fetch
+        // missing blobs from, so its checkout keeps them all, and no origin.
+        let script = "set -eux\n! git config remote.origin.url\n! git rev-list --objects --missing=print --all | grep '^?'\ntest \"$(git show HEAD~2:old.txt)\" = \"main's\"\n";
+        let (status, logs) = a_job_reading_history("none", script);
+        assert_eq!(status, "pass", "{logs}");
     }
 
     #[test]

@@ -498,7 +498,12 @@ git config --global credential.https://home1.local:20000.helper \
   itself, as a child through its box's gateway (wicket's `spawn` tool; mf's manifest needs
   `program.max_children`). The child has no reach and holds no token: it links back to mf's job
   feed (`[spawn] feed_port`, 8471, never mf's own port), fetches its checkout and script by a
-  per-job secret, and streams its output and exit status back. A box that hasn't fetched its job
+  per-job secret, and streams its output and exit status back. Its checkout is partial (mf-ggmp):
+  every commit and tree, but only the blobs of the commit it checks out (microforge: a 45 MB `.git`
+  instead of 385 MB). The rest come when the job reads them (`git show <old>:<file>`, `git diff
+  main`), from the job's own repo through the feed (`$MF_FEED/origin`, its checkout's `origin`):
+  fetch only, no ref advertised, for as long as the job's box has its slot. Other sandboxes have no
+  feed and keep whole checkouts. A box that hasn't fetched its job
   within `[spawn] start_timeout_s` ends the job as an error; one its node had no room for is
   asked for again every 30 s until the job's time runs out. Profiles name an `image`, as for
   `"wicket"`. Each box records the node it ran on (spawn's answer, else its `run_finished`); a
