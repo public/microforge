@@ -1351,7 +1351,7 @@ fn is_run_word(s: &str) -> bool {
 /// ten hours on the same packing error, and the runs and shas made each drop look new).
 fn normalize_line(line: &str) -> String {
     let mut out = vec![];
-    let mut after_run = false;
+    let (mut after_run, mut after_sha) = (false, false);
     for raw in line.split_whitespace() {
         let mut tok = raw.to_string();
         if after_run {
@@ -1359,7 +1359,11 @@ fn normalize_line(line: &str) -> String {
         }
         tok = replace_run_digits(&tok);
         let core = trim_edges(&tok);
-        if is_time(core) {
+        // After the word sha (or commit) any hex is one, even with no digit or a trailing "d" that
+        // reads as a duration (mf-23nd: such a random sha split a streak).
+        if after_sha && core.len() >= 7 && core.chars().all(|c| c.is_ascii_hexdigit()) {
+            tok = "<sha>".into();
+        } else if is_time(core) {
             tok = "<time>".into();
         } else if is_hex(core) {
             tok = "<sha>".into();
@@ -1370,6 +1374,7 @@ fn normalize_line(line: &str) -> String {
             }
         }
         after_run = is_run_word(&tok);
+        after_sha = matches!(trim_edges(&tok).trim_end_matches(':').to_ascii_lowercase().as_str(), "sha" | "commit");
         out.push(tok);
     }
     out.join(" ")

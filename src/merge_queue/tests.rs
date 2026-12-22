@@ -327,6 +327,20 @@
     }
 
     #[test]
+    fn a_failure_line_ignores_any_sha_after_the_word_sha() {
+        // mf-23nd: a random sha prefix with no digit, or eleven digits and a "d" (read as a
+        // duration), was kept as it was and split the streak; a_fourth_drop_on_the_same_line flaked.
+        let line = |sha: &str| normalize_line(&format!("packing the job: tar: /tmp/mf-203/.mf-fetched.tar: file changed as we read it (run 203, sha {sha})"));
+        let usual = line("1a2b3c4d5e6f");
+        for sha in ["abcdefabcdef", "12345678901d", "123456789012", "deadbeefcafe", "0000000000000000000000000000000000000000"] {
+            assert_eq!(line(sha), usual, "sha {sha}");
+        }
+        // A word of hex letters elsewhere is still a word.
+        assert!(normalize_line("error: defaced bytes").contains("defaced"));
+        assert!(normalize_line("took 3d").contains("<time>"), "a duration elsewhere is still a time");
+    }
+
+    #[test]
     fn a_failed_batch_tells_its_authors_waits_for_one_to_own_it_and_then_retests_without_bisecting() {
         // mf-26o (Alex 2026-12-12): a batch failed on "missing field git", which named mf-zpy, and
         // the search spent about an hour finding it. Its authors hear first, and one owns it.
