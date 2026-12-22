@@ -326,16 +326,38 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
     let refs = crate::refs::BareRefs::new(&r);
     let ci = crate::ci_results::CiNotes::new(forge, &r);
     let q = load(forge)?;
-    let c = db(forge)?;
-    let tx = c.unchecked_transaction()?;
-    let mut added = vec![];
-    let mut pending = vec![];
+    // A branch whose merge changes human-only paths enters the queue only with its passkey
+    // approval (mf-sxdi.1). Asked before the transaction opens: the approval lives in mf.db too.
+    // Each branch's head is read once, here: the hold is decided on it and the entry is made of
+    // it, so a push in between can't queue a head the passkey check never saw.
+    let mut shas: std::collections::HashMap<String, String> = Default::default();
     for b in branches {
         let full = if b.starts_with("refs/") { b.clone() } else { format!("refs/heads/{b}") };
         if full == MAIN {
             bail!("main can't be queued");
         }
         let sha = refs.resolve(&full)?.with_context(|| format!("no branch {b}"))?;
+        shas.entry(full).or_insert(sha);
+    }
+    let holds = passkey_holds(forge, &r, &ci, &q, repo, branches, &shas, force, by, on_behalf_of)?;
+    if !when_green && !holds.is_empty() {
+        // Plain add is all or nothing, as for a branch whose CI hasn't passed: the request is
+        // kept, so the branch queues by itself once approved, and the call says why it didn't.
+        let mut why = vec![];
+        for (full, hold) in &holds {
+            record_when_green(forge, &WhenGreen { repo: repo.into(), git_ref: full.clone(), sha: shas[full].clone(), by: by.into(), on_behalf_of: on_behalf_of.map(str::to_string), at: crate::base::now() })?;
+            why.push(format!("{} isn't queued: it changes human-only paths ({}) and waits for {}'s passkey approval{}; once given, it queues by itself", full.trim_start_matches("refs/heads/"), hold.paths.join(", "), hold.user, if hold.url.is_empty() { String::new() } else { format!(" at {}", hold.url) }));
+        }
+        why.sort();
+        bail!("{}", why.join("; "));
+    }
+    let c = db(forge)?;
+    let tx = c.unchecked_transaction()?;
+    let mut added = vec![];
+    let mut pending = vec![];
+    for b in branches {
+        let full = if b.starts_with("refs/") { b.clone() } else { format!("refs/heads/{b}") };
+        let sha = shas[&full].clone();
         if q.iter().any(|e| e.open() && e.repo == repo && e.git_ref == full) {
             // It is in the queue: a request to queue it when green has nothing left to do.
             tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, full])?;
@@ -344,23 +366,34 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         if added.iter().any(|e: &Entry| e.git_ref == full) {
             continue;
         }
+        let request = || WhenGreen {
+            repo: repo.into(),
+            git_ref: full.clone(),
+            sha: sha.clone(),
+            by: by.into(),
+            on_behalf_of: on_behalf_of.map(str::to_string),
+            at: crate::base::now(),
+        };
+        let record = |w: &WhenGreen| {
+            tx.execute(
+                "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(repo, git_ref) DO UPDATE SET sha = excluded.sha, by = excluded.by, on_behalf_of = excluded.on_behalf_of, at = excluded.at",
+                rusqlite::params![w.repo, w.git_ref, w.sha, w.by, w.on_behalf_of, w.at],
+            )
+        };
+        if holds.contains_key(&full) {
+            // Held for the passkey: a request, so the queue sweep queues it when approval comes.
+            let w = request();
+            record(&w)?;
+            pending.push(w);
+            continue;
+        }
         if !force {
             match own_ci(&ci, b, &sha)? {
                 OwnCi::Pass => {}
                 OwnCi::Pending(_why) if when_green => {
-                    let w = WhenGreen {
-                        repo: repo.into(),
-                        git_ref: full.clone(),
-                        sha: sha.clone(),
-                        by: by.into(),
-                        on_behalf_of: on_behalf_of.map(str::to_string),
-                        at: crate::base::now(),
-                    };
-                    tx.execute(
-                        "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(repo, git_ref) DO UPDATE SET sha = excluded.sha, by = excluded.by, on_behalf_of = excluded.on_behalf_of, at = excluded.at",
-                        rusqlite::params![w.repo, w.git_ref, w.sha, w.by, w.on_behalf_of, w.at],
-                    )?;
+                    let w = request();
+                    record(&w)?;
                     pending.push(w);
                     continue;
                 }
@@ -395,6 +428,131 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         crate::base::mark_queue_dirty(&forge.root.dir, repo);
     }
     Ok((added, pending))
+}
+
+/// Records a `--when-green` request on its own (its own short transaction).
+fn record_when_green(forge: &Forge, w: &WhenGreen) -> Result<()> {
+    db(forge)?.execute(
+        "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(repo, git_ref) DO UPDATE SET sha = excluded.sha, by = excluded.by, on_behalf_of = excluded.on_behalf_of, at = excluded.at",
+        rusqlite::params![w.repo, w.git_ref, w.sha, w.by, w.on_behalf_of, w.at],
+    )?;
+    Ok(())
+}
+
+/// A branch held for a person's passkey approval before it may join the queue (mf-sxdi.1).
+pub(crate) struct PasskeyHold {
+    pub paths: Vec<String>,
+    pub user: String,
+    /// Where to approve it; empty when mf couldn't ask (no [web] config).
+    pub url: String,
+}
+
+/// Whether `sha`'s merge changes human-only paths without an approval of `user`'s that covers
+/// it: an approval of exactly this head, or of an earlier head of the branch with the same patch
+/// and the same protected files (mf-wbi.6's carry-over, so a queue rebase keeps it). The human-only
+/// paths it changes when it is held.
+pub(crate) fn passkey_needed(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, user: &str) -> Result<Option<Vec<String>>> {
+    let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN)?;
+    let paths = crate::policy::human_only_changes(repo_dir, main.as_deref(), sha).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let action = crate::policy::merge_action(repo, full, sha, &paths);
+    let approvals = crate::approvals::MfApprovals::new(&forge.root);
+    if approvals.approved_starting(user, &format!("merge {full} at {sha} ")).map_err(|e| anyhow::anyhow!("{e:?}"))?.iter().any(|(_, a)| *a == action) {
+        return Ok(None);
+    }
+    let p = Principal { user: user.to_string(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+    let carried = forge.approval_carried_over(repo_dir, &p, full, sha, main.as_deref(), &paths, &action, &approvals).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(carried.is_none().then_some(paths))
+}
+
+/// A digest of the protected files a merge of `sha` changes: their paths and blob ids. The
+/// same digest is the same version of what the person is asked to approve.
+pub(crate) fn protected_digest(repo_dir: &Path, sha: &str, paths: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in paths {
+        let blob = git::blob_id(repo_dir, sha, p).ok().flatten().unwrap_or_else(|| "gone".into());
+        h.update(format!("{p}\0{blob}\n"));
+    }
+    hex::encode(h.finalize())
+}
+
+/// What became of the passkey ask for this version of the branch's protected files, if one was
+/// made: waiting, refused, expired or approved.
+pub(crate) fn passkey_ask_state(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, paths: &[String], user: &str) -> Option<crate::approvals::Approval> {
+    use crate::approvals::Approvals;
+    let c = crate::store::open(&forge.root.dir).ok()?;
+    let (id, action) = crate::store::passkey_asked(&c, repo, full, user, &protected_digest(repo_dir, sha, paths)).ok().flatten()?;
+    crate::approvals::MfApprovals::new(&forge.root).state(&crate::approvals::Ask { id, url: String::new(), user: user.to_string(), action }).ok()
+}
+
+/// Asks `user` for the passkey approval of `sha`'s merge and tells the repo's watchers. Once per
+/// version of the protected files: a new head with the same protected blobs moves the waiting ask
+/// to itself and tells no one again (an ask already waiting for the same text is the same one).
+/// Returns the approval's url ("" if mf couldn't ask).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ask_passkey(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, paths: &[String], user: &str, by: &str) -> String {
+    use crate::approvals::Approvals;
+    let approvals = crate::approvals::MfApprovals::new(&forge.root);
+    let text = crate::policy::merge_action(repo, full, sha, paths);
+    let digest = protected_digest(repo_dir, sha, paths);
+    let c = crate::store::open(&forge.root.dir).ok();
+    let mut superseded = false;
+    if let Some(c) = &c
+        && let Ok(Some((_, old))) = crate::store::passkey_asked(c, repo, full, user, &digest)
+        && old != text
+    {
+        superseded = approvals.retarget(user, &old, &text).unwrap_or(false);
+    }
+    let action = crate::approvals::Action { user: user.to_string(), asked_by: by.to_string(), text: text.clone() };
+    let url = match approvals.ask(&action) {
+        Ok(ask) => {
+            if let Some(c) = &c {
+                let _ = crate::store::set_passkey_asked(c, repo, full, user, &digest, &ask.id, &text);
+            }
+            ask.url
+        }
+        Err(e) => {
+            eprintln!("mf queue: {repo}: asking {user} for a passkey approval of {full}: {e:?}");
+            String::new()
+        }
+    };
+    if let Some(c) = &c {
+        let now = chrono::Utc::now().timestamp();
+        if superseded {
+            // Told already for this version of the protected files.
+            let _ = crate::store::mark_merge_ready_seen(c, repo, full, sha, now);
+        } else if !crate::store::merge_ready_told(c, repo, full, sha).unwrap_or(true) && crate::wake::needs_passkey(&forge.root, repo, full, sha, paths, &url) {
+            let _ = crate::store::mark_merge_ready_seen(c, repo, full, sha, now);
+        }
+    }
+    url
+}
+
+/// The branches `add_locked` must hold for a passkey: those not already queued whose own CI
+/// passed (or that are forced) and whose merge changes human-only paths without an approval.
+#[allow(clippy::too_many_arguments)]
+fn passkey_holds(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, q: &[Entry], repo: &str, branches: &[String], shas: &std::collections::HashMap<String, String>, force: bool, by: &str, on_behalf_of: Option<&str>) -> Result<std::collections::HashMap<String, PasskeyHold>> {
+    let user = on_behalf_of.unwrap_or(by);
+    let mut out = std::collections::HashMap::new();
+    for b in branches {
+        let full = if b.starts_with("refs/") { b.clone() } else { format!("refs/heads/{b}") };
+        if full == MAIN || q.iter().any(|e| e.open() && e.repo == repo && e.git_ref == full) {
+            continue;
+        }
+        let Some(sha) = shas.get(&full) else { continue };
+        if !force && !matches!(own_ci(ci, b, sha)?, OwnCi::Pass) {
+            continue;
+        }
+        if let Some(paths) = passkey_needed(forge, repo_dir, repo, &full, sha, user)? {
+            let url = ask_passkey(forge, repo_dir, repo, &full, sha, &paths, user, by);
+            out.insert(full, PasskeyHold { paths, user: user.to_string(), url });
+        }
+    }
+    Ok(out)
 }
 
 /// Every branch's pending `--when-green` request.
@@ -517,6 +675,32 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
             && n.sha == w.sha
             && matches!(n.status.as_str(), "pass" | "fail" | "error")
         {
+            // Held for its passkey (mf-sxdi.1): nothing to apply until the approval exists, and
+            // the request stays so the sweep after the approval queues it.
+            let user = w.on_behalf_of.as_deref().unwrap_or(&w.by);
+            if n.status == "pass"
+                && let Ok(Some(paths)) = passkey_needed(forge, &r, repo, &w.git_ref, &w.sha, user)
+            {
+                use crate::approvals::Approval;
+                match passkey_ask_state(forge, &r, repo, &w.git_ref, &w.sha, &paths, user) {
+                    // Refused: final for this version. The request lapses and its requester is
+                    // told; a new head of other protected files, or a new request, asks again.
+                    Some(Approval::Refused(_)) => {
+                        if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
+                            crate::wake::when_green_lapsed(&forge.root, &w, &format!("{user} refused the passkey approval of its protected files ({}); the request lapses, and a new request or a change to them asks again", paths.join(", ")));
+                            crate::base::mark_queue_dirty(&forge.root.dir, repo);
+                        }
+                    }
+                    // Waiting: the same ask stands.
+                    Some(Approval::Pending { .. }) => {}
+                    // Expired, or never asked: asked again (once per version, an ask still
+                    // waiting is the same one).
+                    _ => {
+                        ask_passkey(forge, &r, repo, &w.git_ref, &w.sha, &paths, user, &w.by);
+                    }
+                }
+                continue;
+            }
             let applied = if wait {
                 when_green_ci(forge, repo, &w.git_ref, &w.sha, &n.status)
             } else {
@@ -662,7 +846,7 @@ pub fn sweep_merge_ready(
         let sent = if human_only.is_empty() {
             crate::wake::review_merge_ready(&forge.root, repo, full, sha)
         } else {
-            crate::wake::needs_passkey(&forge.root, repo, full, sha, &human_only)
+            crate::wake::needs_passkey(&forge.root, repo, full, sha, &human_only, "")
         };
         if sent {
             let _ = crate::store::mark_merge_ready_seen(&c, repo, full, sha, now);
@@ -1942,10 +2126,26 @@ fn rebuild_open_candidates(
             drop_entry(forge, name, seams, repo, e, "the branch is gone".into());
             continue;
         };
+        // The head the entry was last checked for, before accepting a new one overwrites it.
+        let checked = e.approved.clone().or_else(|| e.head.clone());
         // A head the queue never accepted is not queued (mf-14i7).
         if let Some(why) = unaccepted_head(forge, name, repo, e, &head, main) {
             drop_entry(forge, name, seams, repo, e, why);
             continue;
+        }
+        // A head that moved onto other human-only files than the approval covers voids it
+        // (mf-sxdi.1): the entry drops, and mf asks again and queues it by itself on approval.
+        if checked.as_deref().is_some_and(|h| h != head) {
+            let user = e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone());
+            if let Ok(Some(paths)) = passkey_needed(forge, repo, name, &e.git_ref, &head, &user) {
+                let url = ask_passkey(forge, repo, name, &e.git_ref, &head, &paths, &user, &e.by);
+                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: head.clone(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now() };
+                if let Err(x) = record_when_green(forge, &w) {
+                    eprintln!("mf merge queue: {name}: recording {}'s passkey request: {x:#}", e.git_ref);
+                }
+                drop_entry(forge, name, seams, repo, e, format!("its head now changes human-only paths ({}) without {user}'s passkey approval: asked again{}; it queues by itself once approved", paths.join(", "), if url.is_empty() { String::new() } else { format!(" at {url}") }));
+                continue;
+            }
         }
         // The nearest entry below whose head this branch holds: its head is the merge base its
         // squash needs, since everything between is already in `base`'s tree.

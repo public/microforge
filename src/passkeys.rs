@@ -255,6 +255,16 @@ pub fn approval_for(root: &Root, user: &str, asked_by: &str, action: &str) -> Re
     ask(root, user, asked_by, action).map(Err)
 }
 
+/// Moves a waiting, unexpired approval of `user`'s from action text `from` to `to`, before anyone
+/// signed it (what the passkey signs is the action as it reads when the page asks, so a retargeted
+/// ask is signed as retargeted). False when none waits.
+pub fn retarget_waiting(root: &Root, user: &str, from: &str, to: &str) -> Result<bool, Error> {
+    let n = db(root)?
+        .execute("UPDATE approvals SET action = ?3 WHERE user = ?1 AND action = ?2 AND state = 'waiting' AND expires > ?4", rusqlite::params![user, from, to, now()])
+        .map_err(|e| Error::Internal(e.into()))?;
+    Ok(n > 0)
+}
+
 /// The person's approved actions that start with `prefix`, newest first (mf-1ta: an approved merge
 /// of an earlier commit of the same branch).
 pub fn approved_starting(root: &Root, user: &str, prefix: &str) -> Result<Vec<(String, String)>, Error> {

@@ -149,8 +149,8 @@ For each branch:
 - **Approve** with `mf review approve <branch> -m "<what you checked>"`. When the server
   has mf-wbi.4 (a repo with `reviewers`), an approve on a green head queues it for merging
   when its CI is green; a branch whose merge changes human-only paths (`needs a passkey`)
-  is not auto-queued: it tells the repo's watchers/mf owners instead, with a link for the
-  passkey. On a server without it, or to queue before the approve, use
+  is held out of the queue until its passkey approval exists: mf asks the approver and tells
+  the repo's watchers/mf owners with a link, and queues the branch by itself once approved. On a server without it, or to queue before the approve, use
   `mf merge --queue --when-green <branch>`. If the queue refuses a branch for a reason
   outside your review (such as a passkey), tell the operator rather than approving it
   again.

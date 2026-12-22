@@ -270,8 +270,13 @@ log. A batch whose culprit is still searched for, and a run that died of infrast
 job, mf's own setup, a box out of memory or past its timeout), tell no one this way (mf-gey1).
 In a repo that names `reviewers`, `mf review approve` also records a `--when-green` request for
 the approved head (and immediately queues it when its CI already passed); `--no-queue` opts out.
-A branch whose merge changes human-only paths is not auto-queued (it would drop at the merge
-without a passkey): the passkey notice below is the whole story for it.
+A branch whose merge changes human-only paths enters the queue only with its passkey approval
+(mf-sxdi.1): once it is approved and its own CI is green, mf asks the approver (once per version of
+the protected files), tells the repo's `main_watchers` and `[wake] owners` the files and the link,
+and keeps the request. The queue refuses the branch (also with `--force`) until the approval
+exists, then queues it by itself. The approval carries through the queue's rebases while the
+branch's patch and the protected files are unchanged; a head whose protected files changed drops
+and mf asks again. The merge-time check stays as the last guard.
 On the queue read's reconcile tick, an approved head that has been green and neither queued nor
 waiting on `--when-green` for 15 minutes tells the repo's reviewers once per head (`approved and
 green, not queued: <branch>`); if its merge changes human-only paths, it instead tells the repo's

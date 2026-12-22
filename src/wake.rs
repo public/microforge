@@ -648,7 +648,7 @@ pub fn review_merge_ready(root: &Root, repo: &str, full_ref: &str, sha: &str) ->
 /// An approved green branch whose merge changes human-only paths (mf-wbi.4): instead of reviewers,
 /// tell the repo's `main_watchers` and mf.toml's `[wake] owners`, with a link to the branch, so
 /// whoever holds a passkey can approve. Returns whether at least one message was queued.
-pub fn needs_passkey(root: &Root, repo: &str, full_ref: &str, sha: &str, human_only: &[String]) -> bool {
+pub fn needs_passkey(root: &Root, repo: &str, full_ref: &str, sha: &str, human_only: &[String], approve_url: &str) -> bool {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return false };
     let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
     let mut actors = config.main_watchers.clone();
@@ -675,6 +675,7 @@ pub fn needs_passkey(root: &Root, repo: &str, full_ref: &str, sha: &str, human_o
         "work": issue.as_ref().map(|i| format!("{repo}#{i}")), "sha": sha,
         "human_only": human_only, "why": text, "text": text, "message": text, "link": link,
         "read": format!("mf merge {branch}"),
+        "approve": approve_url,
     });
     send_all(&gateway, repo, to, body, None, None);
     true

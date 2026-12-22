@@ -961,12 +961,10 @@ impl Forge {
         if verdict == "approve" && !no_queue {
             let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
             if !conf.reviewers.is_empty() {
-                // A branch whose merge changes human-only paths needs a passkey, not a queue
-                // entry that would drop at the merge (mf-wbi.4 review): leave it to the
-                // needs-a-passkey notice.
-                let main = git::resolve(&repo, MAIN).ok().flatten();
-                let plain = matches!(crate::policy::human_only_changes(&repo, main.as_deref(), &sha), Ok(found) if found.is_empty());
-                if plain && let Err(e) = crate::merge_queue::add_when_green(self, p, repo_name, std::slice::from_ref(&full)) {
+                // A branch whose merge changes human-only paths is held by the queue until its
+                // passkey approval exists (mf-sxdi.1): the request below asks for it, and queues
+                // the branch by itself once it is given.
+                if let Err(e) = crate::merge_queue::add_when_green(self, p, repo_name, std::slice::from_ref(&full)) {
                     eprintln!("mf: {repo_name}: approving {full}: queueing when green: {e:#}");
                 }
             }
@@ -985,7 +983,7 @@ impl Forge {
     /// branch's own diff against its merge base must have the same patch-id, and every human-only
     /// path must hold the same blob in the approved and rebased trees; anything else asks again.
     #[allow(clippy::too_many_arguments)]
-    fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str, approvals: &dyn crate::approvals::Approvals) -> Result<Option<String>> {
+    pub(crate) fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str, approvals: &dyn crate::approvals::Approvals) -> Result<Option<String>> {
         let Some(now_patch) = git::carried_patch_id(repo, main, sha) else { return Ok(None) };
         for (id, approved) in approvals.approved_starting(&p.user, &format!("merge {full} at "))? {
             let Some(old) = crate::policy::approved_sha(&approved, action, full, sha) else { continue };

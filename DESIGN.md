@@ -135,7 +135,9 @@ inside `mf` beyond `mf prime`.
 In a repo with `reviewers`, comparing evidence is one step: `mf review approve` also records a
 `--when-green` queue request for that head (`--no-queue` opts out), so the queue joins the branch
 when its own CI passes instead of waiting for another command. A branch whose merge changes
-human-only paths is not auto-queued (it needs a passkey instead). The queue read's reconcile tick
+human-only paths waits for its passkey approval before it enters the queue (mf-sxdi.1): mf asks
+once per version of the protected files, the request stays, and the queue sweep queues the branch
+when the approval exists. The merge-time check stays as the last guard. The queue read's reconcile tick
 catches an approved green branch that stayed unqueued and not waiting on `--when-green` for 15
 minutes: once per head it wakes the branch's own reviewer session (none if it never gave a verdict), or, when the merge changes human-only paths
 and needs a passkey, the repo's `main_watchers` and mf's `[wake] owners` with a branch link. The

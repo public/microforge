@@ -47,6 +47,11 @@ pub trait Approvals {
     /// Earlier approved actions of `user` starting with `prefix`, newest first (for an approval
     /// carried over when the queue rebases a branch, mf-1ta).
     fn approved_starting(&self, user: &str, prefix: &str) -> Result<Vec<(String, String)>>;
+    /// Moves a still-waiting ask of `user`'s from `from`'s text to `to`'s (a new head of the same
+    /// protected files supersedes it instead of adding a second ask); false if none waits.
+    fn retarget(&self, _user: &str, _from: &str, _to: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// mf's own adapter: passkey approvals in mf.db.
@@ -89,6 +94,10 @@ impl Approvals for MfApprovals<'_> {
 
     fn approved_starting(&self, user: &str, prefix: &str) -> Result<Vec<(String, String)>> {
         crate::passkeys::approved_starting(self.root, user, prefix)
+    }
+
+    fn retarget(&self, user: &str, from: &str, to: &str) -> Result<bool> {
+        crate::passkeys::retarget_waiting(self.root, user, from, to)
     }
 }
 

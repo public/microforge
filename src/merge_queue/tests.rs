@@ -56,6 +56,9 @@
     /// The queue's helpers on the shared fixture.
     trait Queue {
         fn queue(&self, branch: &str);
+        /// Queues a branch past every check `add` makes (its own CI, the passkey hold): for the
+        /// tests of the checks that come after, at the merge.
+        fn queue_unchecked(&self, branch: &str);
         fn entry(&self, branch: &str) -> Entry;
         fn spooled(&self, sha: &str) -> i64;
         /// main's own run passed ci/test, so a failed candidate's run is no failure main shares
@@ -66,6 +69,12 @@
     impl Queue for crate::testfx::Fx {
         fn queue(&self, branch: &str) {
             add(&self.forge, &self.owner, "r", &[branch.to_string()], true).unwrap();
+        }
+        fn queue_unchecked(&self, branch: &str) {
+            let full = format!("refs/heads/{branch}");
+            let sha = git::resolve(&self.bare, &full).unwrap().unwrap();
+            let e = Entry { repo: "r".into(), git_ref: full, by: "alex".into(), on_behalf_of: None, added: crate::base::now(), state: "queued".into(), why: "waiting its turn".into(), sha: Some(sha.clone()), base: None, head: None, approved: Some(sha), retests: 0, id: 0, first: false };
+            insert(&db(&self.forge).unwrap(), &e).unwrap();
         }
         fn entry(&self, branch: &str) -> Entry {
             load(&self.forge).unwrap().into_iter().filter(|e| e.git_ref == format!("refs/heads/{branch}")).max_by_key(|e| e.id).unwrap()
@@ -277,7 +286,7 @@
         let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
         let head = f.commit_file("agent/human", Some("main"), ".mf/policy.toml", "human_only = []\n");
         f.note_on(&head, "refs/heads/agent/human", "pass", 41, "2999-01-01T00:00:00Z");
-        f.queue("agent/human");
+        f.queue_unchecked("agent/human");
         let refs = crate::refs::BareRefs::new(&f.bare);
         let ci = crate::ci_results::CiNotes::new(&f.forge, &f.bare);
         let changes = MemoryChanges::new();
@@ -297,7 +306,7 @@
         assert_eq!(git::resolve(&f.bare, MAIN).unwrap().unwrap(), main, "main did not move");
 
         approvals.set(Approval::Approved(Proof { id: "passkey-proof".into() }));
-        f.queue("agent/human");
+        f.queue_unchecked("agent/human");
         step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
         step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
         let e = f.entry("agent/human");
@@ -2246,16 +2255,159 @@
     }
 
     #[test]
-    fn an_approve_of_a_human_only_branch_does_not_ask_to_queue_when_green() {
-        // mf-wbi.4 review: approving a branch that needs a passkey must not record a --when-green
-        // request (which would queue it and drop it at the merge); the passkey notice is the story.
+    fn an_approve_of_a_human_only_branch_records_a_request_and_asks_for_the_passkey() {
+        // mf-sxdi.1: approving a branch that needs a passkey records a --when-green request, and
+        // the queue holds it: no entry until the passkey approval exists.
         let f = fx();
+        enrol_alex(&f);
         f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
         let branch = "agent/mf-45-key";
         let sha = f.commit_file(branch, Some("main"), ".mf/policy.toml", "human_only = [\".mf/workflows/**\"]\n");
+        f.note_on(&sha, "refs/heads/agent/mf-45-key", "pass", 3, "2999-01-01T00:00:00Z");
         f.forge.review(&f.owner, "r", branch, "approve", None).unwrap();
-        assert!(when_green_requests(&f.forge).unwrap().iter().all(|w| w.git_ref != format!("refs/heads/{branch}")), "no when-green request for a human-only branch");
-        assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != format!("refs/heads/{branch}")), "not queued either: {sha}");
+        assert!(when_green_requests(&f.forge).unwrap().iter().any(|w| w.git_ref == format!("refs/heads/{branch}")), "a request waits for the passkey");
+        assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != format!("refs/heads/{branch}")), "not queued");
+        assert_eq!(waiting_passkeys(&f), 1, "one approval asked");
+    }
+
+    /// How many passkey approvals wait for alex.
+    fn waiting_passkeys(f: &crate::testfx::Fx) -> i64 {
+        crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT COUNT(*) FROM approvals WHERE state = 'waiting'", [], |r| r.get(0)).unwrap()
+    }
+
+    /// The passkey approval waiting for a head's merge, by the action text: approved by the person.
+    fn passkey_approved(f: &crate::testfx::Fx, full: &str, sha: &str) {
+        let paths = crate::policy::human_only_changes(&f.bare, git::resolve(&f.bare, MAIN).unwrap().as_deref(), sha).unwrap();
+        let action = crate::policy::merge_action("r", full, sha, &paths);
+        let n = crate::store::open(&f.forge.root.dir).unwrap().execute("UPDATE approvals SET state = 'approved' WHERE action = ?1", [&action]).unwrap();
+        assert_eq!(n, 1, "an approval was asked for {action}");
+    }
+
+    #[test]
+    fn a_protected_branch_cannot_enter_the_queue_unapproved_and_queues_by_itself_once_approved() {
+        // mf-sxdi.1: the queue refuses a human-only branch until its passkey approval exists; mf
+        // asks once (asking again finds the same waiting approval) and queues it on approval.
+        let f = fx();
+        let (head, _paths) = human_only_branch(&f);
+        let err = add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        assert!(format!("{err:#}").contains("passkey"), "{err:#}");
+        let err = add(&f.forge, &f.owner, "r", &["agent/human".to_string()], true).unwrap_err();
+        assert!(format!("{err:#}").contains("passkey"), "--force doesn't skip the passkey: {err:#}");
+        assert!(load(&f.forge).unwrap().is_empty(), "nothing queued");
+        assert_eq!(waiting_passkeys(&f), 1, "asked once for one version of the protected files");
+        let (added, pending) = add_when_green(&f.forge, &f.owner, "r", &["agent/human".to_string()]).unwrap();
+        assert!(added.is_empty() && pending.len() == 1, "{added:?} {pending:?}");
+        assert_eq!(waiting_passkeys(&f), 1, "still one ask");
+        // The sweep leaves it while the passkey is awaited ...
+        sweep_when_green_all(&f.forge).unwrap();
+        assert!(load(&f.forge).unwrap().is_empty() && when_green_requests(&f.forge).unwrap().len() == 1);
+        // ... and queues it when the person approves.
+        passkey_approved(&f, "refs/heads/agent/human", &head);
+        sweep_when_green_all(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!((e.state.as_str(), e.approved.as_deref()), ("queued", Some(head.as_str())), "{e:?}");
+        assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request is done");
+    }
+
+    #[test]
+    fn a_never_built_entry_moved_onto_other_protected_files_by_a_merging_token_is_held() {
+        // mf-sxdi.1 review: the check runs against the head the entry was queued on, so an entry
+        // no step has built yet can't be moved onto changed protected files unchecked.
+        let f = fx();
+        let (head, _paths) = human_only_branch(&f);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        passkey_approved(&f, "refs/heads/agent/human", &head);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        let head2 = f.commit_file("agent/human", None, ".mf/workflows/build.yml", "name: build\njobs: {}\n");
+        crate::store::set_merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", "refs/heads/agent/human", &head2).unwrap();
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "no step built it, and it was held all the same: {e:?}");
+        assert_eq!(when_green_requests(&f.forge).unwrap()[0].sha, head2);
+    }
+
+    #[test]
+    fn a_push_that_leaves_the_protected_files_alone_keeps_one_waiting_ask_and_one_notice() {
+        // mf-sxdi.1 review: asked once per version of the protected files (their blobs), not per
+        // head: a new head with the same blobs moves the waiting ask to itself, tells no one again.
+        let f = fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        let (head, _paths) = human_only_branch(&f);
+        std::fs::write(&f.forge.root.config, format!("[web]\norigin = \"http://localhost:1234\"\nrp_id = \"localhost\"\n[wake]\ngateway = \"{url}\"\nowners = [\"alex\"]\n")).unwrap();
+        crate::store::identity_set(&crate::store::open(&f.forge.root.dir).unwrap(), "alex", crate::wake::WICKET, "spiffe://t/z/wicket-owner/a/alex").unwrap();
+        let (_, pending) = add_when_green(&f.forge, &f.owner, "r", &["agent/human".to_string()]).unwrap();
+        assert_eq!(pending[0].sha, head, "the request is for the head the hold was decided on");
+        assert_eq!(crate::testfx::messages(&got, 1).len(), 1);
+        let head2 = f.commit_file("agent/human", None, "NOTES", "not protected\n");
+        f.note_on(&head2, "refs/heads/agent/human", "pass", 6, "2999-01-01T00:00:00Z");
+        sweep_when_green_all(&f.forge).unwrap();
+        add_when_green(&f.forge, &f.owner, "r", &["agent/human".to_string()]).unwrap();
+        assert_eq!(waiting_passkeys(&f), 1, "one waiting ask");
+        let action: String = crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT action FROM approvals WHERE state = 'waiting'", [], |r| r.get(0)).unwrap();
+        assert!(action.contains(&head2) && !action.contains(&head), "the ask moved to the new head: {action}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "needs_passkey").count(), 1, "one notice");
+    }
+
+    #[test]
+    fn a_refused_passkey_approval_lapses_the_request_and_is_not_asked_again() {
+        // mf-sxdi.1 review: a refusal is final for that version of the protected files.
+        let f = fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        let (head, _paths) = human_only_branch(&f);
+        std::fs::write(&f.forge.root.config, format!("[web]\norigin = \"http://localhost:1234\"\nrp_id = \"localhost\"\n[wake]\ngateway = \"{url}\"\n")).unwrap();
+        crate::store::identity_set(&crate::store::open(&f.forge.root.dir).unwrap(), "alex", crate::wake::WICKET, "spiffe://t/z/a/alex").unwrap();
+        add_when_green(&f.forge, &f.owner, "r", &["agent/human".to_string()]).unwrap();
+        crate::store::open(&f.forge.root.dir).unwrap().execute("UPDATE approvals SET state = 'refused'", []).unwrap();
+        sweep_when_green_all(&f.forge).unwrap();
+        assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+        assert_eq!(waiting_passkeys(&f), 0, "no new ask");
+        sweep_when_green_all(&f.forge).unwrap();
+        assert_eq!(waiting_passkeys(&f), 0);
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!((sent[0]["body"]["kind"].as_str(), sent[0]["body"]["sha"].as_str()), (Some("when_green_lapsed"), Some(head.as_str())), "{sent:?}");
+        assert!(sent[0]["body"]["why"].as_str().unwrap_or("").contains("refused"), "{sent:?}");
+    }
+
+    #[test]
+    fn a_plain_add_of_several_branches_says_which_one_waits_for_a_passkey() {
+        let f = fx();
+        let (_head, _paths) = human_only_branch(&f);
+        f.commit("agent/plain", Some("main"), "plain");
+        let plain = git::resolve(&f.bare, "refs/heads/agent/plain").unwrap().unwrap();
+        f.note_on(&plain, "refs/heads/agent/plain", "pass", 7, "2999-01-01T00:00:00Z");
+        let err = add(&f.forge, &f.owner, "r", &["agent/plain".to_string(), "agent/human".to_string()], false).unwrap_err();
+        assert!(format!("{err:#}").contains("agent/human") && format!("{err:#}").contains("passkey"), "{err:#}");
+        assert!(load(&f.forge).unwrap().is_empty(), "all or nothing");
+        assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1, "the held one keeps its request");
+    }
+
+    #[test]
+    fn a_changed_protected_file_voids_the_approval_and_asks_again() {
+        // mf-sxdi.1: a queued branch whose protected file changes afterwards (pushed by a token
+        // that may merge, so the head stays accepted) drops, and mf asks for a new passkey
+        // approval, once, and queues it again by itself once that is given.
+        let f = fx();
+        let (head, _paths) = human_only_branch(&f);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        passkey_approved(&f, "refs/heads/agent/human", &head);
+        let (added, _) = add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).map(|a| (a, ())).unwrap();
+        assert_eq!(added.len(), 1, "an approved protected branch queues");
+        step(&f.forge).unwrap();
+        // Its protected file changes: another patch, on a head a merging token pushed.
+        let head2 = f.commit_file("agent/human", None, ".mf/workflows/build.yml", "name: build\njobs: {}\n");
+        crate::store::set_merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", "refs/heads/agent/human", &head2).unwrap();
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("passkey") && e.why.contains("asked again"), "{}", e.why);
+        assert_eq!(waiting_passkeys(&f), 1, "asked again, for the new version");
+        assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1, "it queues by itself on approval");
+        f.note_on(&head2, "refs/heads/agent/human", "pass", 5, "2999-01-01T00:00:00Z");
+        passkey_approved(&f, "refs/heads/agent/human", &head2);
+        sweep_when_green_all(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!((e.state.as_str(), e.approved.as_deref()), ("queued", Some(head2.as_str())), "{e:?}");
     }
 
     fn approve_passkey(f: &crate::testfx::Fx, id: &str, full: &str, sha: &str, paths: &[String], state: &str) {
@@ -2269,8 +2421,17 @@
         .unwrap();
     }
 
-    fn human_only_branch(f: &crate::testfx::Fx) -> (String, Vec<String>) {
+    /// alex has a passkey on file (a key that is no real one: only the asking needs one).
+    fn enrol_alex(f: &crate::testfx::Fx) {
         std::fs::write(&f.forge.root.config, "[web]\norigin = \"http://localhost:1234\"\nrp_id = \"localhost\"\n").unwrap();
+        crate::store::open(&f.forge.root.dir)
+            .unwrap()
+            .execute("INSERT INTO passkeys (id, user, x, y, sign_count, name, created) VALUES ('AAAA', 'alex', ?1, ?1, 0, 'test', '2026-12-22T00:00:00Z')", [vec![1u8; 32]])
+            .unwrap();
+    }
+
+    fn human_only_branch(f: &crate::testfx::Fx) -> (String, Vec<String>) {
+        enrol_alex(f);
         f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
         f.commit_file("main", None, ".mf/workflows/build.yml", "name: build\njobs:\n  build:\n    steps:\n      - run: echo signed\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo tail\n");
         let head = f.commit_file("agent/human", Some("main"), ".mf/workflows/build.yml", "name: build\njobs:\n  build:\n    steps:\n      - run: echo unsigned\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo tail\n");
@@ -2309,7 +2470,8 @@
         let (head, paths) = human_only_branch(&f);
         approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
         let main = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", "name: build\njobs:\n  build:\n    steps:\n      - run: echo signed\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo changed\n");
-        f.queue("agent/human");
+        // Queued before main moved under it (the gate would hold it now).
+        f.queue_unchecked("agent/human");
         step(&f.forge).unwrap();
         let e = f.entry("agent/human");
         let cand = e.sha.clone().unwrap();

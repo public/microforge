@@ -1955,6 +1955,25 @@ pub fn set_branch_owner(c: &Connection, repo: &str, git_ref: &str, actor: &str) 
     Ok(())
 }
 
+/// The passkey ask made for `user` over one version of a branch's protected files (a digest of
+/// their paths and blob ids): its approval id and the action text it was last made for.
+pub fn passkey_asked(c: &Connection, repo: &str, git_ref: &str, user: &str, digest: &str) -> Result<Option<(String, String)>> {
+    c.execute("CREATE TABLE IF NOT EXISTS passkey_asked (repo TEXT NOT NULL, git_ref TEXT NOT NULL, user TEXT NOT NULL, digest TEXT NOT NULL, approval TEXT NOT NULL, action TEXT NOT NULL, PRIMARY KEY (repo, git_ref, user, digest))", [])?;
+    Ok(c.query_row("SELECT approval, action FROM passkey_asked WHERE repo = ?1 AND git_ref = ?2 AND user = ?3 AND digest = ?4", params![repo, git_ref, user, digest], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+}
+
+/// Remembers the ask for that version; only the branch's latest version is kept per user.
+pub fn set_passkey_asked(c: &Connection, repo: &str, git_ref: &str, user: &str, digest: &str, approval: &str, action: &str) -> Result<()> {
+    passkey_asked(c, repo, git_ref, user, digest)?;
+    c.execute("DELETE FROM passkey_asked WHERE repo = ?1 AND git_ref = ?2 AND user = ?3 AND digest != ?4", params![repo, git_ref, user, digest])?;
+    c.execute(
+        "INSERT INTO passkey_asked (repo, git_ref, user, digest, approval, action) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(repo, git_ref, user, digest) DO UPDATE SET approval = excluded.approval, action = excluded.action",
+        params![repo, git_ref, user, digest, approval, action],
+    )?;
+    Ok(())
+}
+
 /// Records that `sha` was pushed to `git_ref` by a token that may merge (not `--no-merge`): the
 /// merge queue keeps such a head queued though it is not the one that was approved (mf-14i7).
 /// Only the branch's newest such heads are kept.
