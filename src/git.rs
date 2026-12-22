@@ -208,6 +208,22 @@ pub fn update_ref(repo: &Path, full_ref: &str, new: &str, old: &str, msg: &str) 
 /// fails with "File exists".
 pub const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(60);
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own threshold for this thread (mf-555m): a "fresh" lock must stay fresh however
+    /// slow a loaded box makes the test, so such a test raises it instead of racing the real 60 s.
+    pub(crate) static STALE_LOCK_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// The threshold in force: STALE_LOCK, bar a test's own.
+fn stale_lock() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(d) = STALE_LOCK_FOR_TEST.with(|d| d.get()) {
+        return d;
+    }
+    STALE_LOCK
+}
+
 /// When git's error `err` says it couldn't take a lock file in `repo` because one exists, and that
 /// file is older than STALE_LOCK, removes it and says so in the log. Returns the file removed.
 /// (2026-12-21: an OOM loop killed a git writing wicket's refs/notes/ci; its lock stayed, every CI
@@ -215,11 +231,12 @@ pub const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(60);
 pub fn clear_stale_lock(repo: &Path, err: &str) -> Option<std::path::PathBuf> {
     let path = stale_lock_path(repo, err)?;
     let age = || std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok();
-    if age()? < STALE_LOCK {
+    let stale = stale_lock();
+    if age()? < stale {
         return None;
     }
     // Once more just before: another caller may have cleared it and a live git taken it since.
-    let age = age().filter(|a| *a >= STALE_LOCK)?;
+    let age = age().filter(|a| *a >= stale)?;
     match std::fs::remove_file(&path) {
         Ok(()) => {
             eprintln!("mf git: removed {} ({}s old): a git process that held it is gone, and while it stayed every update of that ref failed (mf-my3c)", path.display(), age.as_secs());
@@ -1117,6 +1134,7 @@ mod stale_lock_tests {
 
         // A lock a git holds now (fresh) is a writer at work: never removed, and the failure says
         // what git said, the lock, not a busy writer.
+        STALE_LOCK_FOR_TEST.with(|d| d.set(Some(std::time::Duration::from_secs(86400))));
         aged(&lock, 0);
         let err = format!("{:#}", note_write(&repo, crate::base::CI_NOTES, &c, "fresh").unwrap_err());
         assert!(err.contains("ci.lock") && err.contains("File exists"), "the failure names the lock: {err}");
@@ -1124,6 +1142,7 @@ mod stale_lock_tests {
         assert_eq!(note_show(&repo, crate::base::CI_NOTES, &c).unwrap().as_deref(), Some("first"));
 
         // One older than STALE_LOCK is a killed git's: removed, and the write goes through.
+        STALE_LOCK_FOR_TEST.with(|d| d.set(None));
         aged(&lock, STALE_LOCK.as_secs() + 5);
         note_write(&repo, crate::base::CI_NOTES, &c, "after").unwrap();
         assert!(!lock.exists(), "the stale lock is gone");

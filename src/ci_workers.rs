@@ -937,6 +937,9 @@ mod failed_run_tests {
         let c = crate::store::open(&forge.root.dir).unwrap();
         let (id, taken) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
         assert_eq!(taken.sha, sha);
+        // The lock stays fresh however slow a loaded box makes this test (mf-555m: at 72 s it was
+        // "60s old" and the sweep removed it), so the threshold is raised for this thread.
+        crate::git::STALE_LOCK_FOR_TEST.with(|d| d.set(Some(Duration::from_secs(86400))));
         let lock = fresh_lock(&f.bare);
         run_taken(&forge, &taken, id);
         let waiting = crate::store::spool_waiting(&c).unwrap();
