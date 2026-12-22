@@ -7863,3 +7863,80 @@ fn a_waiter_costs_no_git_process_while_nothing_changes() {
     assert_eq!(v["event"], "ci", "{v}");
     assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
 }
+
+#[test]
+fn a_status_and_a_review_read_start_at_most_two_git_processes() {
+    // mf-mobl: mf ran at its CPU limit, mostly git children: one `mf status` started 6 git
+    // processes, a review read 9. Reads now go through open `git cat-file --batch-command`
+    // readers and ref listings kept while no ref moves. Every git process mf serve starts is
+    // logged here, with its arguments (a `git` first on its PATH that logs, then runs git).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let shim = tmp.path().join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    let log = tmp.path().join("git.log");
+    let real = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+    let git_shim = shim.join("git");
+    std::fs::write(&git_shim, format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec '{real}' \"$@\"\n", log.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap_or_default());
+    let s = start_serving_how(&root, "sandbox = \"none\"\ntimeout_s = 600\n", "", false, "127.0.0.1:0", &|c| {
+        c.env("PATH", &path);
+    });
+    let lines = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+    ok(&mf(&s, &owner, &["repo", "create", "gr"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/gr.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "echo ok");
+    let b = "agent/mf-mobl-count";
+    ok(&git(&work, &["checkout", "-q", "-b", b]));
+    std::fs::write(work.join("lib.txt"), "v1\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "v1"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    ok(&mf(&s, &agent, &["-R", "gr", "ci", "wait", b, "--timeout", "120"]));
+    ok(&mf(&s, &owner, &["-R", "gr", "review", "changes", b, "-m", "1. lib.txt:1 — say v2"]));
+    // The server settles (its CI and warmers done: nothing starts git for 2 s), and the refs'
+    // stamp is older than a second, so a listing is kept.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let n = lines().len();
+        std::thread::sleep(Duration::from_secs(2));
+        if lines().len() == n {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mf serve never stopped starting git");
+    }
+    // A first read of each opens the repo's readers and lists its refs once; the next starts at most 2.
+    let st = json(&mf(&s, &agent, &["-R", "gr", "status", b, "--json"]));
+    let shown = json(&mf(&s, &agent, &["-R", "gr", "review", "show", b, "--json"]));
+    // The git processes mf serve started during one call, fewest of up to 3 tries: mf serve's own
+    // background work (the queue board's 30 s rebuild, the CI scheduler's 10 s sweep) may land in
+    // one call's window on a loaded box (a status counted 3 so: a diff and a merge-base of the
+    // board's, while alone it starts none), but not in every one; a read that starts git itself
+    // does each time. Every answer must be the first one.
+    let count = |what: &str, args: &[&str], want: &serde_json::Value| {
+        let mut fewest: Option<Vec<String>> = None;
+        for _ in 0..3 {
+            let n = lines().len();
+            let out = json(&mf(&s, &agent, args));
+            assert_eq!(&out, want, "{what}: the same answer");
+            let started = lines()[n..].to_vec();
+            if fewest.as_ref().is_none_or(|f| started.len() < f.len()) {
+                fewest = Some(started);
+            }
+            if fewest.as_ref().is_some_and(|f| f.len() <= 2) {
+                break;
+            }
+        }
+        let started = fewest.unwrap();
+        assert!(started.len() <= 2, "{what} started {} git processes (the fewest of 3 tries): {started:#?}", started.len());
+    };
+    count("mf status", &["-R", "gr", "status", b, "--json"], &st);
+    count("a review read", &["-R", "gr", "review", "show", b, "--json"], &shown);
+    assert_eq!(shown["review"]["comments"], "1. lib.txt:1 — say v2", "{shown}");
+}

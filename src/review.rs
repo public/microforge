@@ -86,9 +86,9 @@ fn with_stdin(mut c: Command, input: &[u8]) -> Result<String> {
 
 /// Every review in `repo`: (number, its ref's commit, the review), by number.
 pub fn list(repo: &Path) -> Result<Vec<(u64, String, Doc)>> {
-    let mut c = git(repo);
-    c.args(["for-each-ref", "--format=%(refname) %(objectname)", REVIEWS]);
-    let refs: Vec<(u64, String)> = run(c)?
+    // Listed once while no ref moves (mf-mobl).
+    let out = crate::git_reads::for_each_ref(repo, &["--format=%(refname) %(objectname)", REVIEWS])?;
+    let refs: Vec<(u64, String)> = out
         .lines()
         .filter_map(|l| {
             let (name, sha) = l.split_once(' ')?;
@@ -98,22 +98,11 @@ pub fn list(repo: &Path) -> Result<Vec<(u64, String, Doc)>> {
     if refs.is_empty() {
         return Ok(vec![]);
     }
-    // One process for every review's file, however many there are.
-    let mut c = git(repo);
-    c.args(["cat-file", "--batch"]);
-    let input: String = refs.iter().map(|(_, s)| format!("{s}:{FILE}\n")).collect();
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running git cat-file")?;
-    child.stdin.take().unwrap().write_all(input.as_bytes())?;
-    let out = child.wait_with_output()?;
-    let mut rest: &[u8] = &out.stdout;
+    // Every review's file through the repo's open readers (mf-mobl): no git process.
     let mut v = vec![];
     for (n, sha) in refs {
-        let nl = rest.iter().position(|b| *b == b'\n').context("short cat-file output")?;
-        let header = String::from_utf8_lossy(&rest[..nl]).to_string();
-        rest = &rest[nl + 1..];
-        let size: usize = header.rsplit(' ').next().and_then(|s| s.parse().ok()).with_context(|| format!("review {n}: {header}"))?;
-        let doc: Doc = serde_json::from_slice(&rest[..size]).with_context(|| format!("review {n}'s {FILE}"))?;
-        rest = &rest[size + 1..];
+        let text = crate::git_reads::blob(repo, &format!("{sha}:{FILE}"))?.with_context(|| format!("review {n}: no {FILE} in {sha}"))?;
+        let doc: Doc = serde_json::from_str(&text).with_context(|| format!("review {n}'s {FILE}"))?;
         v.push((n, sha, doc));
     }
     v.sort_by_key(|(n, ..)| *n);
@@ -548,12 +537,13 @@ fn raw_commit(repo: &Path, tree: &str, parents: &[&str], msg: &str, actor: &str,
     run(c)
 }
 
+// Both through the repo's open readers (mf-mobl): no git process. A read that fails is "no".
 fn has_path(repo: &Path, commit: &str, path: &str) -> bool {
-    git(repo).args(["cat-file", "-e", &format!("{commit}:{path}")]).output().is_ok_and(|o| o.status.success())
+    matches!(crate::git_reads::ask(repo, "info", &format!("{commit}:{path}")), Ok(crate::git_reads::Obj::Found { .. }))
 }
 
 fn has_commit(repo: &Path, sha: &str) -> bool {
-    git(repo).args(["cat-file", "-e", &format!("{sha}^{{commit}}")]).output().is_ok_and(|o| o.status.success())
+    crate::git_reads::commit(repo, sha).is_ok_and(|c| c.is_some())
 }
 
 fn message(r: &Review) -> Result<String> {

@@ -101,6 +101,8 @@ pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
         let before = loose_objects(&r);
         let out = std::process::Command::new("git").arg("--git-dir").arg(&r).args(["gc", "--quiet", &format!("--prune={prune}")]).output()?;
         let _ = std::fs::remove_file(r.join("gc.log"));
+        // Its packs changed under its open readers: the next read opens new ones (mf-mobl).
+        crate::git_reads::forget(&r);
         let after = loose_objects(&r);
         let error = (!out.status.success()).then(|| String::from_utf8_lossy(&out.stderr).trim().to_string());
         let said = serde_json::json!({ "prune": prune, "loose_before": before, "loose_after": after, "ok": error.is_none(), "error": error });

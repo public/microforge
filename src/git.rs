@@ -54,12 +54,7 @@ pub fn branch_ref(name: &str) -> Result<String> {
         bail!("invalid branch name {name:?}");
     }
     let full = format!("refs/heads/{short}");
-    let ok = Command::new("git")
-        .args(["check-ref-format", &full])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
+    if !ref_format_ok(&full) {
         bail!("invalid branch name {name:?}");
     }
     Ok(full)
@@ -72,8 +67,7 @@ pub fn tag_ref(name: &str) -> Result<String> {
         bail!("invalid tag name {name:?}");
     }
     let full = format!("refs/tags/{name}");
-    let ok = Command::new("git").args(["check-ref-format", &full]).status().map(|s| s.success()).unwrap_or(false);
-    if !ok {
+    if !ref_format_ok(&full) {
         bail!("invalid tag name {name:?}");
     }
     Ok(full)
@@ -99,9 +93,8 @@ pub fn tag_create(repo: &Path, name: &str, sha: &str, message: &str) -> Result<(
 /// Every tag: (name, the commit it names, its message's first line; empty
 /// for a lightweight tag), in version order.
 pub fn tags(repo: &Path) -> Result<Vec<(String, String, String)>> {
-    let mut c = git(repo);
-    c.args(["for-each-ref", "--sort=version:refname", "--format=%(refname:strip=2)%09%(objectname)%09%(*objectname)%09%(contents:subject)", "refs/tags/"]);
-    Ok(run(c)?
+    let out = crate::git_reads::for_each_ref(repo, &["--sort=version:refname", "--format=%(refname:strip=2)%09%(objectname)%09%(*objectname)%09%(contents:subject)", "refs/tags/"])?;
+    Ok(out
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.splitn(4, '\t').collect();
@@ -115,38 +108,23 @@ pub fn tags(repo: &Path) -> Result<Vec<(String, String, String)>> {
 /// another reason (a loaded node, an unreadable repo) is an error, not a missing ref: callers
 /// must not drop a branch or restart a drop streak because one read came back empty (mf-7y6).
 pub fn resolve(repo: &Path, full_ref: &str) -> Result<Option<String>> {
-    let arg = format!("{full_ref}^{{commit}}");
-    let mut last = None;
-    for attempt in 0..5u64 {
-        match git(repo).args(["rev-parse", "--verify", "--quiet", &arg]).stderr(Stdio::piped()).output() {
-            Ok(out) if out.status.success() => return Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string())),
-            Ok(out) if out.status.code() == Some(1) && out.stderr.is_empty() => return Ok(None),
-            Ok(out) => {
-                let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                last = Some(anyhow::anyhow!("git rev-parse {full_ref}: {:?}: {why}", out.status.code()));
-            }
-            Err(e) => last = Some(anyhow::Error::new(e).context(format!("running git rev-parse {full_ref}"))),
-        }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(10 << attempt));
-        }
-    }
-    Err(last.expect("resolve tried at least once"))
+    // Through the repo's open readers (mf-mobl), not a rev-parse each: "missing" only when git
+    // says so, and a reader that fails is an error.
+    crate::git_reads::commit(repo, full_ref)
 }
 
 /// The branches whose head isn't in `main`'s history, with their heads: one git process for them all.
 pub fn branches_not_merged(repo: &Path, main: &str) -> Result<Vec<(String, String)>> {
-    let mut c = git(repo);
-    c.args(["for-each-ref", "--format=%(refname) %(objectname)", &format!("--no-merged={main}"), "refs/heads/"]);
-    Ok(run(c)?.lines().filter_map(|l| l.split_once(' ').map(|(r, s)| (r.to_string(), s.to_string()))).collect())
+    // Listed once while no ref moves (mf-mobl).
+    let out = crate::git_reads::for_each_ref(repo, &["--format=%(refname) %(objectname)", &format!("--no-merged={main}"), "refs/heads/"])?;
+    Ok(out.lines().filter_map(|l| l.split_once(' ').map(|(r, s)| (r.to_string(), s.to_string()))).collect())
 }
 
 /// Unmerged branches with their heads and commit dates (author, committer; unix seconds), for the
 /// nightly idle-branch report (mf-dlf.6).
 pub fn unmerged_branch_activity(repo: &Path, main: &str) -> Result<Vec<(String, String, i64, i64)>> {
-    let mut c = git(repo);
-    c.args(["for-each-ref", "--format=%(refname)%09%(objectname)%09%(authordate:unix)%09%(committerdate:unix)", &format!("--no-merged={main}"), "refs/heads/"]);
-    Ok(run(c)?
+    let out = crate::git_reads::for_each_ref(repo, &["--format=%(refname)%09%(objectname)%09%(authordate:unix)%09%(committerdate:unix)", &format!("--no-merged={main}"), "refs/heads/"])?;
+    Ok(out
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
@@ -322,11 +300,8 @@ fn stale_lock_path(repo: &Path, err: &str) -> Option<std::path::PathBuf> {
 
 /// Every full ref in `repo` and the object it points at, sorted by refname.
 pub fn refs(repo: &Path) -> Result<Vec<(String, String)>> {
-    let out = git(repo).args(["for-each-ref", "--format=%(refname)\t%(objectname)"]).output().context("listing refs")?;
-    if !out.status.success() {
-        bail!("git for-each-ref failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    let out = crate::git_reads::for_each_ref(repo, &["--format=%(refname)\t%(objectname)"])?;
+    Ok(out
         .lines()
         .filter_map(|l| l.split_once('\t').map(|(r, s)| (r.to_string(), s.to_string())))
         .collect())
@@ -355,23 +330,13 @@ pub fn delete_ref_if(repo: &Path, full_ref: &str, old: &str, msg: &str) -> Resul
 
 /// A commit's full message (subject and body), trimmed, for an automatic review request's notes.
 pub fn commit_message(repo: &Path, sha: &str) -> Result<String> {
-    let out = Command::new("git").arg("--git-dir").arg(repo).args(["log", "-1", "--format=%B", sha, "--"]).output().context("reading a commit's message")?;
-    if !out.status.success() {
-        bail!("git log {}: {}", &sha[..12.min(sha.len())], String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    crate::git_reads::message(repo, sha)
 }
 
+/// The note on `sha`, trimmed, or None: through the repo's open readers (mf-mobl). A failed read
+/// is an error, no longer "no note" (mf-zyms).
 pub fn note_show(repo: &Path, notes_ref: &str, sha: &str) -> Result<Option<String>> {
-    let out = git(repo)
-        .args(["notes", "--ref", notes_ref, "show", sha])
-        .stderr(Stdio::null())
-        .output()?;
-    if out.status.success() {
-        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
-    } else {
-        Ok(None)
-    }
+    crate::git_reads::note(repo, notes_ref, sha)
 }
 
 /// Every commit with a note under `notes_ref`.
@@ -533,8 +498,50 @@ fn note_add_on(repo: &Path, notes_ref: &str, sha: &str, body: &str) -> Result<()
     Ok(())
 }
 
-/// Commits reachable from `head` but not from `exclude`, newest first.
+/// Commits reachable from `head` but not from `exclude`, newest first. Between two commit ids the
+/// answer never changes, so it is worked out once per process (mf-mobl: a review read asked it
+/// each time).
 pub fn rev_list(repo: &Path, head: &str, exclude: Option<&str>, max: usize) -> Result<Vec<String>> {
+    type Key = (std::path::PathBuf, String, Option<String>, usize);
+    static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<Key, Vec<String>>>> = std::sync::Mutex::new(None);
+    let is_id = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let fixed = is_id(head) && exclude.is_none_or(is_id);
+    let key: Key = (repo.to_path_buf(), head.to_string(), exclude.map(str::to_string), max);
+    if fixed && let Some(v) = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|m| m.get(&key)) {
+        return Ok(v.clone());
+    }
+    let v = rev_list_now(repo, head, exclude, max)?;
+    if fixed {
+        let mut m = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let m = m.get_or_insert_with(Default::default);
+        if m.len() >= 1000 {
+            m.clear();
+        }
+        m.insert(key, v.clone());
+    }
+    Ok(v)
+}
+
+/// Whether git takes `full` as a ref name (`git check-ref-format`): a name's answer never changes,
+/// so each name found good is asked once per process (mf-mobl).
+fn ref_format_ok(full: &str) -> bool {
+    static GOOD: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    if GOOD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|s| s.contains(full)) {
+        return true;
+    }
+    let ok = Command::new("git").args(["check-ref-format", full]).status().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        let mut s = GOOD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = s.get_or_insert_with(Default::default);
+        if s.len() >= 10_000 {
+            s.clear();
+        }
+        s.insert(full.to_string());
+    }
+    ok
+}
+
+fn rev_list_now(repo: &Path, head: &str, exclude: Option<&str>, max: usize) -> Result<Vec<String>> {
     let mut c = git(repo);
     c.args(["rev-list", &format!("--max-count={max}"), head]);
     if let Some(x) = exclude {
@@ -548,15 +555,12 @@ pub fn rev_list(repo: &Path, head: &str, exclude: Option<&str>, max: usize) -> R
 /// Every ref and its object id in one line each: what a cached view of a repo's git state was
 /// made from, so a ref moving (a branch, main, a note, a review) is detected without reading them.
 pub fn ref_fingerprint(repo: &Path) -> Result<String> {
-    let mut c = git(repo);
-    c.args(["for-each-ref", "--format=%(refname) %(objectname)"]);
-    run(c)
+    Ok(crate::git_reads::for_each_ref(repo, &["--format=%(refname) %(objectname)"])?.trim().to_string())
 }
 
 pub fn branches(repo: &Path) -> Result<Vec<(String, String)>> {
-    let mut c = git(repo);
-    c.args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"]);
-    Ok(run(c)?
+    let out = crate::git_reads::for_each_ref(repo, &["--format=%(refname) %(objectname)", "refs/heads/"])?;
+    Ok(out
         .lines()
         .filter_map(|l| l.split_once(' ').map(|(r, s)| (r.to_string(), s.to_string())))
         .collect())
@@ -753,8 +757,7 @@ pub fn carried_patch_id(repo: &Path, main: Option<&str>, sha: &str) -> Option<St
 }
 
 pub fn read_blob(repo: &Path, spec: &str) -> Result<Option<String>> {
-    let out = git(repo).args(["cat-file", "blob", spec]).stderr(Stdio::null()).output()?;
-    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+    crate::git_reads::blob(repo, spec)
 }
 
 pub fn write_blob(repo: &Path, data: &[u8]) -> Result<String> {
@@ -815,9 +818,7 @@ pub fn tree_entries(repo: &Path, commit: &str) -> Result<Vec<String>> {
 }
 
 pub fn tag_count(repo: &Path) -> Result<usize> {
-    let mut c = git(repo);
-    c.args(["for-each-ref", "--format=x", "refs/tags/"]);
-    Ok(run(c)?.lines().count())
+    Ok(crate::git_reads::for_each_ref(repo, &["--format=x", "refs/tags/"])?.lines().count())
 }
 
 /// How `branch` stands against `main`, writing nothing a ref names (mf-grr.2): how many of
@@ -967,7 +968,7 @@ mod resolve_tests {
         assert_eq!(resolve(&repo, "refs/heads/not-there").unwrap(), None, "a missing ref is None");
         let unreadable = d.path().join("not-a-repo");
         let err = resolve(Path::new(&unreadable), "refs/heads/main").expect_err("a repo git cannot read is not a missing ref");
-        assert!(format!("{err:#}").contains("git rev-parse"), "{err:#}");
+        assert!(format!("{err:#}").contains("reading refs/heads/main^{commit}"), "{err:#}");
     }
 }
 

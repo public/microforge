@@ -33,6 +33,7 @@ mod logstream;
 mod marks;
 mod watch;
 mod changes;
+mod git_reads;
 mod wake;
 mod merge_queue;
 mod mirror;
