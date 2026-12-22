@@ -658,6 +658,19 @@ git config --global credential.https://home1.local:20000.helper \
   declare the same path and key (wicket refuses a warm entry its parent doesn't declare): turn it
   on only once it does. A fresh checkout's new mtimes make cargo rebuild the workspace's own
   crates, not the registry's.
+- **Pruning a warm cargo target before it is published (mf-ca4n):** a warm directory keeps what a
+  later build can start from, not everything a build wrote. When a box's warm directory publishes
+  (a run on main or of a queue candidate) and is a cargo target (it has `CACHEDIR.TAG`), the box
+  drops, after the job and before wicket saves it: `tmp/`, each profile's `incremental/` and the
+  units (`.fingerprint/`, `build/`, `deps/` entries ending in cargo's 16-hex hash) that the job
+  neither wrote nor read, so the layer holds one build's worth, not every commit's. Units are only
+  dropped where the filesystem records reads (a probe reads a fresh file twice, a second apart, and needs the second read recorded: `relatime`, which records a read only when atime is behind mtime or ctime or a day old, fails it, as does `noatime`); otherwise
+  only `tmp/` and `incremental/` go, and the log says so. A name it doesn't recognise stays. The job
+  log says how much went: `microforge: warm: pruned /workspace/target before it is published:
+  dropped 812 MiB (...)`. A branch's run publishes nothing and prunes nothing. Incremental state is
+  dropped too: a warm job's checkout has new mtimes, so cargo rebuilds the workspace's own crates
+  anyway, and CI's `cargo build` and `clippy` pay only their own cost (set `CARGO_INCREMENTAL=0`
+  in a job that wants none written at all).
 - **A job's own warm directories (`warm:`, sandbox = "spawn", mf-9yp.1):** a job in
   `.mf/workflows/*.yml` may say which directories are worth keeping warm, as `warm: [target]` (a
   path under `/workspace`, beside the checkout `/workspace/work`) or

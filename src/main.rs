@@ -10,6 +10,7 @@ mod ci;
 mod caller;
 mod ci_line;
 mod ci_nodes;
+mod ci_prune;
 mod ci_publish;
 mod ci_workers;
 mod ci_drain;

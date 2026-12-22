@@ -257,6 +257,14 @@ objects (`lfs/cache/`, a cache of the store's canonical copies that can be empti
 mf-1l2.1). A second process would need them on shared storage (object storage, mf-chb.8's store
 interface for the rest).
 
+Warm directories (mf-9yp, mf-ca4n) are wicket's, not mf's: mf names them and says whether a box's
+publishes. What a published base holds is decided in the box, by `ci_prune.rs`'s script, which the
+bootstrap runs after the job and only where the directory publishes: a base is one build's worth
+(no `tmp/` or `incremental/`, no unit the job neither wrote nor read), because wicket's nodes keep
+every key's layer on their disks and a layer that grows with each commit filled one (ovh, 89%).
+The script works from cargo's own layout (`CACHEDIR.TAG`, unit hashes) and leaves what it doesn't
+recognise; another build system's warm directory is published whole until it has its own rules.
+
 A test (`serve_lock::tests::every_process_wide_static_is_listed_in_design`) fails on any new
 process-wide `static` holding a `Mutex`, `OnceLock`, `RwLock`, `Condvar` or atomic in mf's own
 code that this table doesn't name: add it here, with why it's safe, or keep the state elsewhere.

@@ -3314,6 +3314,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         for w in &mut warm {
             w.publish &= ctx.may_publish || candidate.is_some();
         }
+        crate::ci_prune::write(&boxdir, &warm)?;
         let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: Some(&job_git), memory_reserve, cpus_reserve: profile.cpu_reserve.for_job(ctx.repo_name, &job.id, profile.boxed.cpus), warm: &warm };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");

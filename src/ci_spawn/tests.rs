@@ -621,6 +621,16 @@
     }
 
     #[test]
+    fn a_box_runs_its_prune_script_after_the_job_into_the_log_and_keeps_the_jobs_status() {
+        // mf-ca4n: the script ci writes for a publishing warm directory runs once the job is over,
+        // and its output is in the job's log; it can't change the status.
+        let (ended, log) = go("echo job-ran; echo 'echo pruned-after-job; exit 7' > \"$MF_BOX/.mf-warm-prune\"; exit 3", true);
+        assert_eq!(ended, Ended::Exited(3), "{log}");
+        let (job, pruned) = (log.find("job-ran"), log.find("pruned-after-job"));
+        assert!(job.is_some() && pruned > job, "{log}");
+    }
+
+    #[test]
     fn a_job_leaves_its_checkout_but_not_its_build_output() {
         let feed = Feed::start(0).unwrap();
         let boxdir = job_dir("mkdir -p target/debug \"$MF_BOX/.cargo/registry\" \"$MF_BOX/.tmp\"; touch target/CACHEDIR.TAG target/debug/big; exit 1");

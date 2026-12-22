@@ -489,6 +489,8 @@ a=\$(printf '%s' "\$out" | grep -Eo '[A-Za-z0-9.-]+\.wicket\.internal:[0-9]+|127
 FEED
 relink() { u=$(bash "$dir/.mf-feed" || echo "$u"); export MF_FEED=$u; }
 export MF_BOX=$dir MF_FEED=$u
+# When the job starts (mf-ca4n): what it wrote or read after this is what its build used.
+: > "$dir/.mf-job-start"
 # The job, then the box's memory high-water mark (for sizing profiles), both into the log. The
 # log is kept in the box too, and streamed to mf best-effort: if the link breaks (a wicket update,
 # mf-5nu), the job carries on and the rest of the log goes after it. Whatever the stream's curl did
@@ -559,6 +561,8 @@ fi
   c=$?
   : > "$jobpid"
   kill "$sampler" "$watchdog" 2>/dev/null
+  # A warm directory that publishes drops what a later build can't use first (mf-ca4n), into the log.
+  [ -r "$dir/.mf-warm-prune" ] && ( . "$dir/.mf-warm-prune" ) 2>&1
   said=
   for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
     if [ -r "$f" ]; then echo "mf-ci: peak memory $(( $(cat "$f") / 1048576 )) MiB ($f)"; said=1; break; fi
