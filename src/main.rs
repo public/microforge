@@ -1079,7 +1079,7 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: mirroring {} repo(s) to {} external remote(s)", mirrors.iter().map(|m| m.repo.as_str()).collect::<std::collections::BTreeSet<_>>().len(), mirrors.len());
                 mirror::spawn(root.clone(), mirrors);
             }
-            if let Some(m) = maintenance::MaintenanceConfig::load(&root)? {
+            if let Some(m) = maintenance::at_serve_start(&root)? {
                 eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable since {}", m.every_hours, m.prune_expire());
                 maintenance::spawn(root.clone(), m);
             }

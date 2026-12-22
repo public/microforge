@@ -940,7 +940,8 @@ and writes a `maintenance` event to the repo's audit log with the loose object c
 after (`mf audit`). The same pass runs LFS's GC (below). Objects a running step still uses are
 kept: candidates and in-flight merges hold refs, and what a step writes before a ref names it is
 younger than the expiry, which is why neither age may be 0. Without the table mf prunes nothing
-itself, and git keeps unreachable objects two weeks.
+itself, and git keeps unreachable objects two weeks: mf serve started without it unsets the
+`gc.pruneExpire` a pass set (one changed by hand since stays).
 
 ```toml
 [maintenance]
@@ -1052,7 +1053,6 @@ stays), then the cache copy. A pass that stops between steps leaves only a manif
 nothing names: kept or removed later, never an object a ref needs. mf serve runs the
 same pass with its `[maintenance]` schedule, beside git gc; without `[maintenance]` run it from
 a timer.
-
 `mf lfs status` shows the cache's size against its cap, the store's object count and bytes (from
 `mf.db`, so it asks the store nothing), and what the last GC pass removed. It also shows the last
 upload summary: every 100 uploads (or a minute with uploads) mf serve writes one stderr line with

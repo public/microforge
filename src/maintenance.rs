@@ -92,8 +92,11 @@ pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
         let _ = std::fs::remove_file(r.join("gc.log"));
         // Auto gc between passes prunes at the same age, not git's two weeks; never "now" (only a
         // config built in code has it), which would race every running step.
+        // The marker says the value is mf's, so mf serve without [maintenance] takes it back
+        // (mf-8qo6) and never an expiry someone set by hand.
         if prune != "now" {
-            let _ = std::process::Command::new("git").arg("--git-dir").arg(&r).args(["config", "gc.pruneExpire", &prune]).status();
+            let _ = git_config(&r, &["gc.pruneExpire", &prune]);
+            let _ = git_config(&r, &[OURS, &prune]);
         }
         let before = loose_objects(&r);
         let out = std::process::Command::new("git").arg("--git-dir").arg(&r).args(["gc", "--quiet", &format!("--prune={prune}")]).output()?;
@@ -138,6 +141,55 @@ pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
         said.push_str(&format!("; archived {archived} merged branch(es)"));
     }
     Ok(said)
+}
+
+/// The repo config key a pass sets beside `gc.pruneExpire`, holding the same value: the expiry is
+/// mf's own while the two agree.
+const OURS: &str = "mf.maintenance.pruneExpire";
+
+fn git_config(repo: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").arg("--git-dir").arg(repo).arg("config").args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// mf serve with no `[maintenance]` (mf-8qo6): the `gc.pruneExpire` a pass left in each repo goes,
+/// so git's auto gc keeps unreachable objects its own two weeks again, as the README says. Only a
+/// value the pass marked as its own, and still unchanged, is unset. Returns the repos cleared.
+pub fn clear_own_prune_expire(root: &Root) -> Result<Vec<String>> {
+    let rd = match std::fs::read_dir(root.repos_dir()) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", root.repos_dir().display())),
+    };
+    let mut repos: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "git") && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
+    repos.sort();
+    let mut cleared = vec![];
+    for r in repos {
+        let Some(ours) = git_config(&r, &["--get", OURS]) else { continue };
+        if git_config(&r, &["--get", "gc.pruneExpire"]).as_deref() == Some(ours.as_str()) {
+            if git_config(&r, &["--unset-all", "gc.pruneExpire"]).is_none() {
+                bail!("{}: unsetting gc.pruneExpire", r.display());
+            }
+            cleared.push(r.file_stem().unwrap().to_string_lossy().to_string());
+        }
+        // Changed by hand since: it stays, and so is no longer mf's.
+        let _ = git_config(&r, &["--unset-all", OURS]);
+    }
+    Ok(cleared)
+}
+
+/// mf serve's start: its `[maintenance]`, or with none, the expiry an earlier one left in each repo
+/// goes with it (mf-8qo6), said on stderr.
+pub fn at_serve_start(root: &Root) -> Result<Option<MaintenanceConfig>> {
+    let c = MaintenanceConfig::load(root)?;
+    if c.is_none() {
+        match clear_own_prune_expire(root) {
+            Ok(v) if !v.is_empty() => eprintln!("mf serve: no [maintenance]: unset the gc.pruneExpire it had set in {}", v.join(", ")),
+            Ok(_) => {}
+            Err(e) => eprintln!("mf serve: no [maintenance]: {e:#}"),
+        }
+    }
+    Ok(c)
 }
 
 /// mf serve's upkeep loop: ten minutes after start (out of a deploy's way), then every
@@ -263,5 +315,38 @@ mod tests {
         assert!(MaintenanceConfig::load(&root).is_err(), "0 hours would prune a running step's objects");
         std::fs::write(&root.config, "[maintenance]\nevery_hours = 6\nprune_days = 0\n").unwrap();
         assert!(MaintenanceConfig::load(&root).is_err(), "nor 0 days, the older form's 'now'");
+    }
+
+    #[test]
+    fn removing_maintenance_unsets_the_prune_expire_its_pass_set_at_the_next_start() {
+        // mf-8qo6: a pass persists gc.pruneExpire; with [maintenance] gone it stayed, so auto gc
+        // kept pruning at hours though the README says git keeps two weeks without the table.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        let (ours, hand) = (root.repos_dir().join("ours.git"), root.repos_dir().join("hand.git"));
+        for r in [&ours, &hand] {
+            sh(d.path(), &["init", "-q", "--bare", r.to_str().unwrap()]);
+        }
+        let get = |r: &std::path::Path| git_config(r, &["--get", "gc.pruneExpire"]);
+        std::fs::write(&root.config, "[maintenance]\nevery_hours = 3\nprune_hours = 2\n").unwrap();
+        let c = at_serve_start(&root).unwrap().expect("[maintenance] is on");
+        run_once(&root, &c).unwrap();
+        assert_eq!(get(&ours).as_deref(), Some("2.hours.ago"));
+        // Someone sets one repo's expiry by hand afterwards: it isn't mf's to take back.
+        sh(d.path(), &["--git-dir", hand.to_str().unwrap(), "config", "gc.pruneExpire", "1.week.ago"]);
+        // While the table is there, a start leaves the pass's expiry alone.
+        assert!(at_serve_start(&root).unwrap().is_some());
+        assert_eq!(get(&ours).as_deref(), Some("2.hours.ago"));
+
+        std::fs::write(&root.config, "").unwrap();
+        assert!(at_serve_start(&root).unwrap().is_none());
+        assert_eq!(get(&ours), None, "the pass's expiry goes with [maintenance]");
+        assert_eq!(get(&hand).as_deref(), Some("1.week.ago"), "one set by hand stays");
+        assert_eq!(git_config(&ours, &["--get", OURS]), None, "and so does its marker");
+        assert_eq!(git_config(&hand, &["--get", OURS]), None);
+        // A start with nothing left to undo, or no repos dir at all, is quiet.
+        assert!(clear_own_prune_expire(&root).unwrap().is_empty());
+        assert!(clear_own_prune_expire(&Root::new(d.path().join("none"))).unwrap().is_empty());
     }
 }
