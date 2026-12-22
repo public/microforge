@@ -1584,6 +1584,9 @@ pub struct Child<'a> {
     /// The memory its node reserves for it (mf-a0a): its job's recent mean; `memory` stays its
     /// hard limit. None: it reserves its limit.
     pub memory_reserve: Option<u64>,
+    /// The vCPUs its node reserves for it (mf-v3lw): `CpuReserve::for_job`; `cpus` stays its hard
+    /// limit. None: the zone's floor.
+    pub cpus_reserve: Option<f64>,
     /// The directories its node keeps warm for it (mf-9yp, wicket's `zone.warm`); none: it builds cold.
     pub warm: &'a [Warm],
 }
@@ -1743,6 +1746,9 @@ fn child_limits(child: &Child, box_timeout: Duration) -> Value {
     let mut l = json!({ "memory": child.memory, "cpus": child.cpus, "timeout": format!("{}s", box_timeout.as_secs()) });
     if let Some(mb) = child.memory_reserve {
         l["memory_reserve"] = json!(format!("{mb}m"));
+    }
+    if let Some(c) = child.cpus_reserve {
+        l["cpus_reserve"] = json!(c);
     }
     l
 }
@@ -2094,7 +2100,7 @@ pub fn canary(r: &SpawnRunner, feed: &Feed, node: &str, image: Option<&str>, mem
     std::fs::write(dir.path().join("run.sh"), "# A canary box (mf-30k): it proves the node runs a job.\ntrue\n")?;
     let only = [node.to_string()];
     let avoid = avoid_or_empty(root, Some(node));
-    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, prefer: &[], only: &only }, git: None, memory_reserve: None, warm: &[] };
+    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, prefer: &[], only: &only }, git: None, memory_reserve: None, cpus_reserve: None, warm: &[] };
     let end = run_bounded(r, feed, &child, dir.path(), &dir.path().join("log"), CANARY_TIMEOUT, None, None, CANARY_ROOM_WAIT)?;
     let pass = end.ended == Ended::Exited(0) && end.node.as_deref() == Some(node);
     if pass {
@@ -2126,6 +2132,11 @@ const NO_ROOM_DETAIL_EVERY: Duration = if cfg!(test) { Duration::from_secs(10) }
 /// (mf-a0a: a wrong or rolled-back zone reserve refused every job box before it started).
 fn memory_reserve_refused(s: &str) -> bool {
     s.contains("memory_reserve") && s.contains("less than this zone's")
+}
+
+/// The same rule for cpus_reserve (mf-v3lw): a reserve below the zone's floor is refused.
+fn cpus_reserve_refused(s: &str) -> bool {
+    s.contains("cpus_reserve") && s.contains("less than this zone's")
 }
 
 /// wicket's refusal of a warm directory its zone doesn't take: one its parent doesn't declare, a key
@@ -2471,6 +2482,7 @@ struct ChildSpec {
     only: Vec<String>,
     git: Option<GitReads>,
     memory_reserve: Option<u64>,
+    cpus_reserve: Option<f64>,
     warm: Vec<Warm>,
 }
 
@@ -2487,6 +2499,7 @@ impl ChildSpec {
             only: c.nodes.only.to_vec(),
             git: c.git.cloned(),
             memory_reserve: c.memory_reserve,
+            cpus_reserve: c.cpus_reserve,
             warm: c.warm.to_vec(),
         }
     }
@@ -2502,6 +2515,7 @@ impl ChildSpec {
             nodes: Nodes { avoid: &self.avoid, prefer: &self.prefer, only: &self.only },
             git: self.git.as_ref(),
             memory_reserve: self.memory_reserve,
+            cpus_reserve: self.cpus_reserve,
             warm: &self.warm,
         }
     }
@@ -2756,8 +2770,9 @@ impl Waiting {
         let mut child = self.p.spec.child();
         let asked = ask_for_box(&self.p.r, self.p.feed, &mut child, &self.att.secret, &self.att.log, self.p.timeout, &mut self.seat, self.att.record.as_ref(), self.since);
         // A refused memory reserve or warm directory stays dropped for its next turns (mf-a0a, mf-9yp).
-        let (reserve, cold) = (child.memory_reserve, child.warm.is_empty());
+        let (reserve, cpus, cold) = (child.memory_reserve, child.cpus_reserve, child.warm.is_empty());
         self.p.spec.memory_reserve = reserve;
+        self.p.spec.cpus_reserve = cpus;
         if cold {
             self.p.spec.warm.clear();
         }
@@ -3312,6 +3327,14 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
                 let mut f = log.lock().unwrap();
                 append_log_best_effort(&mut f, &format!("microforge: wicket refused its job box's memory_reserve ({detail}); asking again once without a reserve\n"));
                 child.memory_reserve = None;
+                args["zone"]["limits"] = child_limits(child, box_timeout);
+            }
+            // Likewise a refused cpus_reserve (mf-v3lw): it falls back to the zone's floor.
+            Err(e) if child.job_box && child.cpus_reserve.is_some() && cpus_reserve_refused(&format!("{e:#}")) => {
+                let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
+                let mut f = log.lock().unwrap();
+                append_log_best_effort(&mut f, &format!("microforge: wicket refused its job box's cpus_reserve ({detail}); asking again once without a reserve\n"));
+                child.cpus_reserve = None;
                 args["zone"]["limits"] = child_limits(child, box_timeout);
             }
             // A cache is an optimisation, and a refused one must never fail CI (mf-9yp): say so once

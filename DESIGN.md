@@ -170,6 +170,17 @@ their own takeover (mf-7b2.27).
 gives up, the runs are queued again, and never silently: each run's audit log gets a
 `ci_unadopted` event and each job box's log a line saying why.
 
+## Job boxes reserve CPU (mf-v3lw)
+
+A job box's spawn carries `limits.cpus_reserve` next to its `cpus` limit (`ci_spawn::child_limits`),
+as `memory_reserve` does for memory (mf-a0a), so a node packs only what it can run. The values are
+fixed numbers per (repo, job id) in the server's mf.toml (`CpuReserve::for_job`), never derived from
+history (if ever, they start at these and never go lower without Alex). A job with no number reserves
+its whole `cpus` limit; every value is held within [0.25, limit] (0.25 is the zone's floor, below
+which wicket's subset rule refuses a child). `[ci] cpu_reserve = false` asks for none. A spawn refused
+for its `cpus_reserve` is asked again once without it and the job log says so: a wrong reserve never
+fails CI.
+
 ## What one process may still assume (mf-chb.7)
 
 mf runs as one `mf serve` per data root: `serve.lock` (a heartbeat file) refuses a second, and

@@ -39,6 +39,11 @@ struct CiConfig {
     image: Option<String>,
     memory: Option<String>,
     cpus: Option<u32>,
+    /// `false`: every job box reserves only its zone's floor (mf-v3lw). Default on.
+    cpu_reserve: Option<bool>,
+    /// `[ci.cpus_reserve.<repo>]`: job id = the vCPUs its box reserves (mf-v3lw).
+    #[serde(default)]
+    cpus_reserve: BTreeMap<String, BTreeMap<String, f64>>,
     #[serde(default)]
     ro_binds: Vec<String>,
     #[serde(default)]
@@ -159,6 +164,31 @@ pub struct BoxSpec {
     pub cpus: u32,
 }
 
+/// The vCPUs a zone reserves at least (wicket's subset rule refuses a child's reserve below it).
+pub const CPU_RESERVE_FLOOR: f64 = 0.25;
+
+/// What each job box reserves of its node's vCPUs (mf-v3lw), beside its `cpus` limit.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CpuReserve {
+    /// `[ci] cpu_reserve = false`: no reserve is asked for, so a box reserves the zone's floor.
+    pub off: bool,
+    /// repo -> job id -> vCPUs, fixed numbers from `[ci.cpus_reserve.<repo>]`.
+    pub values: BTreeMap<String, BTreeMap<String, f64>>,
+}
+
+impl CpuReserve {
+    /// What a job's box asks to reserve: its configured value, or with none (no history) its whole
+    /// `limit`; never below the zone's floor nor above the limit. None when off.
+    pub fn for_job(&self, repo: &str, job: &str, limit: u32) -> Option<f64> {
+        if self.off {
+            return None;
+        }
+        let limit = f64::from(limit);
+        let v = self.values.get(repo).and_then(|m| m.get(job)).copied().unwrap_or(limit);
+        Some(v.min(limit).max(CPU_RESERVE_FLOOR))
+    }
+}
+
 /// What a job running on one profile gets.
 #[derive(Debug, Clone)]
 pub struct Profile {
@@ -181,6 +211,8 @@ pub struct Profile {
     /// Where its job boxes go (sandbox = "spawn"): the nodes tried first, and the only ones allowed.
     pub prefer: Vec<String>,
     pub only: Vec<String>,
+    /// What its job boxes reserve of the node's vCPUs (mf-v3lw).
+    pub cpu_reserve: CpuReserve,
 }
 
 /// What a runner profile serves: jobs of these repos, from these workflow files, on these refs.
@@ -331,7 +363,11 @@ impl Settings {
             warm_target: false,
             prefer: vec![],
             only: vec![],
+            cpu_reserve: CpuReserve { off: cfg.cpu_reserve == Some(false), values: cfg.cpus_reserve },
         };
+        if let Some((r, j, v)) = default.cpu_reserve.values.iter().flat_map(|(r, m)| m.iter().map(move |(j, v)| (r, j, *v))).find(|(_, _, v)| !v.is_finite() || *v <= 0.0) {
+            bail!("mf.toml: [ci.cpus_reserve.{r}] {j} = {v}: a number of vCPUs above 0");
+        }
         let mut profiles = BTreeMap::new();
         for (name, pc) in cfg.profile {
             if name == "default" {
@@ -651,6 +687,21 @@ mod tests {
     }
 
     #[test]
+    fn cpu_reserve_settings() {
+        // mf-v3lw: a configured value, the full limit for a job with none, the zone's floor, the off switch.
+        let s = parse("sandbox = \"spawn\"\ncpus = 4\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 1\nstart_timeout_s = 60\n[cpus_reserve.wicket]\n\"tests/tests\" = 3.5\n\"ci/checks\" = 0.1\n[cpus_reserve.microforge]\ntest = 3\n").unwrap();
+        let cr = &s.profiles["default"].cpu_reserve;
+        assert_eq!(cr.for_job("wicket", "tests/tests", 4), Some(3.5));
+        assert_eq!(cr.for_job("microforge", "test", 4), Some(3.0));
+        assert_eq!(cr.for_job("microforge", "new-job", 4), Some(4.0), "no value: its whole limit, not 1");
+        assert_eq!(cr.for_job("wicket", "ci/checks", 4), Some(0.25), "never below the zone's floor");
+        assert_eq!(cr.for_job("microforge", "test", 2), Some(2.0), "never above its limit");
+        let off = parse("sandbox = \"spawn\"\ncpu_reserve = false\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 1\nstart_timeout_s = 60\n[cpus_reserve.microforge]\ntest = 3\n").unwrap();
+        assert_eq!(off.profiles["default"].cpu_reserve.for_job("microforge", "test", 4), None, "off: the zone's floor");
+        assert!(parse("[cpus_reserve.microforge]\ntest = 0\n").is_err());
+    }
+
+    #[test]
     fn spawn_settings() {
         let s = parse("sandbox = \"spawn\"\nmemory = \"2g\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 8471\nstart_timeout_s = 300\n[profile.rust]\nimage = \"ci-rust@sha256:00\"\n").unwrap();
         assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471, start_timeout: Duration::from_secs(300), fetch: None, git: Default::default(), local_node: None }));
@@ -675,6 +726,19 @@ mod tests {
         assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
         assert_eq!(s.profiles["wicket"].boxed.memory, "7g");
         assert_eq!(s.profiles["wicket-medium"].boxed.memory, "4g");
+        // The reserves Alex approved (mf-v3lw, 2026-12-22), by workflow stem/job, each within the
+        // limit of the profile its job runs on.
+        let r = |p: &str, repo: &str, job: &str| s.profiles[p].cpu_reserve.for_job(repo, job, s.profiles[p].boxed.cpus);
+        assert_eq!(r("rust", "microforge", "ci/test"), Some(3.0));
+        assert_eq!(r("rust", "microforge", "build/build"), Some(2.5));
+        assert_eq!(r("wicket-medium", "wicket", "tests/tests"), Some(3.5), "tests/tests runs on wicket");
+        assert_eq!(r("wicket", "wicket", "tests/tests"), Some(3.5));
+        assert_eq!(r("wicket-medium", "wicket", "tests/clippy"), Some(3.0));
+        assert_eq!(r("wicket-medium", "wicket", "ci/clippy"), Some(2.75));
+        assert_eq!(r("wicket-small", "wicket", "ci/checks"), Some(1.5));
+        assert_eq!(r("wicket", "wicket", "build/build"), Some(3.25));
+        assert_eq!(r("rust", "footprint", "ci/test"), Some(3.0));
+        assert_eq!(r("rust", "footprint", "build/build"), Some(1.5));
         // mf's own tests: compiling the unit-test harness peaks over 2 GiB (mf-pte4).
         assert_eq!(s.profiles["rust"].boxed.memory, "3g");
         // The web image has no cargo registry: its profile takes none of [ci]'s binds (mf-xxc),

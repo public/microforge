@@ -635,6 +635,14 @@ git config --global credential.https://home1.local:20000.helper \
   has room; `only = [...]` allows those nodes and no others (wicket refuses the spawn when none of
   them fits). Both go with every job box and its retry, beside the nodes mf avoids. For a heavy
   job on the fast machine: mf's own tests take about 4 minutes on home1 and 25 on ovh.
+- **CPU a job box reserves (sandbox = "spawn", mf-v3lw):** each job box's spawn carries
+  `limits.cpus_reserve` beside its unchanged `cpus` limit, so a node packs only the jobs it can run
+  and wall-clock tests don't flake. The numbers are fixed, per repo and job id, in the server's
+  mf.toml (`[ci.cpus_reserve.<repo>]`, see deploy/mf.toml.example). A job with no number reserves
+  its whole `cpus` limit; a number is held between 0.25 (the zone's floor, below which wicket
+  refuses a child) and the limit. `cpu_reserve = false` under `[ci]` asks for none: every box
+  reserves the zone's floor. A spawn wicket refuses for its `cpus_reserve` is asked again once
+  without it (one line in the job log), as for the memory reserve: a wrong number never fails CI.
 - **A warm cargo target directory (sandbox = "spawn", mf-9yp):** `warm_target = true` on a profile
   asks wicket's warm directories (wk-mb5un) for `/workspace/target` in each of its job boxes and
   sets `CARGO_TARGET_DIR` to it. The key is repo, job, path, image and toolchain (the profile's

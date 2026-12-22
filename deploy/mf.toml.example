@@ -95,6 +95,24 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # start_timeout_s = 300                         # a job's box must fetch its payload within this
 # [ci.profile.rust]
 # image = "microforge/ci-rust@sha256:..."
+#
+# What each job box reserves of its node's vCPUs (mf-v3lw), beside its `cpus` limit: fixed numbers
+# per repo and job id. A job with none reserves its whole `cpus` limit; a value is held to 0.25 (the
+# zone's floor) at least and its limit at most. `cpu_reserve = false` (under [ci]) asks for none:
+# every box then reserves the zone's floor.
+# cpu_reserve = true
+# [ci.cpus_reserve.microforge]
+# "ci/test" = 3                # job ids are workflow stem/job
+# "build/build" = 2.5
+# [ci.cpus_reserve.wicket]
+# "tests/tests" = 3.5
+# "tests/clippy" = 3
+# "ci/clippy" = 2.75
+# "ci/checks" = 1.5
+# "build/build" = 3.25
+# [ci.cpus_reserve.footprint]
+# "ci/test" = 3
+# "build/build" = 1.5
 
 # [wake]: who hears of mf's own trouble, where no branch is there to say who: a backup that
 # failed, or none that has worked for a day (mf-5y9). Actors, each reached at its linked wicket

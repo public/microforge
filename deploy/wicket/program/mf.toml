@@ -58,6 +58,24 @@ overlays = [
   "/usr/local/cargo/advisory-dbs:/workspace/.cargo/advisory-dbs",
 ]
 
+# What each job box reserves of its node's vCPUs (mf-v3lw, Alex 2026-12-22), beside its `cpus` limit:
+# fixed numbers per repo and job id (workflow stem/job); a job not listed reserves its whole limit.
+# `cpu_reserve = false` would put every box back at the zone's floor.
+[ci.cpus_reserve.microforge]
+"ci/test" = 3
+"build/build" = 2.5
+
+[ci.cpus_reserve.wicket]
+"tests/tests" = 3.5
+"tests/clippy" = 3
+"ci/clippy" = 2.75
+"ci/checks" = 1.5
+"build/build" = 3.25
+
+[ci.cpus_reserve.footprint]
+"ci/test" = 3
+"build/build" = 1.5
+
 # The box's gateway, the job feed's port (never mf's own), and how long a job's box has to fetch
 # its payload before the job ends as an error (a box that never started holds no slot for long).
 [ci.spawn]
