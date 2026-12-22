@@ -136,6 +136,97 @@
         assert_eq!(refs.get("refs/heads/agent/fake").as_deref(), Some(head.as_str()), "the branch was left where it was");
     }
 
+    /// A `Refs` whose next `fails` writes of a queue candidate ref fail, as git's update-ref does
+    /// on a packed-refs.lock race with gc's pack-refs (mf-erva).
+    struct FlakyRefs {
+        refs: crate::refs::testing::MemoryRefs,
+        fails: std::cell::Cell<u32>,
+        tried: std::cell::Cell<u32>,
+    }
+
+    impl Refs for FlakyRefs {
+        fn capabilities() -> crate::adapters::Capabilities {
+            crate::refs::testing::MemoryRefs::capabilities()
+        }
+        fn resolve(&self, full_ref: &str) -> Result<Option<String>> {
+            self.refs.resolve(full_ref)
+        }
+        fn swap(&self, full_ref: &str, new: Option<&str>, old: Option<&str>, msg: &str) -> Result<()> {
+            if full_ref.starts_with("refs/mf/queue/") && new.is_some() {
+                self.tried.set(self.tried.get() + 1);
+                if self.fails.get() > 0 {
+                    self.fails.set(self.fails.get() - 1);
+                    anyhow::bail!("cannot lock ref '{full_ref}': Unable to create 'packed-refs.lock': File exists");
+                }
+            }
+            self.refs.swap(full_ref, new, old, msg)
+        }
+        fn sync(&self) -> Result<()> {
+            self.refs.sync()
+        }
+    }
+
+    /// One queue step for repo "r" through `refs`, its error said on the first entry as `step` does.
+    fn step_reporting(f: &crate::testfx::Fx, refs: &dyn Refs) -> Result<()> {
+        let ci = crate::ci_results::testing::MemoryCi::new();
+        let _g = FILE.lock().unwrap();
+        let mut q = load(&f.forge).unwrap();
+        let before = q.clone();
+        let idx: Vec<usize> = q.iter().enumerate().filter(|(_, e)| e.open() && e.repo == "r").map(|(i, _)| i).collect();
+        let res = step_repo(&f.forge, "r", refs, &ci, &mut q, &idx);
+        if let Err(e) = &res {
+            q[idx[0]].why = format!("{e:#}");
+        }
+        let changed: Vec<&Entry> = q.iter().zip(before.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
+        save_changed(&f.forge, &changed).unwrap();
+        res
+    }
+
+    fn flaky_fixture(fails: u32) -> (crate::testfx::Fx, FlakyRefs) {
+        let f = fx();
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        // Two commits on main's branch point, so the candidate is a squash: a new commit only the
+        // candidate ref keeps.
+        f.commit("agent/flaky", Some("main"), "one");
+        let head = f.commit("agent/flaky", None, "two");
+        f.queue("agent/flaky");
+        let refs = FlakyRefs { refs: crate::refs::testing::MemoryRefs::new(), fails: fails.into(), tried: 0.into() };
+        refs.refs.put(MAIN, &main);
+        refs.refs.put("refs/heads/agent/flaky", &head);
+        (f, refs)
+    }
+
+    #[test]
+    fn a_candidate_refs_failed_write_is_tried_again_and_the_ref_is_set() {
+        // mf-erva: set_ref ignored update-ref's error, so a tested candidate could stand with no
+        // ref and be pruned before it landed. A failed write is tried again.
+        let (f, refs) = flaky_fixture(1);
+        step_reporting(&f, &refs).unwrap();
+        let e = f.entry("agent/flaky");
+        let cand = e.sha.clone().unwrap();
+        assert_eq!(e.state, "rebased", "{e:?}");
+        assert_eq!(refs.tried.get(), 2, "the write was tried again after the failure");
+        assert_eq!(refs.refs.get(&cand_ref(&e)).as_deref(), Some(cand.as_str()), "the candidate has its ref");
+    }
+
+    #[test]
+    fn a_candidate_ref_that_cannot_be_written_fails_the_step_and_leaves_no_unreferenced_candidate() {
+        // mf-erva: tries are bounded; when every one fails the step says so on the entry, and the
+        // entry is not left holding a candidate nothing refers to. The next step builds it again.
+        let (f, refs) = flaky_fixture(REF_TRIES);
+        let err = step_reporting(&f, &refs).unwrap_err();
+        assert_eq!(refs.tried.get(), REF_TRIES, "bounded");
+        assert!(format!("{err:#}").contains("packed-refs.lock"), "{err:#}");
+        let e = f.entry("agent/flaky");
+        assert_ne!(e.state, "rebased", "no candidate without its ref: {e:?}");
+        assert!(e.why.contains("failed 3 times") && e.why.contains("packed-refs.lock"), "the step is reported on the entry: {}", e.why);
+        // git recovers: the next step builds the candidate and sets its ref.
+        step_reporting(&f, &refs).unwrap();
+        let e = f.entry("agent/flaky");
+        assert_eq!(e.state, "rebased", "{e:?}");
+        assert_eq!(refs.refs.get(&cand_ref(&e)), e.sha);
+    }
+
     #[test]
     fn a_plain_fake_refs_adapter_drives_the_queue_and_its_config_lists_the_lost_checks() {
         use crate::adapters::{AdapterSpec, Catalog, RepoAdaptersConfig, resolve};

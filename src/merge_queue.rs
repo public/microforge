@@ -991,8 +991,37 @@ fn cand_ref(e: &Entry) -> String {
     format!("refs/mf/queue/{}", e.id)
 }
 
+/// Sets (or deletes) one of the queue's private refs, logging a failure: for refs whose loss
+/// costs nothing (a deleted candidate, a check). A candidate the queue tests uses
+/// `swap_retrying` itself, so that a lost write fails the step (mf-erva).
 fn set_ref(refs: &dyn Refs, name: &str, sha: Option<&str>) {
-    let _ = refs.swap(name, sha, None, "mf merge queue: candidate");
+    if let Err(e) = swap_retrying(refs, name, sha) {
+        eprintln!("mf merge queue: {name}: giving up: {e:#}");
+    }
+}
+
+/// How many times a queue ref's write is tried before it fails (mf-erva).
+const REF_TRIES: u32 = 3;
+
+/// Writes one of the queue's refs, tried again (bounded, with a short pause) when git refuses,
+/// say on a packed-refs.lock race with gc's pack-refs: a tested candidate with no ref may be
+/// pruned before it lands (mf-erva). Each failure is logged; the last is returned.
+fn swap_retrying(refs: &dyn Refs, name: &str, sha: Option<&str>) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match refs.swap(name, sha, None, "mf merge queue: candidate") {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let what = sha.map_or("deleting it".to_string(), |s| format!("setting it to {}", &s[..12.min(s.len())]));
+                eprintln!("mf merge queue: {name}: {what} failed (try {tries} of {REF_TRIES}): {e:#}");
+                if tries >= REF_TRIES {
+                    return Err(e.context(format!("{name}: {what} failed {REF_TRIES} times")));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(tries)));
+            }
+        }
+    }
 }
 
 /// One repo's queue as the queue page draws it (mf-jvr): the batch under test as one block (its
@@ -1813,7 +1842,9 @@ fn rebuild_candidate(
             Err(files) => return Ok(Err(files)),
         },
     };
-    set_ref(refs, &cand_ref(e), Some(&cand));
+    // No candidate without its ref: unreferenced, gc could prune it before it lands. The step
+    // fails instead, and the next one builds it again (mf-erva).
+    swap_retrying(refs, &cand_ref(e), Some(&cand))?;
     e.state = "rebased".into();
     e.head = Some(head.to_string());
     e.base = base.clone();
