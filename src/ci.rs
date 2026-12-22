@@ -4437,10 +4437,10 @@ right: 2</failure></testcase>
         feed.drop_slot("h2");
     }
 
-    #[test]
-    fn a_restart_that_cannot_ask_wicket_for_its_boxes_says_why_in_the_audit_and_job_logs() {
-        // mf-8o9.3.3: wicket's `children` is asked again before mf gives up; when it gives up the
-        // runs are queued again as before, but never silently.
+    /// A restart whose gateway answers `children` with an error, `children` (and `tools/list`
+    /// with `tools`, when given): how often it was asked, the box's job log, and the run's
+    /// `ci_unadopted` audit line, once mf gave up and queued the run again.
+    fn restart_unasked(children: &'static str, tools: Option<&'static [&'static str]>) -> (usize, String, String, String) {
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -4452,15 +4452,21 @@ right: 2</failure></testcase>
                 let mut body = String::new();
                 std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
                 let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-                let (err, text) = match v["params"]["name"].as_str().unwrap() {
-                    "expose" => (false, "exposed".to_string()),
-                    "children" => {
-                        a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        (true, "the control host is unreachable".to_string())
-                    }
-                    other => panic!("unexpected tool {other}"),
+                let result = if v["method"] == "tools/list" {
+                    let names = tools.expect("tools/list asked only after an unknown tool");
+                    serde_json::json!({ "tools": names.iter().map(|n| serde_json::json!({ "name": n, "inputSchema": {} })).collect::<Vec<_>>() })
+                } else {
+                    let (err, text) = match v["params"]["name"].as_str().unwrap() {
+                        "expose" => (false, "exposed".to_string()),
+                        "children" => {
+                            a.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            (true, children.to_string())
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    };
+                    serde_json::json!({ "isError": err, "content": [{ "type": "text", "text": text }] })
                 };
-                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": err, "content": [{ "type": "text", "text": text }] } });
+                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": result });
                 req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
             }
         });
@@ -4497,13 +4503,34 @@ right: 2</failure></testcase>
         crate::store::spawn_box_add(&crate::store::open(&f.forge.root.dir).unwrap(), &b).unwrap();
         let (adoptions, _) = adopt_boxes(&f.forge, &[]);
         assert!(adoptions.is_empty());
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3, "asked three times before giving up");
         let said = std::fs::read_to_string(&log).unwrap();
-        assert!(said.contains("couldn't ask wicket which of its boxes still run") && said.contains("the control host is unreachable"), "{said}");
         let (audit, _) = crate::audit::read(&f.bare).unwrap();
-        let line = audit.lines().find(|l| l.contains("\"ci_unadopted\"")).unwrap_or_else(|| panic!("an audit event: {audit}"));
-        assert!(line.contains(&sha) && line.contains("couldn't ask wicket"), "{line}");
+        let line = audit.lines().find(|l| l.contains("\"ci_unadopted\"")).unwrap_or_else(|| panic!("an audit event: {audit}")).to_string();
         feed.drop_slot("u1");
+        (asked.load(std::sync::atomic::Ordering::SeqCst), said, line, sha)
+    }
+
+    #[test]
+    fn a_restart_that_cannot_ask_wicket_for_its_boxes_says_why_in_the_audit_and_job_logs() {
+        // mf-8o9.3.3: wicket's `children` is asked again before mf gives up; when it gives up the
+        // runs are queued again as before, but never silently.
+        let (asked, said, line, sha) = restart_unasked("the control host is unreachable", None);
+        assert_eq!(asked, 3, "asked three times before giving up");
+        assert!(said.contains("couldn't ask wicket which of its boxes still run") && said.contains("the control host is unreachable"), "{said}");
+        assert!(line.contains(&sha) && line.contains("couldn't ask wicket"), "{line}");
+    }
+
+    #[test]
+    fn a_restart_whose_gateway_has_no_children_tool_asks_once_and_says_which_tools_it_has() {
+        // mf-eanc: wicket answered `unknown tool children` at every restart, and mf asked twice
+        // more as if it were passing; asking again can't mend it, and the log said nothing of
+        // what the gateway does offer mf's box.
+        let (asked, said, line, sha) = restart_unasked("unknown tool children", Some(&["spawn", "expose", "await_message"]));
+        assert_eq!(asked, 1, "a gateway without the tool isn't asked again");
+        for s in [&said, &line] {
+            assert!(s.contains("unknown tool children") && s.contains("no `children` tool") && s.contains("spawn, expose, await_message"), "{s}");
+        }
+        assert!(line.contains(&sha), "{line}");
     }
 
     #[test]

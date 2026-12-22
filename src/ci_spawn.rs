@@ -1307,7 +1307,30 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
 
 /// One tools/call on the gateway: the text of its answer, or an error with it.
 pub fn call(gateway: &str, tool: &str, args: Value, timeout: Duration) -> Result<String> {
-    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let r = rpc(gateway, tool, "tools/call", json!({ "name": tool, "arguments": args }), timeout)?;
+    let said: String = r["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
+    if r["isError"].as_bool() == Some(true) {
+        bail!("gateway {tool}: {said}");
+    }
+    Ok(said)
+}
+
+/// The names of the tools the gateway offers this box (tools/list), for saying what it has when
+/// it doesn't know one mf calls (mf-eanc).
+pub fn tools(gateway: &str, timeout: Duration) -> Result<Vec<String>> {
+    let r = rpc(gateway, "tools/list", "tools/list", json!({}), timeout)?;
+    Ok(r["tools"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().map(str::to_string)).collect())
+}
+
+/// Whether a gateway call failed because the gateway has no such tool: not something asking
+/// again mends (mf-eanc: wicket answered `unknown tool children` at every restart).
+pub fn unknown_tool(e: &anyhow::Error) -> bool {
+    format!("{e:#}").to_ascii_lowercase().contains("unknown tool")
+}
+
+/// One JSON-RPC request to the gateway: its `result`. `tool` names it in errors.
+fn rpc(gateway: &str, tool: &str, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let agent = ureq::AgentBuilder::new().timeout(timeout).try_proxy_from_env(false).build();
     let resp = agent
         .post(gateway)
@@ -1332,12 +1355,7 @@ pub fn call(gateway: &str, tool: &str, args: Value, timeout: Duration) -> Result
     if let Some(e) = v.get("error") {
         bail!("gateway {tool}: {e}");
     }
-    let r = &v["result"];
-    let said: String = r["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
-    if r["isError"].as_bool() == Some(true) {
-        bail!("gateway {tool}: {said}");
-    }
-    Ok(said)
+    Ok(v["result"].clone())
 }
 
 /// Children's ends, by every run id their message names, until their job reads them. Bounded

@@ -297,13 +297,22 @@ const CHILDREN_TRIES: u32 = 3;
 const CHILDREN_BACKOFF: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(5) };
 
 /// wicket's `children`, asked again after a failure (mf-8o9.3.3): a gateway briefly away must not
-/// cost the restart every running box.
+/// cost the restart every running box. A gateway without the tool isn't asked again: it says
+/// which tools it has instead (mf-eanc), so the restart's log shows what changed.
 fn children_retrying(r: &ci_spawn::SpawnRunner) -> Result<HashMap<String, bool>> {
     let mut tries = 0;
     loop {
         tries += 1;
         match ci_spawn::children_running(r) {
             Ok(m) => return Ok(m),
+            Err(e) if ci_spawn::unknown_tool(&e) => {
+                let has = match ci_spawn::tools(&r.gateway, Duration::from_secs(30)) {
+                    Ok(t) if t.is_empty() => "it lists no tools".to_string(),
+                    Ok(t) => format!("it offers this box: {}", t.join(", ")),
+                    Err(l) => format!("listing its tools failed too: {l:#}"),
+                };
+                return Err(e.context(format!("wicket's gateway has no `children` tool for mf's box; {has}")));
+            }
             Err(e) if tries >= CHILDREN_TRIES => return Err(e.context(format!("asked {tries} times"))),
             Err(e) => {
                 eprintln!("mf ci: asking wicket for the boxes a stopped server started (try {tries} of {CHILDREN_TRIES}): {e:#}");

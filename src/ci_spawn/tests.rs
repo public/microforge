@@ -1231,6 +1231,37 @@
     }
 
     #[test]
+    fn childrens_answer_as_wicket_gives_it_today_reads_through_the_gateway() {
+        // mf-eanc: the answer mf relies on to adopt boxes across a restart, as wicket's gateway
+        // sends it (2026-12-21): a JSON-RPC result whose text is `{"children": [...]}`, every
+        // field present, nulls included. tools/list's names, and an unknown tool told apart.
+        let today = r#"{"children":[{"run":"run_01live","name":"mf-ci-a","kind":"program","state":"running","exit":null,"meta":null,"started_at":1797894346,"ended_at":null,"adopted_from":null,"survive_parent":{"grace":"1h"}},{"run":"run_01done","name":"mf-ci-b","kind":"program","state":"ended","exit":{"status":"ok","code":0},"meta":null,"started_at":1797894000,"ended_at":1797894300,"adopted_from":null,"survive_parent":{"grace":"1h"}}]}"#;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let result = match (v["method"].as_str().unwrap(), v["params"]["name"].as_str()) {
+                    ("tools/call", Some("children")) => json!({ "content": [{ "type": "text", "text": today }] }),
+                    ("tools/call", Some(other)) => json!({ "isError": true, "content": [{ "type": "text", "text": format!("unknown tool {other}") }] }),
+                    ("tools/list", _) => json!({ "tools": [{ "name": "spawn", "inputSchema": {} }, { "name": "children", "inputSchema": {} }] }),
+                    other => panic!("unexpected {other:?}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": result });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        let m = parse_children(&call(&gw, "children", json!({}), Duration::from_secs(5)).unwrap());
+        assert_eq!((m.get("run_01live"), m.get("run_01done")), (Some(&true), Some(&false)), "{m:?}");
+        assert_eq!(tools(&gw, Duration::from_secs(5)).unwrap(), ["spawn", "children"]);
+        let e = call(&gw, "childs", json!({}), Duration::from_secs(5)).unwrap_err();
+        assert!(unknown_tool(&e), "{e:#}");
+        assert!(!unknown_tool(&anyhow::anyhow!("gateway children: the control host is unreachable")));
+    }
+
+    #[test]
     fn run_ids_are_read_from_spawns_answer() {
         assert_eq!(first_run_id("started program mf-ci-x: run run_01m8abc, zone z").as_deref(), Some("run_01m8abc"));
         assert_eq!(first_run_id("no id"), None);
