@@ -1135,6 +1135,38 @@
     }
 
     #[test]
+    fn a_warm_target_newer_than_the_checkout_still_builds_the_checkout() {
+        // mf-hkqy: the checkout is made before the box waits for room; a warm base published
+        // meanwhile (built from other code at the same path) has fingerprints newer than the
+        // checkout's files, and cargo built nothing (run 8112). warm_fresh_sources' lines, run as
+        // run.sh runs them, make cargo build what the checkout holds.
+        let d = tempfile::tempdir().unwrap();
+        let work = d.path().join("work");
+        let target = d.path().join("target");
+        std::fs::create_dir_all(work.join("src")).unwrap();
+        std::fs::write(work.join("Cargo.toml"), "[package]\nname = \"hkqy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n").unwrap();
+        let main_rs = work.join("src/main.rs");
+        let cargo = |what: &str| {
+            let out = std::process::Command::new("cargo").args([what, "--offline", "--quiet"]).current_dir(&work).env("CARGO_TARGET_DIR", &target).env_remove("RUSTFLAGS").output().unwrap();
+            assert!(out.status.success(), "cargo {what}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // The warm base: another commit's code, built at the checkout's path.
+        std::fs::write(&main_rs, "fn main() { println!(\"warm base\"); }\n").unwrap();
+        assert_eq!(cargo("run"), "warm base");
+        // The checkout, written before that base was built (its files' mtimes are older).
+        std::fs::write(&main_rs, "fn main() { println!(\"checkout\"); }\n").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for f in [&main_rs, &work.join("Cargo.toml")] {
+            std::fs::File::options().write(true).open(f).unwrap().set_modified(old).unwrap();
+        }
+        let script = format!("export MF_BOX='{}'\n{}", d.path().display(), warm_fresh_sources());
+        let out = std::process::Command::new("bash").arg("-c").arg(&script).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("touched the checkout's files"), "{out:?}");
+        assert_eq!(cargo("run"), "checkout", "the job builds its checkout, not the warm base");
+    }
+
+    #[test]
     fn a_refused_offer_fails_with_wickets_answer_and_is_asked_again() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());

@@ -1609,6 +1609,16 @@ done
     )
 }
 
+/// Shell lines for a job box's run.sh when it has warm directories (mf-hkqy): every file of the
+/// checkout gets the job's start as its mtime. The checkout is made before the box waits for room,
+/// and a warm base published meanwhile has fingerprints newer than its files, so cargo would build
+/// nothing and the job would test, lint or sign the warm base's code (run 8112: mf-main 72dc91ad
+/// and 2f92478a hold the same binary). Touched, the workspace's own crates are rebuilt from the
+/// checkout; what it doesn't hold (registry crates) stays warm. `.git` is left alone.
+pub fn warm_fresh_sources() -> &'static str {
+    "if [ -d \"$MF_BOX/work\" ]; then\n  find \"$MF_BOX/work\" -path \"$MF_BOX/work/.git\" -prune -o -exec touch -c -h {} + 2>/dev/null\n  echo \"microforge: warm: touched the checkout's files, so a warm base newer than the checkout can't stand in for it (mf-hkqy)\"\nfi\n"
+}
+
 /// The `warm` list of a spawn's zone.
 fn warm_json(warm: &[Warm]) -> Value {
     warm.iter().map(|w| json!({ "path": w.path, "key": w.key, "publish": w.publish })).collect()

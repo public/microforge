@@ -3027,6 +3027,8 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             // What the box finds there at start says whether a base was mounted (mf-9yp.2).
             let paths: Vec<&str> = warm_decl.iter().map(|w| w.path.as_str()).collect();
             prelude = git_lines_first(&prelude, &ci_spawn::warm_probe(&paths));
+            // And the checkout is newer than any base mounted there (mf-hkqy).
+            prelude = git_lines_first(&prelude, ci_spawn::warm_fresh_sources());
         }
         if let Some(p) = publish {
             prelude = with_publish_upload(&prelude, "\"$MF_BOX\"", &p.files);
@@ -5403,6 +5405,9 @@ test -z "$(git ls-remote origin)"
         let run_sh = |i: usize| std::fs::read_to_string(boxes.join(format!("box{i}/run.sh"))).unwrap();
         assert!(run_sh(0).contains("export CARGO_TARGET_DIR=/workspace/target"), "{}", run_sh(0));
         assert!(!run_sh(1).contains("CARGO_TARGET_DIR"), "{}", run_sh(1));
+        // mf-hkqy: a warm box touches its checkout first, so a newer warm base can't stand in for it.
+        assert!(run_sh(0).contains(ci_spawn::warm_fresh_sources()), "{}", run_sh(0));
+        assert!(!run_sh(1).contains("touch -c"), "a cold box touches nothing: {}", run_sh(1));
     }
 
     #[test]
