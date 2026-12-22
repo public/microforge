@@ -58,14 +58,16 @@ wider than the token that mints it), and pipe one into wicket's vault for a box 
 
 ## Keep it running, deploy main
 
-`mf-wicket.service` (a systemd user unit) runs `wicket run mf.yaml` from
-`~/.local/share/microforge/wicket/current` and starts it again whenever it ends, until wicket keeps
-programs running itself (wicket wk-57mdt). `deploy.sh` deploys `main` when it moves (home1's main
+mf is a wicket **standing program** (mf-mcc, wicket wk-57mdt): wicket keeps one run of it going and
+starts it again when it ends, with `restart: { min_wait: 5s, max_wait: 1m }` from `mf.yaml`; no
+systemd unit supervises it. [STANDING-PROGRAM.md](STANDING-PROGRAM.md) has the switch from the old
+unit, the commands and the rollback. `deploy.sh` deploys `main` when it moves (home1's main
 deploy CI job runs it; there is no retry timer installed, so a deploy that did not finish is
 retried by the next main deploy or by hand): it builds the commit as the program (`build.sh`), pins
-its digest in a copy of `mf.yaml` under `~/.local/share/microforge/wicket/<commit>/`, points
-`current` at it, restarts the unit, and points `current` back if mf doesn't answer `MF_URL/livez`
-over HTTPS within two minutes (liveness stays outside the request slots, so a busy server isn't
+its digest in a copy of `mf.yaml` under `~/.local/share/microforge/wicket/<commit>/`, runs `wicket program install --node home1` the first time and `wicket program deploy mf <manifest>`
+after (the running mf gets SIGTERM, and the new one starts once it has ended), and deploys the
+previous commit's manifest again (rollback) if mf doesn't hold its public name and answer
+`MF_URL/livez` over HTTPS within two minutes (liveness stays outside the request slots, so a busy server isn't
 rolled back; `/healthz` is the health view). Before stopping the running mf, it checks that home1
 has room for another box of mf's own size beside it (a one-line `wicket run` probe). If the refusal
 says there is no room, it turns CI's drain on with a lease (`mf ci drain --for 300`: no new runs
@@ -86,10 +88,7 @@ owner token (no agent name, not read-only, not `--no-merge`): turning the drain 
 directory and switches nothing.
 
 ```sh
-cp deploy/wicket/mf-wicket.service ~/.config/systemd/user/
 install -m 755 deploy/wicket/deploy.sh ~/.local/share/microforge/wicket/
-systemctl --user daemon-reload
-systemctl --user enable --now mf-wicket
 # Optional five-minute timer where one is wanted (not installed on home1):
 # cp deploy/wicket/mf-wicket-deploy.{service,timer} ~/.config/systemd/user/
 # systemctl --user enable --now mf-wicket-deploy.timer
@@ -99,8 +98,8 @@ A restart no longer stops a CI job's box: a job's box survives mf's run (wicket 
 
 ## What it can't do yet
 
-- **Stay up by itself.** A run lives as long as its `wicket run` process and stops at
-  `limits.timeout` (720h); `mf-wicket.service` above starts it again (wicket wk-57mdt).
+- **Stay up by itself.** Done: wicket restarts the standing program when it ends (at
+  `limits.timeout` 720h, a crash, a deploy), within `restart.min_wait`..`max_wait`.
 - **CI.** `mf-start` turns it off on a fresh data root (`sandbox = "off"`, from mf-7b2.3):
   `sandbox = "bwrap"` can't nest in a box, and `sandbox = "wicket"` runs `wicket run` on the host.
   From inside a box, mf needs an executor that starts each job's box through the gateway's `spawn`

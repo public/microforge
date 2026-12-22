@@ -2,8 +2,10 @@
 # Tests deploy.sh's room preflight (mf-wjg, mf-8o9.4): with room it probes before stopping mf and
 # deploys without touching CI's drain; with no room it leases CI's drain (--for, renewed before a
 # probe), waits for the probe to pass (bounded), then deploys and turns the drain off however it
-# ends (success, main moving on, timeout, or a broken probe). A zero poll is rejected. Fakes
-# git/sg/systemctl/curl/mf; the host's functions are real shell and jq.
+# ends (success, main moving on, timeout, or a broken probe). A zero poll is rejected. mf is a wicket
+# standing program (mf-mcc): it deploys with `wicket program deploy mf`, installs the first time,
+# and a deploy whose mf never comes back deploys the previous manifest again (rollback, case 8). Fakes
+# git/sg/curl/mf; the host's functions are real shell and jq.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -85,35 +87,49 @@ case $cmd in
   *build.sh*)
     echo "$DIGEST"; exit 0 ;;
   *"wicket names list --json"*)
-    if [ -f "$T/restarted" ]; then
-      echo '[{"kind":"public","status":"live","owner":{"zone":"mf","holder":"run_new"}}]'
-    else
-      echo '[{"kind":"public","status":"live","owner":{"zone":"mf","holder":"run_old"}}]'
+    if [ -n "${NOHOLDER:-}" ] && [ ! -f "$T/holder" ]; then echo '[]'; exit 0; fi
+    printf '[{"kind":"public","status":"live","owner":{"zone":"mf","holder":"%s"}}]\n' "$(cat "$T/holder" 2>/dev/null || echo run_old)"
+    exit 0 ;;
+  *"wicket program list --json"*)
+    [ "${PROG:-installed}" != fail ] || { echo "wicket: daemon unreachable" >&2; exit 1; }
+    if [ "${PROG:-installed}" = none ]; then echo '[]'; else echo '[{"name":"mf","digest":"sha256:x"}]'; fi
+    exit 0 ;;
+  *"wicket program install --node "*|*"wicket program deploy mf "*)
+    # The manifest's directory is the commit's: log which, and move the name to a new run unless
+    # that commit is the BAD one (its mf never comes back).
+    m=$(printf '%s\n' "$cmd" | sed -n "s/.* '\([^']*\)\/mf.yaml'.*/\1/p" | head -1)
+    c=$(basename "$m")
+    case "$cmd" in *"program install"*) kind=install ;; *) kind=deploy ;; esac
+    if [ "$kind" = deploy ] && [ -n "${REFUSE:-}" ]; then echo "wicket: manifest refused" >&2; exit 1; fi
+    echo "program $kind mf $c" >> "$T/log"
+    [ -e "$T/restarted" ] || : > "$T/restarted"
+    if [ "$c" != "${BAD_SHA:-none}" ]; then
+      n=$(cat "$T/runs" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\n' "$n" > "$T/runs"
+      echo "run_$n" > "$T/holder"
     fi
     exit 0 ;;
-  *"wicket stop "*) echo "stop $(printf '%s\n' "$cmd" | awk '{print $3}')" >> "$T/log"; exit 0 ;;
   *) echo "unexpected sg command: $cmd" >&2; exit 2 ;;
 esac
 SG
 cat > "$T/bin/systemctl" <<'SYS'
 #!/bin/sh
-echo "systemctl $*" >> "$T/log"
-: > "$T/restarted"
-exit 0
+# Only `--user is-active --quiet mf-wicket` is ever asked: the old unit, active when UNIT_ACTIVE=1.
+[ "${UNIT_ACTIVE:-0}" = 1 ]
 SYS
 cat > "$T/bin/curl" <<'CURL'
 #!/bin/sh
 exit 0
 CURL
-chmod +x "$T/bin/git" "$T/bin/sg" "$T/bin/systemctl" "$T/bin/curl"
+chmod +x "$T/bin/git" "$T/bin/sg" "$T/bin/curl" "$T/bin/systemctl"
 export T SHA DIGEST REAL="$repo"
 # CI runs its jobs with MF_JOB (the job id) and MF_SHA set: clear the deploy inputs this test does
 # not set itself, so deploy.sh takes its normal path except where a case asks for MF_JOB.
 unset MF_JOB MF_SHA MF_BASE MF_REF MF_CA_FILE MF_TOKEN_FILE MF_DEPLOY_PREPARE_ONLY \
   MF_DEPLOY_ROOM_WAIT_S MF_DEPLOY_ROOM_POLL_S MF_DEPLOY_ROOM_DEFER_MAX \
-  ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL
+  ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL PROG BAD_SHA REFUSE NOHOLDER UNIT_ACTIVE MF_DEPLOY_INSTALL
+export MF_DEPLOY_HEALTH_TRIES=3 MF_DEPLOY_HEALTH_POLL_S=1
 export MF_URL=https://mf.test MF_TOKEN=x MF_SHARE="$T/share" PATH="$T/bin:$PATH"
-reset_t() { rm -rf "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/probe.yaml" "$T/lsremote"; }
+reset_t() { rm -rf "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote"; }
 run_deploy() { sh "$here/deploy.sh"; }
 
 # 0. The false timer wording is gone and no deferral counter remains.
@@ -132,10 +148,10 @@ grep -q 'room for another 2g box opened after .*s waiting with CI drained; deplo
 check "two probes (no room, then room)" "$(grep -c '^probe$' "$T/log" || true)" 2
 check "drain lease turned on and renewed" "$(grep -c '^mf ci drain --for 42$' "$T/log" || true)" 2
 check "drain turned off once" "$(grep -c '^mf ci drain --off$' "$T/log" || true)" 1
-p1=$(line probe 1); on=$(line 'mf ci drain --for 42' 1); renew=$(line 'mf ci drain --for 42' 2); p2=$(line probe 2); stop=$(line 'stop run_old' 1); restart=$(line 'systemctl --user restart mf-wicket' 1); off=$(line 'mf ci drain --off' 1)
+p1=$(line probe 1); on=$(line 'mf ci drain --for 42' 1); renew=$(line 'mf ci drain --for 42' 2); p2=$(line probe 2); stop=$(line "program deploy mf $SHA" 1); restart=$stop; off=$(line 'mf ci drain --off' 1)
 [ -n "$p1" ] && [ -n "$on" ] && [ -n "$renew" ] && [ -n "$p2" ] && [ -n "$stop" ] && [ -n "$restart" ] && [ -n "$off" ] \
-  && [ "$p1" -lt "$on" ] && [ "$on" -lt "$renew" ] && [ "$renew" -lt "$p2" ] && [ "$p2" -lt "$stop" ] && [ "$stop" -lt "$restart" ] && [ "$restart" -lt "$off" ] \
-  && echo "ok   probe, leased drain on, renewal, probe, stop, restart, drain off in order" || { echo "FAIL order: $(events)"; fail=1; }
+  && [ "$p1" -lt "$on" ] && [ "$on" -lt "$renew" ] && [ "$renew" -lt "$p2" ] && [ "$p2" -lt "$stop" ] && [ "$stop" -le "$restart" ] && [ "$restart" -lt "$off" ] \
+  && echo "ok   probe, leased drain on, renewal, probe, program deploy, drain off in order" || { echo "FAIL order: $(events)"; fail=1; }
 check "the new commit is deployed" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)" "$SHA"
 check "the new manifest pins the built digest" "$(grep -c "^  digest: $DIGEST$" "$T/share/wicket/$SHA/mf.yaml" || true)" 1
 grep -q 'name: mf-deploy-room-check' "$T/probe.yaml" && grep -Eq 'memory: 2g, cpus: [0-9]+' "$T/probe.yaml" && grep -q 'publish: "true"' "$T/probe.yaml" && echo "ok   the probe asks for mf's own size on home1" || { echo "FAIL probe manifest: $(cat "$T/probe.yaml" 2>/dev/null)"; fail=1; }
@@ -153,15 +169,15 @@ grep -q 'still no room on home1 for another 2g box beside mf after 0s waiting wi
 check "timed-out wait probed once" "$(grep -c '^probe$' "$T/log" || true)" 1
 check "timed-out wait drained once" "$(grep -c '^mf ci drain --for ' "$T/log" || true)" 1
 check "timed-out wait turned the drain off" "$(grep -c '^mf ci drain --off$' "$T/log" || true)" 1
-check "timed-out wait stops nothing" "$(grep -c 'stop run_old\|systemctl ' "$T/log" || true)" 0
+check "timed-out wait stops nothing" "$(grep -c 'program deploy\|program install' "$T/log" || true)" 0
 [ ! -e "$T/share/wicket/current" ] && [ ! -e "$T/share/wicket/deployed" ] && echo "ok   timed-out wait switches nothing" || { echo "FAIL timed-out wait switched current/deployed"; fail=1; }
 
 # 2. Room at once: the probe runs before mf is stopped, deploys, and never touches CI's drain.
 reset_t
 ROOM_MODE=ok run_deploy > "$T/out2" 2>&1 || { echo "FAIL deploy with room exited $?"; cat "$T/out2"; fail=1; }
-probe=$(line probe 1); stop=$(line 'stop run_old' 1); restart=$(line 'systemctl --user restart mf-wicket' 1)
-[ -n "$probe" ] && [ -n "$stop" ] && [ -n "$restart" ] && [ "$probe" -lt "$stop" ] && [ "$stop" -lt "$restart" ] \
-  && echo "ok   room is checked before mf is stopped, then restarted" || { echo "FAIL order: $(events)"; fail=1; }
+probe=$(line probe 1); stop=$(line "program deploy mf $SHA" 1); restart=$stop
+[ -n "$probe" ] && [ -n "$stop" ] && [ -n "$restart" ] && [ "$probe" -lt "$stop" ] \
+  && echo "ok   room is checked before mf is deployed" || { echo "FAIL order: $(events)"; fail=1; }
 check "with room no drain is touched" "$(grep -c '^mf ci drain' "$T/log" || true)" 0
 check "the new commit is deployed" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)" "$SHA"
 check "the new manifest pins the built digest" "$(grep -c "^  digest: $DIGEST$" "$T/share/wicket/$SHA/mf.yaml" || true)" 1
@@ -174,7 +190,7 @@ else
   echo "ok   a broken probe exits non-zero"
 fi
 grep -q 'room check failed (exit 1, not a no-room refusal)' "$T/out3" && echo "ok   a broken probe says so" || { echo "FAIL bad probe output: $(cat "$T/out3")"; fail=1; }
-check "a broken probe stops nothing" "$(grep -c 'stop run_old\|systemctl ' "$T/log" || true)" 0
+check "a broken probe stops nothing" "$(grep -c 'program deploy\|program install' "$T/log" || true)" 0
 check "a broken probe touches no drain" "$(grep -c '^mf ci drain' "$T/log" || true)" 0
 [ ! -e "$T/share/wicket/current" ] && echo "ok   a broken probe switches nothing" || { echo "FAIL broken probe switched current"; fail=1; }
 
@@ -189,14 +205,14 @@ grep -q 'room check failed (exit 1, not a no-room refusal) while waiting for roo
 check "broken-after probed twice" "$(grep -c '^probe$' "$T/log" || true)" 2
 check "broken-after leased drain on and renewed once" "$(grep -c '^mf ci drain --for ' "$T/log" || true)" 2
 check "broken-after turned the drain off" "$(grep -c '^mf ci drain --off$' "$T/log" || true)" 1
-check "broken-after stops nothing" "$(grep -c 'stop run_old\|systemctl ' "$T/log" || true)" 0
+check "broken-after stops nothing" "$(grep -c 'program deploy\|program install' "$T/log" || true)" 0
 
 # 5. A deploy job whose main moves on while waiting for room does not restart, and turns the drain off.
 reset_t
 MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 ROOM_MODE=once MF_DEPLOY_ROOM_WAIT_S=5 MF_DEPLOY_ROOM_POLL_S=1 run_deploy > "$T/out5" 2>&1 || { echo "FAIL moved-main wait exited $?"; cat "$T/out5"; fail=1; }
 grep -q 'main or the deployed commit moved past .* while waiting for room; not restarting' "$T/out5" && echo "ok   a moved main leaves the restart to the newer deploy" || { echo "FAIL moved-main output: $(cat "$T/out5")"; fail=1; }
 check "moved-main enabled/renewed then disabled drain" "$(grep -c '^mf ci drain --for ' "$T/log" || true)/$(grep -c '^mf ci drain --off$' "$T/log" || true)" "2/1"
-check "moved-main stops nothing" "$(grep -c 'stop run_old\|systemctl ' "$T/log" || true)" 0
+check "moved-main stops nothing" "$(grep -c 'program deploy\|program install' "$T/log" || true)" 0
 
 # 6. Failing to turn the drain on fails loudly and leaves the old mf serving.
 reset_t
@@ -206,7 +222,7 @@ else
   echo "ok   failed drain-on exits non-zero"
 fi
 grep -q "turning CI's drain on failed" "$T/out6" && echo "ok   failed drain-on says so" || { echo "FAIL drain-on output: $(cat "$T/out6")"; fail=1; }
-check "failed drain-on probes once and stops nothing" "$(grep -c '^probe$' "$T/log" || true)/$(grep -c 'stop run_old\|systemctl ' "$T/log" || true)" "1/0"
+check "failed drain-on probes once and stops nothing" "$(grep -c '^probe$' "$T/log" || true)/$(grep -c 'program deploy\|program install' "$T/log" || true)" "1/0"
 [ ! -e "$T/share/wicket/current" ] && echo "ok   failed drain-on switches nothing" || { echo "FAIL failed drain-on switched current"; fail=1; }
 
 # 7. A zero poll would spin: reject it before draining.
@@ -218,6 +234,81 @@ else
 fi
 grep -q 'MF_DEPLOY_ROOM_POLL_S must be seconds (1 or more)' "$T/out7" && echo "ok   zero poll is rejected" || { echo "FAIL zero poll output: $(cat "$T/out7")"; fail=1; }
 check "zero poll probes once and never drains" "$(grep -c '^probe$' "$T/log" || true)/$(grep -c '^mf ci drain' "$T/log" || true)" "1/0"
-check "zero poll stops nothing" "$(grep -c 'stop run_old\|systemctl ' "$T/log" || true)" 0
+check "zero poll stops nothing" "$(grep -c 'program deploy\|program install' "$T/log" || true)" 0
+
+# 8. Rollback (mf-mcc): a deploy whose mf never holds the name again deploys the PREVIOUS commit's
+# manifest, waits for it to hold the name, exits 1, and leaves `deployed` and `current` on the
+# previous commit. A first deploy goes through, then the second one is the bad build.
+SHA2=3333333333333333333333333333333333333333
+reset_t
+ROOM_MODE=ok run_deploy > "$T/out8a" 2>&1 || { echo "FAIL rollback case: the first deploy exited $?"; cat "$T/out8a"; fail=1; }
+check "rollback case: the first commit is deployed" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)" "$SHA"
+if SHA=$SHA2 BAD_SHA=$SHA2 ROOM_MODE=ok run_deploy > "$T/out8" 2>&1; then
+  echo "FAIL a deploy whose mf never came back exited 0"; fail=1
+else
+  echo "ok   a deploy whose mf never came back exits non-zero"
+fi
+grep -q "mf did not come back on $SHA2; deploying .*$SHA's manifest again" "$T/out8" && grep -q "rolled back to .*$SHA; $SHA2 is not deployed" "$T/out8" \
+  && echo "ok   it says it rolled back" || { echo "FAIL rollback output: $(cat "$T/out8")"; fail=1; }
+check "rollback deploys the bad commit, then the previous one" "$(grep '^program deploy mf' "$T/log" | tail -2 | tr '\n' ' ')" "program deploy mf $SHA2 program deploy mf $SHA "
+check "the previous commit stays deployed" "$(cat "$T/share/wicket/deployed")" "$SHA"
+check "current points at the previous commit" "$(basename "$(readlink "$T/share/wicket/current")")" "$SHA"
+check "the rollback brought a new run up" "$(cat "$T/holder")" "run_2"
+
+# 8b. With nothing to roll back to, a build that never comes back is said so and exits 1.
+reset_t
+if SHA=$SHA2 BAD_SHA=$SHA2 ROOM_MODE=ok run_deploy > "$T/out8b" 2>&1; then
+  echo "FAIL a first deploy that never came back exited 0"; fail=1
+else
+  echo "ok   a first deploy that never came back exits non-zero"
+fi
+grep -q 'nothing to deploy back to' "$T/out8b" && echo "ok   it says there is nothing to roll back to" || { echo "FAIL no-prev output: $(cat "$T/out8b")"; fail=1; }
+check "no rollback deploy without a previous commit" "$(grep -c '^program deploy mf' "$T/log" || true)" 1
+
+# 9. mf not yet a standing program and nothing serves it: the first deploy installs it on home1.
+reset_t
+NOHOLDER=1 PROG=none ROOM_MODE=ok run_deploy > "$T/out9" 2>&1 || { echo "FAIL install case exited $?"; cat "$T/out9"; fail=1; }
+check "the first deploy installs mf" "$(grep -c "^program install mf $SHA\$" "$T/log" || true)/$(grep -c '^program deploy' "$T/log" || true)" "1/0"
+check "the installed commit is recorded" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)" "$SHA"
+
+# 9b. Not installed but a run holds mf's name (the old unit's): never install beside it, switch nothing.
+reset_t
+if PROG=none ROOM_MODE=ok run_deploy > "$T/out9b" 2>&1; then echo "FAIL install beside a serving mf exited 0"; fail=1; else echo "ok   install beside a serving mf exits non-zero"; fi
+grep -q 'not a wicket standing program yet' "$T/out9b" && grep -q 'STANDING-PROGRAM.md' "$T/out9b" && echo "ok   it points to STANDING-PROGRAM.md" || { echo "FAIL 9b output: $(cat "$T/out9b")"; fail=1; }
+check "9b installs and deploys nothing" "$(grep -c '^program ' "$T/log" || true)" 0
+[ ! -e "$T/share/wicket/current" ] && [ ! -e "$T/share/wicket/deployed" ] && echo "ok   9b switches nothing" || { echo "FAIL 9b switched"; fail=1; }
+
+# 9c. The old unit active, no run seen holding the name: same refusal.
+reset_t
+if UNIT_ACTIVE=1 NOHOLDER=1 PROG=none ROOM_MODE=ok run_deploy > "$T/out9c" 2>&1; then echo "FAIL install beside an active unit exited 0"; fail=1; else echo "ok   install beside an active unit exits non-zero"; fi
+check "9c installs nothing" "$(grep -c '^program ' "$T/log" || true)" 0
+
+# 9d. MF_DEPLOY_INSTALL=1 is the explicit override.
+reset_t
+MF_DEPLOY_INSTALL=1 PROG=none ROOM_MODE=ok run_deploy > "$T/out9d" 2>&1 || { echo "FAIL forced install exited $?"; cat "$T/out9d"; fail=1; }
+check "MF_DEPLOY_INSTALL=1 installs" "$(grep -c "^program install mf $SHA\$" "$T/log" || true)" 1
+
+# 9e. A failing `wicket program list` is an error, not "not installed".
+reset_t
+if PROG=fail NOHOLDER=1 ROOM_MODE=ok run_deploy > "$T/out9e" 2>&1; then echo "FAIL failing program list exited 0"; fail=1; else echo "ok   a failing program list exits non-zero"; fi
+grep -q "'wicket program list' failed" "$T/out9e" && echo "ok   it says program list failed" || { echo "FAIL 9e output: $(cat "$T/out9e")"; fail=1; }
+check "9e installs and deploys nothing" "$(grep -c '^program ' "$T/log" || true)" 0
+
+# 10. wicket refusing the manifest leaves mf serving, `current` and `deployed` unset, and exits 1.
+reset_t
+if REFUSE=1 ROOM_MODE=ok run_deploy > "$T/out10" 2>&1; then
+  echo "FAIL a refused manifest exited 0"; fail=1
+else
+  echo "ok   a refused manifest exits non-zero"
+fi
+grep -q 'wicket refused the manifest' "$T/out10" && echo "ok   it says wicket refused it" || { echo "FAIL refused output: $(cat "$T/out10")"; fail=1; }
+[ ! -e "$T/share/wicket/deployed" ] && [ ! -e "$T/share/wicket/current" ] && echo "ok   a refused manifest switches nothing" || { echo "FAIL refused manifest left current/deployed"; fail=1; }
+
+# 11. mf.yaml: the restart backoff is short for a forge, and the coordinators may reach forge.mf.
+grep -Eq '^  restart: \{ min_wait: 5s, max_wait: 1m \}' "$here/mf.yaml" && echo "ok   mf.yaml sets a short restart backoff" || { echo "FAIL mf.yaml restart backoff"; fail=1; }
+for z in wicket-coordinator microforge-coordinator footprint-coordinator; do
+  grep -E '^  accept_from:' "$here/mf.yaml" | grep -q "\b$z\b" && echo "ok   mf.yaml accept_from has $z" || { echo "FAIL mf.yaml accept_from lacks $z"; fail=1; }
+done
+[ ! -e "$here/mf-wicket.service" ] && echo "ok   mf-wicket.service is gone" || { echo "FAIL mf-wicket.service still exists"; fail=1; }
 
 exit "$fail"

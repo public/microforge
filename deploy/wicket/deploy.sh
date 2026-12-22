@@ -1,7 +1,9 @@
 #!/bin/sh
 # Deploy main to mf in wicket (mf-7b2.10): build main's commit as mf's wicket program (build.sh:
-# a static mf), pin its digest in mf.yaml, switch the deployed directory to it, restart
-# mf-wicket.service, and switch back if mf doesn't come back healthy over HTTPS.
+# a static mf), pin its digest in mf.yaml, and put it in force as wicket's standing program mf
+# (mf-mcc: `wicket program install` the first time, `wicket program deploy mf <manifest>` after;
+# wicket keeps mf running itself, with restart { min_wait, max_wait } in mf.yaml). If mf doesn't
+# come back healthy over HTTPS, the previous commit's manifest is deployed again (rollback).
 # Needs MF_TOKEN or MF_TOKEN_FILE, MF_URL (mf's HTTPS address, e.g. https://home1.local) and
 # MF_CA_FILE (its certificate). Deploys only a commit whose CI passed, nothing when that commit
 # is already running, and restarts at once: the restarted mf adopts the CI job boxes still
@@ -241,17 +243,9 @@ if ! still_current; then
   exit 0
 fi
 
-# Tell the running mf this restart is a deploy's (mf-zow), so its successor doesn't report a crash:
-# a crash and a deploy look the same in mf-wicket's restart count. An mf from before that route
-# answers 404, and that is only a line: the restarted mf then says the restart was no deploy's.
-curl -fsS ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} -X POST -H "Authorization: Bearer $MF_TOKEN" \
-  -H 'Content-Type: application/json' -d "{\"commit\":\"$sha\"}" "$MF_URL/api/serve/retiring" >/dev/null \
-  || echo "deploy: the running mf wasn't told this restart is a deploy" >&2
-
-# The run serving mf now: the holder of its zone's live public name. Stopping mf-wicket's
-# `wicket run` doesn't end the box (wicket's reconciler keeps a program's run going without its
-# supervisor), and a second mf can't start while it runs (zone anti-affinity): so stop the run
-# itself, then start the new one, and count it up only once another run holds the name.
+# The run serving mf now: the holder of its zone's live public name. `wicket program deploy` asks
+# that run to stop and starts the new one once it has ended (wicket keeps mf running itself, a
+# standing program: no systemd unit), so count the deploy up only once another run holds the name.
 zone=$(sed -n '/^zone:/,/^[a-z]/s/^  name: *//p' "$new/mf.yaml" | head -1)
 [ -n "$zone" ] || { echo "deploy: no zone.name in $new/mf.yaml" >&2; exit 1; }
 serving() {
@@ -259,38 +253,86 @@ serving() {
     | jq -r --arg z "$zone" '[.[] | select(.kind == "public" and .status == "live" and .owner.zone == $z) | .owner.holder // empty] | first // empty'
 }
 old_run=$(serving)
-
-prev=$(readlink "$SHARE/current" 2>/dev/null || true)
-ln -sfn "$new" "$SHARE/current.new" && mv -T "$SHARE/current.new" "$SHARE/current"
-if [ -n "$old_run" ]; then
-  sg wicket-operators -c "wicket stop $old_run" >/dev/null 2>&1 \
-    || echo "deploy: wicket stop $old_run failed; restarting anyway" >&2
+# Is mf installed as a standing program? 0 yes, 1 no, 2 wicket's list failed (an error, never "no").
+installed() {
+  out=$(sg wicket-operators -c "wicket program list --json" 2>/dev/null) || return 2
+  printf '%s' "$out" | jq -e 'any(.. | objects; .name? == "mf")' >/dev/null 2>&1
+}
+# Put a manifest in force: `wicket program deploy` once mf is installed. Installing is the cutover's
+# (STANDING-PROGRAM.md): deploy.sh refuses it below while anything else serves mf.
+put_in_force() {
+  if [ "$2" = install ]; then
+    sg wicket-operators -c "wicket program install --node '${MF_NODE:-home1}' '$1/mf.yaml'"
+  else
+    sg wicket-operators -c "wicket program deploy mf '$1/mf.yaml'"
+  fi
+}
+# Guard, before mf is told anything: never install beside a live mf (two supervisors).
+mode=deploy
+rc=0
+installed || rc=$?
+if [ "$rc" = 2 ]; then
+  echo "deploy: 'wicket program list' failed; not guessing whether mf is installed; nothing switched" >&2
+  exit 1
+elif [ "$rc" = 1 ]; then
+  unit_active=0
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet mf-wicket 2>/dev/null; then unit_active=1; fi
+  if [ "${MF_DEPLOY_INSTALL:-}" != 1 ] && { [ -n "$old_run" ] || [ "$unit_active" = 1 ]; }; then
+    echo "deploy: mf is not a wicket standing program yet and something else serves it (run '${old_run:-}', unit active: $unit_active); not installing beside it. The cutover is by hand: deploy/wicket/STANDING-PROGRAM.md; nothing switched" >&2
+    exit 1
+  fi
+  mode=install
 fi
-systemctl --user restart mf-wicket
 
+# Tell the running mf this restart is a deploy's (mf-zow), so its successor doesn't report a crash:
+# a crash and a deploy look the same in wicket's restart count. An mf from before that route
+# answers 404, and that is only a line: the restarted mf then says the restart was no deploy's.
+curl -fsS ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} -X POST -H "Authorization: Bearer $MF_TOKEN" \
+  -H 'Content-Type: application/json' -d "{\"commit\":\"$sha\"}" "$MF_URL/api/serve/retiring" >/dev/null \
+  || echo "deploy: the running mf wasn't told this restart is a deploy" >&2
+
+# Up when another run than $1 holds the public name and /livez answers. Bounded:
+# MF_DEPLOY_HEALTH_TRIES (90) polls MF_DEPLOY_HEALTH_POLL_S (2) apart.
 healthy() {
-  for _ in $(seq 1 90); do
+  tries=${MF_DEPLOY_HEALTH_TRIES:-90}
+  while [ "$tries" -gt 0 ]; do
     now=$(serving)
-    if [ -n "$now" ] && [ "$now" != "$old_run" ] \
+    if [ -n "$now" ] && [ "$now" != "$1" ] \
       && curl -fs ${MF_CA_FILE:+--cacert "$MF_CA_FILE"} "$MF_URL/livez" >/dev/null; then
       return 0
     fi
-    sleep 2
+    tries=$((tries - 1))
+    [ "$tries" -le 0 ] || sleep "${MF_DEPLOY_HEALTH_POLL_S:-2}"
   done
   return 1
 }
-if healthy; then
+
+# `current` names the directory whose manifest is deployed: the rollback target of the next deploy.
+prev=$(readlink "$SHARE/current" 2>/dev/null || true)
+ln -sfn "$new" "$SHARE/current.new" && mv -T "$SHARE/current.new" "$SHARE/current"
+if ! put_in_force "$new" "$mode"; then
+  echo "deploy: wicket refused the manifest of $sha; the running mf is untouched" >&2
+  if [ -n "$prev" ]; then ln -sfn "$prev" "$SHARE/current.new" && mv -T "$SHARE/current.new" "$SHARE/current"; else rm -f "$SHARE/current"; fi
+  exit 1
+fi
+
+if healthy "$old_run"; then
   printf '%s\n' "$sha" > "$SHARE/deployed.tmp" && mv "$SHARE/deployed.tmp" "$SHARE/deployed"
   rm -f "$SHARE/pending-since" "$SHARE/drain-gave-up"
   echo "deployed $sha ($digest)"
-elif [ -n "$prev" ]; then
-  echo "deploy: mf did not come back on $sha; switching back to $prev" >&2
+elif [ -n "$prev" ] && [ -f "$prev/mf.yaml" ]; then
+  # Rollback: deploy the previous commit's manifest (its pinned digest and program/ stay in $prev),
+  # and wait for it to hold the name. A rollback that fails too is said loudly.
+  echo "deploy: mf did not come back on $sha; deploying $prev's manifest again" >&2
   ln -sfn "$prev" "$SHARE/current.new" && mv -T "$SHARE/current.new" "$SHARE/current"
   bad=$(serving)
-  [ -z "$bad" ] || sg wicket-operators -c "wicket stop $bad" >/dev/null 2>&1 || true
-  systemctl --user restart mf-wicket
+  if put_in_force "$prev" deploy && healthy "$bad"; then
+    echo "deploy: rolled back to $prev; $sha is not deployed" >&2
+  else
+    echo "deploy: the rollback to $prev did not bring mf back either; wicket program list / wicket program restart mf" >&2
+  fi
   exit 1
 else
-  echo "deploy: mf did not come back on $sha, and there is nothing to switch back to" >&2
+  echo "deploy: mf did not come back on $sha, and there is nothing to deploy back to" >&2
   exit 1
 fi

@@ -1,6 +1,6 @@
 # microforge (mf) as a wicket program (mf-7b2.7), modelled on wicket's examples/forgejo. See
 # README.md beside this file: build program/ first, its data lives on one node's kept volume (back it
-# up), and it stops at its timeout with nothing restarting it yet.
+# up). It is a wicket standing program (STANDING-PROGRAM.md): wicket restarts it when it ends.
 #
 # mf serves git and its API over HTTPS on port 443 in the box, with a self-signed certificate for
 # home1.local kept on the volume; plain HTTP (8470) stays on the box's loopback. It is published
@@ -12,6 +12,13 @@ program:
   # CI: each job in a child box (mf.toml [ci] sandbox = "spawn"), at most this many at once, each
   # within the zone's limits; mf's own box is zone.own's, so it stays small (wicket wk-avss5).
   max_children: 8
+  # Standing program (mf-mcc): wicket keeps one run going, no systemd unit. A run that lasted under
+  # 10 minutes is started again after min_wait, doubling per run in a row that didn't last up to
+  # max_wait. A forge must be back fast: 5s after a crash or a deploy that follows another within
+  # 10 minutes (about a dozen deploys a day), and a crash loop is retried at least once a minute
+  # (the default 1m..1h would leave agents without their forge for up to an hour). The old run has
+  # ended before the next starts (never two), so a short wait can't start a second mf.
+  restart: { min_wait: 5s, max_wait: 1m }
   # program/: mf-start and the mf CI built for one commit (build.sh fetches it). Copied into
   # /workspace. Pin it: build.sh prints the digest (`wicket program digest program`).
   source: program
@@ -85,7 +92,11 @@ zone:
     limits: { memory: 2g, cpus: 4 }
   # Boxes that may connect to its ports, by its internal name forge.mf (plain HTTP on 8470, mf-start):
   # mf's and wicket's development and review zones (Alex, 2026-12-06), as Beads' accept_from.
-  accept_from: [mf-dev, wicket-dev, wicket-review]
+  # mf-mcc: and the coordinators' zones (an entry covers its descendants), whose boxes reach mf by
+  # its name over an http link (their zones' `links: [{ name: forge.mf, http: true, program: mf }]`
+  # with the token injected from the node: they hold no mf token). Changing this changes the zone's
+  # definition: the public name needs `wicket names rebind` (STANDING-PROGRAM.md).
+  accept_from: [mf-dev, wicket-dev, wicket-review, wicket-coordinator, microforge-coordinator, footprint-coordinator]
   # CI job boxes' warm cargo build directories (mf-9yp, wicket wk-5zfcz): lends keys under
   # mf-ci/v1/ to the job boxes mf spawns (mf builds mf-ci/v1/<repo>/<job>/<path>/<image>/<toolchain>).
   # Only main's runs publish a new base; branches and queue candidates read it. Mounts nothing in

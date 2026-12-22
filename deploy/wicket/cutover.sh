@@ -7,7 +7,7 @@
 #   3. final backup of the old forge, handed to the new user
 #   4. names.public (mf's standing name gets a host port from 20000-20999), and home1's address
 #   5. restore it into mf's kept volume (a one-off box in zone mf, pinned to home1)
-#   6. install and start mf-wicket (and its deploy timer) for the new user
+#   6. install mf as a wicket standing program (and its deploy timer) for the new user
 #   7. approve mf's public name, read its host port; fetch mf's certificate; mf answers over HTTPS
 #   8. repoint the clones at https://$MF_HOST:<port>
 #   9. this host's mf client (one that knows MF_CA_FILE), and the new user's MF_URL and git helper
@@ -94,14 +94,14 @@ EOF
 run "chown $NEW_USER $stage/restore.yaml"
 as_new "sg wicket-operators -c 'wicket run --node local --workdir $stage $stage/restore.yaml'"
 
-say "6. mf-wicket for $NEW_USER"
-run "mkdir -p $units $share && cp $repo/deploy/wicket/mf-wicket.service $repo/deploy/wicket/mf-wicket-deploy.service $repo/deploy/wicket/mf-wicket-deploy.timer $units/"
+say "6. mf as a standing program for $NEW_USER"
+run "mkdir -p $units $share && cp $repo/deploy/wicket/mf-wicket-deploy.service $repo/deploy/wicket/mf-wicket-deploy.timer $units/"
 run "install -m 755 $repo/deploy/wicket/deploy.sh $share/deploy.sh"
 run "ln -sfn $PREPARED $share/current"
 run "printf '%s\n' $(basename "$PREPARED") > $share/deployed"
 run "chown -R $NEW_USER $units $share"
 as_new "systemctl --user daemon-reload"
-as_new "systemctl --user enable --now mf-wicket.service"
+as_new "sg wicket-operators -c 'wicket program install --node home1 $PREPARED/mf.yaml'"
 
 say "7. mf's public name, its port, its certificate, HTTPS"
 json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); $1"; }
@@ -114,7 +114,7 @@ else
     id=$(wicket pending --json | json "print(next((x['id'] for x in d if x.get('kind')=='name' and x.get('label')=='mf'), ''))")
     [ -n "$id" ] && break; sleep 2
   done
-  [ -n "$id" ] || { echo "cutover: mf never asked for its public name (see journalctl --user -u mf-wicket as $NEW_USER)" >&2; exit 1; }
+  [ -n "$id" ] || { echo "cutover: mf never asked for its public name (see wicket program list, and its log under programs/mf/logs)" >&2; exit 1; }
   run "wicket names approve $id"
   port=
   for i in $(seq 90); do

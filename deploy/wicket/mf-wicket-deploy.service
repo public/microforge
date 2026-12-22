@@ -3,7 +3,7 @@
 # MF_CA_FILE in ~/.config/microforge/deploy.env.
 [Unit]
 Description=microforge in wicket: deploy main if it moved
-After=mf-wicket.service
+After=network-online.target
 
 [Service]
 Type=oneshot

@@ -14,7 +14,7 @@ Environment=MF_TOKEN_FILE=%h/.config/microforge/runner-deploy-home1-token
 ExecStart=%h/.local/bin/mf runner --profile deploy-home1 --local --workdir %h/work/mf-runner-deploy
 Restart=always
 RestartSec=30
-# A deploy restarts mf-wicket, never this runner: the job goes on and reports to the new mf.
+# A deploy redeploys mf's standing program, never this runner: the job goes on and reports to the new mf.
 KillMode=process
 
 [Install]
