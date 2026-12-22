@@ -1766,6 +1766,25 @@
         assert!(body["why"].as_str().unwrap_or("").contains("head moved"), "{body}");
     }
 
+    /// Reads the queue until its sweep has applied every `--when-green` request. A read leaves a
+    /// passed request while FILE is held (mf-6mp0), and FILE is process-wide: under `cargo test`
+    /// another test's step may hold it, for longer the busier the machine is (mf-kqc7: fixed
+    /// 30 s and 60 s deadlines ran out under load). The event these tests mean is "FILE is
+    /// free": take it and let go (blocking, so no sleep and no short deadline), then read. A test
+    /// that grabs FILE in between makes the read skip, and then we go again. The bound is a hang
+    /// guard only, far past any loaded run.
+    fn read_queue_until_when_green_applied(forge: &Forge) {
+        let hang_guard = std::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            drop(FILE.lock().unwrap());
+            let _ = forge.queue(Some("r")).unwrap();
+            if when_green_requests(forge).unwrap().is_empty() {
+                return;
+            }
+            assert!(std::time::Instant::now() < hang_guard, "the queue read never found FILE (merge_queue's process-wide lock) free in 10 minutes");
+        }
+    }
+
     #[test]
     fn a_queue_read_applies_a_when_green_request_whose_ci_already_concluded() {
         // mf-6ub review: a run can conclude while add_inner is between seeing "still running" and
@@ -1784,16 +1803,7 @@
                 rusqlite::params![format!("refs/heads/{branch}"), sha],
             ).unwrap();
         }
-        // A read leaves a passed request while FILE is held (mf-6mp0), and FILE is process-wide:
-        // under `cargo test` another test may hold it, so read again until one finds it free.
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        loop {
-            let _ = f.forge.queue(Some("r")).unwrap();
-            if when_green_requests(&f.forge).unwrap().is_empty() || std::time::Instant::now() > deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        read_queue_until_when_green_applied(&f.forge);
         assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the queue read applied both requests");
         let e = f.entry("agent/wg");
         assert_eq!((e.git_ref.as_str(), e.state.as_str()), ("refs/heads/agent/wg", "queued"), "the passed head was queued: {e:?}");
@@ -1900,16 +1910,7 @@
         assert!(text.contains("queues when green"), "the text queue says it too: {text}");
         // Its CI passes: the queue read's sweep applies the request and queues the branch.
         f.note_on(&sha, "refs/heads/agent/mf-40-wg", "pass", 20, "2026-12-17T10:00:00Z");
-        // A read leaves the request to the worker while a step holds FILE, and another test's step
-        // in this process may (mf-zgot's bisect test): read again until it is free.
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let _ = f.forge.queue(Some("r")).unwrap();
-            if when_green_requests(&f.forge).unwrap().is_empty() || std::time::Instant::now() > deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        read_queue_until_when_green_applied(&f.forge);
         assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request is done");
         let e = f.entry("agent/mf-40-wg");
         assert_eq!((e.git_ref.as_str(), e.state.as_str()), ("refs/heads/agent/mf-40-wg", "queued"), "{e:?}");
