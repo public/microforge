@@ -528,7 +528,11 @@ git config --global credential.https://home1.local:20000.helper \
   main`), from the job's own repo through the feed (`$MF_FEED/origin`, its checkout's `origin`):
   fetch only, no ref advertised, for as long as the job's box has its slot. Other sandboxes have no
   feed and keep whole checkouts. A box that hasn't fetched its job
-  within `[spawn] start_timeout_s` ends the job as an error; one its node had no room for is
+  within `[spawn] start_timeout_s` is not yet a failure (mf-kqun): wicket can hold a box for room
+  ten minutes and more before refusing it (`refused_for_room`), and shows it running meanwhile, so
+  the job log says it may be held and wicket's word decides: a refusal for room asks for a box again
+  (as does the wait's cap, 6 start timeouts from the spawn); any other end fails as before. One its
+  node had no room for is
   asked for again every 30 s until the job's time runs out. Profiles name an `image`, as for
   `"wicket"`. Each box records the node it ran on (spawn's answer, else its `run_finished`); a
   box that ends for the infrastructure's sake, not the job's (no status, its payload never

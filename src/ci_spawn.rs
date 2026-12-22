@@ -2126,6 +2126,9 @@ enum Try {
     Ended(Ended),
     /// Its node had no room for the box (wicket's "no room on this node"): worth trying again.
     NoRoom(String),
+    /// Its box neither fetched nor ended within the wait cap, and is to be stopped (mf-kqun): its
+    /// run id (if known) and what to say. Back in line, but only the first time.
+    Capped(Option<String>, String),
 }
 
 /// While a job waits for room, its reason is said again this often even though the refusal hasn't
@@ -2154,7 +2157,9 @@ fn warm_refused(s: &str) -> bool {
 /// child slots (`max_children`; a child that ends gives its slot back), or its image reaching
 /// its node.
 fn no_room(s: &str) -> bool {
-    s.contains("no room on this node") || s.contains("no room for the box") || (s.contains("may start at most") && s.contains("boxes"))
+    // wicket's own flag on a box it refused for room (run_finished and children carry it).
+    s.contains("\"refused_for_room\":true") || s.contains("\"refused_for_room\": true")
+        || s.contains("no room on this node") || s.contains("no room for the box") || (s.contains("may start at most") && s.contains("boxes"))
         // Its image didn't reach the node it was placed on (mf-7b2.25: wicket's delivery to ovh
         // was cut off): asking again may place it elsewhere, or find the image there by then.
         || (s.contains("didn't start") && s.contains("getting image"))
@@ -2262,11 +2267,13 @@ struct Seat {
     id: Option<u64>,
     /// Its turn has come and it hasn't answered yet.
     turn_open: bool,
+    /// How many of its boxes neither fetched nor ended within the wait cap (mf-kqun).
+    cap_hits: u32,
 }
 
 impl Seat {
     fn new(gateway: &str, child: &Child) -> Seat {
-        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false }
+        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false, cap_hits: 0 }
     }
 
     /// Joins the line, if it isn't on it: its place's id.
@@ -2437,11 +2444,40 @@ fn take_turn(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
     };
     match t {
         Try::Ended(e) => Ok(Some(e)),
+        Try::Capped(run, why) => match cap_hit(&r.gateway, seat, log, run.as_deref(), &why, r.start_timeout * START_WAIT_FACTOR) {
+            Ok(()) => {
+                no_room_yet(&r.gateway, seat, log, since, room_wait, no_room_said, &why)?;
+                Ok(None)
+            }
+            Err(end) => Ok(Some(Ended::Box(end))),
+        },
         Try::NoRoom(why) => {
             no_room_yet(&r.gateway, seat, log, since, room_wait, no_room_said, &why)?;
             Ok(None)
         }
     }
+}
+
+/// How many boxes of one job may hit the wait cap before the job fails (mf-kqun).
+const CAP_HITS_MAX: u32 = 2;
+
+/// A box hit the wait cap (mf-kqun): stop it, so no orphan holds room, and count it. Err(why) once
+/// it is the job's second: the job's end, not another turn in the line.
+fn cap_hit(gateway: &str, seat: &mut Seat, log: &Mutex<File>, run: Option<&str>, why: &str, waited: Duration) -> Result<(), String> {
+    seat.cap_hits += 1;
+    if let Some(run) = run {
+        let said = call(gateway, "stop_child", json!({ "child": run, "grace_seconds": 5 }), Duration::from_secs(30));
+        let mut f = log.lock().unwrap();
+        match said {
+            Ok(_) => append_log_best_effort(&mut f, &format!("microforge: stopped its box {run}: it neither fetched its payload nor ended in {}s\n", waited.as_secs())),
+            Err(e) => append_log_best_effort(&mut f, &format!("microforge: stopping its box {run} failed ({e:#}); it may still hold room\n")),
+        }
+    }
+    if seat.cap_hits >= CAP_HITS_MAX {
+        return Err(format!("its box never fetched its payload (waited {} min twice with no word from wicket)", (waited.as_secs() / 60).max(1)));
+    }
+    let _ = why;
+    Ok(())
 }
 
 /// What a turn given back for a drain says (mf-8o9.4).
@@ -2812,6 +2848,17 @@ impl Waiting {
                 drop(seat);
                 p.finish(att, Ok(e), Some(slot));
             }
+            Try::Capped(run, why) => {
+                let p = &self.p;
+                match cap_hit(&p.r.gateway, &mut self.seat, &self.att.log, run.as_deref(), &why, p.r.start_timeout * START_WAIT_FACTOR) {
+                    Ok(()) => self.no_room(&why, Some(slot)),
+                    Err(end) => {
+                        let Waiting { p, att, seat, .. } = self;
+                        drop(seat);
+                        p.finish(att, Ok(Ended::Box(end)), Some(slot));
+                    }
+                }
+            }
             Try::NoRoom(why) => {
                 // The node ended it for want of room though wicket's scheduler placed it there
                 // (mf-bbfh: its reservations were full): its next boxes avoid that node where
@@ -2919,7 +2966,7 @@ impl Watched for Adopted {
         // An adopted box had fetched its payload, so no end of it is for want of room.
         let ended = match t {
             Try::Ended(e) => e,
-            Try::NoRoom(why) => Ended::Box(why),
+            Try::NoRoom(why) | Try::Capped(_, why) => Ended::Box(why),
         };
         let end = forget_adopted(self.feed, &self.b, &self.root, Ok(ended));
         if let Some(done) = self.done.take() {
@@ -3166,11 +3213,17 @@ struct Watch {
     /// Past this, a box that hasn't fetched its payload never will (`start_timeout`).
     start_by: Instant,
     start_timeout: Duration,
+    /// Whether the job log has said that the start timeout passed with wicket silent (mf-kqun).
+    start_said: bool,
     /// When its run_finished was read, and what it said: its status may still be on its way.
     ended_at: Option<(Instant, String)>,
     /// Its box has fetched its payload: it runs.
     started: bool,
 }
+
+/// How many start timeouts a box that hasn't fetched its payload, and that wicket hasn't ended, is
+/// waited for before the job goes back in line (mf-kqun): 30 min at a 300 s start timeout.
+const START_WAIT_FACTOR: u32 = 6;
 
 /// How long after a box's end is known mf waits for the status it may still be posting.
 const STATUS_AFTER_END: Duration = Duration::from_secs(5);
@@ -3228,11 +3281,27 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         return Some(Try::Ended(Ended::TimedOut));
     }
     if w.ended_at.is_none() && !fetched && now >= w.start_by {
-        return Some(Try::Ended(Ended::Box(format!(
-            "its box ({}) never fetched its payload within {}s of starting: it didn't start, or can't reach the job feed",
-            w.run.as_deref().unwrap_or("no run id"),
-            w.start_timeout.as_secs()
-        ))));
+        // wicket can hold a box for room for ten minutes and more before it refuses it, and shows
+        // it as running meanwhile: no start signal says it began (mf-kqun, run 8700s: a box held
+        // 11:55 to 12:05 was ended here at 300 s as "never fetched" and its branch dropped). So the
+        // box's end (a refusal for room, or any other end) decides while it waits; mf only gives
+        // up waiting at START_WAIT_FACTOR start timeouts, and then puts the job back in line.
+        let cap = w.start_timeout * START_WAIT_FACTOR;
+        if !w.start_said {
+            w.start_said = true;
+            let mut f = w.log.lock().unwrap();
+            append_log_best_effort(&mut f, &format!("microforge: its {} box ({}) hasn't fetched its payload in {}s and wicket hasn't said it ended: it may be held for room. Waiting for wicket's word, up to {}s in all (mf-kqun)\n", w.kind(), w.run.as_deref().unwrap_or("no run id"), w.start_timeout.as_secs(), cap.as_secs()));
+        }
+        if now >= w.start_by + cap.saturating_sub(w.start_timeout) {
+            return Some(Try::Capped(
+                w.run.clone(),
+                format!(
+                    "no room on this node, as far as mf can tell: its box ({}) never fetched its payload within {}s of its spawn and wicket never said it ended: it didn't start, or can't reach the job feed",
+                    w.run.as_deref().unwrap_or("no run id"),
+                    cap.as_secs()
+                ),
+            ));
+        }
     }
     None
 }
@@ -3387,6 +3456,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         deadline,
         start_by: Instant::now() + r.start_timeout,
         start_timeout: r.start_timeout,
+        start_said: false,
         ended_at: None,
         started: false,
     }))
@@ -3451,6 +3521,7 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
         // It fetched its payload under the old server: no start timeout is left to it.
         start_by: deadline,
         start_timeout: r.start_timeout,
+        start_said: false,
         ended_at: None,
         started: true,
     };

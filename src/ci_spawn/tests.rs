@@ -1347,6 +1347,7 @@
                             _ => (false, format!("started {}", last.1)),
                         }
                     }
+                    "stop_child" => (false, "stopping".to_string()),
                     "await_message" => {
                         std::thread::sleep(Duration::from_millis(100));
                         (false, message(last.0, &last.1).unwrap_or_else(|| "no message".into()))
@@ -1360,7 +1361,7 @@
         (gw, spawns, base)
     }
 
-    fn go_idle(gw: String, start_timeout: Duration, timeout: Duration) -> (BoxEnd, String, Duration) {
+    fn go_idle_result(gw: String, start_timeout: Duration, timeout: Duration) -> (Result<BoxEnd>, String, Duration) {
         let feed = Feed::start(0).unwrap();
         let boxdir = job_dir("true");
         let logdir = tempfile::tempdir().unwrap();
@@ -1368,19 +1369,42 @@
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout, fetch: None, git: Default::default(), local_node: None };
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[] };
         let t0 = Instant::now();
-        let ended = run(&r, &feed, &c, boxdir.path(), &logp, timeout, None, None).unwrap();
+        let ended = run(&r, &feed, &c, boxdir.path(), &logp, timeout, None, None);
         (ended, std::fs::read_to_string(&logp).unwrap(), t0.elapsed())
     }
 
     #[test]
-    fn a_box_that_never_fetches_ends_the_job_at_the_start_deadline() {
-        let (gw, _, run) = idle_gateway(None, |_, _| None);
-        let (ended, _, took) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
-        match ended.ended {
-            Ended::Box(why) => assert!(why.contains("never fetched its payload") && why.contains(&format!("{run}i0")), "{why}"),
-            other => panic!("{other:?}"),
+    fn a_box_wicket_holds_for_room_past_the_start_timeout_goes_back_in_line_when_it_is_refused() {
+        // mf-kqun: wicket refused a box for room ten minutes after its spawn, longer than the start
+        // timeout; mf had ended the job as "never fetched its payload" and dropped the branch.
+        // The start timeout is 1 s here; wicket's refusal (refused_for_room) comes 2 s after the spawn.
+        static AWAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (gw, spawns, _) = idle_gateway(None, |i, run| {
+            let n = if i == 0 { AWAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) } else { 0 };
+            (i == 0 && n >= 20).then(|| format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"its box didn't start: node local could not start the box","refused_for_room":true}}"#))
+        });
+        let (ended, log, _) = go_idle_result(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "put back in line: asked for a box again; ended {ended:?}\n{log}");
+        assert!(log.contains("may be held for room"), "the log says the start timeout passed with wicket silent: {log}");
+        assert!(log.contains("no room on the node for the job's box yet"), "the refusal went the no-room way: {log}");
+        if let Ok(e) = &ended {
+            // Only the later boxes, which wicket never answers, run out their cap hits.
+            assert!(!matches!(&e.ended, Ended::Box(w) if w.contains("never fetched") && !w.contains("twice with no word")), "no dropped branch for a refusal for room: {e:?}");
         }
-        assert!(took < Duration::from_secs(10), "waited {took:?}, not the start deadline");
+    }
+
+    #[test]
+    fn a_box_that_never_fetches_and_that_wicket_never_ends_goes_back_in_line_at_the_wait_cap() {
+        // mf-kqun: no start signal exists, so the wait for wicket's word is capped (START_WAIT_FACTOR
+        // start timeouts of its spawn); then the job goes back in line, with a line saying why.
+        let (gw, spawns, _) = idle_gateway(None, |_, _| None);
+        let (ended, log, took) = go_idle_result(gw, Duration::from_secs(1), Duration::from_secs(600));
+        assert!(took >= Duration::from_secs(6), "waited the cap, not the start timeout: {took:?}");
+        assert!(log.contains("may be held for room") && log.contains("no room on the node"), "{log}");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again; ended {ended:?}");
+        if let Ok(e) = &ended {
+            assert!(!matches!(&e.ended, Ended::Box(w) if w.contains("never fetched its payload within 1s")), "{e:?}");
+        }
     }
 
     #[test]
@@ -1405,24 +1429,20 @@
         let (gw, spawns, _) = idle_gateway(None, |i, run| {
             (i == 0).then(|| format!(r#"{{"kind":"run_finished","run":"{run}","status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#))
         });
-        let (ended, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        let (ended, log, _) = go_idle_result(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node for the job's box yet"), "{log}");
-        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again");
-        match ended.ended {
-            Ended::Box(why) => assert!(why.contains("never fetched"), "{why}"),
-            other => panic!("{other:?}"),
-        }
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again: {ended:?}");
 
         let (gw, spawns, _) = idle_gateway(Some("no room on this node for the box: memory: its limit is 8192 MiB"), |_, _| None);
-        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        let (_, log, _) = go_idle_result(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node"), "{log}");
-        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a refusal at spawn is asked again too");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "a refusal at spawn is asked again too");
 
         // All of this box's child slots taken: asked again too, as one frees when a child ends.
         let (gw, spawns, _) = idle_gateway(Some("not started: this box may start at most 4 boxes (theirs included), and has used 4"), |_, _| None);
-        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        let (_, log, _) = go_idle_result(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node"), "{log}");
-        assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 2, "a full set of child slots is asked again");
+        assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "a full set of child slots is asked again");
     }
 
     #[test]
@@ -1463,17 +1483,17 @@
         };
         // The reason changing says a second line, with each refusal's own detail.
         let (gw, spawns) = gateway(test_run_id(), vec!["no room on this node wicket-n2 for a 1g box: 2 GB free", "no room on this node wicket-n3 for a 1g box: the build nodes were revoked"]);
-        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        let (_, log, _) = go_idle_result(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 3, "the test needs two refusals before room");
-        assert_eq!(log.matches("no room on the node for the job's box yet").count(), 2, "one line per reason, not one per refusal: {log}");
+        assert_eq!(log.lines().filter(|l| l.contains("no room on the node for the job's box yet") && l.contains("gateway spawn")).count(), 2, "one line per reason, not one per refusal: {log}");
         assert!(log.contains("2 GB free") && log.contains("the build nodes were revoked"), "each refusal's detail is visible: {log}");
         assert!(log.contains("got room for its job box at ") && log.contains("after waiting "), "the line that says it got room says how long it waited: {log}");
         // The same refusal again is not a new line.
         let same = "no room on this node wicket-n2 for a 1g box: 2 GB free";
         let (gw, spawns) = gateway(test_run_id(), vec![same, same, same]);
-        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        let (_, log, _) = go_idle_result(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 4, "the test needs three refusals before room");
-        assert_eq!(log.matches("no room on the node for the job's box yet").count(), 1, "one line while the reason is unchanged: {log}");
+        assert_eq!(log.lines().filter(|l| l.contains("no room on the node for the job's box yet") && l.contains("gateway spawn")).count(), 1, "one line while the reason is unchanged: {log}");
         assert!(log.contains("2 GB free"), "the unchanged reason is still visible: {log}");
     }
 
@@ -1486,7 +1506,7 @@
                 format!(r#"{{"message_id":"m-1","kind":"run_finished","from":{{"agent":"mf-ci-ci-rust","run":"{run}","pad":"{pad}"}},"status":"failed","cause":"its box didn't start: no room on this node for the box: memory"}}"#)
             })
         });
-        let (_, log, _) = go_idle(gw, Duration::from_secs(1), Duration::from_secs(600));
+        let (_, log, _) = go_idle_result(gw, Duration::from_secs(1), Duration::from_secs(600));
         assert!(log.contains("no room on the node for the job's box yet"), "{log}");
         assert!(spawns.load(std::sync::atomic::Ordering::SeqCst) >= 2, "asked for a box again");
     }
@@ -2110,6 +2130,8 @@
         feed_port: u16,
         /// Each spawn's `avoid`, in order.
         avoids: Mutex<Vec<Vec<String>>>,
+        /// The runs mf asked wicket to stop (mf-kqun).
+        stopped: Mutex<Vec<String>>,
         /// While set, every box spawned ends at once for want of room on its node, as a node whose
         /// reservations are full ends a box wicket's scheduler placed there (mf-bbfh).
         no_room: std::sync::atomic::AtomicBool,
@@ -2147,7 +2169,7 @@
     fn script_gateway(feed: &Feed) -> (String, Arc<Script>) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
-        let s = Arc::new(Script { spawns: Mutex::new(vec![]), ends: Mutex::new(Default::default()), feed_port: feed.port, avoids: Mutex::new(vec![]), no_room: Default::default() });
+        let s = Arc::new(Script { spawns: Mutex::new(vec![]), ends: Mutex::new(Default::default()), feed_port: feed.port, avoids: Mutex::new(vec![]), stopped: Mutex::new(vec![]), no_room: Default::default() });
         let s2 = s.clone();
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
@@ -2167,6 +2189,10 @@
                         format!("started {run} on node n1")
                     }
                     "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "stop_child" => {
+                        s2.stopped.lock().unwrap().push(v["params"]["arguments"]["child"].as_str().unwrap_or("").to_string());
+                        "stopping".to_string()
+                    }
                     "await_message" => {
                         let m = s2.ends.lock().unwrap().pop_front();
                         if m.is_none() {
@@ -2272,16 +2298,38 @@
     }
 
     #[test]
-    fn the_ticker_ends_a_box_that_never_fetches_and_it_runs_once_more() {
-        // A box that never fetches its payload is the infrastructure's: run once more elsewhere, then
-        // reported (mf-o1k, mf-30k).
+    fn the_ticker_stops_a_box_at_the_wait_cap_puts_it_back_in_line_once_and_fails_the_second() {
+        // mf-kqun: a box neither fetched nor ended at the cap (6 start timeouts) is stopped, so it
+        // holds no room, and its job goes back in line; the job's second such box fails it as
+        // "never fetched its payload (waited N min twice ...)" instead of looping.
         let (r, feed, script) = ticker_runner(Duration::from_secs(1));
         let root = tempfile::tempdir().unwrap();
         let job = park_job(&r, feed, root.path(), "never", Duration::from_secs(60));
+        until("a second box to be asked for", || script.count() == 2);
+        assert_eq!(script.stopped.lock().unwrap().clone(), vec![script.spawned(0).unwrap().0], "the first box was stopped");
         let end = job.ended().unwrap();
-        assert!(matches!(&end.ended, Ended::Box(why) if why.contains("never fetched its payload")), "{:?}", end.ended);
-        assert_eq!(script.count(), 2, "run once more, then reported");
-        assert_eq!(job.started.load(Ordering::SeqCst), 0);
+        match &end.ended {
+            Ended::Box(why) => assert!(why.contains("never fetched its payload (waited") && why.contains("twice with no word from wicket"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // The ticker's job-level retry (mf-30k: a box that never fetched is the infrastructure's)
+        // runs the job once more, with its own count: two more boxes, then it is reported. Each box
+        // was stopped, and none loops on.
+        assert_eq!(script.count(), 4, "two boxes per attempt, then reported");
+        assert_eq!(script.stopped.lock().unwrap().len(), 4, "every capped box was stopped");
+    }
+
+    #[test]
+    fn a_box_that_fetches_after_one_cap_hit_runs_the_job() {
+        // mf-kqun: only a job's second cap hit fails it; a box that fetches ends the count's worry.
+        let (r, feed, script) = ticker_runner(Duration::from_secs(1));
+        let root = tempfile::tempdir().unwrap();
+        let job = park_job(&r, feed, root.path(), "slow", Duration::from_secs(60));
+        until("a second box to be asked for", || script.count() == 2);
+        let (_, second) = script.spawned(1).unwrap();
+        script.fetch(&second);
+        script.exit(&second, 0);
+        assert_eq!(job.ended().unwrap().ended, Ended::Exited(0));
     }
 
     #[test]
