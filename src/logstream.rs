@@ -38,6 +38,8 @@ pub struct LogTail {
     last_write: Instant,
     started: Instant,
     ended: bool,
+    /// The job attempt's MF_MARK, hidden from what is sent (mf-h97j review); looked up until found.
+    mark: Option<String>,
 }
 
 impl Drop for LogTail {
@@ -73,6 +75,7 @@ pub fn open(forge: &Forge, repo: &str, run: u64, job: &str, sha: &str, from: u64
         last_write: Instant::now(),
         started: Instant::now(),
         ended: false,
+        mark: None,
     })
 }
 
@@ -110,7 +113,19 @@ impl LogTail {
             if self.ended {
                 return Ok(None);
             }
-            let chunk = self.more()?;
+            let mut chunk = self.more()?;
+            if self.mark.is_none() {
+                self.mark = crate::marks::mark_of(&self.forge.root.dir, &self.path);
+            }
+            if let Some(m) = &self.mark {
+                // A possible start of the marker at the end waits for the rest, unless the job
+                // has ended and nothing more comes.
+                let hold = crate::marks::held_back(&chunk, m);
+                if hold > 0 && !(hold == chunk.len() && self.ended_as().is_some()) {
+                    chunk.truncate(chunk.len() - hold);
+                }
+                crate::marks::redact(&self.path, self.offset, &mut chunk, m);
+            }
             if !chunk.is_empty() {
                 self.offset += chunk.len() as u64;
                 let text = String::from_utf8_lossy(&chunk);

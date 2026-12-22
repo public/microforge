@@ -30,6 +30,7 @@ mod http;
 mod lfs;
 mod issues;
 mod logstream;
+mod marks;
 mod watch;
 mod wake;
 mod merge_queue;

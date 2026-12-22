@@ -471,6 +471,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
                     box_started: None,
                     mf_setup: None,
                     warnings: vec![],
+                    live: None,
                 },
             })
             .collect();
@@ -939,6 +940,9 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
     env.insert("MF_SHA".into(), ctx.sha.into());
     env.insert("MF_REF".into(), ctx.git_ref.into());
     env.insert("MF_JOB".into(), job.id.clone());
+    if !ctx.mark.is_empty() {
+        env.insert(crate::marks::ENV.into(), ctx.mark.into());
+    }
     if let Some(m) = ctx.main {
         env.insert("MF_BASE".into(), m.into());
     }
@@ -1261,7 +1265,7 @@ pub(crate) fn await_remote(c: &rusqlite::Connection, id: i64, profile_name: &str
 /// Where CI's annotations live (mf-pvx.2): one note per commit, `{ "<wf>/<job>": { run, annotations } }`.
 /// Per job: annotations kept, and the longest a title and a message may be.
 pub const ANNOTATIONS_MAX: usize = 200;
-const TITLE_MAX: usize = 200;
+pub(crate) const TITLE_MAX: usize = 200;
 const MESSAGE_MAX: usize = 8 << 10;
 
 /// The most of `$MF_OUT/annotations.jsonl` read (mf-ni4): enough for the 200 kept annotations at
@@ -1269,6 +1273,11 @@ const MESSAGE_MAX: usize = 8 << 10;
 const ANNOTATIONS_READ_MAX: u64 = 4 << 20;
 /// The most of one JUnit report read (mf-ni4): a bigger file is named and skipped.
 const JUNIT_READ_MAX: u64 = 8 << 20;
+
+/// As `read_capped`, for other modules (mf-h97j: a job's log, for its marks).
+pub(crate) fn read_capped_text(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
+    read_capped(path, max)
+}
 
 /// The first `max` bytes of a file as text, and whether it had more (mf-ni4).
 fn read_capped(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
@@ -1645,7 +1654,7 @@ fn file_line(text: &str) -> Option<(String, u64)> {
     None
 }
 
-fn check_annotation(line: &str) -> std::result::Result<serde_json::Value, String> {
+pub(crate) fn check_annotation(line: &str) -> std::result::Result<serde_json::Value, String> {
     let v: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("not JSON ({e})"))?;
     let o = v.as_object().ok_or("not a JSON object")?;
     let s = |k: &str| -> std::result::Result<Option<String>, String> {
@@ -2320,6 +2329,8 @@ pub(crate) struct JobCtx<'a> {
     pub(crate) work: &'a Path,
     /// A scheduled run's job: runners take it after the gating ones.
     pub(crate) scheduled: bool,
+    /// Its MF_MARK (mf-h97j), empty for none: an adopted or parked box's end needs none.
+    pub(crate) mark: &'a str,
     /// A merge queue candidate's run (mf-zgot: its prior failures come from the batch it retests).
     pub(crate) queue_run: bool,
 }
@@ -2403,6 +2414,22 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
     // counted per test over time; it does not make the job or run fail. A test
     // quarantined for failing on main warns instead of failing a batch (mf-wqy.2).
     let crate::ci::JobReport { annotations: mut list, mut warnings, failed, passed, tests_run, wrong } = job_report(log);
+    // Its marked lines (mf-h97j): no longer tailed, and annotations beside the rest, a failed test
+    // its JUnit report also names said once.
+    crate::marks::unwatch(log);
+    let marked = crate::marks::of_log(&forge.root.dir, log).unwrap_or_default();
+    let reported = list.len();
+    for (a, failed_test) in marked.final_annotations() {
+        if list.len() >= ANNOTATIONS_MAX {
+            break;
+        }
+        // Only a failed test the job's JUnit report (or annotations.jsonl) also names is said once;
+        // other marks keep their own, even with one title.
+        if failed_test && list[..reported].iter().any(|b| b["title"] == a["title"]) {
+            continue;
+        }
+        list.push(a);
+    }
     let mut quarantined_warnings: Vec<JobWarning> = vec![];
     let mut quarantined_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
     let (mut main_failed, mut main_new, mut main_passed): (Vec<FailedTest>, Vec<TestId>, Vec<TestId>) = (vec![], vec![], vec![]);
@@ -2530,6 +2557,7 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
         said.push(format!("microforge: {} annotation(s) kept (mf ci annotations)", list.len()));
     }
     said.extend(wrong.iter().map(|w| format!("microforge: annotations.jsonl: {w}")));
+    said.extend(marked.wrong.iter().map(|w| format!("microforge: MF_MARK: {w}")));
     // A test that passed only on retry is counted per test over time (mf-wqy.1).
     if !warnings.is_empty() {
         match crate::store::open(&forge.root.dir) {
@@ -2911,6 +2939,9 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     env.insert("MF_SHA".into(), ctx.sha.into());
     env.insert("MF_REF".into(), ctx.git_ref.into());
     env.insert("MF_JOB".into(), job.id.clone());
+    if !ctx.mark.is_empty() {
+        env.insert(crate::marks::ENV.into(), ctx.mark.into());
+    }
     if let Some(m) = ctx.main {
         env.insert("MF_BASE".into(), m.into());
     }

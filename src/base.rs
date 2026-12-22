@@ -96,6 +96,35 @@ pub struct JobResult {
     /// Flaky tests that passed only on a retry (mf-wqy.1): the job still passes, and these warn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<JobWarning>,
+    /// While it runs (mf-h97j): what its marked log lines said failed so far, and its progress.
+    /// Gone at its end, when its annotations say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveJob>,
+}
+
+/// A running job's report so far, from its marked log lines (mf-h97j).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveJob {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<LiveTest>,
+    /// Its error annotations' titles (or messages) so far.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_n: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_total: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveTest {
+    pub test: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
 }
 
 /// A warning on a passed job (mf-wqy.1): a test that passed only after a retry, with how many

@@ -207,6 +207,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     // The number of tests last reported by a passing main run of each job (mf-wqy.2 review):
     // a truncated report (fail-fast) may not convert quarantined failures to a pass.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS main_test_counts (repo TEXT NOT NULL, job TEXT NOT NULL, tests INTEGER NOT NULL, run INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, job))")).with_context(|| format!("setting up {}", path.display()))?;
+    // A job attempt's MF_MARK (mf-h97j), by its log, for its end and a restart's adoption.
+    retry_busy(|| crate::marks::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     // A job's prior failures (mf-zgot): what MF_PRIOR_FAILURES and MF_BISECT come from.
     retry_busy(|| crate::prior_failures::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     // Branch events for `mf watch` (mf-83s): stored in id order so a watcher that dropped

@@ -655,6 +655,41 @@ pub fn ci_finished(root: &Root, repo: &str, full_ref: &str, note: &crate::base::
     });
 }
 
+/// A branch head's job is still running and its marked log lines say something failed (mf-h97j):
+/// tell the branch's owner now, with what failed so far and the job's progress. The watcher
+/// debounces, so a burst is one notice. Nothing for main, a queue candidate (the branch's head is
+/// another commit) or a head that has moved.
+pub fn ci_running(root: &Root, repo: &str, full_ref: &str, note: &crate::base::CiNote, job: &str, live: &crate::base::LiveJob) {
+    if crate::base::issue_of(full_ref).is_none() {
+        return;
+    }
+    let Some(gateway) = gateway(root) else { return };
+    let (root, repo, full_ref, sha, run, job, live) = (root.clone(), repo.to_string(), full_ref.to_string(), note.sha.clone(), note.run, job.to_string(), live.clone());
+    std::thread::spawn(move || {
+        let Ok(repo_dir) = crate::base::repo(&root, &repo) else { return };
+        if crate::git::resolve(&repo_dir, &full_ref).ok().flatten().as_deref() != Some(sha.as_str()) {
+            return;
+        }
+        let Ok(c) = crate::store::open(&root.dir) else { return };
+        let recorded = recorded_to(&root, &c, &repo, &full_ref);
+        let Some(owner) = notice_owner(&root, &c, &repo, &full_ref).or_else(|| recorded.as_ref().map(|t| split_target(t).0.to_string())) else { return };
+        let Some(to) = recorded.or_else(|| crate::store::identity(&c, &owner, WICKET).ok().flatten()) else { return };
+        let branch = full_ref.trim_start_matches("refs/heads/");
+        let issue = crate::base::issue_of(&full_ref);
+        let log = format!("mf ci log {run} --job {job}");
+        let mut body = serde_json::json!({
+            "kind": "ci_running", "repo": repo, "branch": branch, "issue": issue,
+            "work": issue.as_ref().map(|i| format!("{repo}#{i}")), "sha": sha, "run": run, "job": job,
+            "failed": live.failed, "errors": live.errors, "log": log, "read": log,
+            "owner": owner, "told": [{ "actor": owner, "as": "owner" }], "you": "owner",
+        });
+        if let Some(n) = live.progress_n {
+            body["progress"] = serde_json::json!({ "n": n, "total": live.progress_total });
+        }
+        send_each(&gateway, &format!("ci_running on {branch}"), vec![(to, body)]);
+    });
+}
+
 /// A `--when-green` request lapsed (mf-6ub): its head's CI failed, or the head moved, so mf did not
 /// queue the branch. Tell the requester, as it asked to be told; best effort, off this thread.
 pub fn when_green_lapsed(root: &Root, w: &crate::merge_queue::WhenGreen, why: &str) {

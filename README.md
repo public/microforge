@@ -667,6 +667,28 @@ git config --global credential.https://home1.local:20000.helper \
   (a path in the checkout), `line` and `title` (one line of plain text). mf checks each (a bad
   line is named in the job's log), keeps up to 200 a job, and records them on the commit in
   `refs/notes/ci-annotations`, by job; `mf ci annotations <branch>` lists them.
+- **Marked lines: `MF_MARK` (mf-h97j).** Each job attempt gets `MF_MARK`, a fresh random marker
+  (32 lowercase hex characters) that mf never prints: a served log (`mf ci log`, the live stream)
+  shows `MF_MARK.........` (as long as the marker) wherever the job wrote it. A job reports as it runs by writing whole
+  log lines, at column 0, of the form `::<MF_MARK> <kind>[ <key>=<value>]*::<message>`:
+  - `test-failed`: a failed test. Keys `test` (required), `classname`, `file`, `line`; the
+    message is the first lines of why.
+  - `error`, `warning`, `notice`: an annotation, as in `annotations.jsonl`. Keys `file`, `line`,
+    `title`, `gate`; a message.
+  - `progress`: keys `n` (required) and `total`, integers; the latest wins.
+
+  In values escape `%`, CR, LF, space and `:` as `%25`, `%0D`, `%0A`, `%20` and `%3A`; in the
+  message `%`, CR and LF (the first `::` ends the keys). Keys are lowercase, each at most once;
+  unknown keys are ignored. A `test` or `classname` with a control character, an unknown kind, a missing required key, a bad escape, a `file`
+  outside the checkout or a line over 8 KiB makes the line ignored, named in the job's log at
+  its end. A line with another marker, or none, or not at column 0, is ordinary output, so
+  output that echoes a log can't forge one. mf tails the running job's log: what failed so far
+  and the progress show on the job in its CI note (`live`, and `mf ci status`) before it ends,
+  and the branch's owner is told at once (wicket message kind `ci_running`: `job`, `failed`,
+  `errors`, `progress`, `log`), debounced so a burst is one notice (2 s quiet, at most 10 s).
+  Not for `main` or a merge queue candidate's run. At the job's end its marks become its
+  annotations, beside `annotations.jsonl` (read until mf-ysoe) and its JUnit report (a failed
+  test both name is said once). JUnit stays for test results; the verdict stays the exit code.
 - **Test warnings and quarantine (mf-wqy.1, mf-wqy.2).** A nextest test that passed only after a
   retry (`<flakyFailure>` in its JUnit report) keeps its job and run `pass` (so gates and the
   queue go on), shows as `pass with warnings`, and is counted per repo/test over time in

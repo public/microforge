@@ -104,6 +104,29 @@ impl Client {
                     j["run"].as_u64().map(|r| format!(" [run {r}]")).unwrap_or_default(),
                     if timing.is_empty() { String::new() } else { format!(" — {timing}") }
                 ));
+                // A running job's marked lines so far (mf-h97j): its progress and what failed.
+                if let Some(live) = j["live"].as_object() {
+                    if let Some(n) = live.get("progress_n").and_then(Value::as_u64) {
+                        let total = live.get("progress_total").and_then(Value::as_u64).map(|t| format!("/{t}")).unwrap_or_default();
+                        s.push_str(&format!("\n      progress {n}{total}"));
+                    }
+                    for t in live.get("failed").and_then(Value::as_array).into_iter().flatten() {
+                        let name = t["test"].as_str().unwrap_or("?");
+                        let label = match t["classname"].as_str() {
+                            Some(c) if !c.is_empty() && !name.starts_with(&format!("{c}::")) => format!("{c}::{name}"),
+                            _ => name.to_string(),
+                        };
+                        let place = match (t["file"].as_str(), t["line"].as_u64()) {
+                            (Some(f), Some(l)) => format!(" at {f}:{l}"),
+                            (Some(f), None) => format!(" at {f}"),
+                            _ => String::new(),
+                        };
+                        s.push_str(&format!("\n      failed so far: test {label}{place}"));
+                    }
+                    for e in live.get("errors").and_then(Value::as_array).into_iter().flatten() {
+                        s.push_str(&format!("\n      error so far: {}", e.as_str().unwrap_or("?")));
+                    }
+                }
                 // Warnings on a passed job: the test, where, and why it warned.
                 for w in j["warnings"].as_array().into_iter().flatten() {
                     let place = match (w["file"].as_str(), w["line"].as_u64()) {

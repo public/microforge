@@ -461,6 +461,54 @@ impl Run {
         }
     }
 
+    /// Job `i`'s marker (mf-h97j), empty for none: fresh for each attempt and kept for its end and a
+    /// restart's adoption; an adopted box's is the one its old server gave it. Its log is tailed for
+    /// marks until its end.
+    fn start_marks(self: &Arc<Run>, i: usize, log: &std::path::Path, adopted: bool) -> String {
+        let (job, root) = (&self.job, &self.forge.root.dir);
+        let mark = if adopted {
+            crate::marks::mark_of(root, log).unwrap_or_default()
+        } else {
+            let m = crate::marks::new_mark();
+            match crate::marks::remember(root, log, &m) {
+                Ok(()) => m,
+                Err(e) => {
+                    eprintln!("mf ci: {}@{}: keeping job {}'s MF_MARK: {e:#}; it gets none", job.repo, &job.sha[..12.min(job.sha.len())], self.plan[i].id);
+                    String::new()
+                }
+            }
+        };
+        if !mark.is_empty() {
+            let weak = Arc::downgrade(self);
+            crate::marks::watch(log, &mark, Box::new(move |live, tell| match weak.upgrade() {
+                Some(r) => r.live(i, live, tell),
+                None => false,
+            }));
+        }
+        mark
+    }
+
+    /// A running job's marked lines so far (mf-h97j): on its note, and told to the branch's owner
+    /// when `tell`. Nothing once the job has ended; false then, so its watch goes.
+    fn live(&self, i: usize, live: crate::base::LiveJob, tell: bool) -> bool {
+        let note = {
+            let mut st = self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let n = &mut st.note;
+            if !matches!(n.jobs[i].status.as_str(), "queued" | "running") {
+                return false;
+            }
+            n.jobs[i].live = Some(live.clone());
+            if let Err(e) = self.write(n) {
+                eprintln!("mf ci: {}@{}: writing job {}'s live report: {e:#}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.plan[i].id);
+            }
+            n.clone()
+        };
+        if tell {
+            crate::wake::ci_running(&self.forge.root, &self.job.repo, &self.job.git_ref, &note, &self.plan[i].id, &live);
+        }
+        true
+    }
+
     /// A job's end, judged by the job-result handler: its verdict is on the note, and the run moves
     /// forward.
     fn job_ended(self: &Arc<Run>, i: usize, v: JobVerdict, jt: Instant, box_started: Option<String>) {
@@ -473,6 +521,8 @@ impl Run {
             n.jobs[i].steps = steps;
             n.jobs[i].mf_setup = mf_setup.then_some(true);
             n.jobs[i].warnings = warnings;
+            // Its annotations say it now.
+            n.jobs[i].live = None;
             let total = jt.elapsed().as_secs();
             let (waited_s, ran_s) = split_seconds(total, n.jobs[i].started.as_deref(), box_started.as_deref());
             n.jobs[i].duration_s = Some(total);
@@ -569,13 +619,14 @@ impl Run {
             None => log_file(logs, run, Some(&pj.id)),
         };
         set_current_job(&job.repo, run, &pj.id);
+        let mark = self.start_marks(i, &log, adopted.is_some());
         let weak = Arc::downgrade(&self);
         ci_spawn::set_box_hook(Some(Arc::new(move || {
             if let Some(r) = weak.upgrade() {
                 r.box_started(i);
             }
         })));
-        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty(), queue_run: self.queue_run };
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty(), mark: &mark, queue_run: self.queue_run };
         // An adopted box is watched by its gateway's ticker, as a box this process started is
         // (mf-8o9.3.3): no thread waits for it, and its end comes to `adopted_end`.
         if let (Some(b), Sandbox::Spawn(r)) = (&adopted, &settings.sandbox) {
@@ -655,7 +706,7 @@ impl Run {
     fn adopted_end(self: &Arc<Run>, i: usize, attempt: u32, jt: Instant, log: &std::path::Path, timeout: Duration, b: &crate::store::SpawnBox, end: Result<ci_spawn::BoxEnd>, slot: Option<ci_spawn::JobThread>) {
         let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
         let forge: &Forge = &self.forge;
-        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), queue_run: self.queue_run };
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), mark: "", queue_run: self.queue_run };
         let publish = pj.publish.as_ref().filter(|_| self.may_publish);
         let (sent, out) = (b.result.as_ref().map(std::path::PathBuf::from), b.out.as_ref().map(std::path::PathBuf::from));
         let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, sent.as_deref(), out.as_deref(), end));
@@ -683,7 +734,7 @@ impl Run {
     fn parked_end(self: &Arc<Run>, i: usize, attempt: u32, jt: Instant, log: &std::path::Path, timeout: Duration, end: Result<ci_spawn::BoxEnd>, kept: SpawnKept, slot: Option<ci_spawn::JobThread>) {
         let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
         let forge: &Forge = &self.forge;
-        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), queue_run: self.queue_run };
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), mark: "", queue_run: self.queue_run };
         let publish = pj.publish.as_ref().filter(|_| self.may_publish);
         let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, publish.map(|_| kept.sent.as_path()), Some(&kept.out_tar), end));
         // Its checkout goes once its box's files are read.

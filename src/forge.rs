@@ -2787,7 +2787,7 @@ impl Forge {
                 return Err(Error::BadRequest("invalid job name".into()));
             }
             let p = crate::ci::log_file(&dir, run, Some(j));
-            let (s, len) = LogStream::new(vec![(Vec::new(), p)], false)
+            let (s, len) = LogStream::new(&self.root.dir, vec![(Vec::new(), p)], false)
                 .map_err(|_| Error::NotFound(format!("no log for job {j} of run {run}")))?;
             return Ok((s, len));
         }
@@ -2804,7 +2804,7 @@ impl Forge {
         let had_jobs = !parts.is_empty();
         let mut chunks = vec![(Vec::new(), crate::ci::log_file(&dir, run, None))];
         chunks.extend(parts.into_iter().map(|(job, path)| (format!("===== {job}\n").into_bytes(), path)));
-        let (s, len) = LogStream::new(chunks, true)?;
+        let (s, len) = LogStream::new(&self.root.dir, chunks, true)?;
         if len == 0 && !had_jobs {
             return Err(Error::NotFound(format!("no log for run {run}")));
         }
@@ -2826,6 +2826,10 @@ pub struct LogStream {
 struct FileChunk {
     f: std::fs::File,
     left: u64,
+    /// Where it is, how far read, and its job's MF_MARK to hide (mf-h97j review).
+    path: PathBuf,
+    pos: u64,
+    mark: Option<String>,
 }
 
 enum LogChunk {
@@ -2835,7 +2839,7 @@ enum LogChunk {
 }
 
 impl LogStream {
-    fn new(parts: Vec<(Vec<u8>, PathBuf)>, ignore_errors: bool) -> std::io::Result<(Self, u64)> {
+    fn new(root: &Path, parts: Vec<(Vec<u8>, PathBuf)>, ignore_errors: bool) -> std::io::Result<(Self, u64)> {
         let mut chunks = Vec::new();
         let mut len = 0u64;
         for (head, path) in parts {
@@ -2850,7 +2854,8 @@ impl LogStream {
                 chunks.push(LogChunk::Header(head));
             }
             len += size;
-            chunks.push(LogChunk::File(FileChunk { f, left: size }));
+            let mark = crate::marks::mark_of(root, &path);
+            chunks.push(LogChunk::File(FileChunk { f, left: size, path, pos: 0, mark }));
         }
         Ok((LogStream { chunks, at: 0, head_at: 0, left: len }, len))
     }
@@ -2884,6 +2889,10 @@ impl std::io::Read for LogStream {
                         }
                         let n = std::io::Read::read(&mut file.f, &mut buf[..want])?;
                         if n > 0 {
+                            if let Some(m) = &file.mark {
+                                crate::marks::redact(&file.path, file.pos, &mut buf[..n], m);
+                            }
+                            file.pos += n as u64;
                             file.left -= n as u64;
                             self.left -= n as u64;
                             return Ok(n);
