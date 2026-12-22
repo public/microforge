@@ -2122,6 +2122,11 @@ impl Forge {
                 j.waited_s = None;
                 j.ran_s = None;
                 j.box_started = None;
+                // Nor where and how it ran (mf-ern9).
+                j.node = None;
+                j.warm = None;
+                j.compile_s = None;
+                j.test_s = None;
             }
             n.sha = sha.to_string();
             n.duration_s = None;

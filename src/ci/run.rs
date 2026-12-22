@@ -515,7 +515,7 @@ impl Run {
         {
             let mut st = self.st.lock().unwrap();
             let n = &mut st.note;
-            let JobVerdict { status, summary, steps, mf_setup, warnings } = v;
+            let JobVerdict { status, summary, steps, mf_setup, warnings, facts } = v;
             n.jobs[i].status = status.into();
             n.jobs[i].summary = Some(summary);
             n.jobs[i].steps = steps;
@@ -529,6 +529,11 @@ impl Run {
             n.jobs[i].waited_s = Some(waited_s);
             n.jobs[i].ran_s = Some(ran_s);
             n.jobs[i].box_started = box_started;
+            // Where and how it ran (mf-ern9): its tests' time, and the rest of its running time.
+            n.jobs[i].node = facts.node;
+            n.jobs[i].warm = facts.warm.map(str::to_string);
+            n.jobs[i].test_s = facts.test_s;
+            n.jobs[i].compile_s = facts.test_s.map(|t| ran_s.saturating_sub(t));
             if let Err(e) = self.write(n) {
                 eprintln!("mf ci: {}@{}: writing the CI note for job {}: {e}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.plan[i].id);
             }

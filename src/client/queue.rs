@@ -94,7 +94,7 @@ impl Client {
             }
             s.push_str(&Self::ci_line(v));
             for j in v["ci"]["jobs"].as_array().into_iter().flatten() {
-                let timing = timed(j);
+                let timing = [timed(j), job_facts(j)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" — ");
                 s.push_str(&format!(
                     "\n  {:<9} {} ({}){}{}{}",
                     status_label(j),
@@ -674,6 +674,25 @@ fn timed_parts(waited_s: Option<u64>, ran_s: Option<u64>, duration_s: Option<u64
     }
 }
 
+/// Where and how a job ran (mf-ern9): its node, its warm directory, and its running time split
+/// into compiling (and the rest) and tests. Empty for a job whose note has none of them.
+fn job_facts(v: &Value) -> String {
+    let mut parts = vec![];
+    if let Some(n) = v["node"].as_str() {
+        parts.push(format!("node {n}"));
+    }
+    if let Some(w) = v["warm"].as_str() {
+        parts.push(format!("warm {w}"));
+    }
+    if let Some(c) = v["compile_s"].as_u64() {
+        parts.push(format!("compile {}", span(c)));
+    }
+    if let Some(t) = v["test_s"].as_u64() {
+        parts.push(format!("tests {}", span(t)));
+    }
+    parts.join(", ")
+}
+
 fn timed(v: &Value) -> String {
     timed_parts(v["waited_s"].as_u64(), v["ran_s"].as_u64(), v["duration_s"].as_u64())
 }
@@ -1036,8 +1055,17 @@ fn outcome_text(v: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{outcome_text, queue_by_state};
+    use super::{job_facts, outcome_text, queue_by_state};
     use serde_json::json;
+
+    #[test]
+    fn a_jobs_facts_read_as_people_say_them() {
+        // mf-ern9: mf ci status's job line says where and how the job ran.
+        let j = serde_json::json!({ "node": "local", "warm": "hit", "compile_s": 86, "test_s": 575 });
+        assert_eq!(job_facts(&j), "node local, warm hit, compile 1m26s, tests 9m35s");
+        assert_eq!(job_facts(&serde_json::json!({ "node": "ovh" })), "node ovh");
+        assert_eq!(job_facts(&serde_json::json!({})), "");
+    }
 
     #[test]
     fn a_ci_line_says_how_long_it_ran_after_waiting_never_one_total() {

@@ -1132,6 +1132,13 @@
         assert_eq!(warm_probe(&[]), "");
         // A path with a quote stays one word.
         assert!(warm_probe(&["/a'b"]).contains(r"'/a'\''b'"));
+        // mf-ern9: a path in the box's directory is probed in $MF_BOX, so it reads the box's own
+        // directory wherever the box runs, never the machine's /workspace.
+        let boxed = warm_probe(&[WARM_TARGET]);
+        assert!(boxed.contains("for d in \"$MF_BOX\"/'target'; do"), "{boxed}");
+        let out = std::process::Command::new("bash").arg("-c").arg(&boxed).env("MF_BOX", d.path()).output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.starts_with(&format!("microforge: warm: {}/target at job start: mounted=no, 2 file(s), ", d.path().display())), "{out}");
     }
 
     #[test]

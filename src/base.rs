@@ -100,6 +100,19 @@ pub struct JobResult {
     /// Gone at its end, when its annotations say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveJob>,
+    /// Where and how it ran, so CI speed can be measured (mf-ern9), each from its end: the node
+    /// its job box ran on (none for a job run here, not in a box); its warm directory, "hit" when
+    /// a base with files was mounted and "cold" when it asked for one and started without;
+    /// the seconds its JUnit reports say its tests took; and the rest of its running time
+    /// (`ran_s` less that), which is compiling, linting and setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_s: Option<u64>,
 }
 
 /// A running job's report so far, from its marked log lines (mf-h97j).

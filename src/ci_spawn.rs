@@ -1507,6 +1507,9 @@ pub struct Warm {
 /// Where a job box's cargo build directory is mounted.
 pub const WARM_TARGET: &str = "/workspace/target";
 
+/// A job box's directory, its bootstrap's `dir` and so its `MF_BOX`.
+pub const BOX_DIR: &str = "/workspace";
+
 /// A warm directory's key (mf-9yp): its repo, job, path, image and toolchain, so a kept build is
 /// only ever started from by a box that would have built the same thing. Not the lockfile: cargo reuses what
 /// a dependency bump leaves unchanged, and a hash here would make every bump a cold build.
@@ -1591,11 +1594,24 @@ pub fn warm_report(asked: &[Warm], kept: &[Warm], said: &str) -> String {
 
 /// Shell lines for the top of a job box's run.sh (mf-9yp.2): at job start, whether each warm
 /// directory is a mount, and how many files and KiB it holds. An empty or absent one is a cold start.
+///
+/// A path in the job box's own directory (`/workspace/...`, where every warm directory is) is
+/// probed as `"$MF_BOX"/...`: the same place in a job box, whose `MF_BOX` is `/workspace`, and the
+/// box's own directory wherever else the bootstrap runs, as in mf's tests (mf-ern9), so what a
+/// probe reports never depends on the machine it runs on.
 pub fn warm_probe(paths: &[&str]) -> String {
     if paths.is_empty() {
         return String::new();
     }
-    let list = paths.iter().map(|p| format!("'{}'", p.replace('\'', r"'\''"))).collect::<Vec<_>>().join(" ");
+    let q = |p: &str| format!("'{}'", p.replace('\'', r"'\''"));
+    let list = paths
+        .iter()
+        .map(|p| match p.strip_prefix(BOX_DIR).and_then(|r| r.strip_prefix('/')) {
+            Some(rest) => format!("\"$MF_BOX\"/{}", q(rest)),
+            None => q(p),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         r#"for d in {list}; do
   if [ -d "$d" ]; then
@@ -3150,7 +3166,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
     let mut args = json!({
         "name": child.name,
         "kind": "program",
-        "command": ["bash", "-c", BOOT, "mf-ci", r.gateway, feed.port.to_string(), secret, "/workspace"],
+        "command": ["bash", "-c", BOOT, "mf-ci", r.gateway, feed.port.to_string(), secret, BOX_DIR],
         "zone": { "limits": child_limits(child, box_timeout) },
         // Wherever the scheduler finds room among the nodes the manifest lets mf's children use
         // (mf-7b2.25): without a children placement there, that's mf's own node set, as before.
