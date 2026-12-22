@@ -81,13 +81,15 @@ const CANDIDATE_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else {
 /// (mf-myo.4); then a publishing or deploying job already running finishes. How many it stopped.
 pub fn cancel_unneeded(forge: &Forge) -> usize {
     let mut n = 0;
-    let candidates: Vec<(String, String)> = match crate::merge_queue::load(forge) {
+    let mut candidates: Vec<(String, String)> = match crate::merge_queue::load(forge) {
         Ok(v) => v.into_iter().filter(|e| e.open() && e.state == "rebased").filter_map(|e| e.sha.map(|s| (e.repo, s))).collect(),
         Err(e) => {
             eprintln!("mf ci: cancelling unneeded runs: reading the merge queue: {e}");
             vec![]
         }
     };
+    // A held queue's run of main alone (mf-zy1d) is the queue's too.
+    candidates.extend(crate::merge_queue::hold::checks(forge));
     // Read before the lock: a repo read under it would hold up every run starting or ending.
     // repo, sha, ref, a queue run's, since, a main run's jobs, and those a stop lets finish
     type Seen = (String, String, String, bool, Instant, Option<Vec<String>>, Vec<String>);

@@ -1718,6 +1718,7 @@ impl Forge {
         let next = batch.get("next").cloned().unwrap_or_else(|| json!([]));
         Ok(json!({
             "repo": name,
+            "paused": crate::merge_queue::pause::paused(&self.root, name),
             "places": places,
             "batch": batch,
             "run": run,
@@ -1844,6 +1845,8 @@ impl Forge {
                     .collect(),
             };
             let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci, crate::merge_queue::batch_size(self, &name));
+            // An owner's pause of the queue (mf-zy1d), said on each queued branch's row.
+            let paused = crate::merge_queue::pause::paused(&self.root, &name).map(|p| p.said());
             // With reviewers, a green branch waits for an approve on its head (mf-5k5): being
             // green and clean no longer means ready to merge, as the reviewer is the gate.
             let needs_review = !conf.reviewers.is_empty();
@@ -2038,7 +2041,7 @@ impl Forge {
                     None
                 };
                 let stacked_on = stacked.get(&full).map(|r| r.trim_start_matches("refs/heads/").to_string());
-                let queued = entry.map(|(n, e)| json!({ "place": n, "state": e.state, "why": e.why }));
+                let queued = entry.map(|(n, e)| json!({ "place": n, "state": e.state, "why": e.why, "paused": paused }));
                 // A queue entry being tested waits on its candidate's run (the branch on main, with
                 // the `on: merge_queue` jobs), not the branch's own, which has long passed: show that
                 // run (Alex, 2026-12-06: finished-looking rows sat in the queue for minutes).

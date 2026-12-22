@@ -58,6 +58,9 @@
         fn queue(&self, branch: &str);
         fn entry(&self, branch: &str) -> Entry;
         fn spooled(&self, sha: &str) -> i64;
+        /// main's own run passed ci/test, so a failed candidate's run is no failure main shares
+        /// (mf-zy1d): the queue searches and drops as it did before holds.
+        fn main_green(&self);
     }
 
     impl Queue for crate::testfx::Fx {
@@ -69,6 +72,10 @@
         }
         fn spooled(&self, sha: &str) -> i64 {
             db(&self.forge).unwrap().query_row("SELECT COUNT(*) FROM spool WHERE sha = ?1 AND pushed_by = 'mf-queue'", [sha], |r| r.get(0)).unwrap()
+        }
+        fn main_green(&self) {
+            let main = git::resolve(&self.bare, MAIN).unwrap().unwrap();
+            self.note_on(&main, MAIN, "pass", 1, "2999-01-01T00:00:00Z");
         }
     }
 
@@ -114,6 +121,13 @@
         }))
         .unwrap();
         ci.put(n);
+        // main's own run passed the job, so the failure is the candidate's (mf-zy1d).
+        let green: CiNote = serde_json::from_value(serde_json::json!({
+            "status": "pass", "run": 8, "sha": main, "ref": MAIN, "started": "2999-01-01T00:00:00Z", "log": "mf ci log 8",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass" }],
+        }))
+        .unwrap();
+        ci.put(green);
         step_with_seams(&f, &refs, &ci);
         let e = f.entry("agent/fake");
         assert_eq!(e.state, "dropped", "{e:?}");
@@ -281,6 +295,7 @@
         step(&f.forge).unwrap();
         let summary = format!("{line} (run {run}, sha {})", &head[..12]);
         a_failed_note(f, &head, &format!("refs/heads/{branch}"), run, &summary);
+        f.main_green();
         step(&f.forge).unwrap();
         let e = f.entry(&branch);
         assert_eq!(e.state, "dropped", "{e:?}");
@@ -357,6 +372,7 @@
         step(&f.forge).unwrap();
         let (a, b, top) = (f.entry(names[0]).sha.unwrap(), f.entry(names[1]).sha.unwrap(), f.entry(names[2]).sha.unwrap());
         a_failed_note(&f, &top, "refs/heads/agent/mf-3-c", 41, "missing field `git` in initializer of `Child`");
+        f.main_green();
         step(&f.forge).unwrap();
         step(&f.forge).unwrap();
         assert_eq!((f.spooled(&a), f.spooled(&b)), (0, 0), "no search while its authors may own it");
@@ -400,6 +416,7 @@
         let sha = |i: usize| f.entry(names[i]).sha.unwrap();
         let (a, b, top) = (sha(0), sha(1), sha(3));
         a_failed_note(&f, &top, "refs/heads/agent/mf-7-d", 51, "d's batch failed");
+        f.main_green();
         step(&f.forge).unwrap();
         assert_eq!(f.spooled(&b), 1, "no claim wait: the search starts at once, with the first half");
         // The search's step fails too: the first half has the culprit. No new batch failure.
@@ -474,6 +491,7 @@
         step(&restarted).unwrap();
         let run = 203;
         a_failed_note(&f, &head, &format!("refs/heads/{branch}"), run, &format!("packing the job: tar: /tmp/mf-{run}/.mf-fetched.tar: file changed as we read it (run {run}, sha {})", &head[..12]));
+        f.main_green();
         step(&restarted).unwrap();
         let e = load(&restarted).unwrap().into_iter().filter(|e| e.git_ref == format!("refs/heads/{branch}")).max_by_key(|e| e.id).unwrap();
         assert_eq!(e.state, "dropped", "{e:?}");
@@ -890,6 +908,7 @@
         let f = fx();
         let head = f.commit("agent/b", Some("main"), "b");
         f.note(&head, "fail", 7, "2020-01-01T00:00:00Z");
+        f.main_green();
         f.queue("agent/b");
         step(&f.forge).unwrap();
         step(&f.forge).unwrap();
@@ -949,6 +968,7 @@
         // The top fails: the search runs the first half (b), and a's and the top's old runs are
         // whatever the queue now holds.
         a_failed_note(&f, &top, "refs/heads/agent/mf-7-d", 61, "the batch failed");
+        f.main_green();
         step(&f.forge).unwrap();
         assert_eq!(f.spooled(&b), 1, "the search starts with the first half");
         let held: Vec<String> = names.iter().filter_map(|n| f.entry(n).sha).collect();
@@ -1567,6 +1587,7 @@
         step(&f.forge).unwrap();
         worker_takes_the_row(&f);
         failed_note(&f, &head, 3, "2999-01-01T00:00:00Z", serde_json::json!([job("fail", "step 3 (tests) failed: exit 101", false)]));
+        f.main_green();
         step(&f.forge).unwrap();
         let e = f.entry("agent/b");
         assert_eq!(e.state, "dropped", "{e:?}");
@@ -1587,6 +1608,7 @@
             job("error", "mf: packing the job: tar: file changed as we read it", true),
             job("fail", "step 3 (tests) failed: exit 101", false),
         ]));
+        f.main_green();
         step(&f.forge).unwrap();
         let e = f.entry("agent/b");
         assert_eq!(e.state, "dropped", "{e:?}");

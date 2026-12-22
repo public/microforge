@@ -153,6 +153,8 @@ fn db_root(root: &Root) -> Result<rusqlite::Connection> {
             at INTEGER NOT NULL, PRIMARY KEY (repo, git_ref, sha)
         )",
     )?;
+    // A repo's queue an owner paused (mf-zy1d): who, why and when; no row is not paused.
+    c.execute_batch("CREATE TABLE IF NOT EXISTS queue_paused (repo TEXT PRIMARY KEY, by TEXT NOT NULL, why TEXT NOT NULL, at TEXT NOT NULL)")?;
     // The file an older mf kept, once.
     let old = root.dir.join("merge-queue.json");
     if old.exists() {
@@ -1104,6 +1106,10 @@ pub fn step(forge: &Forge) -> Result<()> {
         r
     };
     for name in repos {
+        // An owner paused it (mf-zy1d): nothing moves until they resume it.
+        if pause::paused(&forge.root, &name).is_some() {
+            continue;
+        }
         let idx: Vec<usize> = q.iter().enumerate().filter(|(_, e)| e.open() && e.repo == name).map(|(i, _)| i).collect();
         let res = match forge.repo(&name) {
             Ok(repo) => {
@@ -2178,7 +2184,16 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
         let failed = batch.failed;
         finish_batch_size(forge, name, &mut batch, failed)?;
     }
-    let retesting = drop_failed_front(forge, name, seams, &repo, q, &chain, merged)?;
+    // A failure main shares holds the queue instead of searching it (mf-zy1d); while main's
+    // verdict is awaited the search goes on, but nobody is dropped.
+    let held = hold::hold_step(forge, name, seams, &repo, q, idx, &chain, merged, main.as_deref())?;
+    if held == hold::Step::Took {
+        return Ok(());
+    }
+    let retesting = match held {
+        hold::Step::NoDrop => None,
+        _ => drop_failed_front(forge, name, seams, &repo, q, &chain, merged)?,
+    };
     let stack = rebuild_open_candidates(forge, name, seams, &repo, q, idx, main.as_deref(), &mut batch)?;
     let (st, lo, fail) = pick_ci_state(seams.ci, q, &stack)?;
     // A backstop: its failure never stops the step (the merges, the batch) it backs up.
@@ -2190,6 +2205,9 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
     let run = if claiming.is_some() { None } else { run };
     let lingering = batch_linger(forge, name, &repo, seams.refs, seams.ci, q, &stack, fail, &st)?;
     set_batch_wordings(forge, &stack, q, &st, lo, fail, retesting, run, claiming, lingering.as_ref())?;
+    if held == hold::Step::NoDrop {
+        hold::waiting_front(q, &chain, merged);
+    }
     finish_batch(forge, name, seams.ci, q, idx, &mut batch)?;
     Ok(())
 }
@@ -2208,6 +2226,9 @@ pub fn spawn(forge: std::sync::Arc<Forge>) {
         std::thread::sleep(Duration::from_secs(3));
     });
 }
+
+pub mod hold;
+pub mod pause;
 
 #[cfg(test)]
 mod tests;

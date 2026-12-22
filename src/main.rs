@@ -427,6 +427,8 @@ enum Cmd {
         /// --json); the background rebuild keeps it fresh.
         #[arg(long)]
         needs_review: bool,
+        #[command(subcommand)]
+        cmd: Option<QueueCmd>,
     },
     /// What a session needs first (mf-tj0.2): the repo's rules (.mf/prime.md on main), your
     /// claimed issues with their branches, CI and review, then the top of bd ready.
@@ -969,6 +971,20 @@ enum PackageCmd {
     Unpin { package: String, version: String },
     /// The repo's pinned versions.
     Pins,
+}
+
+/// An owner's pause of a repo's merge queue (mf-zy1d).
+#[derive(Subcommand)]
+enum QueueCmd {
+    /// Pause this repo's merge queue (owner): no new candidates, runs, drops or merges until it
+    /// is resumed. A run already going finishes; `mf merge --queue` still takes branches.
+    Pause {
+        /// Why, shown in mf queue and on the queue page.
+        #[arg(short = 'm', long)]
+        message: String,
+    },
+    /// Resume this repo's merge queue (owner).
+    Resume,
 }
 
 #[derive(Subcommand)]
@@ -1545,7 +1561,9 @@ fn run(cli: Cli) -> Result<i32> {
             let r = repo()?;
             c.each(&r, targets, "merge", |b| c.merge(&r, b))?
         }
-        Cmd::Queue { all, by_state, needs_review } => {
+        Cmd::Queue { cmd: Some(QueueCmd::Pause { message }), .. } => client()?.queue_pause(&repo()?, message)?,
+        Cmd::Queue { cmd: Some(QueueCmd::Resume), .. } => client()?.queue_resume(&repo()?)?,
+        Cmd::Queue { all, by_state, needs_review, cmd: None } => {
             // This clone's repo (or -R's) unless --all: without --all, the merge queue plus this
             // token's own branches; --all is every repo's whole board, computed on request (mf-cv9).
             let one = if *all { None } else { cli.repo.clone().or_else(client::repo_from_origin) };

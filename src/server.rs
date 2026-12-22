@@ -843,6 +843,19 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             let e = crate::merge_queue::own(forge, p, r, branch, why).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             json_resp(200, &json!({ "dropped": e }))
         }
+        // An owner pauses and resumes a repo's queue (mf-zy1d).
+        (Post, ["api", "repos", r, "merge-queue", "pause" | "resume"]) if p.role != crate::config::Role::Owner => {
+            return Err(Error::Forbidden(format!("only an owner may pause or resume {r}'s merge queue")));
+        }
+        (Post, ["api", "repos", r, "merge-queue", "pause"]) => {
+            let why = body.get("why").and_then(Value::as_str).unwrap_or_default();
+            let paused = crate::merge_queue::pause::pause(forge, p, r, why).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+            json_resp(200, &json!({ "paused": paused }))
+        }
+        (Post, ["api", "repos", r, "merge-queue", "resume"]) => {
+            let was = crate::merge_queue::pause::resume(forge, p, r).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+            json_resp(200, &json!({ "resumed": was }))
+        }
         (Get, ["api", "repos", r, "merge-queue"]) => json_resp(200, &forge.merge_queue_known(Some(r))?),
         (Post, ["api", "repos", r, "merge-queue"]) => {
             let refs: Vec<String> = body.get("refs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();

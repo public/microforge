@@ -650,6 +650,20 @@ impl Client {
         Ok(())
     }
 
+    /// Pauses the repo's merge queue (mf-zy1d, owner only), saying why.
+    pub fn queue_pause(&self, repo: &str, why: &str) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/merge-queue/pause", enc(repo)), json!({ "why": why }))?;
+        self.print(&v, |v| format!("{repo}'s merge queue is paused by {}: {}; mf queue resume to go on", v["paused"]["by"].as_str().unwrap_or("?"), v["paused"]["why"].as_str().unwrap_or("")));
+        Ok(())
+    }
+
+    /// Resumes the repo's merge queue (mf-zy1d, owner only).
+    pub fn queue_resume(&self, repo: &str) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/merge-queue/resume", enc(repo)), json!({}))?;
+        self.print(&v, |v| if v["resumed"].is_null() { format!("{repo}'s merge queue wasn't paused") } else { format!("{repo}'s merge queue goes on") });
+        Ok(())
+    }
+
     pub fn merge_queue(&self, repo: &str, branches: &[String], first: bool, force: bool) -> Result<()> {
         for b in branches {
             heartbeat_branch(b);
@@ -982,6 +996,10 @@ pub fn queue_by_issue(v: &Value) -> String {
     let repos: std::collections::BTreeSet<&String> = tree.keys().chain(idle.keys()).collect();
     for repo in repos {
         out.push(format!("{repo}:"));
+        // An owner's pause of the repo's merge queue (mf-zy1d), once at the top.
+        if let Some(p) = items.iter().filter(|i| i["repo"].as_str() == Some(repo.as_str())).find_map(|i| i["merge_queue"]["paused"].as_str()) {
+            out.push(format!("  merge queue {p}"));
+        }
         if let Some(epics) = tree.get(repo) {
             // Branches with no issue last.
             let mut keys: Vec<&String> = epics.keys().collect();
@@ -1011,7 +1029,8 @@ pub fn queue_by_issue(v: &Value) -> String {
                             said = format!("{said}; {m}");
                         }
                         if let Some(q) = i["merge_queue"].as_object() {
-                            said = format!("{said}; merge queue #{}: {}", q["place"], q["why"].as_str().unwrap_or(""));
+                            let paused = q.get("paused").and_then(Value::as_str).map(|p| format!(" ({p})")).unwrap_or_default();
+                            said = format!("{said}; merge queue #{}{paused}: {}", q["place"], q["why"].as_str().unwrap_or(""));
                         }
                         if let Some(d) = i["dropped"].as_str() {
                             said = format!("{said}; dropped from the merge queue: {d}");

@@ -482,7 +482,9 @@ async function drawQueue() {
       out.push(mfSection('Waiting for the next batch: ' + repo, next));
     }
   }
-  document.getElementById('sub').textContent = live.length + (live.length === 1 ? ' branch in the merge queue.' : ' branches in the merge queue.');
+  // An owner's pause (mf-zy1d): said first, with who and why.
+  const paused = q.paused ? ' Paused by ' + q.paused.by + ': ' + q.paused.why : '';
+  document.getElementById('sub').textContent = live.length + (live.length === 1 ? ' branch in the merge queue.' : ' branches in the merge queue.') + paused;
   document.getElementById('body').replaceChildren(...out);
   settle(document.getElementById('body'));
   // The drain line is the slow answer: asked for beside the queue, filled in when it comes.

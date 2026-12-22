@@ -327,6 +327,17 @@ mod tests {
         let (st, log) = run(&f, "refs/heads/agent/mf-4-d", &top, true);
         assert_eq!(st, "fail", "c's bad file fails the batch: {log}");
         assert!(log.contains("given prior=none bisect=none"), "a batch's first run gets nothing: {log}");
+        // main's own run passed those jobs, so the batch is searched, not held (mf-zy1d).
+        let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+        let mut green = f.forge.ci_note(&f.bare, &top).unwrap().unwrap();
+        green.sha = main;
+        green.git_ref = crate::base::MAIN.into();
+        green.status = "pass".into();
+        for j in &mut green.jobs {
+            j.status = "pass".into();
+            j.run = None;
+        }
+        f.forge.write_ci_note(&f.bare, &green).unwrap();
         // The search: b first (the lower half), which passes, then c.
         step(&f.forge).unwrap();
         let (st, log) = run(&f, "refs/heads/agent/mf-2-b", &cand(1), true);
@@ -338,7 +349,7 @@ mod tests {
         assert!(log.contains("bisect=1") && log.contains(BAD), "{log}");
         // c is dropped; d is rebuilt without it, and its new batch run is no retest.
         step(&f.forge).unwrap();
-        assert_eq!(entry(names[2]).state, "dropped");
+        assert_eq!(entry(names[2]).state, "dropped", "{:?}", entry(names[2]));
         let rebuilt = cand(3);
         assert_ne!(rebuilt, top);
         let (st, log) = run(&f, "refs/heads/agent/mf-4-d", &rebuilt, true);

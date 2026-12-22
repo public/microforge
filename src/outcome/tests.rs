@@ -122,6 +122,9 @@
         let cand = e.sha.unwrap();
         assert_eq!(cand, head, "one commit on main is its own candidate");
         f.note_on(&cand, "refs/heads/agent/mf-em5-q", "fail", 77, "2999-01-01T00:00:00Z");
+        // main's own run passed the job, so the failure is the candidate's to drop (mf-zy1d).
+        let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+        f.note_on(&main, crate::base::MAIN, "pass", 76, "2999-01-01T00:00:00Z");
         crate::merge_queue::step(&f.forge).unwrap();
         assert_eq!(crate::merge_queue::load(&f.forge).unwrap().into_iter().find(|e| e.git_ref == "refs/heads/agent/mf-em5-q").unwrap().state, "dropped");
 

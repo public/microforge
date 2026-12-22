@@ -283,6 +283,20 @@ with runs, shas, times and ids in paths ignored), the cause is more likely mf's 
 each candidate's own: mf tells the repo's `main_watchers` (kind `queue_stuck`) and the owner
 (notify.toml), once per streak, naming the line, the runs and the candidates. A merge or a drop
 with another line ends the streak; mf.db keeps it across a restart.
+Before a failed batch is searched (its top failed, or a single candidate on main), the queue asks
+whether main fails the same way (mf-zy1d): the same failing jobs, with the same first failure line
+read as above. Main's own run counts only where it ran those jobs itself (a merge's run of main
+keeps its candidate's passes); otherwise the queue runs main alone once per main (a commit with
+main's tree, `refs/mf/hold/main`), beside the search's first step, and drops nobody until its
+verdict is in. If main fails the same way the queue holds: the search is called off, no drop, no new run;
+each entry says `held: main fails the same way (run N on <main>)`, and the owner (notify.toml) and
+each held branch's agent hear once (`queue_held`). It goes on when main moves (the batch is rebuilt
+and runs again) or when main's own head passes (the held top runs again). While it holds, a branch
+queued `--first` is tested alone on main and merges by itself: that is how a fix gets in.
+An owner may pause a repo's queue, saying why: `mf queue pause -m "<why>"`, then `mf queue resume`
+(audited). While paused nothing moves (no new candidates, runs, drops or merges); a run already
+going finishes and is acted on after the resume, and `mf merge --queue` still takes branches.
+`mf queue` and the queue page say `paused by <who>: <why>`.
 
 ## Credentials
 
@@ -1082,7 +1096,8 @@ strong isolation (`sandbox = "wicket"` is). There is no web UI, no policy file a
 ## Notifications
 
 When an agent requests review, CI fails on a branch that is up for review, or a repo's merge
-queue keeps dropping candidates on the same failure line (`queue_stuck`), `mf` runs the command
+queue keeps dropping candidates on the same failure line (`queue_stuck`) or holds while main
+fails as its batch did (`queue_held`), `mf` runs the command
 in `MF_ROOT/notify.toml` with the message on stdin (and `MF_EVENT`, `MF_REPO`, `MF_REF`,
 `MF_ISSUE` in its environment):
 
