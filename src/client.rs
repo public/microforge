@@ -229,19 +229,32 @@ fn server_of(remote: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
-/// The repo name from this directory's `origin` remote (`.../<name>.git`).
+/// The repo name from this directory's `origin` remote, when it is an mf remote
+/// (`<server>/git/<name>.git`).
 pub fn repo_from_origin() -> Option<String> {
-    let out = std::process::Command::new("git").args(["remote", "get-url", "origin"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let url = String::from_utf8(out.stdout).ok()?;
-    let last = url.trim().trim_end_matches('/').rsplit('/').next()?;
-    Some(last.strip_suffix(".git").unwrap_or(last).to_string())
+    repo_of(&origin_url()?)
+}
+
+/// The repo an mf remote names; none for any other URL (mf-shve): a CI job's partial checkout
+/// has its job feed's `.../origin` as its origin, which named a repo "origin" to every mf
+/// command run in it without -R.
+fn repo_of(remote: &str) -> Option<String> {
+    mf_remote(remote).map(|(_, repo)| repo)
 }
 
 #[cfg(test)]
 mod loopback_tests {
+    #[test]
+    fn only_an_mf_remote_names_a_repo() {
+        // mf-shve: a job checkout's origin is its feed's (`$MF_FEED/origin`), and any other
+        // remote that isn't `<server>/git/<name>.git` names no repo either.
+        assert_eq!(super::repo_of("https://home1.local:20000/git/microforge.git").as_deref(), Some("microforge"));
+        assert_eq!(super::repo_of("http://alex:tok@127.0.0.1:8470/mf/git/wicket.git/").as_deref(), Some("wicket"));
+        for foreign in ["http://127.0.0.1:41234/job/0123abcd/origin", "mf-feed:origin-not-set", "git@github.com:acme/app.git", "/srv/repos/app.git", "https://example.com/acme/app.git"] {
+            assert_eq!(super::repo_of(foreign), None, "{foreign}");
+        }
+    }
+
     #[test]
     fn loopback_hosts_skip_the_proxy() {
         for u in ["http://127.0.0.1:8470", "http://localhost:1/x", "https://[::1]:443/git", "http://u:p@127.0.0.2:9"] {

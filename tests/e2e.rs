@@ -253,7 +253,15 @@ fn a_test_server_never_takes_another_servers_health_for_its_own() {
 }
 
 fn mf(s: &Server, tok: &str, args: &[&str]) -> Output {
-    Command::new(MF).args(args).env("MF_URL", &s.url).env("MF_TOKEN", tok).env_remove("MF_REPO").output().unwrap()
+    Command::new(MF).args(args).env("MF_URL", &s.url).env("MF_TOKEN", tok).env_remove("MF_REPO").current_dir(outside_any_checkout()).output().unwrap()
+}
+
+/// An empty directory no git checkout holds, for mf commands that take no clone (mf-shve): run in
+/// the test's own working directory, a command without -R took its repo from whatever checkout
+/// that was (a CI job's, whose origin is its feed's).
+fn outside_any_checkout() -> &'static Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| tempfile::tempdir().unwrap()).path()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Output {
@@ -5394,7 +5402,7 @@ fn mf_update_replaces_the_client_with_the_newest_build_checked_against_its_sha25
 
     let run = |bin: &Path, args: &[&str], bin_dir: Option<&Path>| -> Output {
         let mut c = Command::new(bin);
-        c.args(args).env("MF_URL", &s.url).env("MF_TOKEN", &owner);
+        c.args(args).env("MF_URL", &s.url).env("MF_TOKEN", &owner).env_remove("MF_REPO").current_dir(outside_any_checkout());
         match bin_dir {
             Some(d) => c.env("MF_BIN_DIR", d),
             None => c.env_remove("MF_BIN_DIR"),
