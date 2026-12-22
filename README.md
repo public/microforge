@@ -48,7 +48,7 @@ mf review draft agent/mf-1-fix-thing       # work in progress: a green head does
 mf review request agent/mf-1-fix-thing     # ask someone to look (whatever its CI); optional
 mf review request agent/mf-1-fix-thing -m "tested: cargo test --bin mf; not run: e2e" --replaces agent/mf-0-base   # the reviewer's summary, and the branch this one continues (mf-nqs)
 mf review approve agent/mf-1-fix-thing     # in a repo with reviewers, also queues it when green (--no-queue opts out)
-mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push
+mf wait agent/mf-1-fix-thing               # block until CI, a review, a merge or a push; it and mf ci wait outlast mf restarting (refused, 502-504: retried up to 10 min, never past its --timeout)
 mf watch [--branch agent/a | --all]        # one line per event on your branches (or one branch/every branch) over one SSE connection; resumes from the last event id
 mf queue                                   # this clone's repo: the merge queue and your own branches (--all: every repo's whole board, on request); shows queues when green / needs a passkey
 mf queue --by-state                        # the old view: grouped by what each branch waits on (review requests oldest first, the merge queue, merge, CI, the agent)

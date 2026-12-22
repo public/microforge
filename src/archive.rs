@@ -65,9 +65,14 @@ pub fn archive_landed(refs: &dyn Refs, full_ref: &str, sha: &str) -> Result<Opti
 /// The head a merged branch landed at, from its latest audit merge whose archive ref still
 /// exists. Read-only review commands use it so a merged branch's closed review stays readable
 /// after the branch is archived (CI, the queue and the page never read archived refs).
+///
+/// A merge archives the branch before it writes its audit line (mf-27p1): an archive ref of the
+/// branch that no audit merge names yet is that merge in flight, and is its head when it is the
+/// only one, so the branch never reads as gone in between (which ended `mf wait`).
 pub fn archived_head(repo: &Path, full_ref: &str) -> Result<Option<String>> {
     let (text, _) = crate::audit::read(repo)?;
     let mut found = None;
+    let mut named = BTreeSet::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if v["event"] != "merge" || v["ref"].as_str() != Some(full_ref) {
@@ -75,8 +80,18 @@ pub fn archived_head(repo: &Path, full_ref: &str) -> Result<Option<String>> {
         }
         let Some(sha) = v["sha"].as_str() else { continue };
         let Some(archive) = archive_ref(full_ref, sha) else { continue };
+        named.insert(archive.clone());
         if git::resolve(repo, &archive)?.as_deref() == Some(sha) {
             found = Some(sha.to_string());
+        }
+    }
+    if found.is_none()
+        && let Some(name) = full_ref.strip_prefix("refs/heads/")
+    {
+        let dir = format!("{PREFIX}{name}/");
+        let mut in_flight = git::refs(repo)?.into_iter().filter(|(r, _)| r.strip_prefix(&dir).is_some_and(|s| !s.contains('/')) && !named.contains(r));
+        if let (Some((_, sha)), None) = (in_flight.next(), in_flight.next()) {
+            found = Some(sha);
         }
     }
     Ok(found)
@@ -174,6 +189,57 @@ mod tests {
         // Read-only status (what mf wait and watch ask) still answers for the merged branch.
         let st = f.forge.status("r", "agent/mf-1-a").unwrap();
         assert_eq!((st["merged"].as_bool(), st["reasons"][0].as_str()), (Some(true), Some("already merged into main")), "{st}");
+    }
+
+    /// BareRefs that, the moment a merge deletes the branch, reads the branch as `mf wait` does.
+    struct ReadOnDelete<'a> {
+        inner: BareRefs,
+        forge: &'a crate::forge::Forge,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Refs for ReadOnDelete<'_> {
+        fn capabilities() -> crate::adapters::Capabilities {
+            BareRefs::capabilities()
+        }
+        fn resolve(&self, full_ref: &str) -> Result<Option<String>> {
+            self.inner.resolve(full_ref)
+        }
+        fn swap(&self, full_ref: &str, new: Option<&str>, old: Option<&str>, msg: &str) -> Result<()> {
+            self.inner.swap(full_ref, new, old, msg)?;
+            if new.is_none() && full_ref.starts_with("refs/heads/") {
+                let branch = full_ref.strip_prefix("refs/heads/").unwrap();
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(match self.forge.status("r", branch) {
+                    Ok(st) => format!("status merged={}", st["merged"]),
+                    Err(e) => format!("status failed: {e}"),
+                });
+                seen.push(match self.forge.review_show("r", branch) {
+                    Ok(_) => "review ok".to_string(),
+                    Err(e) => format!("review failed: {e}"),
+                });
+            }
+            Ok(())
+        }
+        fn sync(&self) -> Result<()> {
+            self.inner.sync()
+        }
+    }
+
+    #[test]
+    fn a_merged_branch_reads_as_merged_from_the_moment_it_is_archived() {
+        // mf-27p1: CI run 8500's merge waiter (mf wait) ended with an error and no output. A merge
+        // moved the branch out of refs/heads/ before it wrote the audit line that finds its
+        // archive, so a status or review read in between answered 404 "no branch", which ends a
+        // waiter at once.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/mf-1-a", Some("main"), "a");
+        f.note_on(&sha, "refs/heads/agent/mf-1-a", "pass", 1, "2026-12-15T10:00:00Z");
+        let refs = ReadOnDelete { inner: BareRefs::new(&f.bare), forge: &f.forge, seen: Default::default() };
+        let approvals = crate::approvals::MfApprovals::new(&f.forge.root);
+        let changes = crate::change_requests::MfChangeRequests::new(&f.forge.root, "r", &f.bare);
+        f.forge.merge_with(&f.owner, "r", "agent/mf-1-a", &approvals, &changes, &refs).unwrap();
+        assert_eq!(*refs.seen.lock().unwrap(), vec!["status merged=true".to_string(), "review ok".to_string()]);
     }
 
     fn sh(d: &Path, args: &[&str]) -> String {

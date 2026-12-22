@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod packages;
 pub(crate) mod queue;
@@ -78,6 +78,44 @@ impl Client {
         Ok(self.call("GET", path, None)?.into_json()?)
     }
 
+    /// A GET for a waiter (`mf wait`, `mf ci wait`; mf-27p1): a failure that is mf away or
+    /// restarting (a deploy: connection refused or reset, 502, 503, 504) is retried, each pause
+    /// doubling from BACKOFF_FIRST to BACKOFF_MAX, until it has failed so for `p.within` in a
+    /// row, or until the wait's own deadline (`p.until`), whichever is first; it says so on stderr
+    /// once per wait. Anything else (401, 403, 404, ...) ends it at once.
+    pub(crate) fn get_patiently(&self, path: &str, p: &mut Patience) -> Result<Value> {
+        let mut pause = BACKOFF_FIRST;
+        loop {
+            match self.get(path) {
+                Ok(v) => {
+                    p.failing_since = None;
+                    return Ok(v);
+                }
+                Err(e) if transient(&e) => {
+                    let since = *p.failing_since.get_or_insert_with(Instant::now);
+                    let left = p.within.saturating_sub(since.elapsed());
+                    if left.is_zero() {
+                        return Err(e.context(format!("{} kept failing for {}s", self.url, p.within.as_secs())));
+                    }
+                    let left = match p.until {
+                        Some(end) if end.saturating_duration_since(Instant::now()).is_zero() => {
+                            return Err(e.context(format!("{} kept failing until the wait's --timeout", self.url)));
+                        }
+                        Some(end) => left.min(end.saturating_duration_since(Instant::now())),
+                        None => left,
+                    };
+                    if !p.said {
+                        p.said = true;
+                        eprintln!("mf: {e:#}: retrying for up to {}s (mf restarts during a deploy)", p.within.as_secs());
+                    }
+                    std::thread::sleep(pause.min(left));
+                    pause = (pause * 2).min(BACKOFF_MAX);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub(crate) fn post(&self, path: &str, body: Value) -> Result<Value> {
         Ok(self.call("POST", path, Some(body))?.into_json()?)
     }
@@ -99,6 +137,49 @@ impl Client {
             println!("{}", human(v));
         }
     }
+}
+
+/// How long a waiter keeps retrying mf while it is away (mf-27p1): longer than a deploy's restart.
+pub(crate) const PATIENCE: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(600) };
+const BACKOFF_FIRST: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(1) };
+const BACKOFF_MAX: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(15) };
+
+/// A waiter's retrying, across its requests: since when they have failed, and whether it said so.
+#[derive(Debug)]
+pub(crate) struct Patience {
+    pub within: Duration,
+    /// The wait's own deadline (its --timeout): no retrying past it.
+    until: Option<Instant>,
+    failing_since: Option<Instant>,
+    said: bool,
+}
+
+impl Patience {
+    pub(crate) fn new(within: Duration) -> Patience {
+        Patience { within, until: None, failing_since: None, said: false }
+    }
+
+    /// Retrying stops at `deadline` too (the wait's --timeout), even within `within`.
+    pub(crate) fn until(mut self, deadline: Instant) -> Patience {
+        self.until = Some(deadline);
+        self
+    }
+}
+
+/// Whether an error from a call is mf away or restarting, which a waiter outlasts (mf-27p1): a
+/// gateway's 502/503/504, or the connection refused, reset or cut off.
+pub(crate) fn transient(e: &anyhow::Error) -> bool {
+    if let Some(a) = e.downcast_ref::<ApiError>() {
+        return matches!(a.status, 502..=504);
+    }
+    if let Some(ureq::Error::Transport(t)) = e.downcast_ref::<ureq::Error>() {
+        return matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io | ureq::ErrorKind::ProxyConnect);
+    }
+    // The answer's body cut off part way (into_json's own read).
+    e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        use std::io::ErrorKind::*;
+        matches!(io.kind(), ConnectionReset | ConnectionAborted | ConnectionRefused | BrokenPipe | UnexpectedEof | TimedOut)
+    })
 }
 
 /// Where a client command's token comes from (mf-i0f.2, mf-7b2.2): MF_TOKEN, else the file
@@ -426,5 +507,92 @@ mod tests {
         let log = std::fs::read_to_string(log).unwrap();
         assert!(log.contains("\"via\":\"api\"") && log.contains("token_revoke"), "{log}");
         crate::audit::verify_lines(&log, None).unwrap();
+    }
+
+    /// A server on loopback answering each connection with the next of `answers` (a status, or
+    /// None: closed unanswered, as mf going down mid-request), then 200 with `last` for good; and
+    /// how many requests it has had.
+    fn scripted(answers: Vec<Option<u16>>, last: Value) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = n.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|k| k > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let k = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (code, body) = match answers.get(k) {
+                    Some(None) => continue,
+                    Some(Some(code)) => (*code, json!({"error": "scripted"}).to_string()),
+                    None => (200, last.to_string()),
+                };
+                let _ = write!(c, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (url, n)
+    }
+
+    fn client(url: &str) -> Client {
+        Client { url: url.to_string(), token: Some("t".into()), json: true }
+    }
+
+    #[test]
+    fn a_waiter_outlasts_mf_restarting_and_says_so() {
+        // mf-27p1: one 502 while a deploy restarted mf ended `mf wait` and `mf ci wait` (and the
+        // e2e wait test, its waiter's output empty). Refused, cut off, 502, 503 and 504 are retried.
+        let pass = json!({"sha": "a1", "ci": {"sha": "a1", "status": "pass", "run": 1, "summary": "ok"}});
+        let (url, n) = scripted(vec![None, Some(502), Some(503), Some(504)], pass);
+        assert!(client(&url).ci_wait("r", "feature", Duration::from_secs(30)).unwrap(), "CI passed");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 5, "every failure was asked again");
+
+        let merged = json!({"sha": "a1", "merged": true, "review": null});
+        let (url, n) = scripted(vec![Some(502), None], merged);
+        assert!(client(&url).wait("r", "feature", Duration::from_secs(30)).unwrap(), "the merge is its event");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 4, "two failures, then status and review");
+
+        // mf not listening at all (between its old and new process) is the same.
+        let dead = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); format!("http://{}", l.local_addr().unwrap()) };
+        let e = client(&dead).get("/api/whoami").unwrap_err();
+        assert!(transient(&e), "{e:#}");
+    }
+
+    #[test]
+    fn a_waiter_ends_at_once_on_a_real_error_and_after_its_patience_on_a_lasting_one() {
+        for code in [401, 403, 404, 500] {
+            let (url, n) = scripted(vec![Some(code)], json!({}));
+            let t = Instant::now();
+            let e = client(&url).ci_wait("r", "feature", Duration::from_secs(30)).unwrap_err();
+            assert_eq!(e.downcast_ref::<ApiError>().map(|a| a.status), Some(code), "{e:#}");
+            assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1, "{code} isn't asked again");
+            assert!(t.elapsed() < Duration::from_secs(1), "{code}: at once");
+        }
+        // mf gone for longer than any restart: the waiter ends once PATIENCE has passed, saying why.
+        let (url, n) = scripted(vec![Some(502); 1000], json!({}));
+        let t = Instant::now();
+        let e = client(&url).wait("r", "feature", Duration::from_secs(60)).unwrap_err();
+        assert!(t.elapsed() >= PATIENCE && t.elapsed() < PATIENCE + Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(format!("{e:#}").contains("kept failing for 3s"), "{e:#}");
+        assert_eq!(e.downcast_ref::<ApiError>().map(|a| a.status), Some(502));
+        assert!(n.load(std::sync::atomic::Ordering::SeqCst) > 3, "it retried meanwhile");
+    }
+
+    #[test]
+    fn a_waiter_retries_no_longer_than_its_own_timeout() {
+        // `mf wait --timeout 1` doesn't sit out PATIENCE (10 min outside tests) in a 502 loop.
+        for wait in [true, false] {
+            let (url, _) = scripted(vec![Some(502); 1000], json!({}));
+            let t = Instant::now();
+            let c = client(&url);
+            let e = if wait { c.wait("r", "feature", Duration::from_secs(1)) } else { c.ci_wait("r", "feature", Duration::from_secs(1)) }.unwrap_err();
+            assert!(t.elapsed() < PATIENCE - Duration::from_secs(1), "wait {wait}: {:?}", t.elapsed());
+            assert!(format!("{e:#}").contains("kept failing until the wait's --timeout"), "{e:#}");
+            assert_eq!(e.downcast_ref::<ApiError>().map(|a| a.status), Some(502));
+        }
     }
 }

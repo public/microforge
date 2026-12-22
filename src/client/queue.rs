@@ -57,8 +57,8 @@ impl Client {
     }
 
     /// The branch's CI, the server holding the answer up to `wait` seconds for a final result.
-    fn ci_waiting(&self, repo: &str, branch: &str, wait: u64) -> Result<Value> {
-        self.get(&format!("/api/repos/{}/ci?ref={}&wait={wait}", enc(repo), enc(branch)))
+    fn ci_waiting(&self, repo: &str, branch: &str, wait: u64, p: &mut super::Patience) -> Result<Value> {
+        self.get_patiently(&format!("/api/repos/{}/ci?ref={}&wait={wait}", enc(repo), enc(branch)), p)
     }
 
     fn ci_line(v: &Value) -> String {
@@ -176,12 +176,13 @@ impl Client {
     pub fn ci_wait(&self, repo: &str, branch: &str, timeout: Duration) -> Result<bool> {
         heartbeat_branch(branch);
         let deadline = Instant::now() + timeout;
+        let mut patience = super::Patience::new(super::PATIENCE).until(deadline);
         loop {
             // The server holds the request until the result is final (up to 20 s, mf-8sr.5); an
             // older server answers at once, and the pause below keeps that from spinning.
             let left = deadline.saturating_duration_since(Instant::now()).as_secs().min(20);
             let asked = Instant::now();
-            let v = self.ci_waiting(repo, branch, left)?;
+            let v = self.ci_waiting(repo, branch, left, &mut patience)?;
             let done = v["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error"))
                 && v["ci"]["sha"] == v["sha"];
             if done {
@@ -478,9 +479,12 @@ impl Client {
     /// a new review verdict lands, it is merged, or its head moves. Prints the
     /// event and the branch's state; returns false on timeout.
     pub fn wait(&self, repo: &str, branch: &str, timeout: Duration) -> Result<bool> {
-        let snapshot = |c: &Client| -> Result<(Value, Value)> {
-            let st = c.get(&format!("/api/repos/{}/status?ref={}", enc(repo), enc(branch)))?;
-            let rv = c.get(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)))?;
+        // mf restarting (a deploy) doesn't end the wait: its requests outlast it (mf-27p1).
+        let deadline = Instant::now() + timeout;
+        let mut patience = super::Patience::new(super::PATIENCE).until(deadline);
+        let mut snapshot = |c: &Client| -> Result<(Value, Value)> {
+            let st = c.get_patiently(&format!("/api/repos/{}/status?ref={}", enc(repo), enc(branch)), &mut patience)?;
+            let rv = c.get_patiently(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)), &mut patience)?;
             Ok((st, rv))
         };
         let ci_final = |st: &Value| {
@@ -505,7 +509,6 @@ impl Client {
             // Anything from here on wakes it (a test, or a person, can act once this is said).
             eprintln!("mf: waiting from here on");
         }
-        let deadline = Instant::now() + timeout;
         let mut first = true;
         loop {
             let (st, rv) = if first && already.is_some() {

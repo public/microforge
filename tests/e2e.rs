@@ -5005,6 +5005,14 @@ fn queue_says_who_each_branch_waits_on() {
     assert!(human.contains("mf-7: 1 branch(es)") && human.contains("conflicts with main: which"), "{human}");
 }
 
+/// `base` scaled by the machine's load: times the 1-minute load average per CPU when that is over
+/// 1, so a deadline means "this never happened", not "the box was busy" (mf-27p1).
+fn load_scaled(base: Duration) -> Duration {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+    let load = std::fs::read_to_string("/proc/loadavg").ok().and_then(|l| l.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(0.0);
+    base.mul_f64((load / cpus).clamp(1.0, 8.0))
+}
+
 #[test]
 fn wait_wakes_on_review_and_merge() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5025,9 +5033,14 @@ fn wait_wakes_on_review_and_merge() {
     ok(&mf(&s, &agent, &["-R", "w", "ci", "wait", b, "--timeout", "60"]));
     ok(&mf(&s, &agent, &["-R", "w", "review", "request", b]));
 
+    // Each waiter answers within a deadline scaled by the machine's load (mf-27p1, as mf-38li: a
+    // loaded CI box is slow, not wrong), and its own --timeout is the same, so it never times out
+    // first and answers "timeout" instead of the event.
+    let within = load_scaled(Duration::from_secs(30));
+    let timeout = within.as_secs().to_string();
     let spawn_wait = || {
         Command::new(MF)
-            .args(["-R", "w", "wait", b, "--timeout", "30", "--json"])
+            .args(["-R", "w", "wait", b, "--timeout", &timeout, "--json"])
             .env("MF_URL", &s.url)
             .env("MF_TOKEN", &agent)
             .stdout(std::process::Stdio::piped())
@@ -5046,39 +5059,61 @@ fn wait_wakes_on_review_and_merge() {
         assert!(line.is_empty() || line.contains("waiting from here on"), "{line}");
         r
     };
+    // The waiter's JSON answer for `step`, within `within` (a little more, so its own timeout
+    // answers first); anything else fails naming the step, with the waiter's exit and stderr
+    // (mf-27p1: CI run 8500 saw only an empty stdout).
+    let answer = |step: &str, mut w: std::process::Child, err: Option<std::io::BufReader<std::process::ChildStderr>>| -> serde_json::Value {
+        let deadline = Instant::now() + within + Duration::from_secs(10);
+        while w.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = w.kill();
+                let out = w.wait_with_output().unwrap();
+                panic!("{step}: the waiter didn't answer within {within:?}: stdout {:?}, stderr {:?}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let out = w.wait_with_output().unwrap();
+        let mut stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        if let Some(mut e) = err {
+            use std::io::Read;
+            let _ = e.read_to_string(&mut stderr);
+        }
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{step}: the waiter's answer isn't JSON ({e}): {}, stdout {:?}, stderr {stderr:?}", out.status, String::from_utf8_lossy(&out.stdout)))
+    };
     // A verdict that lands before the agent starts waiting is still reported.
     ok(&mf(&s, &owner, &["-R", "w", "review", "changes", b, "-m", "1. first look"]));
-    let v: serde_json::Value = serde_json::from_slice(&spawn_wait().wait_with_output().unwrap().stdout).unwrap();
-    assert_eq!((v["event"].as_str(), v["review"]["comments"].as_str()), (Some("review"), Some("1. first look")));
+    let v: serde_json::Value = answer("a verdict from before the wait", spawn_wait(), None);
+    assert_eq!((v["event"].as_str(), v["review"]["comments"].as_str()), (Some("review"), Some("1. first look")), "{v}");
     // ...until the agent requests review again; then it waits for the next one.
     ok(&mf(&s, &agent, &["-R", "w", "review", "request", b]));
 
-    let started = Instant::now();
+    // Each action comes after the waiter said it is waiting, which it says after its first look
+    // (st0): so st0 is from before the action, and the action is a change it sees on a later look.
     let mut waiter = spawn_wait();
-    let _err = ready(&mut waiter);
+    let err = ready(&mut waiter);
+    let acted = Instant::now();
     ok(&mf(&s, &owner, &["-R", "w", "review", "changes", b, "-m", "1. rename it"]));
-    let out = waiter.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["event"], "review");
-    assert_eq!(v["review"]["comments"], "1. rename it");
-    assert!(started.elapsed() < Duration::from_secs(10), "should wake within seconds");
+    let v = answer("the changes verdict", waiter, Some(err));
+    assert_eq!((v["event"].as_str(), v["review"]["comments"].as_str()), (Some("review"), Some("1. rename it")), "{v}");
+    let soon = load_scaled(Duration::from_secs(10));
+    assert!(acted.elapsed() < soon, "the changes verdict: the waiter should wake within {soon:?}, took {:?}", acted.elapsed());
 
     let mut waiter = spawn_wait();
-    let _err = ready(&mut waiter);
+    let err = ready(&mut waiter);
     ok(&mf(&s, &owner, &["-R", "w", "approve", b]));
-    let v: serde_json::Value = serde_json::from_slice(&waiter.wait_with_output().unwrap().stdout).unwrap();
-    assert_eq!(v["event"], "review");
+    let v: serde_json::Value = answer("the approval", waiter, Some(err));
+    assert_eq!(v["event"], "review", "{v}");
 
     let mut waiter = spawn_wait();
-    let _err = ready(&mut waiter);
+    let err = ready(&mut waiter);
     ok(&mf(&s, &owner, &["-R", "w", "merge", b]));
-    let v: serde_json::Value = serde_json::from_slice(&waiter.wait_with_output().unwrap().stdout).unwrap();
-    assert_eq!(v["event"], "merged");
+    let v: serde_json::Value = answer("the merge", waiter, Some(err));
+    assert_eq!(v["event"], "merged", "{v}");
 
     // What already happened is reported at once: the merge, and the merged status.
-    let v: serde_json::Value = serde_json::from_slice(&spawn_wait().wait_with_output().unwrap().stdout).unwrap();
-    assert_eq!(v["event"], "merged");
+    let v: serde_json::Value = answer("a merge from before the wait", spawn_wait(), None);
+    assert_eq!(v["event"], "merged", "{v}");
     let st = json(&mf(&s, &agent, &["-R", "w", "status", b, "--json"]));
     assert_eq!((st["merged"].as_bool(), st["reasons"][0].as_str()), (Some(true), Some("already merged into main")));
     assert!(ok(&mf(&s, &agent, &["-R", "w", "status", b])).contains("merged:    true"));
