@@ -1356,13 +1356,50 @@ mod tests {
         .unwrap();
         let line = crate::ci_line::line_for(gw);
         let id = line.join(1, 1, "4g/4".into(), std::time::Instant::now(), None, Some(("r-8h24".into(), 8231, "tests/clippy".into())));
-        assert!(line.wait_turn(id, std::time::Duration::from_secs(120)), "its turn");
         let raw = r#"{"message_id":"m-1","kind":"run_finished","from":{"agent":"mf-ci-tests-clippy","run":"run_01x"},"body":{"status":"failed","cause":"its box didn't start: node local could not start the box: node local: no room on this node for the box: CPU: it asks for 4.0 vCPU, and 2.2 of the node's 16.0 are free","node":"local","refused_for_room":true}}"#;
-        line.answer(id, crate::ci_line::Answer::Refused(crate::ci_line::Refusal::NoRoom, raw.into()));
-        let v = drain_view(&f.forge, false, vec![]).unwrap();
-        let w = v["waiting"].as_array().unwrap().iter().find(|w| w["repo"] == "r-8h24").cloned().unwrap_or_else(|| panic!("{v}"));
-        line.leave(id);
-        assert_eq!(w["refused"], "home1: no room for the box: CPU: it asks for 4.0 vCPU, and 2.2 of the node's 16.0 are free", "{w}");
+        // The job's thread answers every turn it is offered, as a real one waiting for room does
+        // (mf-6uk1): the line offers a waiting job again every OFFER_EVERY, and a turn left
+        // unanswered for ANSWER_WITHIN became "its job thread didn't answer its turn" in place of
+        // the refusal, whenever the drain's answer came later than that (CI run 8406).
+        // Stops the answering thread and leaves the line when the test ends, a failed one too.
+        struct Answering(Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<()>>, Arc<crate::ci_line::Line>, u64);
+        impl Drop for Answering {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(t) = self.1.take() {
+                    let _ = t.join();
+                }
+                self.2.leave(self.3);
+            }
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _answering = {
+            let (l, halt) = (line.clone(), stop.clone());
+            let t = std::thread::spawn(move || {
+                while !halt.load(std::sync::atomic::Ordering::SeqCst) {
+                    if l.wait_turn(id, std::time::Duration::from_millis(50)) {
+                        l.answer(id, crate::ci_line::Answer::Refused(crate::ci_line::Refusal::NoRoom, raw.into()));
+                    }
+                }
+            });
+            Answering(stop, Some(t), line.clone(), id)
+        };
+        // The walk notes the refusal on the job once its offer returns: the drain is read once it
+        // has. A walk whose turn went unanswered for ANSWER_WITHIN (this thread starved on a loaded
+        // box) notes "didn't answer" instead, until the next answered walk: only the refusal itself
+        // ends the wait, so a slow box delays the test and never fails it (mf-6uk1 review).
+        let expected = "home1: no room for the box: CPU: it asks for 4.0 vCPU, and 2.2 of the node's 16.0 are free";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let w = loop {
+            let v = drain_view(&f.forge, false, vec![]).unwrap();
+            let w = v["waiting"].as_array().unwrap().iter().find(|w| w["repo"] == "r-8h24").cloned().unwrap_or_else(|| panic!("{v}"));
+            if w["refused"] == expected {
+                break w;
+            }
+            assert!(std::time::Instant::now() < deadline, "the refusal never reached the drain's list: {w}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(w["refused"], expected, "{w}");
         assert_eq!(w["needs"], "needs 4 CPUs, 4 GB", "{w}");
         assert_eq!(w["refused_raw"], raw, "{w}");
     }
