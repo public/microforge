@@ -1787,21 +1787,51 @@ fn fetch_key(p: &FetchPayload, profile: &Profile, f: &ci_spawn::Fetch) -> String
     hex::encode(h.finalize())
 }
 
+/// The most a file the fetch box gets may hold (mf-eqj8): a manifest, lockfile or config file
+/// past it is refused, not read.
+const PAYLOAD_FILE_MAX: u64 = 1 << 20;
+
+/// A file of the fetch box's payload, from git's objects (mf-eqj8): only a regular file's
+/// (mode 100644 or 100755), and at most PAYLOAD_FILE_MAX bytes, its size asked before it's read.
+fn payload_blob(work: &Path, rel: &str, mode: &str, oid: &str) -> Result<Vec<u8>> {
+    if !matches!(mode, "100644" | "100755") {
+        bail!("{rel}: the fetch takes only regular files from git, and this one's mode is {mode}");
+    }
+    let git = |args: &[&str]| -> Result<Vec<u8>> {
+        let out = Command::new("git").arg("-C").arg(work).args(args).output().with_context(|| format!("reading {rel} from git"))?;
+        if !out.status.success() {
+            bail!("reading {rel} from git: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(out.stdout)
+    };
+    let size: u64 = String::from_utf8_lossy(&git(&["cat-file", "-s", oid])?).trim().parse().with_context(|| format!("{rel}: git's size for {oid}"))?;
+    if size > PAYLOAD_FILE_MAX {
+        bail!("{rel}: {size} bytes, more than the fetch takes from one file ({PAYLOAD_FILE_MAX})");
+    }
+    git(&["cat-file", "blob", oid])
+}
+
 /// The fetch box's own payload: every lockfile (but those under `skip`), every Cargo.toml,
 /// toolchain and cargo config file beside them, and an empty stand-in for every .rs file (cargo
 /// reads a package's targets by their paths, never their contents, to fetch); and for npm
 /// (mf-xxc), every package.json, package-lock.json and .npmrc. No other source.
 fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPayload> {
     use sha2::Digest;
-    let out = Command::new("git").arg("-C").arg(work).args(["ls-files", "-z"]).output().context("listing the checkout")?;
+    // The index's entries (mode, object, stage, path): what is copied is read from git's objects
+    // (mf-eqj8), never from the checkout's files.
+    let out = Command::new("git").arg("-C").arg(work).args(["ls-files", "-s", "-z"]).output().context("listing the checkout")?;
     if !out.status.success() {
         bail!("git ls-files: {}", String::from_utf8_lossy(&out.stderr));
     }
     let src = dir.join("src");
     let mut locks = 0;
     let mut digest = sha2::Sha256::new();
-    for rel in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let rel = String::from_utf8_lossy(rel).to_string();
+    for entry in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let entry = String::from_utf8_lossy(entry).to_string();
+        let Some((meta, rel)) = entry.split_once('\t') else { bail!("git ls-files -s: an entry without a path: {entry}") };
+        let rel = rel.to_string();
+        let mut meta = meta.split(' ');
+        let (mode, oid) = (meta.next().unwrap_or_default().to_string(), meta.next().unwrap_or_default().to_string());
         if rel.split('/').any(|p| p == "target") {
             continue;
         }
@@ -1818,7 +1848,7 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
         let to = src.join(&rel);
         std::fs::create_dir_all(to.parent().unwrap())?;
         if keep {
-            let body = std::fs::read(work.join(&rel)).with_context(|| format!("copying {rel}"))?;
+            let body = payload_blob(work, &rel, &mode, &oid)?;
             std::fs::write(&to, &body)?;
             // What the fetch is keyed by (mf-3i7): every file the box gets but the empty .rs
             // stand-ins, its path and contents. The lockfiles decide most of what is fetched, but a
@@ -3638,6 +3668,53 @@ right: 2</failure></testcase>
         assert!(!src.join("README.md").exists(), "nothing else");
         let run = std::fs::read_to_string(out.path().join("run.sh")).unwrap();
         assert!(run.contains("-not -path './experiments/*'") && run.contains("cargo fetch --locked"), "{run}");
+    }
+
+    #[test]
+    fn a_fetch_payload_is_read_from_git_objects_regular_files_only_and_bounded() {
+        // mf-eqj8: what the fetch box gets comes from git's objects: a link is refused without
+        // its target being read, and so is a file past the bound. A normal payload is as before,
+        // its digest included.
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("elsewhere");
+        std::fs::write(&target, "OUTSIDE-THE-REPO\n").unwrap();
+        let w = repo_with(&[("Cargo.lock", "# lock\n")]);
+        std::os::unix::fs::symlink(&target, w.path().join("Cargo.toml")).unwrap();
+        Command::new("git").arg("-C").arg(w.path()).args(["add", "Cargo.toml"]).status().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let e = fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).err().expect("a link is refused");
+        assert!(format!("{e:#}").contains("Cargo.toml") && format!("{e:#}").contains("120000"), "{e:#}");
+        let copied = std::fs::read(out.path().join("src/Cargo.toml")).unwrap_or_default();
+        assert!(!String::from_utf8_lossy(&copied).contains("OUTSIDE"), "its target isn't copied");
+
+        let big = "#".repeat(PAYLOAD_FILE_MAX as usize + 1);
+        let w = repo_with(&[("Cargo.toml", "[package]\n"), ("Cargo.lock", big.as_str())]);
+        let out = tempfile::tempdir().unwrap();
+        let e = fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).err().expect("a file past the bound is refused");
+        assert!(format!("{e:#}").contains("Cargo.lock") && format!("{e:#}").contains(&(PAYLOAD_FILE_MAX + 1).to_string()), "{e:#}");
+        assert!(!out.path().join("src/Cargo.lock").exists(), "nor copied");
+
+        // A normal payload: the same files and digest as read from the checkout (rel, 0, body, 0
+        // each, in index order), and the worktree's copy is not what's read.
+        let files = [(".cargo/config.toml", "[net]\n"), ("Cargo.lock", "# lock\n"), ("Cargo.toml", "[workspace]\n"), ("web/package.json", "{}\n")];
+        let w = repo_with(&files);
+        let out = tempfile::tempdir().unwrap();
+        let p = fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).unwrap();
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        for (rel, body) in files {
+            h.update(rel.as_bytes());
+            h.update([0]);
+            h.update(body.as_bytes());
+            h.update([0]);
+            assert_eq!(std::fs::read_to_string(out.path().join("src").join(rel)).unwrap(), body, "{rel}");
+        }
+        assert_eq!(p.digest, h.finalize().to_vec(), "the digest of a normal payload is unchanged");
+        assert_eq!(p.locks, 1);
+        std::fs::write(w.path().join("Cargo.toml"), "changed after it was staged\n").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).unwrap();
+        assert_eq!(std::fs::read_to_string(out.path().join("src/Cargo.toml")).unwrap(), "[workspace]\n", "git's copy, not the worktree's");
     }
 
     #[test]
