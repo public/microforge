@@ -3003,22 +3003,29 @@ fn a_publishing_job_builds_alongside_the_gate_and_waits_to_publish_until_it_pass
     let note = || json(&mf(&s, &owner, &["-R", "pp", "commit", &sha, "--json"]));
     let job = |id: &str| note()["ci"]["jobs"].as_array().unwrap().iter().find(|j| j["job"] == id).cloned();
     let published = || mf(&s, &owner, &["-R", "pp", "package", "show", "site-main", &sha, "--json"]).status.success();
-    let deadline = Instant::now() + Duration::from_secs(25);
-    while !job("site/build").is_some_and(|j| j["status"] == "pass") {
-        assert!(Instant::now() < deadline, "the publishing job didn't build while the gate waited: {}", note());
+    // Each step waits for the event it means, with room for a loaded CI box (mf-38li: one shared
+    // 25 s deadline was missed in batch run 8392 while the gate was still concluding), and says
+    // which step it was waiting on.
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !done() {
+            assert!(Instant::now() < deadline, "waited 120 s for {what}: {}", note());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    wait("the publishing job to build while the gate waits", &|| job("site/build").is_some_and(|j| j["status"] == "pass"));
+    // Held, not just late: for a while after its build, with the gate still waiting, nothing is
+    // published.
+    let held_until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < held_until {
+        assert_eq!(job("site/gate").unwrap()["status"], "running", "the gate is still waiting: {}", note());
+        assert!(!published(), "published before the gating job passed: {}", note());
         std::thread::sleep(Duration::from_millis(200));
     }
-    assert_eq!(job("site/gate").unwrap()["status"], "running", "the gate is still waiting: {}", note());
-    assert!(!published(), "published before the gating job passed");
     std::fs::write(&go, "go\n").unwrap();
-    while !published() {
-        assert!(Instant::now() < deadline, "never published after the gate passed: {}", note());
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    while note()["ci"]["status"] != "pass" {
-        assert!(Instant::now() < deadline, "the run never passed: {}", note());
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    wait("the gate to pass once its go-file was written", &|| job("site/gate").is_some_and(|j| j["status"] == "pass"));
+    wait("the publish after the gate passed", &published);
+    wait("the run to pass", &|| note()["ci"]["status"] == "pass");
 }
 
 #[test]
