@@ -59,6 +59,11 @@ pub struct Entry {
     /// The branch's head its candidate was built from: a push since means a rebuild.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The branch head the queue accepted: the one its own CI passed on when it was queued, or a
+    /// later head that was a rebase of it (same patch-id) or a push by a token that may merge. A
+    /// head that is neither is not what was approved, so the entry drops (mf-14i7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<String>,
     /// How many times mf has tested the candidate again after a run that failed only on mf's own
     /// setup (mf-cgr): at most once, then a failure like it is the candidate's drop.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -126,6 +131,7 @@ fn db_root(root: &Root) -> Result<rusqlite::Connection> {
     crate::store::add_column(&c, "merge_queue", "base", "TEXT")?;
     crate::store::add_column(&c, "merge_queue", "head", "TEXT")?;
     crate::store::add_column(&c, "merge_queue", "retests", "INTEGER")?;
+    crate::store::add_column(&c, "merge_queue", "approved", "TEXT")?;
     // Each repo's adaptive batch size (mf-dd7): the size the next batch starts at, the size of
     // the batch now being searched (kept until that search ends), and whether it has failed yet.
     // The history is the recent pass rate a new repo's first size comes from.
@@ -172,8 +178,8 @@ fn db_root(root: &Root) -> Result<rusqlite::Connection> {
 
 fn insert(c: &rusqlite::Connection, e: &Entry) -> Result<i64> {
     c.execute(
-        "INSERT INTO merge_queue (repo, git_ref, by, on_behalf_of, added, state, why, sha, retests) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        rusqlite::params![e.repo, e.git_ref, e.by, e.on_behalf_of, e.added, e.state, e.why, e.sha, e.retests],
+        "INSERT INTO merge_queue (repo, git_ref, by, on_behalf_of, added, state, why, sha, retests, approved) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        rusqlite::params![e.repo, e.git_ref, e.by, e.on_behalf_of, e.added, e.state, e.why, e.sha, e.retests, e.approved],
     )?;
     Ok(c.last_insert_rowid())
 }
@@ -192,11 +198,11 @@ pub fn queued_refs(root: &Root, repo: &str) -> std::collections::HashSet<String>
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
     let c = db(forge)?;
-    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head, retests, first_at IS NOT NULL FROM merge_queue
+    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head, retests, first_at IS NOT NULL, approved FROM merge_queue
          ORDER BY CASE WHEN state = 'rebased' THEN 0 WHEN first_at IS NOT NULL THEN 1 ELSE 2 END, first_at DESC, id")?;
     let v = st
         .query_map([], |r| {
-            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)?, retests: r.get::<_, Option<u32>>(11)?.unwrap_or(0), first: r.get(12)? })
+            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)?, retests: r.get::<_, Option<u32>>(11)?.unwrap_or(0), first: r.get(12)?, approved: r.get(13)? })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(in_stack_order(v))
@@ -254,7 +260,7 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
     let c = db(forge)?;
     let tx = c.unchecked_transaction()?;
     for e in changed {
-        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3, base = ?4, head = ?5, retests = ?6 WHERE id = ?7", rusqlite::params![e.state, e.why, e.sha, e.base, e.head, e.retests, e.id])?;
+        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3, base = ?4, head = ?5, retests = ?6, approved = ?7 WHERE id = ?8", rusqlite::params![e.state, e.why, e.sha, e.base, e.head, e.retests, e.approved, e.id])?;
     }
     tx.execute(
         "DELETE FROM merge_queue WHERE state NOT IN ('queued', 'rebased') AND id NOT IN
@@ -371,6 +377,7 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             added: crate::base::now(),
             state: "queued".into(),
             why: "waiting its turn".into(),
+            approved: Some(sha.clone()),
             sha: Some(sha),
             base: None,
             head: None,
@@ -1819,6 +1826,38 @@ fn failed_tests_how(forge: &Forge, name: &str, cand: &str, n: &crate::base::CiNo
 
 /// One open entry's candidate: kept while it still stands on `base`, rebuilt where it doesn't.
 /// Returns `Err(files)` when the branch conflicts with main.
+/// Why `head` is not what was queued, if it isn't: the entry stores the head it accepted, and a
+/// branch that moved since stays only if the new head is that one rebased (the same patch-id over
+/// whatever main is now: a base that moved under it is no new head) or was pushed by a token that
+/// may merge. Anything else was never reviewed or tested on its own, so the entry drops and the
+/// branch needs a review of its new head (mf-14i7). An entry from before this column stores its
+/// build head, or the head it was queued on if never built, else the head it has now.
+fn unaccepted_head(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, head: &str, main: Option<&str>) -> Option<String> {
+    let queued_on = e.sha.clone().filter(|_| e.state == "queued");
+    let accepted = match e.approved.clone().or_else(|| e.head.clone()).or(queued_on) {
+        Some(a) => a,
+        None => {
+            e.approved = Some(head.to_string());
+            return None;
+        }
+    };
+    if accepted == head {
+        e.approved = Some(accepted);
+        return None;
+    }
+    let trusted = crate::store::open(&forge.root.dir).and_then(|c| crate::store::merger_head(&c, name, &e.git_ref, head)).unwrap_or(false);
+    let same_patch = || {
+        let now = git::carried_patch_id(repo, main, head)?;
+        let then = git::carried_patch_id(repo, main, &accepted)?;
+        Some(now == then)
+    };
+    if trusted || same_patch() == Some(true) {
+        e.approved = Some(head.to_string());
+        return None;
+    }
+    Some(format!("its head moved to {} after it was queued, and the new commits were never reviewed: a token that may not merge pushed them; ask for a review of the new head", &head[..12.min(head.len())]))
+}
+
 fn rebuild_candidate(
     repo: &Path,
     refs: &dyn Refs,
@@ -1895,6 +1934,11 @@ fn rebuild_open_candidates(
             drop_entry(forge, name, seams, repo, e, "the branch is gone".into());
             continue;
         };
+        // A head the queue never accepted is not queued (mf-14i7).
+        if let Some(why) = unaccepted_head(forge, name, repo, e, &head, main) {
+            drop_entry(forge, name, seams, repo, e, why);
+            continue;
+        }
         // The nearest entry below whose head this branch holds: its head is the merge base its
         // squash needs, since everything between is already in `base`'s tree.
         let below = heads.iter().rev().find(|h| git::is_ancestor(repo, h, &head).unwrap_or(false));

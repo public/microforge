@@ -448,6 +448,22 @@ mod tests {
     use crate::config::{NewToken, Root};
 
     #[test]
+    fn a_merger_mark_is_only_the_newest_pushs_head() {
+        // mf-14i7: a mark outlives no later push, merging or not, and no deletion.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let r = "refs/heads/agent/b";
+        set_merger_head(&c, "r", r, "x").unwrap();
+        assert!(merger_head(&c, "r", r, "x").unwrap());
+        assert!(!merger_head(&c, "r", "refs/heads/agent/other", "x").unwrap(), "a mark is its branch's");
+        set_merger_head(&c, "r", r, "y").unwrap();
+        assert!(!merger_head(&c, "r", r, "x").unwrap() && merger_head(&c, "r", r, "y").unwrap());
+        // A push by a token that may not merge (or a deletion) clears the marks.
+        clear_merger_heads(&c, "r", r).unwrap();
+        assert!(!merger_head(&c, "r", r, "y").unwrap() && !merger_head(&c, "r", r, "x").unwrap());
+    }
+
+    #[test]
     fn a_jobs_reserve_is_its_recent_mean_with_a_margin_once_it_has_three() {
         // mf-a0a: wicket's tests job peaked 4.1-5.3 GB while reserving 7.
         let d = tempfile::tempdir().unwrap();
@@ -1935,6 +1951,29 @@ pub fn identity(c: &Connection, actor: &str, provider: &str) -> Result<Option<St
 pub fn set_branch_owner(c: &Connection, repo: &str, git_ref: &str, actor: &str) -> Result<()> {
     c.execute("INSERT INTO branch_owner (repo, git_ref, actor) VALUES (?1, ?2, ?3) ON CONFLICT(repo, git_ref) DO UPDATE SET actor = excluded.actor", params![repo, git_ref, actor])?;
     Ok(())
+}
+
+/// Records that `sha` was pushed to `git_ref` by a token that may merge (not `--no-merge`): the
+/// merge queue keeps such a head queued though it is not the one that was approved (mf-14i7).
+/// Only the branch's newest such heads are kept.
+pub fn set_merger_head(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> Result<()> {
+    c.execute("CREATE TABLE IF NOT EXISTS merger_head (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (repo, git_ref, sha))", [])?;
+    c.execute("DELETE FROM merger_head WHERE repo = ?1 AND git_ref = ?2 AND sha != ?3", params![repo, git_ref, sha])?;
+    c.execute("INSERT OR IGNORE INTO merger_head (repo, git_ref, sha) VALUES (?1, ?2, ?3)", params![repo, git_ref, sha])?;
+    Ok(())
+}
+
+/// Forgets every merger mark of `git_ref`: its head moved or it is gone, not by a token that may merge.
+pub fn clear_merger_heads(c: &Connection, repo: &str, git_ref: &str) -> Result<()> {
+    c.execute("CREATE TABLE IF NOT EXISTS merger_head (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (repo, git_ref, sha))", [])?;
+    c.execute("DELETE FROM merger_head WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref])?;
+    Ok(())
+}
+
+/// Whether `sha` was pushed to `git_ref` by a token that may merge, and is still that push's head.
+pub fn merger_head(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> Result<bool> {
+    c.execute("CREATE TABLE IF NOT EXISTS merger_head (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (repo, git_ref, sha))", [])?;
+    Ok(c.query_row("SELECT 1 FROM merger_head WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3", params![repo, git_ref, sha], |_| Ok(())).optional()?.is_some())
 }
 
 /// Who pushed `git_ref` last.

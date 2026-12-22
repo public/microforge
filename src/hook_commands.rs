@@ -108,6 +108,16 @@ pub fn run_post_receive() -> Result<()> {
         // Any branch move or deletion changes the queue, whether or not it queues CI: the page's
         // copy is rebuilt next pass (mf-g5o).
         crate::base::mark_queue_dirty(&root, &repo);
+        // Whether a token that may merge pushed this head (mf-14i7): the queue keeps a queued
+        // branch's new head only for that, or a rebase of the head it accepted. Every move or
+        // deletion first clears the branch's marks, so a mark is only ever the newest push's.
+        // A `--no-merge` token's push, a deletion and an ignored branch leave none.
+        let merging = !std::env::var("MF_NO_MERGE").is_ok_and(|v| v == "1") && !user.is_empty() && !is_null(new);
+        if merging {
+            crate::store::set_merger_head(&crate::store::open(&root)?, &repo, refname, new)?;
+        } else {
+            crate::store::clear_merger_heads(&crate::store::open(&root)?, &repo, refname)?;
+        }
         if is_null(new) {
             continue;
         }
