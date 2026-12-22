@@ -818,9 +818,8 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
     Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "waiting": crate::ci_line::waiting(local_node(forge).as_deref()), "held": held_json(forge) }))
 }
 
-/// The longest a CI status request waits for a final result (`wait=`), and how often it looks.
+/// The longest a CI status request (`wait=`), or a wait for a repo's change (`changes`), waits.
 const CI_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
-const CI_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &str, query: &str, body: &Value) -> Result<Resp, Error> {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -926,6 +925,18 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
             let text = crate::git::read_blob(&repo, &format!("{}:{}", crate::base::MAIN, crate::client::PRIME_PATH))?;
             json_resp(200, &json!({ "repo": r, "path": crate::client::PRIME_PATH, "text": text }))
         }
+        // A repo's change generation (mf-i3lj), for `mf wait`: with since=<generation>, answered
+        // once it differs or after up to wait=<s> (CI_WAIT_MAX at most), holding no request slot.
+        // It reads no git: the waiter looks at the branch itself only once something changed.
+        (Get, ["api", "repos", r, "changes"]) => {
+            forge.repo(r)?;
+            let wait = query_param(query, "wait").and_then(|w| w.parse::<u64>().ok()).map_or(std::time::Duration::ZERO, |w| std::time::Duration::from_secs(w).min(CI_WAIT_MAX));
+            let generation = match query_param(query, "since") {
+                Some(since) => forge.unslotted(|| crate::changes::wait_past(r, &since, std::time::Instant::now() + wait)),
+                None => crate::changes::generation(r),
+            };
+            json_resp(200, &json!({ "generation": generation }))
+        }
         (Get, ["api", "repos", r, "status"]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
         (Get, ["api", "repos", r, "outcome"]) => {
             let target = query_param(query, "ref").or_else(|| query_param(query, "target")).filter(|s| !s.is_empty());
@@ -945,16 +956,23 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &st
                 return Ok(json_resp(200, &json!({ "sha": sha, "ref": git_ref, "ci": forge.ci_of(r, &sha)?, "typical": typical_json(typical) })));
             }
             // A long poll (mf-8sr.5): with wait=<s>, answer once the head's CI result is final, or
-            // after up to CI_WAIT_MAX, so a waiting client hears within ~100 ms, not its next poll.
+            // after up to CI_WAIT_MAX. Between looks it sleeps until the repo changes (mf-i3lj),
+            // holding no request slot: the status (a dozen git processes) is worked out again only
+            // then, not every 100 ms. At the deadline the last look is the answer; the client asks
+            // again, so a change missed is late by one wait at most, never answered wrong.
             let wait = query_param(query, "wait").and_then(|w| w.parse::<u64>().ok()).map(|w| std::time::Duration::from_secs(w).min(CI_WAIT_MAX));
             let until = std::time::Instant::now() + wait.unwrap_or_default();
             let st = loop {
+                // Read before the look, so a change during it wakes the sleep that follows.
+                let seen = crate::changes::generation(r);
                 let st = forge.status(r, &git_ref)?;
                 let done = st["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error" | "superseded")) && st["ci"]["sha"] == st["sha"];
                 if done || std::time::Instant::now() >= until {
                     break st;
                 }
-                std::thread::sleep(CI_WAIT_POLL);
+                if forge.unslotted(|| crate::changes::wait_past(r, &seen, until)) == seen {
+                    break st;
+                }
             };
             let typical = forge.run_typical(r, st["ref"].as_str().unwrap_or(""), false);
             json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"], "typical": typical_json(typical) }))
@@ -1299,9 +1317,14 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
             }
         }
     }
-    // Reap the child once the body has been streamed.
+    // Reap the child once the body has been streamed. A push's refs are set by then: its repo's
+    // waiters look again (mf-i3lj; the post-receive hook marks it dirty from its own process).
+    let pushed = rest.ends_with("/git-receive-pack").then(|| repo_seg.strip_suffix(".git").unwrap_or(repo_seg).to_string());
     std::thread::spawn(move || {
         let _ = child.wait();
+        if let Some(r) = pushed {
+            crate::changes::bump(&r);
+        }
     });
     Ok(Response::new(code, headers, Box::new(out), None))
 }

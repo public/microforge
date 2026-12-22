@@ -56,6 +56,20 @@ impl Client {
         self.get(&format!("/api/repos/{}/ci?ref={}", enc(repo), enc(branch)))
     }
 
+    /// The repo's change generation (mf-i3lj): at once with no `since`, else once it differs from
+    /// `since` or after `wait` seconds. None from a server without the route (404).
+    fn changes(&self, repo: &str, since: Option<&str>, wait: u64, p: &mut super::Patience) -> Result<Option<String>> {
+        let mut path = format!("/api/repos/{}/changes?wait={wait}", enc(repo));
+        if let Some(g) = since {
+            path.push_str(&format!("&since={}", enc(g)));
+        }
+        match self.get_patiently(&path, p) {
+            Ok(v) => Ok(v["generation"].as_str().map(str::to_string)),
+            Err(e) if e.downcast_ref::<super::ApiError>().is_some_and(|a| a.status == 404 && a.body["error"].as_str().is_some_and(|m| m.starts_with("no route"))) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The branch's CI, the server holding the answer up to `wait` seconds for a final result.
     fn ci_waiting(&self, repo: &str, branch: &str, wait: u64, p: &mut super::Patience) -> Result<Value> {
         self.get_patiently(&format!("/api/repos/{}/ci?ref={}&wait={wait}", enc(repo), enc(branch)), p)
@@ -482,16 +496,20 @@ impl Client {
         // mf restarting (a deploy) doesn't end the wait: its requests outlast it (mf-27p1).
         let deadline = Instant::now() + timeout;
         let mut patience = super::Patience::new(super::PATIENCE).until(deadline);
-        let mut snapshot = |c: &Client| -> Result<(Value, Value)> {
-            let st = c.get_patiently(&format!("/api/repos/{}/status?ref={}", enc(repo), enc(branch)), &mut patience)?;
-            let rv = c.get_patiently(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)), &mut patience)?;
+        let snapshot = |c: &Client, patience: &mut super::Patience| -> Result<(Value, Value)> {
+            let st = c.get_patiently(&format!("/api/repos/{}/status?ref={}", enc(repo), enc(branch)), patience)?;
+            let rv = c.get_patiently(&format!("/api/repos/{}/review?ref={}", enc(repo), enc(branch)), patience)?;
             Ok((st, rv))
         };
         let ci_final = |st: &Value| {
             st["ci"]["sha"] == st["sha"]
                 && st["ci"]["status"].as_str().is_some_and(|s| matches!(s, "pass" | "fail" | "error"))
         };
-        let (st0, rv0) = snapshot(self)?;
+        // The repo's generation, read before the first look (mf-i3lj): later looks happen only
+        // once it moves, the server holding each ask until then. None: an older server, without
+        // `changes`, looked at every 2 s as before.
+        let mut seen = self.changes(repo, None, 0, &mut patience)?;
+        let (st0, rv0) = snapshot(self, &mut patience)?;
         // What already happened and still needs the agent counts too: a merge,
         // or "changes" on the head that came after the latest review request.
         // Only "changes" needs the agent; after an approval it waits for the merge.
@@ -513,9 +531,33 @@ impl Client {
         loop {
             let (st, rv) = if first && already.is_some() {
                 (st0.clone(), rv0.clone())
+            } else if let Some(g) = seen.clone() {
+                let left = deadline.saturating_duration_since(Instant::now()).as_secs().clamp(1, 20);
+                match self.changes(repo, Some(g.as_str()), left, &mut patience)? {
+                    // The server no longer has `changes` (replaced mid-wait by an older build, such
+                    // as a deploy's rollback): one look now, then the 2 s polling below. Never an
+                    // empty generation, which every later 404 would match at once, asking again
+                    // with no pause until the deadline (mf-i3lj review).
+                    None => {
+                        seen = None;
+                        snapshot(self, &mut patience)?
+                    }
+                    // Nothing changed: no look, unless the wait is over.
+                    Some(now) if now == g => {
+                        if Instant::now() >= deadline {
+                            (st0.clone(), rv0.clone())
+                        } else {
+                            continue;
+                        }
+                    }
+                    Some(now) => {
+                        seen = Some(now);
+                        snapshot(self, &mut patience)?
+                    }
+                }
             } else {
                 std::thread::sleep(Duration::from_secs(2));
-                snapshot(self)?
+                snapshot(self, &mut patience)?
             };
             let event = if first && already.is_some() {
                 already

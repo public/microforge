@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What a watcher sees: one branch, every branch, or the asker's own.
@@ -43,10 +43,6 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const MAX_AGE: Duration = Duration::from_secs(6 * 3600);
 /// Streams open now, across the process.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
-/// Bumped whenever this process records a watch event, and the condition open streams wait on:
-/// they read mf.db when something is new, heartbeat or time out, not every 250 ms while idle.
-static EVENTS_GEN: Mutex<u64> = Mutex::new(0);
-static EVENTS_CV: Condvar = Condvar::new();
 const MAX_OPEN: usize = 64;
 const BATCH: usize = 200;
 
@@ -274,10 +270,10 @@ fn record_event(db: &Connection, written: &mut usize, repo: &str, git_ref: &str,
 }
 
 /// Wake every open stream that is waiting: a new event is in mf.db (called by watch_event_add).
+/// Open streams sleep on its change counter (mf-i3lj: the same mechanism the repos' waiters use):
+/// they read mf.db when something is new, heartbeat or time out, not every 250 ms while idle.
 pub(crate) fn events_changed() {
-    let mut g = EVENTS_GEN.lock().unwrap_or_else(|e| e.into_inner());
-    *g = g.wrapping_add(1);
-    EVENTS_CV.notify_all();
+    crate::changes::bump(crate::changes::WATCH_EVENTS);
 }
 
 fn scope_matches(scope: &Scope, db: &Connection, repo: &str, git_ref: &str) -> bool {
@@ -366,7 +362,7 @@ impl WatchStream {
             }
             // Check the generation before reading mf.db: if the hub records an event between
             // this query and the wait, the generation it bumped keeps us from sleeping through it.
-            let generation = *EVENTS_GEN.lock().unwrap_or_else(|e| e.into_inner());
+            let generation = crate::changes::generation(crate::changes::WATCH_EVENTS);
             let rows = crate::store::watch_events_after(&self.db, &self.repo, self.cursor, BATCH).map_err(|e| std::io::Error::other(format!("{e:#}")))?;
             if !rows.is_empty() {
                 self.cursor = rows.last().unwrap().0;
@@ -398,17 +394,7 @@ impl WatchStream {
                 .saturating_sub(self.last_write.elapsed())
                 .min(MAX_AGE.saturating_sub(self.started.elapsed()))
                 .max(Duration::from_millis(1));
-            let timed_out = {
-                let g = EVENTS_GEN.lock().unwrap_or_else(|e| e.into_inner());
-                if *g == generation {
-                    let (g, t) = EVENTS_CV.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner());
-                    let t = t.timed_out();
-                    drop(g);
-                    t
-                } else {
-                    false
-                }
-            };
+            let timed_out = crate::changes::wait_past(crate::changes::WATCH_EVENTS, &generation, Instant::now() + wait) == generation;
             if timed_out {
                 if self.started.elapsed() >= MAX_AGE {
                     self.ended = true;

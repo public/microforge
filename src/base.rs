@@ -294,6 +294,8 @@ pub(crate) fn queue_board_dirty_marker(root: &std::path::Path, repo: &str) -> Pa
 
 /// Says a repo's cached queue answers are out of date (mf-g5o). Cheap enough for every write path.
 pub fn mark_queue_dirty(root: &std::path::Path, repo: &str) {
+    // Its waiters look again (mf-i3lj): every write path that changes what a status says calls this.
+    crate::changes::bump(repo);
     for p in [queue_dirty_marker(root, repo), queue_board_dirty_marker(root, repo)] {
         if let Some(dir) = p.parent()
             && let Err(e) = std::fs::create_dir_all(dir)

@@ -32,6 +32,7 @@ mod issues;
 mod logstream;
 mod marks;
 mod watch;
+mod changes;
 mod wake;
 mod merge_queue;
 mod mirror;

@@ -538,6 +538,58 @@ mod tests {
         (url, n)
     }
 
+    /// A server answering each request by its number and path (`/api/...?...`) through `answer`;
+    /// how many it was asked.
+    fn served(answer: impl Fn(usize, &str) -> (u16, Value) + Send + 'static) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = n.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { continue };
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = r.read_line(&mut first);
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|k| k > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let k = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (code, body) = answer(k, &path);
+                let body = body.to_string();
+                let _ = write!(c, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (url, n)
+    }
+
+    #[test]
+    fn a_waiter_whose_server_loses_changes_mid_wait_polls_every_2s_not_at_once() {
+        // mf-i3lj review: replaced mid-wait by a build without `changes` (404 no route), mf wait
+        // took "" as the generation, which every later 404 matched at once: it asked again with
+        // no pause until its deadline. It now falls back to looking every 2 s.
+        let (url, n) = served(|_, path| {
+            if path.contains("/changes") {
+                if path.contains("since=") {
+                    (404, json!({"error": "no route for GET /api/repos/r/changes"}))
+                } else {
+                    (200, json!({"generation": "g1"}))
+                }
+            } else {
+                (200, json!({"sha": "a1", "merged": false, "review": null}))
+            }
+        });
+        let t = Instant::now();
+        assert!(!client(&url).wait("r", "feature", Duration::from_secs(5)).unwrap(), "nothing happened: a timeout");
+        assert!(t.elapsed() >= Duration::from_secs(5), "{:?}", t.elapsed());
+        // changes, status, review; the 404; one look; then a look (2 requests) every 2 s.
+        let asked = n.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(asked <= 12, "asked {asked} times in 5 s");
+    }
+
     fn client(url: &str) -> Client {
         Client { url: url.to_string(), token: Some("t".into()), json: true }
     }
@@ -554,7 +606,7 @@ mod tests {
         let merged = json!({"sha": "a1", "merged": true, "review": null});
         let (url, n) = scripted(vec![Some(502), None], merged);
         assert!(client(&url).wait("r", "feature", Duration::from_secs(30)).unwrap(), "the merge is its event");
-        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 4, "two failures, then status and review");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 5, "two failures, then changes (mf-i3lj), status and review");
 
         // mf not listening at all (between its old and new process) is the same.
         let dead = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); format!("http://{}", l.local_addr().unwrap()) };

@@ -801,6 +801,25 @@ impl Forge {
         })
     }
 
+    /// Runs `f`, a long poll's sleep, without holding a request slot (mf-i3lj): a waiter takes
+    /// none of the `max_requests` the server's other requests need. Its slot is taken back after,
+    /// past the cap if need be: the request is already being answered.
+    pub(crate) fn unslotted<T>(&self, f: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering::SeqCst;
+        struct Back<'a>(&'a std::sync::atomic::AtomicUsize, bool);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.fetch_add(1, SeqCst);
+                }
+            }
+        }
+        // Outside a dispatched request (a test calling the API directly) there is none to give up.
+        let held = self.busy.try_update(SeqCst, SeqCst, |b| b.checked_sub(1)).is_ok();
+        let _back = Back(&self.busy, held);
+        f()
+    }
+
     pub fn write_ci_note(&self, repo: &std::path::Path, note: &CiNote) -> Result<()> {
         let _g = self.write.lock().unwrap();
         git::note_write(repo, CI_NOTES, &note.sha, &serde_json::to_string(note).unwrap())?;

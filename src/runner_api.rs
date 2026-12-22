@@ -95,7 +95,8 @@ pub fn claim(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error>
         if Instant::now() >= until {
             return Ok(json!({ "job": null, "pending": pending(forge, profile) }));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // Between looks (a query of mf.db) it holds no request slot (mf-i3lj).
+        forge.unslotted(|| std::thread::sleep(Duration::from_millis(500)));
     }
 }
 

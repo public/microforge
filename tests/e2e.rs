@@ -173,6 +173,11 @@ fn start_serving(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: bool)
 /// then talked to that server and its first command got its 401. If our child exits (the address
 /// was taken), that is this test's error, never another server's answer.
 fn start_serving_with_listen(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: bool, listen: &str) -> Server {
+    start_serving_how(root, ci_toml, serve_extra, sandboxed, listen, &|_| {})
+}
+
+/// As start_serving_with_listen, with `how` setting up mf serve's command (its PATH, say).
+fn start_serving_how(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: bool, listen: &str, how: &dyn Fn(&mut Command)) -> Server {
     std::fs::create_dir_all(root).unwrap();
     write_config(root, listen, ci_toml);
     if !serve_extra.is_empty() {
@@ -182,13 +187,10 @@ fn start_serving_with_listen(root: &Path, ci_toml: &str, serve_extra: &str, sand
         doc.get_mut("serve").unwrap().as_table_mut().unwrap().extend(extra);
         std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
     }
-    let mut child = Command::new(MF)
-        .args(["serve", "--root"])
-        .arg(root)
-        .args(["--listen", listen])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut cmd = Command::new(MF);
+    cmd.args(["serve", "--root"]).arg(root).args(["--listen", listen]).stderr(Stdio::piped());
+    how(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
     let mut err = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     let mut seen = String::new();
@@ -7765,4 +7767,99 @@ fn a_wicket_caller_header_is_recorded_on_a_review_request_when_valid_and_ignored
     // A good one.
     assert_eq!(request("good", Some(header(&agent, path, "review-1"))), "200");
     assert_eq!(recorded(), vec![("requester".to_string(), sub.to_string(), Some("review-1".to_string()), "refs/heads/agent/mf-dlf7-good".to_string())]);
+}
+
+#[test]
+fn a_waiter_costs_no_git_process_while_nothing_changes() {
+    // mf-i3lj: a waiting `mf ci wait` had the server work out the branch's whole status (about a
+    // dozen git processes) every 100 ms, and `mf wait` every 2 s: mf ran at its CPU limit, 87% of
+    // it git. A waiter now sleeps until its repo changes. Every git process mf serve starts is
+    // counted here (a `git` first on its PATH that logs, then runs git).
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let agent = token(&root, "alex", "agent");
+    let shim = tmp.path().join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    let log = tmp.path().join("git.log");
+    let real = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+    let git_shim = shim.join("git");
+    std::fs::write(&git_shim, format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec '{real}' \"$@\"\n", log.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap_or_default());
+    let s = start_serving_how(&root, "sandbox = \"none\"\ntimeout_s = 600\n", "", false, "127.0.0.1:0", &|c| {
+        c.env("PATH", &path);
+    });
+    let started = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+    let spawned = || started().len();
+    ok(&mf(&s, &owner, &["repo", "create", "q"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/q.git", s.url.replace("http://", &format!("http://agent:{agent}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    let go = tmp.path().join("go");
+    write_ci(&work, &format!("while [ ! -f {} ]; do sleep 0.1; done", go.display()));
+    let b = "agent/mf-i3lj-quiet";
+    ok(&git(&work, &["checkout", "-q", "-b", b]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "q"]));
+    ok(&git(&work, &["push", "-q", "origin", b]));
+    // Its CI runs (held at the go-file), and the server settles: nothing starts git for 2 s.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while json(&mf(&s, &agent, &["-R", "q", "ci", "status", b, "--json"]))["ci"]["status"] != "running" {
+        assert!(Instant::now() < deadline, "CI never started");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let quiet = |secs: u64| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let n = spawned();
+            std::thread::sleep(Duration::from_secs(secs));
+            if spawned() == n {
+                return;
+            }
+            assert!(Instant::now() < deadline, "mf serve never stopped starting git");
+        }
+    };
+    quiet(2);
+    let window = Duration::from_secs(4);
+    let n = spawned();
+    std::thread::sleep(window);
+    let idle = spawned() - n;
+
+    // Two waiters: `mf ci wait` (the server's ci?wait= long poll) and `mf wait` (`changes`).
+    let waiter = |args: &[&str]| Command::new(MF).args(["-R", "q"]).args(args).env("MF_URL", &s.url).env("MF_TOKEN", &agent).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let ci_wait = waiter(&["ci", "wait", b, "--timeout", "120"]);
+    let mut wait = waiter(&["wait", b, "--timeout", "120", "--json"]);
+    // Their first looks start git (one status each); then nothing does until something changes.
+    // Measured from when the server is quiet again, not a fixed pause after mf wait's first look:
+    // CI run 8583 counted mf ci wait's own first look (2 git processes), late on a loaded box. A
+    // waiter that looked again on a timer, as before, never lets it be quiet (158 in 4 s).
+    {
+        let mut line = String::new();
+        BufReader::new(wait.stderr.as_mut().unwrap()).read_line(&mut line).unwrap();
+        assert!(line.contains("waiting from here on"), "{line}");
+    }
+    quiet(2);
+    let n = spawned();
+    std::thread::sleep(window);
+    let all = started()[n..].to_vec();
+    // The CI scheduler's sweep, every 10 s with or without waiters (CI run 8583, and 11 of 24 runs
+    // at 8 at once, caught it in the waiting window but not the idle one): fire_schedules resolves
+    // main, cancel_unneeded the running branch's head. Those two reads aren't the waiters'. A
+    // waiter's look reads the CI note too (and a status more), so it is still counted.
+    let sweep = |l: &str| l.ends_with(" rev-parse --verify --quiet refs/heads/main^{commit}") || l.ends_with(&format!(" rev-parse --verify --quiet refs/heads/{b}^{{commit}}"));
+    let waiting: Vec<&String> = all.iter().filter(|l| !sweep(l)).collect();
+    eprintln!("git processes in {window:?}: {idle} idle; with two waiters {}, {} of them the scheduler's sweep", all.len(), all.len() - waiting.len());
+    assert!(waiting.is_empty(), "the waiters started git while nothing changed: {} in {window:?}: {waiting:#?}", waiting.len());
+
+    // A change still wakes them at once: CI passes, and both answer.
+    let t = Instant::now();
+    std::fs::write(&go, "").unwrap();
+    let out = ci_wait.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let out = wait.wait_with_output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(v["event"], "ci", "{v}");
+    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
 }
