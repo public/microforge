@@ -823,7 +823,7 @@ pub(crate) fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
     let repo = forge.repo(repo_name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
     // It writes the note of the run it takes over, so its flight is that run's from the start.
-    IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.to_string(), sha: sha.to_string(), stage: Stage::Run(note.run), spool: None });
+    IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.to_string(), sha: sha.to_string(), stage: Stage::Run(note.run), spool: None, job: None });
     struct Out<'a>(&'a str, &'a str);
     impl Drop for Out<'_> {
         fn drop(&mut self) {
@@ -895,8 +895,10 @@ pub(crate) fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
     let Some((id, job)) = crate::forge::InProcess::new(forge).claim_job(me(), live_turn())? else { return Ok(None) };
     #[cfg(test)]
     crate::ci::after_claim(&job);
-    flights.push(InFlight { repo: job.repo.clone(), sha: job.sha.clone(), stage: Stage::Planning, spool: Some(id) });
+    flights.push(InFlight { repo: job.repo.clone(), sha: job.sha.clone(), stage: Stage::Planning, spool: Some(id), job: Some(job.clone()) });
     drop(flights);
+    #[cfg(test)]
+    crate::ci::while_planned(&job);
     // Whether it will run anything is known now: a job that won't (a merge spools main's head,
     // which usually adds nothing) changes no note, so it isn't a run waiting while it's planned.
     // It reads git, so it runs after the lock is let go.
@@ -969,7 +971,7 @@ mod failed_run_tests {
         crate::forge::enqueue(&forge, &job).unwrap();
         let (id, taken) = crate::store::spool_claim(&c, me(), i64::MAX).unwrap().unwrap();
         // As take() leaves it: the flight plan_run names its run number in.
-        IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: sha.clone(), stage: Stage::Planning, spool: Some(id) });
+        IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: sha.clone(), stage: Stage::Planning, spool: Some(id), job: None });
         let lock = fresh_lock(&f.bare);
         run_taken(&forge, &taken, id);
         flight_done(id);

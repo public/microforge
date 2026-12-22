@@ -181,6 +181,9 @@ pub(crate) struct InFlight {
     /// commit (a merge spools main's head while its branch run ends) pushes its own. None for a
     /// run adopted after a restart, which took no row.
     pub(crate) spool: Option<i64>,
+    /// The job a Planning flight took, so a status read can ask whether it will run anything instead of
+    /// counting it as a run waiting until its worker has planned it (mf-3sc9). None when unknown.
+    pub(crate) job: Option<crate::hooks::Job>,
 }
 
 pub(crate) static IN_FLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
@@ -225,17 +228,32 @@ pub fn in_flight_repos() -> Vec<String> {
 /// writing run `run` has already written its note (it keeps the commit in flight until it has
 /// cleared the spool row too, so that window is a finished run, not one waiting for a worker).
 /// Any flight of it may: the same commit can be taken again as the first finishes clearing up.
+#[cfg(test)]
 pub fn in_flight_waits(repo: &str, sha: &str, run: u64) -> bool {
-    IN_FLIGHT
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|f| f.repo == repo && f.sha == sha)
-        .any(|f| match f.stage {
-            Stage::Nothing => false,
-            Stage::Run(own) => own != run,
-            Stage::Planning => true,
-        })
+    in_flight_waits_if(repo, sha, run, |_| true)
+}
+
+/// As [`in_flight_waits`], but a flight still Planning that carries its job counts only when
+/// `would_run` says the job runs something (mf-3sc9): the worker decides that after taking the row,
+/// and a read in between must not call a passed commit queued for a job that will run nothing.
+/// `would_run` reads git, so it is asked with the flights' lock let go.
+pub fn in_flight_waits_if(repo: &str, sha: &str, run: u64, would_run: impl Fn(&crate::hooks::Job) -> bool) -> bool {
+    let mut planning = Vec::new();
+    {
+        let flights = IN_FLIGHT.lock().unwrap();
+        for f in flights.iter().filter(|f| f.repo == repo && f.sha == sha) {
+            match &f.stage {
+                Stage::Nothing => {}
+                Stage::Run(own) if *own == run => {}
+                Stage::Run(_) => return true,
+                Stage::Planning => match &f.job {
+                    Some(j) => planning.push(j.clone()),
+                    None => return true,
+                },
+            }
+        }
+    }
+    planning.iter().any(would_run)
 }
 
 /// Draining (mf-ils): no worker takes a new job and the line offers none; queued ones wait, and

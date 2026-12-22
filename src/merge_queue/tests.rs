@@ -890,7 +890,7 @@
         let f = fx();
         let head = f.commit("agent/d", Some("main"), "d");
         f.note(&head, "running", 9, "2020-01-01T00:00:00Z");
-        crate::ci_drain::IN_FLIGHT.lock().unwrap().push(crate::ci_drain::InFlight { repo: "r".into(), sha: head.clone(), stage: crate::ci_drain::Stage::Run(9), spool: None });
+        crate::ci_drain::IN_FLIGHT.lock().unwrap().push(crate::ci_drain::InFlight { repo: "r".into(), sha: head.clone(), stage: crate::ci_drain::Stage::Run(9), spool: None, job: None });
         f.queue("agent/d");
         step(&f.forge).unwrap();
         crate::ci_drain::IN_FLIGHT.lock().unwrap().retain(|x| x.sha != head);

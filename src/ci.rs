@@ -309,7 +309,7 @@ pub(crate) fn resume_run(forge: &Arc<Forge>, repo_name: &str, sha: &str, resume:
     let job = Job { repo: repo_name.into(), git_ref: note.git_ref.clone(), sha: sha.into(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
     // In flight while it finishes, as a run of this process would be: a drain waits for it, and
     // a status read sees the run it is writing.
-    IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.into(), sha: sha.into(), stage: Stage::Run(note.run), spool });
+    IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.into(), sha: sha.into(), stage: Stage::Run(note.run), spool, job: None });
     struct Out<'a>(&'a str, &'a str, Option<i64>);
     impl Drop for Out<'_> {
         fn drop(&mut self) {
@@ -3439,7 +3439,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
 }
 
 #[cfg(test)]
-pub(crate) use tests::after_claim;
+pub(crate) use tests::{after_claim, while_planned};
 
 #[cfg(test)]
 mod tests {
@@ -6441,7 +6441,7 @@ test -z "$(git ls-remote origin)"
         let f = crate::testfx::fx();
         let sha = f.commit("main", None, "gc2-in-flight");
         f.note(&sha, "pass", 7, "2026-12-06T10:00:00Z");
-        let flight = |stage: Stage| IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: sha.clone(), stage, spool: Some(0) });
+        let flight = |stage: Stage| IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: sha.clone(), stage, spool: Some(0), job: None });
         let unflight = || IN_FLIGHT.lock().unwrap().retain(|f| f.repo != "r" || f.sha != sha);
         let ci = || f.forge.status("r", "main").unwrap()["ci"].clone();
         // The flight is the run that wrote this note: it is only clearing up, not waiting.
@@ -6466,6 +6466,35 @@ test -z "$(git ls-remote origin)"
     }
 
     #[test]
+    fn a_status_read_while_a_taken_job_is_planned_asks_whether_it_runs_anything() {
+        // mf-3sc9: a second push of a passed commit (another branch at the same sha) is taken and sits
+        // in Planning until its worker has asked whether it runs anything. A read in that window
+        // called the passed commit "queued", so `mf ci wait` returned and the next `mf status` said
+        // not mergeable (the e2e gate test, under load). The window is held open here: no sleeps.
+        let f = crate::testfx::fx();
+        let sha = f.commit("main", None, "3sc9-planning");
+        f.note(&sha, "pass", 7, "2026-12-06T10:00:00Z");
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/feature/x".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        let ci = || f.forge.status("r", "main").unwrap()["ci"].clone();
+        let put = || IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: sha.clone(), stage: Stage::Planning, spool: Some(3), job: Some(job.clone()) });
+        let unflight = || IN_FLIGHT.lock().unwrap().retain(|x| x.repo != "r" || x.sha != sha);
+        assert!(!would_run(&f.forge, &job), "the passed commit's second take runs nothing");
+        put();
+        let st = ci();
+        assert_eq!(st["status"], "pass", "a taken job that will run nothing isn't a run waiting, planned or not: {st}");
+        unflight();
+        // One that will run something is still a run waiting while it is planned.
+        let other = f.commit("main", None, "3sc9-rerun");
+        f.note(&other, "fail", 8, "2026-12-06T11:00:00Z");
+        let job2 = crate::hooks::Job { sha: other.clone(), ..job.clone() };
+        assert!(would_run(&f.forge, &job2), "a failed commit's rerun runs something");
+        IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: other.clone(), stage: Stage::Planning, spool: Some(4), job: Some(job2) });
+        let st = f.forge.status("r", "main").unwrap()["ci"].clone();
+        assert_eq!(st["status"], "queued", "a rerun taken and not planned waits: {st}");
+        IN_FLIGHT.lock().unwrap().retain(|x| x.repo != "r" || x.sha != other);
+    }
+
+    #[test]
     fn a_job_that_runs_nothing_sets_its_own_flight_not_another_roots_with_the_same_id() {
         // Tests run many data roots in one process, each counting its spool from 1: take() must
         // settle its own flight's stage, not the first flight with the same spool id (this made
@@ -6477,7 +6506,7 @@ test -z "$(git ls-remote origin)"
         crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
         let id = crate::store::spool_waiting(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap().len() as i64;
         let decoy = "another-roots-commit-with-the-same-spool-id";
-        IN_FLIGHT.lock().unwrap().insert(0, InFlight { repo: "elsewhere".into(), sha: decoy.into(), stage: Stage::Planning, spool: Some(id) });
+        IN_FLIGHT.lock().unwrap().insert(0, InFlight { repo: "elsewhere".into(), sha: decoy.into(), stage: Stage::Planning, spool: Some(id), job: None });
         let (got, _) = take(&f.forge).unwrap().unwrap();
         assert_eq!(got, id, "the decoy shares the taken job's spool id");
         let stage = |repo: &str, sha: &str| IN_FLIGHT.lock().unwrap().iter().find(|x| x.repo == repo && x.sha == sha).map(|x| format!("{:?}", x.stage));
@@ -6529,6 +6558,53 @@ test -z "$(git ls-remote origin)"
     pub(crate) fn after_claim(job: &crate::hooks::Job) {
         if let Some(f) = AFTER_CLAIM.lock().unwrap().as_ref() {
             f(job);
+        }
+    }
+
+    /// Called by `take` once its Planning flight is pushed and the lock let go, before it asks
+    /// whether the job runs anything (mf-3sc9's test).
+    static WHILE_PLANNED: Mutex<Option<AfterClaim>> = Mutex::new(None);
+
+    pub(crate) fn while_planned(job: &crate::hooks::Job) {
+        if let Some(f) = WHILE_PLANNED.lock().unwrap().as_ref() {
+            f(job);
+        }
+    }
+
+    #[test]
+    fn take_leaves_a_planning_flight_that_status_reads_through_would_run() {
+        // mf-3sc9: through take() itself, with its Planning window held open (no sleeps): a passed
+        // sha's second take reads pass, a rerun that will run something reads queued.
+        let f = crate::testfx::fx();
+        let sha = f.commit("main", None, "3sc9-take");
+        f.note(&sha, "pass", 7, "2026-12-06T10:00:00Z");
+        let other = f.commit("agent/other", Some("main"), "3sc9-take-rerun");
+        f.note_on(&other, "refs/heads/agent/other", "fail", 8, "2026-12-06T11:00:00Z");
+        let mk = |sha: &str, r: &str| crate::hooks::Job { repo: "r".into(), git_ref: r.into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        for (job, branch, want) in [(mk(&sha, "refs/heads/feature/x"), "main", "pass"), (mk(&other, "refs/heads/agent/other"), "agent/other", "queued")] {
+            crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
+            let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
+            let mine = job.sha.clone();
+            *WHILE_PLANNED.lock().unwrap() = Some(Box::new(move |j| {
+                if j.sha == mine {
+                    in_tx.lock().unwrap().send(()).unwrap();
+                    let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                }
+            }));
+            std::thread::scope(|sc| {
+                let worker = sc.spawn(|| take(&f.forge).unwrap().unwrap());
+                in_rx.recv_timeout(Duration::from_secs(30)).expect("the worker is planning");
+                let planning = IN_FLIGHT.lock().unwrap().iter().any(|x| x.sha == job.sha && matches!(x.stage, Stage::Planning) && x.job.is_some());
+                let st = f.forge.status("r", branch).unwrap()["ci"]["status"].as_str().unwrap_or_default().to_string();
+                go_tx.send(()).unwrap();
+                worker.join().unwrap();
+                assert!(planning, "take's flight carries its job while it is planned");
+                assert_eq!(st, want, "status read while {} is planned", job.git_ref);
+            });
+            *WHILE_PLANNED.lock().unwrap() = None;
+            IN_FLIGHT.lock().unwrap().retain(|x| x.repo != "r" || x.sha != job.sha);
         }
     }
 
@@ -6667,7 +6743,7 @@ test -z "$(git ls-remote origin)"
     fn a_finished_runs_cleanup_leaves_a_newer_take_of_the_same_commit_in_flight() {
         // mf-gc2: a merge spools main's head (the branch's own sha) while the branch run ends, so
         // the worker that finishes must not remove the flight the next take just pushed.
-        let put = |spool: i64| IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: "gc2-same-commit".into(), stage: Stage::Planning, spool: Some(spool) });
+        let put = |spool: i64| IN_FLIGHT.lock().unwrap().push(InFlight { repo: "r".into(), sha: "gc2-same-commit".into(), stage: Stage::Planning, spool: Some(spool), job: None });
         put(1);
         put(2);
         flight_done(1);
