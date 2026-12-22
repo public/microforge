@@ -4703,6 +4703,7 @@ fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let tok = token(&root, "alex", "agent");
+    let owner = token(&root, "alex", "owner");
     let s = start(&root);
     ok(&mf(&s, &tok, &["repo", "create", "dr"]));
     let work = tmp.path().join("work");
@@ -4720,7 +4721,10 @@ fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
         assert!(Instant::now() < deadline, "the slow run never started");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let said = ok(&mf(&s, &tok, &["ci", "drain"]));
+    // Starting or stopping a drain is an owner's: an agent token may only look.
+    refused_says(&mf(&s, &tok, &["ci", "drain"]), "only an owner");
+    refused_says(&mf(&s, &tok, &["ci", "drain", "--off"]), "only an owner");
+    let said = ok(&mf(&s, &owner, &["ci", "drain"]));
     assert!(said.contains("draining") && said.contains("1 run(s) still going"), "{said}");
     // A push while draining waits: its run doesn't start.
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-91-later"]));
@@ -4729,23 +4733,40 @@ fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
     ok(&git(&work, &["commit", "-q", "-m", "later"]));
     ok(&git(&work, &["push", "-q", "origin", "agent/mf-91-later"]));
     // --wait returns once the slow run ends.
-    let said = ok(&mf(&s, &tok, &["ci", "drain", "--wait", "60"]));
+    let said = ok(&mf(&s, &owner, &["ci", "drain", "--wait", "60"]));
     assert!(said.contains("0 run(s) still going"), "{said}");
     assert!(ok(&a(&["ci", "status", "agent/mf-90-slow"])).contains("pass"));
     std::thread::sleep(Duration::from_secs(1));
     let later = String::from_utf8_lossy(&a(&["ci", "status", "agent/mf-91-later"]).stdout).to_string();
     assert!(!later.contains("pass") && !later.contains("running"), "it waited while draining: {later}");
     // Off again: it runs.
-    ok(&mf(&s, &tok, &["ci", "drain", "--off"]));
+    ok(&mf(&s, &owner, &["ci", "drain", "--off"]));
     let _ = a(&["ci", "wait", "agent/mf-91-later", "--timeout", "60"]);
     assert!(ok(&a(&["ci", "status", "agent/mf-91-later"])).contains("pass"));
+}
+
+#[test]
+fn an_agent_token_revokes_only_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    let agent = ok(&mf(&s, &owner, &["token", "add", "--agent", "dev1", "--expires", "1h"])).trim().to_string();
+    let ids = json(&mf(&s, &owner, &["token", "list", "--json"]));
+    let id_of = |who: Option<&str>| ids.as_array().unwrap().iter().find(|t| t["agent"].as_str() == who).unwrap()["id"].as_str().unwrap().to_string();
+    // The agent can't revoke the owner's token...
+    refused_says(&mf(&s, &agent, &["token", "revoke", &id_of(None)]), "only itself");
+    ok(&mf(&s, &owner, &["whoami"]));
+    // ...but can revoke its own, and then it is gone.
+    ok(&mf(&s, &agent, &["token", "revoke", &id_of(Some("dev1"))]));
+    assert!(!mf(&s, &agent, &["whoami"]).status.success(), "a revoked token still works");
 }
 
 #[test]
 fn a_drain_with_a_lease_ends_by_itself_unless_renewed() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
-    let tok = token(&root, "alex", "agent");
+    let tok = token(&root, "alex", "owner");
     let s = start(&root);
     let bad = mf(&s, &tok, &["ci", "drain", "--for", "0"]);
     refused_says(&bad, "positive number of seconds");
@@ -4852,6 +4873,7 @@ fn a_rerun_waiting_for_a_worker_reads_as_queued_not_as_the_last_verdict() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let tok = token(&root, "alex", "agent");
+    let owner = token(&root, "alex", "owner");
     let s = start(&root);
     ok(&mf(&s, &tok, &["repo", "create", "rq"]));
     let work = tmp.path().join("work");
@@ -4866,7 +4888,7 @@ fn a_rerun_waiting_for_a_worker_reads_as_queued_not_as_the_last_verdict() {
     let _ = a(&["ci", "wait", "agent/mf-92-flaky", "--timeout", "60"]);
     assert!(ok(&a(&["ci", "status", "agent/mf-92-flaky"])).contains("fail"));
     // No worker takes it (as when every worker is busy): the rerun waits in the spool.
-    ok(&mf(&s, &tok, &["ci", "drain"]));
+    ok(&mf(&s, &owner, &["ci", "drain"]));
     assert!(ok(&a(&["ci", "run", "agent/mf-92-flaky"])).contains("CI queued"));
     let st = ok(&a(&["ci", "status", "agent/mf-92-flaky"]));
     assert!(st.contains("queued (run 1, waiting for a free CI worker (run 1 before it: fail))"), "{st}");
@@ -4876,7 +4898,7 @@ fn a_rerun_waiting_for_a_worker_reads_as_queued_not_as_the_last_verdict() {
     // ci wait waits for the rerun, rather than returning the old failure at once.
     let w = a(&["ci", "wait", "agent/mf-92-flaky", "--timeout", "2"]);
     assert!(String::from_utf8_lossy(&w.stderr).contains("timed out"), "{}", String::from_utf8_lossy(&w.stderr));
-    ok(&mf(&s, &tok, &["ci", "drain", "--off"]));
+    ok(&mf(&s, &owner, &["ci", "drain", "--off"]));
     let _ = a(&["ci", "wait", "agent/mf-92-flaky", "--timeout", "60"]);
     let st = ok(&a(&["ci", "status", "agent/mf-92-flaky"]));
     if !(st.contains("fail") && !st.contains("queued")) {
@@ -5574,6 +5596,7 @@ fn tags_are_on_main_and_never_move() {
     ok(&git(&work, &["push", "-q", "origin", "HEAD:agent/mf-2-second"]));
     let off_main = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
 
+    refused_says(&a(&["tag", "create", "v0.0.1", &main]), "only an owner");
     refused_says(&o(&["tag", "create", "v0.1.0", &off_main]), "not on main");
     for bad in ["-x", "a..b", "refs/tags/v1", "v1 2", "v1.lock"] {
         refused(&o(&["tag", "create", bad, &main]), bad);

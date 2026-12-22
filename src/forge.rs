@@ -2228,6 +2228,9 @@ impl Forge {
     pub fn tag_create(&self, p: &Principal, repo_name: &str, name: &str, rev: Option<&str>, message: Option<&str>) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let protected = crate::policy::tag_protected(&repo, name);
+        if protected && !p.is_person_owner() {
+            return Err(Error::Forbidden(format!("only an owner's own token may create the protected tag {name}")));
+        }
         let (sha, chosen) = match rev {
             Some(rev) => (self.rev(&repo, rev)?.ok_or_else(|| Error::NotFound(format!("no commit {rev} (unknown or ambiguous)")))?, None),
             None if protected => self.newest_releasable(repo_name, name)?,

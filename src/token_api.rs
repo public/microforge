@@ -137,7 +137,7 @@ fn may_use_reserved(p: &Principal) -> bool {
 }
 
 /// `POST /api/tokens`: the new token, once, with its id and limits.
-pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, body: &Value) -> Result<Value, Error> {
+pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, own_token: &str, body: &Value) -> Result<Value, Error> {
     let now = chrono::Utc::now();
     let mut o = limits(p, body, now)?;
     // The minter's grants cap the new token on every repo it covers (mf-hz1.2): minting never
@@ -167,7 +167,11 @@ pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, body: &Val
         )));
     }
     let token = root.add_token_minted(&p.user, Role::Agent, &o).map_err(|e| bad(format!("{e:#}")))?;
-    let id = config::hash_token(&token)[..12].to_string();
+    let hash = config::hash_token(&token);
+    if !own_token.is_empty() {
+        crate::store::record_minter(&c, &hash, own_token).map_err(Error::Internal)?;
+    }
+    let id = hash[..12].to_string();
     crate::audit::append_file(&root.audit_path(), &p.actor(), "token_add", details(&id, &p.user, &o, p))?;
     Ok(json!({
         "token": token, "id": id, "user": p.user, "agent": o.agent, "repos": o.repos, "read_repos": o.read_repos,
@@ -188,13 +192,25 @@ pub fn list(root: &Root, p: &Principal) -> Result<Value, Error> {
     Ok(json!(v))
 }
 
-/// `DELETE /api/tokens/<id>`: one of this person's tokens (this one too).
-pub fn revoke(root: &Root, p: &Principal, id: &str) -> Result<Value, Error> {
+/// `DELETE /api/tokens/<id>`: one of this person's tokens. Only the person's own owner token
+/// revokes any of them; any other token (an agent's) revokes only itself and the tokens it minted
+/// (`own_token` is the hash of the token that asked).
+pub fn revoke(root: &Root, p: &Principal, own_token: &str, id: &str) -> Result<Value, Error> {
     let users = root.users()?;
     let id = id.to_ascii_lowercase();
     let theirs = users.tokens.iter().filter(|t| t.sha256.starts_with(&id)).all(|t| t.user == p.user);
     if !theirs {
         return Err(Error::Forbidden(format!("{id} is not one of {}'s tokens", p.user)));
+    }
+    if !p.is_person_owner() {
+        // Anyone else revokes only itself and the tokens it minted.
+        let c = crate::store::open(&root.dir).map_err(Error::Internal)?;
+        for t in users.tokens.iter().filter(|t| t.sha256.starts_with(&id)) {
+            let mine = !own_token.is_empty() && (t.sha256 == own_token || crate::store::minter_of(&c, &t.sha256).map_err(Error::Internal)?.as_deref() == Some(own_token));
+            if !mine {
+                return Err(Error::Forbidden("only an owner's own token may revoke another token; this one may revoke only itself and the tokens it minted".into()));
+            }
+        }
     }
     let gone = root.revoke_token(&id).map_err(|e| bad(format!("{e:#}")))?;
     let d = json!({ "token": gone.id(), "user": gone.user, "role": gone.role.to_string(), "agent": gone.agent, "via": "api", "by": p.actor() });
@@ -218,6 +234,39 @@ mod tests {
             push: None,
             no_merge: false,
         }
+    }
+
+    #[test]
+    fn an_agent_revokes_only_its_own_token_and_an_owner_any_of_the_persons() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        let owner_tok = root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let mk = |a: &str| root.add_token("alex", Role::Agent, &NewToken { agent: Some(a.into()), ..Default::default() }).unwrap();
+        let (a1, a2) = (mk("a1"), mk("a2"));
+        let h = config::hash_token;
+        let owner = Principal { role: Role::Owner, agent: None, ..who(None, None) };
+        let agent = who(None, None);
+        // An agent token can't revoke the owner's token, nor another agent's.
+        for victim in [&owner_tok, &a2] {
+            assert!(matches!(revoke(&root, &agent, &h(&a1), &h(victim)[..12]), Err(Error::Forbidden(m)) if m.contains("only itself")));
+        }
+        assert!(root.users().unwrap().tokens.len() == 3, "nothing was revoked");
+        // It can revoke a token it minted, but not one another token minted.
+        let a3 = mk("a3");
+        let a4 = mk("a4");
+        let c = crate::store::open(&root.dir).unwrap();
+        crate::store::record_minter(&c, &h(&a3), &h(&a1)).unwrap();
+        crate::store::record_minter(&c, &h(&a4), &h(&a2)).unwrap();
+        assert!(matches!(revoke(&root, &agent, &h(&a1), &h(&a4)[..12]), Err(Error::Forbidden(_))), "a token it didn't mint");
+        assert!(revoke(&root, &agent, &h(&a1), &h(&a3)[..12]).is_ok(), "one it minted");
+        // And itself.
+        assert!(revoke(&root, &agent, &h(&a1), &h(&a1)[..12]).is_ok());
+        // The owner's own token revokes any of the person's.
+        assert!(revoke(&root, &owner, &h(&owner_tok), &h(&a2)[..12]).is_ok());
+        // An owner role with an agent's name is not the person.
+        let named = Principal { agent: Some("claude".into()), ..owner.clone() };
+        assert!(matches!(revoke(&root, &named, &h(&a1), &h(&owner_tok)[..12]), Err(Error::Forbidden(_))));
     }
 
     #[test]
@@ -249,11 +298,11 @@ mod tests {
         for name in ["runner.deploy-home1", "mf-ci", "mf-queue", "alex"] {
             let body = json!({ "agent": name, "expires": "1d" });
             for p in [&dev, &agent_role, &who(None, None)] {
-                assert!(matches!(mint(&root, &caps, p, &body), Err(Error::Forbidden(m)) if m.contains("reserved")), "{name} by {p:?}");
+                assert!(matches!(mint(&root, &caps, p, "tok", &body), Err(Error::Forbidden(m)) if m.contains("reserved")), "{name} by {p:?}");
             }
         }
-        assert!(mint(&root, &caps, &who(None, None), &json!({ "agent": "dev2", "expires": "1d" })).is_ok(), "an ordinary name");
-        let made = mint(&root, &caps, &owner, &json!({ "agent": "runner.x", "expires": "1d" })).unwrap();
+        assert!(mint(&root, &caps, &who(None, None), "tok", &json!({ "agent": "dev2", "expires": "1d" })).is_ok(), "an ordinary name");
+        let made = mint(&root, &caps, &owner, "tok", &json!({ "agent": "runner.x", "expires": "1d" })).unwrap();
         assert_eq!(made["agent"], "runner.x");
     }
 

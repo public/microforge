@@ -80,7 +80,9 @@ before the signed publish. If the bound passes first, or any other probe failure
 1 without stopping the old mf and turns the drain off. Thus no box can take mf's room while it
 restarts (mf-wjg, 2026-12-12; mf-8o9.4).
 `~/.config/microforge/deploy.env` gives it `MF_TOKEN_FILE`, `MF_URL` (`https://home1.local`) and
-`MF_CA_FILE` (mf's certificate). `MF_DEPLOY_PREPARE_ONLY=1 deploy.sh` builds and pins a commit's
+`MF_CA_FILE` (mf's certificate). The token in `MF_TOKEN_FILE` must be a person's own
+owner token (no agent name, not read-only, not `--no-merge`): turning the drain on or off needs one.
+`MF_DEPLOY_PREPARE_ONLY=1 deploy.sh` builds and pins a commit's
 directory and switches nothing.
 
 ```sh

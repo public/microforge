@@ -57,6 +57,8 @@ pub fn open(root: &Path) -> Result<Connection> {
             read_only INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         -- Which token minted each token minted over the API (hashes): its minter may revoke it.
+         CREATE TABLE IF NOT EXISTS token_minters (token TEXT PRIMARY KEY, minter TEXT NOT NULL);
          -- When the merge queue first saw each failed batch run (mf-26o): its authors are told once,
          -- and the search waits claim_wait_s from then, across restarts.
          CREATE TABLE IF NOT EXISTS queue_failure_seen (repo TEXT NOT NULL, sha TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, sha));
@@ -379,6 +381,17 @@ pub fn add(c: &Connection, t: &TokenEntry, raise: bool) -> Result<()> {
 #[cfg(test)]
 pub fn insert_for_test(c: &Connection, t: &TokenEntry) {
     insert(c, t).unwrap();
+}
+
+/// Record that the token `minter` (a hash) minted `token` (a hash).
+pub fn record_minter(c: &Connection, token: &str, minter: &str) -> Result<()> {
+    c.execute("INSERT OR REPLACE INTO token_minters (token, minter) VALUES (?1, ?2)", params![token, minter])?;
+    Ok(())
+}
+
+/// The hash of the token that minted `token` (a hash), if it was minted over the API.
+pub fn minter_of(c: &Connection, token: &str) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT minter FROM token_minters WHERE token = ?1", [token], |r| r.get(0)).optional()?)
 }
 
 /// Remove the one token whose hash starts with `prefix`, in one transaction.

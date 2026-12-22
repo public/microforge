@@ -91,6 +91,12 @@ pub fn reserved_actor(agent: &str, people: &[&str]) -> Option<&'static str> {
 }
 
 impl Principal {
+    /// Whether this is a person's own owner token: role owner, naming no agent, and neither
+    /// read-only nor a developer's (`--no-merge`). What an owner-only act asks for.
+    pub fn is_person_owner(&self) -> bool {
+        self.role == Role::Owner && self.agent.is_none() && !self.read_only && !self.no_merge
+    }
+
     /// Whether the token may use this repo at all (read or write).
     pub fn may_use(&self, repo: &str) -> bool {
         self.repos.as_ref().is_none_or(|r| r.iter().any(|x| x == repo))

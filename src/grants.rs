@@ -660,7 +660,7 @@ mod tests {
     /// What the server does for a request about no one repo.
     fn mint_as(root: &Root, mut p: Principal, body: Value) -> Result<Value, Error> {
         resolve_global(root, &mut p).map_err(Error::Forbidden)?;
-        crate::token_api::mint(root, &limits(), &p, &body)
+        crate::token_api::mint(root, &limits(), &p, "", &body)
     }
 
     fn mint_body(agent: &str, extra: Value) -> Value {

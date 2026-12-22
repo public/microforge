@@ -484,7 +484,8 @@ fn handle(forge: &Forge, mut req: Request) {
     let mut body = String::new();
     let _ = req.as_reader().take(1 << 20).read_to_string(&mut body);
     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let resp = match api(forge, &principal, &method, &path, &query, &body) {
+    let own_token = token_from(&req).map(|t| crate::config::hash_token(&t)).unwrap_or_default();
+    let resp = match api(forge, &principal, &own_token, &method, &path, &query, &body) {
         Ok(r) => r,
         Err(e) => error_resp(e),
     };
@@ -821,7 +822,7 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
 const CI_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 const CI_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, body: &Value) -> Result<Resp, Error> {
+fn api(forge: &Forge, p: &Principal, own_token: &str, method: &Method, path: &str, query: &str, body: &Value) -> Result<Resp, Error> {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     use Method::*;
     Ok(match (method, segs.as_slice()) {
@@ -866,9 +867,9 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
         (Post, ["api", "identities"]) => json_resp(201, &crate::identity_api::add(&forge.root, p, body)?),
         (Get, ["api", "identities"]) => json_resp(200, &crate::identity_api::list(&forge.root, query_param(query, "actor").as_deref())?),
         (Delete, ["api", "identities", actor, provider]) => json_resp(200, &crate::identity_api::remove(&forge.root, p, actor, provider)?),
-        (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, &forge.limits, p, body)?),
+        (Post, ["api", "tokens"]) => json_resp(201, &crate::token_api::mint(&forge.root, &forge.limits, p, own_token, body)?),
         (Get, ["api", "tokens"]) => json_resp(200, &crate::token_api::list(&forge.root, p)?),
-        (Delete, ["api", "tokens", id]) => json_resp(200, &crate::token_api::revoke(&forge.root, p, id)?),
+        (Delete, ["api", "tokens", id]) => json_resp(200, &crate::token_api::revoke(&forge.root, p, own_token, id)?),
         (Get, ["api", "merge-queue"]) => {
             let mut q = forge.merge_queue_known(None)?;
             if let Value::Array(items) = &mut q {
@@ -959,6 +960,9 @@ fn api(forge: &Forge, p: &Principal, method: &Method, path: &str, query: &str, b
             json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"], "typical": typical_json(typical) }))
         }
         (Get, ["api", "ci", "drain"]) | (Post, ["api", "ci", "drain"]) => {
+            if *method == Post && !p.is_person_owner() {
+                return Err(Error::Forbidden("only an owner's own token may start or stop a drain".into()));
+            }
             let on = if *method == Post { Some(body.get("drain").and_then(Value::as_bool).ok_or_else(|| Error::BadRequest("drain: true or false".into()))?) } else { None };
             // A drain lease (mf-8o9.4): seconds until the drain lapses unless renewed.
             let lease = match body.get("for") {
