@@ -467,6 +467,17 @@ pub fn authenticate(root: &Root, token: &str) -> Result<Option<Principal>, Refus
     {
         return Err(no(403, format!("an OIDC actor may not be named {a}: that is a person's name")));
     }
+    // A reviewer's name is theirs too: the agent claim is chosen by whoever spawns the agent, so an
+    // ID token may take a configured reviewer's name only as the identity registered for it.
+    if let Some((p, sub)) = &got
+        && let Some(a) = p.agent.as_deref()
+        && let Some(repo) = crate::token_api::reviewer_in(root, a)
+    {
+        let registered = crate::store::open(&root.dir).ok().and_then(|c| crate::store::identity(&c, a, crate::wake::WICKET).ok().flatten());
+        if registered.as_deref() != Some(sub.as_str()) {
+            return Err(no(403, format!("an OIDC actor may not be named {a}: that is a reviewer of {repo}, and {sub} is not the identity registered for it (mf identity add)")));
+        }
+    }
     Ok(got.map(|(p, sub)| {
         record_identity(root, &p, &sub);
         p
@@ -753,5 +764,37 @@ role = "reader"
         assert_eq!(linked(&c, "victim"), None);
         record_identity(&root, &p("dev1"), "spiffe://t/z/wicket-dev/a/dev1");
         assert!(linked(&c, &p("dev1").actor()).is_some());
+    }
+
+    #[test]
+    fn an_id_token_takes_a_reviewers_name_only_as_its_registered_identity() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"dev1\"]\n");
+        let root = &f.forge.root;
+        let s = serve();
+        let key = TestKey::ed("k1");
+        s.keys.lock().unwrap().push(key.jwk());
+        let toml = format!("[[auth.oidc]]\nissuer = \"{}\"\naudience = \"mf\"\njwks_min_refresh_s = 0\n[[auth.oidc.rules]]\nmatch = {{ zone = \"wicket-dev\" }}\nuser = \"alex\"\nrepos = [\"r\"]\nno_merge = true\n", s.url);
+        std::fs::write(&root.config, toml).unwrap();
+        let t = now();
+        let sub = "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev1";
+        let tok = |agent: &str, sub: &str| {
+            let mut c = claims(&s.url, t);
+            c["agent"] = agent.into();
+            c["sub"] = sub.into();
+            key.sign(&c)
+        };
+        // Named like the reviewer, but no identity is registered for it: refused, and not linked.
+        let e = authenticate(root, &tok("dev1", sub)).unwrap_err();
+        assert!(e.status == 403 && e.why.contains("reviewer"), "{}", e.why);
+        let c = crate::store::open(&root.dir).unwrap();
+        assert_eq!(crate::store::identity(&c, "dev1", crate::wake::WICKET).unwrap(), None);
+        // Registered to another identity: still refused.
+        crate::store::identity_set(&c, "dev1", crate::wake::WICKET, "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/other").unwrap();
+        assert!(authenticate(root, &tok("dev1", sub)).is_err());
+        // Its own registered identity is accepted; another name is unaffected.
+        crate::store::identity_set(&c, "dev1", crate::wake::WICKET, sub).unwrap();
+        assert_eq!(authenticate(root, &tok("dev1", sub)).unwrap().unwrap().actor(), "dev1");
+        assert!(authenticate(root, &tok("dev2", "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev2")).unwrap().is_some());
     }
 }

@@ -136,6 +136,14 @@ fn may_use_reserved(p: &Principal) -> bool {
     p.role == Role::Owner && p.agent.is_none() && !p.no_merge && !p.read_only
 }
 
+/// The first repo whose `.mf/config.toml` on main names `agent` a reviewer: a token minted with that
+/// name would be recorded and woken as the reviewer. Every repo counts, not only the new token's.
+pub(crate) fn reviewer_in(root: &Root, agent: &str) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root.repos_dir()).ok()?.filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".git").map(String::from)).collect();
+    names.sort();
+    names.into_iter().find(|n| root.repo_path(n).is_ok_and(|r| crate::repoconf::RepoConfig::load_or_default(&r).reviewers.iter().any(|a| a == agent)))
+}
+
 /// `POST /api/tokens`: the new token, once, with its id and limits.
 pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, own_token: &str, body: &Value) -> Result<Value, Error> {
     let now = chrono::Utc::now();
@@ -149,6 +157,11 @@ pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, own_token:
         && let Some(why) = config::reserved_actor(a, &people)
     {
         return Err(Error::Forbidden(format!("the agent name {a:?} is reserved ({why}): only an owner's own token may mint a token with it")));
+    }
+    if let (Some(a), false) = (o.agent.as_deref(), may_use_reserved(p))
+        && let Some(repo) = reviewer_in(root, a)
+    {
+        return Err(Error::Forbidden(format!("the agent name {a:?} is reserved (a reviewer of {repo}): only an owner's own token may mint a token with it")));
     }
     // Caps (mf-gah.4): a leaked or looping agent token can't fill the store with tokens.
     let mine: Vec<_> = users.tokens.iter().filter(|t| t.user == p.user && !t.expired_at(now)).collect();
@@ -304,6 +317,23 @@ mod tests {
         assert!(mint(&root, &caps, &who(None, None), "tok", &json!({ "agent": "dev2", "expires": "1d" })).is_ok(), "an ordinary name");
         let made = mint(&root, &caps, &owner, "tok", &json!({ "agent": "runner.x", "expires": "1d" })).unwrap();
         assert_eq!(made["agent"], "runner.x");
+    }
+
+    #[test]
+    fn mint_refuses_a_name_a_repo_lists_as_a_reviewer() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"rev-bot\"]\n");
+        let root = &f.forge.root;
+        let caps = config::serve::Limits::default();
+        let owner = Principal { role: Role::Owner, agent: None, ..who(None, None) };
+        let body = json!({ "agent": "rev-bot", "expires": "1d" });
+        // Even a token confined to another repo can't mint the name.
+        for p in [who(None, None), who(Some(vec!["other"]), None)] {
+            let body = if p.repos.is_some() { json!({ "agent": "rev-bot", "repos": ["other"], "expires": "1d" }) } else { body.clone() };
+            assert!(matches!(mint(root, &caps, &p, "tok", &body), Err(Error::Forbidden(m)) if m.contains("reviewer")), "{p:?}");
+        }
+        assert!(mint(root, &caps, &who(None, None), "tok", &json!({ "agent": "dev2", "expires": "1d" })).is_ok());
+        assert!(mint(root, &caps, &owner, "tok", &body).is_ok(), "an owner's own token may");
     }
 
     #[test]
