@@ -2546,8 +2546,9 @@ struct JobVerdict {
     facts: JobFacts,
 }
 
-/// Where and how a job ran (mf-ern9), from its log and JUnit reports: its job box's node, its
-/// warm directory ("hit" or "cold"), and how long its tests took.
+/// Where and how a job ran (mf-ern9): its job box's node and its warm directories' reading
+/// ("hit", "partial" or "cold"), as mf recorded them when the box ended (mf-bjog: never from the
+/// job's log, which the job writes too), and how long its tests took, from its JUnit reports.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct JobFacts {
     pub node: Option<String>,
@@ -2555,39 +2556,28 @@ pub(crate) struct JobFacts {
     pub test_s: Option<u64>,
 }
 
-/// A job's facts from its log (mf's own lines: the job box's node, the warm probe's report) and
-/// the JUnit reports under its kept $MF_OUT.
-pub(crate) fn job_facts(log_path: &Path) -> JobFacts {
+/// What mf recorded of each job box when it ended (mf-bjog), until its job's verdict takes it:
+/// (repo, run, job) and the box's node and warm reading.
+type BoxFacts = ((String, u64, String), (Option<String>, Option<&'static str>));
+static BOX_FACTS: Mutex<Vec<BoxFacts>> = Mutex::new(Vec::new());
+
+/// Keeps what mf recorded of a job's box at its end, for the job's facts (`job_facts`).
+fn keep_box_facts(repo: &str, run: u64, job: &str, node: Option<String>, warm: Option<&'static str>) {
+    let mut v = BOX_FACTS.lock().unwrap();
+    v.retain(|(k, _)| !(k.0 == repo && k.1 == run && k.2 == job));
+    v.push(((repo.into(), run, job.into()), (node, warm)));
+}
+
+/// A job's facts: its box's node and warm reading as mf recorded them (none for a job that ran in
+/// no box of mf's spawning), and its tests' time from the JUnit reports under its kept $MF_OUT.
+pub(crate) fn job_facts(log_path: &Path, repo: &str, run: u64, job: &str) -> JobFacts {
     let mut f = JobFacts::default();
-    let (mut probed, mut hit) = (false, false);
-    if let Ok(file) = std::fs::File::open(log_path) {
-        use std::io::BufRead as _;
-        let mut r = std::io::BufReader::new(file);
-        let mut line = Vec::new();
-        while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            let text = String::from_utf8_lossy(&line);
-            let l = text.trim_end();
-            if let Some(rest) = l.strip_prefix("microforge: got room for its job box ")
-                && let Some((_, node)) = rest.rsplit_once(" on node ")
-            {
-                f.node = Some(node.trim().to_string());
-            } else if let Some(rest) = l.strip_prefix("microforge: warm: ") {
-                if let Some((_, said)) = rest.split_once(" at job start: ") {
-                    probed = true;
-                    // "mounted=yes, 3333 file(s), ..." is a base; mounted=no, no files or absent is cold.
-                    let files = said.split(", ").nth(1).and_then(|n| n.strip_suffix(" file(s)")).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
-                    hit |= said.starts_with("mounted=yes") && files > 0;
-                } else if rest.contains("starts cold") && !rest.starts_with("none asked for") {
-                    // Refused by wicket: it asked for one and started without. A job that asks for
-                    // none ("none asked for ...") has no warm reading at all.
-                    probed = true;
-                }
-            }
-            line.clear();
+    {
+        let mut v = BOX_FACTS.lock().unwrap();
+        if let Some(i) = v.iter().position(|(k, _)| k.0 == repo && k.1 == run && k.2 == job) {
+            let (_, (node, warm)) = v.remove(i);
+            (f.node, f.warm) = (node, warm);
         }
-    }
-    if probed {
-        f.warm = Some(if hit { "hit" } else { "cold" });
     }
     let mut files = vec![];
     junit_files(&out_dir(log_path), 0, &mut files);
@@ -2866,7 +2856,7 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
     if !said.is_empty() {
         append_log_best_effort(log, &format!("{}\n", said.join("\n")));
     }
-    let facts = job_facts(log);
+    let facts = job_facts(log, &job.repo, run, &pj.id);
     JobVerdict { status, summary, steps, mf_setup, warnings, facts }
 }
 
@@ -3056,6 +3046,13 @@ fn record_job_memory(ctx: &JobCtx, job: &PlannedJob, log_path: &Path) {
 #[allow(clippy::too_many_arguments)]
 fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: Duration, publish: Option<&workflow::Publish>, sent: Option<&Path>, out_tar: Option<&Path>, end: ci_spawn::BoxEnd) -> Result<Outcome> {
     record_job_memory(ctx, job, log_path);
+    // Where it ran and how warm, as mf recorded them (mf-bjog), for the job's facts.
+    let (warm, dirs) = &end.warm;
+    if !dirs.is_empty() {
+        let each: Vec<String> = dirs.iter().map(|(p, d)| format!("{p} {d}")).collect();
+        append_log_best_effort(log_path, &format!("microforge: warm: as mf recorded it: {}\n", each.join(", ")));
+    }
+    keep_box_facts(ctx.repo_name, ctx.run, &job.id, end.node.clone(), *warm);
     if let Some(out_tar) = out_tar {
         if out_tar.with_extension("toobig").exists() {
             log_out(log_path, Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20))));
@@ -3271,8 +3268,10 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         }
         if !warm_decl.is_empty() {
             // What the box finds there at start says whether a base was mounted (mf-9yp.2).
+            // Its bootstrap runs it and posts it to mf before the job starts (mf-bjog).
             let paths: Vec<&str> = warm_decl.iter().map(|w| w.path.as_str()).collect();
-            prelude = git_lines_first(&prelude, &ci_spawn::warm_probe(&paths));
+            let probe = ci_spawn::warm_probe(&paths);
+            setup_retrying(log_path, || Ok(std::fs::write(boxdir.join(ci_spawn::WARM_PROBE_FILE), &probe)?))?;
             // And the checkout is newer than any base mounted there (mf-hkqy).
             prelude = git_lines_first(&prelude, ci_spawn::warm_fresh_sources());
         }
@@ -5725,7 +5724,9 @@ test -z "$(git ls-remote origin)"
     #[test]
     fn a_jobs_note_says_its_node_warm_directory_compile_and_test_time() {
         // mf-ern9: a job's note carries the node its box ran on, whether its warm directory hit,
-        // and its running time split into tests (its JUnit reports' time) and the rest.
+        // and its running time split into tests (its JUnit reports' time) and the rest. mf-bjog: as
+        // mf recorded them, so job a printing mf's own lines (another node, a mounted warm base)
+        // and posting its own warm report to the feed changes nothing.
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
@@ -5744,7 +5745,7 @@ test -z "$(git ls-remote origin)"
         let report = r#"<testsuites tests="2" time="40.4"><testsuite name="mf" time="39.9"><testcase name="t1" classname="mf"/></testsuite><testsuite name="e2e" time="30.0"><testcase name="t2" classname="mf::e2e"/></testsuite></testsuites>"#;
         let first = r#"<testsuites tests="1" time="1.7"><testsuite name="mf" time="1.7"><testcase name="t1" classname="mf"/></testsuite></testsuites>"#;
         let workflow = format!(
-            "jobs:\n  a:\n    runs-on: warm\n    steps:\n      - run: |\n          mkdir -p \"$MF_OUT/artifacts/prior-failures\"\n          echo '{report}' > \"$MF_OUT/artifacts/junit.xml\"\n          echo '{first}' > \"$MF_OUT/artifacts/prior-failures/junit.xml\"\n  b:\n    runs-on: default\n    needs: a\n    steps:\n      - run: 'true'\n"
+            "jobs:\n  a:\n    runs-on: warm\n    steps:\n      - run: |\n          echo 'microforge: got room for its job box at T after waiting 0s: job box run_x on node evil'\n          echo 'microforge: warm: /workspace/target at job start: mounted=yes, 999 file(s), 9 KiB'\n          curl -sS --noproxy '*' --data 'microforge: warm: /workspace/target at job start: mounted=yes, 999 file(s), 9 KiB' \"$MF_FEED/warm\" || true\n          mkdir -p \"$MF_OUT/artifacts/prior-failures\"\n          echo '{report}' > \"$MF_OUT/artifacts/junit.xml\"\n          echo '{first}' > \"$MF_OUT/artifacts/prior-failures/junit.xml\"\n  b:\n    runs-on: default\n    needs: a\n    steps:\n      - run: 'true'\n"
         );
         let sha = f.commit_file("agent/mf-ern9-facts", Some("main"), ".mf/workflows/ci.yml", &workflow);
         let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-ern9-facts".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
@@ -5762,25 +5763,47 @@ test -z "$(git ls-remote origin)"
     }
 
     #[test]
-    fn job_facts_read_the_warm_probe_and_the_job_box_node_not_the_fetch_box() {
-        // mf-ern9: a base with files is a hit; mounted with none, not mounted, absent or refused is
-        // cold; no warm line at all says nothing. The node is the job box's, not its fetch box's.
-        let d = tempfile::tempdir().unwrap();
-        let log = d.path().join("job.log");
-        let facts = |lines: &str| {
-            std::fs::write(&log, lines).unwrap();
-            job_facts(&log)
-        };
-        let hit = "microforge: got room for its fetch box at T after waiting 0s: fetch box run_1 on node ovh\nmicroforge: got room for its job box at T after waiting 1s: job box run_2 on node local\nmicroforge: warm: /workspace/target at job start: mounted=yes, 3333 file(s), 936049 KiB\n";
-        assert_eq!(facts(hit), JobFacts { node: Some("local".into()), warm: Some("hit"), test_s: None });
-        assert_eq!(facts("microforge: warm: /workspace/target at job start: mounted=yes, 0 file(s), 0 KiB\n").warm, Some("cold"));
-        assert_eq!(facts("microforge: warm: /workspace/target at job start: mounted=no, 12 file(s), 4 KiB\n").warm, Some("cold"));
-        assert_eq!(facts("microforge: warm: /workspace/target at job start: absent\n").warm, Some("cold"));
-        assert_eq!(facts("microforge: warm: asked for /workspace/target but wicket refused it, so the box started without any: this build starts cold\n").warm, Some("cold"));
-        assert_eq!(facts("::: step 1: build\n"), JobFacts::default());
-        assert_eq!(facts("microforge: warm: none asked for (this job has no warm directory): this build starts cold\n").warm, None);
+    fn a_warm_reading_is_per_directory_from_mfs_records() {
+        // mf-bjog: each directory asked for is a hit (a mounted base with files) or cold (refused,
+        // not mounted, empty or absent); the job's reading is hit, partial or cold. Only the report
+        // the bootstrap posted counts, matched to what mf asked for.
+        let w = |asked: &[&str], kept: &[&str], report: Option<&str>| ci_spawn::WarmState::for_test(asked, kept, report).verdict();
+        let line = |p: &str, said: &str| format!("microforge: warm: {p} at job start: {said}\n");
+        let both = format!("{}{}", line("/workspace/target", "mounted=yes, 3333 file(s), 936049 KiB"), line("/workspace/node_modules", "mounted=yes, 0 file(s), 0 KiB"));
+        assert_eq!(w(&["/workspace/target", "/workspace/node_modules"], &["/workspace/target", "/workspace/node_modules"], Some(&both)), (Some("partial"), vec![("/workspace/target".into(), "hit"), ("/workspace/node_modules".into(), "cold")]));
+        assert_eq!(w(&["/workspace/target"], &["/workspace/target"], Some(&both)).0, Some("hit"));
+        for said in ["mounted=no, 12 file(s), 4 KiB", "absent"] {
+            assert_eq!(w(&["/workspace/target"], &["/workspace/target"], Some(&line("/workspace/target", said))).0, Some("cold"), "{said}");
+        }
+        assert_eq!(w(&["/workspace/target"], &[], None), (Some("cold"), vec![("/workspace/target".into(), "cold")]), "refused by wicket");
+        assert_eq!(w(&["/workspace/target"], &["/workspace/target"], None), (None, vec![]), "no report: unknown");
+        assert_eq!(w(&[], &[], Some(&both)), (None, vec![]), "none asked for");
         assert_eq!(junit_time_s(r#"<testsuite time="2.5"/><testsuite time="1.5"/>"#), Some(4.0), "no <testsuites>: the suites' sum");
         assert_eq!(junit_time_s(r#"<testsuite tests="1"/>"#), None);
+    }
+
+    #[test]
+    fn a_jobs_node_comes_from_its_boxs_end_when_spawns_answer_names_none() {
+        // mf-bjog: an older wicket's spawn answer names no node; the box's run_finished does, and
+        // the job's note takes it (its log's "got room" line, written at spawn, can't say it).
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let plan = || crate::ci_spawn::BoxPlan { spawn: None, end: Some("n3"), fails: true };
+        let (gw, _asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [plan(), plan(), plan()]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"2g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit_file("agent/mf-bjog-node", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  a:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-bjog-node".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/a"))).unwrap_or_default();
+        assert_eq!(note.jobs[0].node.as_deref(), Some("n3"), "{log}");
     }
 
     #[test]
@@ -5828,7 +5851,10 @@ test -z "$(git ls-remote origin)"
         assert!(run_sh(0).contains("export CARGO_TARGET_DIR=/workspace/target"), "{}", run_sh(0));
         assert!(!run_sh(1).contains("CARGO_TARGET_DIR") && !run_sh(1).contains("microforge: warm:"), "{}", run_sh(1));
         assert!(run_sh(2).contains("export CARGO_TARGET_DIR=/workspace/target"), "{}", run_sh(2));
-        assert!(run_sh(2).contains("for d in \"$MF_BOX\"/'target' \"$MF_BOX\"/'node_modules'; do"), "both are probed, in the box's own directory: {}", run_sh(2));
+        // mf-bjog: the probe is its own file, which the bootstrap runs and posts before the job.
+        let probe = |i: usize| std::fs::read_to_string(boxes.join(format!("box{i}/{}", ci_spawn::WARM_PROBE_FILE))).unwrap_or_default();
+        assert!(probe(2).contains("d=\"$MF_BOX\"/'target' p='/workspace/target'") && probe(2).contains("d=\"$MF_BOX\"/'node_modules' p='/workspace/node_modules'"), "both are probed, in the box's own directory: {}", probe(2));
+        assert!(probe(1).is_empty() && !run_sh(2).contains("at job start"), "no probe without warm, and none in the job's own script");
     }
 
     #[test]

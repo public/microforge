@@ -539,7 +539,20 @@ gone_max=300 lost_max=1800
     kill -TERM -- "-$j" 2>/dev/null; sleep 5; kill -KILL -- "-$j" 2>/dev/null; exit 0
   done ) &
 watchdog=$!
+# Its warm directories' mount check (mf-bjog), sent to mf before the job starts and before any of
+# its log: mf keeps the first report and takes none once log bytes have come, so nothing the job
+# prints or sends changes what it records. Into the log as well, first.
+w=
+if [ -r "$dir/.mf-warm-probe" ]; then
+  w=$(bash "$dir/.mf-warm-probe" 2>/dev/null)
+  for i in 1 2 3; do
+    curl -sSf --max-time 5 --noproxy '*' -H 'Expect:' --data-binary "$w" "$u/warm" >/dev/null 2>&1 && break
+    sleep 1
+    relink
+  done
+fi
 {
+  [ -z "$w" ] || printf '%s\n' "$w"
   setsid bash "$dir/run.sh" &
   echo $! > "$jobpid"
   wait $!
@@ -628,6 +641,54 @@ struct Slot {
     /// Its origin fetches under way (mf-ggmp), the slot's alone: one that outlives the slot finds
     /// it gone and is stopped.
     origin_fetches: Arc<OriginFetches>,
+    /// What mf knows of its warm directories (mf-bjog): asked for, kept, and its bootstrap's probe.
+    warm: WarmState,
+}
+
+/// A job box's warm directories as mf records them (mf-bjog), never as its job's log says: the
+/// paths it asked for and those wicket kept (spawn's answer; a refused one is retried without),
+/// and the mount check its bootstrap posts once, before the job's own commands start.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct WarmState {
+    asked: Vec<String>,
+    kept: Vec<String>,
+    report: Option<String>,
+}
+
+/// The most of a warm report the feed keeps: a line per directory.
+const WARM_REPORT_MAX: u64 = 64 << 10;
+
+impl WarmState {
+    /// Each directory asked for, "hit" (a mounted base with files) or "cold" (refused, not mounted,
+    /// empty or absent); a kept one the report doesn't name is left out (unknown). Then the job's
+    /// reading: "hit" when all known are, "cold" when none is, else "partial"; None when nothing is
+    /// known (no warm directory, or no report came).
+    #[cfg(test)]
+    pub(crate) fn for_test(asked: &[&str], kept: &[&str], report: Option<&str>) -> WarmState {
+        WarmState { asked: asked.iter().map(|p| p.to_string()).collect(), kept: kept.iter().map(|p| p.to_string()).collect(), report: report.map(str::to_string) }
+    }
+
+    pub(crate) fn verdict(&self) -> (Option<&'static str>, Vec<(String, &'static str)>) {
+        let mut dirs = vec![];
+        for path in &self.asked {
+            if !self.kept.contains(path) {
+                dirs.push((path.clone(), "cold"));
+                continue;
+            }
+            let prefix = format!("microforge: warm: {path} at job start: ");
+            let Some(said) = self.report.as_deref().and_then(|r| r.lines().find_map(|l| l.strip_prefix(prefix.as_str()))) else { continue };
+            let files = said.split(", ").nth(1).and_then(|n| n.strip_suffix(" file(s)")).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+            dirs.push((path.clone(), if said.starts_with("mounted=yes") && files > 0 { "hit" } else { "cold" }));
+        }
+        let hits = dirs.iter().filter(|(_, d)| *d == "hit").count();
+        let whole = match (dirs.len(), hits) {
+            (0, _) => None,
+            (n, h) if h == n => Some("hit"),
+            (_, 0) => Some("cold"),
+            _ => Some("partial"),
+        };
+        (whole, dirs)
+    }
 }
 
 /// A job box's fetches from its checkout's origin under way (mf-ggmp).
@@ -824,6 +885,18 @@ impl Feed {
         self.slots.lock().unwrap().get(secret).and_then(|s| s.node.clone())
     }
 
+    /// The warm directories a job box's spawn asked for and those wicket kept (mf-bjog): every
+    /// spawn of it (a no-room retry included) starts them afresh, with no report yet.
+    fn set_warm(&self, secret: &str, asked: &[Warm], kept: &[Warm]) {
+        if let Some(s) = self.slots.lock().unwrap().get_mut(secret) {
+            s.warm = WarmState { asked: asked.iter().map(|w| w.path.clone()).collect(), kept: kept.iter().map(|w| w.path.clone()).collect(), report: None };
+        }
+    }
+
+    fn warm(&self, secret: &str) -> WarmState {
+        self.slots.lock().unwrap().get(secret).map(|s| s.warm.clone()).unwrap_or_default()
+    }
+
     /// Stops a box a restarted mf cannot adopt (mf-6ti): keeps its secret in the feed with `alive`
     /// answering 410, so the box's watchdog ends its job (mf-b5a). The slot stays until the box
     /// posts its exit or `survive_parent`'s hour passes, so a late poll still hears it.
@@ -851,6 +924,7 @@ impl Feed {
                 stop: Some(stop),
                 git: None,
                 origin_fetches: Default::default(),
+                warm: Default::default(),
             },
         );
         // A real box has survive_parent's hour. A test's is shorter, but long enough that a loaded
@@ -1276,6 +1350,26 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
                 Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
             });
         }
+        // Its bootstrap's warm probe (mf-bjog), posted before the job's own commands start and
+        // before any of its log: only the first is kept, and none once log bytes have come, so
+        // nothing the job sends changes it (409 then).
+        "warm" => {
+            let mut body = String::new();
+            if let Err(e) = std::io::Read::read_to_string(&mut std::io::Read::take(req.as_reader(), WARM_REPORT_MAX), &mut body) {
+                eprintln!("mf ci: reading a box's warm report: {e}");
+            }
+            let mut g = slots.lock().unwrap();
+            let key = g.keys().find(|k| same(k, &secret)).cloned();
+            let taken = match key.and_then(|k| g.get_mut(&k)) {
+                Some(s) if s.warm.report.is_none() && s.received.load(std::sync::atomic::Ordering::SeqCst) == 0 => {
+                    s.warm.report = Some(body);
+                    true
+                }
+                _ => false,
+            };
+            drop(g);
+            respond_best_effort(req, if taken { crate::http::Response::from_string("ok\n") } else { crate::http::Response::from_string("already reported\n").with_status_code(409) });
+        }
         "exit" => {
             let mut body = String::new();
             if let Err(e) = std::io::Read::read_to_string(req.as_reader(), &mut body) {
@@ -1592,38 +1686,41 @@ pub fn warm_report(asked: &[Warm], kept: &[Warm], said: &str) -> String {
     s
 }
 
-/// Shell lines for the top of a job box's run.sh (mf-9yp.2): at job start, whether each warm
-/// directory is a mount, and how many files and KiB it holds. An empty or absent one is a cold start.
+/// The job box's warm probe (mf-9yp.2), which its bootstrap runs and posts to mf before the job's
+/// own commands start (mf-bjog): at job start, whether each warm directory is a mount, and how many
+/// files and KiB it holds. An empty or absent one is a cold start. Each line names the directory as
+/// it was asked for, which is how mf matches the report to what it asked.
 ///
 /// A path in the job box's own directory (`/workspace/...`, where every warm directory is) is
 /// probed as `"$MF_BOX"/...`: the same place in a job box, whose `MF_BOX` is `/workspace`, and the
 /// box's own directory wherever else the bootstrap runs, as in mf's tests (mf-ern9), so what a
 /// probe reports never depends on the machine it runs on.
 pub fn warm_probe(paths: &[&str]) -> String {
-    if paths.is_empty() {
-        return String::new();
-    }
     let q = |p: &str| format!("'{}'", p.replace('\'', r"'\''"));
-    let list = paths
+    paths
         .iter()
-        .map(|p| match p.strip_prefix(BOX_DIR).and_then(|r| r.strip_prefix('/')) {
-            Some(rest) => format!("\"$MF_BOX\"/{}", q(rest)),
-            None => q(p),
+        .map(|p| {
+            let at = match p.strip_prefix(BOX_DIR).and_then(|r| r.strip_prefix('/')) {
+                Some(rest) => format!("\"$MF_BOX\"/{}", q(rest)),
+                None => q(p),
+            };
+            format!(
+                r#"d={at} p={name}
+if [ -d "$d" ]; then
+  m=no; grep -qs " $d " /proc/self/mountinfo && m=yes
+  echo "microforge: warm: $p at job start: mounted=$m, $(find "$d" -type f 2>/dev/null | wc -l) file(s), $(du -sk "$d" 2>/dev/null | cut -f1) KiB"
+else
+  echo "microforge: warm: $p at job start: absent"
+fi
+"#,
+                name = q(p)
+            )
         })
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        r#"for d in {list}; do
-  if [ -d "$d" ]; then
-    m=no; grep -qs " $d " /proc/self/mountinfo && m=yes
-    echo "microforge: warm: $d at job start: mounted=$m, $(find "$d" -type f 2>/dev/null | wc -l) file(s), $(du -sk "$d" 2>/dev/null | cut -f1) KiB"
-  else
-    echo "microforge: warm: $d at job start: absent"
-  fi
-done
-"#
-    )
+        .collect()
 }
+
+/// The file in a job box's directory that holds its warm probe, for its bootstrap (mf-bjog).
+pub const WARM_PROBE_FILE: &str = ".mf-warm-probe";
 
 /// Shell lines for a job box's run.sh when it has warm directories (mf-hkqy): every file of the
 /// checkout gets the job's start as its mtime. The checkout is made before the box waits for room,
@@ -1656,6 +1753,8 @@ fn child_limits(child: &Child, box_timeout: Duration) -> Value {
 pub struct BoxEnd {
     pub ended: Ended,
     pub node: Option<String>,
+    /// Its warm directories as mf recorded them (mf-bjog): `WarmState::verdict`.
+    pub warm: (Option<&'static str>, Vec<(String, &'static str)>),
 }
 
 /// How long past the job's timeout mf waits for its box to start, fetch and stop.
@@ -1727,7 +1826,7 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default() });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
     let record = job.map(|job| BoxRecord {
         job,
         job_box: child.job_box,
@@ -1745,10 +1844,10 @@ fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>) -> Result<BoxEnd> 
     if let Some(rec) = &a.record {
         rec.ended(&a.secret);
     }
-    let node = feed.node(&a.secret);
+    let (node, warm) = (feed.node(&a.secret), feed.warm(&a.secret).verdict());
     feed.slots.lock().unwrap().remove(&a.secret);
     remove_file_best_effort(&a.tarball);
-    ended.map(|ended| BoxEnd { ended, node })
+    ended.map(|ended| BoxEnd { ended, node, warm })
 }
 
 /// Packs a box directory as its box's payload: the checkout, the job's script and the prelude.
@@ -3240,6 +3339,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         }
     }
     if child.job_box {
+        feed.set_warm(secret, &asked, child.warm);
         let line = warm_report(&asked, child.warm, &said);
         eprintln!("mf ci: job box {}: {}", child.name, line.replace('\n', " | "));
         let mut f = log.lock().unwrap();
@@ -3364,6 +3464,8 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path) -> Result<Ar
         // repo as its checkout's origin (mf-ggmp), as it had before the restart.
         git: origin.map(|o| Arc::new(GitReads { repos_dir: Default::default(), allowed: vec![], origin: Some(o) })),
         origin_fetches: Default::default(),
+        // What it asked for wasn't recorded before the restart: its warm reading is unknown.
+        warm: Default::default(),
     });
     {
         let mut f = log.lock().unwrap();
@@ -3374,14 +3476,14 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path) -> Result<Ar
 
 /// An adopted box is over: its slot and record go, and its end is said with the node it ran on.
 fn forget_adopted(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, ended: Result<Ended>) -> Result<BoxEnd> {
-    let node = feed.node(&b.secret);
+    let (node, warm) = (feed.node(&b.secret), feed.warm(&b.secret).verdict());
     feed.slots.lock().unwrap().remove(&b.secret);
     if let Ok(c) = crate::store::open(root)
         && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret)
     {
         eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
     }
-    ended.map(|ended| BoxEnd { ended, node })
+    ended.map(|ended| BoxEnd { ended, node, warm })
 }
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).

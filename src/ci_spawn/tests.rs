@@ -758,6 +758,7 @@
             git: Some(Arc::new(GitReads { repos_dir: root.path().join("repos"), allowed: vec![], origin: Some(root.path().join("repos/r.git")) })),
             stop: None,
             origin_fetches: fetches.clone(),
+            warm: Default::default(),
         });
         let held: Vec<OriginFetch> = (0..ORIGIN_FETCHES_MAX).map(|_| OriginFetch::take(&fetches).unwrap()).collect();
         assert_eq!(origin_refs(&feed, "s3cret"), 503, "every place is taken");
@@ -831,6 +832,7 @@
             git: Some(Arc::new(GitReads { repos_dir: root.path().join("repos"), allowed: vec![], origin: Some(repo.clone()) })),
             stop: None,
             origin_fetches: Default::default(),
+            warm: Default::default(),
         });
         // A v0 stateless fetch of the head, with no filter: everything it reaches.
         let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
@@ -922,6 +924,7 @@
             git: Some(Arc::new(GitReads { repos_dir: repos.clone(), allowed: vec!["pen".into()], origin: None })),
             stop: None,
             origin_fetches: Default::default(),
+            warm: Default::default(),
         });
         // As a box's run.sh sets it up: the forge's own URL goes to the feed.
         let cfg = GitConfig { urls: vec!["https://home1.local:20000/git/".into()], reads: [("ma".to_string(), vec!["pen".to_string()])].into() };
@@ -993,6 +996,7 @@
             stop: None,
             git: None,
             origin_fetches: Default::default(),
+            warm: Default::default(),
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
         assert_eq!(get("/job/s3cret/payload").unwrap().into_string().unwrap(), "payload");
@@ -1023,6 +1027,7 @@
             stop: Some(Arc::clone(&stop)),
             git: None,
             origin_fetches: Default::default(),
+            warm: Default::default(),
         });
         let alive = || ureq::get(&format!("http://127.0.0.1:{}/job/s3cret/alive", feed.port)).call();
         assert_eq!(alive().unwrap().status(), 200, "a run that still wants its box");
@@ -1133,12 +1138,13 @@
         // A path with a quote stays one word.
         assert!(warm_probe(&["/a'b"]).contains(r"'/a'\''b'"));
         // mf-ern9: a path in the box's directory is probed in $MF_BOX, so it reads the box's own
-        // directory wherever the box runs, never the machine's /workspace.
+        // directory wherever the box runs, never the machine's /workspace; mf-bjog: its line names
+        // the directory as asked for, which is how mf matches the report.
         let boxed = warm_probe(&[WARM_TARGET]);
-        assert!(boxed.contains("for d in \"$MF_BOX\"/'target'; do"), "{boxed}");
+        assert!(boxed.contains("d=\"$MF_BOX\"/'target' p='/workspace/target'"), "{boxed}");
         let out = std::process::Command::new("bash").arg("-c").arg(&boxed).env("MF_BOX", d.path()).output().unwrap();
         let out = String::from_utf8_lossy(&out.stdout).to_string();
-        assert!(out.starts_with(&format!("microforge: warm: {}/target at job start: mounted=no, 2 file(s), ", d.path().display())), "{out}");
+        assert!(out.starts_with("microforge: warm: /workspace/target at job start: mounted=no, 2 file(s), "), "{out}");
     }
 
     #[test]
