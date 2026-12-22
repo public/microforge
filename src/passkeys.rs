@@ -112,9 +112,19 @@ fn principal_may(p: &Principal) -> Result<(), Error> {
     Ok(())
 }
 
+/// Enrolling or deleting a passkey is a person's own act: only their own owner token, never one
+/// naming an agent, and never a developer's, reader's or runner's.
+fn principal_is_person(p: &Principal) -> Result<(), Error> {
+    principal_may(p)?;
+    if p.role != crate::config::Role::Owner || p.agent.is_some() || p.no_merge {
+        return Err(Error::Forbidden("only a person's own owner token (not an agent's or a --no-merge one) can enrol or delete passkeys".into()));
+    }
+    Ok(())
+}
+
 /// `POST /api/passkeys/enrol`: a one-time code (10 minutes) for the token's person to enrol a passkey.
 pub fn enrol_code(root: &Root, p: &Principal) -> Result<Value, Error> {
-    principal_may(p)?;
+    principal_is_person(p)?;
     let w = web(root)?;
     let code = random_hex(24);
     let challenge: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
@@ -196,7 +206,7 @@ pub fn list(root: &Root, p: &Principal) -> Result<Value, Error> {
 
 /// `DELETE /api/passkeys/<id>`: one of the token's person's passkeys.
 pub fn revoke(root: &Root, p: &Principal, id: &str) -> Result<Value, Error> {
-    principal_may(p)?;
+    principal_is_person(p)?;
     let n = db(root)?.execute("DELETE FROM passkeys WHERE id = ?1 AND user = ?2", rusqlite::params![id, p.user]).map_err(|e| Error::Internal(e.into()))?;
     if n == 0 {
         return Err(Error::NotFound(format!("{} has no passkey {id}", p.user)));
@@ -613,4 +623,47 @@ document.getElementById('go').onclick = async () => {{ try {{
 }} catch (e) {{ say('Not signed in: ' + e.message); }} }};
 </script>"#
     )
+}
+
+#[cfg(test)]
+mod person_tests {
+    use super::*;
+    use crate::config::Role;
+
+    fn who(role: Role, agent: Option<&str>) -> Principal {
+        Principal { user: "alex".into(), role, agent: agent.map(String::from), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    }
+
+    #[test]
+    fn only_a_persons_own_owner_token_manages_passkeys() {
+        assert!(principal_is_person(&who(Role::Owner, None)).is_ok());
+        let mut bad = vec![who(Role::Owner, Some("claude")), who(Role::Agent, None), who(Role::Agent, Some("dev1")), who(Role::Reader, None), who(Role::Owner, Some("runner.ci"))];
+        let mut nm = who(Role::Owner, None);
+        nm.no_merge = true;
+        bad.push(nm);
+        let mut ro = who(Role::Owner, None);
+        ro.read_only = true;
+        bad.push(ro);
+        for p in bad {
+            assert!(matches!(principal_is_person(&p), Err(Error::Forbidden(_))), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn the_enrol_and_revoke_endpoints_refuse_all_but_a_persons_own_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::new(tmp.path());
+        let mut nm = who(Role::Owner, None);
+        nm.no_merge = true;
+        let mut ro = who(Role::Owner, None);
+        ro.read_only = true;
+        for p in [who(Role::Owner, Some("claude")), who(Role::Agent, None), nm, ro, who(Role::Owner, Some("runner.ci"))] {
+            assert!(matches!(enrol_code(&root, &p), Err(Error::Forbidden(_))), "enrol {p:?}");
+            assert!(matches!(revoke(&root, &p, "any"), Err(Error::Forbidden(_))), "revoke {p:?}");
+        }
+        // A person's own owner token passes the guard (here it stops later: no [web], no such passkey).
+        let me = who(Role::Owner, None);
+        assert!(!matches!(enrol_code(&root, &me), Err(Error::Forbidden(_))));
+        assert!(!matches!(revoke(&root, &me, "any"), Err(Error::Forbidden(_))));
+    }
 }
