@@ -60,7 +60,7 @@ overlays = [
 
 # What each job box reserves of its node's vCPUs (mf-v3lw, Alex 2026-12-22), beside its `cpus` limit:
 # fixed numbers per repo and job id (workflow stem/job); a job not listed reserves its whole limit.
-# `cpu_reserve = false` would put every box back at the zone's floor.
+# `cpu_reserve = false` would send none: wicket then reserves each box's whole limit.
 [ci.cpus_reserve.microforge]
 "ci/test" = 3
 "build/build" = 2.5

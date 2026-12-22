@@ -39,7 +39,7 @@ struct CiConfig {
     image: Option<String>,
     memory: Option<String>,
     cpus: Option<u32>,
-    /// `false`: every job box reserves only its zone's floor (mf-v3lw). Default on.
+    /// `false`: no reserve is sent, so wicket reserves each job box's whole `cpus` limit (mf-v3lw). Default on.
     cpu_reserve: Option<bool>,
     /// `[ci.cpus_reserve.<repo>]`: job id = the vCPUs its box reserves (mf-v3lw).
     #[serde(default)]
@@ -170,7 +170,7 @@ pub const CPU_RESERVE_FLOOR: f64 = 0.25;
 /// What each job box reserves of its node's vCPUs (mf-v3lw), beside its `cpus` limit.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CpuReserve {
-    /// `[ci] cpu_reserve = false`: no reserve is asked for, so a box reserves the zone's floor.
+    /// `[ci] cpu_reserve = false`: no reserve is sent, so wicket reserves the box's whole `cpus` limit.
     pub off: bool,
     /// repo -> job id -> vCPUs, fixed numbers from `[ci.cpus_reserve.<repo>]`.
     pub values: BTreeMap<String, BTreeMap<String, f64>>,
@@ -688,7 +688,7 @@ mod tests {
 
     #[test]
     fn cpu_reserve_settings() {
-        // mf-v3lw: a configured value, the full limit for a job with none, the zone's floor, the off switch.
+        // mf-v3lw: a configured value, the full limit for a job with none, the zone's floor, the off switch (none sent).
         let s = parse("sandbox = \"spawn\"\ncpus = 4\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 1\nstart_timeout_s = 60\n[cpus_reserve.wicket]\n\"tests/tests\" = 3.5\n\"ci/checks\" = 0.1\n[cpus_reserve.microforge]\ntest = 3\n").unwrap();
         let cr = &s.profiles["default"].cpu_reserve;
         assert_eq!(cr.for_job("wicket", "tests/tests", 4), Some(3.5));
@@ -697,7 +697,7 @@ mod tests {
         assert_eq!(cr.for_job("wicket", "ci/checks", 4), Some(0.25), "never below the zone's floor");
         assert_eq!(cr.for_job("microforge", "test", 2), Some(2.0), "never above its limit");
         let off = parse("sandbox = \"spawn\"\ncpu_reserve = false\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 1\nstart_timeout_s = 60\n[cpus_reserve.microforge]\ntest = 3\n").unwrap();
-        assert_eq!(off.profiles["default"].cpu_reserve.for_job("microforge", "test", 4), None, "off: the zone's floor");
+        assert_eq!(off.profiles["default"].cpu_reserve.for_job("microforge", "test", 4), None, "off: none sent (wicket reserves the whole limit)");
         assert!(parse("[cpus_reserve.microforge]\ntest = 0\n").is_err());
     }
 

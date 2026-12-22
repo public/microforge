@@ -99,7 +99,7 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # What each job box reserves of its node's vCPUs (mf-v3lw), beside its `cpus` limit: fixed numbers
 # per repo and job id. A job with none reserves its whole `cpus` limit; a value is held to 0.25 (the
 # zone's floor) at least and its limit at most. `cpu_reserve = false` (under [ci]) asks for none:
-# every box then reserves the zone's floor.
+# wicket then reserves each box's whole `cpus` limit, as before.
 # cpu_reserve = true
 # [ci.cpus_reserve.microforge]
 # "ci/test" = 3                # job ids are workflow stem/job

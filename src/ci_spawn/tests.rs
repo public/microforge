@@ -1859,7 +1859,7 @@
         let c = Child { name: "j", image: None, memory: "7g", cpus: 4, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: Some(3.5), warm: &[] };
         assert_eq!(child_limits(&c, Duration::from_secs(60)), json!({ "memory": "7g", "cpus": 4, "timeout": "60s", "cpus_reserve": 3.5 }));
         let off = Child { cpus_reserve: None, ..c };
-        assert!(child_limits(&off, Duration::from_secs(60)).get("cpus_reserve").is_none(), "off: the zone's floor");
+        assert!(child_limits(&off, Duration::from_secs(60)).get("cpus_reserve").is_none(), "off: none sent (wicket reserves the whole limit)");
     }
 
     #[test]

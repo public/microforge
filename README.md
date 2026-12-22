@@ -640,8 +640,8 @@ git config --global credential.https://home1.local:20000.helper \
   and wall-clock tests don't flake. The numbers are fixed, per repo and job id, in the server's
   mf.toml (`[ci.cpus_reserve.<repo>]`, see deploy/mf.toml.example). A job with no number reserves
   its whole `cpus` limit; a number is held between 0.25 (the zone's floor, below which wicket
-  refuses a child) and the limit. `cpu_reserve = false` under `[ci]` asks for none: every box
-  reserves the zone's floor. A spawn wicket refuses for its `cpus_reserve` is asked again once
+  refuses a child) and the limit. `cpu_reserve = false` under `[ci]` asks for none: wicket then
+  reserves each box's whole `cpus` limit, as before. A spawn wicket refuses for its `cpus_reserve` is asked again once
   without it (one line in the job log), as for the memory reserve: a wrong number never fails CI.
 - **A warm cargo target directory (sandbox = "spawn", mf-9yp):** `warm_target = true` on a profile
   asks wicket's warm directories (wk-mb5un) for `/workspace/target` in each of its job boxes and

@@ -1585,7 +1585,7 @@ pub struct Child<'a> {
     /// hard limit. None: it reserves its limit.
     pub memory_reserve: Option<u64>,
     /// The vCPUs its node reserves for it (mf-v3lw): `CpuReserve::for_job`; `cpus` stays its hard
-    /// limit. None: the zone's floor.
+    /// limit. None: none is sent, and wicket reserves the whole limit.
     pub cpus_reserve: Option<f64>,
     /// The directories its node keeps warm for it (mf-9yp, wicket's `zone.warm`); none: it builds cold.
     pub warm: &'a [Warm],
@@ -3329,7 +3329,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
                 child.memory_reserve = None;
                 args["zone"]["limits"] = child_limits(child, box_timeout);
             }
-            // Likewise a refused cpus_reserve (mf-v3lw): it falls back to the zone's floor.
+            // Likewise a refused cpus_reserve (mf-v3lw): it falls back to none, so wicket reserves the whole limit.
             Err(e) if child.job_box && child.cpus_reserve.is_some() && cpus_reserve_refused(&format!("{e:#}")) => {
                 let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
                 let mut f = log.lock().unwrap();

@@ -177,7 +177,7 @@ as `memory_reserve` does for memory (mf-a0a), so a node packs only what it can r
 fixed numbers per (repo, job id) in the server's mf.toml (`CpuReserve::for_job`), never derived from
 history (if ever, they start at these and never go lower without Alex). A job with no number reserves
 its whole `cpus` limit; every value is held within [0.25, limit] (0.25 is the zone's floor, below
-which wicket's subset rule refuses a child). `[ci] cpu_reserve = false` asks for none. A spawn refused
+which wicket's subset rule refuses a child). `[ci] cpu_reserve = false` asks for none, and wicket then reserves the box's whole `cpus` limit, as before. A spawn refused
 for its `cpus_reserve` is asked again once without it and the job log says so: a wrong reserve never
 fails CI.
 
