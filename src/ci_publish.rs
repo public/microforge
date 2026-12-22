@@ -200,12 +200,15 @@ pub(crate) fn held_dir(forge: &Forge, repo_name: &str, sha: &str) -> PathBuf {
 }
 
 /// A run's verdict is final (mf-3mx): passed, its held files are signed and published; anything
-/// else, they are dropped. Also called mid-run once all the gating jobs have passed (mf-1l4).
+/// else, they are dropped. Also called mid-run once all the gating jobs have passed (mf-1l4). A run
+/// whose gating jobs were stopped because main's head runs them (mf-myo.4) may pass on the jobs
+/// left, but those stopped never passed here: its held files are dropped too.
 pub(crate) fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
     let dir = held_dir(forge, repo_name, &note.sha);
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
     let worker = crate::forge::InProcess::new(forge);
-    if note.status == "pass" {
+    let handed: Vec<&str> = note.jobs.iter().filter(|j| crate::ci::handed_to_head(j)).map(|j| j.job.as_str()).collect();
+    if note.status == "pass" && handed.is_empty() {
         for e in entries.flatten() {
             let held = e.path();
             let meta: serde_json::Value = match std::fs::read(held.join("publish.json")).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
@@ -261,8 +264,12 @@ pub(crate) fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &C
                     None
                 }
             };
+            let why = match handed.is_empty() {
+                true => format!("run {} ended {}", note.run, note.status),
+                false => format!("run {}'s {} never passed here (main's head runs them)", note.run, handed.join(", ")),
+            };
             if let Some(l) = log
-                && let Err(e) = worker.append_log(Path::new(&l), format!("microforge: publish: run {} ended {}: nothing signed or published\n", note.run, note.status).as_bytes())
+                && let Err(e) = worker.append_log(Path::new(&l), format!("microforge: publish: {why}: nothing signed or published\n").as_bytes())
             {
                 eprintln!("mf ci: {repo_name}@{}: logging dropped publish: {e:#}", &note.sha[..12]);
             }

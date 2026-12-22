@@ -939,7 +939,7 @@
         type Live = (crate::ci_drain::LiveGuard, std::sync::Arc<std::sync::atomic::AtomicBool>);
         let live = |sha: &str, name: &str| -> Live {
             let (stop, why) = (std::sync::Arc::default(), std::sync::Arc::default());
-            (crate::ci_drain::LiveRun::add("r", sha, &format!("refs/heads/{name}"), true, &stop, &why, std::sync::Arc::new(|| {})), stop)
+            (crate::ci_drain::LiveRun::add(&f.forge.root.dir, "r", sha, &format!("refs/heads/{name}"), true, &stop, &why, std::sync::Arc::new(|| {})), stop)
         };
         let stopped = |l: &Live| l.1.load(std::sync::atomic::Ordering::SeqCst);
         // A batch of 4: the top's run goes; the three below hold their candidates too.
@@ -971,7 +971,7 @@
         let cand = f.entry("agent/a").sha.unwrap();
         let live = |sha: &str, git_ref: &str| {
             let (stop, why) = (std::sync::Arc::default(), std::sync::Arc::default());
-            let guard = crate::ci_drain::LiveRun::add("r", sha, git_ref, git_ref != "refs/heads/main", &stop, &why, std::sync::Arc::new(|| {}));
+            let guard = crate::ci_drain::LiveRun::add(&f.forge.root.dir, "r", sha, git_ref, git_ref != "refs/heads/main", &stop, &why, std::sync::Arc::new(|| {}));
             (guard, stop, why)
         };
         let current = live(&cand, "refs/heads/agent/a");

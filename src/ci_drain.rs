@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 
 /// A run in progress that the sweep may cancel (mf-b5a).
 pub(crate) struct LiveRun {
+    /// Its forge's data root: a sweep stops only its own forge's runs (tests run many forges in
+    /// one process, each with a repo `r`).
+    pub(crate) root: std::path::PathBuf,
     pub(crate) repo: String,
     pub(crate) sha: String,
     pub(crate) git_ref: String,
@@ -20,6 +23,19 @@ pub(crate) struct LiveRun {
     pub(crate) queue: bool,
     pub(crate) since: Instant,
     pub(crate) stop: Arc<std::sync::atomic::AtomicBool>,
+    /// What a job that publishes or deploys watches once it runs (mf-myo.4): set with `stop`, except
+    /// when a newer main head takes the run over, which lets such a job already running finish.
+    pub(crate) hard_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// A push's (not a scheduled) run on main: the jobs it runs, its kept passes left out, for
+    /// whether main's head covers them (mf-myo.4). None for any other run.
+    pub(crate) main_jobs: Option<Vec<String>>,
+    /// Its jobs a stop doesn't end once they run: runner jobs (a newer main run takes theirs over
+    /// and this run takes its outcome, mf-3mx) and those watching `hard_stop`.
+    pub(crate) lets_finish: Vec<String>,
+    /// Set with `stop` when main's head takes over only the jobs a stop saves, while a job it lets
+    /// finish still runs (mf-myo.4): the run's verdict is then that job's (a runner job's being the
+    /// head's run's, mf-3mx), not `superseded`.
+    pub(crate) handover: Arc<std::sync::atomic::AtomicBool>,
     /// Why it was cancelled, once it has been.
     pub(crate) cancelled: Arc<Mutex<Option<String>>>,
     /// Moves the run on once it is stopped: its waiting jobs are skipped by the next step.
@@ -38,8 +54,17 @@ impl Drop for LiveGuard {
 }
 
 impl LiveRun {
-    pub(crate) fn add(repo: &str, sha: &str, git_ref: &str, queue: bool, stop: &Arc<std::sync::atomic::AtomicBool>, cancelled: &Arc<Mutex<Option<String>>>, wake: Arc<dyn Fn() + Send + Sync>) -> LiveGuard {
-        LIVE.lock().unwrap().push(LiveRun { repo: repo.into(), sha: sha.into(), git_ref: git_ref.into(), queue, since: Instant::now(), stop: Arc::clone(stop), cancelled: Arc::clone(cancelled), wake });
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add(root: &std::path::Path, repo: &str, sha: &str, git_ref: &str, queue: bool, stop: &Arc<std::sync::atomic::AtomicBool>, cancelled: &Arc<Mutex<Option<String>>>, wake: Arc<dyn Fn() + Send + Sync>) -> LiveGuard {
+        Self::add_main(root, repo, sha, git_ref, queue, stop, stop, None, vec![], &Arc::default(), cancelled, wake)
+    }
+
+    /// As `add`, with the stop that publishing and deploying jobs watch and, for a push's run on
+    /// main, the jobs it runs (mf-myo.4).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_main(root: &std::path::Path, repo: &str, sha: &str, git_ref: &str, queue: bool, stop: &Arc<std::sync::atomic::AtomicBool>, hard_stop: &Arc<std::sync::atomic::AtomicBool>, main_jobs: Option<Vec<String>>, lets_finish: Vec<String>, handover: &Arc<std::sync::atomic::AtomicBool>, cancelled: &Arc<Mutex<Option<String>>>, wake: Arc<dyn Fn() + Send + Sync>) -> LiveGuard {
+        LIVE.lock().unwrap().push(LiveRun { root: root.into(), repo: repo.into(), sha: sha.into(), git_ref: git_ref.into(), queue, since: Instant::now(), stop: Arc::clone(stop), hard_stop: Arc::clone(hard_stop), main_jobs, lets_finish, handover: Arc::clone(handover), cancelled: Arc::clone(cancelled), wake });
         LiveGuard(Arc::clone(stop))
     }
 }
@@ -50,9 +75,10 @@ const CANDIDATE_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else {
 
 /// Stops the runs nobody needs (mf-b5a): a branch's run of a commit its branch no longer points at
 /// (pushed again, or deleted), and a merge queue run of a commit that is no open entry's current
-/// candidate (replaced, or dropped). Never main's, and never a queue's current candidate. A
-/// stopped run's boxes end, its unstarted jobs ask for none, and it ends `superseded`. How many
-/// it stopped.
+/// candidate (replaced, or dropped). Never a queue's current candidate. A stopped run's boxes
+/// end, its unstarted jobs ask for none, and it ends `superseded`. A push's run on main is stopped
+/// only when main has moved past its commit to a head whose run covers every job it runs
+/// (mf-myo.4); then a publishing or deploying job already running finishes. How many it stopped.
 pub fn cancel_unneeded(forge: &Forge) -> usize {
     let mut n = 0;
     let candidates: Vec<(String, String)> = match crate::merge_queue::load(forge) {
@@ -63,9 +89,39 @@ pub fn cancel_unneeded(forge: &Forge) -> usize {
         }
     };
     // Read before the lock: a repo read under it would hold up every run starting or ending.
-    let live: Vec<(String, String, String, bool, Instant)> = LIVE.lock().unwrap().iter().filter(|l| l.git_ref != MAIN && !l.stop.load(std::sync::atomic::Ordering::SeqCst)).map(|l| (l.repo.clone(), l.sha.clone(), l.git_ref.clone(), l.queue, l.since)).collect();
-    for (repo_name, sha, git_ref, queue, since) in live {
-        let why = if queue {
+    // repo, sha, ref, a queue run's, since, a main run's jobs, and those a stop lets finish
+    type Seen = (String, String, String, bool, Instant, Option<Vec<String>>, Vec<String>);
+    let live: Vec<Seen> = LIVE
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.root == forge.root.dir && (l.git_ref != MAIN || l.main_jobs.is_some()) && !l.stop.load(std::sync::atomic::Ordering::SeqCst))
+        .map(|l| (l.repo.clone(), l.sha.clone(), l.git_ref.clone(), l.queue, l.since, l.main_jobs.clone(), l.lets_finish.clone()))
+        .collect();
+    for (repo_name, sha, git_ref, queue, since, main_jobs, lets_finish) in live {
+        // A run on main moved past (mf-myo.4): its publishing or deploying job already running
+        // finishes, so only `stop` is set, not `hard_stop`.
+        let soft = git_ref == MAIN;
+        let mut hand_over = false;
+        let why = if let Some(jobs) = main_jobs.filter(|_| git_ref == MAIN) {
+            let Ok(repo) = forge.repo(&repo_name) else { continue };
+            let Some(head) = crate::ci::covering_head(&repo, &sha, &jobs) else { continue };
+            // Stopped only where that saves work: a job not yet started, or one running that a stop
+            // ends. A run left only with jobs that finish anyway keeps its verdict to come: its
+            // runner jobs take the head's run's outcome (mf-3mx), and with it its held publish.
+            // With one of those still running, only the jobs a stop saves are stopped (they decide
+            // nothing), and the run's verdict is the running one's.
+            let Ok(Some(n)) = forge.ci_note(&repo, &sha) else { continue };
+            let unfinished: Vec<_> = n.jobs.iter().filter(|j| j.run.is_none() && matches!(j.status.as_str(), "queued" | "running")).collect();
+            let finishes = |j: &&crate::base::JobResult| j.started.is_some() && lets_finish.contains(&j.job);
+            if unfinished.iter().all(finishes) {
+                continue;
+            }
+            hand_over = unfinished.iter().any(finishes);
+            crate::ci::superseded_by_head(&head)
+        } else if git_ref == MAIN {
+            continue;
+        } else if queue {
             if since.elapsed() < CANDIDATE_GRACE || candidates.iter().any(|(r, s)| *r == repo_name && *s == sha) {
                 continue;
             }
@@ -83,6 +139,12 @@ pub fn cancel_unneeded(forge: &Forge) -> usize {
         let mut wakes = vec![];
         for l in LIVE.lock().unwrap().iter().filter(|l| l.repo == repo_name && l.sha == sha && l.git_ref == git_ref && l.queue == queue) {
             *l.cancelled.lock().unwrap() = Some(why.clone());
+            if !soft {
+                l.hard_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if hand_over {
+                l.handover.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             l.stop.store(true, std::sync::atomic::Ordering::SeqCst);
             wakes.push(Arc::clone(&l.wake));
             eprintln!("mf ci: {repo_name}@{}: {why}: its run is stopped", &sha[..12.min(sha.len())]);

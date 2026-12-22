@@ -203,6 +203,59 @@ pub fn would_run(forge: &Forge, job: &Job) -> bool {
     runs_anything(&repo, job, prior.as_ref(), &kept)
 }
 
+/// The ids of the jobs a push to main of `sha` plans (its workflows as a push to main reads them).
+fn main_plan_ids(repo: &Path, sha: &str) -> Result<Vec<String>> {
+    let files = workflow_files(repo, sha)?;
+    Ok(workflow::plan_for(&files, MAIN.trim_start_matches("refs/heads/"), workflow::Trigger::Push)?.into_iter().map(|j| j.id).collect())
+}
+
+/// Main's head, when it has moved on past `sha` and its own main run covers every one of `jobs`
+/// (the jobs a main run of `sha` would run, its kept passes left out) (mf-myo.4): a queue batch
+/// fast-forwards main through several commits, and only the newest need run main's workflows.
+/// None when main is at `sha`, `sha` isn't on main, or the head's workflows lack one of the jobs
+/// (then the older commit runs it, as before); a read that fails is None too.
+pub(crate) fn covering_head(repo: &Path, sha: &str, jobs: &[String]) -> Option<String> {
+    let say = |what: &str, e: &anyhow::Error| eprintln!("mf ci: {}@{}: {what}: {e:#}", repo.display(), &sha[..12.min(sha.len())]);
+    let head = match git::resolve(repo, MAIN) {
+        Ok(Some(h)) if h != sha => h,
+        Ok(_) => return None,
+        Err(e) => {
+            say("reading main", &e);
+            return None;
+        }
+    };
+    match git::is_ancestor(repo, sha, &head) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            say(&format!("checking whether it is behind main's head {}", &head[..12]), &e);
+            return None;
+        }
+    }
+    let head_jobs = match main_plan_ids(repo, &head) {
+        Ok(p) => p,
+        Err(e) => {
+            say(&format!("reading main's head {} workflows", &head[..12]), &e);
+            return None;
+        }
+    };
+    jobs.iter().all(|j| head_jobs.contains(j)).then_some(head)
+}
+
+/// How a main run's job that main's head took over begins its summary (mf-myo.4).
+pub(crate) const MAIN_MOVED_ON: &str = "superseded: main moved on to";
+
+/// Why a main run of an older commit ran nothing, or was stopped: main's head runs it (mf-myo.4).
+pub(crate) fn superseded_by_head(head: &str) -> String {
+    format!("{MAIN_MOVED_ON} {}, whose run covers it", &head[..12.min(head.len())])
+}
+
+/// A job of a main run skipped because main's head runs it (mf-myo.4): no verdict on the commit,
+/// and nothing it gated is released (release_held).
+pub(crate) fn handed_to_head(j: &JobResult) -> bool {
+    j.status == "skipped" && j.summary.as_deref().is_some_and(|s| s.starts_with(MAIN_MOVED_ON))
+}
+
 /// What wicket said of a box that ended without posting a status, with mf's own reading added
 /// where it knows better (mf-lac): exit 97 is the child's bootstrap, which never reached mf's job
 /// feed or got its job, so nothing of the job ran.
@@ -281,6 +334,68 @@ fn run_commit_after_verdict(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, r
     }
 }
 
+/// Writes a main run of `job` that runs nothing when main has moved past its commit to a head
+/// whose run covers every job it would run (mf-myo.4): its kept passes stay, the rest are skipped,
+/// and the run ends `superseded`. True when it did.
+fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo: &Path, logs: &Path, kept: &[JobResult]) -> Result<bool> {
+    let to_run: Vec<String> = match (job.git_ref == MAIN && job.scheduled.is_empty()).then(|| main_plan_ids(repo, &job.sha)) {
+        Some(Ok(p)) => p.into_iter().filter(|j| !kept.iter().any(|k| &k.job == j)).collect(),
+        // A plan that can't be read is the run's own error, which plan_run says.
+        _ => vec![],
+    };
+    let Some(head) = (!to_run.is_empty()).then(|| covering_head(repo, &job.sha, &to_run)).flatten() else { return Ok(false) };
+    let run = next_run(forge)?;
+    in_flight_stage(&job.repo, &job.sha, Stage::Run(run));
+    let why = superseded_by_head(&head);
+    let skipped = |id: &String| JobResult {
+        job: id.clone(),
+        runs_on: String::new(),
+        status: "skipped".into(),
+        started: None,
+        duration_s: None,
+        waited_s: None,
+        ran_s: None,
+        summary: Some(why.clone()),
+        run: None,
+        attempt: None,
+        steps: vec![],
+        box_started: None,
+        mf_setup: None,
+        warnings: vec![],
+        live: None,
+        node: None,
+        warm: None,
+        compile_s: None,
+        test_s: None,
+    };
+    let mut note = CiNote {
+        status: "superseded".into(),
+        run,
+        sha: job.sha.clone(),
+        git_ref: job.git_ref.clone(),
+        started: now(),
+        duration_s: None,
+        waited_s: None,
+        ran_s: None,
+        summary: None,
+        log: format!("mf ci log {run}"),
+        pushed_by: Some(job.pushed_by.clone()).filter(|s| !s.is_empty()),
+        on_behalf_of: job.on_behalf_of.clone(),
+        jobs: kept.iter().cloned().chain(to_run.iter().map(skipped)).collect(),
+        worker: Some(me().to_string()),
+    };
+    run::finish_note(&mut note, Instant::now(), "superseded", why.clone());
+    crate::forge::InProcess::new(forge).post_result(&job.repo, &note)?;
+    if let Err(e) = crate::ci_worker::write_log(&log_file(logs, run, None), &format!("microforge: {why}\n")) {
+        eprintln!("mf ci: {}@{}: writing the run's log: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
+    }
+    eprintln!("mf ci: {}@{}: run {run}: {why}", job.repo, &job.sha[..12.min(job.sha.len())]);
+    if let Some(id) = spool {
+        spool_finished(forge, id);
+    }
+    Ok(true)
+}
+
 /// Plans a run of the commit: its note written (queued), its workflows read, which jobs and their
 /// needs. None when it runs nothing (its verdict, if any, is already written). The run is not
 /// started.
@@ -324,6 +439,11 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
             if !runs_anything(&repo, job, prior.as_ref(), &kept) {
                 // It writes no note, so its flight ends here: a status read isn't a run waiting for it.
                 in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
+                return Ok(None);
+            }
+            // A main run of a commit main has already moved past, whose head's run covers every job
+            // this one would run, runs nothing (mf-myo.4).
+            if covered_by_main_head(forge, job, spool, &repo, &logs, &kept)? {
                 return Ok(None);
             }
             let run = next_run(forge)?;
@@ -1043,10 +1163,11 @@ fn warning_text(flaky: usize, quarantined: usize) -> String {
 
 /// A run's verdict from its jobs (mf-3mx). A continue-on-error job (mf-pvx.9) keeps its own result
 /// but decides nothing; a job pending on the newer main run that took it over keeps the run
-/// pending, unless another job failed or errored.
+/// pending, unless another job failed or errored. A job skipped because main's head runs it
+/// (mf-myo.4) decides nothing either.
 pub(crate) fn verdict(note: &CiNote, allowed: &[String]) -> (&'static str, String) {
-    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !allowed.contains(&j.job)).collect();
-    let let_through: Vec<&str> = note.jobs.iter().filter(|j| allowed.contains(&j.job) && j.status != "pass").map(|j| j.job.as_str()).collect();
+    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !allowed.contains(&j.job) && !handed_to_head(j)).collect();
+    let let_through: Vec<&str> = note.jobs.iter().filter(|j| allowed.contains(&j.job) && j.status != "pass" && !handed_to_head(j)).map(|j| j.job.as_str()).collect();
     let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
     let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass" && j.status != "pending").map(|j| j.job.as_str()).collect();
     let pending: Vec<&str> = counted.iter().filter(|j| j.status == "pending").map(|j| j.job.as_str()).collect();
@@ -6935,4 +7056,203 @@ test -z "$(git ls-remote origin)"
         assert_ne!(f.forge.review_show("r", draft).unwrap()["requested"], true);
     }
 
+    /// A push's run of `sha` on `git_ref`, as a merge or a push spools it.
+    fn push_job(git_ref: &str, sha: &str) -> crate::hooks::Job {
+        crate::hooks::Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None }
+    }
+
+    /// A main-only workflow `stem` with one job `name`, which appends the commit it ran on to `ran`.
+    fn main_only(stem: &str, name: &str, ran: &Path) -> String {
+        format!("on:\n  push:\n    branches: [main]\njobs:\n  {name}:\n    runs-on: default\n    steps:\n      - run: echo \"$MF_SHA {stem}/{name}\" >> '{}'\n", ran.display())
+    }
+
+    /// Three branches, each green on its own, that one queue batch fast-forwards main through: their
+    /// shas, oldest first, main at the last. `head_build` is the newest commit's build.yml.
+    fn batch_of_three(f: &crate::testfx::Fx, build: &str, head_build: &str) -> Vec<String> {
+        ci_config(f, None);
+        f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        f.commit_file("main", None, ".mf/workflows/build.yml", build);
+        let mut shas: Vec<String> = vec![];
+        for i in 0..3 {
+            let branch = format!("agent/mf-myo-{i}");
+            let from = if i == 0 { "main".to_string() } else { format!("agent/mf-myo-{}", i - 1) };
+            let sha = if i == 2 { f.commit_file(&branch, Some(&from), ".mf/workflows/build.yml", head_build) } else { f.commit_file(&branch, Some(&from), &format!("f{i}"), "x") };
+            run_commit(&f.forge, &push_job(&format!("refs/heads/{branch}"), &sha), None).unwrap();
+            assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "pass");
+            shas.push(sha);
+        }
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--ff-only", "agent/mf-myo-2"]);
+        assert_eq!(f.publish("main"), shas[2]);
+        shas
+    }
+
+    #[test]
+    fn a_batch_moving_main_three_commits_runs_mains_jobs_on_the_newest_only() {
+        // mf-myo.4: a queue batch fast-forwards main through three commits, and each merge spools
+        // main's run of its commit. Only the newest runs main's jobs; the two older ones run
+        // nothing, keep their ci/test pass, and end superseded naming the head.
+        let f = crate::testfx::fx();
+        let ran = f.d.path().join("ran");
+        let build = main_only("build", "build", &ran);
+        let shas = batch_of_three(&f, &build, &format!("{build}# head\n"));
+        for sha in &shas {
+            run_commit(&f.forge, &push_job(MAIN, sha), None).unwrap();
+        }
+        let head12 = &shas[2][..12];
+        for sha in &shas[..2] {
+            let n = f.forge.ci_note(&f.bare, sha).unwrap().unwrap();
+            assert_eq!((n.status.as_str(), n.git_ref.as_str()), ("superseded", MAIN), "{n:?}");
+            assert_eq!(n.summary.as_deref(), Some(superseded_by_head(&shas[2]).as_str()), "{n:?}");
+            let job = |id: &str| n.jobs.iter().find(|j| j.job == id).unwrap_or_else(|| panic!("no {id}: {n:?}"));
+            assert!(job("ci/test").status == "pass" && job("ci/test").run.is_some(), "its branch's pass is kept: {n:?}");
+            assert_eq!(job("build/build").status, "skipped");
+            assert!(job("build/build").summary.as_deref().unwrap().contains(head12), "{n:?}");
+        }
+        let n = f.forge.ci_note(&f.bare, &shas[2]).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), format!("{} build/build\n", shas[2]), "main's job ran once, on the head");
+    }
+
+    #[test]
+    fn an_older_main_commit_runs_a_job_the_heads_workflows_dropped() {
+        // mf-myo.4: the head doesn't cover a job it no longer has, so the older commit runs it.
+        let f = crate::testfx::fx();
+        let ran = f.d.path().join("ran");
+        let shas = batch_of_three(&f, &main_only("build", "build", &ran), &main_only("build", "package", &ran));
+        run_commit(&f.forge, &push_job(MAIN, &shas[1]), None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &shas[1]).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), format!("{} build/build\n", shas[1]));
+    }
+
+    /// mf.toml for the main-moved-on tests: no sandbox, four jobs at once, and a runner profile
+    /// `host` serving workflow e2e on main.
+    fn moved_on_config(f: &crate::testfx::Fx) {
+        std::fs::write(
+            &f.forge.root.config,
+            "[ci]\nsandbox = \"none\"\njobs = 4\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.profile.host]\nrunner = true\nrepos = [\"r\"]\nworkflows = [\"e2e\"]\nrefs = [\"refs/heads/main\"]\ntimeout_s = 300\n[ci.profile.host.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n",
+        )
+        .unwrap();
+    }
+
+    /// A main-only job `name` that runs until `gate` exists.
+    fn gated_job(name: &str, gate: &Path) -> String {
+        format!("  {name}:\n    runs-on: default\n    steps:\n      - run: while [ ! -e '{}' ]; do sleep 0.05; done; echo hi > out\n", gate.display())
+    }
+
+    /// Starts main's run of `sha` on a thread, and waits until each of `jobs` runs.
+    fn main_run_running(f: &crate::testfx::Fx, sha: &str, jobs: &[&str]) -> std::thread::JoinHandle<Result<()>> {
+        let t = {
+            let (forge, job) = (f.forge.clone(), push_job(MAIN, sha));
+            std::thread::spawn(move || run_commit(&forge, &job, None))
+        };
+        let t0 = Instant::now();
+        while !f.forge.ci_note(&f.bare, sha).ok().flatten().is_some_and(|n| n.git_ref == MAIN && jobs.iter().all(|id| n.jobs.iter().any(|j| j.job == *id && j.status == "running"))) {
+            assert!(t0.elapsed() < Duration::from_secs(60) && !t.is_finished(), "main's jobs {jobs:?} never ran: {:?}", f.forge.ci_note(&f.bare, sha));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        t
+    }
+
+    fn main_job(f: &crate::testfx::Fx, sha: &str, id: &str) -> JobResult {
+        let n = f.forge.ci_note(&f.bare, sha).unwrap().unwrap();
+        n.jobs.iter().find(|j| j.job == id).cloned().unwrap_or_else(|| panic!("no {id}: {n:?}"))
+    }
+
+    #[test]
+    fn a_running_main_run_main_moved_past_is_stopped_and_ends_superseded() {
+        // mf-myo.4: main moves on while an older commit's main run runs, and the head covers it:
+        // the sweep stops the run, its running job ends skipped, and the run is superseded.
+        let f = crate::testfx::fx();
+        moved_on_config(&f);
+        let gate = f.d.path().join("gate");
+        let older = f.commit_file("main", Some("main"), ".mf/workflows/checks.yml", &format!("on:\n  push:\n    branches: [main]\njobs:\n{}", gated_job("check", &gate)));
+        let t = main_run_running(&f, &older, &["checks/check"]);
+        let head = f.commit_file("main", None, "head", "x");
+        assert!(cancel_unneeded(&f.forge) >= 1);
+        t.join().unwrap().unwrap();
+        let n = f.forge.ci_note(&f.bare, &older).unwrap().unwrap();
+        assert_eq!((n.status.as_str(), n.summary.as_deref()), ("superseded", Some(superseded_by_head(&head).as_str())), "{n:?}");
+        assert_eq!(main_job(&f, &older, "checks/check").status, "skipped");
+    }
+
+    #[test]
+    fn a_running_main_run_main_moved_past_stops_only_what_it_saves_while_its_publishing_job_finishes() {
+        // mf-myo.4: main moves on while an older commit's main run runs its signed publishing job
+        // and a gating check. The sweep stops the check (skipped, deciding nothing); the publishing
+        // job already running finishes, and the run's verdict is its own. Its signed files are
+        // not released: the check that gated them never passed here (mf-3mx's rule).
+        let f = crate::testfx::fx();
+        moved_on_config(&f);
+        let key = f.d.path().join("release.pem");
+        crate::release::keygen(&key).unwrap();
+        std::fs::write(f.forge.root.config.with_file_name(crate::release::FILE), format!("[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display())).unwrap();
+        let (gate, never) = (f.d.path().join("gate"), f.d.path().join("never"));
+        let build = format!(
+            "on:\n  push:\n    branches: [main]\njobs:\n{}    publish:\n      package: p\n      version: ${{MF_SHA}}\n      files: [out]\n      sign: [out]\n{}",
+            gated_job("build", &gate),
+            gated_job("check", &never)
+        );
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &build);
+        let older = f.commit_file("main", None, "older", "x");
+        // Main before the merge publishes it (mf-spl.6), as a merge records.
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&older), &before, git::ZERO, "test").unwrap();
+        let t = main_run_running(&f, &older, &["build/build", "build/check"]);
+        let head = f.commit_file("main", None, "head", "x");
+        assert!(cancel_unneeded(&f.forge) >= 1);
+        until("the other job to be stopped", || main_job(&f, &older, "build/check").status == "skipped");
+        assert_eq!(main_job(&f, &older, "build/check").summary.as_deref(), Some(superseded_by_head(&head).as_str()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(main_job(&f, &older, "build/build").status, "running", "the publishing job runs on");
+        std::fs::write(&gate, "").unwrap();
+        t.join().unwrap().unwrap();
+        let n = f.forge.ci_note(&f.bare, &older).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "the stopped job decides nothing: {n:?}");
+        assert_eq!(main_job(&f, &older, "build/build").status, "pass");
+        assert!(f.forge.package_version("r", "p", &older).is_err(), "nothing signed or published for the older commit");
+        assert!(!crate::ci_publish::held_dir(&f.forge, "r", &older).exists(), "its held files are dropped");
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), n.run, Some("build/build"))).unwrap();
+        assert!(log.contains("build/check never passed here (main's head runs them): nothing signed or published"), "{log}");
+    }
+
+    #[test]
+    fn a_main_run_main_moved_past_with_its_runner_job_waiting_stops_only_its_other_job_and_takes_the_heads_outcome() {
+        // mf-myo.4 with mf-3mx: an older main run waits for a runner for its e2e while another job
+        // runs. The sweep stops the other job only; the e2e is the head's run's to run, and the
+        // older run takes that run's outcome.
+        let f = crate::testfx::fx();
+        moved_on_config(&f);
+        let (gate, never) = (f.d.path().join("gate"), f.d.path().join("never"));
+        f.commit_file("main", Some("main"), ".mf/workflows/e2e.yml", "on:\n  push:\n    branches: [main]\njobs:\n  suite:\n    runs-on: host\n    steps:\n      - run: 'true'\n");
+        let older = f.commit_file("main", None, ".mf/workflows/checks.yml", &format!("on:\n  push:\n    branches: [main]\njobs:\n{}", gated_job("check", &never)));
+        let t_older = main_run_running(&f, &older, &["checks/check", "e2e/suite"]);
+        let head = f.commit_file("main", None, ".mf/workflows/checks.yml", &format!("on:\n  push:\n    branches: [main]\njobs:\n{}", gated_job("check", &gate)));
+        assert!(cancel_unneeded(&f.forge) >= 1);
+        until("the other job to be stopped", || main_job(&f, &older, "checks/check").status == "skipped");
+        assert_eq!(main_job(&f, &older, "e2e/suite").status, "running", "its runner job waits on");
+        // The head's run queues its e2e, which takes the older one's over: the older run is pending.
+        std::fs::write(&gate, "").unwrap();
+        let t_head = main_run_running(&f, &head, &["e2e/suite"]);
+        t_older.join().unwrap().unwrap();
+        let n = f.forge.ci_note(&f.bare, &older).unwrap().unwrap();
+        assert_eq!(n.status, "pending", "{n:?}");
+        // A runner runs the head's e2e: the head passes, and the older run with it.
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let mut claimed = None;
+        until("a runner to claim the head's e2e", || {
+            if claimed.is_none() {
+                claimed = crate::store::remote_claim(&c, "host", "t", chrono::Utc::now().timestamp()).unwrap();
+            }
+            claimed.is_some()
+        });
+        let j = claimed.unwrap();
+        assert_eq!(j.sha, head);
+        assert!(crate::store::remote_finish(&c, j.id, "t", 0, false).unwrap());
+        t_head.join().unwrap().unwrap();
+        assert_eq!(f.forge.ci_note(&f.bare, &head).unwrap().unwrap().status, "pass");
+        until("the older run to take the head's outcome", || f.forge.ci_note(&f.bare, &older).unwrap().unwrap().status == "pass");
+        assert_eq!(main_job(&f, &older, "e2e/suite").status, "pass");
+        assert_eq!(main_job(&f, &older, "checks/check").summary.as_deref(), Some(superseded_by_head(&head).as_str()));
+    }
 }

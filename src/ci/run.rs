@@ -141,6 +141,13 @@ impl Machine {
     }
 }
 
+/// Whether a job of a run of `job` finishes once it runs when a newer main head takes the run over
+/// (mf-myo.4): on main, a publishing job, one consuming a signed publish (the deploy), and a runner
+/// job (the newer run takes it over, and this run takes that one's outcome: mf-3mx).
+fn lets_finish(job: &Job, settings: &Settings, pj: &PlannedJob, consumes_signed: bool) -> bool {
+    job.git_ref == MAIN && (pj.publish.is_some() || consumes_signed || settings.profiles.get(&pj.runs_on).is_some_and(|p| p.runner.is_some()))
+}
+
 /// A run's whole state behind one lock.
 struct State {
     note: CiNote,
@@ -188,6 +195,11 @@ pub(super) struct Run {
     pub(super) not_gating: Vec<String>,
     pub(super) queue_run: bool,
     pub(super) stop: Arc<std::sync::atomic::AtomicBool>,
+    /// What a publishing or deploying job on main watches once it runs (mf-myo.4): a newer main
+    /// head taking the run over sets `stop` alone, and such a job already running finishes.
+    pub(super) hard_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Main's head took over only the jobs a stop saves (mf-myo.4): the run keeps its own verdict.
+    pub(super) handover: Arc<std::sync::atomic::AtomicBool>,
     pub(super) cancelled: Arc<Mutex<Option<String>>>,
     pub(super) resume_boxes: HashMap<String, crate::store::SpawnBox>,
     pub(super) t0: Instant,
@@ -253,6 +265,20 @@ const TICK: Duration = Duration::from_millis(500);
 impl Run {
     pub(super) fn new(p: Planned) -> Arc<Run> {
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hard_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A push's run on main: the jobs it runs (not those kept from an earlier run), for the sweep
+        // to stop it once main's head covers them (mf-myo.4).
+        let main_jobs: Option<Vec<String>> = (p.job.git_ref == MAIN && p.job.scheduled.is_empty())
+            .then(|| p.plan.iter().zip(&p.note.jobs).filter(|(_, r)| r.run.is_none()).map(|(j, _)| j.id.clone()).collect::<Vec<_>>())
+            .filter(|j| !j.is_empty());
+        // The jobs a newer main head's stop lets finish once they run.
+        let lets_finish: Vec<String> = p
+            .plan
+            .iter()
+            .enumerate()
+            .filter(|(i, j)| lets_finish(&p.job, &p.settings, j, p.consumes_signed[*i]))
+            .map(|(_, j)| j.id.clone())
+            .collect();
         let cancelled: Arc<Mutex<Option<String>>> = Arc::default();
         let jobs = p.plan.len();
         let mut machine = Machine::new(jobs);
@@ -279,6 +305,8 @@ impl Run {
             not_gating: p.not_gating,
             queue_run: p.queue_run,
             stop: stop_flag,
+            hard_stop,
+            handover: Arc::default(),
             cancelled,
             resume_boxes: p.resume_boxes,
             t0: p.t0,
@@ -297,9 +325,15 @@ impl Run {
                 r.event();
             }
         });
-        *run.live.lock().unwrap() = Some(crate::ci_drain::LiveRun::add(&run.job.repo, &run.job.sha, &run.job.git_ref, run.queue_run, &run.stop, &run.cancelled, wake));
+        *run.live.lock().unwrap() = Some(crate::ci_drain::LiveRun::add_main(&run.forge.root.dir, &run.job.repo, &run.job.sha, &run.job.git_ref, run.queue_run, &run.stop, &run.hard_stop, main_jobs, lets_finish, &run.handover, &run.cancelled, wake));
         QUEUED.lock().unwrap().push(Arc::downgrade(&run));
         run
+    }
+
+    /// The stop job `i` watches once it runs: one `lets_finish` names watches `hard_stop`, so a newer
+    /// main head taking the run over lets it finish (mf-myo.4); every other job, `stop`.
+    fn box_stop(&self, i: usize) -> &Arc<std::sync::atomic::AtomicBool> {
+        if lets_finish(&self.job, &self.settings, &self.plan[i], self.consumes_signed[i]) { &self.hard_stop } else { &self.stop }
     }
 
     fn stopped_summary(&self) -> String {
@@ -576,7 +610,8 @@ impl Run {
         // A runner's job (mf-chb.9) runs elsewhere, and a spawn box waits in the line
         // for its turn instead: only a sandbox mf starts the processes of takes a slot.
         let line_slot = (profile.runner.is_none() && !matches!(settings.sandbox, Sandbox::Spawn(_))).then(crate::ci_spawn::take_slot).flatten();
-        ci_spawn::set_run_stop(Some(Arc::clone(stop)));
+        // Until its box starts, a stop ends it unrun; once it runs, it watches its own stop.
+        ci_spawn::set_run_stop(Some(Arc::clone(self.box_stop(i))));
         let timeout = match &adopted {
             Some(b) => Duration::from_secs(b.timeout_s.max(0) as u64),
             None => match pj.timeout_minutes {
@@ -697,7 +732,7 @@ impl Run {
             None => take_box_started(&job.repo, run, &pj.id),
         };
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, queue_run: self.queue_run, stop, stopped_summary: &stopped_summary }, outcome);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(line_slot);
         drop(thread_slot);
@@ -726,7 +761,7 @@ impl Run {
         // When its box started running, under the old server.
         let box_started = chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339());
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, outcome);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(slot);
         self.job_ended(i, verdict, jt, box_started);
@@ -746,7 +781,7 @@ impl Run {
         drop(kept);
         let box_started = take_box_started(&job.repo, run, &pj.id);
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, outcome);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(slot);
         self.job_ended(i, verdict, jt, box_started);
@@ -785,8 +820,14 @@ impl Run {
         settle_pending(forge, &job.repo, repo, &mut note)?;
         let (status, summary) = verdict(&note, &allowed);
         // A run cancelled as unneeded (mf-b5a) is no verdict on its commit: `superseded`.
+        // Main's head taking the whole run over (mf-myo.4) leaves it no verdict, even where what it
+        // kept passed; taking over only some jobs leaves it the verdict of the rest (its held files
+        // are dropped all the same: release_held). A whole run taken over is superseded even if a
+        // job slipped in and failed (one starting as the sweep stopped it, or one waiting in the
+        // spawn line for its turn): no main_failed notice then, and its held files are dropped.
         let (status, summary) = match self.cancelled.lock().unwrap().clone() {
-            Some(why) if status != "pass" => ("superseded", why),
+            Some(_) if self.handover.load(SeqCst) => (status, summary),
+            Some(why) if status != "pass" || why.starts_with(MAIN_MOVED_ON) => ("superseded", why),
             _ => (status, summary),
         };
         finish_note(&mut note, self.t0, status, summary.clone());
