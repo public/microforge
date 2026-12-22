@@ -197,7 +197,50 @@ pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
             Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)?, retests: r.get::<_, Option<u32>>(11)?.unwrap_or(0), first: r.get(12)? })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(v)
+    Ok(in_stack_order(v))
+}
+
+/// The rebased entries in the order their candidates stack (each on the one below it), not the
+/// order of `first_at` (mf-wsup, 2026-12-21: wicket's wk-8q46x.2 and .3, queued --first while a
+/// batch ran, joined on top of it, then sorted ahead of it on the next step, and the queue
+/// rebuilt all four candidates and dropped the running batch's run). --first ranks only queued
+/// entries: a rebased one keeps its place in its stack. The entry below one is the rebased entry
+/// whose candidate it is on, looked for through the candidates of entries dropped since (a search
+/// drops one from the middle of a stack). One on no rebased entry starts a stack, in the query's
+/// order; anything left (a cycle, two on one base) follows in that order too.
+fn in_stack_order(v: Vec<Entry>) -> Vec<Entry> {
+    let n = v.iter().take_while(|e| e.state == "rebased").count();
+    let (rebased, rest) = v.split_at(n);
+    let on = |o: &Entry, e: &Entry, base: &Option<String>| o.repo == e.repo && o.id != e.id && o.sha.is_some() && o.sha == *base;
+    let below = |e: &Entry| {
+        let mut base = e.base.clone();
+        for _ in 0..v.len() {
+            if let Some(k) = rebased.iter().position(|o| on(o, e, &base)) {
+                return Some(k);
+            }
+            base = rest.iter().find(|o| o.state == "dropped" && on(o, e, &base))?.base.clone();
+        }
+        None
+    };
+    let mut done = vec![false; n];
+    let mut out: Vec<Entry> = Vec::with_capacity(v.len());
+    for root in 0..n {
+        if done[root] || below(&rebased[root]).is_some() {
+            continue;
+        }
+        let mut at = root;
+        loop {
+            done[at] = true;
+            out.push(rebased[at].clone());
+            match (0..n).find(|&k| !done[k] && below(&rebased[k]) == Some(at)) {
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+    }
+    out.extend((0..n).filter(|&k| !done[k]).map(|k| rebased[k].clone()));
+    out.extend(rest.iter().cloned());
+    out
 }
 
 /// The most finished entries (merged or dropped) kept, newest last.

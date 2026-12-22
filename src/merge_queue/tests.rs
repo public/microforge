@@ -782,6 +782,79 @@
         assert_eq!(f.spooled(&head), 1, "a gone worker's run is spooled again");
     }
 
+    /// Two commits on a new branch from main, queued (so its candidate is a squash, not its head).
+    fn two_commit_branch(f: &crate::testfx::Fx, b: &str) {
+        let short = b.trim_start_matches("agent/");
+        f.commit(b, Some("main"), short);
+        f.commit(b, None, &format!("{short}2"));
+        f.queue(b);
+    }
+
+    #[test]
+    fn a_branch_queued_first_joins_behind_the_running_batch_and_leaves_its_run_alone() {
+        // mf-wsup (2026-12-21): wicket's wk-8q46x.3 and .2 were queued --first while a batch ran.
+        // They joined on top of it, then sorted ahead of it on the next step (rebased entries were
+        // ordered by first_at), so the queue rebuilt every candidate and the running batch's run
+        // was thrown away for a new one. --first goes behind the entries in CI (mf-62g).
+        let f = fx();
+        for b in ["agent/a", "agent/b"] {
+            two_commit_branch(&f, b);
+        }
+        step(&f.forge).unwrap();
+        let (a, b) = (f.entry("agent/a").sha.unwrap(), f.entry("agent/b").sha.unwrap());
+        f.note(&b, "running", 7, &chrono::Utc::now().to_rfc3339());
+        for c in ["agent/d", "agent/c"] {
+            two_commit_branch(&f, c);
+            first(&f.forge, &f.owner, "r", &[c.to_string()]).unwrap();
+        }
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+            assert_eq!((f.entry("agent/a").sha.unwrap(), f.entry("agent/b").sha.unwrap()), (a.clone(), b.clone()), "the running batch keeps its candidates, so its run goes on");
+            let order: Vec<String> = places(&f.forge).into_iter().map(|(_, r, ..)| r.trim_start_matches("refs/heads/agent/").to_string()).collect();
+            assert_eq!(order, ["a", "b", "c", "d"], "the branches queued first are behind the batch in CI, newest first");
+        }
+        let (c, d) = (f.entry("agent/c"), f.entry("agent/d"));
+        assert_eq!((c.state.as_str(), c.base.as_deref()), ("rebased", Some(b.as_str())), "c stacks on the batch: {c:?}");
+        assert_eq!(d.base, c.sha, "d on c: {d:?}");
+    }
+
+    #[test]
+    fn a_stack_keeps_its_order_across_a_branch_dropped_from_its_middle() {
+        // mf-wsup: c was queued --first, so the query ranks it ahead of a; b, between them, was
+        // dropped by a search. c is still above a, through b's candidate.
+        let e = |id: i64, state: &str, sha: &str, base: &str, first: bool| Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{id}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: Some(sha.into()), base: Some(base.into()), head: None, retests: 0, id, first };
+        let rows = vec![e(3, "rebased", "c", "b", true), e(1, "rebased", "a", "main", false), e(4, "queued", "d", "", false), e(2, "dropped", "b", "a", false)];
+        let ids: Vec<i64> = in_stack_order(rows).iter().map(|e| e.id).collect();
+        assert_eq!(ids, [1, 3, 4, 2], "a, then c on it through dropped b, then the rest as queried");
+    }
+
+    #[test]
+    fn a_batch_whose_main_moved_is_squashed_again_on_the_new_main_and_runs_again() {
+        // mf-wsup: a regression guard (it passed before the fix). A batch whose top run is queued
+        // with no jobs, and main moves under it: each step, and each step after a restart (a new
+        // Forge on the same root), rebuilds its candidates on the new main and spools a new run.
+        let f = fx();
+        for b in ["agent/a", "agent/b"] {
+            two_commit_branch(&f, b);
+        }
+        step(&f.forge).unwrap();
+        let old_top = f.entry("agent/b").sha.unwrap();
+        candidate_note(&f, &old_top, "queued", 7736, serde_json::json!([]));
+        for (round, forge) in [(1, None), (2, Some(Forge::new(f.forge.root.clone())))] {
+            let forge = forge.as_ref().unwrap_or(&f.forge);
+            let main = f.commit("main", Some("main"), &format!("m{round}"));
+            step(forge).unwrap();
+            step(forge).unwrap();
+            let (a, b) = (f.entry("agent/a"), f.entry("agent/b"));
+            assert_eq!(a.base.as_deref(), Some(main.as_str()), "round {round}: the batch is squashed again on main: {a:?}");
+            assert_eq!(b.base, a.sha, "round {round}: b on a's new candidate: {b:?}");
+            let top = b.sha.unwrap();
+            assert_ne!(top, old_top, "round {round}: a new candidate");
+            assert_eq!(f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", &format!("{top}^")]), a.sha.clone().unwrap(), "round {round}: the commit itself is on a's candidate");
+            assert_eq!(f.spooled(&top), 1, "round {round}: its run is asked for, once");
+        }
+    }
+
     #[test]
     fn a_candidate_waiting_for_a_worker_is_spooled_once() {
         // 2026-12-06: the queue spooled its candidate again on every step; 459 copies piled up.
