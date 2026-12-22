@@ -405,6 +405,71 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
     });
 }
 
+/// The files a branch changed since it left main: its merge base with main to its head.
+fn branch_files(repo_dir: &std::path::Path, main: &str, head: &str) -> Vec<String> {
+    let Ok(Some(base)) = crate::git::merge_base(repo_dir, main, head) else { return vec![] };
+    crate::git::changed_paths(repo_dir, &base, head).unwrap_or_default()
+}
+
+/// The merge queue named the branch that failed (mf-gey1, Alex 2026-12-21): its candidate's own
+/// run failed (alone, or once a search named it), it was dropped for conflicts, or its author
+/// owned the batch's failure. Every other open branch whose changed files meet the failed branch's,
+/// wherever it is (queued ahead or behind, in review, or not queued), hears it from the queue in a
+/// few lines, never the log: kind `queue_failed_nearby`, with `failed_branch`, `how` (`tests` with
+/// the `tests` that failed and the `run`, `conflicts` with the conflicting `files`, or `owned` with
+/// the author's `reason`) and the `shared` files. No shared file, no notice; the failed branch's own
+/// agent has its queue_dropped. The queue calls it only for a failure it has attributed, never for
+/// a batch whose culprit is still searched for or for infrastructure (its callers' rule). Each drop
+/// happens once, so so does this. Best effort, off the queue's thread.
+pub fn queue_failed_nearby(root: &Root, repo: &str, failed_ref: &str, failed_head: &str, how: serde_json::Value) {
+    let Some(gateway) = gateway(root) else { return };
+    let (root, repo, failed_ref, failed_head) = (root.clone(), repo.to_string(), failed_ref.to_string(), failed_head.to_string());
+    std::thread::spawn(move || {
+        let Ok(repo_dir) = crate::base::repo(&root, &repo) else { return };
+        let Ok(Some(main)) = crate::git::resolve(&repo_dir, crate::base::MAIN) else { return };
+        let failed_files = branch_files(&repo_dir, &main, &failed_head);
+        if failed_files.is_empty() {
+            return;
+        }
+        let Ok(branches) = crate::git::branches_not_merged(&repo_dir, &main) else { return };
+        let Ok(c) = crate::store::open(&root.dir) else { return };
+        let failed_branch = failed_ref.trim_start_matches("refs/heads/").to_string();
+        let mut out = vec![];
+        for (full_ref, head) in branches {
+            if full_ref == crate::base::MAIN || full_ref == failed_ref {
+                continue;
+            }
+            let mine = branch_files(&repo_dir, &main, &head);
+            let shared: Vec<String> = failed_files.iter().filter(|f| mine.contains(f)).cloned().collect();
+            if shared.is_empty() {
+                continue;
+            }
+            let issue = crate::base::issue_of(&full_ref);
+            let Some((owner, to)) = route_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { continue };
+            let branch = full_ref.trim_start_matches("refs/heads/");
+            let said = match how["how"].as_str() {
+                Some("tests") => format!("its tests failed in the merge queue (run {})", how["run"]),
+                Some("conflicts") => "the merge queue dropped it for conflicts with main".to_string(),
+                _ => "its author owned a merge-queue failure".to_string(),
+            };
+            let why = format!("{failed_branch} failed: {said}; {branch} changes the same files: {}", shared.join(", "));
+            let mut body = serde_json::json!({
+                "kind": "queue_failed_nearby", "repo": repo, "branch": branch, "issue": issue,
+                "work": issue.as_ref().map(|i| format!("{repo}#{i}")), "sha": head,
+                "failed_branch": failed_branch, "failed_sha": failed_head, "shared": shared, "why": why,
+                "owner": owner, "told": [{ "actor": owner, "as": "related" }], "you": "related",
+            });
+            if let (Some(b), Some(h)) = (body.as_object_mut(), how.as_object()) {
+                b.extend(h.clone());
+            }
+            out.push((to, body));
+        }
+        if !out.is_empty() {
+            send_each(&gateway, &format!("queue_failed_nearby for {failed_branch}"), out);
+        }
+    });
+}
+
 /// Whether a queued or review-waiting branch head's conflict with main on `conflicts` is new
 /// (mf-agda): not the files it was last told of, and not what it already conflicted on before this
 /// merge (with `previous_main`), which is recorded as told without a notice.

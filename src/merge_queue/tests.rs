@@ -1385,6 +1385,156 @@
         assert_eq!(b["told"].as_array().unwrap().len(), 2, "it says who it went to: {b}");
     }
 
+    /// mf-gey1: a gateway, and each named branch owned by its own linked agent (spiffe://t/a/<slug>),
+    /// so a test can tell who heard what.
+    fn nearby_fixture(branches: &[&str]) -> (crate::testfx::Fx, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let f = fx();
+        // main's own run passed ci/test: a candidate's failure is its own and is dropped at once,
+        // not first compared with a run of main alone (mf-zy1d's hold).
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let green: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "pass", "run": 1, "sha": main, "ref": MAIN, "started": "2999-01-01T00:00:00Z", "log": "mf ci log 1",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass" }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &green).unwrap();
+        let (url, got) = stuck_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        for b in branches {
+            let who = b.trim_start_matches("agent/");
+            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{b}"), who).unwrap();
+            crate::store::identity_set(&c, who, crate::wake::WICKET, &format!("spiffe://t/a/{who}")).unwrap();
+        }
+        (f, got)
+    }
+
+    /// The `queue_failed_nearby` notices sent, by recipient (sorted), once the gateway has had a moment.
+    /// The queue_failed_nearby notices sent, once `n` have arrived (up to 30 s: they go out on a
+    /// thread of their own, which a loaded CI box may run late), then a moment more so an extra one
+    /// still shows. With `n` 0, that moment alone.
+    fn nearby(got: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>, n: usize) -> Vec<(String, serde_json::Value)> {
+        let count = || got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "queue_failed_nearby").count();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while count() < n && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        let mut v: Vec<(String, serde_json::Value)> = got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "queue_failed_nearby").map(|m| (m["to"].as_str().unwrap().to_string(), m["body"].clone())).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    #[test]
+    fn a_branch_named_as_a_queue_failure_tells_every_open_branch_sharing_its_files_wherever_it_is() {
+        // mf-gey1 (Alex): a candidate's run failed on its own, so the queue knows whose it is. Every
+        // open branch that changes one of its files hears it, in a few lines: one behind it in the
+        // queue, one in review, one not queued; which branch, the failing test, the shared file. A
+        // branch sharing no file, and the failed branch's own agent, get no such notice.
+        let names = ["agent/mf-50-x", "agent/mf-51-behind", "agent/mf-52-review", "agent/mf-53-loose", "agent/mf-54-apart"];
+        let (f, got) = nearby_fixture(&names);
+        let x = f.commit_file("agent/mf-50-x", Some("main"), "shared.rs", "x");
+        f.commit_file("agent/mf-51-behind", Some("main"), "shared.rs", "behind");
+        f.commit_file("agent/mf-52-review", Some("main"), "shared.rs", "review");
+        f.commit_file("agent/mf-53-loose", Some("main"), "shared.rs", "loose");
+        f.commit_file("agent/mf-54-apart", Some("main"), "apart.txt", "apart");
+        f.forge.request_review(&f.owner, "r", "agent/mf-52-review", None, None).unwrap();
+        f.queue("agent/mf-50-x");
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/mf-50-x").sha.as_deref(), Some(x.as_str()), "x is its own candidate");
+        // Queued while x's run goes: behind it, in the next batch.
+        f.queue("agent/mf-51-behind");
+        f.queue("agent/mf-54-apart");
+        step(&f.forge).unwrap();
+        worker_takes_the_row(&f);
+        let test = crate::ci::FailedTest { test: "tests::shared_breaks".into(), classname: None, file: Some("shared.rs".into()), line: Some(3) };
+        crate::prior_failures::record_end(&f.forge.root.dir, "r", "refs/heads/agent/mf-50-x", &x, true, 71, "ci/test", "fail", &[test]).unwrap();
+        let mut n = job("fail", "step 3 (tests) failed: exit 101", false);
+        n["status"] = serde_json::json!("fail");
+        failed_note(&f, &x, 71, "2999-01-01T00:00:00Z", serde_json::json!([n]));
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/mf-50-x").state, "dropped");
+        let told = nearby(&got, 3);
+        let to: Vec<&str> = told.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(to, ["spiffe://t/a/mf-51-behind", "spiffe://t/a/mf-52-review", "spiffe://t/a/mf-53-loose"], "behind, in review and unqueued; not apart, not x: {told:?}");
+        for (_, b) in &told {
+            assert_eq!((b["failed_branch"].as_str(), b["how"].as_str(), b["run"].as_u64()), (Some("agent/mf-50-x"), Some("tests"), Some(71)), "{b}");
+            assert_eq!((b["tests"].clone(), b["shared"].clone()), (serde_json::json!(["tests::shared_breaks"]), serde_json::json!(["shared.rs"])), "{b}");
+            assert_eq!(b["read"].as_str(), Some("mf ci log 71"), "the command, never the log: {b}");
+        }
+    }
+
+    #[test]
+    fn a_conflict_drop_tells_a_branch_ahead_of_it_that_shares_the_files() {
+        // mf-gey1: "ahead of it" can only be open for a conflict drop: a CI drop is always of the
+        // front, on a pass, so whatever was ahead of it has merged. x conflicts with the candidate
+        // of the branch ahead of it on shared.rs; that branch hears, naming the conflict and the
+        // files. One sharing nothing hears nothing.
+        let names = ["agent/mf-60-ahead", "agent/mf-61-x", "agent/mf-62-apart"];
+        let (f, got) = nearby_fixture(&names);
+        f.commit_file("agent/mf-60-ahead", Some("main"), "shared.rs", "ahead's");
+        f.commit_file("agent/mf-61-x", Some("main"), "shared.rs", "x's");
+        f.commit_file("agent/mf-62-apart", Some("main"), "apart.txt", "apart");
+        for b in names {
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/mf-61-x");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("conflicts with main: shared.rs"), "{}", e.why);
+        let told = nearby(&got, 1);
+        assert_eq!(told.len(), 1, "only the branch ahead shares a file: {told:?}");
+        let (to, b) = &told[0];
+        assert_eq!(to, "spiffe://t/a/mf-60-ahead");
+        assert_eq!((b["failed_branch"].as_str(), b["how"].as_str()), (Some("agent/mf-61-x"), Some("conflicts")), "{b}");
+        assert_eq!((b["files"].clone(), b["shared"].clone()), (serde_json::json!(["shared.rs"]), serde_json::json!(["shared.rs"])), "{b}");
+    }
+
+    #[test]
+    fn an_unattributed_batch_failure_or_an_infrastructure_drop_tells_no_neighbour_and_an_owned_one_does() {
+        // mf-gey1: a batch whose run failed doesn't say whose the failure is until the search names
+        // a branch: nobody else hears yet. A run whose box died (out of memory) says nothing about
+        // its candidate: its drop tells no neighbour either. An author who owns the failure names
+        // it: then the branches sharing its files hear, with how "owned" and the reason.
+        let names = ["agent/mf-70-a", "agent/mf-71-b", "agent/mf-72-near"];
+        let (f, got) = nearby_fixture(&names);
+        f.commit_file("agent/mf-70-a", Some("main"), "a.rs", "a");
+        let b_head = f.commit_file("agent/mf-71-b", Some("main"), "shared.rs", "b");
+        f.commit_file("agent/mf-72-near", Some("main"), "shared.rs", "near");
+        f.queue("agent/mf-70-a");
+        f.queue("agent/mf-71-b");
+        step(&f.forge).unwrap();
+        let top = f.entry("agent/mf-71-b").sha.unwrap();
+        worker_takes_the_row(&f);
+        let mut n = job("fail", "step 3 (tests) failed: exit 101", false);
+        n["status"] = serde_json::json!("fail");
+        failed_note(&f, &top, 81, "2999-01-01T00:00:00Z", serde_json::json!([n]));
+        step(&f.forge).unwrap();
+        assert!(nearby(&got, 0).is_empty(), "the batch's failure is nobody's yet: {:?}", got.lock().unwrap());
+        // b's author owns it: near shares shared.rs and hears.
+        own(&f.forge, &f.owner, "r", "agent/mf-71-b", "my change broke shared.rs").unwrap();
+        let told = nearby(&got, 1);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, "spiffe://t/a/mf-72-near");
+        let b = &told[0].1;
+        assert_eq!((b["failed_branch"].as_str(), b["how"].as_str(), b["reason"].as_str(), b["failed_sha"].as_str()), (Some("agent/mf-71-b"), Some("owned"), Some("my change broke shared.rs"), Some(b_head.as_str())), "{b}");
+
+        // A single candidate whose box ran out of memory: dropped, and no neighbour hears.
+        let names = ["agent/mf-73-oom", "agent/mf-74-near"];
+        let (f, got) = nearby_fixture(&names);
+        let oom = f.commit_file("agent/mf-73-oom", Some("main"), "shared.rs", "oom");
+        f.commit_file("agent/mf-74-near", Some("main"), "shared.rs", "near");
+        f.queue("agent/mf-73-oom");
+        step(&f.forge).unwrap();
+        worker_takes_the_row(&f);
+        let mut n = job("fail", "its box ended without a status: out of memory, stopped, or its 2700s timeout (the log says which)", false);
+        n["status"] = serde_json::json!("fail");
+        failed_note(&f, &oom, 82, "2999-01-01T00:00:00Z", serde_json::json!([n]));
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/mf-73-oom").state, "dropped");
+        assert!(nearby(&got, 0).is_empty(), "infrastructure is no one's failure: {:?}", got.lock().unwrap());
+    }
+
     #[test]
     fn an_infrastructure_drop_is_requeued_once_and_says_so_and_only_a_second_goes_to_the_people() {
         // mf-wbi.1: a job that errored (its box didn't start) is no verdict on the candidate.

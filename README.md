@@ -261,6 +261,13 @@ box couldn't start or get room), and the retest sends a `queue_requeued` notice 
 A drop sends `queue_dropped` through wicket to the agent that queued the branch and to its owner
 (the agent in its latest review request, else the issue's assignee in Beads, else its last pusher),
 not to the token's user; the message says who both are and which the receiver is. A push to a queued branch rebuilds its candidate.
+Once the queue knows whose a failure is (a candidate's own run failed, alone or once the search
+named it; a drop for conflicts; or its author ran `mf own`), every other open branch that changes
+one of the same files hears `queue_failed_nearby`, wherever it is (queued, in review, or not queued):
+the `failed_branch`, `how` (`tests` with the failed `tests` and `run`, `conflicts` with the `files`,
+or `owned` with the author's `reason`), the `shared` files and a command to `read` more, never the
+log. A batch whose culprit is still searched for, and a run that died of infrastructure (an errored
+job, mf's own setup, a box out of memory or past its timeout), tell no one this way (mf-gey1).
 In a repo that names `reviewers`, `mf review approve` also records a `--when-green` request for
 the approved head (and immediately queues it when its CI already passed); `--no-queue` opts out.
 A branch whose merge changes human-only paths is not auto-queued (it would drop at the merge

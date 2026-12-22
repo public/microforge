@@ -131,6 +131,15 @@ pub fn for_job(root: &Path, repo: &str, git_ref: &str, sha: &str, queue_run: boo
     Ok(hint)
 }
 
+/// The tests a merge queue candidate's run failed, over all its jobs (mf-gey1): what the branches
+/// sharing its files are told failed. Empty when no job's test report named one.
+pub fn queue_failed_tests(root: &Path, repo: &str, sha: &str) -> Result<Vec<FailedTest>> {
+    let c = crate::store::open(root)?;
+    let mut st = c.prepare("SELECT tests FROM job_failures WHERE repo = ?1 AND key = ?2 ORDER BY job")?;
+    let rows = st.query_map(params![repo, queue_key(sha)], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.iter().flat_map(|t| from_jsonl(t)).collect())
+}
+
 /// One line of the file, its fields in this order.
 #[derive(serde::Serialize)]
 struct Line<'a> {

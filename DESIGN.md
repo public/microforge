@@ -84,7 +84,9 @@
    first failure lines and log command (mf-wbi.3); `review` with a changes-requested verdict, or
    `behind_main` when an approved branch conflicts with `main` after a merge (mf-wbi.2), or a
    queued or review-waiting one newly does, naming the merge (mf-agda); and
-   `queue_dropped`/`queue_requeued` on a merge-queue drop or retest (mf-wbi.1). A merge closes the
+   `queue_dropped`/`queue_requeued` on a merge-queue drop or retest (mf-wbi.1), and
+   `queue_failed_nearby` when a queue failure attributed to another branch touches its files
+   (mf-gey1). A merge closes the
    bead the branch or its commits name and sends `merged: <branch> at <sha>; take your next bead`
    (mf-dlf.2); the branch is archived under `refs/mf/merged/<name>/<sha12>` and remains restorable
    with plain git once mf-dlf.6 is deployed (before it lands the branch stays in `refs/heads/`).

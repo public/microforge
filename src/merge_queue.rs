@@ -1207,7 +1207,11 @@ pub fn own(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) ->
     let changes = crate::change_requests::MfChangeRequests::new(&forge.root, repo, &r);
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
     let seams = QueueSeams { refs: &refs, ci: &ci, changes: &changes, approvals: &approvals };
+    let head = refs.resolve(&e.git_ref)?.or(e.head.clone()).unwrap_or_default();
     drop_entry(forge, repo, &seams, &r, e, format!("its author owned the batch's failure: {why}"));
+    // Owned is named: the branches sharing its files hear of it (mf-gey1).
+    let how = json!({ "how": "owned", "reason": why, "read": format!("mf status {}", e.git_ref.trim_start_matches("refs/heads/")) });
+    crate::wake::queue_failed_nearby(&forge.root, repo, &e.git_ref, &head, how);
     let e = e.clone();
     save_changed(forge, &[&e])?;
     crate::base::mark_queue_dirty(&forge.root.dir, repo);
@@ -1742,10 +1746,40 @@ fn drop_failed_front(
                 drop_with(forge, name, seams, repo, e, format!("{why}; mf's own setup again after a retest"), more);
             }
         } else {
+            // Named as the failure (alone, or by the search): the branches sharing its files hear
+            // of it (mf-gey1), unless its run died of infrastructure.
+            let nearby = note.as_ref().filter(|n| !infra_only(n)).map(|n| failed_tests_how(forge, name, cand, n));
+            let head = e.head.clone().unwrap_or_default();
             drop_with(forge, name, seams, repo, e, why, more);
+            if let Some(how) = nearby {
+                crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
+            }
         }
     }
     Ok(retesting)
+}
+
+/// Whether a failed run says nothing about its candidate (mf-gey1): every failing job failed on
+/// mf's own setup or errored (mf_setup_only), or its box died (out of memory, stopped, its timeout).
+fn infra_only(n: &crate::base::CiNote) -> bool {
+    let died = |s: &str| s.starts_with("its box ended without a status") || s.starts_with("timed out after");
+    let bad: Vec<&crate::base::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
+    !bad.is_empty() && bad.iter().all(|j| j.mf_setup == Some(true) || j.status == "error" || died(j.summary.as_deref().unwrap_or("")))
+}
+
+/// The most failed tests a `queue_failed_nearby` notice names.
+const NEARBY_TESTS: usize = 20;
+
+/// How a candidate's run failed, for the branches sharing its files (mf-gey1): the tests that failed
+/// (its jobs', when no test report named any), the run, and the command to read it. Never the log.
+fn failed_tests_how(forge: &Forge, name: &str, cand: &str, n: &crate::base::CiNote) -> serde_json::Value {
+    let mut tests: Vec<String> = crate::prior_failures::queue_failed_tests(&forge.root.dir, name, cand).unwrap_or_default().into_iter().map(|t| t.test).collect();
+    if tests.is_empty() {
+        tests = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).map(|j| j.job.clone()).collect();
+    }
+    let more = tests.len().saturating_sub(NEARBY_TESTS);
+    tests.truncate(NEARBY_TESTS);
+    json!({ "how": "tests", "run": n.run, "tests": tests, "more_tests": more, "read": format!("mf ci log {}", n.run) })
 }
 
 /// One open entry's candidate: kept while it still stands on `base`, rebuilt where it doesn't.
@@ -1832,6 +1866,9 @@ fn rebuild_open_candidates(
             Err(files) => {
                 let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
                 drop_entry(forge, name, seams, repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
+                let branch = e.git_ref.trim_start_matches("refs/heads/");
+                let how = json!({ "how": "conflicts", "files": files, "read": format!("mf status {branch}") });
+                crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
                 continue;
             }
         };
