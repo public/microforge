@@ -418,6 +418,9 @@ pub fn verify(issuers: &[Issuer], token: &str, now: i64) -> Result<Option<(Princ
     if actor.starts_with("runner.") {
         return Err(no(403, "an OIDC actor may not be named runner.*: that is the runner API's"));
     }
+    if crate::config::RESERVED_ACTORS.contains(&actor.as_str()) {
+        return Err(no(403, format!("an OIDC actor may not be named {actor}: mf acts under that name")));
+    }
     let p = Principal {
         user: rule.user.clone(),
         role: if rule.role.as_deref() == Some("reader") { Role::Reader } else { Role::Agent },
@@ -456,6 +459,14 @@ pub fn authenticate(root: &Root, token: &str) -> Result<Option<Principal>, Refus
     }
     let issuers = load(root).map_err(|e| no(401, format!("the server's [auth] is broken: {e:#}")))?;
     let got = verify(&issuers, token, chrono::Utc::now().timestamp())?;
+    // A person's name is theirs: an ID token's actor may not take it (records would name them).
+    if let Some((p, _)) = &got
+        && let Some(a) = p.agent.as_deref()
+        && let Ok(users) = root.users()
+        && users.tokens.iter().any(|t| t.user.eq_ignore_ascii_case(a))
+    {
+        return Err(no(403, format!("an OIDC actor may not be named {a}: that is a person's name")));
+    }
     Ok(got.map(|(p, sub)| {
         record_identity(root, &p, &sub);
         p
@@ -640,6 +651,11 @@ role = "reader"
         let mut c = claims(&s.url, t);
         c["agent"] = "runner.x".into();
         assert!(why(c, 403).contains("runner"));
+        for n in ["mf-ci", "mf-queue"] {
+            let mut c = claims(&s.url, t);
+            c["agent"] = n.into();
+            assert!(why(c, 403).contains(n));
+        }
         // A signature by another key, under the same kid, and an alg that isn't accepted.
         let forged = TestKey::ed("k1").sign(&claims(&s.url, t));
         assert!(verify(&i, &forged, t).unwrap_err().why.contains("signature"));

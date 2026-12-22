@@ -72,6 +72,24 @@ pub struct Principal {
     pub no_merge: bool,
 }
 
+/// Actor names mf itself acts under, which code treats specially (a job pushed by `mf-queue` is a
+/// merge-queue run): no token or ID token may take one.
+pub const RESERVED_ACTORS: [&str; 2] = ["mf-ci", "mf-queue"];
+
+/// Why an agent name may only be given by an owner's own token (None: it is an ordinary name): a
+/// runner's (`runner.<profile>`), one mf acts under, or a person's (`people`).
+pub fn reserved_actor(agent: &str, people: &[&str]) -> Option<&'static str> {
+    if agent.starts_with("runner.") {
+        Some("a runner's name: it would be handed that profile's jobs")
+    } else if RESERVED_ACTORS.contains(&agent) {
+        Some("a name mf acts under")
+    } else if people.iter().any(|u| u.eq_ignore_ascii_case(agent)) {
+        Some("a person's name: records would attribute its actions to them")
+    } else {
+        None
+    }
+}
+
 impl Principal {
     /// Whether the token may use this repo at all (read or write).
     pub fn may_use(&self, repo: &str) -> bool {

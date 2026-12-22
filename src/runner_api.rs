@@ -64,12 +64,25 @@ fn its_job(forge: &Forge, p: &Principal, id: i64) -> Result<crate::store::Remote
     Ok(j)
 }
 
+/// A runner token's repos must cover every repo its profile serves: the profile's name alone
+/// (`runner.<profile>`) grants nothing beyond the token's own scope.
+fn check_scope(settings: &crate::ci_settings::Settings, p: &Principal, profile: &str) -> Result<(), Error> {
+    let Some(scope) = settings.profiles.get(profile).and_then(|x| x.runner.as_ref()) else {
+        return Err(Error::Forbidden(format!("no runner profile {profile} is configured, so this token has nothing to run")));
+    };
+    if let Some(r) = scope.repos.iter().find(|r| !p.may_use(r)) {
+        return Err(Error::Forbidden(format!("this token may not use the repo {r:?}, which profile {profile} serves, so it can't run that profile's jobs")));
+    }
+    Ok(())
+}
+
 pub fn claim(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error> {
     let profile = profile_of(p)?;
     if let Some(asked) = body.get("profile").and_then(Value::as_str)
         && asked != profile {
             return Err(Error::Forbidden(format!("this token runs jobs of profile {profile}, not {asked}")));
         }
+    check_scope(&crate::ci_settings::Settings::load(&forge.root).map_err(Error::Internal)?, p, profile)?;
     let c = db(forge)?;
     // A runner may ask to wait less (mf runner --once asks for a moment, not the full long poll).
     let wait = body.get("wait_s").and_then(Value::as_u64).map(Duration::from_secs).unwrap_or(CLAIM_WAIT).min(CLAIM_WAIT);
@@ -128,4 +141,22 @@ pub fn done(forge: &Forge, p: &Principal, id: i64, body: &Value) -> Result<Value
         return Err(Error::Refused(json!({ "error": format!("runner job {id} had already ended") })));
     }
     Ok(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Role;
+
+    #[test]
+    fn a_runner_token_must_cover_its_profiles_repos_to_claim() {
+        let env = "[profile.deploy]\nrunner = true\nrepos = [\"a\", \"b\"]\nworkflows = [\"d\"]\nrefs = [\"refs/heads/main\"]\n[profile.deploy.env]\nPATH = \"/bin\"\nHOME = \"/h\"\n";
+        let settings = crate::ci_settings::parse(env).unwrap();
+        let tok = |repos: Option<Vec<&str>>| Principal { user: "alex".into(), role: Role::Agent, agent: Some("runner.deploy".into()), repos: repos.map(|r| r.into_iter().map(String::from).collect()), read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        assert!(check_scope(&settings, &tok(None), "deploy").is_ok(), "every repo");
+        assert!(check_scope(&settings, &tok(Some(vec!["a", "b", "c"])), "deploy").is_ok());
+        assert!(matches!(check_scope(&settings, &tok(Some(vec!["a"])), "deploy"), Err(Error::Forbidden(_))), "covers only a");
+        assert!(matches!(check_scope(&settings, &tok(Some(vec!["z"])), "deploy"), Err(Error::Forbidden(_))));
+        assert!(matches!(check_scope(&settings, &tok(None), "nope"), Err(Error::Forbidden(_))), "no such profile");
+    }
 }

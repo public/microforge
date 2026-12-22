@@ -130,6 +130,12 @@ fn details(id: &str, user: &str, o: &NewToken, by: &Principal) -> Value {
     })
 }
 
+/// Only an owner's own token (no agent, not scoped down) may name a token after one of
+/// those reserved names.
+fn may_use_reserved(p: &Principal) -> bool {
+    p.role == Role::Owner && p.agent.is_none() && !p.no_merge && !p.read_only
+}
+
 /// `POST /api/tokens`: the new token, once, with its id and limits.
 pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, body: &Value) -> Result<Value, Error> {
     let now = chrono::Utc::now();
@@ -137,8 +143,14 @@ pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, body: &Val
     // The minter's grants cap the new token on every repo it covers (mf-hz1.2): minting never
     // raises a grant, whatever flags the body asks for.
     crate::grants::clamp_mint(root, p, &mut o)?;
-    // Caps (mf-gah.4): a leaked or looping agent token can't fill the store with tokens.
     let users = root.users()?;
+    let people: Vec<&str> = users.tokens.iter().map(|t| t.user.as_str()).collect();
+    if let (Some(a), false) = (o.agent.as_deref(), may_use_reserved(p))
+        && let Some(why) = config::reserved_actor(a, &people)
+    {
+        return Err(Error::Forbidden(format!("the agent name {a:?} is reserved ({why}): only an owner's own token may mint a token with it")));
+    }
+    // Caps (mf-gah.4): a leaked or looping agent token can't fill the store with tokens.
     let mine: Vec<_> = users.tokens.iter().filter(|t| t.user == p.user && !t.expired_at(now)).collect();
     if mine.len() >= caps.max_tokens {
         return Err(Error::TooMany(format!(
@@ -206,6 +218,43 @@ mod tests {
             push: None,
             no_merge: false,
         }
+    }
+
+    #[test]
+    fn reserved_names_are_for_an_owners_own_token() {
+        let people = ["alex", "mf"];
+        for n in ["runner.deploy-home1", "runner.x", "mf-ci", "mf-queue", "alex", "Alex", "mf"] {
+            assert!(config::reserved_actor(n, &people).is_some(), "{n}");
+        }
+        for n in ["dev1", "runner", "my-runner.x", "mf-ci2"] {
+            assert!(config::reserved_actor(n, &people).is_none(), "{n}");
+        }
+        let owner = Principal { role: Role::Owner, agent: None, ..who(None, None) };
+        assert!(may_use_reserved(&owner));
+        for p in [who(None, None), Principal { agent: Some("claude".into()), ..owner.clone() }, Principal { role: Role::Agent, ..owner.clone() }, Principal { no_merge: true, ..owner.clone() }, Principal { read_only: true, ..owner.clone() }] {
+            assert!(!may_use_reserved(&p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn mint_refuses_reserved_names_unless_an_owners_own_token_asks() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let caps = config::serve::Limits::default();
+        let owner = Principal { role: Role::Owner, agent: None, ..who(None, None) };
+        let dev = Principal { no_merge: true, ..who(None, None) };
+        let agent_role = Principal { role: Role::Agent, agent: None, ..owner.clone() };
+        for name in ["runner.deploy-home1", "mf-ci", "mf-queue", "alex"] {
+            let body = json!({ "agent": name, "expires": "1d" });
+            for p in [&dev, &agent_role, &who(None, None)] {
+                assert!(matches!(mint(&root, &caps, p, &body), Err(Error::Forbidden(m)) if m.contains("reserved")), "{name} by {p:?}");
+            }
+        }
+        assert!(mint(&root, &caps, &who(None, None), &json!({ "agent": "dev2", "expires": "1d" })).is_ok(), "an ordinary name");
+        let made = mint(&root, &caps, &owner, &json!({ "agent": "runner.x", "expires": "1d" })).unwrap();
+        assert_eq!(made["agent"], "runner.x");
     }
 
     #[test]
