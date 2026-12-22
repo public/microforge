@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 use std::sync::atomic::Ordering;
 use crate::http::{Method, Request, Response};
 
@@ -127,12 +128,32 @@ pub fn serve(forge: Arc<Forge>, listen: &str, tls: Option<(String, Arc<rustls::S
     plain.wait_forever()
 }
 
+/// The most time an anonymous request's body may take to arrive, however slowly it is sent.
+const PUBLIC_BODY_TOTAL: Duration = Duration::from_secs(10);
+
+/// The routes that take a small body with no token.
+fn public_body_route(method: &Method, path: &str) -> bool {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    *method == Method::Post
+        && matches!(segs.as_slice(), ["api", "signin", "finish"] | ["api", "passkeys", "enrol", "options"] | ["api", "passkeys", "enrol", "finish"] | ["api", "approvals", _, "finish"])
+}
+
 fn dispatch(forge: &Forge, req: Request) {
+    dispatch_within(forge, req, PUBLIC_BODY_TOTAL)
+}
+
+fn dispatch_within(forge: &Forge, mut req: Request, body_total: Duration) {
     // Liveness only: the process is up and serving. Deploy probes use this, so a server that is
     // merely busy is not rolled back; /healthz below is the health view and goes through the
     // request slots (mf-78k review).
     if req.url() == "/livez" {
         let _ = req.respond(text_resp(200, "ok\n".into()));
+        return;
+    }
+    // An anonymous body is read before taking a slot, under one total deadline: a sender that
+    // trickles it holds a connection, never a request slot an authenticated request needs.
+    if public_body_route(req.method(), req.url().split('?').next().unwrap_or("")) && req.buffer_body(1 << 16, body_total).is_err() {
+        let _ = req.respond(text_resp(408, "the request body was too slow to arrive\n".into()));
         return;
     }
     // A bounded number at once (mf-gah.4): past it, a request gets 503 at once. /healthz is a
@@ -1404,8 +1425,10 @@ mod tests {
         let srv = serve_for_test(forge.clone());
         assert_eq!(http_get(srv.addr, "/healthz"), (200, "ok\n".into()), "healthy when a slot is free");
         // One request holding the only slot (waiting for its body).
+        // (An authenticated request: an anonymous body is read before it takes a slot, mf-ooya.)
+        let tok = forge.root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
         let mut slow = std::net::TcpStream::connect(srv.addr).unwrap();
-        write!(slow, "POST /api/signin/finish HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n").unwrap();
+        write!(slow, "POST /api/repos HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {tok}\r\nContent-Length: 100\r\n\r\n").unwrap();
         slow.flush().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while forge.busy.load(Ordering::SeqCst) == 0 {
@@ -1417,6 +1440,49 @@ mod tests {
         assert!(body.contains("mf is busy"), "{body}");
         assert_eq!(http_get(srv.addr, "/livez"), (200, "ok\n".into()), "liveness answers outside the request slots");
         drop(slow);
+    }
+
+    #[test]
+    fn slow_anonymous_bodies_never_hold_the_request_slots() {
+        use std::io::{Read, Write};
+        let f = crate::testfx::fx();
+        let mut forge = Arc::into_inner(f.forge).unwrap();
+        forge.limits.max_requests = 4;
+        let forge = Arc::new(forge);
+        let fc = forge.clone();
+        let srv = crate::http::serve(
+            "127.0.0.1:0",
+            None,
+            crate::http::Timeouts { header: Duration::from_secs(5), io: Duration::from_secs(30), max_conns: 64 },
+            Arc::new(move |req| dispatch_within(&fc, req, Duration::from_secs(2))),
+        )
+        .unwrap();
+        // More slow senders than there are slots: each promises a body and trickles nothing useful.
+        let mut slow: Vec<std::net::TcpStream> = (0..12)
+            .map(|_| {
+                let mut s = std::net::TcpStream::connect(srv.addr).unwrap();
+                write!(s, "POST /api/signin/finish HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{{").unwrap();
+                s.flush().unwrap();
+                s
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(forge.busy.load(Ordering::SeqCst), 0, "a slow body holds a request slot");
+        let t = std::time::Instant::now();
+        assert_eq!(http_get(srv.addr, "/healthz").0, 200, "a request is served while they dribble");
+        assert!(t.elapsed() < Duration::from_secs(1), "served late: {:?}", t.elapsed());
+        // One that never finishes its body is refused once the total deadline passes.
+        let mut buf = [0u8; 64];
+        slow[0].set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let n = slow[0].read(&mut buf).unwrap();
+        let out = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        // A body that arrives in time is still handled.
+        let mut ok = std::net::TcpStream::connect(srv.addr).unwrap();
+        write!(ok, "POST /api/signin/finish HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+        let mut out = String::new();
+        ok.read_to_string(&mut out).unwrap();
+        assert!(!out.starts_with("HTTP/1.1 408") && out.starts_with("HTTP/1.1 "), "{out}");
     }
 
     #[test]

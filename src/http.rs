@@ -179,6 +179,35 @@ impl Request {
         &mut self.body
     }
 
+    /// Take the body into memory now, before the handler needs it: at most `max` bytes (the rest
+    /// is not read), and all of it within `total`, however slowly the client sends: an error
+    /// (TimedOut) once that has passed. The handler's reads of it then never wait on the client.
+    /// Call it from a handler thread (it blocks on mf's runtime).
+    pub fn buffer_body(&mut self, max: usize, total: Duration) -> std::io::Result<()> {
+        let handle = tokio::runtime::Handle::try_current().map_err(std::io::Error::other)?;
+        let deadline = tokio::time::Instant::now() + total;
+        let mut got = Vec::new();
+        while got.len() < max && !self.body.done {
+            let next = if self.body.cur.is_empty() {
+                match handle.block_on(tokio::time::timeout_at(deadline, self.body.rx.recv())) {
+                    Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("the request body did not arrive within {}s", total.as_secs()))),
+                    Ok(n) => n,
+                }
+            } else {
+                Some(Ok(std::mem::take(&mut self.body.cur)))
+            };
+            match next {
+                Some(Ok(b)) => got.extend_from_slice(&b),
+                Some(Err(e)) => return Err(e),
+                None => self.body.done = true,
+            }
+        }
+        got.truncate(max);
+        let (_, rx) = mpsc::channel(1);
+        self.body = BodyReader { rx, cur: Bytes::from(got), done: true };
+        Ok(())
+    }
+
     pub fn respond(mut self, r: Response) -> std::io::Result<()> {
         if let Some(tx) = self.reply.take() {
             let _ = tx.send(r);
