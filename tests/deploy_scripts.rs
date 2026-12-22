@@ -51,6 +51,27 @@ fn the_ci_image_advisory_database_pin_check_passes() {
 }
 
 #[test]
+fn ci_tests_runs_prior_failures_first_and_stops_a_failing_bisect() {
+    // mf-l2is: CI's tests step runs the tests MF_PRIOR_FAILURES names first, stops a bisect
+    // retest (MF_BISECT=1) whose named tests still fail, and otherwise runs the full suite; with
+    // neither variable, or a missing or garbled file, it runs the suite once, as before.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("deploy/test-ci-tests.sh");
+    let out = Command::new("sh").arg(&script).output().expect("run ci-tests.sh test");
+    assert!(
+        out.status.success(),
+        "{} failed ({})\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        script.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ok   bisect, still failing: stops after the first pass"), "{stdout}");
+    assert!(stdout.contains("ok   garbled file: one full run"), "{stdout}");
+}
+
+#[test]
 fn the_deploy_room_preflight_handles_no_room_and_room() {
     // mf-8o9.4: deploy.sh probes for room; on no room it turns CI's drain on, waits for the probe
     // to pass, then deploys and turns the drain off however it ends. The fakes cover git, sg,

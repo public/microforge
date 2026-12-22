@@ -12,15 +12,8 @@ jobs:
       - name: build
         run: cargo build --offline --locked --quiet
       - name: tests
-        # The end-to-end tests are skipped when the branch changes nothing they exercise
-        # (deploy/e2e-needed.sh says why, mf-8sr.2); unit tests always run.
-        run: |
-          status=0
-          if sh deploy/e2e-needed.sh; then
-            cargo nextest run --offline --locked --profile ci --cargo-quiet || status=$?
-          else
-            cargo nextest run --offline --locked --profile ci --cargo-quiet -E 'not binary(e2e)' || status=$?
-          fi
-          mkdir -p "$MF_OUT/artifacts"
-          cp target/nextest/ci/junit.xml "$MF_OUT/artifacts/junit.xml" || true
-          exit "$status"
+        # deploy/ci-tests.sh (mf-l2is): the tests mf says this job failed before
+        # (MF_PRIOR_FAILURES) run first, and a merge queue bisect retest (MF_BISECT=1) stops
+        # there if one still fails; then the full suite. The end-to-end tests are skipped when
+        # the branch changes nothing they exercise (deploy/e2e-needed.sh, mf-8sr.2).
+        run: sh deploy/ci-tests.sh
