@@ -1,7 +1,8 @@
 # microforge's CI image
 
 What a CI job's box runs on once mf itself runs in wicket (`sandbox = "spawn"`, mf-7b2.13): the
-agent image plus Rust 1.99.1 (clippy, rustfmt), cargo-deny, cargo-nextest, and caches of every crate
+agent image plus Rust 1.99.1 (clippy, rustfmt), cargo-deny, cargo-nextest, dolt 2.7.7 (the Beads
+dump/restore round trip, at a pinned sha256), and caches of every crate
 both repos' lockfiles name, the RustSec advisory database and web/session's npm packages. A job's
 box has no network, so everything it needs is in the image.
 

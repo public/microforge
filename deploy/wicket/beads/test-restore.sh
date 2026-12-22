@@ -6,12 +6,18 @@
 # checked wherever bd is installed; the CI image doesn't carry bd, so there the SQL half of the
 # round trip is checked and the bd serve half is skipped with a line saying so.
 set -eu
+# dolt reaches out from no box of ours (mf-bl5f: wicket denies it): no check for its latest release
+# on GitHub, no usage events flushed, and (below) metrics.disabled in its global config.
+export DOLT_DISABLE_VERSION_CHECKS=1 DOLT_DISABLE_EVENT_FLUSH=1
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
-dolt=${DOLT:-$repo/deploy/wicket/beads/program/dolt}
+# dolt: DOLT, else the one on PATH (the CI image carries 2.7.7, mf-bl5f), else the copy the repo
+# still holds until the CI image with dolt is pinned (mf-bl5f's second step removes it).
+dolt=${DOLT:-$(command -v dolt 2>/dev/null || true)}
+if [ -z "$dolt" ] && [ -x "$repo/deploy/wicket/beads/program/dolt" ]; then dolt=$repo/deploy/wicket/beads/program/dolt; fi
 bd=${BD:-}
 if [ -z "$bd" ]; then bd=$(command -v bd 2>/dev/null || true); fi
-[ -x "$dolt" ] || { echo "test-restore: no dolt at $dolt" >&2; exit 1; }
+[ -n "$dolt" ] && [ -x "$dolt" ] || { echo "test-restore: no dolt: ${DOLT:+DOLT=$DOLT is not executable, and }none on PATH; set DOLT=<path> or put dolt 2.7.7 on PATH" >&2; exit 1; }
 command -v gzip >/dev/null 2>&1 || { echo "test-restore: no gzip" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "test-restore: no curl" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "test-restore: no python3 to pick free ports" >&2; exit 1; }
@@ -20,6 +26,11 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/beads-restore-test.XXXXXX")
 HOME="$tmp/home"
 export HOME
 mkdir -p "$HOME"
+# No usage metrics either: metrics.disabled in the global config of the HOME dolt runs with (mf-bl5f).
+[ "$("$dolt" config --global --get metrics.disabled 2>/dev/null)" = true ] || {
+  "$dolt" config --global --unset metrics.disabled >/dev/null 2>&1 || true
+  "$dolt" config --global --add metrics.disabled true >/dev/null
+}
 # Mark everything these tests start (live dolt, restore-beads.sh, bd serve and its daemonized
 # bd db-proxy-child) so teardown stops every one by pid and waits before removing the directory.
 BEADS_RESTORE_TEST_TMP=$tmp

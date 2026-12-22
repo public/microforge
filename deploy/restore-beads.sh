@@ -12,6 +12,9 @@
 # bd on PATH; --no-bd restores only the Dolt server (for checking a dump where bd isn't
 # installed). The new root must be missing or empty.
 set -eu
+# dolt reaches out from no box of ours (mf-bl5f: wicket denies it): no check for its latest release
+# on GitHub, no usage events flushed, and (below) metrics.disabled in its global config.
+export DOLT_DISABLE_VERSION_CHECKS=1 DOLT_DISABLE_EVENT_FLUSH=1
 umask 077
 usage="usage: $0 [--dolt <path>] [--bd <path>] [--dolt-port <port>] [--serve <db>=<port>]... [--no-bd] <dump-dir|restored-root> <new-root>"
 dolt=${DOLT:-dolt}
@@ -54,6 +57,11 @@ have() {
   esac
 }
 [ "$dolt" != "" ] && have "$dolt" || { echo "restore-beads: no dolt at $dolt (pass --dolt <path>)" >&2; exit 1; }
+# No usage metrics either: metrics.disabled in the global config of the HOME dolt runs with (mf-bl5f).
+[ "$("$dolt" config --global --get metrics.disabled 2>/dev/null)" = true ] || {
+  "$dolt" config --global --unset metrics.disabled >/dev/null 2>&1 || true
+  "$dolt" config --global --add metrics.disabled true >/dev/null
+}
 command -v gzip >/dev/null 2>&1 || { echo "restore-beads: gzip is needed to decompress dumps" >&2; exit 1; }
 if [ "$no_bd" = 0 ]; then
   [ "$bd" != "" ] && have "$bd" || { echo "restore-beads: no bd at $bd (pass --bd <path>, or --no-bd for the Dolt server only)" >&2; exit 1; }

@@ -159,13 +159,16 @@ mf stores it as `beads/<repo>.sql.gz` in the data root, so every backup tarball 
 store with the same signed manifest and 14-backup retention as the rest of mf's state.
 
 To load the restored dumps into a fresh Dolt server and serve each database with `bd serve` (needs
-`dolt`, `bd`, `gzip` and `curl`): `dolt` is in the restored `microforge` repository at
-`deploy/wicket/beads/program/dolt`; `bd` is the Beads CLI binary the Beads box and home1 run
+`dolt`, `bd`, `gzip` and `curl`): `dolt` is release 2.7.7, the Beads server's
+(`https://github.com/dolthub/dolt/releases/download/v2.7.7/dolt-linux-amd64.tar.gz`, its
+`bin/dolt` of sha256 `1a2860c712b6f82ec631a3fa3a6d4f50d630e99ee4399b5862d8ba466acb2a36`: check it
+with `sha256sum`), or home1's `~/.local/bin/dolt` copied over, or the CI image's `/usr/local/bin/dolt`
+(it is no longer in the repository, mf-bl5f); `bd` is the Beads CLI binary the Beads box and home1 run
 (1.4.0; build or copy it with `deploy/wicket/beads/build.sh`, or copy it from home1's
 `/usr/local/bin/bd`; it is not in the backup):
 
 ```sh
-DOLT=$HOME/restore/microforge/deploy/wicket/beads/program/dolt
+DOLT=$HOME/restore/dolt
 BD=$HOME/restore/bd
 sh restore-beads.sh --dolt "$DOLT" --bd "$BD" --dolt-port 3306 \
   --serve wicket=8090 --serve microforge=8091 --serve ma=8092 \

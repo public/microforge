@@ -43,6 +43,9 @@ cd "$D"
 export HOME=$D/.home
 mkdir -p "$HOME"
 dolt=/workspace/dolt
+# dolt reaches out from no box of ours (mf-bl5f: wicket denies it): no check for its latest release
+# on GitHub, no usage events flushed, and (below) metrics.disabled in its global config.
+export DOLT_DISABLE_VERSION_CHECKS=1 DOLT_DISABLE_EVENT_FLUSH=1
 gw=http://wicket.internal:8081/mcp
 pw=$(cat /run/secrets/beads-dolt-password)
 public=no
@@ -70,6 +73,11 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$dbs" ] || { echo "beads-start: no --db: name the repos whose Beads databases to serve" >&2; exit 2; }
+# No usage metrics either: metrics.disabled in the global config of the HOME dolt runs with (mf-bl5f).
+[ "$("$dolt" config --global --get metrics.disabled 2>/dev/null)" = true ] || {
+  "$dolt" config --global --unset metrics.disabled >/dev/null 2>&1 || true
+  "$dolt" config --global --add metrics.disabled true >/dev/null
+}
 "$dolt" config --global --get user.name >/dev/null 2>&1 || {
   "$dolt" config --global --add user.name "beads server" >/dev/null
   "$dolt" config --global --add user.email "beads@localhost" >/dev/null

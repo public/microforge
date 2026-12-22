@@ -119,9 +119,31 @@ fn the_beads_dump_and_restore_round_trip_works() {
     // mf-8i1.1: a live Dolt database goes through dolt dump, gzip, and restore-beads.sh into a
     // fresh Dolt server (and bd serve where bd is installed), checking the issue count and one
     // issue's comments. The script starts only its own local servers, never the live Beads one.
+    // mf-bl5f: dolt reaches out from no box of ours. Started without DOLT_DISABLE_VERSION_CHECKS
+    // or DOLT_DISABLE_EVENT_FLUSH, test-restore.sh runs every dolt (its own, beads-dump's and
+    // restore-beads.sh's) with both set and metrics.disabled true in its global config: each run
+    // goes through a wrapper that records what it saw (its config runs, which set it, aside).
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let which = Command::new("sh").args(["-c", "command -v dolt"]).output().unwrap();
+    let real = match std::env::var("DOLT") {
+        Ok(d) if !d.is_empty() => d,
+        _ if which.status.success() => String::from_utf8_lossy(&which.stdout).trim().to_string(),
+        _ => root.join("deploy/wicket/beads/program/dolt").display().to_string(),
+    };
+    let t = tempfile::tempdir().unwrap();
+    let seen = t.path().join("seen");
+    let wrapper = t.path().join("dolt");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = config ] || printf '%s %s %s\\n' \"${{DOLT_DISABLE_VERSION_CHECKS-unset}}\" \"${{DOLT_DISABLE_EVENT_FLUSH-unset}}\" \"$('{real}' config --global --get metrics.disabled 2>/dev/null || echo unset)\" >> '{}'\nexec '{real}' \"$@\"\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    assert!(Command::new("chmod").arg("755").arg(&wrapper).status().unwrap().success());
     let script = root.join("deploy/wicket/beads/test-restore.sh");
-    let out = Command::new("sh").arg(&script).output().expect("run Beads dump restore test");
+    let out = Command::new("sh").arg(&script).env("DOLT", &wrapper).env_remove("DOLT_DISABLE_VERSION_CHECKS").env_remove("DOLT_DISABLE_EVENT_FLUSH").output().expect("run Beads dump restore test");
     assert!(
         out.status.success(),
         "{} failed ({})\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -132,12 +154,31 @@ fn the_beads_dump_and_restore_round_trip_works() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dump and restore round trip checked: 2 issues"), "{stdout}");
+    let runs = std::fs::read_to_string(&seen).unwrap();
+    assert!(runs.lines().count() >= 3, "test-restore ran dolt through the wrapper: {runs:?}");
+    assert!(runs.lines().all(|v| v == "1 1 true"), "a dolt run without DOLT_DISABLE_VERSION_CHECKS=1, DOLT_DISABLE_EVENT_FLUSH=1 and metrics.disabled true: {runs:?}");
     let leftover = leftover_beads_restore_processes();
     assert!(
         leftover.is_empty(),
         "test-restore.sh left bd/dolt processes behind:\n{}",
         leftover.join("\n"),
     );
+}
+
+#[test]
+fn the_ci_image_and_the_beads_scripts_keep_dolt_from_reaching_out() {
+    // mf-bl5f: dolt reaches out from no box of ours (wicket denies it): no check for its latest
+    // release, no usage events, no metrics. The CI image sets both variables; the Beads server's,
+    // dump's and restore's scripts export them and set metrics.disabled (test-restore.sh's runs
+    // are checked by the round trip above).
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dockerfile = std::fs::read_to_string(root.join("deploy/wicket/ci-image/Dockerfile")).unwrap();
+    assert!(dockerfile.lines().any(|l| l.trim_start().starts_with("DOLT_DISABLE_VERSION_CHECKS=1 DOLT_DISABLE_EVENT_FLUSH=1 ")), "the CI image's ENV sets both");
+    for f in ["deploy/wicket/beads/program/beads-start", "deploy/wicket/beads/program/beads-dump", "deploy/restore-beads.sh", "deploy/wicket/beads/test-restore.sh"] {
+        let text = std::fs::read_to_string(root.join(f)).unwrap();
+        assert!(text.lines().any(|l| l == "export DOLT_DISABLE_VERSION_CHECKS=1 DOLT_DISABLE_EVENT_FLUSH=1"), "{f} exports both");
+        assert!(text.contains("config --global --add metrics.disabled true"), "{f} sets metrics.disabled");
+    }
 }
 
 #[test]
