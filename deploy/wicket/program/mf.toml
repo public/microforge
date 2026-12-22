@@ -22,6 +22,9 @@ tls_key = "/volumes/mf/tls/key.pem"
 # header_timeout_s = 30  # to send a request's headers; an idle kept-alive connection closes after it
 # io_timeout_s = 300     # the longest a body may stall, either way
 # max_conns = 512        # connections at once per listener; more are closed at once
+# anon_per_ip = 64        # connections one client address may hold before sending a request head; more from it are
+#                        # closed at once. Clients behind one proxy share an address, so this mostly bounds bursts:
+#                        # header_timeout_s is what closes a stalled connection
 
 # Who is calling (mf-dlf.7): wicket's egress and http links add a signed Wicket-Caller header to an
 # agent's requests when its zone's inject rule for mf says `caller: true`. mf records the verified

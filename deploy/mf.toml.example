@@ -15,6 +15,9 @@ listen = "127.0.0.1:8470"
 # header_timeout_s = 30  # to send a request's headers; an idle kept-alive connection closes after it
 # io_timeout_s = 300     # the longest a body may stall, either way
 # max_conns = 512        # connections at once per listener; more are closed at once
+# anon_per_ip = 64        # connections one client address may hold before sending a request head; more from it are
+#                        # closed at once. Clients behind one proxy share an address, so this mostly bounds bursts:
+#                        # header_timeout_s is what closes a stalled connection
 
 # [ci]: runner profiles for CI jobs. [ci] itself is the `default` profile; a job picks another
 # with `runs-on:` in its workflow. Workflows (in the repo) say what runs; this file (on the

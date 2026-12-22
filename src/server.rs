@@ -1311,7 +1311,7 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
 pub(crate) fn serve_here(forge: Forge) -> String {
     let forge = Arc::new(forge);
     let h: crate::http::Handler = Arc::new(move |req| dispatch(&forge, req));
-    let t = crate::http::Timeouts { header: std::time::Duration::from_secs(30), io: std::time::Duration::from_secs(30), max_conns: 64 };
+    let t = crate::http::Timeouts { header: std::time::Duration::from_secs(30), io: std::time::Duration::from_secs(30), max_conns: 64, anon_per_ip: crate::http::ANON_PER_IP };
     format!("http://{}", crate::http::serve("127.0.0.1:0", None, t, h).unwrap().addr)
 }
 
@@ -1449,7 +1449,7 @@ mod tests {
         crate::http::serve(
             "127.0.0.1:0",
             None,
-            crate::http::Timeouts { header: Duration::from_secs(5), io: Duration::from_secs(5), max_conns: 16 },
+            crate::http::Timeouts { header: Duration::from_secs(5), io: Duration::from_secs(5), max_conns: 16, anon_per_ip: crate::http::ANON_PER_IP },
             Arc::new(move |req| dispatch(&f, req)),
         )
         .unwrap()
@@ -1494,7 +1494,7 @@ mod tests {
         let srv = crate::http::serve(
             "127.0.0.1:0",
             None,
-            crate::http::Timeouts { header: Duration::from_secs(5), io: Duration::from_secs(30), max_conns: 64 },
+            crate::http::Timeouts { header: Duration::from_secs(5), io: Duration::from_secs(30), max_conns: 64, anon_per_ip: crate::http::ANON_PER_IP },
             Arc::new(move |req| dispatch_within(&fc, req, Duration::from_secs(2))),
         )
         .unwrap();
@@ -1524,6 +1524,60 @@ mod tests {
         let mut out = String::new();
         ok.read_to_string(&mut out).unwrap();
         assert!(!out.starts_with("HTTP/1.1 408") && out.starts_with("HTTP/1.1 "), "{out}");
+    }
+
+    #[test]
+    fn many_slow_anonymous_clients_of_one_address_cannot_fill_every_connection() {
+        use std::io::{Read, Write};
+        let f = crate::testfx::fx();
+        let forge = f.forge;
+        let max_conns = 16 + 8;
+        let f2 = forge.clone();
+        let srv = crate::http::serve(
+            "127.0.0.1:0",
+            None,
+            crate::http::Timeouts { header: Duration::from_secs(6), io: Duration::from_secs(5), max_conns, anon_per_ip: 16 },
+            Arc::new(move |req| dispatch(&f2, req)),
+        )
+        .unwrap();
+        // From one address, far more clients than max_conns connect and send nothing.
+        let slow: Vec<std::net::TcpStream> = (0..max_conns * 3).map(|_| std::net::TcpStream::connect(srv.addr).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        // Another address still connects and is served at once.
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind("127.0.0.2:0".parse().unwrap()).expect("bind 127.0.0.2");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let std_s = rt.block_on(async { sock.connect(srv.addr).await.unwrap().into_std().unwrap() });
+        let mut other = std_s;
+        other.set_nonblocking(false).unwrap();
+        other.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        write!(other, "GET /livez HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        other.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        // The ones past the address's cap were closed at once; the rest are closed at the header deadline.
+        let closed = |mut c: std::net::TcpStream, wait: Duration| {
+            c.set_read_timeout(Some(wait)).unwrap();
+            let mut b = [0u8; 8];
+            matches!(c.read(&mut b), Ok(0) | Err(_)) && c.read(&mut b).map(|n| n == 0).unwrap_or(false)
+        };
+        let mut slow = slow;
+        let past_cap = slow.split_off(16);
+        let n_closed = past_cap.into_iter().filter(|c| closed(c.try_clone().unwrap(), Duration::from_millis(500))).count();
+        assert_eq!(n_closed, max_conns * 3 - 16, "connections past the cap are closed");
+        // The 16 under the cap are held open (nothing to read yet), not closed early.
+        for c in &slow {
+            let mut c = c.try_clone().unwrap();
+            c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            let mut b = [0u8; 8];
+            let r = c.read(&mut b);
+            assert!(matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut), "a connection under the cap is held open: {r:?}");
+        }
+        assert_eq!(slow.len(), 16);
+        std::thread::sleep(Duration::from_secs(7));
+        for c in slow {
+            assert!(closed(c, Duration::from_secs(1)), "a stalled connection stays open past the header deadline");
+        }
     }
 
     #[test]

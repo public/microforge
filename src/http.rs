@@ -47,6 +47,8 @@ pub struct Timeouts {
     pub io: Duration,
     /// Connections at once.
     pub max_conns: usize,
+    /// Connections one client address may hold before sending a request head (see `AnonSlot`).
+    pub anon_per_ip: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,12 +397,55 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TimedIo<T> {
 
 pub type Handler = Arc<dyn Fn(Request) + Send + Sync>;
 
-async fn serve_conn<S>(stream: S, remote: Option<SocketAddr>, secure: bool, t: Timeouts, h: Handler)
+/// The default for `Timeouts::anon_per_ip`: the most connections one client address may hold that
+/// have not yet sent a request head. Such a connection is anonymous and may be stalling. Past the
+/// cap, new ones from that address are closed at once, so a few slow clients can't use up every
+/// connection (`Timeouts::max_conns`) that other clients need. A connection stops counting when its
+/// first request head arrives. Clients behind one proxy share an address, so the cap is generous
+/// (a burst of that many handshakes at once is not a stall) and `[serve] anon_per_ip` sets it.
+pub const ANON_PER_IP: usize = 64;
+
+type AnonCounts = Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
+
+/// One connection's place in its address's count of connections with no request yet.
+struct AnonSlot {
+    counts: AnonCounts,
+    ip: std::net::IpAddr,
+}
+
+impl AnonSlot {
+    fn take(counts: &AnonCounts, ip: std::net::IpAddr, cap: usize) -> Option<AnonSlot> {
+        let mut m = counts.lock().unwrap();
+        let n = m.entry(ip).or_insert(0);
+        if *n >= cap {
+            return None;
+        }
+        *n += 1;
+        Some(AnonSlot { counts: counts.clone(), ip })
+    }
+}
+
+impl Drop for AnonSlot {
+    fn drop(&mut self) {
+        let mut m = self.counts.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+async fn serve_conn<S>(stream: S, remote: Option<SocketAddr>, secure: bool, t: Timeouts, h: Handler, anon: Option<AnonSlot>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let anon = Arc::new(std::sync::Mutex::new(anon));
     let svc = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
         let h = h.clone();
+        // The first request head has arrived: this connection no longer counts as anonymous.
+        drop(anon.lock().unwrap().take());
         async move {
             let (parts, body) = req.into_parts();
             let len = parts.headers.get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
@@ -444,6 +489,7 @@ pub fn serve(listen: &str, tls: Option<Arc<rustls::ServerConfig>>, t: Timeouts, 
     let addr = std_l.local_addr()?;
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let conns = Arc::new(Semaphore::new(t.max_conns));
+    let anon_counts: AnonCounts = Default::default();
     let _guard = rt().enter();
     let l = tokio::net::TcpListener::from_std(std_l)?;
     rt().spawn(async move {
@@ -457,15 +503,19 @@ pub fn serve(listen: &str, tls: Option<Arc<rustls::ServerConfig>>, t: Timeouts, 
                 drop(s);
                 continue;
             };
+            let Some(slot) = AnonSlot::take(&anon_counts, remote.ip(), t.anon_per_ip) else {
+                drop(s);
+                continue;
+            };
             let _ = s.set_nodelay(true);
             let (h, acceptor) = (h.clone(), acceptor.clone());
             tokio::spawn(async move {
                 let _permit = permit;
                 match acceptor {
-                    None => serve_conn(s, Some(remote), false, t, h).await,
+                    None => serve_conn(s, Some(remote), false, t, h, Some(slot)).await,
                     Some(a) => {
                         if let Ok(Ok(tls)) = tokio::time::timeout(t.header, a.accept(s)).await {
-                            serve_conn(tls, Some(remote), true, t, h).await;
+                            serve_conn(tls, Some(remote), true, t, h, Some(slot)).await;
                         }
                     }
                 }

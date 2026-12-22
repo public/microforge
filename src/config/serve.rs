@@ -56,6 +56,11 @@ pub struct Serve {
     /// Connections at once, per listener; past it, new ones are closed at once.
     #[serde(default = "Serve::default_max_conns")]
     pub max_conns: usize,
+    /// Connections one client address may hold before it has sent a request head; past it, new
+    /// ones from that address are closed at once. Clients behind one proxy share an address:
+    /// raise it if a burst through one proxy is refused.
+    #[serde(default = "Serve::default_anon_per_ip")]
+    pub anon_per_ip: usize,
 }
 
 /// What one server takes on at once, from `[serve]` (mf-gah.4).
@@ -104,11 +109,16 @@ impl Serve {
         512
     }
 
+    fn default_anon_per_ip() -> usize {
+        crate::http::ANON_PER_IP
+    }
+
     pub fn timeouts(&self) -> crate::http::Timeouts {
         crate::http::Timeouts {
             header: std::time::Duration::from_secs(self.header_timeout_s),
             io: std::time::Duration::from_secs(self.io_timeout_s),
             max_conns: self.max_conns,
+            anon_per_ip: self.anon_per_ip,
         }
     }
 
@@ -122,8 +132,8 @@ impl Serve {
         if n != 0 && n != 3 {
             bail!("{}: [serve] tls_listen, tls_cert and tls_key go together", path.display());
         }
-        if [s.max_requests as u64, s.max_push_mib, s.max_tokens as u64, s.mints_per_hour as u64, s.header_timeout_s, s.io_timeout_s, s.max_conns as u64].contains(&0) {
-            bail!("{}: [serve] max_requests, max_push_mib, max_tokens, mints_per_hour, header_timeout_s, io_timeout_s and max_conns are at least 1", path.display());
+        if [s.max_requests as u64, s.max_push_mib, s.max_tokens as u64, s.mints_per_hour as u64, s.header_timeout_s, s.io_timeout_s, s.max_conns as u64, s.anon_per_ip as u64].contains(&0) {
+            bail!("{}: [serve] max_requests, max_push_mib, max_tokens, mints_per_hour, header_timeout_s, io_timeout_s, max_conns and anon_per_ip are at least 1", path.display());
         }
         Ok(s)
     }
@@ -177,4 +187,24 @@ pub fn migrate(root: &Root, listen: &str) -> Result<()> {
         std::fs::rename(&ci_path, root.dir.join("ci.toml.migrated"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod anon_per_ip_tests {
+    use super::*;
+
+    fn load(body: &str) -> Result<Serve> {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("mf.toml");
+        std::fs::write(&path, format!("[serve]\nlisten = \"127.0.0.1:0\"\n{body}")).unwrap();
+        Serve::load(&path)
+    }
+
+    #[test]
+    fn anon_per_ip_defaults_is_set_by_config_and_is_at_least_one() {
+        assert_eq!(load("").unwrap().timeouts().anon_per_ip, crate::http::ANON_PER_IP);
+        assert_eq!(load("anon_per_ip = 5\n").unwrap().timeouts().anon_per_ip, 5);
+        let e = format!("{:#}", load("anon_per_ip = 0\n").unwrap_err());
+        assert!(e.contains("anon_per_ip") && e.contains("at least 1"), "{e}");
+    }
 }

@@ -763,7 +763,7 @@ impl Feed {
         let s = slots.clone();
         // A job's log can go quiet for a long while (a long build): its stream may stall that
         // long, where mf's own API allows minutes.
-        let t = crate::http::Timeouts { header: Duration::from_secs(30), io: Duration::from_secs(3600), max_conns: 256 };
+        let t = crate::http::Timeouts { header: Duration::from_secs(30), io: Duration::from_secs(3600), max_conns: 256, anon_per_ip: crate::http::ANON_PER_IP };
         let server = crate::http::serve(&format!("0.0.0.0:{port}"), None, t, Arc::new(move |req| serve(&s, req))).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e:#}"))?;
         let port = server.addr.port();
         Ok(Feed { port, slots, offered: std::sync::atomic::AtomicBool::new(false) })
