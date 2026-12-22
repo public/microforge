@@ -652,6 +652,12 @@ exit "$code"
 #[derive(Debug, PartialEq)]
 pub enum OutKept {
     Empty,
+    /// Directories and no file (mf-c2uj): a job that made a place for its report and then found
+    /// none to copy there, as `cp report "$MF_OUT/..." || true` does.
+    Hollow,
+    /// A box that ran its job to its end sent none, though it sends one (even empty) after every
+    /// job (mf-c2uj): its upload failed.
+    NotSent,
     Kept { files: usize, bytes: u64, refused: Vec<String> },
     Dropped(String),
 }
@@ -667,6 +673,8 @@ impl OutKept {
                 refused.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
             )),
             OutKept::Dropped(why) => Some(format!("microforge: $MF_OUT: kept nothing: {why}")),
+            OutKept::Hollow => Some("microforge: $MF_OUT: kept nothing: it held only empty directories (a report the job meant to copy there wasn't there?)".to_string()),
+            OutKept::NotSent => Some("microforge: $MF_OUT: kept nothing: the job's box ended without sending it, though the job ran (its upload failed, the box's own line above says how if it could; or the job removed $MF_OUT)".to_string()),
         }
     }
 }
@@ -705,7 +713,7 @@ pub fn collect_out(src: &Path, dest: &Path) -> Result<OutKept> {
         }
     }
     if files.is_empty() && refused.is_empty() {
-        return Ok(OutKept::Empty);
+        return Ok(if dirs.is_empty() { OutKept::Empty } else { OutKept::Hollow });
     }
     refused.sort();
     std::fs::create_dir_all(dest)?;
@@ -1709,15 +1717,33 @@ pub fn out_dir(log_path: &Path) -> PathBuf {
     log_path.with_extension("out")
 }
 
-/// Say in the job's log what came of its $MF_OUT.
+/// Beside a job's log, what mf said of its $MF_OUT when it kept none of it (mf-c2uj): the job's
+/// verdict adds it to its summary, so `mf ci status` says so, not only the log.
+fn out_note(log_path: &Path) -> PathBuf {
+    log_path.with_extension("out-note")
+}
+
+/// Say in the job's log what came of its $MF_OUT; when nothing was kept, in its summary too.
 pub(crate) fn log_out(log_path: &Path, kept: Result<OutKept>) {
+    let nothing = matches!(kept, Ok(OutKept::Dropped(_) | OutKept::Hollow | OutKept::NotSent) | Err(_));
     let line = match kept {
         Ok(k) => k.say(),
         Err(e) => Some(format!("microforge: $MF_OUT: kept nothing: {e:#}")),
     };
     if let Some(l) = line {
         append_log_best_effort(log_path, &format!("\n{l}\n"));
+        if nothing && let Err(e) = std::fs::write(out_note(log_path), l.trim_start_matches("microforge: ")) {
+            eprintln!("mf ci: {}: noting its $MF_OUT for its summary: {e}", log_path.display());
+        }
     }
+}
+
+/// The note `log_out` left for a job's summary, taken (so a later attempt doesn't inherit it).
+fn take_out_note(log_path: &Path) -> Option<String> {
+    let p = out_note(log_path);
+    let note = std::fs::read_to_string(&p).ok()?;
+    remove_file_best_effort(&p);
+    Some(note.chars().take(300).collect())
 }
 
 /// A spawned box's script, with $MF_OUT (mf-pvx.1): an empty directory for the job, sent to mf's
@@ -1725,7 +1751,8 @@ pub(crate) fn log_out(log_path: &Path, kept: Result<OutKept>) {
 fn with_out_upload(prelude: &str, dir: &str) -> String {
     let setup = format!("mkdir -p {dir}/out && export MF_OUT={dir}/out\n");
     let send = format!(
-        r#"if [ -n "$(ls -A {dir}/out 2>/dev/null)" ]; then
+        // Even an empty $MF_OUT is sent (mf-c2uj): mf then knows one that never came failed.
+        r#"if [ -d {dir}/out ]; then
   sent=
   tar -C {dir}/out -cf {dir}/.mf-out.tar . && for i in 1 2 3 4 5; do
     curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-out.tar "$MF_FEED/out" && {{ sent=1; break; }}
@@ -2270,11 +2297,13 @@ fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, Pat
     for (from, _) in ro.iter().chain(overlays) {
         s.push_str(&format!("[ -e {f} ] || {{ echo \"microforge: {fs} is not in this image (mf.toml [ci] ro_binds/overlays)\" >&2; exit 97; }}\n", f = qp(from), fs = from.display()));
     }
+    // Setting them up is the box's, not the job's: failing, it exits 97 as the bootstrap does,
+    // before any of the job (or its $MF_OUT) exists (mf-c2uj review).
     for (from, to) in ro {
-        s.push_str(&format!("mkdir -p \"$(dirname {t})\" && ln -sfn {f} {t}\n", f = qp(from), t = qp(to)));
+        s.push_str(&format!("{{ mkdir -p \"$(dirname {t})\" && ln -sfn {f} {t}; }} || {{ echo \"microforge: linking {fs} into the box failed\" >&2; exit 97; }}\n", f = qp(from), t = qp(to), fs = from.display()));
     }
     for (from, to) in overlays {
-        s.push_str(&format!("mkdir -p {t} && cp -a {f}/. {t}/\n", f = qp(from), t = qp(to)));
+        s.push_str(&format!("{{ mkdir -p {t} && cp -a {f}/. {t}/; }} || {{ echo \"microforge: copying {fs} into the box failed\" >&2; exit 97; }}\n", f = qp(from), t = qp(to), fs = from.display()));
     }
     s.push_str("set +e\n");
     for (k, v) in env {
@@ -2438,6 +2467,11 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
     let summary = match (status, raw_summary.starts_with("exit ")) {
         ("pass" | "fail", true) => job_summary(log).or(failed_step).unwrap_or(raw_summary),
         _ => raw_summary,
+    };
+    // Its $MF_OUT lost (mf-c2uj): no annotations or test counts follow from it, so it's said.
+    let summary = match take_out_note(log) {
+        Some(note) => format!("{summary}; {note}"),
+        None => summary,
     };
     // Its annotations (mf-pvx.2), checked, on the commit; what was wrong, in its log.
     // A test that passed only on retry is a warning on the passed job (mf-wqy.1),
@@ -2820,6 +2854,10 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
         } else if out_tar.exists() {
             let scratch = out_tar.with_extension("unpacked");
             log_out(log_path, unpack_out(out_tar, &scratch, &out_dir(log_path)));
+        } else if matches!(end.ended, ci_spawn::Ended::Exited(c) if c != 97) {
+            // Its job ran to its end, after which the box always sends one (mf-c2uj). Not after 97:
+            // the box's own setup failed (its bootstrap, its binds), and none of the job ran.
+            log_out(log_path, Ok(OutKept::NotSent));
         }
     }
     Ok(match end.ended {
@@ -3507,6 +3545,9 @@ right: 2</failure></testcase>
         std::fs::create_dir(&empty).unwrap();
         assert_eq!(collect_out(&empty, &t.path().join("e2")).unwrap(), OutKept::Empty);
         assert_eq!(OutKept::Empty.say(), None);
+        // Directories and no file (mf-c2uj): said, as nothing kept.
+        std::fs::create_dir_all(t.path().join("hollow/artifacts")).unwrap();
+        assert_eq!(collect_out(&t.path().join("hollow"), &t.path().join("h2")).unwrap(), OutKept::Hollow);
         // Over the file count: nothing kept, and why.
         let many = t.path().join("many");
         std::fs::create_dir(&many).unwrap();
@@ -3567,6 +3608,16 @@ right: 2</failure></testcase>
             let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
             assert!(listed.lines().any(|l| l == "./r.txt"), "{listed}");
         }
+        // An empty $MF_OUT is sent too (mf-c2uj): one that never comes is then an upload that failed.
+        let b = t.path().join("box-empty");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        std::fs::write(b.join("job.sh"), "exit 0\n").unwrap();
+        let dir = b.display().to_string();
+        let script = with_out_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir);
+        std::fs::remove_file(&sent).ok();
+        let o = Command::new("bash").arg("-c").arg(&script).env("MF_FEED", "http://feed").env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(sent.exists(), "an empty $MF_OUT is sent");
     }
 
     #[test]
@@ -5068,6 +5119,59 @@ test -z "$(git ls-remote origin)"
         assert!(asks.lock().unwrap().is_empty(), "no box was ever spawned: the failure was mf's setup, before it");
         let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
         assert_eq!(log.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {log}");
+    }
+
+    #[test]
+    fn a_jobs_mf_out_with_no_file_or_none_sent_is_said_in_its_log_and_its_status() {
+        // mf-c2uj: a job that made $MF_OUT/artifacts and then had no report to copy there, and a
+        // box whose $MF_OUT never reached mf, lost the job's JUnit report without a word: no
+        // annotations, no flaky or quarantine counts, no prior-failure hints followed, silently.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let plan = crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let (gw, _asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [plan, plan]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        for (branch, step, said) in [
+            ("agent/mf-c2uj-hollow", r#"mkdir -p "$MF_OUT/artifacts"; cp nowhere/junit.xml "$MF_OUT/artifacts/" 2>/dev/null || true"#, "$MF_OUT: kept nothing: it held only empty directories"),
+            ("agent/mf-c2uj-unsent", r#"rm -rf "$MF_OUT""#, "$MF_OUT: kept nothing: the job's box ended without sending it, though the job ran"),
+        ] {
+            let workflow = format!("jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: '{step}'\n");
+            let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &workflow);
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+            run_commit(&f.forge, &job, None).unwrap();
+            let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+            assert_eq!(note.status, "pass", "losing $MF_OUT doesn't fail the job: {note:?}");
+            let summary = note.jobs[0].summary.as_deref().unwrap_or_default();
+            assert!(summary.starts_with("exit 0; ") && summary.contains(said), "{branch}: mf ci status says it: {summary}");
+            let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
+            assert!(log.contains(&format!("microforge: {said}")), "{branch}: the job log says it: {log}");
+        }
+        // A box whose own setup fails (a bind its image lacks: exit 97, twice) ran none of the job,
+        // and no $MF_OUT is missed (the mf-c2uj review).
+        let (gw, _asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes-97"), [plan, plan]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\nro_binds = [\"/nonexistent-mf-c2uj:/x\"]\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit_file("agent/mf-c2uj-setup", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-c2uj-setup".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        let summary = note.jobs[0].summary.as_deref().unwrap_or_default();
+        assert!(note.status != "pass" && summary.contains("97") && !summary.contains("$MF_OUT"), "{summary} {note:?}");
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
+        assert!(log.contains("is not in this image") && !log.contains("$MF_OUT: kept nothing"), "{log}");
     }
 
     #[test]
