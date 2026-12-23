@@ -4949,6 +4949,28 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn recovery_reads_every_note_of_a_repo_in_one_batch_not_one_read_per_run() {
+        // mf-tbi2: recovery read each CI note on its own; git::notes_for reads them all in two git
+        // processes. Counted, not timed: no per-run read, one batch for the repo, however many runs.
+        let f = crate::testfx::fx();
+        let mut shas = vec![];
+        for i in 0..40 {
+            let b = format!("agent/mf-tbi2-{i:02}");
+            let sha = f.commit_file(&b, Some("main"), &format!("f{i}"), "x");
+            f.note_on(&sha, &format!("refs/heads/{b}"), "pass", 1, "2000-01-01T00:00:00Z");
+            shas.push(sha);
+        }
+        let (shows, reads) = (crate::git::NOTE_SHOWS.with(|n| n.get()), crate::git::NOTES_READS.with(|n| n.get()));
+        let (marked, _) = interrupted(&f.forge, chrono::Utc::now(), &[]).unwrap();
+        let shows = crate::git::NOTE_SHOWS.with(|n| n.get()) - shows;
+        let reads = crate::git::NOTES_READS.with(|n| n.get()) - reads;
+        // Finished runs: recovery reads each note and has nothing to write, so the counts are the read's own.
+        assert_eq!(marked, 0);
+        assert_eq!(reads, 1, "one batched read of the repo's notes");
+        assert_eq!(shows, 0, "no note read on its own for the {} runs", shas.len());
+    }
+
+    #[test]
     fn a_restart_cuts_off_a_job_waiting_for_room_however_often_and_it_still_runs_again() {
         // 2026-12-13: jobs waiting for room were cut off by each of a night's restarts; past
         // REQUEUE_MAX they ended as errors, though no box of theirs had run. Only a job whose box

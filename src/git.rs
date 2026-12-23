@@ -353,6 +353,8 @@ pub fn commit_message(repo: &Path, sha: &str) -> Result<String> {
 /// The note on `sha`, trimmed, or None: through the repo's open readers (mf-mobl). A failed read
 /// is an error, no longer "no note" (mf-zyms).
 pub fn note_show(repo: &Path, notes_ref: &str, sha: &str) -> Result<Option<String>> {
+    #[cfg(test)]
+    NOTE_SHOWS.with(|n| n.set(n.get() + 1));
     crate::git_reads::note(repo, notes_ref, sha)
 }
 
@@ -368,6 +370,8 @@ pub fn note_list(repo: &Path, notes_ref: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 thread_local! {
     // How many times this thread has read a repo's notes (a test's, to see a read per repo, not per run).
+    // How many single-note reads (`note_show`) this thread has made (mf-tbi2: recovery makes none per run).
+    pub static NOTE_SHOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub static NOTES_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

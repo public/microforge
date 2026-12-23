@@ -631,8 +631,24 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
                 continue;
             }
         };
+        // Every note in two git processes, not one read per run (mf-tbi2).
+        let mut raw = match git::notes_for(&repo, crate::base::CI_NOTES, &shas) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("mf ci: recovery: reading {name}'s CI notes: {e:#}; its runs are left as they are");
+                continue;
+            }
+        };
         for sha in shas {
-            match interrupted_one(forge, since, alive, &waiting, &name, &repo, &sha) {
+            let Some(text) = raw.remove(&sha) else { continue };
+            let note = match serde_json::from_str::<CiNote>(&text) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("mf ci: {name}@{}: reading its CI note for recovery: bad CI note: {e}; left as it is", &sha[..12.min(sha.len())]);
+                    continue;
+                }
+            };
+            match interrupted_one(forge, since, alive, &waiting, &name, &repo, note, &sha) {
                 Ok(Some(Recovered::Marked)) => n += 1,
                 Ok(Some(Recovered::Adopted)) => adopted.push((name.clone(), sha.clone())),
                 Ok(None) => {}
@@ -653,16 +669,8 @@ enum Recovered {
 
 /// Recovers one commit's run, if a gone worker left it queued or running (see `interrupted`).
 #[allow(clippy::too_many_arguments)]
-fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String], waiting: &std::collections::HashSet<(String, String)>, name: &str, repo: &Path, sha: &str) -> Result<Option<Recovered>> {
+fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String], waiting: &std::collections::HashSet<(String, String)>, name: &str, repo: &Path, mut note: CiNote, sha: &str) -> Result<Option<Recovered>> {
     let (name, sha) = (name.to_string(), sha.to_string());
-    let mut note = match forge.ci_note(repo, &sha) {
-        Ok(Some(n)) => n,
-        Ok(None) => return Ok(None),
-        Err(e) => {
-            eprintln!("mf ci: {name}@{}: reading its CI note for recovery: {e:?}; left as it is", &sha[..12.min(sha.len())]);
-            return Ok(None);
-        }
-    };
     if note.status != "queued" && note.status != "running" {
         return Ok(None);
     }
