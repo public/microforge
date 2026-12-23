@@ -533,7 +533,12 @@ impl Lfs {
             self.put_object(oid, got, tmp.path(), &mut times).map_err(Error::Internal)?;
         }
         // The record, under the lock, with a last look: if the object was skipped as stored but a
-        // pass has since removed its last holder (and so its manifest), it's put again here.
+        // pass has since removed its last holder (and so its manifest), it's put again here. And
+        // an object this upload put itself, outside the lock, may have been put in the gap of a
+        // pass that had dropped its record and then deletes the manifest it judged: the manifest
+        // is read back here, and put again if it's gone (mf-ut29).
+        #[cfg(test)]
+        tests::before_record(&self.root);
         let started = std::time::Instant::now();
         crate::store::with_file_lock(&self.gc_lock(), || -> anyhow::Result<()> {
             times.lock_ms = millis(started.elapsed());
@@ -546,7 +551,12 @@ impl Lfs {
                 return Ok(());
             }
             times.record_ms += millis(started.elapsed());
-            if stored && crate::store::lfs_holders(&c, oid)? == 0 {
+            let gone_since = if stored {
+                crate::store::lfs_holders(&c, oid)? == 0
+            } else {
+                self.read_manifest(&self.s3.key(&format!("lfs/manifests/{oid}"))).is_err()
+            };
+            if gone_since {
                 self.put_object(oid, got, tmp.path(), &mut times)?;
             }
             let started = std::time::Instant::now();

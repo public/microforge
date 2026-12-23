@@ -150,6 +150,17 @@
         }
     }
 
+    /// Called by an upload after it has put the object and before it takes the GC lock (its tests):
+    /// where a pass that dropped the object's record earlier would delete what the upload just put.
+    type BeforeRecord = Box<dyn Fn(&Path) + Send>;
+    static BEFORE_RECORD: std::sync::Mutex<Option<BeforeRecord>> = std::sync::Mutex::new(None);
+
+    pub(super) fn before_record(root: &Path) {
+        if let Some(f) = BEFORE_RECORD.lock().unwrap().as_ref() {
+            f(root);
+        }
+    }
+
     fn writer() -> Principal {
         Principal { read_only: false, agent: Some("dev".into()), ..read_only() }
     }
@@ -511,6 +522,73 @@
         assert!(first >= 12, "twelve uploads at once opened twelve connections, got {first}");
         batch(12);
         assert_eq!(s3.connections.load(Ordering::SeqCst), first, "the second batch reused the first's connections; one idle per host would have opened eleven more");
+    }
+
+    #[test]
+    fn an_upload_whose_manifest_a_pass_deletes_after_the_put_puts_it_again() {
+        // mf-ut29: a pass drops an object's record and (still holding the lock) deletes its manifest;
+        // an upload of the same object that read the record as gone has put the manifest in the gap,
+        // and the pass's delete then removes it. The upload took the lock afterwards and recorded
+        // the object as held, with nothing in the store: silent data loss. It reads the manifest
+        // back under the lock, and puts it again.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("lost to a pass\n");
+        let oid = upload(&l, "r", &body);
+        // The pass's first step, as gc_locked does it: the record is dropped.
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::lfs_forget_claim(&c, "r", &oid).unwrap();
+        // The upload then sees no holder, puts the object, and before it takes the lock the pass
+        // deletes the manifest it judged.
+        let mine = f.forge.root.dir.clone();
+        let (s3_objects, key) = (s3.objects.clone(), format!("mf/lfs/manifests/{oid}"));
+        *BEFORE_RECORD.lock().unwrap() = Some(Box::new(move |root| {
+            if root == mine.as_path() {
+                assert!(s3_objects.lock().unwrap().remove(&key).is_some(), "the upload had put the manifest");
+            }
+        }));
+        let l2 = lfs(&f, &s3, 1 << 20);
+        let r = l2.upload("r", &oid, body.len() as u64, &mut Cursor::new(&body[..]));
+        *BEFORE_RECORD.lock().unwrap() = None;
+        r.unwrap();
+        assert!(has_manifest(&s3, &oid), "the manifest is in the store again");
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64), "and the repo holds it");
+        let (mut f2, n) = l.download("r", &oid).unwrap();
+        let mut got = vec![];
+        std::io::Read::read_to_end(&mut f2, &mut got).unwrap();
+        assert_eq!((got, n), (body.clone(), body.len() as u64));
+    }
+
+    #[test]
+    fn an_upload_that_skipped_the_put_because_the_object_was_stored_puts_it_when_a_pass_deletes_it_after() {
+        // mf-ut29, the other race: repo "a" holds the object, so repo "b"'s upload skips the put.
+        // Before it takes the lock, a pass drops a's record (the last holder) and deletes the
+        // manifest. Under the lock the upload sees no holder and puts the object again.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("skipped then deleted\n");
+        let oid = upload(&l, "a", &body);
+        let mine = f.forge.root.dir.clone();
+        let (s3_objects, key, oid2) = (s3.objects.clone(), format!("mf/lfs/manifests/{oid}"), oid.clone());
+        *BEFORE_RECORD.lock().unwrap() = Some(Box::new(move |root| {
+            if root == mine.as_path() {
+                let c = crate::store::open(root).unwrap();
+                crate::store::lfs_forget_claim(&c, "a", &oid2).unwrap();
+                assert!(s3_objects.lock().unwrap().remove(&key).is_some(), "the manifest was there to delete");
+            }
+        }));
+        let l2 = lfs(&f, &s3, 1 << 20);
+        let r = l2.upload("b", &oid, body.len() as u64, &mut Cursor::new(&body[..]));
+        *BEFORE_RECORD.lock().unwrap() = None;
+        r.unwrap();
+        assert!(has_manifest(&s3, &oid), "the manifest is in the store again");
+        assert_eq!(l.held("b", &oid).unwrap(), Some(body.len() as u64));
+        let (mut f2, n) = l.download("b", &oid).unwrap();
+        let mut got = vec![];
+        std::io::Read::read_to_end(&mut f2, &mut got).unwrap();
+        assert_eq!((got, n), (body.clone(), body.len() as u64));
     }
 
     #[test]

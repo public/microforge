@@ -220,6 +220,7 @@ is still process-local, and why it's safe while there is one process:
 | `lfs.rs` `CACHE_BYTES` | each LFS cache directory's size, measured once and kept up to date by puts, so a put doesn't walk the cache (2026-12-12: walks under the lock held requests up to 140 s) | one server puts into its cache under the cache's file lock | another process's puts go uncounted until the next walk: at worst the cache runs over its cap until then |
 | `forge.rs` `QUEUE_BUILDING` | each repo's merge queue view and whole-board build in progress (separate keys), so one runs at a time and a dirty-read burst claims one slot before spawning a thread (mf-jvr, mf-cv9) | one server builds, as it serves the reads and runs two warmer threads (merge queue and board apart) | each process has its own: at worst two processes build at once |
 | `wake.rs` `BEFORE_CLAIM` | (tests only, mf-msr9) a hook between a main-move call's check and its claim of the told mark, so a test holds two overlapping calls there | tests | tests |
+| `lfs/tests.rs` `BEFORE_RECORD` | (tests only, mf-ut29) a hook between an upload's put of its object and its taking of the GC lock, where a test runs what a pass would delete | tests | tests |
 | `wake.rs` `CLAIMED` | (tests only, mf-msr9) the (main, ref) of each told mark a call claimed, so a test counts them | tests | tests |
 | `forge.rs` `QUEUE_BUILDS` | (tests only) how many queue builds each repo has had | tests | tests |
 | `forge.rs` `BOARD_BUILD_TEST` | (tests only) per-repo board builds in flight/peak/count | tests | tests |
