@@ -98,11 +98,13 @@ zone:
   # definition: the public name needs `wicket names rebind` (STANDING-PROGRAM.md).
   accept_from: [mf-dev, wicket-dev, wicket-review, wicket-coordinator, microforge-coordinator, footprint-coordinator]
   # CI job boxes' warm cargo build directories (mf-9yp, wicket wk-5zfcz): lends keys under
-  # mf-ci/v1/ to the job boxes mf spawns (mf builds mf-ci/v1/<repo>/<job>/<path>/<image>/<toolchain>).
+  # mf-ci/v2/ to the job boxes mf spawns (mf builds mf-ci/v2/<repo>/<job>/<path>/<image>/<toolchain>).
+  # v2 (mf-b5nw): v1 bases had grown to 20 GB per node; a new version starts every node empty once
+  # (old bases expire by themselves). Keep in step with ci_spawn::WARM_KEY_PREFIX (a test checks).
   # Only main's runs publish a new base; branches and queue candidates read it. Mounts nothing in
   # mf's own box.
   warm:
-    - { path: /workspace/target, key_prefix: "mf-ci/v1/", publish: true }
+    - { path: /workspace/target, key_prefix: "mf-ci/v2/", publish: true }
   volumes:
     # Every byte of state: repos, notes, mf.db (tokens, CI's spool), the TLS certificate, logs and packages. Kept on
     # its node with no retention.

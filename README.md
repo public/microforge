@@ -688,7 +688,7 @@ git config --global credential.https://home1.local:20000.helper \
   off. Paths are as wicket takes them (absolute under `/workspace`, segments of `a-z`, `0-9`, `_`
   and `-`, a leading `.` allowed), never mf's own (`work`, `out`, `job.sh`, `run.sh`, `.mf*`), none
   twice or inside another, at most 4. The workflow names the directory, nothing else: mf builds
-  the key (`mf-ci/v1/<repo>/<job>/<path>/<image>/<toolchain>`) and decides whether a run publishes
+  the key (`mf-ci/v2/<repo>/<job>/<path>/<image>/<toolchain>`) and decides whether a run publishes
   as for `warm_target`, so a branch's workflow can name a warm directory but never publish one.
   Each path must also be declared in mf's own zone (a `key_prefix` entry for that path, as
   `deploy/wicket/mf.yaml` has for `/workspace/target`): wicket refuses one it doesn't, and the job

@@ -1082,12 +1082,20 @@
 
     #[test]
     fn a_warm_key_is_one_wickets_key_prefix_accepts() {
+        // mf-b5nw: the prefix mf builds keys under is the one mf.yaml declares, or wicket refuses every box.
+        {
+            let y: serde_yaml::Value = serde_yaml::from_str(include_str!("../../deploy/wicket/mf.yaml")).unwrap();
+            let warm = y["zone"]["warm"].as_sequence().unwrap();
+            let entry = warm.iter().find(|w| w["path"].as_str() == Some("/workspace/target")).unwrap();
+            assert_eq!(entry["key_prefix"].as_str(), Some(WARM_KEY_PREFIX));
+            assert!(warm_key("r", "j", "/workspace/target", None, None).starts_with(WARM_KEY_PREFIX));
+        }
         // mf-9yp: wicket refuses the box at start unless the key is under the zone's key_prefix
         // and every '/'-separated segment is non-empty and not '.' or '..' (WarmDir::key_under_prefix).
         // A leading '/' on the path once made "…/tests//workspace/target/…" and stopped all CI.
         for (job, image, tc) in [("ci/test", Some("ci@sha256:ab"), Some("1.90")), ("tests/tests", None, None)] {
             let key = &warm_dirs("microforge", job, image, tc, "refs/heads/main")[0].key;
-            assert!(key.starts_with("mf-ci/v1/"), "{key}");
+            assert!(key.starts_with("mf-ci/v2/"), "{key}");
             assert!(key.split('/').all(|s| !s.is_empty() && s != "." && s != ".."), "{key}");
         }
     }
@@ -1097,7 +1105,7 @@
         // mf-9yp: wicket's zone.warm. A branch reads main's base and discards its writes.
         let on = |git_ref: &str| warm_dirs("wicket", "tests/tests", Some("ci@sha256:ab"), Some("1.90"), git_ref);
         let main = on("refs/heads/main");
-        assert_eq!(main, vec![Warm { path: "/workspace/target".into(), key: "mf-ci/v1/wicket/tests/tests/workspace/target/ci@sha256:ab/1.90".into(), publish: true }]);
+        assert_eq!(main, vec![Warm { path: "/workspace/target".into(), key: "mf-ci/v2/wicket/tests/tests/workspace/target/ci@sha256:ab/1.90".into(), publish: true }]);
         // A merge queue candidate publishes too: main keeps the jobs it passed there and never runs them.
         for r in ["refs/mf/queue/7", "refs/mf/queue/1234"] {
             assert_eq!(on(r), main, "{r} publishes main's key");
@@ -1135,7 +1143,7 @@
         // Each job's log says what it asked for (mf-9yp.2).
         let log = |i: usize| std::fs::read_to_string(root.path().join(format!("log{i}"))).unwrap();
         let (with, without) = (log(0), log(1));
-        assert!(with.contains("microforge: warm: asked for /workspace/target (key mf-ci/v1/r/j/workspace/target/") && with.contains("read-only"), "{with}");
+        assert!(with.contains("microforge: warm: asked for /workspace/target (key mf-ci/v2/r/j/workspace/target/") && with.contains("read-only"), "{with}");
         assert!(without.contains("microforge: warm: none asked for"), "{without}");
     }
 
@@ -1143,7 +1151,7 @@
     fn the_warm_report_says_what_was_asked_what_wicket_refused_and_what_spawn_said() {
         let main = warm_dirs("r", "j", None, None, crate::base::MAIN);
         let r = warm_report(&main, &main, "started run_1");
-        assert!(r.contains("asked for /workspace/target (key mf-ci/v1/r/j/workspace/target/default-image/default-toolchain, publishes when the box ends)"), "{r}");
+        assert!(r.contains("asked for /workspace/target (key mf-ci/v2/r/j/workspace/target/default-image/default-toolchain, publishes when the box ends)"), "{r}");
         assert!(!r.contains("spawn's answer"), "spawn said nothing of warm: {r}");
         let branch = warm_dirs("r", "j", None, None, "refs/heads/agent/x");
         assert!(warm_report(&branch, &branch, "").contains("read-only: its writes are discarded"));
@@ -1951,7 +1959,7 @@
         // optimisation: one line in the job log, then the box starts cold; a second refusal isn't swallowed.
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let refusal = "starting the job's box: gateway spawn: not started: this zone can't be started, with or without approval:\n- warm directory /workspace/target (key \"mf-ci/v1/microforge/ci/test//workspace/target\"): not one this zone declares, so its box would start a new cache";
+        let refusal = "starting the job's box: gateway spawn: not started: this zone can't be started, with or without approval:\n- warm directory /workspace/target (key \"mf-ci/v2/microforge/ci/test//workspace/target\"): not one this zone declares, so its box would start a new cache";
         let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
         let dir = job_dir("true");
         let log = root.path().join("job.log");

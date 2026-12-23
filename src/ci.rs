@@ -5735,7 +5735,7 @@ test -z "$(git ls-remote origin)"
         let warm = a[0].4.as_array().unwrap_or_else(|| panic!("the warm profile's box asks for a warm directory: {a:?}"));
         assert_eq!((warm.len(), warm[0]["path"].as_str(), warm[0]["publish"].as_bool()), (1, Some("/workspace/target"), Some(false)));
         let key = warm[0]["key"].as_str().unwrap();
-        assert!(key.starts_with("mf-ci/v1/r/") && key.ends_with("/workspace/target/default-image/1.90"), "{key}");
+        assert!(key.starts_with("mf-ci/v2/r/") && key.ends_with("/workspace/target/default-image/1.90"), "{key}");
         assert!(a[1].4.is_null(), "a profile without warm_target asks for none: {:?}", a[1].4);
         let run_sh = |i: usize| std::fs::read_to_string(boxes.join(format!("box{i}/run.sh"))).unwrap();
         assert!(run_sh(0).contains("export CARGO_TARGET_DIR=/workspace/target"), "{}", run_sh(0));
@@ -5860,7 +5860,7 @@ test -z "$(git ls-remote origin)"
         }
         let a = asks.lock().unwrap().clone();
         assert_eq!(a.len(), 6, "{a:?}");
-        let key = |job: &str, path: &str| format!("mf-ci/v1/r/ci/{job}/workspace/{path}/default-image/1.90");
+        let key = |job: &str, path: &str| format!("mf-ci/v2/r/ci/{job}/workspace/{path}/default-image/1.90");
         for (run, publish) in [(0, false), (1, true)] {
             let (ja, jb, jc) = (&a[run * 3].4, &a[run * 3 + 1].4, &a[run * 3 + 2].4);
             assert_eq!(ja, &serde_json::json!([{ "path": "/workspace/target", "key": key("a", "target"), "publish": publish }]), "none declared: the profile's default");

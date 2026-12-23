@@ -1619,9 +1619,13 @@ pub const BOX_DIR: &str = "/workspace";
 /// non-empty and not `.` or `..`, so the path goes in without its leading slash
 /// (`workspace/target`, not `/workspace/target`, which would make an empty segment and get every
 /// job box refused at start).
+/// The version prefix of every warm key; deploy/wicket/mf.yaml's `warm: key_prefix` must declare it
+/// (a test holds them together). Bump it to start every node from an empty base (mf-b5nw).
+pub const WARM_KEY_PREFIX: &str = "mf-ci/v2/";
+
 pub fn warm_key(repo: &str, job: &str, path: &str, image: Option<&str>, toolchain: Option<&str>) -> String {
     let path = path.trim_matches('/');
-    format!("mf-ci/v1/{repo}/{job}/{path}/{}/{}", image.unwrap_or("default-image"), toolchain.unwrap_or("default-toolchain"))
+    format!("{WARM_KEY_PREFIX}{repo}/{job}/{path}/{}/{}", image.unwrap_or("default-image"), toolchain.unwrap_or("default-toolchain"))
 }
 
 /// The job box's warm directories (mf-9yp): its cargo build directory, published only by a run on
