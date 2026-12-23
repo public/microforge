@@ -831,6 +831,25 @@ pub fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
     Ok(run(c)?.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
 }
 
+/// The diff from `from` to `to` limited to `paths` (taken literally), as git prints it.
+pub fn diff_of_paths(repo: &Path, from: &str, to: &str, paths: &[String]) -> Result<String> {
+    let mut c = git(repo);
+    c.args(["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to, "--"]);
+    for p in paths {
+        c.arg(format!(":(literal){p}"));
+    }
+    run(c)
+}
+
+/// A commit's subject and author name.
+pub fn subject_and_author(repo: &Path, sha: &str) -> Result<(String, String)> {
+    let mut c = git(repo);
+    c.args(["log", "-1", "--format=%an%n%s", sha]);
+    let out = run(c)?;
+    let (author, subject) = out.split_once('\n').unwrap_or((&out, ""));
+    Ok((subject.to_string(), author.to_string()))
+}
+
 /// The names in a commit's top tree.
 pub fn tree_entries(repo: &Path, commit: &str) -> Result<Vec<String>> {
     let mut c = git(repo);

@@ -475,7 +475,16 @@ git config --global credential.https://home1.local:20000.helper \
   one-time link (10 minutes) to open in their browser. Approvals ask that person to approve one
   exact action with it: `mf passkey approve "<action>" [--wait S]` prints a link; the page shows the
   action and signs a challenge bound to that text, and mf keeps what was signed. `mf passkey list`
-  and `revoke` manage them. ES256 passkeys only, with user verification. The pages and their two
+  and `revoke` manage them. A merge that changes human-only paths is approved the same way (mf-sxdi):
+  the queue asks as soon as the branch is approved and green (it stays out of the queue until the
+  approval exists, then queues itself), and the signed text names the commit, the protected paths
+  and a sha256 of what the merge changes in them (each path's blob in main and in the branch, worked
+  out by mf from the repo, never from the page), so a changed protected file, or main changing it,
+  is another action the old approval doesn't cover. The approval page (`/ui/approve/<id>`) shows
+  that protected diff first and in full, then the branch's title, author, reviewer and a link to the
+  whole diff; the diff block wraps or scrolls inside itself, so the page doesn't scroll sideways on
+  a phone. If main or the branch moved since the ask, the page says so and doesn't offer to sign.
+  ES256 passkeys only, with user verification. The pages and their two
   ceremony endpoints need no token (an enrolment has its code, an approval needs the person's
   passkey); everything else does. Human-only paths (mf-spl.1) will ask for these approvals.
   `<origin>/ui/signin` signs a browser in with a passkey: a session cookie (12 hours, HttpOnly,

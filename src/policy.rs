@@ -113,11 +113,38 @@ pub fn human_only_changes(repo: &Path, main: Option<&str>, sha: &str) -> Result<
     Ok(crate::git::changed_paths(repo, from, sha)?.into_iter().filter(|f| pats.iter().any(|p| matches(p, f))).collect())
 }
 
-/// The exact action a person approves to let such a merge through.
-pub fn merge_action(repo: &str, git_ref: &str, sha: &str, paths: &[String]) -> String {
+/// A digest of what a merge of `sha` changes in `paths` against `main`: each path with its blob in
+/// main and in `sha`. mf computes it from the repo itself, never from what a page or a caller says,
+/// and it goes into the action a person signs (mf-sxdi.2), so the signature covers the protected
+/// change, not only the commit's name: a protected blob that changes makes another action.
+pub fn protected_digest(repo: &Path, main: Option<&str>, sha: &str, paths: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let blob = |c: Option<&str>, p: &str| c.and_then(|c| crate::git::blob_id(repo, c, p).ok().flatten()).unwrap_or_else(|| "none".into());
+    let mut h = Sha256::new();
+    let mut sorted: Vec<&String> = paths.iter().collect();
+    sorted.sort();
+    for p in sorted {
+        h.update(format!("{p}\0{}\0{}\n", blob(main, p), blob(Some(sha), p)));
+    }
+    hex::encode(h.finalize())
+}
+
+/// The exact action a person approves to let such a merge through: it names the commit, the
+/// protected paths and `digest` (`protected_digest`) of their change.
+pub fn merge_action(repo: &str, git_ref: &str, sha: &str, paths: &[String], digest: &str) -> String {
     let shown: Vec<&str> = paths.iter().take(20).map(String::as_str).collect();
     let more = if paths.len() > shown.len() { format!(" and {} more", paths.len() - shown.len()) } else { String::new() };
-    format!("merge {git_ref} at {sha} into main of {repo}, changing human-only paths: {}{more}", shown.join(", "))
+    format!("merge {git_ref} at {sha} into main of {repo}, changing human-only paths: {}{more} (diff {digest})", shown.join(", "))
+}
+
+/// The ref, commit, repo and diff digest an action made by `merge_action` names.
+pub fn parse_merge_action(action: &str) -> Option<(String, String, String, String)> {
+    let rest = action.strip_prefix("merge ")?;
+    let (git_ref, rest) = rest.split_once(" at ")?;
+    let (sha, rest) = rest.split_once(" into main of ")?;
+    let (repo, rest) = rest.split_once(", changing human-only paths: ")?;
+    let digest = rest.rsplit_once("(diff ")?.1.strip_suffix(')')?;
+    (sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) && digest.len() == 64).then(|| (git_ref.to_string(), sha.to_string(), repo.to_string(), digest.to_string()))
 }
 
 /// The commit an approved merge action names (`merge <ref> at <sha> into ...`), if it is for
@@ -165,14 +192,14 @@ mod tests {
     #[test]
     fn an_approval_names_its_commit_and_the_rest_must_read_the_same() {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
-        let old = super::merge_action("mf", "refs/heads/x", &a, &["deploy/m.toml".into()]);
-        let new = super::merge_action("mf", "refs/heads/x", &b, &["deploy/m.toml".into()]);
+        let old = super::merge_action("mf", "refs/heads/x", &a, &["deploy/m.toml".into()], &"d".repeat(64));
+        let new = super::merge_action("mf", "refs/heads/x", &b, &["deploy/m.toml".into()], &"d".repeat(64));
         assert_eq!(approved_sha(&old, &new, "refs/heads/x", &b), Some(a.as_str()));
         // Another branch, repo or set of paths is another action.
         assert_eq!(approved_sha(&old, &new, "refs/heads/y", &b), None);
-        let other_paths = super::merge_action("mf", "refs/heads/x", &b, &["deploy/m.toml".into(), ".mf/policy.toml".into()]);
+        let other_paths = super::merge_action("mf", "refs/heads/x", &b, &["deploy/m.toml".into(), ".mf/policy.toml".into()], &"d".repeat(64));
         assert_eq!(approved_sha(&old, &other_paths, "refs/heads/x", &b), None);
-        let other_repo = super::merge_action("other", "refs/heads/x", &b, &["deploy/m.toml".into()]);
+        let other_repo = super::merge_action("other", "refs/heads/x", &b, &["deploy/m.toml".into()], &"d".repeat(64));
         assert_eq!(approved_sha(&old, &other_repo, "refs/heads/x", &b), None);
         // The same commit is approval_for's exact match, not a carry-over.
         assert_eq!(approved_sha(&new, &new, "refs/heads/x", &b), None);

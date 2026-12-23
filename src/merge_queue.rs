@@ -458,7 +458,7 @@ pub(crate) fn passkey_needed(forge: &Forge, repo_dir: &Path, repo: &str, full: &
     if paths.is_empty() {
         return Ok(None);
     }
-    let action = crate::policy::merge_action(repo, full, sha, &paths);
+    let action = crate::policy::merge_action(repo, full, sha, &paths, &crate::policy::protected_digest(repo_dir, main.as_deref(), sha, &paths));
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
     if approvals.approved_starting(user, &format!("merge {full} at {sha} ")).map_err(|e| anyhow::anyhow!("{e:?}"))?.iter().any(|(_, a)| *a == action) {
         return Ok(None);
@@ -497,7 +497,8 @@ pub(crate) fn passkey_ask_state(forge: &Forge, repo_dir: &Path, repo: &str, full
 pub(crate) fn ask_passkey(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, paths: &[String], user: &str, by: &str) -> String {
     use crate::approvals::Approvals;
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
-    let text = crate::policy::merge_action(repo, full, sha, paths);
+    let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN).ok().flatten();
+    let text = crate::policy::merge_action(repo, full, sha, paths, &crate::policy::protected_digest(repo_dir, main.as_deref(), sha, paths));
     let digest = protected_digest(repo_dir, sha, paths);
     let c = crate::store::open(&forge.root.dir).ok();
     let mut superseded = false;

@@ -1067,7 +1067,8 @@ impl Forge {
         let human_only = crate::policy::human_only_changes(&repo, main.as_deref(), &sha)?;
         let mut approval = None;
         if !human_only.is_empty() {
-            let action_text = crate::policy::merge_action(repo_name, &full, &sha, &human_only);
+            let digest = crate::policy::protected_digest(&repo, main.as_deref(), &sha, &human_only);
+            let action_text = crate::policy::merge_action(repo_name, &full, &sha, &human_only, &digest);
             let carried = self.approval_carried_over(&repo, p, &full, &sha, main.as_deref(), &human_only, &action_text, approvals)?;
             let found: std::result::Result<String, Value> = match carried {
                 Some(id) => Ok(id),

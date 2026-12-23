@@ -2299,7 +2299,8 @@
     /// The passkey approval waiting for a head's merge, by the action text: approved by the person.
     fn passkey_approved(f: &crate::testfx::Fx, full: &str, sha: &str) {
         let paths = crate::policy::human_only_changes(&f.bare, git::resolve(&f.bare, MAIN).unwrap().as_deref(), sha).unwrap();
-        let action = crate::policy::merge_action("r", full, sha, &paths);
+        let main = git::resolve(&f.bare, MAIN).unwrap();
+        let action = crate::policy::merge_action("r", full, sha, &paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, &paths));
         let n = crate::store::open(&f.forge.root.dir).unwrap().execute("UPDATE approvals SET state = 'approved' WHERE action = ?1", [&action]).unwrap();
         assert_eq!(n, 1, "an approval was asked for {action}");
     }
@@ -2432,7 +2433,8 @@
     }
 
     fn approve_passkey(f: &crate::testfx::Fx, id: &str, full: &str, sha: &str, paths: &[String], state: &str) {
-        let action = crate::policy::merge_action("r", full, sha, paths);
+        let main = git::resolve(&f.bare, MAIN).unwrap();
+        let action = crate::policy::merge_action("r", full, sha, paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, paths));
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         let now = chrono::Utc::now().timestamp();
         c.execute(
