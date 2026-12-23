@@ -30,14 +30,25 @@ fn jobs_are_offered_main_then_queue_then_branch_each_oldest_commit_first() {
 }
 
 #[test]
-fn a_branch_job_that_has_waited_ten_minutes_ranks_as_a_queue_job() {
+fn a_branch_job_that_has_waited_ten_minutes_goes_ahead_of_branches_never_of_main_or_the_queue() {
+    // mf-0qt4: promoted to the queue class, a backlog of old branch jobs (older commits) ran before
+    // a fresh candidate. Aging now lifts a branch job above other branch jobs only.
     let t = Instant::now();
     let old = t.checked_sub(AGE_AFTER + Duration::from_millis(10)).unwrap();
-    let o = Order { items: vec![item(1, 1, 5, t), item(2, 2, 7, old), item(3, 0, 9, t)] };
+    // 1 a queue candidate, 2 an aged branch job with an older commit, 3 main's, 4 a young branch job with an older commit still.
+    let o = Order { items: vec![item(1, 1, 5, t), item(2, 2, 7, old), item(3, 0, 9, t), item(4, 2, 1, t)] };
     let ids = o.sorted(t).iter().map(|i| i.id).collect::<Vec<_>>();
-    assert_eq!(ids, [3, 1, 2], "the aged branch job joins the queue class, behind the older queue commit");
-    let o = Order { items: vec![item(1, 1, 8, t), item(2, 2, 7, old)] };
-    assert_eq!(o.sorted(t).iter().map(|i| i.id).collect::<Vec<_>>(), [2, 1], "and ahead of a younger queue commit");
+    assert_eq!(ids, [3, 1, 2, 4], "main, the candidate, then the aged branch job ahead of the younger branch job with the older commit");
+    // A backlog of old branch jobs and a fresh candidate: the candidate is offered first.
+    let mut items: Vec<Item> = (10..20).map(|i| item(i, 2, 1, old)).collect();
+    items.push(item(99, 1, 500, t));
+    let mut o = Order { items };
+    let mut first = None;
+    o.walk(t, &mut |i| {
+        first.get_or_insert(i.id);
+        Answer::Refused(Refusal::Cap, "may start at most 8 boxes".into())
+    });
+    assert_eq!(first, Some(99), "the fresh candidate is admitted before every old branch job");
 }
 
 #[test]
@@ -120,11 +131,11 @@ fn the_order_depends_on_the_jobs_only_not_on_when_they_joined() {
     let t = Instant::now();
     let mut rng = StdRng::seed_from_u64(7);
     let items: Vec<Item> = (0..40).map(|i| item(i, rng.gen_range(0..3), rng.gen_range(0..10), t.checked_sub(Duration::from_millis(rng.gen_range(0..600))).unwrap())).collect();
-    let want = Order { items: items.clone() }.sorted(t).iter().map(|i| (i.rank_class(t), i.age, i.id)).collect::<Vec<_>>();
+    let want = Order { items: items.clone() }.sorted(t).iter().map(|i| i.order_key(t)).collect::<Vec<_>>();
     for _ in 0..20 {
         let mut shuffled = items.clone();
         shuffled.shuffle(&mut rng);
-        let got = Order { items: shuffled }.sorted(t).iter().map(|i| (i.rank_class(t), i.age, i.id)).collect::<Vec<_>>();
+        let got = Order { items: shuffled }.sorted(t).iter().map(|i| i.order_key(t)).collect::<Vec<_>>();
         assert_eq!(got, want);
     }
 }
@@ -194,7 +205,7 @@ fn a_property_test_over_a_fake_wicket_nothing_idles_nothing_is_overtaken_and_eve
                 }
                 a
             });
-            let key = |i: &Item| (i.rank_class(now), i.age, i.id);
+            let key = |i: &Item| i.order_key(now);
             // A job of main's or a queue's, refused for room within its block, is never overtaken.
             for s in &started {
                 let sk = key(sorted_before.iter().find(|i| i.id == *s).unwrap());

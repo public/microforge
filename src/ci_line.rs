@@ -6,7 +6,8 @@
 //! [`OFFER_EVERY`], giving each job its turn in order and stopping on wicket's cap or a transient
 //! refusal. A job that doesn't fit and is main's or a merge queue candidate's blocks the jobs behind
 //! it for [`BLOCK_MAX`]; a branch job that doesn't fit is overtaken (BestEffortFIFO), and a branch
-//! job that has waited [`AGE_AFTER`] counts as a queue job, so it can't starve.
+//! job that has waited [`AGE_AFTER`] goes ahead of the other branch jobs (never of main's or the
+//! queue's, mf-0qt4), so it can't starve behind newer branches.
 //!
 //! The order and the walk are plain data ([`Order`]), so a test drives them with a fake wicket and
 //! a clock of its own; [`Line`] only adds the threads' handshake around them.
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 /// A branch job's class: after main's (0) and a merge queue candidate's (1).
 pub const CLASS_BRANCH: u8 = 2;
 
-/// How long a branch job waits before it ranks as a queue job's (mf-h19).
+/// How long a branch job waits before it goes ahead of the other branch jobs (mf-h19, mf-0qt4).
 pub const AGE_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(600) };
 /// How long a main or queue job that doesn't fit blocks the jobs behind it, from its first refusal
 /// at the front (mf-126's hold, 2026-12-13: wicket's 7 GB test box with n2 down held every branch
@@ -81,9 +82,22 @@ pub struct Item {
 }
 
 impl Item {
-    /// The class it ranks as now: a branch job that has waited AGE_AFTER ranks as a queue job.
-    pub fn rank_class(&self, now: Instant) -> u8 {
-        if self.class > 1 && now.saturating_duration_since(self.since) >= AGE_AFTER { 1 } else { self.class }
+    /// The class it ranks as: main's 0, a queue candidate's 1, a branch's 2. Waiting never changes
+    /// it (mf-0qt4: an aged branch job ranked as a queue job's and, with the older commit, ran
+    /// before a fresh candidate).
+    pub fn rank_class(&self, _now: Instant) -> u8 {
+        self.class
+    }
+
+    /// Whether it is a branch job that has waited AGE_AFTER: it goes ahead of the other branch jobs,
+    /// never ahead of main's or the queue's.
+    pub fn aged(&self, now: Instant) -> bool {
+        self.class > 1 && now.saturating_duration_since(self.since) >= AGE_AFTER
+    }
+
+    /// The order's key: (class, aged first within its class, commit age, arrival).
+    pub fn order_key(&self, now: Instant) -> (u8, bool, u64, u64) {
+        (self.rank_class(now), !self.aged(now), self.age, self.id)
     }
 }
 
@@ -94,10 +108,10 @@ pub struct Order {
 }
 
 impl Order {
-    /// The items in the order they are offered: (class as it ranks now, commit age, arrival).
+    /// The items in the order they are offered: `Item::order_key` (class, aged branch jobs first, commit age, arrival).
     pub fn sorted(&self, now: Instant) -> Vec<Item> {
         let mut v = self.items.clone();
-        v.sort_by_key(|i| (i.rank_class(now), i.age, i.id));
+        v.sort_by_key(|i| i.order_key(now));
         v
     }
 
