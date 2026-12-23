@@ -266,11 +266,18 @@ installed() {
 # `sg wicket-operators`.
 put_in_force() {
   if [ "$2" = install ]; then
-    sudo -n wicket program install --node "${MF_NODE:-home1}" "$1/mf.yaml"
+    sudo -n wicket program install "--node=${MF_NODE:-home1}" "$1/mf.yaml"
   else
     sudo -n wicket program deploy mf "$1/mf.yaml"
   fi
 }
+# Guard, before mf is told anything: the node name goes to `sudo wicket program install --node`, so
+# it must be a plain name, never something an option parser could read as a flag (mf-43yd).
+case "${MF_NODE:-home1}" in
+  ''|[!a-z0-9]*|*[!a-z0-9-]*)
+    echo "deploy: MF_NODE ${MF_NODE:-} is not a node name (lowercase letters, digits and '-', not starting with '-'); nothing switched" >&2
+    exit 1 ;;
+esac
 # Guard, before mf is told anything: never install beside a live mf (two supervisors).
 mode=deploy
 rc=0

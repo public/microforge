@@ -106,7 +106,7 @@ case "$3" in
     [ "${PROG:-installed}" != fail ] || { echo "wicket: daemon unreachable" >&2; exit 1; }
     if [ "${PROG:-installed}" = none ]; then echo '[]'; else echo '[{"name":"mf","digest":"sha256:x"}]'; fi
     exit 0 ;;
-  install) [ "$4" = --node ] && [ "$#" = 6 ] || { echo "bad install argv: $*" >&2; exit 2; }; kind=install; man=$6 ;;
+  install) case "$4" in --node=?*) ;; *) echo "bad install argv: $*" >&2; exit 2 ;; esac; [ "$#" = 5 ] || { echo "bad install argv: $*" >&2; exit 2; }; kind=install; man=$5 ;;
   deploy) [ "$4" = mf ] && [ "$#" = 5 ] || { echo "bad deploy argv: $*" >&2; exit 2; }; kind=deploy; man=$5 ;;
   *) echo "unexpected sudo wicket program $3" >&2; exit 2 ;;
 esac
@@ -138,7 +138,7 @@ export T SHA DIGEST REAL="$repo"
 # not set itself, so deploy.sh takes its normal path except where a case asks for MF_JOB.
 unset MF_JOB MF_SHA MF_BASE MF_REF MF_CA_FILE MF_TOKEN_FILE MF_DEPLOY_PREPARE_ONLY \
   MF_DEPLOY_ROOM_WAIT_S MF_DEPLOY_ROOM_POLL_S MF_DEPLOY_ROOM_DEFER_MAX \
-  ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL PROG BAD_SHA REFUSE SUDO_REFUSE NOHOLDER UNIT_ACTIVE MF_DEPLOY_INSTALL
+  ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL PROG BAD_SHA REFUSE SUDO_REFUSE MF_NODE NOHOLDER UNIT_ACTIVE MF_DEPLOY_INSTALL
 export MF_DEPLOY_HEALTH_TRIES=3 MF_DEPLOY_HEALTH_POLL_S=1
 export MF_URL=https://mf.test MF_TOKEN=x MF_SHARE="$T/share" PATH="$T/bin:$PATH"
 reset_t() { rm -rf "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote"; }
@@ -333,6 +333,19 @@ reset_t
 ROOM_MODE=ok run_deploy > "$T/out12c" 2>&1 || { echo "FAIL first deploy exited $?"; fail=1; }
 SHA=$SHA2 BAD_SHA=$SHA2 ROOM_MODE=ok run_deploy > "$T/out12d" 2>&1 && { echo "FAIL bad deploy exited 0"; fail=1; }
 check "rollback through sudo" "$(grep '^program deploy mf' "$T/log" | tail -2 | tr '\n' ' ')" "program deploy mf $SHA2 program deploy mf $SHA "
+
+# 13. MF_NODE (mf-43yd) goes to `sudo wicket program install --node=`: a name that an option parser
+# could take for a flag (or any non-name) exits 1 before mf is told or anything is switched.
+for bad in -x "-n evil" "Home1" "a b" 'a;b'; do
+  reset_t
+  if MF_NODE="$bad" PROG=none NOHOLDER=1 ROOM_MODE=ok run_deploy > "$T/out13" 2>&1; then echo "FAIL MF_NODE=$bad exited 0"; fail=1; else echo "ok   MF_NODE=$bad exits non-zero"; fi
+  grep -q 'is not a node name' "$T/out13" || { echo "FAIL MF_NODE=$bad output: $(cat "$T/out13")"; fail=1; }
+  check "MF_NODE=$bad installs nothing" "$(grep -c '^program ' "$T/log" || true)" 0
+  [ ! -e "$T/share/wicket/current" ] && [ ! -e "$T/share/wicket/deployed" ] || { echo "FAIL MF_NODE=$bad switched"; fail=1; }
+done
+reset_t
+MF_NODE=home-2 PROG=none NOHOLDER=1 ROOM_MODE=ok run_deploy > "$T/out13b" 2>&1 || { echo "FAIL a plain MF_NODE exited $?"; cat "$T/out13b"; fail=1; }
+check "a plain MF_NODE installs" "$(grep -c "^program install mf $SHA\$" "$T/log" || true)" 1
 
 # 11. mf.yaml: the restart backoff is short for a forge, and the coordinators may reach forge.mf.
 grep -Eq '^  restart: \{ min_wait: 5s, max_wait: 1m \}' "$here/mf.yaml" && echo "ok   mf.yaml sets a short restart backoff" || { echo "FAIL mf.yaml restart backoff"; fail=1; }
