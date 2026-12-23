@@ -144,16 +144,16 @@ fn main_says(ci: &dyn CiResults, main: &str, jobs: &[String], after: u64, check:
         if n.status == "pass" && jobs.iter().all(|j| n.jobs.iter().any(|x| &x.job == j && x.status == "pass" && x.run.unwrap_or(n.run) > after)) {
             return Ok(MainSays::Pass);
         }
-        // A failure that is only infrastructure says nothing of main.
-        if matches!(n.status.as_str(), "fail" | "error") && infra_only(&n) {
-            return Ok(MainSays::Unknown);
-        }
+        // A failure that is only infrastructure says nothing of main: the run of main alone, if
+        // there is one, decides (mf-rrc5: answering Unknown here, before the check, made a new run
+        // of main alone every queue step: 811 runs on 23 Dec while main's deploy runner was down).
+        let infra = matches!(n.status.as_str(), "fail" | "error") && infra_only(&n);
         let ran_them = jobs.iter().all(|j| n.jobs.iter().any(|x| &x.job == j && x.run.is_none_or(|r| r == n.run)));
-        let pending = matches!(n.status.as_str(), "queued" | "running");
+        let pending = !infra && matches!(n.status.as_str(), "queued" | "running");
         if pending && n.jobs.iter().filter(|x| jobs.contains(&x.job)).all(|x| x.run.is_none_or(|r| r == n.run)) {
             return Ok(MainSays::Pending);
         }
-        if ran_them {
+        if ran_them && !infra {
             match n.status.as_str() {
                 "pass" => return Ok(MainSays::Pass),
                 "fail" | "error" => return Ok(MainSays::Fail(Box::new(n))),
@@ -170,8 +170,31 @@ fn main_says(ci: &dyn CiResults, main: &str, jobs: &[String], after: u64, check:
     })
 }
 
-/// A commit with main's tree on main, under CHECK_REF, spooled as the queue's own run.
-fn run_main_alone(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, main: &str, git_ref: &str) -> Result<String> {
+/// Whether `check` is a run of main alone on `main` that is still to decide: waiting in the spool,
+/// taken by a worker, or with a note that is queued, running or none yet (mf-rrc5).
+fn check_pending(forge: &Forge, name: &str, ci: &dyn CiResults, repo: &Path, check: &str, main: &str) -> Result<bool> {
+    if !one_commit_on(repo, check, main) {
+        return Ok(false);
+    }
+    if crate::store::spool_holds(&crate::store::open(&forge.root.dir)?, name, check)? || crate::ci_drain::in_flight_now(name, check) {
+        return Ok(true);
+    }
+    Ok(match ci.result(check)?.filter(|n| n.sha == check) {
+        None => true,
+        Some(n) => matches!(n.status.as_str(), "queued" | "running"),
+    })
+}
+
+/// A commit with main's tree on main, under CHECK_REF, spooled as the queue's own run. Never a
+/// second one while `current`, a run of main alone on this main, is still to decide (mf-rrc5):
+/// that one is kept and returned.
+fn run_main_alone(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, main: &str, git_ref: &str, current: Option<&str>) -> Result<String> {
+    if let Some(c) = current
+        && check_pending(forge, name, seams.ci, repo, c, main)?
+    {
+        spool_check(forge, name, git_ref, c)?;
+        return Ok(c.to_string());
+    }
     let tree = String::from_utf8_lossy(&git_output(repo, &["rev-parse", &format!("{main}^{{tree}}")])?.stdout).trim().to_string();
     let msg = format!("mf merge queue: main {} alone\n\nA batch failed; this runs main by itself to see whether it fails the same way (mf-zy1d).\n", &main[..12.min(main.len())]);
     let check = commit_squashed(repo, &tree, main, &[], &msg)?;
@@ -422,7 +445,7 @@ fn judge(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, q: &mut [En
             Judged::Waiting
         }
         MainSays::Unknown => {
-            h.check = Some(run_main_alone(forge, name, seams, repo, main, &held_ref)?);
+            h.check = Some(run_main_alone(forge, name, seams, repo, main, &held_ref, h.check.as_deref())?);
             save_hold(forge, name, h)?;
             Judged::Waiting
         }
@@ -867,6 +890,115 @@ mod tests {
         // An owner's rerun starts the count again.
         owner_release(&f.forge, &f.owner, "r", "disk was busy", true).unwrap();
         assert_eq!(load_hold(&f.forge, "r").unwrap().unwrap().respools, 0);
+    }
+
+    /// Main's own note failing only as infrastructure: its deploy job's runner stopped answering,
+    /// as on 23 Dec (mf-rrc5).
+    fn main_infra_only(f: &Fx, main: &str) {
+        note(f, main, MAIN, "error", 40, &[("ci/test", "pass", "", None), ("build/deploy", "error", "its runner (runner.deploy-home1) stopped answering", None)]);
+    }
+
+    /// The queue's runs of main alone in the spool: commits on main with main's tree.
+    fn main_alone_spooled(f: &Fx, main: &str) -> Vec<String> {
+        let c = db(&f.forge).unwrap();
+        let mut st = c.prepare("SELECT sha FROM spool WHERE pushed_by = 'mf-queue'").unwrap();
+        let shas: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        shas.into_iter().filter(|s| s != main && one_commit_on(&f.bare, s, main) && same_tree(&f.bare, s, main)).collect()
+    }
+
+    #[test]
+    fn a_mains_note_failing_only_as_infrastructure_runs_main_alone_once_not_every_step() {
+        // mf-rrc5 (23 Dec, 16:55 to 18:09Z): main's note failed only as infrastructure (its deploy
+        // runner was stopped), main_says answered Unknown before looking at the run of main alone,
+        // and judge made a new one every queue step: 811 runs. Two steps leave exactly one.
+        let f = fx();
+        failed_batch(&f);
+        let main = main_sha(&f);
+        main_infra_only(&f, &main);
+        step(&f.forge).unwrap();
+        let check = git::resolve(&f.bare, CHECK_REF).unwrap().expect("main runs alone");
+        assert_eq!(main_alone_spooled(&f, &main), std::slice::from_ref(&check), "one run of main alone");
+        step(&f.forge).unwrap();
+        step(&f.forge).unwrap();
+        assert_eq!(git::resolve(&f.bare, CHECK_REF).unwrap().as_deref(), Some(check.as_str()), "the same check, not a new one each step");
+        assert_eq!(main_alone_spooled(&f, &main), std::slice::from_ref(&check), "still exactly one");
+        // Taken by a worker and running: still no second.
+        taken(&f);
+        note(&f, &check, "refs/heads/agent/mf-3-c", "running", 44, &[("ci/test", "running", "", None)]);
+        step(&f.forge).unwrap();
+        assert!(main_alone_spooled(&f, &main).is_empty(), "none spooled beside the running one");
+        assert_eq!(git::resolve(&f.bare, CHECK_REF).unwrap().as_deref(), Some(check.as_str()));
+        // Its verdict decides, as for any run of main alone.
+        note(&f, &check, "refs/heads/agent/mf-3-c", "fail", 44, &[("ci/test", "fail", &format!("{T} (run 44)"), None)]);
+        step(&f.forge).unwrap();
+        assert!(held(&f), "{:?}", NAMES.map(|n| entry(&f, n).why));
+    }
+
+    #[test]
+    fn main_alone_is_never_run_again_while_its_run_on_the_same_main_is_still_to_decide() {
+        // mf-rrc5's guard: whatever asks, run_main_alone keeps a check on this main that waits or
+        // runs; one that has decided, or is on an older main, is no reason not to make a new one.
+        let f = fx();
+        failed_batch(&f);
+        let main = main_sha(&f);
+        let refs = crate::refs::BareRefs::new(&f.bare);
+        let ci = crate::ci_results::CiNotes::new(&f.forge, &f.bare);
+        let changes = crate::change_requests::MfChangeRequests::new(&f.forge.root, "r", &f.bare);
+        let approvals = crate::approvals::MfApprovals::new(&f.forge.root);
+        let seams = QueueSeams { refs: &refs, ci: &ci, changes: &changes, approvals: &approvals };
+        let first = run_main_alone(&f.forge, "r", &seams, &f.bare, &main, MAIN, None).unwrap();
+        // A commit made again a second later is another sha (its date): "kept" is then visible.
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(1100));
+        tick();
+        let again = run_main_alone(&f.forge, "r", &seams, &f.bare, &main, MAIN, Some(&first)).unwrap();
+        assert_eq!(again, first, "spooled: kept");
+        taken(&f);
+        tick();
+        let again = run_main_alone(&f.forge, "r", &seams, &f.bare, &main, MAIN, Some(&first)).unwrap();
+        assert_eq!(again, first, "no note yet (a worker has it, or a restart lost its row): kept, and spooled again");
+        assert_eq!(spooled(&f, &first), 1);
+        taken(&f);
+        note(&f, &first, "refs/heads/agent/mf-3-c", "running", 44, &[("ci/test", "running", "", None)]);
+        tick();
+        assert_eq!(run_main_alone(&f.forge, "r", &seams, &f.bare, &main, MAIN, Some(&first)).unwrap(), first, "running: kept");
+        assert_eq!(spooled(&f, &first), 1, "spooled once more only as spool_check would: once");
+        taken(&f);
+        note(&f, &first, "refs/heads/agent/mf-3-c", "fail", 44, &[("ci/test", "fail", "x", None)]);
+        tick();
+        let decided = run_main_alone(&f.forge, "r", &seams, &f.bare, &main, MAIN, Some(&first)).unwrap();
+        assert_ne!(decided, first, "a decided check is made again");
+        // On an older main (the check's parent isn't this main): not this main's, not kept.
+        f.commit("main", Some("main"), "moved");
+        let moved = main_sha(&f);
+        let other = run_main_alone(&f.forge, "r", &seams, &f.bare, &moved, MAIN, Some(&first)).unwrap();
+        assert_ne!(other, first, "another main's check is no guard");
+        assert!(one_commit_on(&f.bare, &other, &moved));
+    }
+
+    #[test]
+    fn with_mains_note_infra_only_main_alone_failing_as_infrastructure_counts_against_its_limit() {
+        // mf-rrc5: respools never counted, since Unknown came first; now each infra failure of the
+        // run of main alone is one of INFRA_RESPOOLS, then the queue holds and says so.
+        let f = fx();
+        failed_batch(&f);
+        let main = main_sha(&f);
+        main_infra_only(&f, &main);
+        step(&f.forge).unwrap();
+        let check = git::resolve(&f.bare, CHECK_REF).unwrap().expect("main runs alone");
+        let mut spools = 0;
+        for k in 0..INFRA_RESPOOLS + 3 {
+            taken(&f);
+            note(&f, &check, "refs/heads/agent/mf-3-c", "error", 50 + k as u64, &[("ci/test", "error", "starting the job's box: gateway spawn timed out", None)]);
+            step(&f.forge).unwrap();
+            spools += spooled(&f, &check);
+            assert_eq!(git::resolve(&f.bare, CHECK_REF).unwrap().as_deref(), Some(check.as_str()), "one check throughout");
+            assert!(main_alone_spooled(&f, &main).len() <= 1);
+        }
+        assert_eq!(spools, INFRA_RESPOOLS as i64, "run again exactly INFRA_RESPOOLS times");
+        assert_eq!(load_hold(&f.forge, "r").unwrap().unwrap().respools, INFRA_RESPOOLS);
+        let whys: Vec<String> = NAMES.iter().map(|n| entry(&f, n).why).collect();
+        assert!(whys.iter().any(|w| w.starts_with("held: main alone failed only as infrastructure")), "{whys:?}");
+        assert!(NAMES.iter().all(|n| entry(&f, n).state == "rebased"), "nobody dropped");
     }
 
     #[test]
