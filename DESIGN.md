@@ -276,3 +276,13 @@ recognise; another build system's warm directory is published whole until it has
 A test (`serve_lock::tests::every_process_wide_static_is_listed_in_design`) fails on any new
 process-wide `static` holding a `Mutex`, `OnceLock`, `RwLock`, `Condvar` or atomic in mf's own
 code that this table doesn't name: add it here, with why it's safe, or keep the state elsewhere.
+
+## Which refusals of wicket's mf reads by field (mf-fw1r)
+
+`ci_spawn::no_room` asks wicket's own field first: `refused_for_room: true`, which wicket puts
+on a child's `run_finished` (and its record) when its node refused the box for room, and which
+wins over any wording. Wicket's other refusals that free up (a spawn's `no room on this node`,
+`the ledger is busy`, `the control host is unreachable`, a placement with no node that may take
+the box now, the room held for waiting wakes, `may start at most N boxes`) come as error text
+with no field, so mf keeps their phrases as the fallback (`no_room_phrase`), and `refusal_kind`
+still tells mf's own cap and the transient ones apart by phrase.

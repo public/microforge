@@ -2539,3 +2539,23 @@ fn no_more_than_checkouts_max_check_out_at_once() {
     assert!(most <= CHECKOUTS_MAX, "{most} at once, bound {CHECKOUTS_MAX}");
     assert_eq!(order.lock().unwrap().len(), 12, "every job got a place in the end");
 }
+
+#[test]
+fn a_refusal_for_room_is_read_from_wickets_field_and_else_from_its_phrases() {
+    // mf-fw1r: wicket's `refused_for_room: true` (a child's run_finished) says it, whatever the
+    // cause's words; only text with no such field is read by phrase.
+    let fin = |cause: &str, flag: &str| format!(r#"{{"kind":"run_finished","body":{{"status":"failed","cause":"{cause}"{flag}}}}}"#);
+    assert!(super::no_room(&fin("its box didn't start: some new wording nobody matched", r#","refused_for_room":true"#)), "the field alone");
+    assert!(super::no_room(&fin("x", r#", "refused_for_room" : true"#)), "spacing doesn't matter");
+    assert!(super::no_room(&format!("wicket said: {} afterwards", fin("x", r#","refused_for_room":true"#))), "inside other text");
+    assert!(!super::no_room(&fin("its box didn't start: image pull denied", r#","refused_for_room":false"#)), "false is not room");
+    assert!(super::no_room(&fin("its box didn't start: no room on this node for the box", r#","refused_for_room":false"#)), "a false flag still leaves the phrases");
+    assert!(!super::no_room(&fin("out of memory", "")), "no field, no phrase");
+    // No field: the phrases, as before.
+    assert!(super::no_room("no room on this node for the box: CPU"));
+    assert!(super::no_room("the ledger is busy; try again"));
+    assert!(super::no_room("no node of this tenant may take this box now: x"));
+    assert!(!super::no_room("zone refused: forbidden"));
+    assert_eq!(super::refused_for_room_field(r#"{"a":[{"refused_for_room":true}]}"#), Some(true), "nested");
+    assert_eq!(super::refused_for_room_field("no room on this node"), None);
+}

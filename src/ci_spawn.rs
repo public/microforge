@@ -2164,9 +2164,37 @@ fn warm_refused(s: &str) -> bool {
 /// child slots (`max_children`; a child that ends gives its slot back), or its image reaching
 /// its node.
 fn no_room(s: &str) -> bool {
-    // wicket's own flag on a box it refused for room (run_finished and children carry it).
-    s.contains("\"refused_for_room\":true") || s.contains("\"refused_for_room\": true")
-        || s.contains("no room on this node") || s.contains("no room for the box") || (s.contains("may start at most") && s.contains("boxes"))
+    // wicket's own flag on a box it refused for room (run_finished and children carry it): when
+    // it is there, it decides. Only a spawn's error text (no field of its own) and an answer
+    // without the flag fall to the phrases below (mf-fw1r).
+    if refused_for_room_field(s) == Some(true) {
+        return true;
+    }
+    no_room_phrase(s)
+}
+
+/// wicket's `refused_for_room` as a JSON field, wherever a JSON object in `s` has it (a
+/// `run_finished` body, or one nested in a child's record): Some(flag) of the first one found,
+/// None when `s` carries none. wicket sets it true only for a box its node refused for room
+/// (docs/reference/mcp-tools.md, `await_message`); its other refusals (the ledger, the control
+/// host, a spawn's placement) are text only, so those are read by their phrases.
+fn refused_for_room_field(s: &str) -> Option<bool> {
+    fn find(v: &serde_json::Value) -> Option<bool> {
+        match v {
+            serde_json::Value::Object(m) => m.get("refused_for_room").and_then(|f| f.as_bool()).or_else(|| m.values().find_map(find)),
+            serde_json::Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    if !s.contains("refused_for_room") {
+        return None;
+    }
+    s.match_indices('{').find_map(|(i, _)| serde_json::Deserializer::from_str(&s[i..]).into_iter::<serde_json::Value>().next().and_then(|r| r.ok()).as_ref().and_then(find))
+}
+
+/// The phrases of wicket's refusals that free up (the fallback when no field says so).
+fn no_room_phrase(s: &str) -> bool {
+    s.contains("no room on this node") || s.contains("no room for the box") || (s.contains("may start at most") && s.contains("boxes"))
         // Its image didn't reach the node it was placed on (mf-7b2.25: wicket's delivery to ovh
         // was cut off): asking again may place it elsewhere, or find the image there by then.
         || (s.contains("didn't start") && s.contains("getting image"))
