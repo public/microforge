@@ -88,17 +88,18 @@ fn every_wicket_manifest_zone_validates_against_zonespec_v1() {
 }
 
 #[test]
-fn the_boxes_own_limits_take_only_memory_cpus_and_pids() {
+fn the_boxes_own_limits_take_only_memory_cpus_cpus_reserve_and_pids() {
     // The 2026-12-13 rollback (mf-a0a): zone.own's limits are LimitsOverride, memory, cpus and pids
-    // only (wicket wk-avss5); memory_reserve or cpus_reserve there refuses the whole manifest.
-    let allowed = ["memory", "cpus", "pids"];
+    // only (wicket wk-avss5); memory_reserve there refuses the whole manifest. cpus_reserve is taken
+    // since wicket's wk-mzi4f (mf-8wem; Oval's reserve of 1 for mf's own box).
+    let allowed = ["memory", "cpus", "cpus_reserve", "pids"];
     for (path, zone) in zones() {
         let Some(limits) = zone.get("own").and_then(|o| o.get("limits")) else { continue };
         let Some(limits) = limits.as_object() else { panic!("{}: zone.own.limits is not a mapping: {limits}", path.display()) };
         for key in limits.keys() {
             assert!(
                 allowed.contains(&key.as_str()),
-                "{}: zone.own.limits has {key:?}; wicket's zone.own takes only memory, cpus and pids",
+                "{}: zone.own.limits has {key:?}; wicket's zone.own takes only memory, cpus, cpus_reserve and pids",
                 path.strip_prefix(manifest_dir()).unwrap_or(&path).display()
             );
         }
@@ -111,9 +112,9 @@ fn the_zonespec_schema_refuses_an_own_limit_wicket_does_not_take() {
     // zone.own.limits (such as memory_reserve, the 2026-12-13 rollback) fails validation.
     let schema = schema();
     let validator = jsonschema::validator_for(&schema).expect("the vendored zonespec schema compiles");
-    let good = serde_json::json!({ "name": "mf", "own": { "limits": { "memory": "2g", "cpus": 2, "pids": 512 } } });
+    let good = serde_json::json!({ "name": "mf", "own": { "limits": { "memory": "2g", "cpus": 2, "cpus_reserve": 1, "pids": 512 } } });
     assert!(validator.is_valid(&good), "a valid own is accepted: {:?}", validator.iter_errors(&good).map(|e| e.to_string()).collect::<Vec<_>>());
-    for bad in ["memory_reserve", "cpus_reserve", "timeout"] {
+    for bad in ["memory_reserve", "timeout"] {
         let mut z = good.clone();
         z["own"]["limits"][bad] = serde_json::json!("1g");
         let errors: Vec<String> = validator.iter_errors(&z).map(|e| e.to_string()).collect();

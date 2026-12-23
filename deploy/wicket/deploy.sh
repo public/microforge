@@ -206,6 +206,10 @@ fi
 own=$(sed -n '/^  own:/,/^  [a-zA-Z]/p' "$new/mf.yaml")
 own_mem=$(printf '%s\n' "$own" | awk '/limits:/ { for (i=1;i<=NF;i++) if ($i == "memory:") { m=$(i+1); gsub(/[},]/,"",m); print m; exit } }')
 own_cpus=$(printf '%s\n' "$own" | awk '/limits:/ { for (i=1;i<=NF;i++) if ($i == "cpus:") { c=$(i+1); gsub(/[},]/,"",c); print c; exit } }')
+# What mf's own box reserves of the node's vCPUs (zone.own.limits cpus_reserve; mf-8wem): the probe box
+# asks for the same, else it would look for room mf's own box doesn't need. Left out: its cpus.
+own_cpus_reserve=$(printf '%s\n' "$own" | awk '/limits:/ { for (i=1;i<=NF;i++) if ($i == "cpus_reserve:") { c=$(i+1); gsub(/[},]/,"",c); print c; exit } }')
+[ -n "$own_cpus_reserve" ] || own_cpus_reserve=$own_cpus
 [ -n "$own_mem" ] && [ -n "$own_cpus" ] || { echo "deploy: no zone.own.limits memory/cpus in $new/mf.yaml" >&2; exit 1; }
 room=$SHARE/deploy-room
 rm -rf "$room"
@@ -220,7 +224,7 @@ placement:
   node_selector: { publish: "true" }
 zone:
   name: mf-deploy-room-check
-  limits: { memory: $own_mem, cpus: $own_cpus, timeout: 2m }
+  limits: { memory: $own_mem, cpus: $own_cpus, cpus_reserve: $own_cpus_reserve, timeout: 2m }
 EOF
 probe_timeout=180
 probe_room() {

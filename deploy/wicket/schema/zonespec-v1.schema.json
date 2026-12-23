@@ -183,6 +183,14 @@
             "null"
           ]
         },
+        "cpus_reserve": {
+          "description": "What a box of this zone reserves of its node's vCPUs, as `memory_reserve` does of memory;\n`cpus` stays the limit. Default: `cpus`.",
+          "format": "float",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "memory": {
           "pattern": "^\\s*[0-9]+(\\.[0-9]+)?\\s*[kKmMgGbB]?\\s*$",
           "type": [

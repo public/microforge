@@ -38,6 +38,13 @@ case "$*" in
     for a in "$@"; do work=$a; done
     mkdir -p "$work/deploy/wicket/program"
     cp "$REAL/deploy/wicket/mf.yaml" "$work/deploy/wicket/mf.yaml"
+    # RESERVE=n: mf's own box reserves n vCPUs (mf-8wem); the shipped mf.yaml may not say yet.
+    if [ -n "${RESERVE:-}" ]; then
+      # RESERVE=none: no cpus_reserve at all.
+      if [ "$RESERVE" = none ]; then lim='limits: { memory: 2g, cpus: 4 }'; else lim="limits: { memory: 2g, cpus: 4, cpus_reserve: $RESERVE }"; fi
+      sed -i "s|^    limits: { memory: 2g, cpus: 4[^}]*}|    $lim|" "$work/deploy/wicket/mf.yaml"
+      grep -q "$lim" "$work/deploy/wicket/mf.yaml" || { echo "test: RESERVE not applied" >&2; exit 1; }
+    fi
     cp "$REAL/deploy/wicket/deploy.sh" "$work/deploy/wicket/deploy.sh"
     cat > "$work/deploy/wicket/program/mf" <<'MF'
 #!/bin/sh
@@ -136,13 +143,30 @@ cat > "$T/bin/curl" <<'CURL'
 case "$*" in *"packages/mf-main/${UNBUILT:-none-}"*) exit 22 ;; esac
 exit 0
 CURL
+# A clock of the test's own (mf-qgrj): `date +%s` reads $T/clock and `sleep N` adds N to it without
+# waiting, so how long a loaded box takes to start deploy.sh cannot change what a case sees (a 3 s
+# window left was gone before deploy.sh ran, CI 9331 and 9347), and the waits take no time. Any
+# other date use (formatting a time) is the real one.
+/bin/date +%s > "$T/clock"
+cat > "$T/bin/date" <<'DATE'
+#!/bin/sh
+case "$*" in
+  +%s) cat "$T/clock" ;;
+  *) exec /bin/date "$@" ;;
+esac
+DATE
+cat > "$T/bin/sleep" <<'SLEEP'
+#!/bin/sh
+echo $(( $(cat "$T/clock") + ${1%%.*} )) > "$T/clock"
+SLEEP
+chmod +x "$T/bin/date" "$T/bin/sleep"
 chmod +x "$T/bin/git" "$T/bin/sg" "$T/bin/curl" "$T/bin/systemctl" "$T/bin/sudo"
 export T SHA DIGEST REAL="$repo"
 # CI runs its jobs with MF_JOB (the job id) and MF_SHA set: clear the deploy inputs this test does
 # not set itself, so deploy.sh takes its normal path except where a case asks for MF_JOB.
 unset MF_JOB MF_SHA MF_BASE MF_REF MF_CA_FILE MF_TOKEN_FILE MF_DEPLOY_PREPARE_ONLY \
   MF_DEPLOY_ROOM_WAIT_S MF_DEPLOY_ROOM_POLL_S MF_DEPLOY_ROOM_DEFER_MAX \
-  MF_DEPLOY_WINDOW_S MF_DEPLOY_WAIT_POLL_S MF_DEPLOY_NOW LOG_MSG MOVE_AT UNBUILT \
+  RESERVE MF_DEPLOY_WINDOW_S MF_DEPLOY_WAIT_POLL_S MF_DEPLOY_NOW LOG_MSG MOVE_AT UNBUILT \
   ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL PROG BAD_SHA REFUSE SUDO_REFUSE MF_NODE NOHOLDER UNIT_ACTIVE MF_DEPLOY_INSTALL
 export MF_DEPLOY_WINDOW_S=0   # no grouping unless a case asks (14)
 export MF_DEPLOY_HEALTH_TRIES=3 MF_DEPLOY_HEALTH_POLL_S=1
@@ -174,6 +198,16 @@ check "the new commit is deployed" "$(cat "$T/share/wicket/deployed" 2>/dev/null
 check "the new manifest pins the built digest" "$(grep -c "^  digest: $DIGEST$" "$T/share/wicket/$SHA/mf.yaml" || true)" 1
 grep -q 'name: mf-deploy-room-check' "$T/probe.yaml" && grep -Eq 'memory: 2g, cpus: [0-9]+' "$T/probe.yaml" && grep -q 'publish: "true"' "$T/probe.yaml" && echo "ok   the probe asks for mf's own size on home1" || { echo "FAIL probe manifest: $(cat "$T/probe.yaml" 2>/dev/null)"; fail=1; }
 [ ! -e "$T/share/wicket/deploy-room" ] && [ ! -e "$T/share/wicket/deploy-room-deferred" ] && echo "ok   no probe or deferral state is left" || { echo "FAIL probe/deferral state left behind"; fail=1; }
+
+# 1a. The probe reserves what mf's own box reserves (mf-8wem): zone.own.limits cpus_reserve, else its cpus.
+reset_t
+RESERVE=1 ROOM_MODE=ok run_deploy > "$T/out1a" 2>&1 || { echo "FAIL a deploy with a reserve exited $?"; cat "$T/out1a"; fail=1; }
+unset RESERVE   # dash keeps a variable set before a function call
+grep -q 'limits: { memory: 2g, cpus: 4, cpus_reserve: 1, timeout: 2m }' "$T/probe.yaml" && echo "ok   the probe reserves mf's own cpus_reserve (1), not its 4 cpus" || { echo "FAIL probe with reserve: $(cat "$T/probe.yaml" 2>/dev/null)"; fail=1; }
+reset_t
+RESERVE=none ROOM_MODE=ok run_deploy > "$T/out1c" 2>&1 || { echo "FAIL a deploy without a reserve exited $?"; fail=1; }
+unset RESERVE
+grep -q 'cpus: 4, cpus_reserve: 4, timeout: 2m' "$T/probe.yaml" && echo "ok   with no cpus_reserve the probe reserves mf's cpus" || { echo "FAIL probe without reserve: $(cat "$T/probe.yaml" 2>/dev/null)"; fail=1; }
 
 # 1b. Placement's wait-for-room wording is also a no-room refusal; a zero bound fails loudly, old mf stays.
 reset_t
@@ -353,6 +387,7 @@ reset_t
 MF_NODE=home-2 PROG=none NOHOLDER=1 ROOM_MODE=ok run_deploy > "$T/out13b" 2>&1 || { echo "FAIL a plain MF_NODE exited $?"; cat "$T/out13b"; fail=1; }
 check "a plain MF_NODE installs" "$(grep -c "^program install mf $SHA\$" "$T/log" || true)" 1
 
+# (The window cases run on the test's own clock, see the fake date and sleep above. Each runs deploy.sh under env, because a variable set before a shell function call stays set in dash.)
 # 14. Grouped deploys (mf-pvjf): at most one deploy per window; the newest commit of the window
 # deploys; 'Deploy: now' deploys at once; the log (and next-deploy) say when and why it waits.
 SHA3=2222222222222222222222222222222222222222
@@ -363,13 +398,13 @@ primed() { # a deploy of $1, $2 seconds ago
 # newest one waits out the window and deploys alone.
 reset_t
 primed "$SHA2" 1797
-MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14a" 2>&1 || { echo "FAIL a superseded waiting job exited $?"; cat "$T/out14a"; fail=1; }
+env MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14a" 2>&1 || { echo "FAIL a superseded waiting job exited $?"; cat "$T/out14a"; fail=1; }
 grep -q "deploy: $SHA waits until .*the last deploy was at .*at most one deploy runs per 1800s" "$T/out14a" && echo "ok   a deploy inside the window says when and why it waits" || { echo "FAIL 14a wait output: $(cat "$T/out14a")"; fail=1; }
 grep -q "main moved to $SHA3 while $SHA waited" "$T/out14a" && echo "ok   a waiting job leaves the deploy to the newer commit" || { echo "FAIL 14a moved output: $(cat "$T/out14a")"; fail=1; }
 grep -q "^due [0-9]*\$" "$T/seen-next-deploy" 2>/dev/null && grep -q "^sha $SHA\$" "$T/seen-next-deploy" && echo "ok   next-deploy named the commit and its time while it waited" || { echo "FAIL 14a next-deploy: $(cat "$T/seen-next-deploy" 2>/dev/null)"; fail=1; }
 [ ! -e "$T/share/wicket/next-deploy" ] && echo "ok   next-deploy is gone when the wait ends" || { echo "FAIL 14a next-deploy left"; fail=1; }
 check "the superseded job restarts nothing" "$(events | grep -c "^program " || true)" 0
-SHA=$SHA3 MF_JOB=1 MF_SHA=$SHA3 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14b" 2>&1 || { echo "FAIL the newest job exited $?"; cat "$T/out14b"; fail=1; }
+env SHA=$SHA3 MF_JOB=1 MF_SHA=$SHA3 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14b" 2>&1 || { echo "FAIL the newest job exited $?"; cat "$T/out14b"; fail=1; }
 check "several merges in the window: one deploy, of the newest commit" "$(grep '^program ' "$T/log" | tr '\n' ' ')" "program deploy mf $SHA3 "
 check "the newest commit is recorded" "$(cat "$T/share/wicket/deployed")" "$SHA3"
 grep -q 'the window is over; deploying' "$T/out14b" && echo "ok   the newest job waited out the window" || { echo "FAIL 14b output: $(cat "$T/out14b")"; fail=1; }
@@ -377,7 +412,7 @@ grep -q 'the window is over; deploying' "$T/out14b" && echo "ok   the newest job
 # it, so the waiting job does not give way; it deploys its own commit when the window ends.
 reset_t
 primed "$SHA2" 1797
-UNBUILT=$SHA3 MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14j" 2>&1 || { echo "FAIL a job beside an unbuilt newer commit exited $?"; cat "$T/out14j"; fail=1; }
+env UNBUILT=$SHA3 MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14j" 2>&1 || { echo "FAIL a job beside an unbuilt newer commit exited $?"; cat "$T/out14j"; fail=1; }
 grep -q "main moved to $SHA3 but its build isn't published; deploying $SHA" "$T/out14j" && echo "ok   it says main moved to an unbuilt commit and deploys its own" || { echo "FAIL 14a2 output: $(cat "$T/out14j")"; fail=1; }
 check "an unbuilt newer commit: the waiting job still deploys its own commit" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)" "$SHA"
 check "and it did not give way early" "$(grep -c 'takes over' "$T/out14j" || true)" 0
@@ -385,32 +420,32 @@ check "and it did not give way early" "$(grep -c 'takes over' "$T/out14j" || tru
 # 14b. A deploy records when it ran: a second one right after waits for the window.
 primed "$SHA3" 5
 rm -f "$T/lsremote"
-MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 MAIN_MOVED=1 MOVE_AT=2 ROOM_MODE=ok run_deploy > "$T/out14c" 2>&1
+env MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 MAIN_MOVED=1 MOVE_AT=2 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14c" 2>&1
 grep -q 'waits until' "$T/out14c" && echo "ok   a deploy five seconds after the last one waits" || { echo "FAIL 14b output: $(cat "$T/out14c")"; fail=1; }
 check "a deploy's time is written when it succeeds" "$([ -s "$T/share/wicket/deployed-at" ] && echo yes)" yes
 # 14c. 'Deploy: now' deploys at once, inside the window.
 reset_t
 primed "$SHA2" 10
-LOG_MSG=$(printf 'mf-xxxx: fix\n\nDeploy: now') MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14d" 2>&1 || { echo "FAIL an urgent deploy exited $?"; cat "$T/out14d"; fail=1; }
+env LOG_MSG="$(printf 'mf-xxxx: fix\n\nDeploy: now')" MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14d" 2>&1 || { echo "FAIL an urgent deploy exited $?"; cat "$T/out14d"; fail=1; }
 grep -q "says 'Deploy: now'; deploying at once" "$T/out14d" && echo "ok   an urgent commit says it deploys at once" || { echo "FAIL 14c output: $(cat "$T/out14d")"; fail=1; }
 check "an urgent commit deploys inside the window" "$(cat "$T/share/wicket/deployed")" "$SHA"
 # 14d. A message that only mentions it does not count; MF_DEPLOY_NOW=1 does.
 reset_t
 primed "$SHA2" 1797
-LOG_MSG='mentions Deploy: now in prose' MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14e" 2>&1 || true
+env LOG_MSG='mentions Deploy: now in prose' MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14e" 2>&1 || true
 grep -q 'waits until' "$T/out14e" && echo "ok   prose is not a trailer" || { echo "FAIL 14d output: $(cat "$T/out14e")"; fail=1; }
-MF_DEPLOY_NOW=1 MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok run_deploy > "$T/out14f" 2>&1 || { echo "FAIL MF_DEPLOY_NOW exited $?"; fail=1; }
+env MF_DEPLOY_NOW=1 MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14f" 2>&1 || { echo "FAIL MF_DEPLOY_NOW exited $?"; fail=1; }
 check "MF_DEPLOY_NOW=1 deploys at once" "$(cat "$T/share/wicket/deployed")" "$SHA"
 # 14e. Past the window, or the first deploy ever: no wait.
 reset_t
 primed "$SHA2" 1900
-MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok run_deploy > "$T/out14g" 2>&1 || { echo "FAIL a deploy past the window exited $?"; fail=1; }
+env MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14g" 2>&1 || { echo "FAIL a deploy past the window exited $?"; fail=1; }
 check "a deploy past the window is at once" "$(cat "$T/share/wicket/deployed")/$(grep -c 'waits until' "$T/out14g" || true)" "$SHA/0"
 reset_t
-MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok run_deploy > "$T/out14h" 2>&1 || { echo "FAIL a first deploy exited $?"; fail=1; }
+env MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14h" 2>&1 || { echo "FAIL a first deploy exited $?"; fail=1; }
 check "a first deploy is at once" "$(cat "$T/share/wicket/deployed")" "$SHA"
 reset_t
-if MF_DEPLOY_WINDOW_S=x run_deploy > "$T/out14i" 2>&1; then echo "FAIL a bad window exited 0"; fail=1; else echo "ok   a bad window is rejected"; fi
+if env MF_DEPLOY_WINDOW_S=x sh "$here/deploy.sh" > "$T/out14i" 2>&1; then echo "FAIL a bad window exited 0"; fail=1; else echo "ok   a bad window is rejected"; fi
 
 # 11. mf.yaml: the restart backoff is short for a forge, and the coordinators may reach forge.mf.
 grep -Eq '^  restart: \{ min_wait: 5s, max_wait: 1m \}' "$here/mf.yaml" && echo "ok   mf.yaml sets a short restart backoff" || { echo "FAIL mf.yaml restart backoff"; fail=1; }

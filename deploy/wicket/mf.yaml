@@ -86,10 +86,10 @@ zone:
   own:
     reach:
       - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
-    # zone.own's limits take memory, cpus and pids only (wicket refused memory_reserve here and the
-    # 2026-12-13 deploy of mf-a0a rolled back): mf's own box reserves its 2g, which is also the floor
-    # of every CI box's reserve (a spawned box reserves at least its parent's).
-    limits: { memory: 2g, cpus: 4 }
+    # mf's own box may use 4 vCPUs and reserves 1 (Alex, 2026-12-23): it averages 0.7, and without a
+    # reserve wicket holds the whole limit, a quarter of home1, from CI. It reserves its 2g of memory
+    # whole. (Before wicket's wk-mzi4f, zone.own took no reserve: the 2026-12-13 deploy rolled back.)
+    limits: { memory: 2g, cpus: 4, cpus_reserve: 1 }
   # Boxes that may connect to its ports, by its internal name forge.mf (plain HTTP on 8470, mf-start):
   # mf's and wicket's development and review zones (Alex, 2026-12-06), as Beads' accept_from.
   # mf-mcc: and the coordinators' zones (an entry covers its descendants), whose boxes reach mf by
