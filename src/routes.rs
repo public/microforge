@@ -97,6 +97,8 @@ routes! {
     // An owner pauses and resumes a repo's queue (mf-zy1d).
     MergeQueuePause: Post "/api/repos/{r}/merge-queue/pause" => RepoOwner,
     MergeQueueResume: Post "/api/repos/{r}/merge-queue/resume" => RepoOwner,
+    // An owner ends the queue's hold on a failed main by hand (mf-pmqn).
+    MergeQueueRelease: Post "/api/repos/{r}/merge-queue/release" => RepoOwner,
     RepoMergeQueue: Get "/api/repos/{r}/merge-queue" => RepoRead,
     MergeQueueAdd: Post "/api/repos/{r}/merge-queue" => RepoWrite,
     // Managing a repo's grants is an owner's or its admin's (grants::may_manage).

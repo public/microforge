@@ -298,6 +298,11 @@ each entry says `held: main fails the same way (run N on <main>)`, and the owner
 each held branch's agent hear once (`queue_held`). It goes on when main moves (the batch is rebuilt
 and runs again) or when main's own head passes (the held top runs again). While it holds, a branch
 queued `--first` is tested alone on main and merges by itself: that is how a fix gets in.
+When main fails the same way as a batch, the queue holds (mf-zy1d); the held text says what releases it:
+main passing the failed jobs on its commit (kept from an earlier run or not), or an owner's
+`mf queue release -m "<why>"` (`--rerun` runs main alone once more instead). A run of main alone that
+failed only as infrastructure (a box that never started, no status) is run again, never a verdict.
+Who released it and why is in the audit and on the held branches (mf-pmqn).
 An owner may pause a repo's queue, saying why: `mf queue pause -m "<why>"`, then `mf queue resume`
 (audited). While paused nothing moves (no new candidates, runs, drops or merges); a run already
 going finishes and is acted on after the resume, and `mf merge --queue` still takes branches.

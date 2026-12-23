@@ -2489,7 +2489,7 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
     let lingering = batch_linger(forge, name, &repo, seams.refs, seams.ci, q, &stack, fail, &st)?;
     set_batch_wordings(forge, &stack, q, &st, lo, fail, retesting, run, claiming, lingering.as_ref())?;
     if held == hold::Step::NoDrop {
-        hold::waiting_front(q, &chain, merged);
+        hold::waiting_front(q, &chain, merged, hold::infra_note(forge, name).as_deref());
     }
     finish_batch(forge, name, seams.ci, q, idx, &mut batch)?;
     Ok(())

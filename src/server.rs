@@ -860,13 +860,19 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
         }
         // An owner pauses and resumes a repo's queue (mf-zy1d). The table's RepoOwner need checks
         // the same; the arm keeps its own.
-        (Route::MergeQueuePause | Route::MergeQueueResume, [r]) if p.role != crate::config::Role::Owner => {
-            return Err(Error::Forbidden(format!("only an owner may pause or resume {r}'s merge queue")));
+        (Route::MergeQueuePause | Route::MergeQueueResume | Route::MergeQueueRelease, [r]) if p.role != crate::config::Role::Owner => {
+            return Err(Error::Forbidden(format!("only an owner may pause, resume or release {r}'s merge queue")));
         }
         (Route::MergeQueuePause, [r]) => {
             let why = body.get("why").and_then(Value::as_str).unwrap_or_default();
             let paused = crate::merge_queue::pause::pause(forge, p, r, why).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             json_resp(200, &json!({ "paused": paused }))
+        }
+        (Route::MergeQueueRelease, [r]) => {
+            let why = body.get("why").and_then(Value::as_str).unwrap_or_default();
+            let rerun = body.get("rerun").and_then(Value::as_bool).unwrap_or(false);
+            let v = crate::merge_queue::hold::owner_release(forge, p, r, why, rerun).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
+            json_resp(200, &v)
         }
         (Route::MergeQueueResume, [r]) => {
             let was = crate::merge_queue::pause::resume(forge, p, r).map_err(|e| Error::BadRequest(format!("{e:#}")))?;

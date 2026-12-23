@@ -657,6 +657,13 @@ impl Client {
         Ok(())
     }
 
+    /// Ends the repo's hold on a failed main by hand (mf-pmqn, owner only), or reruns main alone.
+    pub fn queue_release(&self, repo: &str, why: &str, rerun: bool) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/merge-queue/release", enc(repo)), json!({ "why": why, "rerun": rerun }))?;
+        self.print(&v, |v| if rerun { format!("{repo}: main runs again alone; its verdict decides the hold") } else { format!("{repo}'s hold is released by {}: the batch runs again", v["released_by"].as_str().unwrap_or("?")) });
+        Ok(())
+    }
+
     /// Resumes the repo's merge queue (mf-zy1d, owner only).
     pub fn queue_resume(&self, repo: &str) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/merge-queue/resume", enc(repo)), json!({}))?;

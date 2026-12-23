@@ -5,9 +5,10 @@
 //! When a candidate's run fails before any search (a batch's top, or a single candidate on main),
 //! the queue first asks whether main fails the same way: the same failing jobs, with the same first
 //! failure line normalised as the drop streak reads it (`normalize_line`). Main's head note is not
-//! enough: in the incident it was green because main's ci/test kept the pre-merge result of the
-//! batch's run. So main's own run counts only where it ran those jobs itself; otherwise the queue
-//! runs main alone once per main (a commit with main's tree on main, under `refs/mf/hold/main`),
+//! enough by itself: in the incident it was green because main's ci/test kept the pre-merge result
+//! of the batch's run. So main's note passes those jobs only when every one's pass is from a run
+//! newer than the failed candidate's run (kept from an earlier run or not: mf-pmqn); otherwise the
+//! queue runs main alone once per main (a commit with main's tree on main, under `refs/mf/hold/main`),
 //! beside the search's first step rather than before it, so a real failure's search isn't delayed.
 //! Until main's verdict is in, the search drops nobody.
 //!
@@ -26,6 +27,9 @@ use super::*;
 /// The ref keeping the commit that runs main alone.
 pub(crate) const CHECK_REF: &str = "refs/mf/hold/main";
 
+/// How many times a failed-as-infrastructure run of main alone is run again before the queue holds.
+const INFRA_RESPOOLS: u32 = 3;
+
 /// One repo's hold for one main.
 #[derive(Debug, Clone, PartialEq)]
 struct Hold {
@@ -41,6 +45,11 @@ struct Hold {
     check: Option<String>,
     /// Whether the owner and the held branches' agents were told.
     told: bool,
+    /// Whether the run of main alone was run again once after it failed (mf-cm98): one failed
+    /// run is no proof that main stays red (a box that timed out, a busy disk).
+    retried: bool,
+    /// How many times main alone was run again after failing only as infrastructure (mf-pmqn).
+    respools: u32,
 }
 
 fn table(c: &rusqlite::Connection) -> Result<()> {
@@ -49,6 +58,8 @@ fn table(c: &rusqlite::Connection) -> Result<()> {
             repo TEXT PRIMARY KEY, main TEXT NOT NULL, state TEXT NOT NULL, failed TEXT NOT NULL, ids TEXT NOT NULL,
             check_sha TEXT, told INTEGER NOT NULL)",
     )?;
+    crate::store::add_column(c, "queue_hold", "retried", "INTEGER")?;
+    crate::store::add_column(c, "queue_hold", "respools", "INTEGER")?;
     Ok(())
 }
 
@@ -56,21 +67,21 @@ fn load_hold(forge: &Forge, repo: &str) -> Result<Option<Hold>> {
     let c = db(forge)?;
     table(&c)?;
     let row = c
-        .query_row("SELECT main, state, failed, ids, check_sha, told FROM queue_hold WHERE repo = ?1", [repo], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?))
+        .query_row("SELECT main, state, failed, ids, check_sha, told, retried, respools FROM queue_hold WHERE repo = ?1", [repo], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<i64>>(6)?, r.get::<_, Option<i64>>(7)?))
         })
         .optional()?;
-    Ok(row.map(|(main, state, failed, ids, check, told)| Hold { main, state, failed, ids: serde_json::from_str(&ids).unwrap_or_default(), check, told: told != 0 }))
+    Ok(row.map(|(main, state, failed, ids, check, told, retried, respools)| Hold { main, state, failed, ids: serde_json::from_str(&ids).unwrap_or_default(), check, told: told != 0, retried: retried.unwrap_or(0) != 0, respools: respools.unwrap_or(0) as u32 }))
 }
 
 fn save_hold(forge: &Forge, repo: &str, h: &Hold) -> Result<()> {
     let c = db(forge)?;
     table(&c)?;
     c.execute(
-        "INSERT INTO queue_hold (repo, main, state, failed, ids, check_sha, told) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO queue_hold (repo, main, state, failed, ids, check_sha, told, retried, respools) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(repo) DO UPDATE SET main = excluded.main, state = excluded.state, failed = excluded.failed, ids = excluded.ids,
-         check_sha = excluded.check_sha, told = excluded.told",
-        rusqlite::params![repo, h.main, h.state, h.failed, serde_json::to_string(&h.ids)?, h.check, h.told as i64],
+         check_sha = excluded.check_sha, told = excluded.told, retried = excluded.retried, respools = excluded.respools",
+        rusqlite::params![repo, h.main, h.state, h.failed, serde_json::to_string(&h.ids)?, h.check, h.told as i64, h.retried as i64, h.respools as i64],
     )?;
     Ok(())
 }
@@ -111,14 +122,32 @@ enum MainSays {
     Pending,
     /// Main has no run of its own that ran those jobs: it must be run alone.
     Unknown,
+    /// The run of main alone failed only as infrastructure: no evidence about main (mf-pmqn). It
+    /// is run again, up to INFRA_RESPOOLS times, then the queue holds and says so. `infra_only`
+    /// also takes "timed out after" and "ended without a status" (a box that started and ran
+    /// tests, so a hung test or an out-of-memory regression on main looks the same): the limit is
+    /// what keeps those from stalling the queue for ever; a box that never started is plain infra.
+    Infra(Box<CiNote>),
 }
 
-/// The run on main's commit counts where it ran `jobs` itself (none kept from an earlier run, as a
-/// merge's run of main keeps its candidate's passes). It may be main's own run, or the run that
+/// A passing note on main's commit counts as a pass only when each of `jobs` passed in a run newer
+/// than the failed candidate's run `after` (kept from an earlier run or not, mf-pmqn): that is
+/// evidence from after the failure. A pass older than the failure (a merge's run of main keeping its
+/// candidate's pre-merge pass, the mf-zy1d incident) says nothing. A failing or running note counts
+/// where it ran `jobs` itself (none kept from an earlier run). It may be main's own run, or the run that
 /// tested the commit as a queue candidate before main moved to it (a search's pass that merged):
 /// either ran those jobs on this very tree. Then the run of main alone, if there is one.
-fn main_says(ci: &dyn CiResults, main: &str, jobs: &[String], check: Option<&str>) -> Result<MainSays> {
+fn main_says(ci: &dyn CiResults, main: &str, jobs: &[String], after: u64, check: Option<&str>) -> Result<MainSays> {
     if let Some(n) = ci.result(main)?.filter(|n| n.sha == main) {
+        // Main's own note passes those jobs on main's commit: that is a pass, whether this run
+        // ran them or kept them from an earlier run of the same jobs (mf-pmqn).
+        if n.status == "pass" && jobs.iter().all(|j| n.jobs.iter().any(|x| &x.job == j && x.status == "pass" && x.run.unwrap_or(n.run) > after)) {
+            return Ok(MainSays::Pass);
+        }
+        // A failure that is only infrastructure says nothing of main.
+        if matches!(n.status.as_str(), "fail" | "error") && infra_only(&n) {
+            return Ok(MainSays::Unknown);
+        }
         let ran_them = jobs.iter().all(|j| n.jobs.iter().any(|x| &x.job == j && x.run.is_none_or(|r| r == n.run)));
         let pending = matches!(n.status.as_str(), "queued" | "running");
         if pending && n.jobs.iter().filter(|x| jobs.contains(&x.job)).all(|x| x.run.is_none_or(|r| r == n.run)) {
@@ -135,6 +164,7 @@ fn main_says(ci: &dyn CiResults, main: &str, jobs: &[String], check: Option<&str
     let Some(check) = check else { return Ok(MainSays::Unknown) };
     Ok(match ci.result(check)?.filter(|n| n.sha == check) {
         Some(n) if n.status == "pass" => MainSays::Pass,
+        Some(n) if matches!(n.status.as_str(), "fail" | "error") && infra_only(&n) => MainSays::Infra(Box::new(n)),
         Some(n) if matches!(n.status.as_str(), "fail" | "error") => MainSays::Fail(Box::new(n)),
         Some(_) | None => MainSays::Pending,
     })
@@ -226,12 +256,25 @@ fn call_off_search(forge: &Forge, name: &str, q: &[Entry], h: &Hold) -> Result<(
     Ok(())
 }
 
-/// The failure at the front that would have been dropped this step, said to wait for main.
-pub(super) fn waiting_front(q: &mut [Entry], chain: &[Link], merged: usize) {
+/// What the hold says while main alone is being run again after failing only as infrastructure.
+pub(super) fn infra_note(forge: &Forge, name: &str) -> Option<String> {
+    let h = load_hold(forge, name).ok().flatten()?;
+    (h.respools > 0 && h.state != "held").then(|| format!("main alone failed only as infrastructure; run again, {} of {INFRA_RESPOOLS}", h.respools))
+}
+
+/// The failure at the front that would have been dropped this step, said to wait for main (and, if
+/// main alone is being run again after an infrastructure failure, that).
+pub(super) fn waiting_front(q: &mut [Entry], chain: &[Link], merged: usize, infra: Option<&str>) {
     if let Some((i, _, st)) = chain.get(merged)
         && matches!(st.as_deref(), Some("fail" | "error"))
     {
         q[*i].why = "its candidate failed; waiting for main's own verdict on that failure before dropping it".into();
+    }
+    // Every standing entry says why main's verdict is still awaited.
+    if let Some(note) = infra {
+        for (i, _, _) in chain.iter().skip(merged) {
+            q[*i].why = format!("{}; {note}", q[*i].why);
+        }
     }
 }
 
@@ -265,11 +308,11 @@ fn hold_to_work(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry], 
     }
     let found = failure_in_question(seams.ci, q, rest)?;
     Ok(match (hold, found) {
-        (Some(h), Some(f)) if h.state == "clear" && f.1 != h.failed => Start::Work(Hold { main: main.to_string(), state: "checking".into(), failed: f.1.clone(), ids: rest.iter().map(|(i, _, _)| q[*i].id).collect(), check: h.check, told: false }),
+        (Some(h), Some(f)) if h.state == "clear" && f.1 != h.failed => Start::Work(Hold { main: main.to_string(), state: "checking".into(), failed: f.1.clone(), ids: rest.iter().map(|(i, _, _)| q[*i].id).collect(), check: h.check, told: false, retried: false, respools: 0 }),
         (Some(h), _) if h.state == "clear" => Start::Proceed,
         (Some(h), _) => Start::Work(h),
         (None, None) => Start::Proceed,
-        (None, Some(f)) => Start::Work(Hold { main: main.to_string(), state: "checking".into(), failed: f.1.clone(), ids: rest.iter().map(|(i, _, _)| q[*i].id).collect(), check: None, told: false }),
+        (None, Some(f)) => Start::Work(Hold { main: main.to_string(), state: "checking".into(), failed: f.1.clone(), ids: rest.iter().map(|(i, _, _)| q[*i].id).collect(), check: None, told: false, retried: false, respools: 0 }),
     })
 }
 
@@ -292,7 +335,55 @@ fn judge(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, q: &mut [En
     };
     let failure = failure_of(&failed_note);
     let held_ref = q.iter().find(|e| e.sha.as_deref() == Some(h.failed.as_str())).map(|e| e.git_ref.clone()).unwrap_or_else(|| MAIN.to_string());
-    Ok(match main_says(seams.ci, main, &failure.0, h.check.as_deref())? {
+    let says = main_says(seams.ci, main, &failure.0, failed_note.run, h.check.as_deref())?;
+    // A held hold rests on the run of main alone when main's own note has no pass of those jobs
+    // from after the failure: that one failed run is run again, once, by itself
+    // (mf-cm98). Its verdict then decides: a pass releases the hold, a second failure keeps it.
+    // Until that run has started, the old failure is no verdict.
+    if h.state == "held"
+        && let Some(check) = h.check.clone()
+        && h.retried
+        && crate::store::spool_holds(&crate::store::open(&forge.root.dir)?, name, &check)?
+    {
+        save_hold(forge, name, h)?;
+        return Ok(Judged::Waiting);
+    }
+    if h.state == "held"
+        && !h.retried
+        && let (MainSays::Fail(m), Some(check)) = (&says, h.check.clone())
+        && m.sha == check
+    {
+        h.retried = true;
+        save_hold(forge, name, h)?;
+        spool_check(forge, name, &held_ref, &check)?;
+        return Ok(Judged::Waiting);
+    }
+    Ok(match says {
+        // Run again, by itself, a few times (mf-pmqn); each says so on the held entries, and the
+        // last says what ends it. While a rerun waits in the spool the old failure is no news.
+        MainSays::Infra(m) => {
+            let Some(c) = h.check.clone() else { return Ok(Judged::Waiting) };
+            let at = &main[..12.min(main.len())];
+            let said = m.jobs.iter().find_map(|j| j.summary.clone()).unwrap_or_default();
+            if crate::store::spool_holds(&crate::store::open(&forge.root.dir)?, name, &c)? || crate::ci_drain::in_flight_now(name, &c) {
+                save_hold(forge, name, h)?;
+                return Ok(Judged::Waiting);
+            }
+            if h.respools < INFRA_RESPOOLS {
+                h.respools += 1;
+                save_hold(forge, name, h)?;
+                spool_check(forge, name, &held_ref, &c)?;
+                say(q, &h.ids, &format!("main alone failed only as infrastructure (run {}: {said}); run again, {} of {INFRA_RESPOOLS}", m.run, h.respools));
+                return Ok(Judged::Waiting);
+            }
+            h.state = "held".into();
+            save_hold(forge, name, h)?;
+            Judged::Hold(format!(
+                "held: main alone failed only as infrastructure {INFRA_RESPOOLS} times (last run {}: {said}) and is not run again by itself. Releases when main passes {} on {at}, when main moves, or when an owner runs `mf queue release -m <why>` (`--rerun` runs main alone again)",
+                m.run,
+                failure.0.join(", ")
+            ))
+        }
         MainSays::Pass if h.state == "held" => {
             release(forge, name, seams, q, h)?;
             Judged::Took
@@ -302,7 +393,13 @@ fn judge(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, q: &mut [En
             h.state = "held".into();
             h.told = true;
             save_hold(forge, name, h)?;
-            let why = format!("held: main fails the same way (run {} on {}); waiting for main", m.run, &main[..12.min(main.len())]);
+            let why = format!(
+                "held: main fails the same way (run {} on {}); waiting for main. Releases when main passes {} on {}, when main moves (a fix merges), or when an owner runs `mf queue release -m <why>`",
+                m.run,
+                &main[..12.min(main.len())],
+                failure.0.join(", "),
+                &main[..12.min(main.len())]
+            );
             if first {
                 tell_held(forge, name, q, h, &m, &why);
             }
@@ -355,6 +452,52 @@ fn release(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry], h: &m
     save_hold(forge, name, h)?;
     say(q, &h.ids, "main passed on its own run: the batch runs again");
     Ok(())
+}
+
+/// An owner ends a repo's hold by hand (mf-pmqn), saying why: the batch runs again whole, as when
+/// main passes (`rerun` false), or main alone is run once more and decides (`rerun` true).
+/// Audited with who and why, and said on the held entries, which `mf queue` shows.
+pub fn owner_release(forge: &Forge, p: &Principal, repo: &str, why: &str, rerun: bool) -> Result<Value> {
+    if p.role != Role::Owner || !p.may_use(repo) {
+        bail!("only an owner may release {repo}'s hold");
+    }
+    let why = why.trim();
+    if why.is_empty() {
+        bail!("say why the hold is released (-m)");
+    }
+    let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let _g = FILE.lock().unwrap();
+    let Some(mut h) = load_hold(forge, repo)?.filter(|h| matches!(h.state.as_str(), "checking" | "held")) else { bail!("{repo}'s merge queue holds nothing: nothing is held") };
+    let mut q = load(forge)?;
+    let before = q.clone();
+    let refs = crate::refs::BareRefs::new(&r);
+    let ci = crate::ci_results::CiNotes::new(forge, &r);
+    let changes = crate::change_requests::MfChangeRequests::new(&forge.root, repo, &r);
+    let approvals = crate::approvals::MfApprovals::new(&forge.root);
+    let seams = QueueSeams { refs: &refs, ci: &ci, changes: &changes, approvals: &approvals };
+    let held_ref = q.iter().find(|e| e.sha.as_deref() == Some(h.failed.as_str())).map(|e| e.git_ref.clone()).unwrap_or_else(|| MAIN.to_string());
+    let who = p.actor();
+    match (rerun, h.check.clone()) {
+        (true, Some(check)) => {
+            h.retried = true;
+            h.respools = 0;
+            save_hold(forge, repo, &h)?;
+            spool_check(forge, repo, &held_ref, &check)?;
+            say(&mut q, &h.ids, &format!("held: {who} had main run again alone ({why}); its verdict decides"));
+        }
+        (true, None) => bail!("{repo}'s hold has no run of main alone to rerun: release it instead"),
+        (false, _) => {
+            release(forge, repo, &seams, &mut q, &mut h)?;
+            say(&mut q, &h.ids, &format!("hold released by {who}: {why}; the batch runs again"));
+        }
+    }
+    let changed: Vec<&Entry> = q.iter().zip(before.iter()).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
+    if !changed.is_empty() {
+        save_changed(forge, &changed)?;
+    }
+    forge.audit(&r, p, "merge_queue_hold_release", json!({ "why": why, "rerun": rerun, "main": h.main, "failed": h.failed, "held": h.ids }));
+    crate::base::mark_queue_dirty(&forge.root.dir, repo);
+    Ok(json!({ "repo": repo, "released_by": who, "why": why, "rerun": rerun, "main": h.main }))
 }
 
 /// While the queue holds, the first open entry queued --first (and not held) is built alone on
@@ -565,11 +708,12 @@ mod tests {
 
     #[test]
     fn a_main_green_only_by_a_reused_result_is_run_alone_and_holds_before_any_drop_when_it_fails_the_same_way() {
-        // The incident: main's ci/test kept the pre-merge pass of run 8402, so its note was green.
+        // The incident: main's ci/test kept the pre-merge pass of an older run (30, before the
+        // batch's failure in run 41), so its note was green: no evidence, main is run alone.
         let f = fx();
         let (a, b, top) = failed_batch(&f);
         let main = main_sha(&f);
-        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(8402))]);
+        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(30))]);
         step(&f.forge).unwrap();
         let check = git::resolve(&f.bare, CHECK_REF).unwrap().expect("main runs alone");
         assert_eq!(git::resolve(&f.bare, &format!("{check}^")).unwrap().as_deref(), Some(main.as_str()), "on main");
@@ -594,12 +738,213 @@ mod tests {
         assert_eq!((spooled(&f, &a), spooled(&f, &b), spooled(&f, &top)), (0, 0, 0));
     }
 
+    /// The incident's start: main's note is green by a reused result, main alone ran and failed
+    /// the same way, and the batch is held on that one failed run. Returns (a, b, top, main, check).
+    fn held_on_main_alone(f: &Fx) -> (String, String, String, String, String) {
+        let (a, b, top) = failed_batch(f);
+        let main = main_sha(f);
+        note(f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(30))]);
+        step(&f.forge).unwrap();
+        let check = git::resolve(&f.bare, CHECK_REF).unwrap().expect("main runs alone");
+        taken(f);
+        note(f, &check, "refs/heads/agent/mf-3-c", "fail", 44, &[("ci/test", "fail", &format!("{T} (run 44)"), None)]);
+        step(&f.forge).unwrap();
+        assert!(held(f), "{:?}", NAMES.map(|n| entry(f, n).why));
+        (a, b, top, main, check)
+    }
+
+    #[test]
+    fn a_hold_on_one_failed_run_of_main_alone_runs_it_again_once_and_releases_on_pass() {
+        // mf-cm98: one failed run (a busy disk) must not hold the queue for good.
+        let f = fx();
+        let (_, _, top, _, check) = held_on_main_alone(&f);
+        step(&f.forge).unwrap();
+        assert_eq!(spooled(&f, &check), 1, "main alone runs again, by itself");
+        // Until that run starts, the old failure is no verdict; the queue neither drops nor reruns it twice.
+        step(&f.forge).unwrap();
+        assert_eq!(spooled(&f, &check), 1, "spooled once");
+        assert!(NAMES.iter().all(|n| entry(&f, n).state == "rebased"), "nobody dropped while the run again is awaited");
+        taken(&f);
+        note(&f, &check, "refs/heads/agent/mf-3-c", "pass", 46, &[("ci/test", "pass", "", None)]);
+        step(&f.forge).unwrap();
+        assert_eq!(spooled(&f, &top), 1, "released: the batch runs again whole");
+        assert!(!held(&f));
+    }
+
+    #[test]
+    fn a_different_failure_after_a_retried_release_gets_its_own_one_rerun() {
+        // mf-cm98 review: release() leaves retried set; a new hold starts unretried.
+        let f = fx();
+        let (a, _, _, _, check) = held_on_main_alone(&f);
+        step(&f.forge).unwrap();
+        taken(&f);
+        note(&f, &check, "refs/heads/agent/mf-3-c", "pass", 46, &[("ci/test", "pass", "", None)]);
+        step(&f.forge).unwrap();
+        assert!(!held(&f));
+        // The first branch is dropped by hand: the rest is rebuilt, and its new top fails otherwise.
+        db(&f.forge).unwrap().execute("UPDATE merge_queue SET state = 'dropped' WHERE git_ref = 'refs/heads/agent/mf-1-a'", []).unwrap();
+        taken(&f);
+        step(&f.forge).unwrap();
+        let top = entry(&f, NAMES[2]).sha.unwrap();
+        assert_ne!(entry(&f, NAMES[1]).sha.as_deref(), Some(a.as_str()));
+        let u = "step 3 (tests) failed: test other::thing ... FAILED";
+        taken(&f);
+        note(&f, &top, "refs/heads/agent/mf-3-c", "fail", 50, &[("ci/test", "fail", &format!("{u} (run 50)"), None)]);
+        note(&f, &check, "refs/heads/agent/mf-3-c", "fail", 51, &[("ci/test", "fail", &format!("{u} (run 51)"), None)]);
+        step(&f.forge).unwrap();
+        let h = load_hold(&f.forge, "r").unwrap().unwrap();
+        assert!(h.state == "held" && !h.retried, "a new hold starts unretried: {h:?}");
+        assert!(NAMES[1..].iter().all(|n| entry(&f, n).why.starts_with("held: main fails the same way")), "{:?}", NAMES.map(|n| entry(&f, n).why));
+        step(&f.forge).unwrap();
+        assert!(load_hold(&f.forge, "r").unwrap().unwrap().retried);
+        assert_eq!(spooled(&f, &check), 1, "its own one rerun of main alone");
+    }
+
+    #[test]
+    fn a_hold_releases_when_mains_head_note_passes_the_jobs_reused_from_an_earlier_run() {
+        // mf-pmqn: the night's hold: main's head showed pass with ci/test reused from run 8866.
+        let f = fx();
+        let (_, _, top, main, _) = held_on_main_alone(&f);
+        note(&f, &main, MAIN, "pass", 48, &[("ci/test", "pass", "", Some(8866))]);
+        step(&f.forge).unwrap();
+        assert_eq!(spooled(&f, &top), 1, "released: the batch runs again");
+        assert!(!held(&f));
+    }
+
+    #[test]
+    fn a_main_check_that_failed_only_as_infrastructure_is_run_again_and_holds_nothing() {
+        // mf-pmqn: a box that never started is no evidence that main is broken.
+        let f = fx();
+        failed_batch(&f);
+        step(&f.forge).unwrap();
+        let check = git::resolve(&f.bare, CHECK_REF).unwrap().expect("main runs alone");
+        taken(&f);
+        note(&f, &check, "refs/heads/agent/mf-3-c", "error", 44, &[("ci/test", "error", "starting the job's box: gateway spawn timed out", None)]);
+        step(&f.forge).unwrap();
+        assert_eq!(spooled(&f, &check), 1, "respooled, not taken as main's verdict");
+        assert!(!held(&f), "not held on it");
+        assert!(NAMES.iter().all(|n| entry(&f, n).state == "rebased"), "nobody dropped");
+        taken(&f);
+        note(&f, &check, "refs/heads/agent/mf-3-c", "pass", 45, &[("ci/test", "pass", "", None)]);
+        step(&f.forge).unwrap();
+        assert!(!held(&f));
+    }
+
+    #[test]
+    fn a_pass_on_mains_note_older_than_the_failure_is_no_evidence() {
+        // mf-pmqn review: a kept pass from before the batch's failure (run 30; it failed in 41) is
+        // zy1d's incident, however it is kept.
+        let f = fx();
+        let (a, _, _) = failed_batch(&f);
+        let main = main_sha(&f);
+        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(30))]);
+        step(&f.forge).unwrap();
+        assert!(git::resolve(&f.bare, CHECK_REF).unwrap().is_some(), "main runs alone");
+        assert_eq!(spooled(&f, &a), 1);
+    }
+
+    #[test]
+    fn main_alone_failing_only_as_infrastructure_is_run_again_a_few_times_then_holds_and_says_so() {
+        let f = fx();
+        failed_batch(&f);
+        step(&f.forge).unwrap();
+        let check = git::resolve(&f.bare, CHECK_REF).unwrap().expect("main runs alone");
+        let mut spools = 0;
+        for k in 0..INFRA_RESPOOLS + 2 {
+            taken(&f);
+            note(&f, &check, "refs/heads/agent/mf-3-c", "error", 50 + k as u64, &[("ci/test", "error", "starting the job's box: gateway spawn timed out", None)]);
+            step(&f.forge).unwrap();
+            spools += spooled(&f, &check);
+            if k < INFRA_RESPOOLS {
+                let whys: Vec<String> = NAMES.iter().map(|n| entry(&f, n).why).collect();
+                assert!(whys.iter().any(|w| w.contains(&format!("run again, {} of {INFRA_RESPOOLS}", k + 1))), "{whys:?}");
+            }
+        }
+        assert_eq!(spools, INFRA_RESPOOLS as i64, "spooled exactly that many times");
+        let whys: Vec<String> = NAMES.iter().map(|n| entry(&f, n).why).collect();
+        assert!(whys.iter().any(|w| w.contains("only as infrastructure") && w.contains("mf queue release") && w.contains("--rerun")), "{whys:?}");
+        assert!(NAMES.iter().all(|n| entry(&f, n).state == "rebased"), "nobody dropped");
+        // An owner's rerun starts the count again.
+        owner_release(&f.forge, &f.owner, "r", "disk was busy", true).unwrap();
+        assert_eq!(load_hold(&f.forge, "r").unwrap().unwrap().respools, 0);
+    }
+
+    #[test]
+    fn an_owner_rerun_with_no_run_of_main_alone_or_nothing_held_is_refused() {
+        let f = fx();
+        assert!(owner_release(&f.forge, &f.owner, "r", "x", false).is_err(), "nothing held");
+        let (_, _, _, _, _) = held_on_main_alone(&f);
+        owner_release(&f.forge, &f.owner, "r", "ok", false).unwrap();
+        assert!(owner_release(&f.forge, &f.owner, "r", "again", false).is_err(), "a cleared hold holds nothing");
+        // A hold decided by main's own run has no run of main alone.
+        let f = fx();
+        failed_batch(&f);
+        let main = main_sha(&f);
+        note(&f, &main, MAIN, "fail", 40, &[("ci/test", "fail", &format!("{T} (run 40)"), None)]);
+        step(&f.forge).unwrap();
+        let err = owner_release(&f.forge, &f.owner, "r", "x", true).unwrap_err();
+        assert!(format!("{err:#}").contains("no run of main alone"), "{err:#}");
+    }
+
+    #[test]
+    fn an_owner_release_clears_a_hold_and_is_audited_and_the_held_text_names_what_releases_it() {
+        let f = fx();
+        let (_, _, top, main, _) = held_on_main_alone(&f);
+        let why = entry(&f, NAMES[0]).why;
+        assert!(why.contains(&format!("Releases when main passes ci/test on {}", &main[..12])) && why.contains("mf queue release"), "{why}");
+        let dev = Principal { user: "dev".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        assert!(owner_release(&f.forge, &dev, "r", "flaky", false).is_err(), "owners only");
+        assert!(owner_release(&f.forge, &f.owner, "r", " ", false).is_err(), "a reason is needed");
+        owner_release(&f.forge, &f.owner, "r", "main passed in run 8986", false).unwrap();
+        assert_eq!(load_hold(&f.forge, "r").unwrap().unwrap().state, "clear");
+        let e = entry(&f, NAMES[0]);
+        assert!(e.why.contains("hold released by") && e.why.contains("main passed in run 8986"), "{}", e.why);
+        step(&f.forge).unwrap();
+        assert_eq!(spooled(&f, &top), 1, "the batch runs again");
+        let audit = f.forge.audit_show("r").unwrap().to_string();
+        assert!(audit.contains("merge_queue_hold_release") && audit.contains("main passed in run 8986"), "{audit}");
+    }
+
+    #[test]
+    fn an_owner_rerun_runs_main_alone_once_more() {
+        let f = fx();
+        let (_, _, _, _, check) = held_on_main_alone(&f);
+        owner_release(&f.forge, &f.owner, "r", "disk was busy", true).unwrap();
+        assert_eq!(spooled(&f, &check), 1);
+        assert!(entry(&f, NAMES[0]).why.contains("main run again alone"), "{}", entry(&f, NAMES[0]).why);
+    }
+
+    #[test]
+    fn a_hold_stays_when_the_run_again_fails_too_and_is_not_run_a_third_time() {
+        let f = fx();
+        let (a, b, top, _, check) = held_on_main_alone(&f);
+        step(&f.forge).unwrap();
+        taken(&f);
+        note(&f, &check, "refs/heads/agent/mf-3-c", "fail", 46, &[("ci/test", "fail", &format!("{T} (run 46)"), None)]);
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+        }
+        assert!(held(&f), "{:?}", NAMES.map(|n| entry(&f, n).why));
+        assert_eq!((spooled(&f, &check), spooled(&f, &a), spooled(&f, &b), spooled(&f, &top)), (0, 0, 0, 0), "no third run, no search");
+    }
+
+    #[test]
+    fn a_hold_whose_main_has_a_passing_run_of_the_failed_jobs_releases() {
+        // mf-cm98: main's own run of those jobs passes on the same commit.
+        let f = fx();
+        let (_, _, top, main, _) = held_on_main_alone(&f);
+        note(&f, &main, MAIN, "pass", 47, &[("ci/test", "pass", "", None)]);
+        step(&f.forge).unwrap();
+        assert_eq!(spooled(&f, &top), 1, "released");
+        assert!(!held(&f));
+    }
+
     #[test]
     fn a_real_failures_search_is_not_delayed_by_main_alone_and_drops_once_main_passes() {
         let f = fx();
         let (a, _, _) = failed_batch(&f);
         let main = main_sha(&f);
-        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(8402))]);
+        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(30))]);
         step(&f.forge).unwrap();
         let check = git::resolve(&f.bare, CHECK_REF).unwrap().unwrap();
         assert_eq!(spooled(&f, &a), 1, "the search starts at once");
@@ -702,7 +1047,7 @@ mod tests {
         }
         failed_batch(&f);
         let main = main_sha(&f);
-        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(8402))]);
+        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(30))]);
         step(&f.forge).unwrap();
         let failed = crate::testfx::messages(&got, 3);
         assert_eq!(failed.iter().filter(|m| m["body"]["kind"] == "batch_failed").count(), 3, "the search began, telling its authors: {failed:?}");
@@ -726,7 +1071,7 @@ mod tests {
         let f = fx();
         let (a, _, top) = failed_batch(&f);
         let main = main_sha(&f);
-        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(8402))]);
+        note(&f, &main, MAIN, "pass", 40, &[("ci/test", "pass", "", Some(30))]);
         step(&f.forge).unwrap();
         let check = git::resolve(&f.bare, CHECK_REF).unwrap().unwrap();
         taken(&f);

@@ -987,6 +987,16 @@ enum QueueCmd {
     },
     /// Resume this repo's merge queue (owner).
     Resume,
+    /// End the queue's hold on a failed main by hand (owner): the held batch runs again, or with
+    /// --rerun main alone is run once more and decides. Recorded with who and why.
+    Release {
+        /// Why, kept in the audit and shown on the held branches.
+        #[arg(short = 'm', long)]
+        message: String,
+        /// Run main alone again instead of releasing at once.
+        #[arg(long)]
+        rerun: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1564,6 +1574,7 @@ fn run(cli: Cli) -> Result<i32> {
             c.each(&r, targets, "merge", |b| c.merge(&r, b))?
         }
         Cmd::Queue { cmd: Some(QueueCmd::Pause { message }), .. } => client()?.queue_pause(&repo()?, message)?,
+        Cmd::Queue { cmd: Some(QueueCmd::Release { message, rerun }), .. } => client()?.queue_release(&repo()?, message, *rerun)?,
         Cmd::Queue { cmd: Some(QueueCmd::Resume), .. } => client()?.queue_resume(&repo()?)?,
         Cmd::Queue { all, by_state, needs_review, cmd: None } => {
             // This clone's repo (or -R's) unless --all: without --all, the merge queue plus this
