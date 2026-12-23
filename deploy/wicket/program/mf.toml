@@ -43,7 +43,7 @@ x = "P5jlinKpTqDp3Nnwci-NRhHBsdmJixgCYtNtdrQPnGM"
 
 [ci]
 sandbox = "spawn"
-jobs = 8
+jobs = 16
 timeout_s = 1800
 image = "microforge/ci@sha256:2df039ffb3ffdb684a76c87389b41fba450efe28897818ad793a6a0a83a3409f"
 memory = "2g"

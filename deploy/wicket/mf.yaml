@@ -11,7 +11,7 @@ program:
   command: [./mf-start, --public]
   # CI: each job in a child box (mf.toml [ci] sandbox = "spawn"), at most this many at once, each
   # within the zone's limits; mf's own box is zone.own's, so it stays small (wicket wk-avss5).
-  max_children: 8
+  max_children: 16
   # Standing program (mf-mcc): wicket keeps one run going, no systemd unit. A run that lasted under
   # 10 minutes is started again after min_wait, doubling per run in a row that didn't last up to
   # max_wait. A forge must be back fast: 5s after a crash or a deploy that follows another within
