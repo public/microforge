@@ -7715,9 +7715,12 @@ fn a_wicket_caller_header_is_recorded_on_a_review_request_when_valid_and_ignored
     let (issuer, agent) = (key(), key());
     let now = chrono::Utc::now().timestamp();
     let sub = "spiffe://t/t/default/z/wicket-dev/a/dev1";
-    let wid = jws(&issuer, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-id+jwt", "kid": "k1" }), serde_json::json!({ "sub": sub, "run": "run_7", "iat": now - 5, "exp": now + 300, "cnf": { "jwk": { "kty": "OKP", "crv": "Ed25519", "x": b64(agent.public_key().as_ref()) } } }));
+    let wid = jws(&issuer, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-id+jwt", "kid": "k1" }), serde_json::json!({ "sub": sub, "run": "run_7", "iat": now - 5, "exp": now + 3600, "cnf": { "jwk": { "kty": "OKP", "crv": "Ed25519", "x": b64(agent.public_key().as_ref()) } } }));
+    // Signed when it is used (mf-oui7): the envelope's iat must be within 60 s of the request, and a
+    // header signed at the test's start went stale on a loaded box (this test ran 71 s), so the
+    // good request's caller was refused and nothing was recorded. The identity's exp is an hour.
     let header = |k: &Ed25519KeyPair, path: &str, session: &str| {
-        jws(k, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-caller+jwt", "wid": wid }), serde_json::json!({ "aud": "forge.test:1", "method": "POST", "path": path, "session": session, "iat": now, "jti": "j" }))
+        jws(k, serde_json::json!({ "alg": "EdDSA", "typ": "wicket-caller+jwt", "wid": wid }), serde_json::json!({ "aud": "forge.test:1", "method": "POST", "path": path, "session": session, "iat": chrono::Utc::now().timestamp(), "jti": "j" }))
     };
 
     let tmp = tempfile::tempdir().unwrap();
