@@ -547,9 +547,12 @@ watchdog=$!
 w=
 if [ -r "$dir/.mf-warm-probe" ]; then
   w=$(bash "$dir/.mf-warm-probe" 2>/dev/null)
-  for i in 1 2 3; do
+  # Before the job, never after: mf takes the report only ahead of any log byte, so the job's own
+  # commands can't send one (mf-0on6). A loaded node or feed made three 5 s tries all time out and the
+  # job's note lost its warm reading, so it tries over about a minute, with a growing wait.
+  for i in 1 2 3 4 5 6 7 8 9 10; do
     curl -sSf --max-time 5 --noproxy '*' -H 'Expect:' --data-binary "$w" "$u/warm" >/dev/null 2>&1 && break
-    sleep 1
+    sleep "$i"
     relink
   done
 fi

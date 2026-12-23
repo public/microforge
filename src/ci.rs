@@ -2557,24 +2557,26 @@ pub(crate) struct JobFacts {
 }
 
 /// What mf recorded of each job box when it ended (mf-bjog), until its job's verdict takes it:
-/// (repo, run, job) and the box's node and warm reading.
-type BoxFacts = ((String, u64, String), (Option<String>, Option<&'static str>));
+/// (data root, repo, run, job) and the box's node and warm reading. The data root is in the key
+/// (mf-0on6): each data root counts its runs from 1, so tests (one process, many roots, repo "r",
+/// run 1, job "a") took and replaced each other's facts, and a job's note lost its node.
+type BoxFacts = ((std::path::PathBuf, String, u64, String), (Option<String>, Option<&'static str>));
 static BOX_FACTS: Mutex<Vec<BoxFacts>> = Mutex::new(Vec::new());
 
 /// Keeps what mf recorded of a job's box at its end, for the job's facts (`job_facts`).
-fn keep_box_facts(repo: &str, run: u64, job: &str, node: Option<String>, warm: Option<&'static str>) {
+fn keep_box_facts(root: &Path, repo: &str, run: u64, job: &str, node: Option<String>, warm: Option<&'static str>) {
     let mut v = BOX_FACTS.lock().unwrap();
-    v.retain(|(k, _)| !(k.0 == repo && k.1 == run && k.2 == job));
-    v.push(((repo.into(), run, job.into()), (node, warm)));
+    v.retain(|(k, _)| !(k.0 == root && k.1 == repo && k.2 == run && k.3 == job));
+    v.push(((root.into(), repo.into(), run, job.into()), (node, warm)));
 }
 
 /// A job's facts: its box's node and warm reading as mf recorded them (none for a job that ran in
 /// no box of mf's spawning), and its tests' time from the JUnit reports under its kept $MF_OUT.
-pub(crate) fn job_facts(log_path: &Path, repo: &str, run: u64, job: &str) -> JobFacts {
+pub(crate) fn job_facts(log_path: &Path, root: &Path, repo: &str, run: u64, job: &str) -> JobFacts {
     let mut f = JobFacts::default();
     {
         let mut v = BOX_FACTS.lock().unwrap();
-        if let Some(i) = v.iter().position(|(k, _)| k.0 == repo && k.1 == run && k.2 == job) {
+        if let Some(i) = v.iter().position(|(k, _)| k.0 == root && k.1 == repo && k.2 == run && k.3 == job) {
             let (_, (node, warm)) = v.remove(i);
             (f.node, f.warm) = (node, warm);
         }
@@ -2856,7 +2858,7 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
     if !said.is_empty() {
         append_log_best_effort(log, &format!("{}\n", said.join("\n")));
     }
-    let facts = job_facts(log, &job.repo, run, &pj.id);
+    let facts = job_facts(log, &forge.root.dir, &job.repo, run, &pj.id);
     JobVerdict { status, summary, steps, mf_setup, warnings, facts }
 }
 
@@ -3053,7 +3055,7 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
         let each: Vec<String> = dirs.iter().map(|(p, d)| format!("{p} {d}")).collect();
         append_log_best_effort(log_path, &format!("microforge: warm: as mf recorded it: {}\n", each.join(", ")));
     }
-    keep_box_facts(ctx.repo_name, ctx.run, &job.id, end.node.clone(), *warm);
+    keep_box_facts(&ctx.forge.root.dir, ctx.repo_name, ctx.run, &job.id, end.node.clone(), *warm);
     if let Some(out_tar) = out_tar {
         if out_tar.with_extension("toobig").exists() {
             log_out(log_path, Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20))));
