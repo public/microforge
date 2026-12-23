@@ -39,20 +39,26 @@ manifest says so and exits 1. 9: first deploy installs (`--node home1`). 10: a m
 leaves everything as it was. Also checks `restart` and the three `accept_from` entries in mf.yaml.
 Health polling is bounded by `MF_DEPLOY_HEALTH_TRIES` (90) and `MF_DEPLOY_HEALTH_POLL_S` (2).
 
-## Does `wicket program deploy` ask for a passkey?
+## Who may run it, and does it ask for a passkey?
 
-No, as far as wicket's code and docs say (read from wicket's repo, not tried on home1). `program
-install|deploy|restart|uninstall` are *privileged* commands through `wicketd`: allowed by the
-caller's uid under the node's policy (a member of `wicket-operators`, as `wicket run` is today), with
-no passkey step. "A deploy of the program alone asks nothing" (docs/how-to/run-a-program.md). What
-does ask, with a passkey in the console Inbox (or `wicket names rebind`), is a deploy that changes
-**the zone's definition** (more reach, a secret, or a different `zone.images` pin): the standing
-public name binds to the zone it was approved for. So ordinary mf deploys (new digest, same zone)
-need no approval each time; a deploy that edits `zone:` in mf.yaml needs one rebind. The first deploy
-after this change is one (accept_from changed). Alex's approval of protected files stays where it is,
-before the merge queue. Operator: confirm with the first `wicket program deploy` below.
+**`wicket program install`, `deploy`, `restart` and `uninstall` need root.** wicketd classes all four
+as `Forward(Privileged)` (wicket `crates/wicket-cli/src/daemon/policy.rs`), and
+`/etc/wicket/wicketd.yaml`'s wicket-operators group is granted only read, run and revoke, so being in
+`wicket-operators` is not enough (`wicket program list` is a read and works either way). The first
+version of this plan said otherwise; it was wrong, and the switch of 2026-12-23 found out. They ask
+for no passkey: root over the socket decides. By hand: `sudo wicket program deploy mf <manifest>`.
 
-## The switch: commands for the operator, on home1, in order
+`deploy.sh` runs exactly `sudo -n wicket program deploy mf "$manifest"` and `sudo -n wicket program
+install --node home1 "$manifest"` (Alex approved running mf's own updates as root; the path is an
+argument, never put through a shell), and checks `sudo -n wicket program list` before it tells mf it
+is retiring or switches anything: if sudo refuses, it exits 1 and switches nothing. Everything else
+in it stays under `sg wicket-operators`. Tested (`test-deploy-room.sh`, case 12, with a fake sudo).
+
+**The public name needs no rebind for `accept_from`.** A standing name binds to the zone digest,
+which covers reach, forbid, inject, unlisted hosts, wildcards and escalation, not `accept_from`. A
+deploy that changes any of those still asks for `wicket names rebind` (a passkey in the console).
+
+## The switch: commands for the operator, on home1, in order (done on 2026-12-23; kept for a redo)
 
 Do not run before the branch is merged. As the user that runs mf today (it needs
 `wicket-operators`; commands wrap `sg wicket-operators -c '…'` where your shell lacks the group).
@@ -82,7 +88,7 @@ Do not run before the branch is merged. As the user that runs mf today (it needs
    ```
    Optional, unverified: `wicket manifest check --file $P/mf.yaml mf` (per `--help` it compares
    with a manifest saved as NAME in the `manifests` root; skip it if mf isn't saved there).
-2. Rebind the name for the changed zone **before** the standing program starts (passkey in the console).
+2. Rebind the name only if the zone digest changed (reach, forbid, inject, unlisted hosts, wildcards or escalation; `accept_from` alone needs none; passkey in the console).
    Check the form first with `wicket names rebind --help` (never tried here; per wicket's cli.md it is
    `wicket names rebind <ID> --manifest <MANIFEST>`, ID the name's `n-…`):
    ```sh
@@ -99,7 +105,7 @@ Do not run before the branch is merged. As the user that runs mf today (it needs
    mf is down from here until step 4 comes up (about a minute).
 4. Install it as the standing program (once; `--node home1` where `mf-data` is kept):
    ```sh
-   sg wicket-operators -c "wicket program install --node home1 $P/mf.yaml"
+   sudo wicket program install --node home1 $P/mf.yaml     # root
    sg wicket-operators -c 'wicket reconcile'    # only if the installation's own --every pass hasn't started it
    sg wicket-operators -c 'wicket program list' # mf  sha256 …  running: run …  restart 5s..1m
    ```
@@ -130,19 +136,19 @@ and `/livez`, record `deployed`; on failure deploy the previous manifest. By han
 ```sh
 MF_URL=… MF_CA_FILE=… MF_TOKEN_FILE=… sh $SHARE/deploy.sh
 sg wicket-operators -c 'wicket program list'
-sg wicket-operators -c 'wicket program restart mf'     # the same snapshot again (SIGTERM, then a new run)
+sudo wicket program restart mf                         # root; the same snapshot again (SIGTERM, then a new run)
 ```
 
 ## Rollback commands
 
-- **A bad build** (automatic in deploy.sh; by hand): `sg wicket-operators -c "wicket program deploy mf $SHARE/<previous sha>/mf.yaml"`,
+- **A bad build** (automatic in deploy.sh; by hand): `sudo wicket program deploy mf $SHARE/<previous sha>/mf.yaml`,
   then `ln -sfn $SHARE/<previous sha> $SHARE/current; printf '%s\n' <previous sha> > $SHARE/deployed`, and check as step 5.
   (If wicket asks for a rebind because the zone differs, `wicket names rebind <nr-…>`.)
-- **mf is down and won't start**: `wicket program list` (its run, wait), `wicket program restart mf`,
+- **mf is down and won't start**: `wicket program list` (its run, wait), `sudo wicket program restart mf`,
   and the newest `programs/mf/logs/<run>.log` in wicket's data directory.
 - **Back to the systemd unit** (abandoning the standing program): 
   ```sh
-  sg wicket-operators -c 'wicket program uninstall mf'        # its run is asked to stop, none starts again
+  sudo wicket program uninstall mf                            # its run is asked to stop, none starts again
   sg wicket-operators -c 'wicket names list'                  # wait until the run has ended
   PRE=$(cat ~/mf-mcc-pre-merge-commit)    # saved in step 0
   git -C <microforge clone> show $PRE:deploy/wicket/mf-wicket.service > ~/.config/systemd/user/mf-wicket.service

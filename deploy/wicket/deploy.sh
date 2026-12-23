@@ -255,16 +255,20 @@ serving() {
 old_run=$(serving)
 # Is mf installed as a standing program? 0 yes, 1 no, 2 wicket's list failed (an error, never "no").
 installed() {
-  out=$(sg wicket-operators -c "wicket program list --json" 2>/dev/null) || return 2
+  out=$(sudo -n wicket program list --json 2>/dev/null) || return 2
   printf '%s' "$out" | jq -e 'any(.. | objects; .name? == "mf")' >/dev/null 2>&1
 }
 # Put a manifest in force: `wicket program deploy` once mf is installed. Installing is the cutover's
-# (STANDING-PROGRAM.md): deploy.sh refuses it below while anything else serves mf.
+# (STANDING-PROGRAM.md): deploy.sh refuses it below while anything else serves mf. `program install`
+# and `deploy` are privileged in wicketd (policy.rs: Forward(Privileged)), so they need root: these
+# two commands, and the list check below, run under `sudo -n` (mf-t9mo; Alex approved it); the
+# manifest path is an argument, never put through a shell. Everything else stays under
+# `sg wicket-operators`.
 put_in_force() {
   if [ "$2" = install ]; then
-    sg wicket-operators -c "wicket program install --node '${MF_NODE:-home1}' '$1/mf.yaml'"
+    sudo -n wicket program install --node "${MF_NODE:-home1}" "$1/mf.yaml"
   else
-    sg wicket-operators -c "wicket program deploy mf '$1/mf.yaml'"
+    sudo -n wicket program deploy mf "$1/mf.yaml"
   fi
 }
 # Guard, before mf is told anything: never install beside a live mf (two supervisors).
@@ -272,7 +276,7 @@ mode=deploy
 rc=0
 installed || rc=$?
 if [ "$rc" = 2 ]; then
-  echo "deploy: 'wicket program list' failed; not guessing whether mf is installed; nothing switched" >&2
+  echo "deploy: 'sudo -n wicket program list' failed (is sudo allowed for this user without a password?); not guessing whether mf is installed; nothing switched" >&2
   exit 1
 elif [ "$rc" = 1 ]; then
   unit_active=0

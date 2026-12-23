@@ -90,27 +90,39 @@ case $cmd in
     if [ -n "${NOHOLDER:-}" ] && [ ! -f "$T/holder" ]; then echo '[]'; exit 0; fi
     printf '[{"kind":"public","status":"live","owner":{"zone":"mf","holder":"%s"}}]\n' "$(cat "$T/holder" 2>/dev/null || echo run_old)"
     exit 0 ;;
-  *"wicket program list --json"*)
-    [ "${PROG:-installed}" != fail ] || { echo "wicket: daemon unreachable" >&2; exit 1; }
-    if [ "${PROG:-installed}" = none ]; then echo '[]'; else echo '[{"name":"mf","digest":"sha256:x"}]'; fi
-    exit 0 ;;
-  *"wicket program install --node "*|*"wicket program deploy mf "*)
-    # The manifest's directory is the commit's: log which, and move the name to a new run unless
-    # that commit is the BAD one (its mf never comes back).
-    m=$(printf '%s\n' "$cmd" | sed -n "s/.* '\([^']*\)\/mf.yaml'.*/\1/p" | head -1)
-    c=$(basename "$m")
-    case "$cmd" in *"program install"*) kind=install ;; *) kind=deploy ;; esac
-    if [ "$kind" = deploy ] && [ -n "${REFUSE:-}" ]; then echo "wicket: manifest refused" >&2; exit 1; fi
-    echo "program $kind mf $c" >> "$T/log"
-    [ -e "$T/restarted" ] || : > "$T/restarted"
-    if [ "$c" != "${BAD_SHA:-none}" ]; then
-      n=$(cat "$T/runs" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\n' "$n" > "$T/runs"
-      echo "run_$n" > "$T/holder"
-    fi
-    exit 0 ;;
   *) echo "unexpected sg command: $cmd" >&2; exit 2 ;;
 esac
 SG
+cat > "$T/bin/sudo" <<'SUDO'
+#!/bin/sh
+# deploy.sh's only sudo uses (mf-t9mo): `sudo -n wicket program list|install|deploy`. The manifest
+# path must arrive as one argument. SUDO_REFUSE=1: sudo wants a password (-n fails), nothing runs.
+[ "$1" = -n ] || { echo "sudo without -n" >&2; exit 2; }
+shift
+if [ "${SUDO_REFUSE:-0}" = 1 ]; then echo "sudo: a password is required" >&2; echo "sudo refused" >> "$T/log"; exit 1; fi
+[ "$1" = wicket ] && [ "$2" = program ] || { echo "unexpected sudo command: $*" >&2; exit 2; }
+case "$3" in
+  list)
+    [ "${PROG:-installed}" != fail ] || { echo "wicket: daemon unreachable" >&2; exit 1; }
+    if [ "${PROG:-installed}" = none ]; then echo '[]'; else echo '[{"name":"mf","digest":"sha256:x"}]'; fi
+    exit 0 ;;
+  install) [ "$4" = --node ] && [ "$#" = 6 ] || { echo "bad install argv: $*" >&2; exit 2; }; kind=install; man=$6 ;;
+  deploy) [ "$4" = mf ] && [ "$#" = 5 ] || { echo "bad deploy argv: $*" >&2; exit 2; }; kind=deploy; man=$5 ;;
+  *) echo "unexpected sudo wicket program $3" >&2; exit 2 ;;
+esac
+# The manifest's directory is the commit's: log which, and move the name to a new run unless
+# that commit is the BAD one (its mf never comes back).
+case "$man" in */mf.yaml) ;; *) echo "manifest argument is $man" >&2; exit 2 ;; esac
+c=$(basename "$(dirname "$man")")
+if [ "$kind" = deploy ] && [ -n "${REFUSE:-}" ]; then echo "wicket: manifest refused" >&2; exit 1; fi
+echo "program $kind mf $c" >> "$T/log"
+[ -e "$T/restarted" ] || : > "$T/restarted"
+if [ "$c" != "${BAD_SHA:-none}" ]; then
+  n=$(cat "$T/runs" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\n' "$n" > "$T/runs"
+  echo "run_$n" > "$T/holder"
+fi
+exit 0
+SUDO
 cat > "$T/bin/systemctl" <<'SYS'
 #!/bin/sh
 # Only `--user is-active --quiet mf-wicket` is ever asked: the old unit, active when UNIT_ACTIVE=1.
@@ -120,13 +132,13 @@ cat > "$T/bin/curl" <<'CURL'
 #!/bin/sh
 exit 0
 CURL
-chmod +x "$T/bin/git" "$T/bin/sg" "$T/bin/curl" "$T/bin/systemctl"
+chmod +x "$T/bin/git" "$T/bin/sg" "$T/bin/curl" "$T/bin/systemctl" "$T/bin/sudo"
 export T SHA DIGEST REAL="$repo"
 # CI runs its jobs with MF_JOB (the job id) and MF_SHA set: clear the deploy inputs this test does
 # not set itself, so deploy.sh takes its normal path except where a case asks for MF_JOB.
 unset MF_JOB MF_SHA MF_BASE MF_REF MF_CA_FILE MF_TOKEN_FILE MF_DEPLOY_PREPARE_ONLY \
   MF_DEPLOY_ROOM_WAIT_S MF_DEPLOY_ROOM_POLL_S MF_DEPLOY_ROOM_DEFER_MAX \
-  ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL PROG BAD_SHA REFUSE NOHOLDER UNIT_ACTIVE MF_DEPLOY_INSTALL
+  ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL PROG BAD_SHA REFUSE SUDO_REFUSE NOHOLDER UNIT_ACTIVE MF_DEPLOY_INSTALL
 export MF_DEPLOY_HEALTH_TRIES=3 MF_DEPLOY_HEALTH_POLL_S=1
 export MF_URL=https://mf.test MF_TOKEN=x MF_SHARE="$T/share" PATH="$T/bin:$PATH"
 reset_t() { rm -rf "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote"; }
@@ -291,7 +303,7 @@ check "MF_DEPLOY_INSTALL=1 installs" "$(grep -c "^program install mf $SHA\$" "$T
 # 9e. A failing `wicket program list` is an error, not "not installed".
 reset_t
 if PROG=fail NOHOLDER=1 ROOM_MODE=ok run_deploy > "$T/out9e" 2>&1; then echo "FAIL failing program list exited 0"; fail=1; else echo "ok   a failing program list exits non-zero"; fi
-grep -q "'wicket program list' failed" "$T/out9e" && echo "ok   it says program list failed" || { echo "FAIL 9e output: $(cat "$T/out9e")"; fail=1; }
+grep -q "'sudo -n wicket program list' failed" "$T/out9e" && echo "ok   it says program list failed" || { echo "FAIL 9e output: $(cat "$T/out9e")"; fail=1; }
 check "9e installs and deploys nothing" "$(grep -c '^program ' "$T/log" || true)" 0
 
 # 10. wicket refusing the manifest leaves mf serving, `current` and `deployed` unset, and exits 1.
@@ -303,6 +315,24 @@ else
 fi
 grep -q 'wicket refused the manifest' "$T/out10" && echo "ok   it says wicket refused it" || { echo "FAIL refused output: $(cat "$T/out10")"; fail=1; }
 [ ! -e "$T/share/wicket/deployed" ] && [ ! -e "$T/share/wicket/current" ] && echo "ok   a refused manifest switches nothing" || { echo "FAIL refused manifest left current/deployed"; fail=1; }
+
+# 12. sudo (mf-t9mo): `program install|deploy` need root, so deploy.sh runs them (and the list
+# check) under `sudo -n`. Sudo refused before the switch: nothing is told, switched or deployed.
+reset_t
+if SUDO_REFUSE=1 ROOM_MODE=ok run_deploy > "$T/out12" 2>&1; then echo "FAIL deploy with sudo refused exited 0"; fail=1; else echo "ok   sudo refused: exits non-zero"; fi
+grep -q "'sudo -n wicket program list' failed" "$T/out12" && echo "ok   sudo refused: says why" || { echo "FAIL 12 output: $(cat "$T/out12")"; fail=1; }
+check "sudo refused: nothing deployed or installed" "$(grep -c '^program ' "$T/log" || true)" 0
+[ ! -e "$T/share/wicket/current" ] && [ ! -e "$T/share/wicket/deployed" ] && echo "ok   sudo refused: switches nothing" || { echo "FAIL 12 switched"; fail=1; }
+# A deploy goes through sudo: sg never sees a program command (the fake sg rejects any).
+reset_t
+ROOM_MODE=ok run_deploy > "$T/out12b" 2>&1 || { echo "FAIL sudo deploy exited $?"; cat "$T/out12b"; fail=1; }
+check "a deploy runs through sudo" "$(grep -c "^program deploy mf $SHA\$" "$T/log" || true)" 1
+check "the deploy is recorded" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)" "$SHA"
+# A rollback goes through sudo too: the bad commit, then the previous one.
+reset_t
+ROOM_MODE=ok run_deploy > "$T/out12c" 2>&1 || { echo "FAIL first deploy exited $?"; fail=1; }
+SHA=$SHA2 BAD_SHA=$SHA2 ROOM_MODE=ok run_deploy > "$T/out12d" 2>&1 && { echo "FAIL bad deploy exited 0"; fail=1; }
+check "rollback through sudo" "$(grep '^program deploy mf' "$T/log" | tail -2 | tr '\n' ' ')" "program deploy mf $SHA2 program deploy mf $SHA "
 
 # 11. mf.yaml: the restart backoff is short for a forge, and the coordinators may reach forge.mf.
 grep -Eq '^  restart: \{ min_wait: 5s, max_wait: 1m \}' "$here/mf.yaml" && echo "ok   mf.yaml sets a short restart backoff" || { echo "FAIL mf.yaml restart backoff"; fail=1; }
