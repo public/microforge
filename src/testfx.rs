@@ -64,6 +64,9 @@ pub fn holding_fake_s3(hold: usize) -> FakeS3 {
     fake_s3_with(true, hold)
 }
 
+/// How long a holding fake store waits for the rest of a batch before it answers what it has.
+const HOLD_IDLE: std::time::Duration = std::time::Duration::from_secs(20);
+
 fn fake_s3_with(fronted: bool, hold: usize) -> FakeS3 {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
@@ -78,7 +81,23 @@ fn fake_s3_with(fronted: bool, hold: usize) -> FakeS3 {
         // With a hold, requests wait here for the rest of their batch; their bodies are read
         // already (a PUT's whole object is small in tests).
         let mut held: Vec<(tiny_http::Request, FakeResp)> = vec![];
-        for mut req in server.incoming_requests() {
+        loop {
+            // A request beyond a full batch (a client's retry of one whose connection broke under
+            // load) would wait here for twelve more that never come, and its client for 600 s
+            // (mf-vytj). So what is held is let go once nothing new has come for HOLD_IDLE: far
+            // longer than a loaded machine takes to start a batch's threads, short next to the
+            // client's timeout.
+            let got = if held.is_empty() { server.recv().map(Some) } else { server.recv_timeout(HOLD_IDLE) };
+            let mut req = match got {
+                Ok(Some(req)) => req,
+                Ok(None) => {
+                    for (req, resp) in held.drain(..) {
+                        let _ = req.respond(resp);
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            };
             let resp = answer(&mut req, &o, &n, &fail, &fail_del);
             if hold == 0 {
                 let _ = req.respond(resp);

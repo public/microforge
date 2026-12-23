@@ -504,9 +504,13 @@
             }
         };
         batch(0);
-        assert_eq!(s3.connections.load(Ordering::SeqCst), 12, "twelve uploads at once opened twelve connections");
+        // At least twelve: each of the twelve requests was waiting on its own connection when the
+        // store answered. A client that retried one on a fresh connection (a broken one, under
+        // load) adds to it, so what the second batch must show is that it adds nothing.
+        let first = s3.connections.load(Ordering::SeqCst);
+        assert!(first >= 12, "twelve uploads at once opened twelve connections, got {first}");
         batch(12);
-        assert_eq!(s3.connections.load(Ordering::SeqCst), 12, "the second batch reused all twelve; one idle per host would have opened eleven more");
+        assert_eq!(s3.connections.load(Ordering::SeqCst), first, "the second batch reused the first's connections; one idle per host would have opened eleven more");
     }
 
     #[test]
