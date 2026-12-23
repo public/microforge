@@ -103,6 +103,14 @@ impl Response {
         Response { status, headers, body, len }
     }
 
+    /// The body read whole (tests).
+    #[cfg(test)]
+    pub fn into_body_string(mut self) -> String {
+        let mut s = String::new();
+        self.body.read_to_string(&mut s).unwrap();
+        s
+    }
+
     pub fn from_data(data: impl Into<Vec<u8>>) -> Response {
         let data = data.into();
         let len = data.len() as u64;

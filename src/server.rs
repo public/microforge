@@ -401,9 +401,8 @@ fn handle(forge: &Forge, mut req: Request) {
                 return Err(Error::NotFound(format!("no route {method} {path}")));
             }
             let repo = query_param(&query, "repo").ok_or_else(|| Error::BadRequest("repo: which repo to watch".into()))?;
-            if !principal.may_use(&repo) {
-                return Err(Error::Forbidden(format!("this token may not use the repo {repo:?}")));
-            }
+            // By its grants, as the other reads (mf-uhqv), not the token's repo list alone.
+            read_by_grants(forge, &principal, &repo)?;
             let branch = query_param(&query, "branch").filter(|b| !b.is_empty());
             let all = query_param(&query, "all").is_some_and(|v| v == "1" || v == "true");
             // A reconnecting client says where it got to; a fresh one starts at the newest event.
@@ -810,6 +809,32 @@ fn held_json(forge: &Forge) -> Vec<Value> {
     }
 }
 
+/// Whether `p` may read `repo` by its grants (the shared check lists and reads use), or why not.
+fn read_by_grants(forge: &Forge, p: &Principal, repo: &str) -> Result<(), Error> {
+    if crate::grants::may_read(&forge.root, p, repo) {
+        Ok(())
+    } else {
+        Err(Error::Forbidden(format!("this token may not use the repo {repo:?}")))
+    }
+}
+
+/// What a token that doesn't read every repo sees of the drain's view (mf-uhqv): the runs, the
+/// waiting jobs and the runs put back of the repos its grants let it read, and the commits before
+/// the turn counted over those repos alone.
+fn only_readable_drain(forge: &Forge, p: &Principal, view: &mut Value) {
+    let mut readable: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut may = |r: &str| *readable.entry(r.to_string()).or_insert_with(|| crate::grants::may_read(&forge.root, p, r));
+    for key in ["running", "on_runners", "waiting", "held"] {
+        if let Some(Value::Array(items)) = view.get_mut(key) {
+            items.retain(|i| i["repo"].as_str().is_some_and(&mut may));
+        }
+    }
+    if let Some(t) = view["turn"].as_i64() {
+        let repos = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_unclaimed_repos_upto(&c, t)).unwrap_or_default();
+        view["before_turn"] = json!(repos.iter().filter(|r| may(r)).count());
+    }
+}
+
 /// `GET /api/ci/drain`'s answer, and `mf ci drain --status --json`: the runs still going, the
 /// runner-only ones a restart wouldn't cut off apart (mf-7b2.27), the drain's turn and the nodes
 /// CI avoids (mf-30k). One read of each repo's notes for every running run, not one per run
@@ -907,7 +932,7 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
         (Route::MergeQueue, []) => {
             let mut q = forge.merge_queue_known(None)?;
             if let Value::Array(items) = &mut q {
-                items.retain(|i| i["repo"].as_str().is_some_and(|r| p.may_use(r)));
+                items.retain(|i| i["repo"].as_str().is_some_and(|r| crate::grants::may_read(&forge.root, p, r)));
             }
             json_resp(200, &q)
         }
@@ -1031,7 +1056,11 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
                 crate::ci_drain::drain_in_turn(forge)?;
             }
             let (draining, running) = crate::ci_drain::drain_with(if in_turn { None } else { on }, lease);
-            json_resp(200, &drain_view(forge, draining, running)?)
+            let mut view = drain_view(forge, draining, running)?;
+            if *method != Post {
+                only_readable_drain(forge, p, &mut view);
+            }
+            json_resp(200, &view)
         }
         (Route::CiRun, [r]) => json_resp(200, &forge.ci_run(p, r, &need(body, query, "ref")?, body.get("first").and_then(Value::as_bool).unwrap_or(false))?),
         (Route::CiArtifact, [r, run]) => {
@@ -1404,6 +1433,57 @@ mod tests {
         assert!(!session_may_read("/git/r.git/info/lfs/objects/abc", &Method::Get), "only a sha256 oid");
         assert!(!session_may_read("/git/r.git/info/refs", &Method::Get), "never git");
         assert!(!session_may_read("/git/r.git/git-upload-pack", &Method::Post), "never git");
+    }
+
+    /// A token whose own flags reach every repo, with grants on `granted` only (mf-uhqv).
+    fn granted_only(f: &crate::testfx::Fx, who: &str, granted: &str) -> Principal {
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::grants::put(&c, &crate::grants::Grant { principal: who.into(), repo: granted.into(), role: crate::grants::GrantRole::Read, push: None, expires: None, created_by: "t".into(), created: String::new() }).unwrap();
+        Principal { user: "alex".into(), role: Role::Agent, agent: Some(who.into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    }
+
+    #[test]
+    fn the_queue_needs_watch_and_drain_reads_follow_the_grants_not_the_tokens_repo_list() {
+        // mf-uhqv: /api/merge-queue, /api/needs, /api/watch and GET /api/ci/drain looked at the
+        // token's repo list, which is every repo for a token minted without one, whatever its
+        // principal's grants say. A token with no grant on a repo sees nothing of it; one with the
+        // grant still does.
+        let f = crate::testfx::fx();
+        let sha = f.commit("main", None, "uhqv");
+        f.note(&sha, "pass", 1, "2026-12-23T10:00:00Z");
+        let (without, with) = (granted_only(&f, "nogrant", "elsewhere"), granted_only(&f, "granted", "r"));
+        let get = |p: &Principal, route: Route, q: &str| -> Value {
+            serde_json::from_str(&api(&f.forge, p, "tok", route, &[], &Method::Get, q, &json!({})).unwrap().into_body_string()).unwrap()
+        };
+        let names = |v: &Value| -> Vec<String> { v.as_array().unwrap().iter().filter_map(|i| i["repo"].as_str().map(str::to_string)).collect() };
+        // /api/merge-queue
+        assert!(!names(&get(&without, Route::MergeQueue, "")).contains(&"r".to_string()));
+        assert!(names(&get(&with, Route::MergeQueue, "")).contains(&"r".to_string()));
+        // /api/needs
+        let mains = |p: &Principal| names(&get(p, Route::Needs, "")["mains"]);
+        assert!(mains(&without).is_empty(), "{:?}", mains(&without));
+        assert_eq!(mains(&with), vec!["r".to_string()]);
+        // /api/watch
+        assert!(read_by_grants(&f.forge, &without, "r").is_err());
+        assert!(read_by_grants(&f.forge, &with, "r").is_ok());
+        // GET /api/ci/drain: running, waiting and held runs, and the count before the turn.
+        let mut seen = json!({ "running": [{ "repo": "r", "sha": "a" }], "on_runners": [{ "repo": "r", "sha": "b" }], "waiting": [{ "repo": "r" }], "held": [{ "repo": "r" }], "turn": null, "before_turn": 0 });
+        let mut other = seen.clone();
+        only_readable_drain(&f.forge, &without, &mut seen);
+        only_readable_drain(&f.forge, &with, &mut other);
+        for k in ["running", "on_runners", "waiting", "held"] {
+            assert!(seen[k].as_array().unwrap().is_empty(), "{k}: {seen}");
+            assert_eq!(other[k].as_array().unwrap().len(), 1, "{k}: {other}");
+        }
+        // The commits before a turn are counted over the repos it reads.
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        crate::hooks::spool_job(&f.forge.root.dir, &job).unwrap();
+        let turn = crate::store::spool_waiting(&c).unwrap().len() as i64 + 100;
+        let (mut a, mut b) = (json!({ "turn": turn, "before_turn": 1 }), json!({ "turn": turn, "before_turn": 1 }));
+        only_readable_drain(&f.forge, &without, &mut a);
+        only_readable_drain(&f.forge, &with, &mut b);
+        assert_eq!((a["before_turn"].as_u64(), b["before_turn"].as_u64()), (Some(0), Some(1)), "{a} {b}");
     }
 
     #[test]

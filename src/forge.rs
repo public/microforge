@@ -1322,7 +1322,7 @@ impl Forge {
         .filter(|a| self.merge_ask_stands(a["action"].as_str().unwrap_or("")))
         .collect();
         let mut mains = vec![];
-        for name in self.repo_list()?.into_iter().filter(|r| p.may_use(r)) {
+        for name in self.repo_list()?.into_iter().filter(|r| crate::grants::may_read(&self.root, p, r)) {
             let repo = self.repo(&name)?;
             let Some(sha) = git::resolve(&repo, MAIN)? else { continue };
             let ci = self.ci_note(&repo, &sha)?.filter(|n| n.sha == sha);

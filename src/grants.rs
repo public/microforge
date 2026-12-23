@@ -158,7 +158,7 @@ fn merge(c: &Connection, g: &Grant) -> anyhow::Result<()> {
     }
 }
 
-fn put(c: &Connection, g: &Grant) -> anyhow::Result<()> {
+pub(crate) fn put(c: &Connection, g: &Grant) -> anyhow::Result<()> {
     c.execute(
         "INSERT INTO grants (principal, repo, role, push, expires, created_by, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(principal, repo) DO UPDATE SET role = excluded.role, push = excluded.push, expires = excluded.expires, created_by = excluded.created_by, created = excluded.created",

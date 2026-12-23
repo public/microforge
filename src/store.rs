@@ -1491,6 +1491,14 @@ pub fn spool_unclaimed_upto(c: &Connection, upto: i64) -> Result<usize> {
     Ok(c.query_row(&format!("SELECT COUNT(*) FROM spool WHERE claimed_by IS NULL AND id <= ?1 AND {DUE}"), [upto], |r| r.get::<_, i64>(0))? as usize)
 }
 
+/// The repo of each spooled commit up to `upto` no worker has taken yet (what
+/// [`spool_unclaimed_upto`] counts).
+pub fn spool_unclaimed_repos_upto(c: &Connection, upto: i64) -> Result<Vec<String>> {
+    let mut st = c.prepare(&format!("SELECT repo FROM spool WHERE claimed_by IS NULL AND id <= ?1 AND {DUE}"))?;
+    let rows = st.query_map([upto], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Whether the spool holds a run of `sha` in `repo`, waiting or claimed.
 pub fn spool_holds(c: &Connection, repo: &str, sha: &str) -> Result<bool> {
     Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE repo = ?1 AND sha = ?2", rusqlite::params![repo, sha], |r| r.get::<_, i64>(0))? > 0)
