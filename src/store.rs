@@ -1376,6 +1376,28 @@ pub fn behind_main_told(c: &Connection, repo: &str, git_ref: &str, head: &str, m
 
 /// Mark (repo, branch, head, main) as told, only after its message is queued for send (mf-wbi.2):
 /// a missing owner or wicket identity must leave it to be retried for the same main move.
+/// Claims the (repo, ref, head, main) told mark in one statement: true for the one caller that
+/// inserted it, false when it was already there (mf-msr9).
+pub fn claim_behind_main(c: &Connection, repo: &str, git_ref: &str, head: &str, main: &str, now: i64) -> Result<bool> {
+    let n = c.execute(
+        "INSERT OR IGNORE INTO behind_main_seen (repo, git_ref, head, main, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![repo, git_ref, head, main, now],
+    )?;
+    Ok(n == 1)
+}
+
+/// Claims the told record of a branch's conflict in one statement (mf-msr9): true for the caller
+/// that wrote it (new, or a different head or files than the record), false when it already said so.
+pub fn claim_conflict_told(c: &Connection, repo: &str, git_ref: &str, head: &str, files: &str, now: i64) -> Result<bool> {
+    let n = c.execute(
+        "INSERT INTO conflict_told (repo, git_ref, head, files, at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(repo, git_ref) DO UPDATE SET head = excluded.head, files = excluded.files, at = excluded.at
+         WHERE conflict_told.head != excluded.head OR conflict_told.files != excluded.files",
+        rusqlite::params![repo, git_ref, head, files, now],
+    )?;
+    Ok(n == 1)
+}
+
 pub fn mark_behind_main_seen(c: &Connection, repo: &str, git_ref: &str, head: &str, main: &str, now: i64) -> Result<()> {
     c.execute(
         "INSERT OR IGNORE INTO behind_main_seen (repo, git_ref, head, main, at) VALUES (?1, ?2, ?3, ?4, ?5)",

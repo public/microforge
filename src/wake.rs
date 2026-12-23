@@ -324,17 +324,25 @@ pub fn review_changes(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &s
 pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&str>, merged_ref: Option<&str>) {
     let Some(gateway) = gateway(root) else { return };
     let (root, repo, main, previous_main, merged_ref) = (root.clone(), repo.to_string(), main.to_string(), previous_main.map(str::to_string), merged_ref.map(str::to_string));
-    std::thread::spawn(move || {
-        let Ok(repo_dir) = crate::base::repo(&root, &repo) else { return };
+    std::thread::spawn(move || main_moved_now(&root, &gateway, &repo, &main, previous_main.as_deref(), merged_ref.as_deref()));
+}
+
+/// What [`main_moved`]'s thread does. Two overlapping calls for the same main move must tell an
+/// owner once (mf-msr9): the (repo, ref, head, main) mark is claimed in one statement before the
+/// message is queued, so only the call that inserted it sends.
+fn main_moved_now(root: &Root, gateway: &str, repo: &str, main: &str, previous_main: Option<&str>, merged_ref: Option<&str>) {
+    let (repo, main) = (repo.to_string(), main.to_string());
+    {
+        let Ok(repo_dir) = crate::base::repo(root, &repo) else { return };
         let Ok(branches) = crate::git::branches_not_merged(&repo_dir, &main) else { return };
         if branches.is_empty() {
             return;
         }
         let Ok(c) = crate::store::open(&root.dir) else { return };
-        let queued = crate::merge_queue::queued_refs(&root, &repo);
+        let queued = crate::merge_queue::queued_refs(root, &repo);
         let stored = crate::review::by_commit(&repo_dir).ok().flatten();
         let now = chrono::Utc::now().timestamp();
-        let merged_branch = merged_ref.as_deref().map(|r| r.trim_start_matches("refs/heads/").to_string());
+        let merged_branch = merged_ref.map(|r| r.trim_start_matches("refs/heads/").to_string());
         let caused_by = serde_json::json!({ "branch": merged_branch, "sha": main });
         let mut out = vec![];
         let mut told: Vec<(String, String, Option<String>)> = vec![];
@@ -364,7 +372,7 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
             }
             let files = state.conflicts.join("\n");
             let tell = if on_change {
-                conflict_is_new(&c, &repo, &repo_dir, &full_ref, &head, previous_main.as_deref(), &state.conflicts, now)
+                conflict_is_new(&c, &repo, &repo_dir, &full_ref, &head, previous_main, &state.conflicts, now)
             } else {
                 !crate::store::behind_main_told(&c, &repo, &full_ref, &head, &main).unwrap_or(true)
             };
@@ -372,7 +380,20 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
                 continue;
             }
             let issue = crate::base::issue_of(&full_ref);
-            let Some((owner, to)) = route_of(&root, &c, &repo, &full_ref, issue.as_deref()) else { continue };
+            let Some((owner, to)) = route_of(root, &c, &repo, &full_ref, issue.as_deref()) else { continue };
+            #[cfg(test)]
+            before_claim(&main);
+            // An unlinked owner has no route yet and leaves the mark free; a linked one is claimed.
+            let claimed = if on_change {
+                crate::store::claim_conflict_told(&c, &repo, &full_ref, &head, &files, now)
+            } else {
+                crate::store::claim_behind_main(&c, &repo, &full_ref, &head, &main, now)
+            };
+            if !claimed.unwrap_or(false) {
+                continue;
+            }
+            #[cfg(test)]
+            CLAIMED.lock().unwrap().push((main.clone(), full_ref.clone()));
             let branch = full_ref.trim_start_matches("refs/heads/");
             let main12 = &main[..12.min(main.len())];
             let by = merged_branch.as_deref().map(|b| format!(" (the merge of {b})")).unwrap_or_default();
@@ -392,7 +413,7 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
         if out.is_empty() {
             return;
         }
-        send_each(&gateway, "behind_main", out);
+        send_each(gateway, "behind_main", out);
         for (full_ref, head, files) in told {
             let marked = match files {
                 Some(f) => crate::store::set_conflict_told(&c, &repo, &full_ref, &head, Some(&f), now),
@@ -402,7 +423,23 @@ pub fn main_moved(root: &Root, repo: &str, main: &str, previous_main: Option<&st
                 eprintln!("mf: {repo}: recording that {full_ref}'s owner was told of its conflict: {e:#}");
             }
         }
-    });
+    }
+}
+
+#[cfg(test)]
+type BeforeClaim = Box<dyn Fn(&str) + Send + Sync>;
+#[cfg(test)]
+static BEFORE_CLAIM: std::sync::Mutex<Option<std::sync::Arc<BeforeClaim>>> = std::sync::Mutex::new(None);
+/// The (main, ref) of each told mark a call claimed (mf-msr9's test counts them).
+#[cfg(test)]
+static CLAIMED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// Test hook: between a call's check and its claim of the told mark (mf-msr9).
+#[cfg(test)]
+fn before_claim(main: &str) {
+    let h = BEFORE_CLAIM.lock().unwrap().clone();
+    if let Some(h) = h {
+        h(main);
+    }
 }
 
 /// The files a branch changed since it left main: its merge base with main to its head.
@@ -1772,8 +1809,6 @@ mod tests {
         f.note_on(&a, "refs/heads/agent/mf-30-clash", "pass", 1, "2026-12-09T10:00:00Z");
         f.forge.merge(&f.owner, "r", "agent/mf-30-clash").unwrap();
         let main1 = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(got.lock().unwrap().is_empty(), "unlinked owner hears nothing yet: {:?}", got.lock().unwrap());
         crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
         crate::wake::main_moved(&f.forge.root, "r", &main1, Some(&old_main), None);
         let sent = crate::testfx::messages(&got, 1);
@@ -1781,6 +1816,81 @@ mod tests {
         assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["sha"].as_str(), sent[0]["body"]["main"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some(head.as_str()), Some(main1.as_str())), "{sent:?}");
         assert_eq!(sent[0]["body"]["conflicts"], serde_json::json!(["clash"]), "{sent:?}");
     }
+
+    #[test]
+    fn an_unlinked_owner_keeps_the_mark_free_and_two_overlapping_calls_tell_an_approved_branchs_owner_once() {
+        two_overlapping_calls_tell_once(true);
+    }
+
+    #[test]
+    fn two_overlapping_calls_tell_the_owner_of_a_branch_in_review_once_per_conflict() {
+        two_overlapping_calls_tell_once(false);
+    }
+
+    fn two_overlapping_calls_tell_once(approved: bool) {
+        // The hook and the claim log are process-wide: one of these at a time (their fixtures
+        // share commit ids).
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        CLAIMED.lock().unwrap().clear();
+        // mf-msr9: two main_moved calls for one main move (the merge's own thread and a later call)
+        // both saw a linked owner with no mark and both sent. The mark is claimed atomically; the
+        // hook holds both calls between their check and their claim, no sleeps.
+        let f = fx();
+        let (url, got) = fake_gateway();
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let branch = "feature/late";
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "dev1").unwrap();
+        f.commit_file(branch, Some("main"), "clash", "mine");
+        if approved {
+            f.forge.review(&f.owner, "r", branch, "approve", None).unwrap();
+        } else {
+            f.forge.request_review(&f.owner, "r", branch, None, None).unwrap();
+        }
+        let old_main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+        let a = f.commit_file("agent/mf-30-clash", Some("main"), "clash", "theirs");
+        f.note_on(&a, "refs/heads/agent/mf-30-clash", "pass", 1, "2026-12-09T10:00:00Z");
+        // Merged straight in git, so no thread of the merge races this test.
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", crate::base::MAIN, &a]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let main1 = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+        let gw = crate::wake::gateway(&f.forge.root).unwrap();
+        // Unlinked: nothing is told and the mark stays free.
+        main_moved_now(&f.forge.root, &gw, "r", &main1, Some(&old_main), None);
+        assert!(got.lock().unwrap().is_empty(), "{:?}", got.lock().unwrap());
+        crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        // Both calls meet between their check and their claim; a few seconds at most, so a
+        // regression fails the test rather than hanging it.
+        let arrived = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a2 = arrived.clone();
+        let mine = main1.clone();
+        *BEFORE_CLAIM.lock().unwrap() = Some(std::sync::Arc::new(Box::new(move |m: &str| {
+            if m != mine {
+                return;
+            }
+            a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while a2.load(std::sync::atomic::Ordering::SeqCst) < 2 && std::time::Instant::now() < until {
+                std::thread::yield_now();
+            }
+        })));
+        std::thread::scope(|sc| {
+            for _ in 0..2 {
+                sc.spawn(|| main_moved_now(&f.forge.root, &gw, "r", &main1, Some(&old_main), None));
+            }
+        });
+        *BEFORE_CLAIM.lock().unwrap() = None;
+        assert_eq!(arrived.load(std::sync::atomic::Ordering::SeqCst), 2, "both calls reached the claim");
+        let claims = CLAIMED.lock().unwrap().iter().filter(|(m, _)| *m == main1).count();
+        assert_eq!(claims, 1, "one of two overlapping calls claims the mark: {:?}", CLAIMED.lock().unwrap());
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "told once: {sent:?}");
+        // A third call finds the mark.
+        main_moved_now(&f.forge.root, &gw, "r", &main1, Some(&old_main), None);
+        assert_eq!(CLAIMED.lock().unwrap().iter().filter(|(m, _)| *m == main1).count(), 1);
+    }
+
     #[test]
     fn a_failing_branch_run_tells_its_owner_with_the_failing_job_and_log_command_once_per_head() {
         // mf-wbi.3: a branch head's CI result reaches its owner once, with the failing job, the
