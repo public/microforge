@@ -4674,6 +4674,48 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn cancelling_an_adopted_boxs_run_stops_the_box() {
+        // mf-mwwx: after a restart an adopted box's feed slot had no stop flag, so cancelling its
+        // run (its branch moved on) left it running. Now its `alive` answers 410, as a box this
+        // process started does, and the box stops.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, _spawns) = multi_restart_gateway(feed, children.path().to_path_buf());
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        let sha = f.commit_file("agent/mf-vgm", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        let script = "echo started > \"$MF_BOX/started\"\nwhile [ \"$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' \"$MF_FEED/alive\" 2>/dev/null)\" != 410 ]; do sleep 0.05; done\necho stopped > \"$MF_BOX/stopped\"\nexit 1\n";
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), script);
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        record.worker = "old:gone".into();
+        crate::store::spawn_box_add(&crate::store::open(&f.forge.root.dir).unwrap(), &record).unwrap();
+        wait_for("the old box's job to start", || children.path().join("box0/started").exists().then_some(()));
+        feed.drop_slot(&record.secret);
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        wait_for("the adopted box's slot", || feed_alive(feed, &record.secret).ok().filter(|r| r.status() == 200).map(|_| ()));
+        // Its branch moves on: the sweep cancels the run, and the adopted box is told to stop.
+        f.commit("agent/mf-vgm", None, "g");
+        assert!(cancel_unneeded(&forge) >= 1, "the adopted run is cancelled");
+        wait_for("the adopted box to stop after alive answered 410", || children.path().join("box0/stopped").exists().then_some(()));
+        let note = wait_for("the cancelled run's verdict", || {
+            let n = f.forge.ci_note(&f.bare, &sha).ok().flatten()?;
+            (n.status != "running" && n.status != "queued").then_some(n)
+        });
+        assert_eq!(note.status, "superseded", "{note:?}");
+        drop(holder);
+    }
+
+    #[test]
     fn an_adopted_box_is_watched_by_the_ticker_with_no_job_thread_and_its_finished_jobs_stay_done() {
         // mf-8o9.3.3: an adopted box's end comes as an event, through its gateway's ticker: no job
         // thread waits for it. The resumed run's job that passed before the restart is not run again.

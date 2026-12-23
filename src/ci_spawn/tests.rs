@@ -895,8 +895,8 @@
             out: None,
             job_box,
         };
-        adopt_slot(&feed, &b("jobbox", true), root.path()).unwrap();
-        adopt_slot(&feed, &b("fetchbox", false), root.path()).unwrap();
+        adopt_slot(&feed, &b("jobbox", true), root.path(), None).unwrap();
+        adopt_slot(&feed, &b("fetchbox", false), root.path(), None).unwrap();
         assert_eq!(origin_refs(&feed, "jobbox"), 200);
         assert_eq!(origin_refs(&feed, "fetchbox"), 403);
     }

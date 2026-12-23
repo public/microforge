@@ -3629,9 +3629,10 @@ fn parse_children(said: &str) -> HashMap<String, bool> {
 /// Adopts a box a restarted mf found still running (mf-vgm): re-creates its slot in the feed with
 /// the secret it already knows, and hands the box to its gateway's ticker, which watches it as it
 /// watches a box this process started (mf-8o9.3.3): no thread waits for it. `done` gets its end
-/// once its record is forgotten.
-pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::store::SpawnBox, root: &Path, done: BoxDone) {
-    let log = match adopt_slot(feed, b, root) {
+/// once its record is forgotten. `stop`: its run's stop flag, as a box this process started has
+/// (mf-mwwx): set, the box's `alive` is answered 410 and it stops, so cancelling its run stops it.
+pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option<Arc<std::sync::atomic::AtomicBool>>, done: BoxDone) {
+    let log = match adopt_slot(feed, b, root, stop) {
         Ok(log) => log,
         Err(e) => return done(forget_adopted(feed, b, root, Err(e)), None),
     };
@@ -3664,7 +3665,7 @@ fn adopted_deadline(started: i64, limit: Duration, now_unix: i64, now: Instant) 
 }
 
 /// An adopted box's slot in the feed, with the secret it knows, and its log said so.
-fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path) -> Result<Arc<Mutex<File>>> {
+fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option<Arc<std::sync::atomic::AtomicBool>>) -> Result<Arc<Mutex<File>>> {
     let log_path = std::path::PathBuf::from(&b.log);
     let f = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| anyhow::anyhow!("opening {}: {e}", log_path.display()))?;
     let log = Arc::new(Mutex::new(f));
@@ -3682,7 +3683,8 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path) -> Result<Ar
         out: b.out.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
         node: None,
         received: Default::default(),
-        stop: None,
+        // Its run's stop flag (mf-mwwx): without it a cancelled run's adopted box ran on.
+        stop,
         // An adopted box's git reads (mf-zpy) aren't recorded: a job past its install rarely
         // fetches again, and if it does it is refused, not given more. A job's box keeps its own
         // repo as its checkout's origin (mf-ggmp), as it had before the restart.

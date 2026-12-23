@@ -675,8 +675,10 @@ impl Run {
             ci_spawn::set_run_stop(None);
             let (me, b2, log2) = (Arc::clone(&self), b.clone(), log.clone());
             let done: ci_spawn::BoxDone = Box::new(move |end, slot| me.adopted_end(i, attempt, jt, &log2, timeout, &b2, end, slot));
+            // The same stop a box this process starts has (mf-mwwx).
+            let stop = Some(Arc::clone(self.box_stop(i)));
             match ci_spawn::Feed::shared(r.feed_port) {
-                Ok(feed) => ci_spawn::adopt_parked(r, feed, b, &forge.root.dir, done),
+                Ok(feed) => ci_spawn::adopt_parked(r, feed, b, &forge.root.dir, stop, done),
                 Err(e) => done(Err(e), Some(thread_slot)),
             }
             return;
