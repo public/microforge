@@ -741,6 +741,12 @@ mod tests {
         assert_eq!(r("rust", "footprint", "build/build"), Some(1.5));
         // mf's own tests: compiling the unit-test harness peaks over 2 GiB (mf-pte4).
         assert_eq!(s.profiles["rust"].boxed.memory, "3g");
+        // mf-ika0: mf's own jobs prefer wicket-n2 then home1 (ovh only when neither has room),
+        // footprint's `rust` stays on home1; the box is the same.
+        assert_eq!(s.profiles["mf-rust"].prefer, ["wicket-n2", "local"]);
+        assert_eq!(s.profiles["rust"].prefer, ["local"]);
+        assert_eq!((s.profiles["mf-rust"].boxed.memory.as_str(), s.profiles["mf-rust"].boxed.cpus), (s.profiles["rust"].boxed.memory.as_str(), s.profiles["rust"].boxed.cpus));
+        assert_eq!(r("mf-rust", "microforge", "ci/test"), Some(3.0));
         // The web image has no cargo registry: its profile takes none of [ci]'s binds (mf-xxc),
         // or every job box ends at once (exit 97, "not in this image").
         assert!(s.profiles["web"].ro_binds.is_empty() && s.profiles["web"].overlays.is_empty(), "{:?} {:?}", s.profiles["web"].ro_binds, s.profiles["web"].overlays);

@@ -114,7 +114,7 @@ TMPDIR = "/workspace/.tmp"
 RUSTUP_HOME = "/usr/local/rustup"
 CARGO_NET_OFFLINE = "true"
 
-# runs-on: rust (microforge)
+# runs-on: rust (footprint; microforge's own workflows move to mf-rust, mf-ika0)
 [ci.profile.rust]
 fetch = true
 # mf's own tests take about 4 minutes on home1 and 25 on ovh (6 older vCPUs, Wicket 2026-12-10):
@@ -127,6 +127,21 @@ warm_target = true
 # so ovh (6 vCPUs) runs at most one of these heavy boxes at a time (Alex, 2026-12-10).
 cpus = 4
 # Compiling mf's unit-test harness peaks at 2.1-2.5 GB in one rustc; 2g OOM-killed it (mf-pte4).
+memory = "3g"
+
+# runs-on: mf-rust (microforge's own workflows; mf-ika0). The same box as `rust`, but wicket-n2 first,
+# then home1 ("local"), and ovh only when neither has room. Every heavy job prefers home1, so
+# wicket's tests rarely get room there and run 1.8x slower on n2; mf's own tests run 966 s on n2
+# against 747 s on home1, so mf loses less by moving (footprint loses more: 266 s against 424 s,
+# which is why it stays on `rust`). Both nodes are listed so that, whether wicket reads prefer as an
+# order or as a set, ovh (25 minutes, Wicket 2026-12-10) never comes before home1. 2700 s is
+# 2.8 times mf's n2 run. The limits and reservations are `rust`'s.
+[ci.profile.mf-rust]
+fetch = true
+prefer = ["wicket-n2", "local"]
+timeout_s = 2700
+warm_target = true
+cpus = 4
 memory = "3g"
 
 # runs-on: web (mf-xxc; repo ma, a Lit design system). Node and Chromium (CHROME_PATH), no Rust; the
