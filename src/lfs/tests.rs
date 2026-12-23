@@ -592,6 +592,40 @@
     }
 
     #[test]
+    fn fewer_than_a_hundred_uploads_print_a_line_once_the_time_trigger_passes_and_not_before() {
+        // mf-h3qy: the window prints at the hundredth upload or when print_after has passed since
+        // the last line, whichever is first. The clock is the window's own last_print, set back,
+        // so the test never sleeps or depends on the machine's speed.
+        let mut w = UploadWindow::new();
+        assert_eq!(w.print_after, UPLOAD_PRINT_AFTER, "a window starts with the real 60 s");
+        for _ in 0..3 {
+            assert!(w.record(UploadTimes::default()).is_none(), "a young window with few uploads prints nothing");
+        }
+        // Just short of the trigger: still nothing.
+        w.last_print = std::time::Instant::now().checked_sub(UPLOAD_PRINT_AFTER - std::time::Duration::from_secs(10)).expect("a clock that has run for a minute");
+        assert!(w.record(UploadTimes::default()).is_none(), "50 s since the last line is not due");
+        assert!(w.printed.is_empty());
+        // Past it: the next upload prints, with the uploads counted so far, and the clock restarts.
+        w.last_print = std::time::Instant::now().checked_sub(UPLOAD_PRINT_AFTER + std::time::Duration::from_secs(1)).expect("a clock that has run for a minute");
+        let s = w.record(UploadTimes::default()).expect("61 s since the last line is due");
+        assert_eq!(s.uploads, 5);
+        assert_eq!(w.printed.len(), 1);
+        assert_eq!(w.since_print, 0);
+        assert!(w.record(UploadTimes::default()).is_none(), "the line restarted the clock");
+        // A short print_after does the same without moving the clock.
+        let mut w = UploadWindow::new();
+        w.print_after = std::time::Duration::ZERO;
+        assert!(w.record(UploadTimes::default()).is_some(), "a zero print_after prints at once");
+        // The count still prints early with the clock out of reach.
+        let mut w = UploadWindow::new();
+        w.print_after = std::time::Duration::MAX;
+        for n in 1..UPLOAD_PRINT_EVERY {
+            assert!(w.record(UploadTimes::default()).is_none(), "upload {n}");
+        }
+        assert!(w.record(UploadTimes::default()).is_some(), "the hundredth prints");
+    }
+
+    #[test]
     fn an_object_a_push_brings_back_while_a_pass_runs_is_kept() {
         // A pass judges an object unreferenced past the grace; before it deletes it, a batch for
         // a push that brings it back finds it held (so sends nothing). It must stay: the pushed
