@@ -694,6 +694,36 @@ git config --global credential.https://home1.local:20000.helper \
   dropped too: a warm job's checkout has new mtimes, so cargo rebuilds the workspace's own crates
   anyway, and CI's `cargo build` and `clippy` pay only their own cost (set `CARGO_INCREMENTAL=0`
   in a job that wants none written at all).
+- **Warm base size and the units list (mf-sa6t):** the prune above can't tell a unit the build
+  reused from a stale one where reads aren't recorded (gVisor), and a mounted base has no
+  `CACHEDIR.TAG` (cargo writes it only when it creates the directory; `.rustc_info.json` or a
+  profile's `.fingerprint/` mark a target too). So a job names its units. **The contract, for any
+  repo's job:** after its cargo builds, with the same cargo arguments (features, `--workspace`,
+  `--release`, `--target`: another argument is another hash), it runs `"$MF_UNITS_SH"`, a script mf
+  puts in every job box (`/workspace/.mf-units.sh`; a no-op where nothing publishes). Each argument
+  is one cargo command line without `cargo`, run again with `--offline --locked
+  --message-format=json` (quick when all is fresh): `"$MF_UNITS_SH" 'build --release' 'test
+  --no-run --workspace'`; no arguments is `clippy --all-targets`, `build`, `test --no-run`; `cargo
+  build --message-format=json | "$MF_UNITS_SH" -` takes JSON the job already made. It writes
+  `$MF_BOX/.mf-units`: one 16-hex unit hash per line, sorted and unique, added to by a later call;
+  it never fails the job. The prune then keeps those units and what the job wrote, drops the rest,
+  with or without atime. With no list (and no atime) units stay while the base is within its
+  **cap**, and above it the base is published clean (only what this job wrote). The cap is per warm
+  key: twice the size of the key's first clean build (a publish that started on no base, so a new key
+  or `mf-ci/vN` bump, measured before pruning; at least 512 MiB), 4 GiB until one was seen, so one
+  honest build over 4 GiB doesn't turn its cache off. The log says `warm: pruned ...: dropped N MiB
+  (...; why nothing went); base A MiB before, B MiB after` and `warm: base <path>: N KiB (key K;
+  built B KiB; cap C KiB)`; a base left over 4 GiB adds a `WARNING` line. mf keeps each key's last
+  size and clean-build size: the queue page lists them ("Warm bases after the last main builds") and
+  warns over 4 GiB (`/api/ci/drain`'s `warm_sizes` and `warm_text`). **What a copy costs:** wicket
+  copies a base into each job box before it starts, against its 120 s start limit, so size alone
+  isn't the measure. mf times each job box's start (`warm: box start took Ns from spawn to payload
+  fetch`) against the base it started with, and keeps a speed per node (averaged, boot included so
+  it errs slow; 60 MB/s until one is measured). The queue page and the job log give each base's copy
+  time at the slowest node's speed (`copy ~S s at R MB/s`), and warn when it passes half the start
+  limit (`MF_WARM_COPY_BUDGET_S`, default 60) or the base passes 4 GiB. The cap for a key without a
+  units list is the smaller of twice its clean build and what copies within that budget, so it is
+  never set where a copy can't start.
 - **A job's own warm directories (`warm:`, sandbox = "spawn", mf-9yp.1):** a job in
   `.mf/workflows/*.yml` may say which directories are worth keeping warm, as `warm: [target]` (a
   path under `/workspace`, beside the checkout `/workspace/work`) or

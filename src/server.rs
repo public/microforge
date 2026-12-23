@@ -853,7 +853,7 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
     let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
     let turn = crate::ci_drain::turn(forge)?;
     let nodes = crate::ci_nodes::suspects_json(&forge.root.dir);
-    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "waiting": crate::ci_line::waiting(local_node(forge).as_deref()), "held": held_json(forge) }))
+    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "warm_text": crate::ci_prune::warning(&forge.root.dir), "warm_sizes": crate::ci_prune::sizes_text(&forge.root.dir), "waiting": crate::ci_line::waiting(local_node(forge).as_deref()), "held": held_json(forge) }))
 }
 
 /// The longest a CI status request (`wait=`), or a wait for a repo's change (`changes`), waits.
@@ -1546,6 +1546,16 @@ mod tests {
         assert_eq!(w["refused"], expected, "{w}");
         assert_eq!(w["needs"], "needs 4 CPUs, 4 GB", "{w}");
         assert_eq!(w["refused_raw"], raw, "{w}");
+    }
+
+    #[test]
+    fn the_drain_carries_the_warm_base_warning_for_the_queue_page() {
+        // mf-sa6t: /api/ci/drain (the queue page's source) says a base is over 4 GiB.
+        let f = crate::testfx::fx();
+        assert_eq!(drain_view(&f.forge, false, vec![]).unwrap()["warm_text"], "");
+        crate::ci_prune::record_base(&f.forge.root.dir, &[("/workspace/target".to_string(), "r/key".to_string())], &|_| false, "microforge: warm: base /workspace/target: 5242880 KiB\n").unwrap();
+        let v = drain_view(&f.forge, false, vec![]).unwrap();
+        assert!(v["warm_text"].as_str().unwrap().contains("5.0 GiB: ~"), "{v}");
     }
 
     #[test]

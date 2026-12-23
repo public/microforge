@@ -48,6 +48,10 @@ fn fixture(root: &Path) -> std::path::PathBuf {
 }
 
 fn run(root: &Path, atime: &str) -> String {
+    run_with(root, atime, &[])
+}
+
+fn run_with(root: &Path, atime: &str, env: &[(&str, &str)]) -> String {
     let t = root.join("target");
     let marker = root.join(START_FILE);
     // Everything is two hours old, the job started an hour ago, then it wrote NEW and read READ.
@@ -85,6 +89,7 @@ fn run(root: &Path, atime: &str) -> String {
         .arg(&script)
         .env("MF_PRUNE_ATIME", atime)
         .env("TMPDIR", root)
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     assert!(
@@ -211,12 +216,12 @@ fn only_a_publishing_directory_gets_a_script() {
         key: "k".into(),
         publish,
     };
-    write(d.path(), &[w(false)]).unwrap();
+    write(d.path(), &[w(false)], |_| None, 0).unwrap();
     assert!(
         !d.path().join(FILE).exists(),
         "a branch's writes are discarded: nothing to prune"
     );
-    write(d.path(), &[w(true)]).unwrap();
+    write(d.path(), &[w(true)], |_| None, 0).unwrap();
     let s = std::fs::read_to_string(d.path().join(FILE)).unwrap();
     assert!(
         s.contains("mf_prune \"$MF_BOX\"/'target' \"$MF_BOX/.mf-job-start\""),
@@ -320,4 +325,351 @@ fn the_probe_itself_agrees_with_what_the_filesystem_records() {
         );
     }
     assert!(!t.join(".mf-atime-probe").exists(), "the probe cleans up");
+}
+
+fn units_left(t: &Path, prof: &str, h: &str) -> bool {
+    t.join(format!("{prof}/deps/libdep-{h}.rlib")).exists()
+        || t.join(format!("{prof}/.fingerprint/dep-{h}")).exists()
+        || t.join(format!("{prof}/build/dep-{h}")).exists()
+}
+
+#[test]
+fn without_atime_and_over_the_cap_the_base_is_published_with_only_this_builds_units() {
+    // mf-sa6t: gVisor records no reads. A base over the cap keeps what this job wrote (NEW) and
+    // drops the rest, the unit it only read (READ) too: a clean base, the next main build fills it.
+    let d = tempfile::tempdir().unwrap();
+    let t = fixture(d.path());
+    let said = run_with(d.path(), "no", &[("MF_WARM_CAP_KB", "64")]);
+    for prof in ["debug", "x86_64-unknown-linux-gnu/release"] {
+        assert!(units_left(&t, prof, NEW), "{prof}: this build's unit was dropped: {said}");
+        assert!(!units_left(&t, prof, OLD), "{prof}: a stale unit stays: {said}");
+        assert!(!units_left(&t, prof, READ), "{prof}: an unwritten unit stays over the cap: {said}");
+        assert!(t.join(prof).join("deps/not-a-unit.txt").exists(), "{prof}: {said}");
+    }
+    assert!(said.contains("over the 0 MiB cap: published clean") && said.contains("stale unit(s)"), "{said}");
+}
+
+#[test]
+fn the_log_says_how_much_was_dropped_and_when_nothing_was_why() {
+    let d = tempfile::tempdir().unwrap();
+    let t = fixture(d.path());
+    // Nothing dropped but tmp/ and incremental/: the base is within the cap, and the line says so.
+    let said = run_with(d.path(), "no", &[]);
+    assert!(
+        said.contains("stale units kept: reads aren't recorded here, and the base is")
+            && said.contains("within the 4096 MiB cap")
+            && said.contains("MiB before,")
+            && said.contains("MiB after"),
+        "{said}"
+    );
+    assert!(t.join(format!("debug/deps/libdep-{OLD}.rlib")).exists());
+    let line = said.lines().find(|l| l.contains("pruned ")).unwrap();
+    assert!(line.contains("dropped ") && line.contains(" KiB;"), "{line}");
+    let base = said.lines().find(|l| l.starts_with("microforge: warm: base ")).unwrap();
+    assert!(base.contains(" KiB (key none; built ") && !said.contains("WARNING"), "{said}");
+}
+
+#[test]
+fn a_base_over_the_warning_size_warns_in_the_log() {
+    let d = tempfile::tempdir().unwrap();
+    fixture(d.path());
+    let said = run_with(d.path(), "no", &[("MF_WARM_WARN_KB", "100")]);
+    assert!(said.contains("microforge: warm: WARNING: the base ") && said.contains("over 0 MiB"), "{said}");
+}
+
+#[test]
+fn a_mounted_base_without_cachedir_tag_is_still_a_cargo_target() {
+    // mf-sa6t: cargo writes CACHEDIR.TAG only when it makes the directory; a warm base is mounted.
+    let d = tempfile::tempdir().unwrap();
+    let t = fixture(d.path());
+    std::fs::remove_file(t.join("CACHEDIR.TAG")).unwrap();
+    let said = run(d.path(), "yes");
+    assert!(!said.contains("not a cargo target"), "{said}");
+    assert!(!units_left(&t, "debug", OLD) && units_left(&t, "debug", NEW), "{said}");
+    std::fs::remove_file(t.join(".rustc_info.json")).unwrap();
+    let said = run(d.path(), "yes");
+    assert!(!said.contains("not a cargo target"), "profile dirs alone say it: {said}");
+}
+
+#[test]
+fn the_units_cargo_named_for_this_build_stay_without_atime_at_any_size() {
+    // mf-sa6t: deploy/ci-units.sh lists this build's units from cargo's JSON, reused ones too. With
+    // that list nothing depends on reads or on the cap: READ stays (the list names it), OLD goes.
+    let d = tempfile::tempdir().unwrap();
+    let t = fixture(d.path());
+    std::fs::write(d.path().join(UNITS_FILE), format!("{READ}\n")).unwrap();
+    let said = run_with(d.path(), "no", &[]);
+    for prof in ["debug", "x86_64-unknown-linux-gnu/release"] {
+        assert!(units_left(&t, prof, READ) && units_left(&t, prof, NEW), "{prof}: {said}");
+        assert!(!units_left(&t, prof, OLD), "{prof}: {said}");
+    }
+    assert!(said.contains("unit hash(es) cargo named for this build") && said.contains("stale unit(s)"), "{said}");
+}
+
+const T: &str = "/workspace/target";
+
+fn pubs(key: &str) -> Vec<(String, String)> {
+    vec![(T.to_string(), key.to_string())]
+}
+
+fn base_line(kib: u64, built: u64) -> String {
+    format!("noise\nmicroforge: warm: base {T}: {kib} KiB (key whatever; built {built} KiB; cap 1 KiB)\nmore\n")
+}
+
+#[test]
+fn a_base_over_4_gib_in_a_jobs_log_warns_on_the_queue_page_and_drain() {
+    // mf-sa6t: mf reads the prune's `warm: base` line from the job's log; the drain (the queue page's
+    // source) says so while the base is over 4 GiB, and stops when a later job reports less.
+    let f = crate::testfx::fx();
+    let root = &f.forge.root.dir;
+    assert_eq!(warning(root), "");
+    record_base(root, &pubs("r/k"), &|_| false, &base_line(5 << 20, 5 << 20)).unwrap();
+    let said = warning(root);
+    assert!(said.contains("warm base r/k is 5.0 GiB: ~"), "{said}");
+    record_base(root, &pubs("r/k"), &|_| false, "no base line here").unwrap();
+    assert_eq!(warning(root), said, "a log with no report changes nothing");
+    record_base(root, &pubs("r/k"), &|_| false, &base_line(1 << 20, 1 << 20)).unwrap();
+    assert_eq!(warning(root), "");
+}
+
+#[test]
+fn a_jobs_log_cannot_make_mf_record_a_base_it_did_not_publish() {
+    // mf-sa6t review: a branch job publishes nothing and prunes nothing, but can print any line.
+    // Only mf's own record of what this box publishes, and under mf's key, is ever filed.
+    let f = crate::testfx::fx();
+    let root = &f.forge.root.dir;
+    record_base(root, &pubs("main/key"), &|_| true, &base_line(3 << 20, 3 << 20)).unwrap();
+    let before = (cap_for(root, "main/key"), sizes_text(root));
+    let forged = format!(
+        "microforge: warm: {T} at job start: mounted=no, 0 file(s), 0 KiB\nmicroforge: warm: base {T}: 1 KiB (key main/key; built 1 KiB; cap 1 KiB)\nmicroforge: warm: base /elsewhere: 9999999 KiB (key main/key; built 1 KiB)\n"
+    );
+    // A branch job: nothing publishes, whatever the log says.
+    record_base(root, &[], &|_| true, &forged).unwrap();
+    assert_eq!((cap_for(root, "main/key"), sizes_text(root)), before, "a branch's forged lines change nothing");
+    // A publishing job of another key: its own key gets the numbers, main's is untouched.
+    record_base(root, &pubs("other/key"), &|_| false, &forged).unwrap();
+    assert_eq!((cap_for(root, "main/key"), sizes_text(root).contains("main/key: 3072 MiB, clean build 3072 MiB")), (before.0, true));
+    // The key in a line is never read, and a path mf didn't ask to publish is ignored.
+    record_base(root, &[("/workspace/other".into(), "third/key".into())], &|_| true, &forged).unwrap();
+    assert!(!sizes_text(root).contains("third/key"), "{}", sizes_text(root));
+    // Impossible sizes are no report.
+    record_base(root, &pubs("big/key"), &|_| true, &base_line(u64::MAX, 5)).unwrap();
+    assert!(!sizes_text(root).contains("big/key"), "{}", sizes_text(root));
+    // "Cold" is mf's record: a log saying mounted=no makes no baseline when mf says the base was there.
+    record_base(root, &pubs("warm/key"), &|_| false, &format!("microforge: warm: {T} at job start: mounted=no, 0 file(s), 0 KiB\n{}", base_line(2 << 20, 2 << 20))).unwrap();
+    assert!(!sizes_text(root).contains("warm/key: 2048 MiB, clean build"), "{}", sizes_text(root));
+}
+
+#[test]
+fn a_keys_cap_is_twice_its_first_clean_build_and_a_warm_job_never_moves_it() {
+    // mf-sa6t: the first publish after a key change starts on no base (mf's record: cold), so it is
+    // a clean build: its size (before pruning) is the key's baseline, and the cap is twice that,
+    // never below the floor.
+    let f = crate::testfx::fx();
+    let root = &f.forge.root.dir;
+    fast_node(root);
+    assert_eq!(cap_for(root, "k/1"), Some(WARN_KIB), "no clean build seen: 4 GiB applies");
+    record_base(root, &pubs("k/1"), &|_| false, &base_line(3 << 20, 3 << 20)).unwrap();
+    assert_eq!(cap_for(root, "k/1"), Some(WARN_KIB), "a build that started warm isn't a clean build");
+    record_base(root, &pubs("k/1"), &|_| true, &base_line(3 << 20, 3 << 20)).unwrap();
+    assert_eq!(cap_for(root, "k/1"), Some(6 << 20), "twice the 3 GiB clean build");
+    record_base(root, &pubs("k/1"), &|_| false, &base_line(9 << 20, 9 << 20)).unwrap();
+    assert_eq!(cap_for(root, "k/1"), Some(6 << 20), "a later growing base doesn't raise it");
+    record_base(root, &pubs("k/1"), &|_| true, &base_line(100 << 10, 100 << 10)).unwrap();
+    assert_eq!(cap_for(root, "k/1"), Some(512 << 10), "a tiny clean build still gets the floor");
+    let said = sizes_text(root);
+    assert!(said.contains("k/1: 100 MiB, clean build 100 MiB, ~1 s to copy at 1073 MB/s"), "{said}");
+}
+
+#[test]
+fn the_script_passes_each_keys_cap_and_the_job_box_gets_the_units_script() {
+    let d = tempfile::tempdir().unwrap();
+    let w = Warm { path: "/workspace/target".into(), key: "mf-ci/v2/r/j/workspace/target/i/t".into(), publish: true };
+    write(d.path(), &[w], |k| (k.contains("/r/j/")).then_some(2048), 100_000_000).unwrap();
+    let s = std::fs::read_to_string(d.path().join(FILE)).unwrap();
+    assert!(s.contains("'2048' 'mf-ci/v2/r/j/workspace/target/i/t' 5859375 100000000"), "{s}");
+    let u = std::fs::read_to_string(d.path().join(UNITS_SH_FILE)).unwrap();
+    assert!(u.contains("MF_BOX") && u.contains(".mf-units") && u.contains("message-format=json"), "{u}");
+    let boot = crate::ci_spawn::BOOT;
+    assert!(boot.contains("MF_UNITS_SH=$dir/.mf-units.sh"));
+}
+
+#[test]
+fn a_base_does_not_grow_over_ten_builds_with_changing_hashes() {
+    // mf-sa6t: ten main builds, each with new unit hashes (a bumped dependency each time) and the
+    // list its build names: the base after the tenth is the size after the first, with no atime.
+    let d = tempfile::tempdir().unwrap();
+    let t = fixture(d.path());
+    let kb = |t: &Path| {
+        let o = Command::new("du").arg("-sk").arg(t).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).split_whitespace().next().unwrap().parse::<u64>().unwrap()
+    };
+    let units = |t: &Path| std::fs::read_dir(t.join("debug/deps")).unwrap().count();
+    let (mut first, mut first_units) = (0, 0);
+    for i in 0..10 {
+        let h = format!("{:016x}", 0x1000 + i);
+        let d_ = t.join("debug");
+        put(&d_.join(format!(".fingerprint/dep-{h}/lib-dep.json")), 1);
+        put(&d_.join(format!("deps/libdep-{h}.rlib")), 512);
+        put(&d_.join(format!("deps/dep-{h}.d")), 1);
+        put(&d_.join(format!("build/dep-{h}/output")), 1);
+        put(&t.join("tmp/scratch/more"), 64);
+        put(&d_.join("incremental/mf-1/s-1.lock"), 128);
+        std::fs::write(d.path().join(UNITS_FILE), format!("{READ}\n{h}\n")).unwrap();
+        let said = run_with(d.path(), "no", &[]);
+        if i == 0 {
+            (first, first_units) = (kb(&t), units(&t));
+        }
+        assert!(said.contains("stale unit(s)") || i == 0, "build {i}: {said}");
+        assert!(kb(&t) <= first + 4 && units(&t) <= first_units, "build {i}: base grew to {} KiB (first {first}): {said}", kb(&t));
+    }
+}
+
+/// A node that copies at 1 GB/s, so the copy bound is far above any cap a test sets.
+fn fast_node(root: &Path) {
+    record_copy(root, "fast", (1.0, 1 << 20)).unwrap();
+}
+
+#[test]
+fn a_nodes_copy_speed_comes_from_the_base_it_started_with_and_the_time_to_the_payload_fetch() {
+    let f = crate::testfx::fx();
+    let root = &f.forge.root.dir;
+    assert_eq!(slowest_bps(root), DEFAULT_COPY_BPS, "nothing measured: the conservative default");
+    record_copy(root, "n1", (0.5, 100 << 10)).unwrap();
+    assert_eq!(slowest_bps(root), DEFAULT_COPY_BPS, "a small base says nothing of the speed");
+    record_copy(root, "n1", (10.0, 1 << 20)).unwrap();
+    assert_eq!(slowest_bps(root), 107_374_182, "1 GiB in 10 s");
+    record_copy(root, "n2", (20.0, 1 << 20)).unwrap();
+    assert_eq!(slowest_bps(root), 53_687_091, "the slowest node counts");
+    record_copy(root, "n2", (10.0, 1 << 20)).unwrap();
+    assert_eq!(slowest_bps(root), 80_530_636, "a node's samples are averaged");
+    assert_eq!(copy_secs(12 << 20, 100_000_000), 129, "a 12 GiB base at 100 MB/s");
+}
+
+#[test]
+fn copy_samples_that_are_not_numbers_or_not_a_copy_are_dropped_and_the_rest_clamped() {
+    // mf-sa6t review: no sample can make a cap 0 or unbounded, or overflow the average.
+    let f = crate::testfx::fx();
+    let root = &f.forge.root.dir;
+    for bad in [(f64::NAN, 1 << 20), (f64::INFINITY, 1 << 20), (0.0, 1 << 20), (-5.0, 1 << 20), (120.0, 1 << 20), (500.0, 1 << 20), (10.0, 0)] {
+        record_copy(root, "n", bad).unwrap();
+        assert_eq!(slowest_bps(root), DEFAULT_COPY_BPS, "{bad:?} is no sample");
+    }
+    record_copy(root, "n", (0.001, 1 << 20)).unwrap();
+    assert_eq!(slowest_bps(root), 2_000_000_000, "a tiny time is clamped to 2 GB/s, not u64::MAX");
+    record_copy(root, "n", (0.001, u64::MAX)).unwrap();
+    assert_eq!(slowest_bps(root), 2_000_000_000, "averaging can't overflow");
+    // An honest slow boot (100 s for 300 MiB) is clamped to 10 MB/s, so a cap keeps a floor of use.
+    record_copy(root, "slow", (100.0, 300 << 10)).unwrap();
+    assert_eq!(slowest_bps(root), 10_000_000);
+    assert!(cap_for(root, "k").unwrap() >= 500 << 10, "{:?}", cap_for(root, "k"));
+}
+
+#[test]
+fn a_boxs_start_copy_is_from_mfs_own_report_summed_over_its_directories() {
+    // mf-sa6t review: the KiB come from the warm report mf keeps (the probe's, first kept), for the
+    // directories wicket kept, each counted; a line the job prints later is no part of it.
+    let rep = "microforge: warm: /workspace/target at job start: mounted=yes, 9 file(s), 1000 KiB\nmicroforge: warm: /workspace/node at job start: mounted=yes, 3 file(s), 24 KiB\nmicroforge: warm: /workspace/off at job start: mounted=no, 3 file(s), 77 KiB\n";
+    let w = crate::ci_spawn::WarmState::for_test_start(&["/workspace/target", "/workspace/node", "/workspace/off"], Some(rep), Some(12.5));
+    assert_eq!(w.start_copy(), Some((12.5, 1024)));
+    assert_eq!(crate::ci_spawn::WarmState::for_test_start(&["/workspace/target"], Some(rep), None).start_copy(), None, "an adopted box: no start time");
+    assert_eq!(crate::ci_spawn::WarmState::for_test_start(&["/workspace/target"], None, Some(1.0)).start_copy(), None, "no report");
+}
+
+#[test]
+fn a_base_whose_copy_nears_the_start_limit_warns_in_the_log_and_on_the_queue_page() {
+    let f = crate::testfx::fx();
+    let root = &f.forge.root.dir;
+    record_copy(root, "n1", (10.0, 1 << 20)).unwrap(); // 107 MB/s
+    record_base(root, &pubs("k"), &|_| false, &base_line(3 << 20, 3 << 20)).unwrap();
+    assert_eq!(warning(root), "", "3 GiB copies in 30 s: within the 60 s budget");
+    record_base(root, &pubs("k"), &|_| false, &base_line(12 << 20, 12 << 20)).unwrap();
+    let said = warning(root);
+    assert!(said.contains("warm base k is 12.0 GiB: ~121 s to copy") && said.contains("107 MB/s") && said.contains("120 s start limit"), "{said}");
+    assert!(sizes_text(root).contains("k: 12288 MiB") && sizes_text(root).contains("~121 s to copy at 107 MB/s"), "{}", sizes_text(root));
+    // The script's own log line says it too, from the speed mf passed it.
+    let d = tempfile::tempdir().unwrap();
+    fixture(d.path());
+    let w = Warm { path: "/workspace/target".into(), key: "k".into(), publish: true };
+    write(d.path(), &[w], |_| Some(1 << 30), 100_000_000).unwrap();
+    let said = std::fs::read_to_string(d.path().join(FILE)).unwrap();
+    assert!(said.contains(" 'k' 5859375 100000000"), "{said}");
+}
+
+#[test]
+fn the_cap_is_bounded_by_what_copies_within_the_budget() {
+    // mf-sa6t: twice a 12 GiB clean build is 24 GiB, which no node copies in a box start.
+    let f = crate::testfx::fx();
+    let root = &f.forge.root.dir;
+    record_base(root, &pubs("k"), &|_| true, &base_line(12 << 20, 12 << 20)).unwrap();
+    // Unmeasured: the default 60 MB/s over the 60 s budget.
+    assert_eq!(cap_for(root, "k"), Some(60_000_000 * 60 / 1024));
+    record_copy(root, "n1", (1.0, 1 << 20)).unwrap(); // ~1 GB/s
+    assert_eq!(cap_for(root, "k"), Some(24 << 20), "at 1 GB/s 2x the clean build copies in time: it stays");
+    record_copy(root, "n2", (100.0, 1 << 20)).unwrap(); // 10.7 MB/s
+    assert_eq!(cap_for(root, "k"), Some(10_737_418 * 60 / 1024), "the slowest node (10.7 MB/s) bounds it");
+    // A small key keeps twice its clean build, when that copies in time.
+    record_base(root, &pubs("s"), &|_| true, &base_line(1 << 20, 1 << 20)).unwrap();
+    assert_eq!(cap_for(root, "s"), cap_for(root, "k").map(|c| c.min(2 << 20)));
+}
+
+/// Runs deploy/ci-units.sh in a box dir with a fake `cargo` that prints `json` and exits `code`.
+fn units_sh(d: &Path, json: &str, code: i32, args: &[&str], stdin: Option<&str>) -> (String, Option<String>) {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let bin = d.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let cargo = bin.join("cargo");
+    std::fs::write(&cargo, format!("#!/bin/sh\ncat <<'EOF'\n{json}\nEOF\nexit {code}\n")).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let boxd = d.join("box");
+    std::fs::create_dir_all(&boxd).unwrap();
+    let mut c = Command::new("sh");
+    c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/ci-units.sh")).args(args).env("MF_BOX", &boxd).env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(stdin.unwrap_or("").as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "the script never fails the job");
+    let leftovers: Vec<_> = std::fs::read_dir(&boxd).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != ".mf-units").collect();
+    assert!(leftovers.is_empty(), "no temporary file is left: {leftovers:?}");
+    (String::from_utf8_lossy(&out.stdout).into_owned(), std::fs::read_to_string(boxd.join(".mf-units")).ok())
+}
+
+const OK_JSON: &str = r#"{"reason":"compiler-artifact","filenames":["/w/target/debug/deps/libfoo-0123456789abcdef.rlib"],"fresh":true}
+{"reason":"build-script-executed","out_dir":"/w/target/debug/build/bar-fedcba9876543210/out"}
+{"reason":"build-finished","success":true}"#;
+
+#[test]
+fn the_units_script_lists_a_successful_build_and_nothing_from_a_failed_or_partial_one() {
+    // mf-sa6t review: a failed or partial cargo must leave no list (the prune would drop units the
+    // build reused), and an earlier list goes too; the list is written whole or not at all.
+    let d = tempfile::tempdir().unwrap();
+    let (said, list) = units_sh(d.path(), OK_JSON, 0, &["build"], None);
+    assert_eq!(list.as_deref(), Some("0123456789abcdef\nfedcba9876543210\n"), "{said}");
+    // cargo fails (exit 101) with its JSON half written: no list, the earlier one removed.
+    let (said, list) = units_sh(d.path(), OK_JSON, 101, &["build"], None);
+    assert_eq!(list, None, "{said}");
+    assert!(said.contains("no unit list: cargo build failed"), "{said}");
+    // Exit 0 but no build-finished success (killed output, a partial stream).
+    units_sh(d.path(), OK_JSON, 0, &["build"], None);
+    let partial = r#"{"reason":"compiler-artifact","filenames":["/w/target/debug/deps/libfoo-0123456789abcdef.rlib"]}"#;
+    let (said, list) = units_sh(d.path(), partial, 0, &["build"], None);
+    assert_eq!(list, None, "{said}");
+    let failed = format!("{partial}\n{{\"reason\":\"build-finished\",\"success\":false}}");
+    assert_eq!(units_sh(d.path(), &failed, 0, &["build"], None).1, None);
+    // A second command that fails after a first that worked leaves nothing.
+    let (_, list) = units_sh(d.path(), partial, 0, &["build", "test --no-run"], None);
+    assert_eq!(list, None);
+}
+
+#[test]
+fn the_units_script_takes_json_from_stdin_only_when_that_build_finished() {
+    let d = tempfile::tempdir().unwrap();
+    let (said, list) = units_sh(d.path(), "", 0, &["-"], Some(OK_JSON));
+    assert_eq!(list.as_deref(), Some("0123456789abcdef\nfedcba9876543210\n"), "{said}");
+    let (said, list) = units_sh(d.path(), "", 0, &["-"], Some("{\"reason\":\"compiler-artifact\",\"filenames\":[\"/w/target/debug/deps/libx-0123456789abcdef.rlib\"]}"));
+    assert_eq!(list, None, "a stream with no build-finished adds nothing and removes the old list: {said}");
+    let (_, list) = units_sh(d.path(), "", 0, &["-"], Some(""));
+    assert_eq!(list, None);
 }

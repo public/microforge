@@ -91,5 +91,6 @@ else
   nextest || full=$?
 fi
 keep "$out/junit.xml"
+sh deploy/ci-units.sh || true
 [ "$full" -eq 0 ] || status=$full
 exit "$status"

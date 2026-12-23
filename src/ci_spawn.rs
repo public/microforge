@@ -488,7 +488,7 @@ a=\$(printf '%s' "\$out" | grep -Eo '[A-Za-z0-9.-]+\.wicket\.internal:[0-9]+|127
 [ -n "\$a" ] && echo "http://\$a/job/$secret"
 FEED
 relink() { u=$(bash "$dir/.mf-feed" || echo "$u"); export MF_FEED=$u; }
-export MF_BOX=$dir MF_FEED=$u
+export MF_BOX=$dir MF_FEED=$u MF_UNITS_SH=$dir/.mf-units.sh
 # When the job starts (mf-ca4n): what it wrote or read after this is what its build used.
 : > "$dir/.mf-job-start"
 # The job, then the box's memory high-water mark (for sizing profiles), both into the log. The
@@ -660,6 +660,11 @@ pub(crate) struct WarmState {
     asked: Vec<String>,
     kept: Vec<String>,
     report: Option<String>,
+    /// The kept directories that publish, as mf asked for them: (path, key). What mf records of a
+    /// published base is filed under these, never under what a log says (mf-sa6t).
+    publishing: Vec<(String, String)>,
+    /// Seconds from spawn to the box's payload fetch, as mf measured them; None for an adopted box.
+    start_s: Option<f64>,
 }
 
 /// The most of a warm report the feed keeps: a line per directory.
@@ -672,7 +677,25 @@ impl WarmState {
     /// known (no warm directory, or no report came).
     #[cfg(test)]
     pub(crate) fn for_test(asked: &[&str], kept: &[&str], report: Option<&str>) -> WarmState {
-        WarmState { asked: asked.iter().map(|p| p.to_string()).collect(), kept: kept.iter().map(|p| p.to_string()).collect(), report: report.map(str::to_string) }
+        WarmState { asked: asked.iter().map(|p| p.to_string()).collect(), kept: kept.iter().map(|p| p.to_string()).collect(), report: report.map(str::to_string), ..Default::default() }
+    }
+
+    /// The same, with what a spawn's publishing directories and start time are (tests of mf-sa6t).
+    #[cfg(test)]
+    pub(crate) fn for_test_start(kept: &[&str], report: Option<&str>, start_s: Option<f64>) -> WarmState {
+        WarmState { start_s, ..WarmState::for_test(kept, kept, report) }
+    }
+
+    /// The bases the box started with and how long its start took, for a copy-speed sample: the
+    /// KiB of every kept directory mf's own report says was mounted, summed (wicket copies each),
+    /// and the seconds from spawn to payload fetch. None without both.
+    pub(crate) fn start_copy(&self) -> Option<(f64, u64)> {
+        let (secs, report) = (self.start_s?, self.report.as_deref()?);
+        let kib = self.kept.iter().filter_map(|p| {
+            let said = report.lines().find_map(|l| l.strip_prefix(format!("microforge: warm: {p} at job start: ").as_str()))?;
+            said.strip_prefix("mounted=yes, ")?.split(", ").nth(1)?.strip_suffix(" KiB")?.parse::<u64>().ok()
+        });
+        Some((secs, kib.fold(0u64, |a, k| a.saturating_add(k))))
     }
 
     pub(crate) fn verdict(&self) -> (Option<&'static str>, Vec<(String, &'static str)>) {
@@ -896,7 +919,14 @@ impl Feed {
     /// spawn of it (a no-room retry included) starts them afresh, with no report yet.
     fn set_warm(&self, secret: &str, asked: &[Warm], kept: &[Warm]) {
         if let Some(s) = self.slots.lock().unwrap().get_mut(secret) {
-            s.warm = WarmState { asked: asked.iter().map(|w| w.path.clone()).collect(), kept: kept.iter().map(|w| w.path.clone()).collect(), report: None };
+            s.warm = WarmState { asked: asked.iter().map(|w| w.path.clone()).collect(), kept: kept.iter().map(|w| w.path.clone()).collect(), report: None, publishing: kept.iter().filter(|w| w.publish).map(|w| (w.path.clone(), w.key.clone())).collect(), start_s: None };
+        }
+    }
+
+    /// Notes how long the box's start took (spawn to payload fetch), once.
+    fn set_start(&self, secret: &str, secs: f64) {
+        if let Some(s) = self.slots.lock().unwrap().get_mut(secret) {
+            s.warm.start_s.get_or_insert(secs);
         }
     }
 
@@ -1772,6 +1802,11 @@ pub struct BoxEnd {
     pub node: Option<String>,
     /// Its warm directories as mf recorded them (mf-bjog): `WarmState::verdict`.
     pub warm: (Option<&'static str>, Vec<(String, &'static str)>),
+    /// The directories this box published, with the keys mf asked for (mf-sa6t); none for an adopted box.
+    pub publishing: Vec<(String, String)>,
+    /// The box's start as mf measured it: seconds from spawn to payload fetch, and the KiB of the
+    /// bases it started with (`WarmState::start_copy`).
+    pub start: Option<(f64, u64)>,
 }
 
 /// How long past the job's timeout mf waits for its box to start, fetch and stop.
@@ -1861,10 +1896,11 @@ fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>) -> Result<BoxEnd> 
     if let Some(rec) = &a.record {
         rec.ended(&a.secret);
     }
-    let (node, warm) = (feed.node(&a.secret), feed.warm(&a.secret).verdict());
+    let (node, state) = (feed.node(&a.secret), feed.warm(&a.secret));
+    let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
     feed.slots.lock().unwrap().remove(&a.secret);
     remove_file_best_effort(&a.tarball);
-    ended.map(|ended| BoxEnd { ended, node, warm })
+    ended.map(|ended| BoxEnd { ended, node, warm, publishing, start })
 }
 
 /// Packs a box directory as its box's payload: the checkout, the job's script and the prelude.
@@ -3296,6 +3332,9 @@ struct Watch {
     ended_at: Option<(Instant, String)>,
     /// Its box has fetched its payload: it runs.
     started: bool,
+    /// When spawn answered (None for a box a restart adopted): the box start's length is measured
+    /// from it (mf-sa6t).
+    spawned: Option<Instant>,
 }
 
 /// How many start timeouts a box that hasn't fetched its payload, and that wicket hasn't ended, is
@@ -3330,6 +3369,14 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
             append_log_best_effort(&mut f, &format!("microforge: {} box fetched its payload at {}: it runs from here\n", w.kind(), crate::base::now()));
         }
         if w.job_box {
+            // wicket copies a warm base into the box before it starts: this is that copy's time
+            // (and the box's boot), from which mf estimates what a base costs (ci_prune, mf-sa6t).
+            if let Some(t) = w.spawned {
+                let secs = now.saturating_duration_since(t).as_secs_f64();
+                feed.set_start(&w.secret, secs);
+                let mut f = w.log.lock().unwrap();
+                append_log_best_effort(&mut f, &format!("microforge: warm: box start took {secs:.1}s from spawn to payload fetch\n"));
+            }
             on_started();
         }
     }
@@ -3536,6 +3583,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         start_said: false,
         ended_at: None,
         started: false,
+        spawned: Some(Instant::now()),
     }))
 }
 
@@ -3601,6 +3649,7 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
         start_said: false,
         ended_at: None,
         started: true,
+        spawned: None,
     };
     ticker_for(&r.gateway).watch(Box::new(Adopted { feed, b: b.clone(), root: root.to_path_buf(), watch, done: Some(done) }));
 }
@@ -3651,14 +3700,15 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path) -> Result<Ar
 
 /// An adopted box is over: its slot and record go, and its end is said with the node it ran on.
 fn forget_adopted(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, ended: Result<Ended>) -> Result<BoxEnd> {
-    let (node, warm) = (feed.node(&b.secret), feed.warm(&b.secret).verdict());
+    let (node, state) = (feed.node(&b.secret), feed.warm(&b.secret));
+    let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
     feed.slots.lock().unwrap().remove(&b.secret);
     if let Ok(c) = crate::store::open(root)
         && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret)
     {
         eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
     }
-    ended.map(|ended| BoxEnd { ended, node, warm })
+    ended.map(|ended| BoxEnd { ended, node, warm, publishing, start })
 }
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).

@@ -394,6 +394,9 @@ function drainLine(drain, id) {
     saidP.dataset.tone = 'live'; said.push(saidP);
   }
   if (drain && drain.nodes_text) document.getElementById('sub').textContent += ' ' + drain.nodes_text + '.';
+  // A warm base over 4 GiB (mf-sa6t): the prune's own report, as the jobs' logs carry it.
+  if (drain && drain.warm_sizes) said.push(el('p', 'Warm bases after the last main builds: ' + drain.warm_sizes + '.', 'ma-callout'));
+  if (drain && drain.warm_text) { const w = el('p', 'Warning: ' + drain.warm_text + '.', 'ma-callout'); w.dataset.tone = 'warn'; said.push(w); }
   // The line of jobs waiting for a box, in the order they start (mf-8o9.1): class, how long, what it needs and why it waits.
   const line = (drain && drain.waiting) || [];
   if (line.length) {
@@ -949,6 +952,7 @@ mod tests {
         // mf-30k: the sub line says which nodes CI is kept off, from the drain's own words.
         let queue = super::queue_page();
         assert!(queue.contains("drain.nodes_text"), "the queue's sub line shows the avoided nodes");
+        assert!(queue.contains("drain.warm_text"), "the queue page warns of a warm base over 4 GiB (mf-sa6t)");
         // mf-8h24: the waiting list is one job a line, in mf's words, never wicket's raw text.
         assert!(queue.contains("j.needs") && queue.contains("'; ' + j.refused"), "each waiting job says what it needs and why");
         assert!(!queue.contains("refused_raw"), "wicket's raw text isn't shown");

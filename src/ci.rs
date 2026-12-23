@@ -3049,6 +3049,21 @@ fn record_job_memory(ctx: &JobCtx, job: &PlannedJob, log_path: &Path) {
 #[allow(clippy::too_many_arguments)]
 fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: Duration, publish: Option<&workflow::Publish>, sent: Option<&Path>, out_tar: Option<&Path>, end: ci_spawn::BoxEnd) -> Result<Outcome> {
     record_job_memory(ctx, job, log_path);
+    // What a published base came to, as its prune reported it, for the queue page and the key's cap
+    // (mf-sa6t): only for this job's own publishing directories, filed under mf's key for each, and
+    // "cold" from mf's own record of the box's start, never from what a log says.
+    if !end.publishing.is_empty()
+        && let Ok(log) = std::fs::read_to_string(log_path)
+        && let Err(e) = crate::ci_prune::record_base(&ctx.forge.root.dir, &end.publishing, &|p| end.warm.1.iter().any(|(d, s)| d == p && *s == "cold"), &log)
+    {
+        eprintln!("mf ci: {}: recording job {} warm base size: {e:#}", ctx.repo_name, job.id);
+    }
+    // And the node's copy speed, from mf's own timing of the box's start and its report of the bases.
+    if let (Some(node), Some(start)) = (end.node.as_deref(), end.start)
+        && let Err(e) = crate::ci_prune::record_copy(&ctx.forge.root.dir, node, start)
+    {
+        eprintln!("mf ci: {}: recording job {} warm copy speed: {e:#}", ctx.repo_name, job.id);
+    }
     // Where it ran and how warm, as mf recorded them (mf-bjog), for the job's facts.
     let (warm, dirs) = &end.warm;
     if !dirs.is_empty() {
@@ -3317,7 +3332,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         for w in &mut warm {
             w.publish &= ctx.may_publish || candidate.is_some();
         }
-        crate::ci_prune::write(&boxdir, &warm)?;
+        crate::ci_prune::write(&boxdir, &warm, |key| crate::ci_prune::cap_for(&ctx.forge.root.dir, key), crate::ci_prune::slowest_bps(&ctx.forge.root.dir))?;
         let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: Some(&job_git), memory_reserve, cpus_reserve: profile.cpu_reserve.for_job(ctx.repo_name, &job.id, profile.boxed.cpus), warm: &warm };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
