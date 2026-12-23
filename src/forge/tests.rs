@@ -840,6 +840,39 @@ use super::*;
         assert!(f.forge.tests("r").unwrap()["quarantined"].as_array().unwrap().is_empty());
     }
 
+#[test]
+fn needs_hides_a_standing_merge_ask_of_a_repo_the_token_has_no_grant_on() {
+    // mf-3z5b review: /api/needs listed every waiting approval of the token's person, merge
+    // asks of repos its grants don't reach included.
+    let f = crate::testfx::fx();
+    let root = &f.forge.root;
+    f.commit("agent/x", Some("main"), "x");
+    let sha = crate::git::resolve(&f.bare, "refs/heads/agent/x").unwrap().unwrap();
+    let action = format!("merge refs/heads/agent/x at {sha} into main of r, protected paths: .mf/x");
+    let c = crate::store::open(&root.dir).unwrap();
+    c.execute(
+        "INSERT INTO approvals (id, user, action, asked_by, nonce, state, created, expires) VALUES ('ask1', 'alex', ?1, 'alex', x'00', 'waiting', 0, ?2)",
+        rusqlite::params![action, chrono::Utc::now().timestamp() + 3600],
+    )
+    .unwrap();
+    let tok = |agent: &str, repo: &str| {
+        let secret = root.add_token("alex", crate::config::Role::Agent, &crate::config::NewToken { agent: Some(agent.into()), ..Default::default() }).unwrap();
+        c.execute("DELETE FROM grants WHERE principal = ?1", [agent]).unwrap();
+        crate::grants::put(&c, &crate::grants::Grant { principal: agent.into(), repo: repo.into(), role: crate::grants::GrantRole::Read, push: None, expires: None, created_by: "t".into(), created: String::new() }).unwrap();
+        match root.users().unwrap().find(&secret, chrono::Utc::now()) {
+            crate::config::Lookup::Valid(p) => p,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (without, with) = (tok("nogrant", "elsewhere"), tok("granted", "r"));
+    let hidden = f.forge.needs(&without).unwrap();
+    assert!(hidden["approvals"].as_array().unwrap().is_empty(), "no grant on r: the ask isn't listed: {hidden}");
+    assert!(!hidden["mains"].as_array().unwrap().iter().any(|m| m["repo"] == "r"), "nor r's main: {hidden}");
+    let shown = f.forge.needs(&with).unwrap();
+    assert!(shown["approvals"].as_array().unwrap().iter().any(|a| a["id"] == "ask1"), "a grant on r: listed: {shown}");
+    assert!(shown["mains"].as_array().unwrap().iter().any(|m| m["repo"] == "r"), "{shown}");
+}
+
     #[test]
     fn ci_run_first_on_a_run_waiting_for_boxes_moves_its_jobs_to_the_front_through_the_forge() {
         // mf-9fz6, end to end through Forge::ci_run: a branch whose run is running and whose job

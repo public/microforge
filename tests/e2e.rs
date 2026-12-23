@@ -1548,12 +1548,14 @@ fn the_signed_mf_cli_is_served_with_no_token_and_verifies_with_the_pinned_key_an
     std::fs::copy(repo_root.join("deploy/backup.sh"), work.join("deploy/backup.sh")).unwrap();
     std::fs::copy(repo_root.join("deploy/wicket/build.sh"), work.join("deploy/wicket/build.sh")).unwrap();
     std::fs::write(work.join("deploy/release-signing.pub"), &pem).unwrap();
+    // The deploy job writes beside it and renames: the wait below reads the file once it exists,
+    // and curl's own -o file exists (empty) before its buffered body is written (mf-3z5b's CI 9148).
     let deploy_fetched = tmp.path().join("deploy-fetched");
     std::fs::write(work.join(".mf/workflows/ci.yml"), "jobs:\n  quick:\n    steps:\n      - run: 'true'\n").unwrap();
     let signed_wf = format!(
-        "on:\n  push:\n    branches: [main]\njobs:\n  check:\n    steps:\n      - run: sleep 1\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho mf published build\\n' > dist/mf\n          chmod 755 dist/mf\n          (cd dist && sha256sum mf > mf.sha256)\n    publish:\n      package: mf-main\n      version: ${{MF_SHA}}\n      files: [dist/mf, dist/mf.sha256]\n      sign: [dist/mf]\n  deploy:\n    needs: build\n    steps:\n      - run: |\n          /usr/bin/curl -fsS {}/api/cli/mf -o \"{}\"\n",
+        "on:\n  push:\n    branches: [main]\njobs:\n  check:\n    steps:\n      - run: sleep 1\n  build:\n    steps:\n      - run: |\n          mkdir -p dist\n          printf '#!/bin/sh\\necho mf published build\\n' > dist/mf\n          chmod 755 dist/mf\n          (cd dist && sha256sum mf > mf.sha256)\n    publish:\n      package: mf-main\n      version: ${{MF_SHA}}\n      files: [dist/mf, dist/mf.sha256]\n      sign: [dist/mf]\n  deploy:\n    needs: build\n    steps:\n      - run: |\n          /usr/bin/curl -fsS {}/api/cli/mf -o \"{out}.part\" && mv \"{out}.part\" \"{out}\"\n",
         s.url,
-        deploy_fetched.display()
+        out = deploy_fetched.display()
     );
     std::fs::write(work.join(".mf/workflows/build.yml"), &signed_wf).unwrap();
     ok(&git(&work, &["checkout", "-q", "-b", "agent/mf-smm-build"]));

@@ -617,6 +617,8 @@ impl Forge {
     }
 
     pub fn repo_create(&self, p: &Principal, name: &str) -> Result<Value> {
+        // The token's own flags cap it here, as a ceiling: the repo has no grants yet, and the
+        // route's `require_star` (maintain on `*`) is the grant check (mf-3z5b).
         if !p.may_use(name) {
             return Err(Error::Forbidden(format!("this token may not use the repo {name:?}")));
         }
@@ -638,6 +640,7 @@ impl Forge {
     /// main or tags, so this owner-only import is the one way history arrives;
     /// from then on the gate applies.
     pub fn repo_import(&self, p: &Principal, name: &str, from: &str, branches: &[String]) -> Result<Value> {
+        // A ceiling from the token's flags; the grant check is the route's `require_star` (admin on `*`).
         if !p.may_use(name) {
             return Err(Error::Forbidden(format!("this token may not use the repo {name:?}")));
         }
@@ -1320,6 +1323,9 @@ impl Forge {
         }
         .into_iter()
         .filter(|a| self.merge_ask_stands(a["action"].as_str().unwrap_or("")))
+        // A merge ask names its repo: one the token's grants don't let it read isn't listed
+        // (mf-3z5b). Other asks are free text with no repo to judge by.
+        .filter(|a| merge_ask_repo(a["action"].as_str().unwrap_or("")).is_none_or(|r| crate::grants::may_read(&self.root, p, r)))
         .collect();
         let mut mains = vec![];
         for name in self.repo_list()?.into_iter().filter(|r| crate::grants::may_read(&self.root, p, r)) {
@@ -3510,3 +3516,24 @@ fn publish_files(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> anyhow::Re
 
 #[cfg(test)]
 mod tests;
+
+/// The repo a merge ask names (`merge <ref> at <sha> into main of <repo>, ...`); None for any other ask.
+fn merge_ask_repo(action: &str) -> Option<&str> {
+    let rest = action.strip_prefix("merge ")?;
+    let (_, rest) = rest.split_once(" at ")?;
+    let (_, rest) = rest.split_once(" into main of ")?;
+    Some(rest.split(',').next().unwrap_or(""))
+}
+
+#[cfg(test)]
+mod merge_ask_repo_tests {
+    use super::merge_ask_repo;
+
+    #[test]
+    fn a_merge_ask_names_its_repo_and_no_other_ask_does() {
+        assert_eq!(merge_ask_repo("merge refs/heads/agent/mf-1-x at abc123 into main of secret, with 2 approvals"), Some("secret"));
+        assert_eq!(merge_ask_repo("merge refs/heads/x at abc into main of r"), Some("r"));
+        assert_eq!(merge_ask_repo("delete the repo r"), None);
+        assert_eq!(merge_ask_repo("merge something odd"), None);
+    }
+}

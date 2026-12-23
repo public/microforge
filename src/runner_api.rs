@@ -64,14 +64,20 @@ fn its_job(forge: &Forge, p: &Principal, id: i64) -> Result<crate::store::Remote
     Ok(j)
 }
 
-/// A runner token's repos must cover every repo its profile serves: the profile's name alone
-/// (`runner.<profile>`) grants nothing beyond the token's own scope.
-fn check_scope(settings: &crate::ci_settings::Settings, p: &Principal, profile: &str) -> Result<(), Error> {
+/// A runner token's repos must cover every repo its profile serves, and so must its principal's
+/// grants: the profile's name alone (`runner.<profile>`) grants nothing beyond them.
+fn check_scope(root: &crate::config::Root, settings: &crate::ci_settings::Settings, p: &Principal, profile: &str) -> Result<(), Error> {
     let Some(scope) = settings.profiles.get(profile).and_then(|x| x.runner.as_ref()) else {
         return Err(Error::Forbidden(format!("no runner profile {profile} is configured, so this token has nothing to run")));
     };
     if let Some(r) = scope.repos.iter().find(|r| !p.may_use(r)) {
         return Err(Error::Forbidden(format!("this token may not use the repo {r:?}, which profile {profile} serves, so it can't run that profile's jobs")));
+    }
+    // And by the grants, repo by repo (mf-3z5b): the request names no repo, so the door only
+    // checked that the principal holds some live grant and kept the token's flags. A claimed job
+    // carries its repo's script and env, so reading each repo the profile serves is the least.
+    if let Some(r) = scope.repos.iter().find(|r| !crate::grants::may_read(root, p, r)) {
+        return Err(Error::Forbidden(format!("{} has no grant on the repo {r:?}, which profile {profile} serves, so it can't run that profile's jobs", p.actor())));
     }
     Ok(())
 }
@@ -82,7 +88,7 @@ pub fn claim(forge: &Forge, p: &Principal, body: &Value) -> Result<Value, Error>
         && asked != profile {
             return Err(Error::Forbidden(format!("this token runs jobs of profile {profile}, not {asked}")));
         }
-    check_scope(&crate::ci_settings::Settings::load(&forge.root).map_err(Error::Internal)?, p, profile)?;
+    check_scope(&forge.root, &crate::ci_settings::Settings::load(&forge.root).map_err(Error::Internal)?, p, profile)?;
     let c = db(forge)?;
     // A runner may ask to wait less (mf runner --once asks for a moment, not the full long poll).
     let wait = body.get("wait_s").and_then(Value::as_u64).map(Duration::from_secs).unwrap_or(CLAIM_WAIT).min(CLAIM_WAIT);
@@ -153,11 +159,43 @@ mod tests {
     fn a_runner_token_must_cover_its_profiles_repos_to_claim() {
         let env = "[profile.deploy]\nrunner = true\nrepos = [\"a\", \"b\"]\nworkflows = [\"d\"]\nrefs = [\"refs/heads/main\"]\n[profile.deploy.env]\nPATH = \"/bin\"\nHOME = \"/h\"\n";
         let settings = crate::ci_settings::parse(env).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::config::Root::new(d.path());
+        root.ensure().unwrap();
+        let check_scope = |s: &crate::ci_settings::Settings, p: &Principal, profile: &str| check_scope(&root, s, p, profile);
         let tok = |repos: Option<Vec<&str>>| Principal { user: "alex".into(), role: Role::Agent, agent: Some("runner.deploy".into()), repos: repos.map(|r| r.into_iter().map(String::from).collect()), read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         assert!(check_scope(&settings, &tok(None), "deploy").is_ok(), "every repo");
         assert!(check_scope(&settings, &tok(Some(vec!["a", "b", "c"])), "deploy").is_ok());
         assert!(matches!(check_scope(&settings, &tok(Some(vec!["a"])), "deploy"), Err(Error::Forbidden(_))), "covers only a");
         assert!(matches!(check_scope(&settings, &tok(Some(vec!["z"])), "deploy"), Err(Error::Forbidden(_))));
         assert!(matches!(check_scope(&settings, &tok(None), "nope"), Err(Error::Forbidden(_))), "no such profile");
+    }
+
+    #[test]
+    fn a_runner_whose_grants_cover_only_some_of_its_profiles_repos_claims_nothing() {
+        // mf-3z5b review: a runner token minted with no repo list reaches every repo by its flags;
+        // with a grant only on a, it must not claim b's jobs (their script and env).
+        let f = crate::testfx::fx();
+        let root = &f.forge.root;
+        std::fs::write(&root.config, "[ci]\njobs = 4\ntimeout_s = 1800\nsandbox = \"bwrap\"\n[ci.env]\nPATH = \"/bin\"\nHOME = \"/h\"\n[ci.profile.deploy]\nrunner = true\nrepos = [\"a\", \"b\"]\nworkflows = [\"d\"]\nrefs = [\"refs/heads/main\"]\n[ci.profile.deploy.env]\nPATH = \"/bin\"\nHOME = \"/h\"\n").unwrap();
+        let secret = root.add_token("alex", Role::Agent, &crate::config::NewToken { agent: Some("runner.deploy".into()), ..Default::default() }).unwrap();
+        let p = match root.users().unwrap().find(&secret, chrono::Utc::now()) {
+            crate::config::Lookup::Valid(p) => p,
+            other => panic!("{other:?}"),
+        };
+        let c = crate::store::open(&root.dir).unwrap();
+        let grant = |repo: &str| crate::grants::Grant { principal: "runner.deploy".into(), repo: repo.into(), role: crate::grants::GrantRole::Write, push: None, expires: None, created_by: "t".into(), created: String::new() };
+        c.execute("DELETE FROM grants WHERE principal = 'runner.deploy'", []).unwrap();
+        crate::grants::put(&c, &grant("a")).unwrap();
+        let job = crate::store::RemoteJob { id: 0, profile: "deploy".into(), repo: "b".into(), sha: "0".repeat(40), git_ref: "refs/heads/main".into(), job: "d/deploy".into(), run: 1, script: "echo b's secret".into(), env: "{}".into(), timeout_s: 60, log: root.dir.join("b.log").display().to_string(), state: "queued".into(), claimed_by: None, claimed_at: None, beat: None, exit_code: None, timed_out: None, why: None, created: 0 };
+        crate::store::remote_add(&c, &job).unwrap();
+        let mut seen = p.clone();
+        crate::grants::resolve_global(root, &mut seen).unwrap();
+        let r = claim(&f.forge, &seen, &json!({ "wait_s": 0 }));
+        assert!(matches!(&r, Err(Error::Forbidden(why)) if why.contains("\"b\"")), "no grant on b: refused, no job: {r:?}");
+        // With a grant on b too, the same token claims it.
+        crate::grants::put(&c, &grant("b")).unwrap();
+        let got = claim(&f.forge, &seen, &json!({ "wait_s": 0 })).unwrap();
+        assert_eq!(got["job"]["repo"], "b", "{got}");
     }
 }

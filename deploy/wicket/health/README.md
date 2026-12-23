@@ -23,3 +23,12 @@ Install:
     cp mf-health.service mf-health.timer ~/.config/systemd/user/
     systemctl --user daemon-reload && systemctl --user enable --now mf-health.timer
     sg wicket-operators -c 'wicket run mf-oncall.yaml'   # once; note its agt_ id
+
+## What its token sees (mf-3z5b)
+
+`mf-health` calls `mf ci drain --status` (GET `/api/ci/drain`) with `~/.config/microforge/agent-token`.
+mf shows that view by the token's grants: runs of the repos it may read, and no repo-less jobs
+unless it reads every repo (or is a person owner's). The check only needs mf to answer with its
+"run(s) still going" line, which any token gets, so a narrower token doesn't make it fail; but the
+counts it prints cover only the repos in `MF_HEALTH_REPOS` (microforge, wicket) if the token holds
+read grants on exactly those. Give it a read grant on each, or on `*`, for the whole count.

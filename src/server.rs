@@ -380,9 +380,8 @@ fn handle(forge: &Forge, mut req: Request) {
             if method != Method::Get {
                 return Err(Error::NotFound(format!("no route {method} {path}")));
             }
-            if !principal.may_read(r) {
-                return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
-            }
+            // By its grants (mf-3z5b), like every other read of a repo's data.
+            read_by_grants(forge, &principal, r)?;
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
             let job = query_param(&query, "job").ok_or_else(|| Error::BadRequest("job: which job's log".into()))?;
             let sha = query_param(&query, "sha").ok_or_else(|| Error::BadRequest("sha: the run's commit".into()))?;
@@ -822,6 +821,13 @@ fn read_by_grants(forge: &Forge, p: &Principal, repo: &str) -> Result<(), Error>
 /// waiting jobs and the runs put back of the repos its grants let it read, and the commits before
 /// the turn counted over those repos alone.
 fn only_readable_drain(forge: &Forge, p: &Principal, view: &mut Value) {
+    // The whole view for who may run the drain (a person owner, whose powers the grants already
+    // cap: an owner with a repo list is still the one who waits for a deploy's drain, and a
+    // partial view would let it restart under runs it can't see) and for a token that reads every
+    // repo. Jobs with no repo (a fetch box, say) are the whole server's, so only they see those.
+    if p.is_person_owner() || crate::grants::may_read(&forge.root, p, "*") {
+        return;
+    }
     let mut readable: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut may = |r: &str| *readable.entry(r.to_string()).or_insert_with(|| crate::grants::may_read(&forge.root, p, r));
     for key in ["running", "on_runners", "waiting", "held"] {
@@ -938,8 +944,8 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
         }
         (Route::Queue, []) => {
             let only = query_param(query, "repo");
-            if let Some(r) = only.as_deref().filter(|r| !p.may_read(r)) {
-                return Err(Error::Forbidden(format!("this token may not use the repo {r:?}")));
+            if let Some(r) = only.as_deref() {
+                read_by_grants(forge, p, r)?;
             }
             // Default: the merge queue plus the asker's own branches (and others' open review
             // requests), merge checks only for the asker's branches (mf-cv9). ?all=1 is the
@@ -1475,6 +1481,17 @@ mod tests {
             assert!(seen[k].as_array().unwrap().is_empty(), "{k}: {seen}");
             assert_eq!(other[k].as_array().unwrap().len(), 1, "{k}: {other}");
         }
+        // Jobs with no repo, and a repo-limited owner's view (mf-3z5b): the drain's owner sees all.
+        let norepo = json!({ "waiting": [{ "repo": null, "job": "fetch" }, { "repo": "r" }], "turn": null });
+        let (mut for_without, mut for_with, mut for_owner) = (norepo.clone(), norepo.clone(), norepo.clone());
+        only_readable_drain(&f.forge, &without, &mut for_without);
+        only_readable_drain(&f.forge, &with, &mut for_with);
+        let mut limited_owner = f.owner.clone();
+        limited_owner.repos = Some(vec!["elsewhere".into()]);
+        only_readable_drain(&f.forge, &limited_owner, &mut for_owner);
+        assert_eq!(for_without["waiting"].as_array().unwrap().len(), 0, "{for_without}");
+        assert_eq!(for_with["waiting"].as_array().unwrap().len(), 1, "a repo-less job is the whole server's: {for_with}");
+        assert_eq!(for_owner["waiting"].as_array().unwrap().len(), 2, "the drain's owner sees all: {for_owner}");
         // The commits before a turn are counted over the repos it reads.
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
@@ -1484,6 +1501,47 @@ mod tests {
         only_readable_drain(&f.forge, &without, &mut a);
         only_readable_drain(&f.forge, &with, &mut b);
         assert_eq!((a["before_turn"].as_u64(), b["before_turn"].as_u64()), (Some(0), Some(1)), "{a} {b}");
+    }
+
+    #[test]
+    fn a_ci_log_stream_is_read_by_the_grants_not_the_tokens_repo_list() {
+        // mf-3z5b: the stream's own route checked the token's flags, which reach every repo for a
+        // token minted without a list, whatever its principal's grants say.
+        use std::io::{Read, Write};
+        let f = crate::testfx::fx();
+        let root = f.forge.root.clone();
+        let tok = |agent: &str, granted: &str| {
+            let secret = root.add_token("alex", crate::config::Role::Agent, &crate::config::NewToken { agent: Some(agent.into()), ..Default::default() }).unwrap();
+            let c = crate::store::open(&root.dir).unwrap();
+            c.execute("DELETE FROM grants WHERE principal = ?1", [agent]).unwrap();
+            crate::grants::put(&c, &crate::grants::Grant { principal: agent.into(), repo: granted.into(), role: crate::grants::GrantRole::Read, push: None, expires: None, created_by: "t".into(), created: String::new() }).unwrap();
+            secret
+        };
+        let (nogrant, granted) = (tok("nogrant", "elsewhere"), tok("granted", "r"));
+        let url = serve_here(Forge::new(root));
+        let addr = url.trim_start_matches("http://").to_string();
+        let get = |secret: &str, path: &str| {
+            let mut s = std::net::TcpStream::connect(&addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0)
+        };
+        let stream = "/api/repos/r/ci/log/1/stream?job=j&sha=abc";
+        assert_eq!(get(&nogrant, stream), 403, "no grant on r: refused");
+        assert_ne!(get(&granted, stream), 403, "a grant on r passes the check");
+        assert_eq!(get(&nogrant, "/api/queue?repo=r"), 403, "the queue's repo filter reads by grants too");
+        assert_eq!(get(&granted, "/api/queue?repo=r"), 200);
+        // /api/watch, through its route (mf-uhqv review): refused without a grant; with one the
+        // event stream opens (only its status line is read: it stays open).
+        assert_eq!(get(&nogrant, "/api/watch?repo=r"), 403, "no grant on r: no watch");
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(s, "GET /api/watch?repo=r HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {granted}\r\n\r\n").unwrap();
+        let mut head = [0u8; 64];
+        s.read_exact(&mut head).unwrap();
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"), "{}", String::from_utf8_lossy(&head));
     }
 
     #[test]
