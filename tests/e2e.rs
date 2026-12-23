@@ -6837,13 +6837,13 @@ fn backups_go_to_s3_and_restore() {
     assert!(!sep_bad_root.exists());
     std::fs::remove_file(sep_pkgs.join("bk/builds/v1/extra")).unwrap();
 
-    let fetched_restore_sh = into.join("restore.sh");
+    let fetched_restore_sh = into.join("kits").join(&file).join("restore.sh");
     let good = std::fs::read(&fetched_restore_sh).unwrap();
     std::fs::write(&fetched_restore_sh, b"#!/bin/sh\necho tampered\n").unwrap();
     let o = Command::new(MF).args(["backup", "verify"]).arg(&manifest).arg("--dir").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
     assert!(!o.status.success(), "a tampered restore.sh is refused by mf backup verify");
     let err = format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout));
-    assert!(err.contains("mf/restore.sh") && err.contains("sha256"), "{err}");
+    assert!(err.contains("kits/") && err.contains("sha256"), "{err}");
     std::fs::write(&fetched_restore_sh, good).unwrap();
 
     // Run step 1 of deploy/RESTORE.md verbatim (with this test store's values and test key) over
@@ -6852,12 +6852,14 @@ fn backups_go_to_s3_and_restore() {
     let step1 = guide.split("## 1. Get mf, restore.sh, restore-beads.sh and the store's key into place").nth(1).unwrap();
     let step1 = step1.split("\n```sh\n").nth(1).unwrap().split("\n```").next().unwrap();
     let test_pub = std::fs::read_to_string(&public).unwrap();
+    let mf_sha = std::fs::read_dir(into.join("tools")).unwrap().flatten().find_map(|e| e.file_name().to_string_lossy().strip_prefix("mf-").map(str::to_string)).expect("the fetched tools/mf-<sha256>");
     let step1 = step1
         .replace("{{ENDPOINT}}", &s3url)
         .replace("{{BUCKET}}", "bkt")
         .replace("{{PREFIX}}", "mf/")
         .replace("{{REGION}}", "r1")
         .replace("{{BACKUP_NAME}}", &file)
+        .replace("{{MF_SHA}}", &mf_sha)
         .replace("{{BACKUP_KEY_ID}}", &key_id)
         .replace("{{BACKUP_FINGERPRINT}}", &key_fingerprint)
         .replace("{{BACKUP_PUBKEY_PEM}}", test_pub.trim_end())

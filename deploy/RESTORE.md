@@ -12,11 +12,13 @@ this store, and it ends with a forge that serves every repository it held.
 | Key (under `{{PREFIX}}`) | What it is |
 |---|---|
 | `RESTORE.md` | This guide. |
+| `kits/<backup file>/` | This backup's own copies of `RESTORE.md`, `restore.sh`, `restore-beads.sh` and `mf.sha256`, which its signed manifest lists (the top-level copies are rewritten at every backup, so no manifest lists them). They never change, so an older backup still verifies and fetches. |
 | `restore.sh` | Rebuilds a data root from a backup tarball (below). |
 | `restore-beads.sh` | Loads the Beads database dumps in a restored root (`beads/<repo>.sql.gz`) into a fresh Dolt server and starts `bd serve` for each database. See "Beads databases" below. |
-| `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. |
+| `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. Rewritten when it changes, so no manifest lists them. |
+| `tools/mf-<sha256>` | The same binary under its own hash, kept for as long as a kept backup's manifest lists it. |
 | `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen, oval) and - in a manual/host backup - the CI logs. mf serve's own backups are `.tar.zst` (zstd written by mf itself) and keep CI logs out of the tarball; they are separate objects below. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
-| `mf-backup-<UTC time>.tar.zst.manifest` (or `.tar.gz.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file and current CI log object in the store, and of `RESTORE.md`, `restore.sh`, `restore-beads.sh`, `tools/mf` and `tools/mf.sha256`. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
+| `mf-backup-<UTC time>.tar.zst.manifest` (or `.tar.gz.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file and current CI log object in the store, and of its `kits/<backup file>/` copies of `RESTORE.md`, `restore.sh`, `restore-beads.sh` and `mf.sha256`, and of `tools/mf-<sha256>`. A package file that went from the store's source stays in the store while a kept backup lists it. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
 | `logs/<repo>/<log file>.zst` | Each finished CI log, zstd-compressed by mf and uploaded once (again only if it changed). A log mf deleted locally leaves the store after a seven-day grace, when other logs remain, within a 10% per-backup cap, and once no kept backup manifest still lists it (so older kept backups stay restorable). The newest manifest lists every current log object's size and sha256. |
 
@@ -52,8 +54,10 @@ export TMPDIR=$HOME/restore/tmp
 printf 'user = "%s:%s"\n' '<key ID>' '<secret>' > s3.curl      # type the values in; don't echo them elsewhere
 printf '%s' '<secret>' > s3.secret
 S3='{{ENDPOINT}}/{{BUCKET}}/{{PREFIX}}'
-for f in tools/mf restore.sh restore-beads.sh; do
-  curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "$S3$f" -o "$(basename "$f")"
+# This backup's own copies (its manifest lists them), so an older {{BACKUP_NAME}} works as well as the newest.
+curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "${S3}tools/mf-{{MF_SHA}}" -o mf
+for f in restore.sh restore-beads.sh; do
+  curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "${S3}kits/{{BACKUP_NAME}}/$f" -o "$f"
 done
 curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "${S3}{{BACKUP_NAME}}.manifest" -o newest.manifest
 # The pinned public key (deploy/backup-signing.pub in the microforge repository).
@@ -75,9 +79,9 @@ openssl pkeyutl -verify -pubin -inkey backup-signing.pub -rawin -in manifest.msg
 want() { grep -o "\"key\":\"{{PREFIX}}$1\",\"size\":[0-9]*,\"sha256\":\"[0-9a-f]*\"" manifest.payload | sed 's/.*"sha256":"\([0-9a-f]*\)".*/\1/'; }
 check() { got=$(sha256sum "$1" | cut -d' ' -f1); [ "$got" = "$2" ] || {
   echo "$1: sha256 $got, the signed manifest says $2" >&2; exit 1; }; }
-check mf "$(want tools/mf)"
-check restore.sh "$(want restore.sh)"
-check restore-beads.sh "$(want restore-beads.sh)"
+check mf "$(want tools/mf-{{MF_SHA}})"
+check restore.sh "$(want kits/{{BACKUP_NAME}}/restore.sh)"
+check restore-beads.sh "$(want kits/{{BACKUP_NAME}}/restore-beads.sh)"
 chmod 755 mf
 ./mf --version
 # Expected output: the openssl line prints "Signature Verified Successfully", and ./mf --version prints
@@ -85,7 +89,7 @@ chmod 755 mf
 ```
 
 If `curl` is older than 7.75 (no `--aws-sigv4`), any S3 client works the same way, e.g.
-`aws s3 cp s3://{{BUCKET}}/{{PREFIX}}tools/mf . --endpoint-url {{ENDPOINT}}` with the key in
+`aws s3 cp s3://{{BUCKET}}/{{PREFIX}}tools/mf-{{MF_SHA}} mf --endpoint-url {{ENDPOINT}}` with the key in
 `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 ## 2. List the backups and fetch one

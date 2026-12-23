@@ -5,8 +5,8 @@
 //! their manifests and chunks, checking each chunk and the whole object against its oid.
 //!
 //! How much a scrub downloads: the manifest itself, plus every file the manifest lists — its
-//! tarball, every package file in the store, and the restore kit (RESTORE.md, restore.sh,
-//! tools/mf and tools/mf.sha256). That total is the report's `backup_bytes` (and `backup_files`),
+//! tarball, every package file in the store, and the restore kit (its kits/<backup>/ copies of RESTORE.md, restore.sh,
+//! restore-beads.sh and mf.sha256, and tools/mf-<sha256>). That total is the report's `backup_bytes` (and `backup_files`),
 //! so a week's backup-side egress can be read from the report; the LFS sample adds the manifests
 //! and chunks of up to `LFS_SAMPLE` (8) objects. Nothing is written to disk: each file is streamed
 //! from S3 into sha256, so a large store doesn't need a scratch copy on the data root's disk.

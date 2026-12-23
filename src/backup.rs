@@ -1163,6 +1163,10 @@ fn prune_tarballs(s3: &Client, c: &BackupConfig, expected: &PublicKey, new_key: 
         if !needed.contains(&k) {
             s3.delete(&k)?;
             s3.delete(&format!("{k}.manifest"))?;
+            let bare = k.strip_prefix(&s3.key("")).unwrap_or(&k).to_string();
+            for kit in s3.list(&s3.key(&format!("kits/{bare}/")))? {
+                s3.delete(&kit)?;
+            }
             gone += 1;
         }
     }
@@ -1223,14 +1227,17 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     // mf.db lists, so a data root that lost its packages never empties the store's copies. One
     // published again since under the same name is uploaded afresh below.
     let db = crate::store::open(&root.dir)?;
-    let mut removed = 0;
+    // They leave the store only after this backup's manifest is written and the old backups are
+    // pruned, and only if no kept manifest still lists them (mf-igcp): an older backup's signed
+    // manifest names every file it needs, and deleting one here made `fetch --name <older>` fail.
+    let mut pending_gone: Vec<(String, String)> = Vec::new();
     for rel in crate::store::gone(&db)? {
         let key = format!("{pk_prefix}{rel}");
         if have.remove(&key) {
-            s3.delete(&key)?;
-            removed += 1;
+            pending_gone.push((rel, key));
+        } else {
+            crate::store::gone_done(&db, &rel)?;
         }
-        crate::store::gone_done(&db, &rel)?;
     }
     let mut sent = 0;
     let store_files = store.files().map_err(|e| anyhow::anyhow!("listing package store files: {e:?}"))?;
@@ -1305,6 +1312,7 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     put?;
 
     let gone = prune_tarballs(&s3, c, &signing.expected, &s3.key(&name), plan.base.as_deref())?;
+    let removed = sweep_unlisted(c, &s3, &db, &pk_prefix, &have, &pending_gone)?;
     // Only now that the tarball and its signed manifest are in the store does the base advance.
     let next = ChainState {
         base: Some(name.clone()),
@@ -1323,7 +1331,7 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
 
 /// The guide an agent restores from (deploy/RESTORE.md), filled in with this store's endpoint,
 /// bucket, region and prefix.
-fn restore_guide(c: &BackupConfig, backup: &str) -> String {
+fn restore_guide(c: &BackupConfig, backup: &str, mf_sha: &str) -> String {
     let id = pinned_public_key().key_id;
     include_str!("../deploy/RESTORE.md")
         .replace("{{ENDPOINT}}", &c.s3.endpoint)
@@ -1334,6 +1342,7 @@ fn restore_guide(c: &BackupConfig, backup: &str) -> String {
         .replace("{{BACKUP_FINGERPRINT}}", &sha256_hex(&pinned_public_key().raw))
         .replace("{{BACKUP_PUBKEY_PEM}}", PINNED_PUBLIC.trim_end())
         .replace("{{BACKUP_NAME}}", backup)
+        .replace("{{MF_SHA}}", mf_sha)
         .replace("{{WRITTEN}}", &chrono::Utc::now().format("%Y-%m-%d %H:%M").to_string())
 }
 
@@ -1367,14 +1376,25 @@ fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path, backup: &str) 
         std::fs::remove_file(&tmp).ok();
         r
     };
-    let guide = restore_guide(c, backup);
+    let (exe_size, exe_sha) = digest_file(exe)?;
+    let guide = restore_guide(c, backup, &exe_sha);
     let restore_sh = include_str!("../deploy/restore.sh");
     let restore_beads_sh = include_str!("../deploy/restore-beads.sh");
+    let sum = format!("{exe_sha}  mf\n");
+    // The newest copies at the top of the store, for whoever starts from the store's key alone.
+    // Each run overwrites them, so no manifest lists them (mf-igcp).
     put("RESTORE.md", guide.as_bytes())?;
     put("restore.sh", restore_sh.as_bytes())?;
     put("restore-beads.sh", restore_beads_sh.as_bytes())?;
-    let (exe_size, exe_sha) = digest_file(exe)?;
-    let sum = format!("{exe_sha}  mf\n");
+    // This backup's own copies, which its signed manifest lists: they never change, so any older
+    // backup still verifies and fetches. The mf binary is stored once per content (tools/mf-<sha256>),
+    // since it is megabytes and rarely changes.
+    let kit = format!("kits/{backup}/");
+    put(&format!("{kit}RESTORE.md"), guide.as_bytes())?;
+    put(&format!("{kit}restore.sh"), restore_sh.as_bytes())?;
+    put(&format!("{kit}restore-beads.sh"), restore_beads_sh.as_bytes())?;
+    put(&format!("{kit}mf.sha256"), sum.as_bytes())?;
+    let by_hash = format!("tools/mf-{exe_sha}");
     let have = c.dir.join(".store-mf.sha256");
     let stored = s3.get_file(&s3.key("tools/mf.sha256"), &have).ok().and_then(|_| std::fs::read_to_string(&have).ok());
     std::fs::remove_file(&have).ok();
@@ -1385,14 +1405,64 @@ fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path, backup: &str) 
         put("tools/mf.sha256", sum.as_bytes())?;
         "restore guide and tools/mf uploaded".to_string()
     };
+    let hashed = s3.key(&by_hash);
+    if !s3.list(&hashed)?.contains(&hashed) {
+        s3.put_file(&hashed, exe)?;
+    }
     let files = vec![
-        ManifestFile { key: s3.key("RESTORE.md"), size: guide.len() as u64, sha256: sha256_hex(guide.as_bytes()) },
-        ManifestFile { key: s3.key("restore.sh"), size: restore_sh.len() as u64, sha256: sha256_hex(restore_sh.as_bytes()) },
-        ManifestFile { key: s3.key("restore-beads.sh"), size: restore_beads_sh.len() as u64, sha256: sha256_hex(restore_beads_sh.as_bytes()) },
-        ManifestFile { key: s3.key("tools/mf"), size: exe_size, sha256: exe_sha },
-        ManifestFile { key: s3.key("tools/mf.sha256"), size: sum.len() as u64, sha256: sha256_hex(sum.as_bytes()) },
+        ManifestFile { key: s3.key(&format!("{kit}RESTORE.md")), size: guide.len() as u64, sha256: sha256_hex(guide.as_bytes()) },
+        ManifestFile { key: s3.key(&format!("{kit}restore.sh")), size: restore_sh.len() as u64, sha256: sha256_hex(restore_sh.as_bytes()) },
+        ManifestFile { key: s3.key(&format!("{kit}restore-beads.sh")), size: restore_beads_sh.len() as u64, sha256: sha256_hex(restore_beads_sh.as_bytes()) },
+        ManifestFile { key: hashed, size: exe_size, sha256: exe_sha },
+        ManifestFile { key: s3.key(&format!("{kit}mf.sha256")), size: sum.len() as u64, sha256: sha256_hex(sum.as_bytes()) },
     ];
     Ok(Published { said, files })
+}
+
+/// After a backup's manifest is written and the old backups pruned (mf-igcp): removes what no kept
+/// manifest lists any more. A package file that went (deleted or expired) stays while an older kept
+/// backup lists it, and is retried by a later run (it stays in mf.db's list of what went); an mf
+/// binary no kept backup names is removed. Returns how many package files it removed. A manifest
+/// that can't be read leaves everything in place: this runs after the backup is complete, so an error
+/// here is said and retried, and never fails the run.
+fn sweep_unlisted(
+    c: &BackupConfig,
+    s3: &Client,
+    db: &rusqlite::Connection,
+    pk_prefix: &str,
+    have: &std::collections::HashSet<String>,
+    pending_gone: &[(String, String)],
+) -> Result<usize> {
+    let tools_prefix = s3.key("tools/mf-");
+    let tools: Vec<String> = s3.list(&tools_prefix)?;
+    if pending_gone.is_empty() && tools.len() <= 2 {
+        return Ok(0);
+    }
+    let listed = match keys_in_existing_manifests(c, s3) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("mf backup: not removing files nothing lists any more: {e:#}");
+            return Ok(0);
+        }
+    };
+    let mut removed = 0;
+    for (rel, key) in pending_gone {
+        debug_assert!(key.starts_with(pk_prefix));
+        if have.contains(key) {
+            // Published again under the same name: the new copy stays.
+            crate::store::gone_done(db, rel)?;
+        } else if !listed.contains(key) {
+            s3.delete(key)?;
+            crate::store::gone_done(db, rel)?;
+            removed += 1;
+        }
+    }
+    for k in tools {
+        if !listed.contains(&k) {
+            s3.delete(&k)?;
+        }
+    }
+    Ok(removed)
 }
 
 /// What the store holds under the prefix: one line per tarball (newest last), then the package files in all.
@@ -2074,9 +2144,15 @@ mod tests {
         // Exactly every file in the store except the manifest itself is listed, and hashes match.
         let mut listed: Vec<String> = m.files.iter().map(|f| f.key.clone()).collect();
         listed.sort();
-        let mut stored: Vec<String> = o.keys().filter(|k| k.as_str() != manifest_key).cloned().collect();
+        // The top-level copies of the restore kit are rewritten at every backup, so no manifest lists
+        // them (mf-igcp); this backup's own copies under kits/ and tools/mf-<sha256> are listed.
+        let rewritten = ["mf/RESTORE.md", "mf/restore.sh", "mf/restore-beads.sh", "mf/tools/mf", "mf/tools/mf.sha256"];
+        let mut stored: Vec<String> = o.keys().filter(|k| k.as_str() != manifest_key && !rewritten.contains(&k.as_str())).cloned().collect();
         stored.sort();
-        assert_eq!(listed, stored, "every file the backup and store hold is listed");
+        assert_eq!(listed, stored, "every file the backup and store hold, but the rewritten top-level kit, is listed");
+        for r in rewritten {
+            assert!(!listed.iter().any(|k| k == r), "{r} is rewritten at every backup and so is not in a manifest");
+        }
         for f in &m.files {
             assert_eq!(o[&f.key].len() as u64, f.size, "{} size", f.key);
             assert_eq!(sha256_hex(&o[&f.key]), f.sha256, "{} sha256", f.key);
@@ -2084,11 +2160,11 @@ mod tests {
         for want in [
             "mf/mf-backup-20261130T000000Z.tar.gz",
             "mf/packages/proj/builds/v1/pkg.tar",
-            "mf/RESTORE.md",
-            "mf/restore.sh",
-            "mf/restore-beads.sh",
-            "mf/tools/mf",
-            "mf/tools/mf.sha256",
+            "mf/kits/mf-backup-20261130T000000Z.tar.gz/RESTORE.md",
+            "mf/kits/mf-backup-20261130T000000Z.tar.gz/restore.sh",
+            "mf/kits/mf-backup-20261130T000000Z.tar.gz/restore-beads.sh",
+            "mf/kits/mf-backup-20261130T000000Z.tar.gz/mf.sha256",
+            &format!("mf/tools/mf-{}", hex::encode(sha2::Sha256::digest(b"a stand-in mf"))),
         ] {
             assert!(listed.iter().any(|k| k == want), "{want} in {listed:?}");
         }
@@ -2305,7 +2381,7 @@ mod tests {
         stand_in_mf();
         run_once(&root, &c).unwrap();
         // fetch.toml as the guide has it, filled in as for this store, with the reader's $HOME and key.
-        let guide = restore_guide(&c, "mf-backup-20261130T000000Z.tar.gz");
+        let guide = restore_guide(&c, "mf-backup-20261130T000000Z.tar.gz", "0123abcd");
         let body = guide.split("cat > fetch.toml <<EOF\n").nth(1).unwrap().split("\nEOF\n").next().unwrap();
         let home = d.path().join("home");
         std::fs::create_dir_all(home.join("restore")).unwrap();
@@ -2393,6 +2469,115 @@ mod tests {
         crate::store::gone_add(&crate::store::open(&root.dir).unwrap(), &["proj/builds/v2/mf".into()]).unwrap();
         run_once(&root, &c).unwrap();
         assert_eq!(objects.lock().unwrap()["mf/packages/proj/builds/v2/mf"], b"v2 again");
+    }
+
+    /// A config whose backups are named by the first line of `name` in its dir, so a test makes several.
+    fn a_config_naming(d: &Path, endpoint: String) -> (BackupConfig, PathBuf) {
+        let mut c = a_config(d, endpoint);
+        let name = d.join("next-name");
+        std::fs::write(&c.script, format!("touch \"$MF_BACKUP_DIR/$(cat {})\"\n", name.display())).unwrap();
+        c.keep = 2;
+        (c, name)
+    }
+
+    #[test]
+    fn an_older_backup_is_fetchable_after_later_ones_rewrote_the_kit_and_expired_a_package() {
+        // mf-igcp: each run overwrote RESTORE.md and tools/mf and deleted expired packages, but every
+        // manifest hashed them, so `fetch --name <older>` failed its verification.
+        stand_in_mf();
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let pk = root.dir.join("packages/proj/builds");
+        for v in ["v1", "v2"] {
+            std::fs::create_dir_all(pk.join(v)).unwrap();
+            std::fs::write(pk.join(v).join("mf"), v).unwrap();
+        }
+        let (endpoint, objects) = fake_s3();
+        let (c, name) = a_config_naming(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let (first, second, third) = ("mf-backup-20261128T000000Z.tar.gz", "mf-backup-20261129T000000Z.tar.gz", "mf-backup-20261130T000000Z.tar.gz");
+        std::fs::write(&name, first).unwrap();
+        run_once(&root, &c).unwrap();
+        // v1 expires; the second backup rewrites the top-level kit (its guide names the new backup).
+        std::fs::remove_dir_all(pk.join("v1")).unwrap();
+        crate::store::gone_add(&crate::store::open(&root.dir).unwrap(), &["proj/builds/v1/mf".into()]).unwrap();
+        std::fs::write(&name, second).unwrap();
+        run_once(&root, &c).unwrap();
+        let top = String::from_utf8(objects.lock().unwrap()["mf/RESTORE.md"].clone()).unwrap();
+        assert!(top.contains(second), "the top-level guide is the newest backup's");
+        assert!(objects.lock().unwrap().contains_key("mf/packages/proj/builds/v1/mf"), "an older kept backup still lists v1, so it stays");
+        // The older backup fetches and verifies, with its own kit and the v1 it lists.
+        let older = d.path().join("older");
+        let said = fetch(&c, Some(first), &older, Some(&fp)).unwrap();
+        assert!(said.contains("2 package file(s)"), "{said}");
+        let guide = std::fs::read_to_string(older.join(format!("kits/{first}/RESTORE.md"))).unwrap();
+        assert!(guide.contains(first) && !guide.contains(second), "its own guide, as it was written");
+        assert!(older.join("packages/proj/builds/v1/mf").is_file());
+        // The newest does too, and does not list the expired v1.
+        let newer = d.path().join("newer");
+        let said = fetch(&c, Some(second), &newer, Some(&fp)).unwrap();
+        assert!(said.contains("1 package file(s)"), "{said}");
+        assert!(!newer.join("packages/proj/builds/v1/mf").exists());
+        // A third backup prunes the first (keep 2); v1 leaves the store with it, and its kit goes.
+        std::fs::write(&name, third).unwrap();
+        run_once(&root, &c).unwrap();
+        let o = objects.lock().unwrap().clone();
+        assert!(!o.contains_key("mf/packages/proj/builds/v1/mf"), "nothing lists v1 any more: {:?}", o.keys());
+        assert!(!o.keys().any(|k| k.contains(&format!("kits/{first}/")) || k.starts_with(&format!("mf/{first}"))), "the pruned backup's kit is gone: {:?}", o.keys());
+        assert!(crate::store::gone(&crate::store::open(&root.dir).unwrap()).unwrap().is_empty());
+        fetch(&c, Some(second), &d.path().join("second-again"), Some(&fp)).unwrap();
+        fetch(&c, Some(third), &d.path().join("third"), Some(&fp)).unwrap();
+    }
+
+    #[test]
+    fn a_backup_that_fails_leaves_the_previous_one_fetchable() {
+        // mf-igcp: a run that uploaded its kit but wrote no manifest (here: no signing key) must not
+        // break the backup before it.
+        stand_in_mf();
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let pk = root.dir.join("packages/proj/builds/v1");
+        std::fs::create_dir_all(&pk).unwrap();
+        std::fs::write(pk.join("mf"), "v1").unwrap();
+        let (endpoint, objects) = fake_s3();
+        let (c, name) = a_config_naming(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let first = "mf-backup-20261128T000000Z.tar.gz";
+        std::fs::write(&name, first).unwrap();
+        run_once(&root, &c).unwrap();
+        // The next run's package expires, and the run fails after uploading its kit and tarball.
+        std::fs::remove_dir_all(&pk).unwrap();
+        crate::store::gone_add(&crate::store::open(&root.dir).unwrap(), &["proj/builds/v1/mf".into()]).unwrap();
+        std::fs::write(&name, "mf-backup-20261129T000000Z.tar.gz").unwrap();
+        let mut broken = c.clone();
+        broken.signing_key_file = Some(d.path().join("no-such-key.pem"));
+        assert!(run_once(&root, &broken).is_err(), "no signed manifest was written");
+        assert!(objects.lock().unwrap().contains_key("mf/packages/proj/builds/v1/mf"), "a failed run deletes nothing");
+        let into = d.path().join("fetched");
+        let said = fetch(&c, Some(first), &into, Some(&fp)).unwrap();
+        assert!(said.contains("1 package file(s)"), "{said}");
+        assert!(into.join(format!("kits/{first}/restore.sh")).is_file());
+    }
+
+    #[test]
+    fn an_mf_binary_stays_in_the_store_while_a_kept_backup_lists_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        let s3 = Client::shared(c.s3.clone()).unwrap();
+        std::fs::create_dir_all(&c.dir).unwrap();
+        let (v1, v2) = (d.path().join("v1"), d.path().join("v2"));
+        std::fs::write(&v1, b"first mf").unwrap();
+        std::fs::write(&v2, b"second mf").unwrap();
+        publish_restore_kit(&s3, &c, &v1, "mf-backup-20261129T000000Z.tar.gz").unwrap();
+        publish_restore_kit(&s3, &c, &v2, "mf-backup-20261130T000000Z.tar.gz").unwrap();
+        let o = objects.lock().unwrap().clone();
+        let h = |b: &[u8]| format!("mf/tools/mf-{}", hex::encode(sha2::Sha256::digest(b)));
+        assert_eq!(o[&h(b"first mf")], b"first mf");
+        assert_eq!(o[&h(b"second mf")], b"second mf");
+        assert_eq!(o["mf/tools/mf"], b"second mf", "the top-level copy is the newest");
     }
 
     /// A stand-in mf for deploy/backup.sh: `db snapshot --root ROOT DEST` is a copy of mf.db, and
@@ -2528,7 +2713,9 @@ mod tests {
         let into = d.path().join("good");
         let said = fetch(&c, None, &into, Some(&fp)).unwrap();
         assert!(said.contains("manifest verified with key") && said.contains("1 package file(s)"), "{said}");
-        for rel in ["mf-backup-20261130T000000Z.tar.gz", "mf-backup-20261130T000000Z.tar.gz.manifest", "packages/proj/builds/v1/mf", "RESTORE.md", "restore.sh", "restore-beads.sh", "tools/mf", "tools/mf.sha256"] {
+        let kit = "kits/mf-backup-20261130T000000Z.tar.gz/";
+        let mf_sha = hex::encode(sha2::Sha256::digest(b"a stand-in mf"));
+        for rel in ["mf-backup-20261130T000000Z.tar.gz", "mf-backup-20261130T000000Z.tar.gz.manifest", "packages/proj/builds/v1/mf", &format!("{kit}RESTORE.md"), &format!("{kit}restore.sh"), &format!("{kit}restore-beads.sh"), &format!("{kit}mf.sha256"), &format!("tools/mf-{mf_sha}")] {
             assert!(into.join(rel).is_file(), "fetched {rel}: {said}");
         }
         let manifest = into.join("mf-backup-20261130T000000Z.tar.gz.manifest");
@@ -2570,8 +2757,8 @@ mod tests {
         for (what, key, bytes) in [
             ("tarball", tarball_key.clone(), b"a changed tarball".to_vec()),
             ("package", pkg_key.clone(), b"a changed build".to_vec()),
-            ("restore.sh", "mf/restore.sh".to_string(), b"#!/bin/sh\necho changed\n".to_vec()),
-            ("restore-beads.sh", "mf/restore-beads.sh".to_string(), b"#!/bin/sh\necho changed\n".to_vec()),
+            ("restore.sh", format!("mf/{kit}restore.sh"), b"#!/bin/sh\necho changed\n".to_vec()),
+            ("restore-beads.sh", format!("mf/{kit}restore-beads.sh"), b"#!/bin/sh\necho changed\n".to_vec()),
         ] {
             *objects.lock().unwrap() = good.clone();
             objects.lock().unwrap().insert(key.clone(), bytes);
