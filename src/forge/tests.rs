@@ -839,3 +839,27 @@ use super::*;
         assert_eq!(f.forge.unquarantine_test(&f.owner, "r", None, "tests::slow").unwrap()["removed"], true);
         assert!(f.forge.tests("r").unwrap()["quarantined"].as_array().unwrap().is_empty());
     }
+
+    #[test]
+    fn ci_run_first_on_a_run_waiting_for_boxes_moves_its_jobs_to_the_front_through_the_forge() {
+        // mf-9fz6, end to end through Forge::ci_run: a branch whose run is running and whose job
+        // waits for a place in the box line behind an older branch's job moves to the front.
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/late", Some("main"), "late");
+        let run = 9_960_001;
+        f.note_on(&sha, "refs/heads/agent/late", "running", run, "2026-12-23T10:00:00Z");
+        let line = crate::ci_line::line_for("mf-9fz6-forge-test");
+        let older = line.take_ticket(2, 1, Some(("r".to_string(), run + 1, "ci/test".to_string())));
+        let mine = line.take_ticket(2, 99, Some(("r".to_string(), run, "ci/test".to_string())));
+        assert_eq!(crate::ci_line::waiting_for("r", run).map(|w| w.0), Some(2), "behind the older branch's job before");
+        let v = f.forge.ci_run(&f.owner, "r", "agent/late", true).unwrap();
+        assert_eq!((v["already"].as_bool(), v["first"].as_bool()), (Some(true), Some(true)), "{v}");
+        assert_eq!(v["moved_jobs"], json!(["ci/test"]), "it names the jobs it moved: {v}");
+        assert_eq!(crate::ci_line::waiting_for("r", run).map(|w| w.0), Some(1), "first after the move");
+        // Without --first nothing moves.
+        let v = f.forge.ci_run(&f.owner, "r", "agent/late", false).unwrap();
+        assert_eq!((v["first"].as_bool(), v["moved_jobs"].as_array().map(Vec::len)), (Some(false), Some(0)), "{v}");
+        line.release_ticket(older);
+        line.release_ticket(mine);
+        crate::ci_line::run_ended("r", run);
+    }

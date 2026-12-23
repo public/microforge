@@ -58,7 +58,7 @@ pub enum Answer {
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: u64,
-    /// 0 main's (a run moved with --first counts as main's), 1 a merge queue candidate's, else a branch's.
+    /// 0 main's, 1 a merge queue candidate's, else a branch's.
     pub class: u8,
     /// The commit's place in the spool (oldest first): a run's later jobs keep their run's place.
     pub age: u64,
@@ -79,6 +79,9 @@ pub struct Item {
     pub prepared: bool,
     /// The (repo, run, job) it is the box of, when it is a job's.
     pub label: Option<(String, u64, String)>,
+    /// Its run was moved with `mf ci run --first` (mf-9fz6): 0 not, else the order of the moves
+    /// (the later the move, the nearer the front, as in the spool).
+    pub first: u64,
 }
 
 impl Item {
@@ -95,9 +98,20 @@ impl Item {
         self.class > 1 && now.saturating_duration_since(self.since) >= AGE_AFTER
     }
 
-    /// The order's key: (class, aged first within its class, commit age, arrival).
-    pub fn order_key(&self, now: Instant) -> (u8, bool, u64, u64) {
-        (self.rank_class(now), !self.aged(now), self.age, self.id)
+    /// The order's key: (tier, latest `--first` move, aged first within its class, commit age, arrival).
+    /// The tiers: main's 0, a run moved with --first 1 (mf-9fz6: ahead of the queue's candidates and
+    /// every branch job, since the operator asked for it ahead of everything waiting, but never of
+    /// main's jobs, which stay first as ever), a queue candidate's 2, a branch's 3. A main or queue
+    /// job keeps its own tier whether moved or not.
+    pub fn order_key(&self, now: Instant) -> (u8, u64, bool, u64, u64) {
+        let class = self.rank_class(now);
+        if class == 0 {
+            (0, 0, !self.aged(now), self.age, self.id)
+        } else if self.first > 0 {
+            (1, u64::MAX - self.first, !self.aged(now), self.age, self.id)
+        } else {
+            (class + 1, 0, !self.aged(now), self.age, self.id)
+        }
     }
 }
 
@@ -108,7 +122,7 @@ pub struct Order {
 }
 
 impl Order {
-    /// The items in the order they are offered: `Item::order_key` (class, aged branch jobs first, commit age, arrival).
+    /// The items in the order they are offered: `Item::order_key` (main's, moved-first, queue, branch; aged branch jobs first, commit age, arrival).
     pub fn sorted(&self, now: Instant) -> Vec<Item> {
         let mut v = self.items.clone();
         v.sort_by_key(|i| i.order_key(now));
@@ -200,6 +214,9 @@ struct State {
     /// The jobs waiting for their turn with no thread (mf-8o9.3.2, slice 3): the turn, or giving up,
     /// is theirs to act on when it comes.
     waiters: std::collections::HashMap<u64, Box<dyn Waiter>>,
+    /// The runs moved with --first (mf-9fz6) that have jobs here, and the order of the move: a
+    /// job of such a run that joins later is first too.
+    firsts: std::collections::HashMap<(String, u64), u64>,
 }
 
 /// A job waiting in the line for its turn with no thread of its own (mf-8o9.3.2): the line runs
@@ -282,7 +299,8 @@ impl Line {
         let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.next += 1;
         let id = st.next;
-        st.order.items.push(Item { id, class, age, since, size, reserve: None, blocked_since, last: refused.map(str::to_string), no_room: refused.is_some(), prepared: false, label });
+        let first = label.as_ref().and_then(|(r, n, _)| st.firsts.get(&(r.clone(), *n)).copied()).unwrap_or(0);
+        st.order.items.push(Item { id, class, age, since, size, reserve: None, blocked_since, last: refused.map(str::to_string), no_room: refused.is_some(), prepared: false, label, first });
         st.slots.insert(id, Slot::default());
         if refused.is_none() {
             st.kicks += 1;
@@ -388,7 +406,8 @@ impl Line {
         let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.next += 1;
         let id = st.next;
-        st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), reserve: None, blocked_since: None, last: None, no_room: false, prepared: false, label });
+        let first = label.as_ref().and_then(|(r, n, _)| st.firsts.get(&(r.clone(), *n)).copied()).unwrap_or(0);
+        st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), reserve: None, blocked_since: None, last: None, no_room: false, prepared: false, label, first });
         self.cv.notify_all();
         drop(st);
         crate::ci::refresh_queued();
@@ -466,6 +485,41 @@ impl Line {
         let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
         st.kicks += 1;
         self.cv.notify_all();
+    }
+
+    /// Moves run `run` of `repo` to the front (mf-9fz6): its jobs waiting here, for a prepare place
+    /// or for a box, and the run's jobs that join later, rank in the `first` tier. Returns the names
+    /// of the waiting jobs it moved (none: nothing of the run waits here, and nothing is marked).
+    pub fn move_first(&self, repo: &str, run: u64, seq: u64) -> Vec<String> {
+        let mut guard = self.st.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = &mut *guard;
+        let mine = |i: &Item| i.label.as_ref().is_some_and(|(r, n, _)| r == repo && *n == run);
+        let mut jobs: Vec<String> = vec![];
+        for i in st.order.items.iter_mut().chain(st.tickets.items.iter_mut()).filter(|i| mine(i)) {
+            i.first = seq;
+            if let Some((_, _, j)) = &i.label
+                && !jobs.contains(j)
+            {
+                jobs.push(j.clone());
+            }
+        }
+        if jobs.is_empty() {
+            return jobs;
+        }
+        st.firsts.insert((repo.to_string(), run), seq);
+        self.cv.notify_all();
+        st.kicks += 1;
+        drop(guard);
+        self.grant_ready();
+        crate::ci::refresh_queued();
+        jobs
+    }
+
+    /// Forgets run `run` of `repo` was moved first (mf-9fz6): its run has ended, so no job of it
+    /// joins again.
+    pub fn forget_run(&self, repo: &str, run: u64) {
+        let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
+        st.firsts.remove(&(repo.to_string(), run));
     }
 
     /// Says what its node reserves for the box of item `id` (mf-xpgf): shown beside its size.
@@ -616,6 +670,34 @@ pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String
             }
         })
         .min_by_key(|(k, ..)| *k)
+}
+
+/// Moves the jobs of run `run` of `repo` that wait for room (or a place to prepare) to the front of
+/// every line they are in (mf-9fz6, `mf ci run --first`): behind main's jobs and the jobs that
+/// already have their boxes, ahead of the queue's candidates and the branch jobs. Returns the
+/// names of the jobs it moved, empty when none of the run's jobs waits.
+pub fn move_first(repo: &str, run: u64) -> Vec<String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()).unwrap_or_default();
+    let mut jobs: Vec<String> = vec![];
+    for l in lines {
+        for j in l.move_first(repo, run, seq) {
+            if !jobs.contains(&j) {
+                jobs.push(j);
+            }
+        }
+    }
+    jobs
+}
+
+/// Drops the record that run `run` of `repo` was moved first (mf-9fz6) from every line: called
+/// when the run concludes, so the per-run records don't outlive their runs.
+pub fn run_ended(repo: &str, run: u64) {
+    let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()).unwrap_or_default();
+    for l in lines {
+        l.forget_run(repo, run);
+    }
 }
 
 /// Every line's jobs in order, for `/api/ci/drain` and the queue page (mf-8o9.1); `local` names

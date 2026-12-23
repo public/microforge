@@ -2223,8 +2223,12 @@ impl Forge {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         let _g = self.write.lock().unwrap();
+        let mut run = None;
         let busy = match self.ci_note(&repo, &sha)? {
-            Some(n) if n.sha == sha && (n.status == "queued" || n.status == "running") => true,
+            Some(n) if n.sha == sha && (n.status == "queued" || n.status == "running") => {
+                run = Some(n.run);
+                true
+            }
             _ => self.spooled()?.contains(&(repo_name.to_string(), sha.clone())),
         };
         if !busy {
@@ -2240,7 +2244,20 @@ impl Forge {
                 self.audit(&repo, p, "ci_first", json!({ "ref": full, "sha": sha }));
             }
         }
-        Ok(json!({ "ref": full, "sha": sha, "queued": !busy, "already": busy, "first": moved }))
+        // A run that has started and waits for boxes (mf-9fz6) isn't in the spool: its waiting jobs
+        // move to the front of the box line instead, behind main's jobs.
+        let mut jobs: Vec<String> = vec![];
+        if first
+            && !moved
+            && let Some(run) = run
+        {
+            jobs = crate::ci_line::move_first(repo_name, run);
+            if !jobs.is_empty() {
+                moved = true;
+                self.audit(&repo, p, "ci_first", json!({ "ref": full, "sha": sha, "run": run, "jobs": jobs }));
+            }
+        }
+        Ok(json!({ "ref": full, "sha": sha, "queued": !busy, "already": busy, "first": moved, "moved_jobs": jobs }))
     }
 
     /// Tag a commit on main (owner). The tag is annotated, its tagger

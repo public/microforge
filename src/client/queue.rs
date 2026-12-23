@@ -607,16 +607,7 @@ impl Client {
     pub fn ci_run(&self, repo: &str, branch: &str, first: bool) -> Result<()> {
         heartbeat_branch(branch);
         let v = self.post(&format!("/api/repos/{}/ci/run", enc(repo)), json!({ "ref": branch, "first": first }))?;
-        self.print(&v, |v| {
-            let sha = v["sha"].as_str().unwrap_or("");
-            let state = match (v["already"] == true, v["first"] == true, first) {
-                (_, true, _) => "CI queued first, ahead of everything waiting",
-                (true, false, true) => "already running (nothing waits to move)",
-                (true, _, _) => "already queued or running",
-                _ => "CI queued",
-            };
-            format!("{} at {}: {state} (mf ci wait {branch})", v["ref"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
-        });
+        self.print(&v, |v| ci_run_said(v, branch, first));
         Ok(())
     }
 
@@ -1124,10 +1115,36 @@ fn outcome_text(v: &Value) -> String {
     out.join("\n")
 }
 
+/// What `mf ci run` says of the server's answer `v` (mf-9fz6: a run whose waiting jobs moved to the
+/// front names them).
+fn ci_run_said(v: &Value, branch: &str, first: bool) -> String {
+    let sha = v["sha"].as_str().unwrap_or("");
+    let jobs: Vec<&str> = v["moved_jobs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let moved = format!("moved its waiting job{} ({}) to the front of the box line, behind main's jobs and the jobs already granted room", if jobs.len() == 1 { "" } else { "s" }, jobs.join(", "));
+    let state = match (v["already"] == true, v["first"] == true, first) {
+        (_, true, _) if !jobs.is_empty() => moved.as_str(),
+        (_, true, _) => "CI queued first, ahead of everything waiting",
+        (true, false, true) => "already running (nothing waits to move)",
+        (true, _, _) => "already queued or running",
+        _ => "CI queued",
+    };
+    format!("{} at {}: {state} (mf ci wait {branch})", v["ref"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{job_facts, outcome_text, queue_by_state};
+    use super::{ci_run_said, job_facts, outcome_text, queue_by_state};
     use serde_json::json;
+
+    #[test]
+    fn ci_run_first_names_the_waiting_jobs_it_moved() {
+        // mf-9fz6: --first on a run already waiting for boxes says which of its jobs moved.
+        let v = json!({ "ref": "refs/heads/agent/x", "sha": "abcdef0123456789", "already": true, "first": true, "moved_jobs": ["ci/build", "ci/test"] });
+        let said = ci_run_said(&v, "agent/x", true);
+        assert!(said.contains("moved its waiting jobs (ci/build, ci/test) to the front of the box line"), "{said}");
+        let v = json!({ "ref": "refs/heads/agent/x", "sha": "abcdef0123456789", "already": true, "first": false, "moved_jobs": [] });
+        assert!(ci_run_said(&v, "agent/x", true).contains("already running (nothing waits to move)"));
+    }
 
     #[test]
     fn a_jobs_facts_read_as_people_say_them() {

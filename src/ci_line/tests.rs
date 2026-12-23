@@ -3,7 +3,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 fn item(id: u64, class: u8, age: u64, since: Instant) -> Item {
-    Item { id, class, age, since, size: String::new(), reserve: None, blocked_since: None, last: None, no_room: false, prepared: false, label: None }
+    Item { id, class, age, since, size: String::new(), reserve: None, blocked_since: None, last: None, no_room: false, prepared: false, label: None, first: 0 }
 }
 
 fn no_room() -> Answer {
@@ -630,4 +630,33 @@ fn a_line_with_no_thread_for_its_offering_says_so_and_the_next_join_starts_it() 
     assert!(line.st.lock().unwrap().running, "the next join starts it");
     line.leave(first);
     line.leave(second);
+}
+
+#[test]
+fn a_run_waiting_for_room_moves_to_the_front_behind_main_and_ahead_of_queue_and_branch_jobs() {
+    // mf-9fz6: `mf ci run --first` on a run whose jobs already wait for a box.
+    let line = Line::with_draining(|| true);
+    let t = Instant::now();
+    let label = |n: u64, j: &str| Some(("r".to_string(), n, j.to_string()));
+    let m = line.join(0, 90, "1g/1".into(), t, None, label(1, "main-job"));
+    let q = line.join(1, 50, "1g/1".into(), t, None, label(2, "queue-job"));
+    let b1 = line.join(2, 1, "1g/1".into(), t, None, label(3, "older-branch"));
+    let b2 = line.join(2, 80, "1g/1".into(), t, None, label(4, "build"));
+    let b3 = line.join(2, 81, "2g/2".into(), t, None, label(4, "test"));
+    let ids = |l: &Line| l.st.lock().unwrap().order.sorted(Instant::now()).iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(ids(&line), [m, q, b1, b2, b3], "before: main, queue, branches by commit age");
+    assert!(line.move_first("r", 9, 1).is_empty(), "a run with nothing waiting moves nothing");
+    let moved = line.move_first("r", 4, 1);
+    assert_eq!(moved, ["build", "test"], "it says which jobs it moved");
+    assert_eq!(ids(&line), [m, b2, b3, q, b1], "main's job stays first, then the moved run's jobs, then the queue's and the rest");
+    // A later job of the moved run is first too, and a later move goes ahead of an earlier one.
+    let late = line.join(2, 80, "1g/1".into(), t, None, label(4, "later"));
+    assert_eq!(ids(&line)[..4], [m, b2, late, b3], "{:?}", ids(&line));
+    assert_eq!(line.move_first("r", 3, 2), ["older-branch"]);
+    assert_eq!(ids(&line)[..2], [m, b1], "the latest move is nearest the front");
+    // Once the run ends its mark goes: the per-run record never outlives the run.
+    line.forget_run("r", 4);
+    assert!(!line.st.lock().unwrap().firsts.contains_key(&("r".to_string(), 4)));
+    let after = line.join(2, 80, "1g/1".into(), t, None, label(4, "after"));
+    assert_eq!(*ids(&line).last().unwrap(), after, "a job joining after its run's mark is gone isn't first: {:?}", ids(&line));
 }

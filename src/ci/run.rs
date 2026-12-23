@@ -791,6 +791,8 @@ impl Run {
     /// told. The result goes to whoever waits for it.
     fn conclude(self: &Arc<Run>) {
         let result = self.conclude_inner();
+        // No later job of it joins the box line: its --first mark goes (mf-9fz6).
+        crate::ci_line::run_ended(&self.job.repo, self.run);
         // No longer listed, queued or live.
         self.live.lock().unwrap().take();
         QUEUED.lock().unwrap().retain(|w| w.upgrade().is_some_and(|r| !Arc::ptr_eq(&r, self)));
