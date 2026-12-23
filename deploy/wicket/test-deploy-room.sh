@@ -26,7 +26,8 @@ case "$*" in
     n=$(cat "$T/lsremote" 2>/dev/null || echo 0)
     n=$((n + 1))
     printf '%s\n' "$n" > "$T/lsremote"
-    if [ "${MAIN_MOVED:-0}" = 1 ] && [ "$n" -ge 3 ]; then
+    [ ! -f "$MF_SHARE/wicket/next-deploy" ] || cp "$MF_SHARE/wicket/next-deploy" "$T/seen-next-deploy"
+    if [ "${MAIN_MOVED:-0}" = 1 ] && [ "$n" -ge "${MOVE_AT:-3}" ]; then
       printf '2222222222222222222222222222222222222222\trefs/heads/main\n'
     else
       printf '%s\trefs/heads/main\n' "$SHA"
@@ -56,6 +57,7 @@ esac
 MF
     chmod +x "$work/deploy/wicket/program/mf"
     exit 0 ;;
+  *" log "*) printf '%s\n' "${LOG_MSG:-}"; exit 0 ;;
   *" rev-parse HEAD"*) echo "$SHA"; exit 0 ;;
   *" rev-list --first-parent"*) echo "$SHA"; exit 0 ;;
   *" checkout -q --detach "*) exit 0 ;;
@@ -130,6 +132,8 @@ cat > "$T/bin/systemctl" <<'SYS'
 SYS
 cat > "$T/bin/curl" <<'CURL'
 #!/bin/sh
+# A build is published unless UNBUILT names its commit (mf-pvjf).
+case "$*" in *"packages/mf-main/${UNBUILT:-none-}"*) exit 22 ;; esac
 exit 0
 CURL
 chmod +x "$T/bin/git" "$T/bin/sg" "$T/bin/curl" "$T/bin/systemctl" "$T/bin/sudo"
@@ -138,10 +142,12 @@ export T SHA DIGEST REAL="$repo"
 # not set itself, so deploy.sh takes its normal path except where a case asks for MF_JOB.
 unset MF_JOB MF_SHA MF_BASE MF_REF MF_CA_FILE MF_TOKEN_FILE MF_DEPLOY_PREPARE_ONLY \
   MF_DEPLOY_ROOM_WAIT_S MF_DEPLOY_ROOM_POLL_S MF_DEPLOY_ROOM_DEFER_MAX \
+  MF_DEPLOY_WINDOW_S MF_DEPLOY_WAIT_POLL_S MF_DEPLOY_NOW LOG_MSG MOVE_AT UNBUILT \
   ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL PROG BAD_SHA REFUSE SUDO_REFUSE MF_NODE NOHOLDER UNIT_ACTIVE MF_DEPLOY_INSTALL
+export MF_DEPLOY_WINDOW_S=0   # no grouping unless a case asks (14)
 export MF_DEPLOY_HEALTH_TRIES=3 MF_DEPLOY_HEALTH_POLL_S=1
 export MF_URL=https://mf.test MF_TOKEN=x MF_SHARE="$T/share" PATH="$T/bin:$PATH"
-reset_t() { rm -rf "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote"; }
+reset_t() { rm -rf "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote" "$T/seen-next-deploy"; }
 run_deploy() { sh "$here/deploy.sh"; }
 
 # 0. The false timer wording is gone and no deferral counter remains.
@@ -287,13 +293,13 @@ check "the installed commit is recorded" "$(cat "$T/share/wicket/deployed" 2>/de
 reset_t
 if PROG=none ROOM_MODE=ok run_deploy > "$T/out9b" 2>&1; then echo "FAIL install beside a serving mf exited 0"; fail=1; else echo "ok   install beside a serving mf exits non-zero"; fi
 grep -q 'not a wicket standing program yet' "$T/out9b" && grep -q 'STANDING-PROGRAM.md' "$T/out9b" && echo "ok   it points to STANDING-PROGRAM.md" || { echo "FAIL 9b output: $(cat "$T/out9b")"; fail=1; }
-check "9b installs and deploys nothing" "$(grep -c '^program ' "$T/log" || true)" 0
+check "9b installs and deploys nothing" "$(events | grep -c "^program " || true)" 0
 [ ! -e "$T/share/wicket/current" ] && [ ! -e "$T/share/wicket/deployed" ] && echo "ok   9b switches nothing" || { echo "FAIL 9b switched"; fail=1; }
 
 # 9c. The old unit active, no run seen holding the name: same refusal.
 reset_t
 if UNIT_ACTIVE=1 NOHOLDER=1 PROG=none ROOM_MODE=ok run_deploy > "$T/out9c" 2>&1; then echo "FAIL install beside an active unit exited 0"; fail=1; else echo "ok   install beside an active unit exits non-zero"; fi
-check "9c installs nothing" "$(grep -c '^program ' "$T/log" || true)" 0
+check "9c installs nothing" "$(events | grep -c "^program " || true)" 0
 
 # 9d. MF_DEPLOY_INSTALL=1 is the explicit override.
 reset_t
@@ -304,7 +310,7 @@ check "MF_DEPLOY_INSTALL=1 installs" "$(grep -c "^program install mf $SHA\$" "$T
 reset_t
 if PROG=fail NOHOLDER=1 ROOM_MODE=ok run_deploy > "$T/out9e" 2>&1; then echo "FAIL failing program list exited 0"; fail=1; else echo "ok   a failing program list exits non-zero"; fi
 grep -q "'sudo -n wicket program list' failed" "$T/out9e" && echo "ok   it says program list failed" || { echo "FAIL 9e output: $(cat "$T/out9e")"; fail=1; }
-check "9e installs and deploys nothing" "$(grep -c '^program ' "$T/log" || true)" 0
+check "9e installs and deploys nothing" "$(events | grep -c "^program " || true)" 0
 
 # 10. wicket refusing the manifest leaves mf serving, `current` and `deployed` unset, and exits 1.
 reset_t
@@ -321,7 +327,7 @@ grep -q 'wicket refused the manifest' "$T/out10" && echo "ok   it says wicket re
 reset_t
 if SUDO_REFUSE=1 ROOM_MODE=ok run_deploy > "$T/out12" 2>&1; then echo "FAIL deploy with sudo refused exited 0"; fail=1; else echo "ok   sudo refused: exits non-zero"; fi
 grep -q "'sudo -n wicket program list' failed" "$T/out12" && echo "ok   sudo refused: says why" || { echo "FAIL 12 output: $(cat "$T/out12")"; fail=1; }
-check "sudo refused: nothing deployed or installed" "$(grep -c '^program ' "$T/log" || true)" 0
+check "sudo refused: nothing deployed or installed" "$(events | grep -c "^program " || true)" 0
 [ ! -e "$T/share/wicket/current" ] && [ ! -e "$T/share/wicket/deployed" ] && echo "ok   sudo refused: switches nothing" || { echo "FAIL 12 switched"; fail=1; }
 # A deploy goes through sudo: sg never sees a program command (the fake sg rejects any).
 reset_t
@@ -340,12 +346,71 @@ for bad in -x "-n evil" "Home1" "a b" 'a;b'; do
   reset_t
   if MF_NODE="$bad" PROG=none NOHOLDER=1 ROOM_MODE=ok run_deploy > "$T/out13" 2>&1; then echo "FAIL MF_NODE=$bad exited 0"; fail=1; else echo "ok   MF_NODE=$bad exits non-zero"; fi
   grep -q 'is not a node name' "$T/out13" || { echo "FAIL MF_NODE=$bad output: $(cat "$T/out13")"; fail=1; }
-  check "MF_NODE=$bad installs nothing" "$(grep -c '^program ' "$T/log" || true)" 0
+  check "MF_NODE=$bad installs nothing" "$(events | grep -c "^program " || true)" 0
   [ ! -e "$T/share/wicket/current" ] && [ ! -e "$T/share/wicket/deployed" ] || { echo "FAIL MF_NODE=$bad switched"; fail=1; }
 done
 reset_t
 MF_NODE=home-2 PROG=none NOHOLDER=1 ROOM_MODE=ok run_deploy > "$T/out13b" 2>&1 || { echo "FAIL a plain MF_NODE exited $?"; cat "$T/out13b"; fail=1; }
 check "a plain MF_NODE installs" "$(grep -c "^program install mf $SHA\$" "$T/log" || true)" 1
+
+# 14. Grouped deploys (mf-pvjf): at most one deploy per window; the newest commit of the window
+# deploys; 'Deploy: now' deploys at once; the log (and next-deploy) say when and why it waits.
+SHA3=2222222222222222222222222222222222222222
+primed() { # a deploy of $1, $2 seconds ago
+  mkdir -p "$T/share/wicket"; printf '%s\n' "$1" > "$T/share/wicket/deployed"; echo $(( $(date +%s) - $2 )) > "$T/share/wicket/deployed-at"
+}
+# 14a. Several merges inside the window: the older jobs find main moved and restart nothing; the
+# newest one waits out the window and deploys alone.
+reset_t
+primed "$SHA2" 1797
+MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14a" 2>&1 || { echo "FAIL a superseded waiting job exited $?"; cat "$T/out14a"; fail=1; }
+grep -q "deploy: $SHA waits until .*the last deploy was at .*at most one deploy runs per 1800s" "$T/out14a" && echo "ok   a deploy inside the window says when and why it waits" || { echo "FAIL 14a wait output: $(cat "$T/out14a")"; fail=1; }
+grep -q "main moved to $SHA3 while $SHA waited" "$T/out14a" && echo "ok   a waiting job leaves the deploy to the newer commit" || { echo "FAIL 14a moved output: $(cat "$T/out14a")"; fail=1; }
+grep -q "^due [0-9]*\$" "$T/seen-next-deploy" 2>/dev/null && grep -q "^sha $SHA\$" "$T/seen-next-deploy" && echo "ok   next-deploy named the commit and its time while it waited" || { echo "FAIL 14a next-deploy: $(cat "$T/seen-next-deploy" 2>/dev/null)"; fail=1; }
+[ ! -e "$T/share/wicket/next-deploy" ] && echo "ok   next-deploy is gone when the wait ends" || { echo "FAIL 14a next-deploy left"; fail=1; }
+check "the superseded job restarts nothing" "$(events | grep -c "^program " || true)" 0
+SHA=$SHA3 MF_JOB=1 MF_SHA=$SHA3 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14b" 2>&1 || { echo "FAIL the newest job exited $?"; cat "$T/out14b"; fail=1; }
+check "several merges in the window: one deploy, of the newest commit" "$(grep '^program ' "$T/log" | tr '\n' ' ')" "program deploy mf $SHA3 "
+check "the newest commit is recorded" "$(cat "$T/share/wicket/deployed")" "$SHA3"
+grep -q 'the window is over; deploying' "$T/out14b" && echo "ok   the newest job waited out the window" || { echo "FAIL 14b output: $(cat "$T/out14b")"; fail=1; }
+# 14a2. Main moves to a commit whose build isn't published (it failed): no deploy job will come for
+# it, so the waiting job does not give way; it deploys its own commit when the window ends.
+reset_t
+primed "$SHA2" 1797
+UNBUILT=$SHA3 MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14j" 2>&1 || { echo "FAIL a job beside an unbuilt newer commit exited $?"; cat "$T/out14j"; fail=1; }
+grep -q "main moved to $SHA3 but its build isn't published; deploying $SHA" "$T/out14j" && echo "ok   it says main moved to an unbuilt commit and deploys its own" || { echo "FAIL 14a2 output: $(cat "$T/out14j")"; fail=1; }
+check "an unbuilt newer commit: the waiting job still deploys its own commit" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)" "$SHA"
+check "and it did not give way early" "$(grep -c 'takes over' "$T/out14j" || true)" 0
+
+# 14b. A deploy records when it ran: a second one right after waits for the window.
+primed "$SHA3" 5
+rm -f "$T/lsremote"
+MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 MAIN_MOVED=1 MOVE_AT=2 ROOM_MODE=ok run_deploy > "$T/out14c" 2>&1
+grep -q 'waits until' "$T/out14c" && echo "ok   a deploy five seconds after the last one waits" || { echo "FAIL 14b output: $(cat "$T/out14c")"; fail=1; }
+check "a deploy's time is written when it succeeds" "$([ -s "$T/share/wicket/deployed-at" ] && echo yes)" yes
+# 14c. 'Deploy: now' deploys at once, inside the window.
+reset_t
+primed "$SHA2" 10
+LOG_MSG=$(printf 'mf-xxxx: fix\n\nDeploy: now') MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14d" 2>&1 || { echo "FAIL an urgent deploy exited $?"; cat "$T/out14d"; fail=1; }
+grep -q "says 'Deploy: now'; deploying at once" "$T/out14d" && echo "ok   an urgent commit says it deploys at once" || { echo "FAIL 14c output: $(cat "$T/out14d")"; fail=1; }
+check "an urgent commit deploys inside the window" "$(cat "$T/share/wicket/deployed")" "$SHA"
+# 14d. A message that only mentions it does not count; MF_DEPLOY_NOW=1 does.
+reset_t
+primed "$SHA2" 1797
+LOG_MSG='mentions Deploy: now in prose' MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=2 MF_DEPLOY_WINDOW_S=1800 MF_DEPLOY_WAIT_POLL_S=1 ROOM_MODE=ok run_deploy > "$T/out14e" 2>&1 || true
+grep -q 'waits until' "$T/out14e" && echo "ok   prose is not a trailer" || { echo "FAIL 14d output: $(cat "$T/out14e")"; fail=1; }
+MF_DEPLOY_NOW=1 MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok run_deploy > "$T/out14f" 2>&1 || { echo "FAIL MF_DEPLOY_NOW exited $?"; fail=1; }
+check "MF_DEPLOY_NOW=1 deploys at once" "$(cat "$T/share/wicket/deployed")" "$SHA"
+# 14e. Past the window, or the first deploy ever: no wait.
+reset_t
+primed "$SHA2" 1900
+MF_JOB=1 MF_SHA=$SHA MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok run_deploy > "$T/out14g" 2>&1 || { echo "FAIL a deploy past the window exited $?"; fail=1; }
+check "a deploy past the window is at once" "$(cat "$T/share/wicket/deployed")/$(grep -c 'waits until' "$T/out14g" || true)" "$SHA/0"
+reset_t
+MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok run_deploy > "$T/out14h" 2>&1 || { echo "FAIL a first deploy exited $?"; fail=1; }
+check "a first deploy is at once" "$(cat "$T/share/wicket/deployed")" "$SHA"
+reset_t
+if MF_DEPLOY_WINDOW_S=x run_deploy > "$T/out14i" 2>&1; then echo "FAIL a bad window exited 0"; fail=1; else echo "ok   a bad window is rejected"; fi
 
 # 11. mf.yaml: the restart backoff is short for a forge, and the coordinators may reach forge.mf.
 grep -Eq '^  restart: \{ min_wait: 5s, max_wait: 1m \}' "$here/mf.yaml" && echo "ok   mf.yaml sets a short restart backoff" || { echo "FAIL mf.yaml restart backoff"; fail=1; }

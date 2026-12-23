@@ -81,6 +81,18 @@ wait too: the deploy job is a runner job outside the line, and its run's build/t
 before the signed publish. If the bound passes first, or any other probe failure happens, it exits
 1 without stopping the old mf and turns the drain off. Thus no box can take mf's room while it
 restarts (mf-wjg, 2026-12-12; mf-8o9.4).
+
+**Deploys are grouped (mf-pvjf).** Each restart is a window of 502s for agents and the CI feed (six
+on 2026-12-23), so at most one deploy runs per `MF_DEPLOY_WINDOW_S` (1800, 30 minutes; 0 turns the
+grouping off) after the last successful one (`$SHARE/wicket/deployed-at`). A deploy job that is
+due sooner waits, before it builds or drains anything, and says so in its log: which commit, until
+when, and why. While it waits `$SHARE/wicket/next-deploy` holds the same (`sha`, `due` as epoch
+seconds, `why`). It re-reads main every `MF_DEPLOY_WAIT_POLL_S` (30): when main has moved on it exits
+0 and leaves the deploy to the newer commit's own job (only when that commit's build is published, since its deploy job exists only then; otherwise it deploys its own commit when the window ends and says so), so the newest commit of the window is the one
+that deploys. A commit whose message has the trailer line `Deploy: now` (any commit not yet
+deployed, up to the one deploying) deploys at once, as does `MF_DEPLOY_NOW=1` on a manual run.
+Later (b): once wicket starts the new mf and switches only when it is ready (wicket wk-cn0tq.3),
+restart without a gap and drop the window. Tested in `test-deploy-room.sh`, case 14.
 `~/.config/microforge/deploy.env` gives it `MF_TOKEN_FILE`, `MF_URL` (`https://home1.local`) and
 `MF_CA_FILE` (mf's certificate). The token in `MF_TOKEN_FILE` must be a person's own
 owner token (no agent name, not read-only, not `--no-merge`): turning the drain on or off needs one.

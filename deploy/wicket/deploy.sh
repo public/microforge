@@ -25,7 +25,7 @@ export MF_TOKEN MF_URL
 [ -z "${MF_CA_FILE:-}" ] || export MF_CA_FILE GIT_SSL_CAINFO="$MF_CA_FILE"
 helper='!f() { test "$1" = get || exit 0; echo username=mf; echo "password=$MF_TOKEN"; }; f'
 
-new= work= room= drain_on=0
+new= work= room= drain_on=0 waiting=0
 drain_off() {
   if [ "$drain_on" = 1 ]; then
     drain_on=0
@@ -37,6 +37,7 @@ drain_off() {
 }
 cleanup() {
   status=$?
+  [ "$waiting" != 1 ] || rm -f "$SHARE/next-deploy"
   drain_off
   [ -z "${work:-}" ] || rm -rf "$work"
   [ -z "${new:-}" ] || rm -rf "$new.src"
@@ -90,6 +91,63 @@ if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" = "$sha" ]; then
   exit 0   # main's newer commits are still building
 fi
 [ "$sha" = "$main" ] || echo "deploy: main's head is still building; deploying $sha, its newest built commit" >&2
+
+# Grouped deploys (mf-pvjf): every restart is a window of 502s for agents and the CI feed, so at most
+# one deploy runs per MF_DEPLOY_WINDOW_S (30 min by default; 0 turns the wait off) since the last
+# one. A deploy that is due too soon waits (the job holds its turn) and re-reads main every
+# MF_DEPLOY_WAIT_POLL_S: when main has moved on, it leaves the deploy to the newer commit's own job,
+# so the newest commit of the window is the one that deploys. A commit carrying the trailer
+# 'Deploy: now' (any commit not yet deployed, up to this one) deploys at once, as does a run with
+# MF_DEPLOY_NOW=1. $SHARE/next-deploy says what waits, until when, and why, while it waits.
+# (b) a restart without a gap, once wicket offers ready-then-switch (wicket wk-cn0tq.3), would make
+# the window unnecessary; until then this is the fix.
+window=${MF_DEPLOY_WINDOW_S:-1800}
+wait_poll=${MF_DEPLOY_WAIT_POLL_S:-30}
+case "$window" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_WINDOW_S must be seconds (0 or more)" >&2; exit 1 ;; esac
+case "$wait_poll" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_WAIT_POLL_S must be seconds (1 or more)" >&2; exit 1 ;; esac
+[ "$wait_poll" -ge 1 ] || { echo "deploy: MF_DEPLOY_WAIT_POLL_S must be seconds (1 or more)" >&2; exit 1; }
+urgent() {
+  base=$(cat "$SHARE/deployed" 2>/dev/null || true)
+  msgs=$(git -C "$work" log --format=%B "${base:-$sha}..$sha" 2>/dev/null) || msgs=
+  [ -n "$msgs" ] || msgs=$(git -C "$work" log --format=%B -n 1 "$sha" 2>/dev/null || true)
+  printf '%s\n' "$msgs" | grep -Eiq '^Deploy:[[:space:]]*now[[:space:]]*$'
+}
+if [ -z "${MF_DEPLOY_PREPARE_ONLY:-}" ] && [ -z "${MF_DEPLOY_NOW:-}" ] && [ "$window" -gt 0 ] \
+  && [ -f "$SHARE/deployed-at" ]; then
+  last=$(cat "$SHARE/deployed-at" 2>/dev/null || echo 0)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  due=$((last + window))
+  if [ "$(date +%s)" -lt "$due" ]; then
+    if urgent; then
+      echo "deploy: $sha says 'Deploy: now'; deploying at once, inside the ${window}s window of the last deploy" >&2
+    else
+      due_at=$(date -u -d "@$due" '+%Y-%m-%d %H:%MZ' 2>/dev/null || echo "epoch $due")
+      why="the last deploy was at $(date -u -d "@$last" '+%H:%MZ' 2>/dev/null || echo "epoch $last"); at most one deploy runs per ${window}s so that agents and the CI feed see one restart, not one per merge. A commit with 'Deploy: now' in its message deploys at once"
+      printf 'sha %s\ndue %s\nwhy %s\n' "$sha" "$due" "$why" > "$SHARE/next-deploy"
+      waiting=1
+      echo "deploy: $sha waits until $due_at: $why" >&2
+      while [ "$(date +%s)" -lt "$due" ]; do
+        left=$((due - $(date +%s)))
+        pause=$wait_poll
+        [ "$pause" -le "$left" ] || pause=$left
+        sleep "$pause"
+        now_main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
+        # Give way only to a newer commit whose build is published: its deploy job exists only then
+        # (deploy needs build), so a failed build there would otherwise leave nothing to deploy.
+        if [ -n "$now_main" ] && [ "$now_main" != "$main" ] && built "$now_main"; then
+          echo "deploy: main moved to $now_main while $sha waited for its window; the newer commit's own deploy takes over (it deploys at $due_at, or at once if urgent)" >&2
+          exit 0
+        fi
+      done
+      rm -f "$SHARE/next-deploy"; waiting=0
+      if [ -n "${now_main:-}" ] && [ "$now_main" != "$main" ]; then
+        echo "deploy: main moved to $now_main but its build isn't published; deploying $sha" >&2
+      else
+        echo "deploy: the window is over; deploying $sha" >&2
+      fi
+    fi
+  fi
+fi
 git -C "$work" checkout -q --detach "$sha"
 new=$SHARE/$sha
 rm -rf "$new" "$new.src"
@@ -120,7 +178,9 @@ fi
 still_current() {
   [ -n "${MF_JOB:-}" ] || return 0
   now_main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
-  [ "$now_main" = "$sha" ] || return 1
+  [ -n "$now_main" ] || return 1
+  # Main past $sha counts only when that newer commit is built (its own deploy job then exists).
+  if [ "$now_main" != "$sha" ] && built "$now_main"; then return 1; fi
   if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" != "$sha" ] \
     && git -C "$new.src" merge-base --is-ancestor "$sha" "$(cat "$SHARE/deployed")" 2>/dev/null; then
     return 1
@@ -329,6 +389,7 @@ fi
 
 if healthy "$old_run"; then
   printf '%s\n' "$sha" > "$SHARE/deployed.tmp" && mv "$SHARE/deployed.tmp" "$SHARE/deployed"
+  date +%s > "$SHARE/deployed-at"
   rm -f "$SHARE/pending-since" "$SHARE/drain-gave-up"
   echo "deployed $sha ($digest)"
 elif [ -n "$prev" ] && [ -f "$prev/mf.yaml" ]; then
