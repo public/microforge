@@ -202,6 +202,10 @@ struct UploadWindow {
     samples: std::collections::VecDeque<UploadTimes>,
     since_print: usize,
     last_print: std::time::Instant,
+    /// How long after the last line a new one is due even before the count is reached
+    /// ([`UPLOAD_PRINT_AFTER`]; a test that counts uploads sets it out of reach, so a loaded
+    /// machine's slow minute cannot print a line the test says is not due, mf-5som).
+    print_after: std::time::Duration,
     /// The lines this window printed, for a test to see the threshold (the print itself is one
     /// eprintln and changes nothing else).
     #[cfg(test)]
@@ -214,6 +218,7 @@ impl UploadWindow {
             samples: std::collections::VecDeque::new(),
             since_print: 0,
             last_print: std::time::Instant::now(),
+            print_after: UPLOAD_PRINT_AFTER,
             #[cfg(test)]
             printed: vec![],
         }
@@ -226,7 +231,7 @@ impl UploadWindow {
         }
         self.samples.push_back(t);
         self.since_print += 1;
-        if self.since_print < UPLOAD_PRINT_EVERY && self.last_print.elapsed() < UPLOAD_PRINT_AFTER {
+        if self.since_print < UPLOAD_PRINT_EVERY && self.last_print.elapsed() < self.print_after {
             return None;
         }
         let summary = self.summary();
@@ -317,6 +322,12 @@ fn note_upload(root: &Path, t: UploadTimes) {
 fn measured_uploads(root: &Path) -> Option<UploadSummary> {
     let all = uploads().lock().unwrap_or_else(|e| e.into_inner());
     all.get(root).filter(|w| !w.samples.is_empty()).map(UploadWindow::summary)
+}
+
+/// Take the time trigger away from a root's window: its summary line is due on the count alone.
+#[cfg(test)]
+fn print_on_count_only(root: &Path) {
+    uploads().lock().unwrap_or_else(|e| e.into_inner()).entry(root.to_path_buf()).or_insert_with(UploadWindow::new).print_after = std::time::Duration::MAX;
 }
 
 /// Forget a root's window, so a test can see what a status command in another process reads.

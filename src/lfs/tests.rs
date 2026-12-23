@@ -599,7 +599,9 @@
             let up = sc.spawn(|| l.upload("r", &oid, body.len() as u64, &mut Cursor::new(&body)).unwrap());
             let t = std::time::Instant::now();
             while !has_manifest(&s3, &oid) {
-                assert!(t.elapsed() < std::time::Duration::from_secs(10), "the store was written while the lock was held");
+                // Waits for the PUT itself; the bound only ends a real deadlock, and is far past what a
+                // loaded machine takes to run an upload's few requests (mf-5som).
+                assert!(t.elapsed() < std::time::Duration::from_secs(120), "the store was not written while the lock was held");
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             assert!(has_chunk(&s3, &oid));
@@ -933,6 +935,7 @@
         let s3 = crate::testfx::fake_s3();
         let l = lfs(&f, &s3, 1 << 20);
         let root = f.forge.root.dir.clone();
+        print_on_count_only(&root);
         let body = |i: usize| format!("summary threshold object {i}\n").repeat(8).into_bytes();
         for i in 0..99 {
             upload(&l, "r", &body(i));
@@ -978,6 +981,7 @@
         write_config(&f, &lfs_cfg(&f, &s3));
         let l = lfs(&f, &s3, 1 << 20);
         let root = f.forge.root.dir.clone();
+        print_on_count_only(&root);
         for i in 0..100 {
             upload(&l, "r", format!("object {i} announced once\n").as_bytes());
         }
