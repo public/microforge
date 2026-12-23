@@ -844,7 +844,7 @@ pub fn tag_count(repo: &Path) -> Result<usize> {
 
 /// How `branch` stands against `main`, writing nothing a ref names (mf-grr.2): how many of
 /// main's commits it lacks, and the files that conflict were it merged now (`git merge-tree
-/// --write-tree`, which leaves only unreferenced objects behind).
+/// --write-tree`, run against a scratch object directory, so it leaves nothing in the repo).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeState {
     pub behind: u64,
@@ -856,7 +856,12 @@ pub fn merge_state(repo: &Path, main: &str, branch: &str) -> Result<MergeState> 
     if behind == 0 {
         return Ok(MergeState { behind, conflicts: vec![] });
     }
+    // Only the conflicts are wanted, so the ~32 objects a check writes go to a directory of their
+    // own, thrown away after, with the repo's objects as alternates: none lands in the repo
+    // (mf-hop5; a day of checks left tens of thousands of loose objects).
+    let scratch = tempfile::tempdir().context("a scratch object directory for merge-tree")?;
     let mut c = git(repo);
+    c.env("GIT_OBJECT_DIRECTORY", scratch.path()).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", repo.join("objects"));
     c.args(["merge-tree", "--write-tree", "--name-only", "--no-messages", main, branch]);
     let out = c.stderr(Stdio::piped()).output().context("running git merge-tree")?;
     // 0: merges cleanly; 1: conflicts, listed after the tree id; anything else: an error.
@@ -951,6 +956,25 @@ mod merge_state_tests {
         commit("a", "main\n", "main moves");
         assert_eq!(merge_state(&git_dir, "main", &clean).unwrap(), MergeState { behind: 1, conflicts: vec![] });
         assert_eq!(merge_state(&git_dir, "main", &clash).unwrap(), MergeState { behind: 1, conflicts: vec!["a".into()] });
+        // mf-hop5: the checks leave no new loose object in the repo (each wrote ~32 before).
+        let loose = || {
+            let mut n = 0;
+            for e in std::fs::read_dir(git_dir.join("objects")).unwrap().flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.len() == 2 {
+                    n += std::fs::read_dir(e.path()).unwrap().count();
+                }
+            }
+            n
+        };
+        let before = loose();
+        for _ in 0..3 {
+            merge_state(&git_dir, "main", &clean).unwrap();
+            merge_state(&git_dir, "main", &clash).unwrap();
+        }
+        assert_eq!(loose(), before, "a conflict check writes nothing into the repo's objects");
+        // The scratch directory is gone with it.
+        assert_eq!(merge_state(&git_dir, "main", &clash).unwrap().conflicts, vec!["a".to_string()], "and the answer is the same");
     }
 }
 
