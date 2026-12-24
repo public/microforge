@@ -234,6 +234,48 @@ let-through run has one. A drain coming on, going off, or naming other runs is a
 in every repo; a lease's renewal is not. A head waiting unnumbered in the spool says its place in
 line and why (mf-4xpc), not "no CI result yet".
 
+## Why a run didn't pass (mf-pg06.7)
+
+Every CI run that didn't pass (a branch's, main's, a merge queue candidate's) gets one cause,
+decided once where the run ends (`ci_causes::decide_and_keep`, before its last note is written)
+and kept with its record: on the CI note (`cause`) and in mf.db's `run_causes`, one row per run,
+since a rerun of the commit overwrites the note. The API, `mf ci` and the page read the same
+cause. The merge queue reads each job's `infra` (mf-gdya review), set from the same typed kinds:
+`not-started` (`setup`, `never-started`, `start-timeout`, `no-room`: no code of the branch's
+ran) is run again for as long as it errors; `died-twice` (`box-died`: a box had started the job,
+which may have killed it) only three times, then it is a failure. So the page says `infra` only
+where the queue runs it again.
+
+| cause | when |
+|---|---|
+| `fail` | a job of its own failed: its tests, its own timeout, its box ending of its own doing; an error mf has no type for (`error`, a missing LFS object say), which the branch may have caused; also any real failure beside an infrastructure error |
+| `flaky` | it failed, and a later run of the same commit passed the jobs that failed (that run's end marks it) |
+| `infra` | every job that didn't pass ended for the infrastructure's sake, exactly what `JobResult::infra` marks; `kind` says how (`setup`, `box-died`, `never-started`, `start-timeout`, `no-room`) and `resource` where (its node, else its runner profile) |
+| `interrupted` | the server stopped under it (a restart), neither the branch's failure nor the infrastructure's: it is run again. The merge queue reads such a candidate's run as a failure (no `infra` on its jobs), as before |
+| `conflict` | a queue candidate's run stopped after the queue dropped its branch for conflicting with main |
+| `superseded` | a newer push, or main moved first |
+| `unknown` | a past run whose record doesn't say which: counted, never guessed |
+
+Each job's end carries its kind as a field (`JobResult::cause`), set from what ended it, never
+from its summary's words (mf-g2eq). A job's own timeout is its own failure. Past runs are filled
+in once per repo from every version of the CI notes git still has. For notes written before
+the field, the summary is read, and words that don't settle the cause give `unknown` (a box that
+"ended without a status" before mf-gdya).
+
+The counts, the first piece of mf-pg06.4's metrics API (its shape adopts this one):
+
+```
+GET /api/repos/{r}/ci/causes?since=YYYY-MM-DD&until=YYYY-MM-DD   one repo (RepoRead)
+GET /api/ci/causes?since=&until=                                 every repo the caller may read
+-> [{"day": "2026-12-20", "repo": "r", "cause": "infra", "count": 1,
+     "runs": [{"run": 41, "sha": "...", "ref": "refs/heads/agent/x", "class": "branch|queue|main",
+               "cause": "infra", "kind": "never-started", "resource": "rust",
+               "url": "/ui/ci/r/agent/x?sha=...", "log": "mf ci log 41"}]}]
+```
+
+Days are UTC, by when the run ended, oldest first, both bounds inclusive and optional. Every count
+lists its runs. There is no count per person or agent.
+
 ## What one process may still assume (mf-chb.7)
 
 mf runs as one `mf serve` per data root: `serve.lock` (a heartbeat file) refuses a second, and

@@ -623,9 +623,11 @@ pub(crate) fn after_failed_run(forge: &Forge, job: &Job, id: i64, err: &anyhow::
         j.status = "error".into();
         j.summary = Some(why.clone());
         j.mf_setup = Some(true);
+        j.cause = Some(crate::ci_causes::SETUP.into());
     }
     n.status = "error".into();
     n.summary = Some(why);
+    crate::ci_causes::decide_and_keep(forge, &job.repo, &mut n);
     match crate::forge::InProcess::new(forge).post_result(&job.repo, &n) {
         Ok(()) => concluded(forge, &job.repo, &repo, &n),
         // Never a "queued" note with no row: back in the spool, whatever the count.
@@ -818,9 +820,11 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             _ => "not run: the server stopped during this run".into(),
         });
         j.status = "error".into();
+        j.cause = Some(crate::ci_causes::INTERRUPTED.into());
     }
     note.status = "error".into();
     note.summary = Some(if capped { restarts_before_a_box() } else { INTERRUPTED.into() });
+    crate::ci_causes::decide_and_keep(forge, &name, &mut note);
     crate::forge::InProcess::new(forge).post_result(&name, &note)?;
     if capped {
         eprintln!("mf ci: {name}@{}: run {} was put back {requeues} times without a box; marked error", &sha[..12.min(sha.len())], note.run);

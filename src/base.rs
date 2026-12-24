@@ -45,6 +45,24 @@ pub struct CiNote {
     /// The CI worker running it (mf-chb.3): only it, or recovery after it's gone, ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<String>,
+    /// Why a run that didn't pass didn't (mf-pg06.7): decided once, where the run ends, and kept
+    /// in mf.db's `run_causes` beside it (a rerun of the commit overwrites the note).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<RunCause>,
+}
+
+/// A run's one cause for not passing (mf-pg06.7): `crate::ci_causes` decides it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RunCause {
+    /// fail | flaky | infra | conflict | superseded | unknown
+    pub cause: String,
+    /// For infra, what the infrastructure did (setup, box-died, never-started, start-timeout,
+    /// no-room, error); for a fail, the failing job's own kind (failed, timeout, box-ended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// For infra, what it was short of or where: its node, else its runner profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 impl CiNote {
@@ -121,6 +139,11 @@ pub struct JobResult {
     pub compile_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_s: Option<u64>,
+    /// How it ended when it didn't pass, structured (mf-g2eq, mf-pg06.7), so no reader matches its
+    /// summary's words: the job's own (failed, timeout, box-ended) or the infrastructure's (setup,
+    /// box-died, never-started, start-timeout, no-room, error). See `crate::ci_causes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// A running job's report so far, from its marked log lines (mf-h97j).

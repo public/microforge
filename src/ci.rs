@@ -368,6 +368,7 @@ fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo:
         warm: None,
         compile_s: None,
         test_s: None,
+        cause: None,
     };
     let mut note = CiNote {
         status: "superseded".into(),
@@ -384,8 +385,10 @@ fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo:
         on_behalf_of: job.on_behalf_of.clone(),
         jobs: kept.iter().cloned().chain(to_run.iter().map(skipped)).collect(),
         worker: Some(me().to_string()),
+        cause: None,
     };
     run::finish_note(&mut note, Instant::now(), "superseded", why.clone());
+    crate::ci_causes::decide_and_keep(forge, &job.repo, &mut note);
     crate::forge::InProcess::new(forge).post_result(&job.repo, &note)?;
     if let Err(e) = crate::ci_worker::write_log(&log_file(logs, run, None), &format!("microforge: {why}\n")) {
         eprintln!("mf ci: {}@{}: writing the run's log: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
@@ -467,6 +470,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
                 on_behalf_of: job.on_behalf_of.clone(),
                 jobs: vec![],
                 worker: Some(me().to_string()),
+                cause: None,
             };
             write(&note)?;
             before = Some((prior, kept));
@@ -598,6 +602,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
                     warm: None,
                     compile_s: None,
                     test_s: None,
+                    cause: None,
                 },
             })
             .collect();
@@ -2548,6 +2553,8 @@ struct JobVerdict {
     infra: Option<&'static str>,
     warnings: Vec<JobWarning>,
     facts: JobFacts,
+    /// How it ended when it didn't pass (mf-g2eq, mf-pg06.7): a `crate::ci_causes` job kind.
+    cause: Option<&'static str>,
 }
 
 /// Where and how a job ran (mf-ern9): its job box's node and its warm directories' reading
@@ -2633,6 +2640,16 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
     // so, and the note keeps it for the queue to test the candidate again.
     let mf_setup = matches!(&outcome, Err(e) if ci_spawn::is_setup_failure(e));
     let tests_can_quarantine = matches!(&outcome, Ok(Outcome::Exited(c)) if *c != 0);
+    // How it ended, from what ended it (mf-g2eq): never read back from its summary.
+    let kind = match &outcome {
+        Ok(Outcome::Exited(0)) => None,
+        Ok(Outcome::Exited(_)) => Some(crate::ci_causes::FAILED),
+        // Its box ended of its own doing (its memory, wicket's timeout): an infrastructure end
+        // is retried and then an error (mf-gdya).
+        Ok(Outcome::BoxFailed(_)) => Some(crate::ci_causes::BOX_ENDED),
+        Ok(Outcome::TimedOut) => Some(crate::ci_causes::TIMEOUT),
+        Err(e) => Some(crate::ci_causes::error_kind(e)),
+    };
     let infra_node = outcome.as_ref().err().and_then(ci_spawn::infra_twice_node);
     // mf-gdya review: only an error none of the branch's code could cause is the infrastructure's.
     let infra = outcome.as_ref().err().and_then(ci_spawn::job_infra);
@@ -2871,7 +2888,9 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
         keep_box_facts(&forge.root.dir, &job.repo, run, &pj.id, Some(node), None);
     }
     let facts = job_facts(log, &forge.root.dir, &job.repo, run, &pj.id);
-    JobVerdict { status, summary, steps, mf_setup, infra, warnings, facts }
+    // A job that passed (quarantined failures, say), was skipped or waits on another run has none.
+    let cause = kind.filter(|_| matches!(status, "fail" | "error"));
+    JobVerdict { status, summary, steps, mf_setup, infra, warnings, facts, cause }
 }
 
 /// The checkout's tracked regular files that are LFS pointers, as (path in the checkout, oid).
@@ -5460,6 +5479,7 @@ test -z "$(git ls-remote origin)"
         let summary = j.summary.as_deref().unwrap_or_default();
         assert!(summary.starts_with("mf: packing the job: tar: "), "the summary says it is mf's: {summary}");
         assert_eq!(j.mf_setup, Some(true), "the result records that it is mf's: {j:?}");
+        assert_eq!(note.cause.as_ref().map(|c| (c.cause.as_str(), c.kind.as_deref())), Some((crate::ci_causes::INFRA, Some(crate::ci_causes::SETUP))), "its cause, at its end (mf-pg06.7): {note:?}");
         assert!(asks.lock().unwrap().is_empty(), "no box was ever spawned: the failure was mf's setup, before it");
         let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
         assert_eq!(log.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {log}");
@@ -5494,6 +5514,8 @@ test -z "$(git ls-remote origin)"
         assert_eq!(j.status, "error", "{j:?}");
         let summary = j.summary.as_deref().unwrap_or_default();
         assert!(summary.contains("infrastructure's sake twice: first") && summary.contains("then, retried,"), "both ends named: {summary}");
+        // Its cause, decided at its end (mf-pg06.7): the infrastructure's, its box died, and where.
+        assert_eq!(note.cause.as_ref().map(|c| (c.cause.as_str(), c.kind.as_deref())), Some((crate::ci_causes::INFRA, Some(crate::ci_causes::BOX_DIED))), "{note:?}");
         assert_eq!(asks.lock().unwrap().len(), 2, "one retry, then the error");
         // mf-gdya review: both boxes had started the job, which may have ended them itself: the
         // queue runs it again only a few times.
@@ -7042,6 +7064,9 @@ test -z "$(git ls-remote origin)"
         let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
         assert_eq!(note.status, "fail", "six failures are a broken main: {note:?}");
         assert_eq!(note.jobs[0].status, "fail");
+        // Its cause, decided at its end (mf-pg06.7): its own failure, from its exit.
+        assert_eq!(note.jobs[0].cause.as_deref(), Some(crate::ci_causes::FAILED));
+        assert_eq!(note.cause.as_ref().map(|c| (c.cause.as_str(), c.kind.as_deref())), Some((crate::ci_causes::FAIL, Some(crate::ci_causes::FAILED))), "{note:?}");
         assert!(note.jobs[0].warnings.is_empty(), "nothing was quarantined: {:?}", note.jobs[0].warnings);
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         assert!(crate::store::quarantine_list(&c, "r").unwrap().is_empty(), "no quarantine on a broken main");
@@ -7451,6 +7476,7 @@ test -z "$(git ls-remote origin)"
         t.join().unwrap().unwrap();
         let n = f.forge.ci_note(&f.bare, &older).unwrap().unwrap();
         assert_eq!((n.status.as_str(), n.summary.as_deref()), ("superseded", Some(superseded_by_head(&head).as_str())), "{n:?}");
+        assert_eq!(n.cause.as_ref().map(|c| c.cause.as_str()), Some(crate::ci_causes::SUPERSEDED), "its cause, at its end (mf-pg06.7): {n:?}");
         assert_eq!(main_job(&f, &older, "checks/check").status, "skipped");
     }
 

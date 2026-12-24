@@ -131,6 +131,9 @@ routes! {
     CiRun: Post "/api/repos/{r}/ci/run" => RepoRun,
     CiArtifact: Get "/api/repos/{r}/ci/artifact/{run}" => RepoRead,
     CiBranches: Get "/api/repos/{r}/ci/branches" => RepoRead,
+    // Why runs didn't pass, per day (mf-pg06.7): one repo's, or every repo the caller may read.
+    CiCauses: Get "/api/repos/{r}/ci/causes" => RepoRead,
+    CiCausesAll: Get "/api/ci/causes" => Token,
     Tests: Get "/api/repos/{r}/tests" => RepoRead,
     // An owner's (Forge::quarantine_test, unquarantine_test).
     Quarantine: Post "/api/repos/{r}/quarantine" => RepoOwner,
@@ -419,6 +422,33 @@ mod tests {
             Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
             Err(e) => panic!("{m} {path}: {e}"),
         }
+    }
+
+    #[test]
+    fn the_runs_causes_are_served_per_day_and_repo_with_their_runs_and_only_for_repos_the_caller_reads() {
+        // mf-pg06.7: GET /api/repos/{r}/ci/causes and /api/ci/causes, the shape mf-pg06.4 adopts.
+        let (f, url, owner, _) = serve();
+        let sha = f.commit("agent/x", Some("main"), "x");
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "error", "run": 41, "sha": sha, "ref": "refs/heads/agent/x", "started": "2026-12-20T10:00:00Z", "duration_s": 5, "log": "mf ci log 41",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "error", "summary": "x", "cause": "never-started" }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        for path in ["/api/repos/r/ci/causes?since=2026-12-20&until=2026-12-20", "/api/ci/causes?since=2026-12-20"] {
+            let (code, body) = call(&url, &owner, Verb::Get, path);
+            assert_eq!(code, 200, "{path}: {body}");
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v, serde_json::json!([{ "day": "2026-12-20", "repo": "r", "cause": "infra", "count": 1, "runs": [{
+                "run": 41, "sha": sha, "ref": "refs/heads/agent/x", "class": "branch", "cause": "infra", "kind": "never-started", "resource": "rust",
+                "url": format!("/ui/ci/r/agent/x?sha={sha}"), "log": "mf ci log 41" }] }]), "{path}");
+        }
+        let (code, body) = call(&url, &owner, Verb::Get, "/api/repos/r/ci/causes?since=yesterday");
+        assert_eq!(code, 400, "{body}");
+        // A token for another repo only sees none of r's.
+        let other = f.forge.root.add_token("alex", crate::config::Role::Agent, &crate::config::NewToken { agent: Some("dev2".into()), repos: Some(vec!["other".into()]), ..Default::default() }).unwrap();
+        let (code, body) = call(&url, &other, Verb::Get, "/api/ci/causes");
+        assert_eq!((code, body.as_str()), (200, "[]"));
     }
 
     #[test]

@@ -31,8 +31,9 @@
             log: "mf ci log 1".into(),
             pushed_by: Some("alex".into()),
             on_behalf_of: None,
-            jobs: vec![JobResult { job: "ci/test".into(), runs_on: "default".into(), status: "pass".into(), started: None, duration_s: Some(0), waited_s: None, ran_s: None, summary: Some("exit 0".into()), run: None, attempt: Some(1), steps: vec![], box_started: None, mf_setup: None, infra: None, warnings: vec![], live: None, node: None, warm: None, compile_s: None, test_s: None }],
+            jobs: vec![JobResult { job: "ci/test".into(), runs_on: "default".into(), status: "pass".into(), started: None, duration_s: Some(0), waited_s: None, ran_s: None, summary: Some("exit 0".into()), run: None, attempt: Some(1), steps: vec![], box_started: None, mf_setup: None, infra: None, warnings: vec![], live: None, node: None, warm: None, compile_s: None, test_s: None, cause: None }],
             worker: Some("test:1".into()),
+            cause: None,
         };
         worker.post_result("r", &note).unwrap();
         assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "pass");

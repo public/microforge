@@ -373,7 +373,7 @@ fn run_json(n: &CiNote) -> Value {
     json!({
         "run": n.run, "status": n.status, "started": n.started, "duration_s": n.duration_s,
         "waited_s": n.waited_s, "ran_s": n.ran_s,
-        "summary": n.summary, "log": n.log, "failed_jobs": failed,
+        "summary": n.summary, "log": n.log, "failed_jobs": failed, "cause": n.cause,
         "warning_count": n.warning_count(), "warnings": warnings,
     })
 }

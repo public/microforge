@@ -1460,11 +1460,13 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
 }
 
 /// One tools/call on the gateway: the text of its answer, or an error with it.
+/// A spawn that fails says so as a type (mf-pg06.7): its box never started, the infrastructure's.
 pub fn call(gateway: &str, tool: &str, args: Value, timeout: Duration) -> Result<String> {
-    let r = rpc(gateway, tool, "tools/call", json!({ "name": tool, "arguments": args }), timeout)?;
+    let never = |e: anyhow::Error| if tool == "spawn" { infra_end(crate::ci_causes::NEVER_STARTED, format!("{e:#}")) } else { e };
+    let r = rpc(gateway, tool, "tools/call", json!({ "name": tool, "arguments": args }), timeout).map_err(never)?;
     let said: String = r["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n");
     if r["isError"].as_bool() == Some(true) {
-        bail!("gateway {tool}: {said}");
+        return Err(never(anyhow::anyhow!("gateway {tool}: {said}")));
     }
     Ok(said)
 }
@@ -1861,46 +1863,58 @@ pub fn setup_failed(why: impl Into<String>) -> anyhow::Error {
 /// A job's box that ended for the infrastructure's sake on its retry too (mf-gdya): none of the
 /// job's own doing, so the job ends as an error (as a box that never started does), never a
 /// failure. Its text names both ends.
+///
+/// More generally (mf-pg06.7, mf-g2eq), a job's end that is the infrastructure's carries its kind
+/// as a type, never as words a reader matches: `infra_kind` reads it.
 #[derive(Debug)]
-struct InfraTwice(String, Option<String>, bool);
+struct InfraEnd {
+    kind: &'static str,
+    why: String,
+    /// The node its last box ran on, when known (mf-gdya): the job's facts keep it.
+    node: Option<String>,
+}
 
-impl std::fmt::Display for InfraTwice {
+impl std::fmt::Display for InfraEnd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
+}
+
+impl std::error::Error for InfraEnd {}
+
+/// `why`, as a job's end that is the infrastructure's, of `kind` (a `crate::ci_causes` kind).
+pub fn infra_end(kind: &'static str, why: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(InfraEnd { kind, why: why.into(), node: None })
+}
+
+/// The infrastructure kind an error carries (`infra_end`), if it carries one; mf's own setup is
+/// `setup`.
+pub fn infra_kind(e: &anyhow::Error) -> Option<&'static str> {
+    if is_setup_failure(e) {
+        return Some(crate::ci_causes::SETUP);
+    }
+    e.chain().find_map(|c| c.downcast_ref::<InfraEnd>()).map(|i| i.kind)
 }
 
 /// The node the last box of a job that ended for the infrastructure's sake twice ran on (mf-gdya):
 /// the job's facts keep it, as a box that ended any other way has it kept.
 pub fn infra_twice_node(e: &anyhow::Error) -> Option<String> {
-    e.chain().find_map(|c| c.downcast_ref::<InfraTwice>()).and_then(|i| i.1.clone())
+    e.chain().find_map(|c| c.downcast_ref::<InfraEnd>()).and_then(|i| i.node.clone())
 }
 
-/// A job's box that never started: wicket's gateway refused or never answered its spawn (mf-gdya
-/// review). None of the job's code ran.
-#[derive(Debug)]
-struct NotStarted(String);
-
-impl std::fmt::Display for NotStarted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for NotStarted {}
-
-/// `JobResult::infra` (mf-gdya review): "not-started" for an error no code of the job's ran
-/// before (mf's own setup, a spawn that failed, boxes that never reached the job feed or fetched
-/// their payload), "died-twice" for boxes that ended for the infrastructure's sake twice after
-/// one had started (the job may have done it), None for any other error: the job's own.
+/// `JobResult::infra` (mf-gdya review), from the kind its error carries (`infra_kind`):
+/// "not-started" for an end no code of the job's ran before (mf's own setup, a spawn that failed,
+/// no room, boxes that never reached the job feed or fetched their payload), "died-twice" for
+/// boxes that ended for the infrastructure's sake twice after one had started (the job may have
+/// done it), None for any other error: the job's own as far as the merge queue counts.
 pub fn job_infra(e: &anyhow::Error) -> Option<&'static str> {
-    if let Some(i) = e.chain().find_map(|c| c.downcast_ref::<InfraTwice>()) {
-        return Some(if i.2 { "died-twice" } else { "not-started" });
+    use crate::ci_causes::{BOX_DIED, NEVER_STARTED, NO_ROOM, SETUP, START_TIMEOUT};
+    match infra_kind(e)? {
+        BOX_DIED => Some("died-twice"),
+        SETUP | NEVER_STARTED | START_TIMEOUT | NO_ROOM => Some("not-started"),
+        _ => None,
     }
-    (is_setup_failure(e) || e.chain().any(|c| c.is::<NotStarted>())).then_some("not-started")
 }
-
-impl std::error::Error for InfraTwice {}
 
 /// The error a job ends with when its retried box ended for the infrastructure's sake as well
 /// (mf-gdya): `first` is why the first box's end was the infrastructure's (None: the retry went on
@@ -1911,13 +1925,22 @@ pub fn infra_twice(first: Option<&str>, second: &str, node: Option<String>, star
         Some(first) => format!("its box ended for the infrastructure's sake twice: first {first}; then, retried, {second}"),
         None => format!("its box ended for the infrastructure's sake after mf's own setup was retried: {second}"),
     };
-    anyhow::Error::new(InfraTwice(why, node, started))
+    // Boxes of which one had started the job died (mf-gdya review: the job may have done it);
+    // else none started: twice not fetching its payload timed out on start (mf-pg06.7).
+    let kind = if started {
+        crate::ci_causes::BOX_DIED
+    } else if second.contains("never fetched its payload") {
+        crate::ci_causes::START_TIMEOUT
+    } else {
+        crate::ci_causes::NEVER_STARTED
+    };
+    anyhow::Error::new(InfraEnd { kind, why, node })
 }
 
 /// Whether `e` is a job's box ending for the infrastructure's sake on its retry too (mf-gdya).
 #[cfg(test)]
 pub fn is_infra_twice(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.is::<InfraTwice>())
+    !is_setup_failure(e) && matches!(infra_kind(e), Some(crate::ci_causes::BOX_DIED | crate::ci_causes::START_TIMEOUT))
 }
 
 /// Whether `e` is mf's own setup failing, not the job's (mf-cgr).
@@ -2649,8 +2672,7 @@ fn wait_over(gateway: &str, stopped: bool, since: Instant, room_wait: Duration) 
 /// A job that waited `since` for room and got none: an error saying so (an error, rerun with `mf ci
 /// run`, never a test failure: mf-1t0).
 fn not_run(since: Instant, why: &str) -> anyhow::Error {
-    // Its box never started: none of the branch's code ran (mf-gdya review): infra, not-started.
-    anyhow::Error::new(NotStarted(format!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60)))
+    infra_end(crate::ci_causes::NO_ROOM, format!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60))
 }
 
 /// The job's turn has come (its seat's turn is open): it asks wicket for its box. Some(end): the box
@@ -3880,7 +3902,8 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
             }
             Err(e) if no_room(&format!("{e:#}")) => return Ok(Asked::NoRoom(format!("{e:#}"))),
             // Its box never started: none of the job ran (mf-gdya review).
-            Err(e) => return Err(anyhow::Error::new(NotStarted(format!("starting the job's box: {e:#}")))),
+            Err(e) if infra_kind(&e).is_some() => return Err(e).context("starting the job's box"),
+            Err(e) => return Err(infra_end(crate::ci_causes::NEVER_STARTED, format!("starting the job's box: {e:#}"))),
         }
     };
     seat.started();

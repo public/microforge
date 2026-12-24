@@ -1803,8 +1803,10 @@ fn infra_of(n: &crate::base::CiNote) -> Option<Infra> {
 
 /// Whether an errored job's summary, from a note written before `JobResult::infra`, says its box
 /// never started (mf-gdya review): its spawn failed or timed out, or it never fetched its payload.
+/// Read as causes reads it (`ci_causes::legacy_kind`): one classifier for both.
 fn legacy_not_started(s: &str) -> bool {
-    s.starts_with("starting the job's box") || s.contains("gateway spawn") || s.contains("not started") || s.contains("never fetched its payload") || s.contains("(exit 97)") || s.contains("no node had room")
+    use crate::ci_causes::{NEVER_STARTED, NO_ROOM, SETUP, START_TIMEOUT};
+    matches!(crate::ci_causes::legacy_kind("error", s), SETUP | NEVER_STARTED | START_TIMEOUT | NO_ROOM)
 }
 
 /// Queues a run of `e`'s candidate for CI, once: a candidate already in the spool isn't spooled

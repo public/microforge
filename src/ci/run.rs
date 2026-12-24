@@ -549,8 +549,9 @@ impl Run {
         {
             let mut st = self.st.lock().unwrap();
             let n = &mut st.note;
-            let JobVerdict { status, summary, steps, mf_setup, infra, warnings, facts } = v;
+            let JobVerdict { status, summary, steps, mf_setup, infra, warnings, facts, cause } = v;
             n.jobs[i].status = status.into();
+            n.jobs[i].cause = cause.map(str::to_string);
             n.jobs[i].summary = Some(summary);
             n.jobs[i].steps = steps;
             n.jobs[i].mf_setup = mf_setup.then_some(true);
@@ -836,6 +837,8 @@ impl Run {
             _ => (status, summary),
         };
         finish_note(&mut note, self.t0, status, summary.clone());
+        // Its one cause, if it didn't pass, decided here and kept with it (mf-pg06.7).
+        crate::ci_causes::decide_and_keep(forge, &job.repo, &mut note);
         self.write(&note)?;
         // When this run was first queued, read while its spool row is still there (the release below
         // removes it).

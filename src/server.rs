@@ -111,6 +111,18 @@ pub(crate) fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `since` and `until` of a causes query (mf-pg06.7): days, YYYY-MM-DD.
+fn cause_days(query: &str) -> std::result::Result<(Option<String>, Option<String>), Error> {
+    let day = |k: &str| -> std::result::Result<Option<String>, Error> {
+        match query_param(query, k).filter(|s| !s.is_empty()) {
+            Some(d) if chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").is_ok() => Ok(Some(d)),
+            Some(d) => Err(Error::BadRequest(format!("{k} must be a day, YYYY-MM-DD: {d:?}"))),
+            None => Ok(None),
+        }
+    };
+    Ok((day("since")?, day("until")?))
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
@@ -1125,6 +1137,16 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             }
         }
         (Route::CiBranches, [r]) => json_resp(200, &forge.ci_branches(r)?),
+        (Route::CiCauses, [r]) => {
+            let (since, until) = cause_days(query)?;
+            forge.repo(r)?;
+            json_resp(200, &crate::ci_causes::counts(forge, &[r.to_string()], since.as_deref(), until.as_deref()).map_err(Error::Internal)?)
+        }
+        (Route::CiCausesAll, []) => {
+            let (since, until) = cause_days(query)?;
+            let repos: Vec<String> = forge.repo_list()?.into_iter().filter(|r| crate::grants::may_read(&forge.root, p, r)).collect();
+            json_resp(200, &crate::ci_causes::counts(forge, &repos, since.as_deref(), until.as_deref()).map_err(Error::Internal)?)
+        }
         (Route::Tests, [r]) => json_resp(200, &forge.tests(r)?),
         (Route::Quarantine, [r]) => json_resp(
             200,

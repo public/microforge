@@ -114,6 +114,9 @@ impl Client {
                 }
             }
             s.push_str(&Self::ci_line(v));
+            if let Some(c) = cause_said(&v["ci"]["cause"]) {
+                s.push_str(&format!("\n  {c}"));
+            }
             for j in v["ci"]["jobs"].as_array().into_iter().flatten() {
                 let timing = [timed(j), job_facts(j)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" — ");
                 s.push_str(&format!(
@@ -1179,6 +1182,13 @@ fn outcome_text(v: &Value) -> String {
     out.join("\n")
 }
 
+/// A run's cause as `mf ci status` says it (mf-pg06.7), the one the API counts.
+fn cause_said(c: &Value) -> Option<String> {
+    let cause = c["cause"].as_str()?;
+    let more: Vec<String> = [c["kind"].as_str().map(str::to_string), c["resource"].as_str().map(|r| format!("on {r}"))].into_iter().flatten().collect();
+    Some(if more.is_empty() { format!("cause: {cause}") } else { format!("cause: {cause} ({})", more.join(", ")) })
+}
+
 /// What `mf ci run` says of the server's answer `v` (mf-9fz6: a run whose waiting jobs moved to the
 /// front names them).
 fn ci_run_said(v: &Value, branch: &str, first: bool) -> String {
@@ -1197,7 +1207,7 @@ fn ci_run_said(v: &Value, branch: &str, first: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{attempt_lines, ci_run_said, job_facts, outcome_text, queue_by_state, start_lines};
+    use super::{attempt_lines, cause_said, ci_run_said, job_facts, outcome_text, queue_by_state, start_lines};
     use serde_json::json;
 
     #[test]
@@ -1211,6 +1221,13 @@ mod tests {
         assert!(attempt_lines(&json!({})).is_empty());
         let held = json!({ "paused": { "said": "paused by oval until 17:35 UTC: CI is draining" }, "attempts": [at(1, false, "no room: x")] });
         assert_eq!(start_lines(&held), ["paused by oval until 17:35 UTC: CI is draining", "start 1 at 16:04:11 on n1: no room: x"], "a drain's pause first");
+    }
+
+    #[test]
+    fn mf_ci_status_says_a_runs_cause_as_the_api_counts_it() {
+        assert_eq!(cause_said(&json!({ "cause": "infra", "kind": "never-started", "resource": "rust" })).as_deref(), Some("cause: infra (never-started, on rust)"));
+        assert_eq!(cause_said(&json!({ "cause": "superseded" })).as_deref(), Some("cause: superseded"));
+        assert_eq!(cause_said(&json!(null)), None);
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod change_requests;
 mod ci;
 mod caller;
 mod ci_line;
+mod ci_causes;
 mod ci_nodes;
 mod ci_prune;
 mod ci_publish;
