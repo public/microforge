@@ -417,7 +417,46 @@ and binds that `(iss, sub)` to the handle. Audited `person_bind`. Alex does this
 ID. Until bound, `admit = "listed"` (the default) refuses an unknown login, so no second "alex"
 appears.
 
-Rollback: the old columns stay written, so the previous build runs on a migrated mf.db.
+Rollback: the bare-name grant rows stay written (see below), so the previous build runs on a migrated mf.db.
+
+### What mf-spl.7.3 built, where it differs from the above
+
+Agreed with the coordinator during mf-spl.7.3; .2/.4 build on these.
+
+- **One typed key in the existing column**, not new `kind`/`scope`/`name` columns: a person's
+  grants are held as `person:<handle>`, an agent's under its bare name (agent names carry no
+  `:`). The primary key and every agent grant stay as they are, so the previous build still
+  reads them. `grants_typed` (one transaction with its meta key, so a restart mid-way changes
+  nothing and a second run does nothing) copies a person's bare grants to `person:<handle>`
+  and keeps the bare row, with one `grants_typed` audit line. Until a later bead drops it,
+  every write and removal of a person's grant is mirrored to the bare name (not for a name
+  that is also an agent's: that bare row is the agent's), so the previous build still runs on
+  a migrated mf.db; the new build reads people only under `person:`, and the API doesn't list
+  the mirrors. `agent:mf#name`, `for_person` and services come with .2/.7.7.
+- **The grants API** takes `person:<h>`, `agent:<name>` or a bare name. A bare name matching
+  both an active person and a token's agent is refused ("say person:X or agent:X");
+  `agent:` naming a person is refused.
+- **Tombstones by how the name was seen.** A name seen as a person (a `user`, `on_behalf_of`)
+  is reserved for both people and agents. A name seen only as an actor reserves it as a
+  person's handle but not as an agent name, since agent names (`rev-<bead>`) are reused.
+- **One ID-token actor name, one issuer** (until .2/.4 key agents by `(iss, sub)`): the first
+  issuer to name an actor keeps it, recorded in `oidc_actors(actor, issuer, first_seen)`; a
+  second issuer naming it is refused, as is an actor naming a person mf holds. The claim is made
+  only once every other check passed. The first issuer after this build is deployed wins, not
+  the one that named it before: mf kept no issuer per name until now.
+- **A fresh data root migrates silently**: `people_migrated` and `people_history_scanned` lines
+  are written only when something was made. Each repo's history (audit log, review verdicts,
+  threads) is scanned once at `mf serve` start (`people_history_scanned`), not in the mf.db
+  transaction.
+- **Forge admin**, in the migration and from a token added on the server's machine: only a
+  person with an unexpired owner token of no agent, every repo (`repos` unset), not read-only or
+  no-merge, AND a live `admin` grant on `*`.
+- **A name both a person's and an agent's** (possible before): the person is made all the same
+  (`also_agents` in `people_migrated`); the agent keeps its bare grants, and `agent:<name>`
+  names it in the API. A person that can't be made is listed in `skipped` with why.
+- A token minted over the API never makes a person: its user must already be one.
+- `mf token add --root --user` must name an active person; `--new-person` creates one.
+  `mf person list` shows people and tombstones.
 
 ## Build order and beads
 
