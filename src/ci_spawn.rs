@@ -474,11 +474,15 @@ done
 [ -n "$addr" ] || exit 97
 u=http://$addr/job/$secret
 mkdir -p "$dir"
+# Unpacked only once a fetch came whole: a payload cut short (mf's tar failing late, mf-fzj1) can
+# still be a well-formed archive missing what tar couldn't read. A stream that stalls for two
+# minutes is given up and asked again.
+got=
 for i in $(seq 60); do
-  curl -sSf --noproxy '*' -o "$dir/.payload.tar" "$u/payload" 2>/dev/null && break
+  curl -sSf --noproxy '*' --speed-limit 1 --speed-time 120 -o "$dir/.payload.tar" "$u/payload" 2>/dev/null && { got=1; break; }
   sleep 1
 done
-tar -xf "$dir/.payload.tar" -C "$dir" || { say "no payload from $u"; exit 97; }
+[ -n "$got" ] && tar -xf "$dir/.payload.tar" -C "$dir" || { say "no payload from $u"; exit 97; }
 rm -f "$dir/.payload.tar"
 # A link cut under the job is made again: a wicket update re-executes wicket, and the box's link
 # to mf doesn't survive it (2026-12-05: every job in flight then ran to its end, then couldn't
@@ -649,8 +653,8 @@ pub(crate) fn run_stopped() -> bool {
 
 /// The current job, as the feed knows it.
 struct Slot {
-    /// The job's tarball, streamed from disk: a checkout can be large, and mf's box small.
-    payload: Arc<std::path::PathBuf>,
+    /// The job's payload, streamed: a checkout can be large, and mf's box small.
+    payload: Arc<Payload>,
     log: Arc<Mutex<File>>,
     exit: Option<i32>,
     /// Whether its box has asked for its payload yet.
@@ -839,6 +843,9 @@ impl BoxRecord {
             timeout_s: self.timeout.as_secs() as i64,
             started: chrono::Utc::now().timestamp(),
             dir: self.boxdir.display().to_string(),
+            // Where box.tar was: none is written now (mf-fzj1), and an adopting mf streams `dir`. An
+            // older mf (a rollback) adopting a box that hasn't fetched finds no file: the box exits
+            // 97 (never started, an infrastructure end) and its job runs again.
             tarball: Some(self.boxdir.with_extension("tar").display().to_string()),
             result: self.result.as_ref().map(|p| p.display().to_string()),
             out: self.out.as_ref().map(|p| p.display().to_string()),
@@ -983,7 +990,7 @@ impl Feed {
         slots.lock().unwrap().insert(
             key.clone(),
             Slot {
-                payload: Arc::new(tarball.unwrap_or_default()),
+                payload: Arc::new(Payload::File(tarball.unwrap_or_default())),
                 log: Arc::new(Mutex::new(log)),
                 exit: None,
                 fetched: false,
@@ -1344,12 +1351,11 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
         }
     }
     match what.as_str() {
-        "payload" => match File::open(payload.as_path()) {
-            Ok(f) => {
-                respond_best_effort(req, crate::http::Response::from_file(f));
-            }
+        "payload" => match payload.open(&log) {
+            Ok(r) => respond_best_effort(req, r),
             Err(e) => {
-                eprintln!("mf ci: opening a box's payload {}: {e}", payload.display());
+                eprintln!("mf ci: a box's payload: {e:#}");
+                append_log_best_effort(&mut log.lock().unwrap(), format!("microforge: sending the job's payload: {e:#}\n").as_str());
                 respond_best_effort(req, not_found());
             }
         },
@@ -2049,7 +2055,6 @@ pub(crate) fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &
 struct Attempt {
     secret: String,
     log: Arc<Mutex<File>>,
-    tarball: std::path::PathBuf,
     record: Option<BoxRecord>,
 }
 
@@ -2057,14 +2062,14 @@ struct Attempt {
 /// restart adopts its box (mf-vgm: only a box a job's own thread started); `stop`: its run's stop flag.
 #[allow(clippy::too_many_arguments)]
 fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, job: Option<BoxJob>, stop: Option<Arc<std::sync::atomic::AtomicBool>>) -> Result<Attempt> {
-    // Beside the box directory, not in it, so the tarball doesn't pack itself.
-    let tarball = boxdir.with_extension("tar");
-    pack(boxdir, &tarball)?;
+    // Checked here, so a box directory tar can't read is mf's setup failing, before any box; packed
+    // only as the box fetches it (mf-fzj1).
+    pack(boxdir)?;
     let log_path = log.to_path_buf();
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(tarball.clone()), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
     let record = job.map(|job| BoxRecord {
         job,
         job_box: child.job_box,
@@ -2074,7 +2079,7 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
         result: result.map(|p| p.to_path_buf()),
         out: mf_out.map(|p| p.to_path_buf()),
     });
-    Ok(Attempt { secret, log, tarball, record })
+    Ok(Attempt { secret, log, record })
 }
 
 /// The attempt is over: its slot and payload go, and its end is said with the node it ran on.
@@ -2085,24 +2090,235 @@ fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>) -> Result<BoxEnd> 
     let (node, state, fetched) = (feed.node(&a.secret), feed.warm(&a.secret), feed.fetched(&a.secret));
     let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
     feed.slots.lock().unwrap().remove(&a.secret);
-    remove_file_best_effort(&a.tarball);
     ended.map(|ended| BoxEnd { ended, fetched, node, warm, publishing, start })
 }
 
-/// Packs a box directory as its box's payload: the checkout, the job's script and the prelude.
+/// Checks that tar can pack a box directory as its box's payload (the checkout, the job's script
+/// and the prelude), without packing it: to /dev/null, which GNU tar reads no file's bytes for.
 /// A failure here is mf's own setup, not the job's (mf-cgr: a sibling linking a fetched archive
 /// while tar read it made "file changed as we read it" fail every wicket job one night).
-fn pack(boxdir: &Path, tarball: &Path) -> Result<()> {
+fn pack(boxdir: &Path) -> Result<()> {
     // No test can make tar say "file changed as we read it" on purpose; this stands in for it.
     #[cfg(test)]
     if let Some(why) = tests::pack_refused(boxdir) {
         return Err(setup_failed(format!("packing the job: {why}")));
     }
-    let out = Command::new("tar").arg("-C").arg(boxdir).arg("-cf").arg(tarball).arg(".").output().map_err(|e| setup_failed(format!("packing the job: {e}")))?;
+    let out = tar_of(boxdir).arg("-cf").arg("/dev/null").arg(".").output().map_err(|e| setup_failed(format!("packing the job: {e}")))?;
     if !out.status.success() {
         return Err(setup_failed(format!("packing the job: {}", String::from_utf8_lossy(&out.stderr))));
     }
+    // To /dev/null GNU tar opens no file, so a file it can't read is found here instead (as on
+    // main, where packing read every byte): before any box, mf's setup failing.
+    // Never a symlink: tar packs it as a link and reads no target (a dangling one, or one to a
+    // file mf can't read, packs as it did on main).
+    let unreadable = Command::new("find").args([".", "!", "-type", "l", "!", "-readable", "-print", "-quit"]).current_dir(boxdir).output().map_err(|e| setup_failed(format!("packing the job: {e}")))?;
+    let first = String::from_utf8_lossy(&unreadable.stdout).trim().to_string();
+    if !unreadable.status.success() || !first.is_empty() {
+        let why = if first.is_empty() { String::from_utf8_lossy(&unreadable.stderr).trim().to_string() } else { format!("{first}: can't be read") };
+        return Err(setup_failed(format!("packing the job: {why}")));
+    }
     Ok(())
+}
+
+/// Where a job's box finds a fetch box's archive (its crates), in the box directory. Never read by
+/// tar: the payload sends it from its own file (`Payload::Pack`).
+pub const FETCHED: &str = ".mf-fetched.tar";
+
+/// tar, in a box directory, leaving out FETCHED.
+fn tar_of(boxdir: &Path) -> Command {
+    let mut c = Command::new("tar");
+    c.arg("-C").arg(boxdir).arg(format!("--exclude=./{FETCHED}"));
+    c
+}
+
+/// A box's payload, as the feed answers its fetch.
+#[derive(Debug)]
+pub(crate) enum Payload {
+    /// Packed as the box fetches it (mf-fzj1), nothing written to disk: FETCHED from its own file
+    /// (a link to the kept fetch, say: read by mf, never by tar, so its inode's change time moving
+    /// as other jobs link it can't fail the packing, wk-gaox4), then tar's stream of the rest.
+    /// With how many sends of it failed partway, so its log says the first and the box's last.
+    Pack(std::path::PathBuf, Arc<std::sync::atomic::AtomicUsize>),
+    /// A tarball on disk: one an older mf packed for a box this one adopted, or none.
+    File(std::path::PathBuf),
+}
+
+impl Payload {
+    /// The answer to the box's fetch. A failure partway (tar's) ends the stream short, so the box's
+    /// curl fails and asks again.
+    fn open(&self, log: &Arc<Mutex<File>>) -> Result<crate::http::Response> {
+        match self {
+            Payload::File(p) => Ok(crate::http::Response::from_file(File::open(p).with_context(|| format!("opening {}", p.display()))?)),
+            Payload::Pack(dir, failed) => Ok(crate::http::Response::new(200, vec![], Box::new(Logged { r: pack_stream(dir)?, log: log.clone(), failed: failed.clone(), said: false }), None)),
+        }
+    }
+
+    /// The payload of a box directory, packed as its box fetches it.
+    pub(crate) fn pack(dir: &Path) -> Payload {
+        Payload::Pack(dir.to_path_buf(), Default::default())
+    }
+}
+
+/// How many times BOOT asks for its payload (its `seq`): the last failed send is its last try.
+const PAYLOAD_TRIES: usize = 60;
+
+/// A payload stream whose failure partway is said in the job's log, not only to the box's curl:
+/// the first, and the one that was its box's last try (not each of the 60).
+struct Logged<R> {
+    r: R,
+    log: Arc<Mutex<File>>,
+    failed: Arc<std::sync::atomic::AtomicUsize>,
+    said: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for Logged<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let r = self.r.read(buf);
+        if let Err(e) = &r
+            && !self.said
+        {
+            self.said = true;
+            let n = self.failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let then = match n {
+                1 => Some("its box asks again".to_string()),
+                PAYLOAD_TRIES => Some(format!("the {n}th time, its box's last try: it ends unstarted (97)")),
+                _ => None,
+            };
+            if let Some(then) = then {
+                eprintln!("mf ci: a box's payload: {e}");
+                append_log_best_effort(&mut self.log.lock().unwrap(), &format!("microforge: sending the job's payload: {e}; {then}\n"));
+            }
+        }
+        r
+    }
+}
+
+/// The payload of `boxdir` as one tar stream: FETCHED first, if there is one (a ustar entry mf
+/// writes, its bytes read from the file), then GNU tar's archive of everything else, whose end
+/// ends the whole. Plain `tar -x` reads it as one archive.
+pub(crate) fn pack_stream(boxdir: &Path) -> Result<impl std::io::Read + Send + use<>> {
+    use std::io::Read;
+    let first: Box<dyn Read + Send> = match File::open(boxdir.join(FETCHED)) {
+        Ok(f) => {
+            let len = f.metadata()?.len();
+            let pad = (512 - len % 512) % 512;
+            let head = ustar_header(&format!("./{FETCHED}"), len, 0o644, f.metadata()?.modified().ok())?;
+            Box::new(std::io::Cursor::new(head).chain(Exact { r: f.take(len), left: len }).chain(std::io::repeat(0).take(pad)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Box::new(std::io::empty()),
+        Err(e) => return Err(e).with_context(|| format!("opening {}", boxdir.join(FETCHED).display())),
+    };
+    #[allow(unused_mut)]
+    let mut tar = tar_of(boxdir);
+    // (tests only) tar that writes a whole archive, then fails, as one that couldn't read a file does.
+    #[cfg(test)]
+    if tests::stream_fails_late(boxdir) {
+        tar = Command::new("sh");
+        tar.arg("-c").arg(format!("tar -C \"$0\" --exclude=./{FETCHED} -cf - .; exit 2")).arg(boxdir);
+    } else {
+        tar.arg("-cf").arg("-").arg(".");
+    }
+    #[cfg(not(test))]
+    tar.arg("-cf").arg("-").arg(".");
+    let mut child = tar.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().context("packing the job")?;
+    let out = child.stdout.take().context("tar's output")?;
+    // Its warnings are read as they come: a pipe tar filled (hundreds of them) while mf waited on
+    // its output would stall both.
+    let err = child.stderr.take().context("tar's errors")?;
+    let errors = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(err, 1 << 20), &mut s);
+        s
+    });
+    Ok(first.chain(TarOut { child, out, errors: Some(errors), done: false }))
+}
+
+/// Exactly `left` bytes, or an error: a file that shrank mid-send must not make a malformed tar.
+struct Exact<R> {
+    r: R,
+    left: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for Exact<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.r.read(buf)?;
+        if n == 0 && self.left > 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("{FETCHED} ended {} bytes short", self.left)));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+/// tar's output, then its exit: one that failed is an error, not the end of a good archive.
+struct TarOut {
+    child: std::process::Child,
+    out: std::process::ChildStdout,
+    errors: Option<std::thread::JoinHandle<String>>,
+    done: bool,
+}
+
+impl std::io::Read for TarOut {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        let n = self.out.read(buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        self.done = true;
+        let st = self.child.wait()?;
+        let err = self.errors.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        if !st.success() {
+            let first: String = err.lines().take(5).collect::<Vec<_>>().join("; ");
+            return Err(std::io::Error::other(format!("packing the job: tar {st}: {first}")));
+        }
+        Ok(0)
+    }
+}
+
+impl Drop for TarOut {
+    // A box that stops reading (its curl gave up) leaves no tar behind.
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// One regular file's ustar header (POSIX.1-1988): its size in octal, or base-256 past 8 GiB as
+/// GNU and libarchive read it.
+fn ustar_header(name: &str, size: u64, mode: u32, mtime: Option<std::time::SystemTime>) -> Result<Vec<u8>> {
+    let mut h = vec![0u8; 512];
+    if name.len() > 100 {
+        bail!("{name} is too long for a ustar name");
+    }
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    let octal = |h: &mut [u8], at: usize, width: usize, v: u64| {
+        let s = format!("{v:0w$o}", w = width - 1);
+        h[at..at + width - 1].copy_from_slice(s.as_bytes());
+    };
+    octal(&mut h, 100, 8, mode as u64);
+    octal(&mut h, 108, 8, 0);
+    octal(&mut h, 116, 8, 0);
+    if size < 8u64.pow(11) {
+        octal(&mut h, 124, 12, size);
+    } else {
+        h[124] = 0x80;
+        h[128..136].copy_from_slice(&size.to_be_bytes());
+    }
+    let t = mtime.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    octal(&mut h, 136, 12, t);
+    h[156] = b'0';
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[148..156].copy_from_slice(b"        ");
+    let sum: u64 = h.iter().map(|&b| b as u64).sum();
+    let s = format!("{sum:06o}\0 ");
+    h[148..156].copy_from_slice(s.as_bytes());
+    Ok(h)
 }
 
 /// Nodes to avoid are placement advice: if the database can't be read, log it and start with
@@ -4161,7 +4377,11 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
     let log_path = std::path::PathBuf::from(&b.log);
     let f = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|e| anyhow::anyhow!("opening {}: {e}", log_path.display()))?;
     let log = Arc::new(Mutex::new(f));
-    let payload = b.tarball.clone().map(std::path::PathBuf::from).unwrap_or_default();
+    // One an older mf packed, else the box directory, streamed (mf-fzj1).
+    let payload = match b.tarball.clone().map(std::path::PathBuf::from) {
+        Some(t) if t.is_file() => Payload::File(t),
+        _ => Payload::pack(Path::new(&b.dir)),
+    };
     let origin = if b.job_box { crate::config::Root::new(root).repo_path(&b.repo).ok() } else { None };
     // Its log may have been partly streamed before the restart: it is asked what mf has, and
     // starts from zero here so a broken stream sends the whole job log again rather than losing

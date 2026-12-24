@@ -250,7 +250,7 @@
         let log = Arc::new(Mutex::new(std::fs::File::create(dir.path().join("log")).unwrap()));
         feed.slots.lock().unwrap().insert(
             secret.clone(),
-            Slot { payload: Arc::new(dir.path().join("p")), log, exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+            Slot { payload: Arc::new(Payload::File(dir.path().join("p"))), log, exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
         );
         {
             let mut g = feed.slots.lock().unwrap();
@@ -869,7 +869,7 @@
         let fetches: Arc<OriginFetches> = Default::default();
         let logdir = tempfile::tempdir().unwrap();
         feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
-            payload: Arc::new(logdir.path().join("p.tar")),
+            payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
             fetched: true,
@@ -943,7 +943,7 @@
         let head = git(&["rev-parse", "HEAD"], &src);
         let logdir = tempfile::tempdir().unwrap();
         feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
-            payload: Arc::new(logdir.path().join("p.tar")),
+            payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
             fetched: true,
@@ -1035,7 +1035,7 @@
         }
         let logdir = tempfile::tempdir().unwrap();
         feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
-            payload: Arc::new(logdir.path().join("p.tar")),
+            payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
             fetched: false,
@@ -1135,7 +1135,7 @@
             payload: Arc::new({
                 let p = logdir.path().join("p.tar");
                 std::fs::write(&p, "payload").unwrap();
-                p
+                Payload::File(p)
             }),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
@@ -1167,7 +1167,7 @@
         let logdir = tempfile::tempdir().unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
-            payload: Arc::new(logdir.path().join("p.tar")),
+            payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
             fetched: false,
@@ -2646,12 +2646,162 @@
         PACK_FAILS.lock().unwrap().push((under.to_path_buf(), times, why.to_string()));
     }
 
+    /// Box directories whose payload stream a test makes fail late: tar writes a whole archive, then
+    /// exits 2, as one that couldn't read a file does (mf-fzj1 review).
+    static STREAM_FAILS: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn stream_fails_late(boxdir: &std::path::Path) -> bool {
+        STREAM_FAILS.lock().unwrap().iter().any(|d| boxdir.starts_with(d))
+    }
+
     /// Whether a test made this box directory's packing fail, and why (mf-cgr).
     pub(crate) fn pack_refused(boxdir: &std::path::Path) -> Option<String> {
         let mut g = PACK_FAILS.lock().unwrap();
         let i = g.iter().position(|(under, n, _)| *n > 0 && boxdir.starts_with(under))?;
         g[i].1 -= 1;
         Some(g[i].2.clone())
+    }
+
+    #[test]
+    fn a_payload_streams_the_fetched_archive_from_its_file_then_tars_the_rest_as_one_archive() {
+        // mf-fzj1: no box.tar on disk, and FETCHED never read by tar (wk-gaox4).
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("box");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("job.sh"), "echo hi\n").unwrap();
+        std::fs::write(dir.join("sub/x"), "x").unwrap();
+        std::os::unix::fs::symlink("job.sh", dir.join("link")).unwrap();
+        // Links tar packs as links, never reading a target: a dangling one, one to a file mf
+        // can't read (review 2: find's -readable follows links).
+        std::os::unix::fs::symlink("nowhere", dir.join("dangling")).unwrap();
+        std::fs::write(t.path().join("closed"), "x").unwrap();
+        std::fs::set_permissions(t.path().join("closed"), std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(t.path().join("closed"), dir.join("toclosed")).unwrap();
+        assert!(pack(&dir).is_ok(), "links pack whatever their targets");
+        let crates: Vec<u8> = (0..1_000_003u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join(FETCHED), &crates).unwrap();
+        let unpack = |dir: &Path, into: &Path| {
+            std::fs::create_dir_all(into).unwrap();
+            let mut tar = Command::new("tar").arg("-xf").arg("-").arg("-C").arg(into).stdin(std::process::Stdio::piped()).spawn().unwrap();
+            std::io::copy(&mut pack_stream(dir).unwrap(), tar.stdin.as_mut().unwrap()).unwrap();
+            drop(tar.stdin.take());
+            assert!(tar.wait().unwrap().success());
+        };
+        let got = t.path().join("got");
+        unpack(&dir, &got);
+        assert_eq!(std::fs::read(got.join(FETCHED)).unwrap(), crates, "the fetched archive, whole");
+        assert_eq!(std::fs::read_to_string(got.join("job.sh")).unwrap(), "echo hi\n");
+        assert_eq!(std::fs::read_to_string(got.join("sub/x")).unwrap(), "x");
+        assert_eq!(std::fs::read_link(got.join("link")).unwrap(), Path::new("job.sh"));
+        assert_eq!(std::fs::read_link(got.join("dangling")).unwrap(), Path::new("nowhere"));
+        assert_eq!(std::fs::read_link(got.join("toclosed")).unwrap(), t.path().join("closed"));
+        // Once in the payload: mf's entry, and tar leaves it out of its own.
+        let packed = t.path().join("packed.tar");
+        std::io::copy(&mut pack_stream(&dir).unwrap(), &mut File::create(&packed).unwrap()).unwrap();
+        let listed = Command::new("tar").arg("-tf").arg(&packed).output().unwrap();
+        assert!(listed.status.success());
+        assert_eq!(String::from_utf8_lossy(&listed.stdout).lines().filter(|l| l.trim_start_matches("./") == FETCHED).count(), 1, "{}", String::from_utf8_lossy(&listed.stdout));
+        assert!(!dir.with_extension("tar").exists(), "nothing written beside the box directory");
+        // No fetched archive: tar's alone.
+        std::fs::remove_file(dir.join(FETCHED)).unwrap();
+        let got2 = t.path().join("got2");
+        unpack(&dir, &got2);
+        assert!(got2.join("job.sh").is_file() && !got2.join(FETCHED).exists());
+        // tar failing is an error, not a short archive that looks whole.
+        let mut s = pack_stream(&t.path().join("gone")).unwrap();
+        assert!(std::io::copy(&mut s, &mut std::io::sink()).is_err());
+        // The header: GNU tar reads its sizes, octal and past 8 GiB.
+        let h = ustar_header("./a", 8u64.pow(11) + 5, 0o644, None).unwrap();
+        assert_eq!((h[124], u64::from_be_bytes(h[128..136].try_into().unwrap())), (0x80, 8u64.pow(11) + 5));
+        let sum: u64 = h.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { b' ' as u64 } else { b as u64 }).sum();
+        assert_eq!(std::str::from_utf8(&h[148..154]).unwrap(), format!("{sum:06o}"));
+        assert!(ustar_header(&"n".repeat(101), 1, 0o644, None).is_err());
+    }
+
+    /// The bootstrap's payload fetch alone (from making the directory to unpacking), two tries.
+    fn boot_fetch(u: &str, dir: &Path) -> (i32, String) {
+        let a = BOOT.find("mkdir -p \"$dir\"").unwrap();
+        let b = BOOT.find("rm -f \"$dir/.payload.tar\"").unwrap();
+        assert!(BOOT[a..b].contains(&format!("seq {PAYLOAD_TRIES}")), "PAYLOAD_TRIES is BOOT's");
+        let fetch = BOOT[a..b].replace("seq 60", "seq 2");
+        assert_ne!(fetch, BOOT[a..b], "the tries are what this takes down");
+        let script = format!("say() {{ echo \"mf-ci: $*\" >&2; }}\nu=$1 dir=$2\n{fetch}");
+        let out = Command::new("bash").arg("-c").arg(script).arg("boot").arg(u).arg(dir).output().unwrap();
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).to_string())
+    }
+
+    #[test]
+    fn a_payload_whose_tar_fails_late_is_never_unpacked_and_its_box_exits_97() {
+        // mf-fzj1 review: tar that can't read a file still writes a whole archive, then fails; the
+        // stream ends short (curl 18), and the bootstrap mustn't unpack what curl left behind.
+        let t = tempfile::tempdir().unwrap();
+        let feed = Feed::start(0).unwrap();
+        let slot = |dir: &Path, log: &Path| Slot {
+            payload: Arc::new(Payload::pack(dir)),
+            log: Arc::new(Mutex::new(File::create(log).unwrap())),
+            exit: None,
+            fetched: false,
+            result: None,
+            out: None,
+            node: None,
+            received: Default::default(),
+            stop: None,
+            git: None,
+            origin_fetches: Default::default(),
+            warm: Default::default(),
+        };
+        let make = |name: &str| {
+            let d = t.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("run.sh"), "echo hi\n").unwrap();
+            d
+        };
+        // A real one: a file mf's tar can't read (mode 000; not as root, which reads anything).
+        let real = make("real");
+        std::fs::write(real.join("secret"), "x").unwrap();
+        std::fs::set_permissions(real.join("secret"), std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        let unreadable = File::open(real.join("secret")).is_err();
+        // One made so: the whole archive, then exit 2.
+        let late = make("late");
+        STREAM_FAILS.lock().unwrap().push(late.clone());
+        let ok_dir = make("fine");
+        for (name, dir) in [("real", &real), ("late", &late), ("fine", &ok_dir)] {
+            if name == "real" && !unreadable {
+                continue;
+            }
+            feed.slots.lock().unwrap().insert(format!("s-{name}"), slot(dir, &t.path().join(format!("{name}.log"))));
+            let into = t.path().join(format!("{name}-box"));
+            let (code, said) = boot_fetch(&format!("http://127.0.0.1:{}/job/s-{name}", feed.port), &into);
+            if name == "fine" {
+                assert_eq!(code, 0, "{said}");
+                assert!(into.join("run.sh").is_file());
+                continue;
+            }
+            assert_eq!(code, 97, "{name}: {said}");
+            assert!(said.contains("no payload from"), "{name}: {said}");
+            assert!(!into.join("run.sh").exists(), "{name}: nothing unpacked from a payload cut short");
+            let log = std::fs::read_to_string(t.path().join(format!("{name}.log"))).unwrap();
+            assert!(log.contains("microforge: sending the job's payload: packing the job: tar"), "{name}: the job's log says why: {log}");
+            assert_eq!(log.matches("sending the job's payload").count(), 1, "{name}: the first of its two failed sends only: {log}");
+        }
+        // The box's last try is said too: two more sends, the 59th and the 60th.
+        let late_slot = feed.slots.lock().unwrap().get("s-late").map(|s| s.payload.clone()).unwrap();
+        let Payload::Pack(_, failed) = late_slot.as_ref() else { panic!("a packed payload") };
+        failed.store(PAYLOAD_TRIES - 2, std::sync::atomic::Ordering::SeqCst);
+        let (code, _) = boot_fetch(&format!("http://127.0.0.1:{}/job/s-late", feed.port), &t.path().join("late-box-2"));
+        assert_eq!(code, 97);
+        let log = std::fs::read_to_string(t.path().join("late.log")).unwrap();
+        assert_eq!(log.matches("sending the job's payload").count(), 2, "{log}");
+        assert!(log.contains("its box's last try"), "{log}");
+        // And pack(), before any box, refuses the unreadable file as mf's setup failing.
+        if unreadable {
+            let e = pack(&real).err().unwrap();
+            assert!(format!("{e:#}").contains("secret: can't be read"), "{e:#}");
+            std::fs::set_permissions(real.join("secret"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            assert!(pack(&real).is_ok());
+        }
+        STREAM_FAILS.lock().unwrap().retain(|d| d != &late);
+        feed.slots.lock().unwrap().clear();
     }
 
     #[test]

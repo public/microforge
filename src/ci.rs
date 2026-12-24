@@ -1912,7 +1912,7 @@ fi
 }
 
 /// The file a fetch box's crates come back in, in the job's box directory (and so its payload).
-pub const FETCHED: &str = ".mf-fetched.tar";
+pub use crate::ci_spawn::FETCHED;
 
 /// How many passed fetches' archives the data root keeps (mf-3i7): later runs' jobs use them
 /// instead of fetching again. The oldest goes when a new one is kept.
@@ -2164,28 +2164,51 @@ fn kept_fetch(root: &Path, key: &str) -> Option<(PathBuf, u64)> {
     tar.is_file().then_some((tar, run))
 }
 
-/// Puts a kept archive where a job box's prelude looks for a fetch box's upload: a copy of its own
-/// in the box directory, never a hard link. A link shares the cache's inode, whose change time
-/// moves whenever another job links or unlinks it (or the cache drops it), and the job's packing
-/// (`tar -c` of the box directory) then fails with "file changed as we read it" though no byte did:
-/// that dropped every wicket candidate taking crates from one shared fetch (wk-gaox4).
+/// Puts a kept archive where a job box's prelude looks for a fetch box's upload: a hard link in
+/// the box directory (mf-fzj1: a copy wrote the archive, ~1 GB, once more per job on home1).
+///
+/// - Packing never reads it with tar: the payload sends FETCHED from its own file
+///   (ci_spawn::Payload::Pack). So its inode's change time moving as other jobs link it, or the
+///   cache drops it, can't fail a pack with "file changed as we read it" (wk-gaox4, which a link
+///   made before the payload was streamed).
+/// - Pruning the kept archive drops the cache's name, not the job's: the job's link keeps it.
+/// - Nothing writes into it: the payload only reads it, and a fetch box's upload to FETCHED goes
+///   to a `.part` file renamed over it (ci_spawn's `result`), a new inode.
+///
+/// Another filesystem (EXDEV), or any link refused: a copy, as before.
 fn take_fetch(tar: &Path, dest: &Path) -> Result<()> {
-    remove_file_best_effort(dest);
-    std::fs::copy(tar, dest).with_context(|| format!("copying {} to {}", tar.display(), dest.display()))?;
-    Ok(())
+    link_or_copy(tar, dest)
+}
+
+/// A hard link of `from` at `to` (replacing it), or a copy where there can't be one.
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    remove_file_best_effort(to);
+    match std::fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if e.raw_os_error() != Some(18) {
+                // EXDEV is expected where the cache is on another disk; anything else is worth a line.
+                eprintln!("mf ci: linking {} to {}: {e}; copying it", from.display(), to.display());
+            }
+            std::fs::copy(from, to).with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+            Ok(())
+        }
+    }
 }
 
 /// Keeps a passed fetch's archive for later runs and jobs (mf-3i7), then drops the oldest past
-/// FETCH_KEEP. A copy, not a link: the box directory that made it keeps its own file, which the
-/// cache's links and prunes never touch (see take_fetch).
+/// FETCH_KEEP. A link to the job's file where it can be (see take_fetch: tar never reads it, and
+/// nothing writes into it), else a copy.
 fn keep_fetch(root: &Path, key: &str, run: u64, from: &Path) -> Result<PathBuf> {
     let dir = fetch_dir(root);
     std::fs::create_dir_all(&dir)?;
     let tar = dir.join(format!("{key}.tar"));
     let tmp = dir.join(format!(".{key}.tar.{}", std::process::id()));
     remove_file_best_effort(&tmp);
-    std::fs::copy(from, &tmp).with_context(|| format!("copying {} into {}", from.display(), dir.display()))?;
+    link_or_copy(from, &tmp).with_context(|| format!("keeping {} in {}", from.display(), dir.display()))?;
     std::fs::rename(&tmp, &tar)?;
+    // A rename between two links of one file does nothing (POSIX): the kept one is already it.
+    remove_file_best_effort(&tmp);
     std::fs::write(dir.join(format!("{key}.run")), format!("{run}\n"))?;
     // The prune takes the fetch lock, as a job taking a kept archive does: what a job has just
     // linked into its own box directory is its own, but the lookup and the link are one step.
@@ -6169,10 +6192,9 @@ test -z "$(git ls-remote origin)"
     }
 
     #[test]
-    fn a_job_gets_a_fetched_archive_of_its_own_never_a_link_to_the_caches() {
-        // wk-gaox4: a hard link shares the cache's inode; another job linking or unlinking it moved
-        // its change time while this job's packing read it, and tar failed ("file changed as we
-        // read it"). Each job's and the cache's archive are separate files, each its only link.
+    fn a_job_links_the_kept_fetch_and_its_prune_leaves_the_jobs_link() {
+        // mf-fzj1: a job's archive is a hard link to the kept one, not a copy (~1 GB written per
+        // job on home1). The kept fetch is a link to the job's upload, too.
         use std::os::unix::fs::MetadataExt;
         let root = tempfile::tempdir().unwrap();
         let src = root.path().join("fetched.tar");
@@ -6181,19 +6203,92 @@ test -z "$(git ls-remote origin)"
         let (a, b) = (root.path().join("a.tar"), root.path().join("b.tar"));
         take_fetch(&kept, &a).unwrap();
         take_fetch(&kept, &b).unwrap();
-        for p in [&src, &kept, &a, &b] {
-            assert_eq!(std::fs::metadata(p).unwrap().nlink(), 1, "{} is its only link", p.display());
-        }
         let inode = |p: &Path| std::fs::metadata(p).unwrap().ino();
-        assert!(inode(&kept) != inode(&src) && inode(&a) != inode(&kept) && inode(&b) != inode(&a));
+        for p in [&src, &a, &b] {
+            assert_eq!(inode(p), inode(&kept), "{} shares the kept archive's inode", p.display());
+        }
+        assert_eq!(std::fs::metadata(&kept).unwrap().nlink(), 4);
+        assert!(!std::fs::read_dir(fetch_dir(root.path())).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with('.')), "no temporary left");
+        // Taken again (a retried job): still the one link, replaced.
+        take_fetch(&kept, &a).unwrap();
+        assert_eq!(inode(&a), inode(&kept));
+        // The cache dropping it (a prune) leaves the job's file whole.
+        std::fs::remove_file(&kept).unwrap();
         assert_eq!(std::fs::read(&a).unwrap(), b"the crates");
+        // Where there can't be a link, a copy.
+        let to = root.path().join("no-such-dir-yet");
+        assert!(link_or_copy(&root.path().join("missing"), &to).is_err(), "nothing to link or copy is an error");
+    }
+
+    /// mf-fzj1's evidence: what one job writes to disk to get a kept fetch into its payload, as main
+    /// did it (a copy into the box directory, then `tar -cf box.tar`) and as it is now (a link, then
+    /// the payload streamed). `MF_FZJ1_MIB` sets the archive's size (default 1024). Run with
+    /// `taskset -c 0-1 cargo test --bin mf -- --ignored --nocapture payload_bytes_written`.
+    #[test]
+    #[ignore]
+    fn payload_bytes_written_per_job_before_and_after() {
+        use std::os::unix::fs::MetadataExt;
+        let mib: u64 = std::env::var("MF_FZJ1_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        let root = tempfile::tempdir_in(std::env::var("MF_FZJ1_DIR").unwrap_or_else(|_| "/volumes/target".into())).unwrap();
+        let src = root.path().join("fetched.tar");
+        {
+            let mut f = std::fs::File::create(&src).unwrap();
+            let chunk: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 253) as u8).collect();
+            for _ in 0..mib {
+                std::io::Write::write_all(&mut f, &chunk).unwrap();
+            }
+        }
+        let kept = keep_fetch(root.path(), "k", 1, &src).unwrap();
+        let kept_ino = std::fs::metadata(&kept).unwrap().ino();
+        let wchar = || std::fs::read_to_string("/proc/self/io").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("wchar: ").and_then(|v| v.trim().parse::<u64>().ok()))).unwrap_or(0);
+        // Bytes on disk the job made: every file in its paths that isn't the kept archive's inode.
+        let made = |paths: &[&Path]| -> u64 {
+            let mut n = 0;
+            let mut walk = vec![];
+            walk.extend(paths.iter().map(|p| p.to_path_buf()));
+            while let Some(p) = walk.pop() {
+                let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+                if m.is_dir() {
+                    walk.extend(std::fs::read_dir(&p).unwrap().flatten().map(|e| e.path()));
+                } else if m.ino() != kept_ino {
+                    n += m.blocks() * 512;
+                }
+            }
+            n
+        };
+        let job = |name: &str| {
+            let d = root.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("job.sh"), "cargo test\n").unwrap();
+            d
+        };
+        // Before (main at 75fb023): take_fetch copied, pack wrote box.tar, the feed served it.
+        let d = job("before");
+        let (w0, t0) = (wchar(), std::time::Instant::now());
+        std::fs::copy(&kept, d.join(FETCHED)).unwrap();
+        let tarball = d.with_extension("tar");
+        assert!(Command::new("tar").arg("-C").arg(&d).arg("-cf").arg(&tarball).arg(".").status().unwrap().success());
+        std::io::copy(&mut std::fs::File::open(&tarball).unwrap(), &mut std::io::sink()).unwrap();
+        let before = (made(&[&d, &tarball]), wchar() - w0, t0.elapsed());
+        // After: a link, then the payload as the feed streams it.
+        let d = job("after");
+        let (w0, t0) = (wchar(), std::time::Instant::now());
+        take_fetch(&kept, &d.join(FETCHED)).unwrap();
+        let sent = std::io::copy(&mut ci_spawn::pack_stream(&d).unwrap(), &mut std::io::sink()).unwrap();
+        let after = (made(&[&d, &d.with_extension("tar")]), wchar() - w0, t0.elapsed());
+        println!("mf-fzj1, a {mib} MiB kept fetch, one job:");
+        println!("  before: {:>12} bytes on disk made, {:>12} bytes written by mf itself, {:.2?}", before.0, before.1, before.2);
+        println!("  after:  {:>12} bytes on disk made, {:>12} bytes written by mf itself, {:.2?}; payload {sent} bytes streamed", after.0, after.1, after.2);
+        assert!(after.0 < (1 << 20), "after: the job writes no copy of the archive");
+        assert!(before.0 >= 2 * mib * (1 << 20), "before: two copies");
     }
 
     #[test]
     fn several_jobs_take_one_kept_fetch_at_once_and_pack() {
         // mf-1gy: mf-3i7's tests ran jobs one at a time. Several jobs of one run taking a kept
         // archive at once while each packs its box is what made wk-gaox4's hard link fail: tar
-        // saw the shared inode's change time move and said "file changed as we read it".
+        // saw the shared inode's change time move and said "file changed as we read it". Linked
+        // again (mf-fzj1), and packed as the payload streams it: tar never reads the link.
         use std::os::unix::fs::MetadataExt;
         const JOBS: usize = 8;
         let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -6233,9 +6328,10 @@ test -z "$(git ls-remote origin)"
                         barrier.wait();
                         let out = a_fetch(gw, feed, f, work, &boxdir, &log, rootp, 8).unwrap();
                         assert!(out.is_none(), "job {i} did not use the kept fetch");
+                        // Packed as its box would fetch it, while its siblings link the same inode.
                         let tarball = boxdir.with_extension("tar");
-                        let packed = Command::new("tar").arg("-C").arg(&boxdir).arg("-cf").arg(&tarball).arg(".").output().unwrap();
-                        assert!(packed.status.success(), "job {i} packing failed: {}", String::from_utf8_lossy(&packed.stderr));
+                        let mut stream = ci_spawn::pack_stream(&boxdir).unwrap();
+                        std::io::copy(&mut stream, &mut std::fs::File::create(&tarball).unwrap()).unwrap_or_else(|e| panic!("job {i} packing failed: {e}"));
                         let listed = Command::new("tar").arg("-tf").arg(&tarball).output().unwrap();
                         assert!(listed.status.success());
                         assert!(String::from_utf8_lossy(&listed.stdout).lines().any(|l| l.trim_start_matches("./") == FETCHED), "job {i}'s tar has the crates");
@@ -6248,11 +6344,9 @@ test -z "$(git ls-remote origin)"
         });
         assert_eq!(spawns.lock().unwrap().len(), 1, "the kept fetch serves all jobs: no new fetch box");
         let kept_ino = std::fs::metadata(keptp).unwrap().ino();
-        let mut inodes = std::collections::HashSet::new();
         for (i, (ino, nlink)) in results.into_iter().enumerate() {
-            assert_eq!(nlink, 1, "job {i}'s archive is its own file, not a link to the cache's");
-            assert_ne!(ino, kept_ino, "job {i}'s archive is not the kept file");
-            assert!(inodes.insert(ino), "job {i}'s archive has an inode of its own");
+            assert_eq!(ino, kept_ino, "job {i}'s archive is a link to the kept one (mf-fzj1), not a copy");
+            assert!(nlink >= 2, "job {i}: {nlink} links");
         }
         for i in 0..JOBS {
             let log = std::fs::read_to_string(tdir.join(format!("job{i}.log"))).unwrap();
