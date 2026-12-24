@@ -4,6 +4,9 @@
 and was live at 19:09; the first backup since Dec 5 (221 MB) was uploaded at 19:15, its scratch
 copy cleaned up, and mf serve has not crashed since.
 
+> **See also:** [2026-12-23](2026-12-23-host-reader-sigbus.md), the same SIGBUS from another
+> cause: a host process opened mf.db while mf ran. Nothing on the host may open mf.db while mf runs.
+
 ## What happened
 
 mf serve's box (wicket zone `mf`) has 2 GB of memory, and its `/tmp` is a tmpfs inside that

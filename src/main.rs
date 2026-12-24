@@ -1184,6 +1184,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Db { cmd: DbCmd::Snapshot { out, root } } => {
             let root = default_root(root.clone())?;
+            serve_lock::refuse_outside_reader(&root.dir, serve_lock::timing())?;
             store::snapshot(&root.dir, out)?;
         }
         Cmd::Backup { cmd: BackupCmd::Now { root, config } } => {

@@ -907,7 +907,8 @@ To run mf as a wicket program instead (a box, its data on a kept volume), see
 (newest 14 kept): a git bundle per repo with every ref (branches, CI and
 review notes, Beads' `refs/dolt`) and `repos/<repo>.refs` listing every ref exactly, plus a
 consistent copy of `mf.db` (tokens; `mf db snapshot`, so `MF` must name the mf binary, which mf
-serve sets for its own backups), `mf.toml` and the CI logs. With `MF_BACKUP_DEST=user@host:dir`
+serve sets for its own backups; it refuses to run outside a live mf serve's box, since nothing on
+the host may open mf.db while mf runs: docs/incidents/2026-12-23-host-reader-sigbus.md, mf-axpi), `mf.toml` and the CI logs. With `MF_BACKUP_DEST=user@host:dir`
 it also rsyncs each one off the
 box, and packages (whose files never change) to `MF_BACKUP_DEST/packages/`
 incrementally rather than in every tarball. LFS objects are not in a tarball either: the LFS

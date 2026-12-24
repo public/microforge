@@ -108,6 +108,15 @@ install -m 755 deploy/wicket/deploy.sh ~/.local/share/microforge/wicket/
 
 A restart no longer stops a CI job's box: a job's box survives mf's run (wicket `survive_parent`), mf records it in `mf.db`, and the restarted mf adopts the boxes wicket still runs (mf-vgm; runner jobs keep their own takeover, mf-7b2.27). A box that ended while mf was down, without posting a status, leaves its run queued again as before (`mf ci run` reruns it).
 
+## Never open mf.db from the host while mf runs
+
+mf serve runs under gVisor, whose file locks the host can't see: a host process that opens
+`mf.db` (even `sqlite3 -readonly`) finds it unlocked, resets `mf.db-shm` under the running mf, and
+mf dies with SIGBUS (twice on 23 Dec, from a host poll:
+[the incident](../../docs/incidents/2026-12-23-host-reader-sigbus.md), mf-axpi). Ask mf instead
+(its commands and API), or open a copy made inside its box (`mf db snapshot OUT`, or a backup's).
+`mf db snapshot` refuses to run outside mf's box while mf is live.
+
 ## Who hears of mf's own trouble
 
 `program/mf.toml`'s `[wake] owners = ["alex"]` (mf-qiix; Alex alone) names who mf tells of a failed

@@ -127,6 +127,42 @@ pub fn acquire(root: &Path, t: Timing) -> Result<Lock> {
     }
 }
 
+/// Refuse to open the root's mf.db from outside the box of the mf serve that holds it live
+/// (mf-axpi). mf serve runs under gVisor, whose file locks the host never sees: a host process
+/// opening mf.db (even read-only) finds it unlocked, resets mf.db-shm under the running server,
+/// and mf dies with SIGBUS (twice on 23 Dec). Reads only serve.lock, never mf.db. A live holder
+/// (its stamp fresher than `t.stale`) is no danger when it names this machine's hostname and either
+/// a process here running `mf serve` (inside mf's box, as its backups are: mf serve itself) or no
+/// process at all (a server here that has just stopped, its stamp not yet aged). On the host, or
+/// in another box, the hostname differs (a gVisor box has its own); a live pid here that isn't
+/// `mf serve` is refused too.
+pub fn refuse_outside_reader(root: &Path, t: Timing) -> Result<()> {
+    let Some((who, at)) = read(&root.join(FILE)) else { return Ok(()) };
+    let age = now().saturating_sub(at);
+    if age >= t.stale.as_millis() as u64 || holder_is_here(&who) {
+        return Ok(());
+    }
+    bail!(
+        "mf serve ({who}, its heartbeat {age} ms old) is running on {} from another box or machine: opening its mf.db from here would reset mf.db-shm under it (gVisor's file locks aren't seen outside its box) and crash it with SIGBUS. Run this inside mf's box, or stop mf first (docs/incidents/2026-12-23-host-reader-sigbus.md)",
+        root.display()
+    )
+}
+
+/// Whether serve.lock's holder (`host:pid:nonce`) is of this machine (or box), and is mf serve
+/// running here or no process any more.
+fn holder_is_here(who: &str) -> bool {
+    let mut parts = who.split(':');
+    let (Some(host), Some(pid)) = (parts.next(), parts.next()) else { return false };
+    let here = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    if host != here.trim() || pid.parse::<u32>().is_err() {
+        return false;
+    }
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(c) => c.split(|b| *b == 0).any(|a| a == b"serve"),
+        Err(_) => !Path::new(&format!("/proc/{pid}")).exists(),
+    }
+}
+
 impl Lock {
     /// One heartbeat: Err when the file no longer names this server.
     pub fn beat(&self) -> Result<()> {
@@ -222,6 +258,36 @@ mod tests {
             .map(|(f, n)| format!("{f} {n}"))
             .collect();
         assert!(unlisted.is_empty(), "process-wide state DESIGN.md's one-process table doesn't name: {unlisted:?}");
+    }
+
+    #[test]
+    fn a_snapshot_is_refused_from_outside_a_live_mf_serves_box() {
+        // mf-axpi: a host `sqlite3 -readonly mf.db` reset mf.db-shm under mf in its gVisor box, and
+        // mf died with SIGBUS. `mf db snapshot` reads serve.lock first and refuses then.
+        let d = tempfile::tempdir().unwrap();
+        let lock = d.path().join(FILE);
+        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+        let host = host.trim();
+        assert!(refuse_outside_reader(d.path(), FAST).is_ok(), "no serve.lock: no mf serve");
+        // Another machine's (or box's) live mf serve.
+        std::fs::write(&lock, format!("{host}-elsewhere:1:ab\n{}\n", now())).unwrap();
+        let e = refuse_outside_reader(d.path(), FAST).unwrap_err().to_string();
+        assert!(e.contains("SIGBUS") && e.contains("another box"), "{e}");
+        // This hostname, but the pid isn't mf serve here (the host's pid 1, say): refused too.
+        std::fs::write(&lock, format!("{host}:{}:ab\n{}\n", std::process::id(), now())).unwrap();
+        assert!(refuse_outside_reader(d.path(), FAST).is_err(), "a pid here that isn't mf serve");
+        // A process here running `mf serve`: inside mf's own box, as its backups are.
+        let mut serve = std::process::Command::new("sh").args(["-c", "sleep 30", "mf", "serve"]).spawn().unwrap();
+        std::fs::write(&lock, format!("{host}:{}:ab\n{}\n", serve.id(), now())).unwrap();
+        let here = refuse_outside_reader(d.path(), FAST);
+        serve.kill().ok();
+        serve.wait().ok();
+        assert!(here.is_ok(), "mf serve's own box: {here:?}");
+        // That server has stopped, its stamp still fresh: no process here to crash.
+        assert!(refuse_outside_reader(d.path(), FAST).is_ok(), "a server here that has stopped");
+        // A stale stamp is an mf serve that has gone: nothing to crash.
+        std::fs::write(&lock, format!("{host}-elsewhere:1:ab\n{}\n", now() - 2 * FAST.stale.as_millis() as u64)).unwrap();
+        assert!(refuse_outside_reader(d.path(), FAST).is_ok(), "a stale holder");
     }
 
     #[test]
