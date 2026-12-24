@@ -11,13 +11,12 @@ set -eu
 export DOLT_DISABLE_VERSION_CHECKS=1 DOLT_DISABLE_EVENT_FLUSH=1
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
-# dolt: DOLT, else the one on PATH (the CI image carries 2.7.7, mf-bl5f), else the copy the repo
-# still holds until the CI image with dolt is pinned (mf-bl5f's second step removes it).
+# dolt: DOLT, else the one on PATH. The repo holds no dolt (mf-j9wr): fetch-dolt.sh gets the one
+# dolt.lock pins (from mf, GitHub or a file, sha256 checked).
 dolt=${DOLT:-$(command -v dolt 2>/dev/null || true)}
-if [ -z "$dolt" ] && [ -x "$repo/deploy/wicket/beads/program/dolt" ]; then dolt=$repo/deploy/wicket/beads/program/dolt; fi
 bd=${BD:-}
 if [ -z "$bd" ]; then bd=$(command -v bd 2>/dev/null || true); fi
-[ -n "$dolt" ] && [ -x "$dolt" ] || { echo "test-restore: no dolt: ${DOLT:+DOLT=$DOLT is not executable, and }none on PATH; set DOLT=<path> or put dolt 2.7.7 on PATH" >&2; exit 1; }
+[ -n "$dolt" ] && [ -x "$dolt" ] || { echo "test-restore: no dolt: ${DOLT:+DOLT=$DOLT is not executable, and }none on PATH; set DOLT=<path> or put dolt $(awk '$1 == "version" { print $2 }' "$here/dolt.lock") on PATH (deploy/wicket/beads/fetch-dolt.sh -o <path> fetches it)" >&2; exit 1; }
 command -v gzip >/dev/null 2>&1 || { echo "test-restore: no gzip" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "test-restore: no curl" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "test-restore: no python3 to pick free ports" >&2; exit 1; }

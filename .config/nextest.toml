@@ -15,3 +15,10 @@ slow-timeout = { period = "180s", terminate-after = 4 }
 [profile.ci.junit]
 path = "junit.xml"
 store-failure-output = true
+
+# The Beads round trip skips where no dolt is installed (mf-j9wr: the repo carries none, and our CI
+# image has none yet); its SKIP line is shown, and kept in the report, when it passes too.
+[[profile.ci.overrides]]
+filter = "binary(deploy_scripts) & test(=the_beads_dump_and_restore_round_trip_works)"
+success-output = "immediate"
+junit.store-success-output = true

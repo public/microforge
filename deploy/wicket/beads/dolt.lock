@@ -1,0 +1,9 @@
+# The Beads server's dolt (mf-j9wr): the version, and the sha256 of the `bin/dolt` binary each
+# architecture's release tarball holds (dolthub/dolt's dolt-linux-<arch>.tar.gz). fetch-dolt.sh
+# fetches it (mf package `dolt` <version> in repo microforge, file dolt-linux-<arch>; or the
+# GitHub release; or a file you have, such as a backup's packages/microforge/dolt/<version>/)
+# and refuses anything whose sha256 isn't the one here. The amd64 sha256 is the binary the repo
+# carried as deploy/wicket/beads/program/dolt until mf-j9wr, and ci-image/Dockerfile's.
+version 2.7.7
+sha256 amd64 1a2860c712b6f82ec631a3fa3a6d4f50d630e99ee4399b5862d8ba466acb2a36
+sha256 arm64 ababc540b61715426e18cc0a2e496cca6ed62d08e8689a0a5bb6a2e46f2855d7

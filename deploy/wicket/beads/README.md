@@ -6,8 +6,9 @@ could, between a pull and a push). It runs as a wicket program on home1, its dat
 
 Once:
 
-1. `deploy/wicket/beads/build.sh` (puts dolt, from ~/.local/bin, in program/; pin the digest it
-   prints in beads.yaml).
+1. `deploy/wicket/beads/build.sh` (puts dolt in program/: the version and sha256 `dolt.lock`
+   pins, from mf's package `dolt` through `fetch-dolt.sh`, or `build.sh <dolt>` for a file you
+   have, checked the same; pin the digest it prints in beads.yaml). See "dolt" below.
 2. As root: the clients' password and the dump-upload token (both made by the agent user, 0600):
 
        sudo sh -c 'wicket secret set --hosts home1.local beads-dolt-password < ~agent/.config/beads/password'
@@ -75,6 +76,43 @@ recovery note naming its old holder; a session that's alive keeps its claims. bu
 
 The dump-upload token (`mf-beads-sync`) expires: renew it before then (`mf token add --agent
 beads-sync --repos microforge --expires <...>` and the second command of step 2).
+
+## dolt (mf-j9wr)
+
+dolt is not in the repository (GitHub refuses files over 100 MB; it was 126 MB). `dolt.lock`
+names its version and the sha256 of the `bin/dolt` binary of each architecture's release tarball
+(amd64 and arm64). `fetch-dolt.sh` gets it from mf's package `dolt` (repo microforge, version as
+pinned, files `dolt-linux-amd64` and `dolt-linux-arm64`; the default), from GitHub's release
+(`--github`, for a machine without mf such as a GitHub-hosted runner), or from a file
+(`--from`, e.g. a backup's `packages/microforge/dolt/<version>/`), and refuses one whose sha256
+isn't pinned, writing nothing. `--check <file>` checks one already there.
+
+The dump/restore round trip (`tests/deploy_scripts.rs`, `test-restore.sh`) runs the dolt in `DOLT`
+or on PATH and refuses one that isn't pinned. Where there is none it skips, with a `SKIP:` line
+naming the test (shown even when it passes), and `MF_REQUIRE_DOLT=1` makes that a failure. Our CI
+image as pinned has no dolt (ci-image/Dockerfile installs the same release at the same sha256, from
+the next image build), so on our nodes it skips until then; run it yourself with
+`DOLT=<the package's file> MF_REQUIRE_DOLT=1`. A GitHub-hosted job fetches dolt first:
+
+    sh deploy/wicket/beads/fetch-dolt.sh --github -o "$RUNNER_TEMP/dolt/dolt"
+    echo "DOLT=$RUNNER_TEMP/dolt/dolt" >> "$GITHUB_ENV"
+    echo "MF_REQUIRE_DOLT=1" >> "$GITHUB_ENV"
+
+The operator publishes a new version (on home1, with the owner's mf token; then pins the
+sha256s in `dolt.lock`, the amd64 one also in `ci-image/Dockerfile`, and rebuilds the CI image):
+
+    v=2.7.7; d=$(mktemp -d) && cd "$d" && mkdir out
+    for a in amd64 arm64; do
+      curl -fsSLO https://github.com/dolthub/dolt/releases/download/v$v/dolt-linux-$a.tar.gz
+      tar -xzf dolt-linux-$a.tar.gz && install -m 0755 dolt-linux-$a/bin/dolt out/dolt-linux-$a
+    done
+    (cd out && sha256sum dolt-linux-amd64 dolt-linux-arm64 | tee SHA256SUMS)
+    mf package upload -R microforge dolt $v out/dolt-linux-amd64 out/dolt-linux-arm64 out/SHA256SUMS
+    mf package pin -R microforge dolt $v
+
+Check each tarball against the digest GitHub lists for the release asset first. Pinned, the
+version is kept from `[retention]`, and every backup carries it (`packages/microforge/dolt/...`),
+so restoring Beads never needs a running mf.
 
 ## Nightly database dumps (mf-8i1.1)
 

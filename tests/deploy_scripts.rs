@@ -127,12 +127,30 @@ fn the_beads_dump_and_restore_round_trip_works() {
     // restore-beads.sh's) with both set and metrics.disabled true in its global config: each run
     // goes through a wrapper that records what it saw (its config runs, which set it, aside).
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // mf-j9wr: dolt is DOLT, else the one on PATH, and it must be the binary dolt.lock pins (a
+    // wrong one fails, always). The repo carries none, and our CI image has none yet: with no dolt
+    // at all the round trip did not run, and says so in a SKIP line (shown on success too:
+    // .config/nextest.toml). MF_REQUIRE_DOLT=1 (the GitHub job's, which fetches dolt with
+    // fetch-dolt.sh --github) makes that a failure.
     let which = Command::new("sh").args(["-c", "command -v dolt"]).output().unwrap();
     let real = match std::env::var("DOLT") {
         Ok(d) if !d.is_empty() => d,
         _ if which.status.success() => String::from_utf8_lossy(&which.stdout).trim().to_string(),
-        _ => root.join("deploy/wicket/beads/program/dolt").display().to_string(),
+        _ => {
+            let why = "no dolt (DOLT unset, none on PATH): the Beads dump/restore round trip did NOT run; deploy/wicket/beads/fetch-dolt.sh -o <path> fetches the dolt dolt.lock pins (from mf, or --github), then set DOLT=<path>";
+            if std::env::var("MF_REQUIRE_DOLT").is_ok_and(|v| !v.is_empty() && v != "0") {
+                panic!("MF_REQUIRE_DOLT is set and {why}");
+            }
+            eprintln!("SKIP: the_beads_dump_and_restore_round_trip_works: {why}. MF_REQUIRE_DOLT=1 makes this a failure.");
+            return;
+        }
     };
+    let check = Command::new("sh").arg(root.join("deploy/wicket/beads/fetch-dolt.sh")).args(["--check", &real]).output().unwrap();
+    assert!(
+        check.status.success(),
+        "the dolt this test would run ({real}) is not the one dolt.lock pins:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
     let t = tempfile::tempdir().unwrap();
     let seen = t.path().join("seen");
     let wrapper = t.path().join("dolt");
@@ -262,4 +280,132 @@ fn beads_manifest_names_oval_and_serves_every_database_it_lists() {
     assert_eq!(serves.get("oval").map(String::as_str), Some("8096"), "oval's bd serve port");
     assert_eq!(project_ids.get("oval").map(String::as_str), Some("c44995c4-2d3f-46b3-bade-1c70dfa48dee"), "oval's project id");
     assert!(accept.iter().any(|a| a == "oval-coordinator"), "the Beads zone accepts oval-coordinator's boxes");
+}
+
+/// sha256 of some bytes, as fetch-dolt.sh and dolt.lock write it.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn dolt_lock_pins_both_architectures_and_the_ci_image_agrees() {
+    // mf-j9wr: the repo names dolt's version and one sha256 per architecture the Beads deploy and
+    // CI fetch it by. The amd64 one is the binary the repo carried (program/dolt until mf-j9wr),
+    // and the CI image installs that same version at that same sha256.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lock = std::fs::read_to_string(root.join("deploy/wicket/beads/dolt.lock")).unwrap();
+    let field = |key: &str, arch: Option<&str>| -> Vec<String> {
+        lock.lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .filter(|w| w.first() == Some(&key) && arch.is_none_or(|a| w.get(1) == Some(&a)))
+            .map(|w| w.last().unwrap().to_string())
+            .collect()
+    };
+    let version = field("version", None);
+    assert_eq!(version.len(), 1, "dolt.lock names one version: {lock}");
+    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    for arch in ["amd64", "arm64"] {
+        let sha = field("sha256", Some(arch));
+        assert!(sha.len() == 1 && hex(&sha[0]), "dolt.lock pins one sha256 for linux-{arch}: {sha:?}");
+    }
+    assert_eq!(field("sha256", Some("amd64"))[0], "1a2860c712b6f82ec631a3fa3a6d4f50d630e99ee4399b5862d8ba466acb2a36", "the binary the repo carried");
+    let dockerfile = std::fs::read_to_string(root.join("deploy/wicket/ci-image/Dockerfile")).unwrap();
+    assert!(dockerfile.contains(&format!("ARG DOLT_VERSION={}\n", version[0])), "the CI image's dolt is dolt.lock's version");
+    assert!(dockerfile.contains(&format!("ARG DOLT_SHA256={}\n", field("sha256", Some("amd64"))[0])), "the CI image's dolt is dolt.lock's amd64 sha256");
+}
+
+#[test]
+fn fetch_dolt_takes_only_the_pinned_sha256_from_every_source() {
+    // mf-j9wr: the Beads deploy (build.sh) and anyone restoring get dolt through fetch-dolt.sh, from
+    // mf's package, GitHub's release or a file; whichever it is, a binary whose sha256 isn't
+    // dolt.lock's is refused loudly and nothing is written. Fake mf and curl stand in for the
+    // network; a lock of the test's own pins the fake binary.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("deploy/wicket/beads/fetch-dolt.sh");
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let good = b"#!/bin/sh\necho dolt version 9.9.9\n";
+    std::fs::write(d.join("good"), good).unwrap();
+    std::fs::write(d.join("bad"), b"#!/bin/sh\necho not dolt\n").unwrap();
+    let lock = d.join("dolt.lock");
+    std::fs::write(&lock, format!("version 9.9.9\nsha256 amd64 {}\nsha256 arm64 {}\n", sha256_hex(good), sha256_hex(b"other"))).unwrap();
+    // A release tarball for each, as dolthub lays it out.
+    for (name, file) in [("good", "good"), ("bad", "bad")] {
+        let tree = d.join(format!("tar-{name}/dolt-linux-amd64/bin"));
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::copy(d.join(file), tree.join("dolt")).unwrap();
+        let st = Command::new("tar").arg("-czf").arg(d.join(format!("{name}.tar.gz"))).arg("-C").arg(d.join(format!("tar-{name}"))).arg("dolt-linux-amd64").status().unwrap();
+        assert!(st.success());
+    }
+    // fake mf: records its arguments and writes $SERVE to -o; fake curl the same for $SERVE_TAR.
+    let bin = d.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("mf"), format!("#!/bin/sh\necho \"$*\" >> '{}'\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && cp \"$SERVE\" \"$2\"; shift; done\n", d.join("mf-args").display())).unwrap();
+    std::fs::write(bin.join("curl"), format!("#!/bin/sh\necho \"$*\" >> '{}'\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && cp \"$SERVE_TAR\" \"$2\"; shift; done\n", d.join("curl-args").display())).unwrap();
+    assert!(Command::new("chmod").arg("755").arg(bin.join("mf")).arg(bin.join("curl")).status().unwrap().success());
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let run = |args: &[&str], serve: &str| {
+        Command::new("sh")
+            .arg(&script)
+            .args(["--arch", "amd64"])
+            .args(args)
+            .env("DOLT_LOCK", &lock)
+            .env("PATH", &path)
+            .env("SERVE", d.join(serve))
+            .env("SERVE_TAR", d.join(format!("{serve}.tar.gz")))
+            .output()
+            .unwrap()
+    };
+    let out = |name: &str| d.join("out").join(name);
+    for (how, args) in [("a file", vec!["--from", d.join("bad").to_str().unwrap()]), ("mf", vec!["--mf"]), ("GitHub", vec!["--github"])] {
+        let target = out(&format!("bad-{}", how.replace(' ', "-")));
+        let mut a = args.clone();
+        a.extend(["-o", target.to_str().unwrap()]);
+        let o = run(&a, "bad");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "a wrong sha256 from {how} was taken");
+        assert!(err.contains("WRONG SHA256 for dolt 9.9.9 linux-amd64"), "{how}: {err}");
+        assert!(!target.exists(), "{how}: a refused dolt was written");
+        let left: Vec<_> = std::fs::read_dir(d.join("out")).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(".fetch-dolt")).collect();
+        assert!(left.is_empty(), "{how}: left {left:?}");
+        let target = out(&format!("good-{}", how.replace(' ', "-")));
+        let mut a = args.clone();
+        if how == "a file" {
+            a[1] = d.join("good").to_str().unwrap().to_string().leak();
+        }
+        a.extend(["-o", target.to_str().unwrap()]);
+        let o = run(&a, "good");
+        assert!(o.status.success(), "{how}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read(&target).unwrap(), good, "{how}");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755, "{how}");
+    }
+    let mf_args = std::fs::read_to_string(d.join("mf-args")).unwrap();
+    assert!(mf_args.lines().all(|l| l.starts_with("package download -R microforge dolt 9.9.9 dolt-linux-amd64 -o ")), "{mf_args}");
+    let curl_args = std::fs::read_to_string(d.join("curl-args")).unwrap();
+    assert!(curl_args.lines().all(|l| l.contains("https://github.com/dolthub/dolt/releases/download/v9.9.9/dolt-linux-amd64.tar.gz")), "{curl_args}");
+    // --check: the restore's and the round trip's check of a dolt already there.
+    assert!(run(&["--check", d.join("good").to_str().unwrap()], "good").status.success());
+    let o = run(&["--check", d.join("bad").to_str().unwrap()], "good");
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("WRONG SHA256"));
+    // The other architecture's pin is its own: the amd64 binary is refused as arm64.
+    let o = Command::new("sh").arg(&script).args(["--arch", "arm64", "--check"]).arg(d.join("good")).env("DOLT_LOCK", &lock).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("linux-arm64"));
+    // A lock with no sha256 for the architecture refuses before fetching anything.
+    std::fs::write(&lock, "version 9.9.9\nsha256 amd64 PENDING\n").unwrap();
+    let o = run(&["--mf", "-o", out("pending").to_str().unwrap()], "good");
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("pins no sha256 for linux-amd64"));
+    assert!(!out("pending").exists());
+}
+
+#[test]
+fn the_beads_build_takes_dolt_through_fetch_dolt() {
+    // mf-j9wr: build.sh no longer copies whatever dolt it is given into program/: it goes through
+    // fetch-dolt.sh (the mf package by default), so a wrong sha256 stops the Beads deploy.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let build = std::fs::read_to_string(root.join("deploy/wicket/beads/build.sh")).unwrap();
+    assert!(!build.contains("install -m 0755 \"$dolt\""), "build.sh copies dolt unchecked");
+    assert!(build.contains("\"$here/fetch-dolt.sh\" ${DOLT_ARCH:+--arch \"$DOLT_ARCH\"} --mf -o \"$here/program/dolt\""), "build.sh fetches the mf package");
+    assert!(build.contains("--from \"$1\" -o \"$here/program/dolt\""), "a given dolt is checked too");
 }

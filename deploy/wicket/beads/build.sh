@@ -5,14 +5,20 @@
 # v0.4.0 with scotty.patch (the Demo project hidden; Next.js 16.4.6, past 16.4.1's advisories),
 # its dependencies from the lockfile (npm ci), built standalone into program/scotty. Needs node
 # and npm on PATH; the box runs it on the agent image's node.
-# Copies dolt (default: the agent's ~/.local/bin/dolt) and bd (default: the bd on PATH; the
-# server reclaims stale claims with it, mf-tj0.5) beside beads-start in program/, beads.yaml's
-# program.source, and prints the source digest to pin as program.digest.
+# Puts dolt and bd (default: the bd on PATH; the server reclaims stale claims with it, mf-tj0.5)
+# beside beads-start in program/, beads.yaml's program.source, and prints the source digest to pin
+# as program.digest. dolt is the version dolt.lock pins (mf-j9wr: it is no longer in the repo),
+# from mf's package `dolt` (fetch-dolt.sh; DOLT_ARCH picks the architecture, default this
+# machine's), or from the file given, and either way only with dolt.lock's sha256: a wrong one stops
+# the build before anything is copied.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-dolt=${1:-$HOME/.local/bin/dolt}
 bd=${2:-$(command -v bd)}
-install -m 0755 "$dolt" "$here/program/dolt"
+if [ -n "${1:-}" ]; then
+  "$here/fetch-dolt.sh" ${DOLT_ARCH:+--arch "$DOLT_ARCH"} --from "$1" -o "$here/program/dolt"
+else
+  "$here/fetch-dolt.sh" ${DOLT_ARCH:+--arch "$DOLT_ARCH"} --mf -o "$here/program/dolt"
+fi
 install -m 0755 "$bd" "$here/program/bd"
 # With B9S_SRC=<a git checkout of github.com/vanderheijden86/b9s>, the web UI b9s (Alex,
 # 2026-12-05, in place of Scotty): tag v1.3.6 with b9s.patch (TLS to Dolt with a given CA, which

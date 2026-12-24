@@ -163,11 +163,19 @@ mf stores it as `beads/<repo>.sql.gz` in the data root, so every backup tarball 
 store with the same signed manifest and 14-backup retention as the rest of mf's state.
 
 To load the restored dumps into a fresh Dolt server and serve each database with `bd serve` (needs
-`dolt`, `bd`, `gzip` and `curl`): `dolt` is release 2.7.7, the Beads server's
-(`https://github.com/dolthub/dolt/releases/download/v2.7.7/dolt-linux-amd64.tar.gz`, its
-`bin/dolt` of sha256 `1a2860c712b6f82ec631a3fa3a6d4f50d630e99ee4399b5862d8ba466acb2a36`: check it
-with `sha256sum`), or home1's `~/.local/bin/dolt` copied over, or the CI image's `/usr/local/bin/dolt`
-(it is no longer in the repository, mf-bl5f); `bd` is the Beads CLI binary the Beads box and home1 run
+`dolt`, `bd`, `gzip` and `curl`): `dolt` is release 2.7.7, the Beads server's. It is not in the
+repository (mf-j9wr), and do not fetch it from mf: mf may be what you are restoring. It is in this
+backup, as mf's package `dolt`: `mf backup fetch` above brought it, with the rest of the packages,
+checked against the signed manifest, to
+`~/restore/fetched/packages/microforge/dolt/2.7.7/dolt-linux-amd64` (and `dolt-linux-arm64` for
+an arm64 machine; the store's key is `packages/microforge/dolt/2.7.7/dolt-linux-<arch>` under the
+prefix). Check it against the sha256 the repository pins in `deploy/wicket/beads/dolt.lock`:
+`1a2860c712b6f82ec631a3fa3a6d4f50d630e99ee4399b5862d8ba466acb2a36` for amd64 (`sha256sum` it),
+or with the repository's `deploy/wicket/beads/fetch-dolt.sh --from <that file> -o ~/restore/dolt`,
+which checks it and refuses a wrong one. If the backup has no package, the same binary is the
+`bin/dolt` of `https://github.com/dolthub/dolt/releases/download/v2.7.7/dolt-linux-amd64.tar.gz`
+(`fetch-dolt.sh --github -o ~/restore/dolt`), or home1's `~/.local/bin/dolt`, or the `/usr/local/bin/dolt` of a CI
+image built from `deploy/wicket/ci-image/Dockerfile` since mf-bl5f, each checked the same way; `bd` is the Beads CLI binary the Beads box and home1 run
 (1.4.0; build or copy it with `deploy/wicket/beads/build.sh`, or copy it from home1's
 `/usr/local/bin/bd`; it is not in the backup):
 
