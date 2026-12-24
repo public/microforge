@@ -1,8 +1,9 @@
-# microforge's CI. The `rust` runner profile (the server's ci.toml) provides the
-# toolchain on PATH and a read-only crate cache, so everything runs offline.
+# microforge's CI. The `mf-rust` runner profile (the server's mf.toml; `rust`'s box, wicket-n2 first,
+# mf-ika0/mf-c0vl) provides the toolchain on PATH and a read-only crate cache, so everything runs
+# offline.
 jobs:
   test:
-    runs-on: rust
+    runs-on: mf-rust
     timeout-minutes: 45
     steps:
       - name: scripts parse

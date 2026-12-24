@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: rust
+    runs-on: mf-rust
     timeout-minutes: 30
     steps:
       - name: release build
