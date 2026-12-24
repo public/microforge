@@ -915,11 +915,21 @@ impl Feed {
         self.slots.lock().unwrap().get(secret).and_then(|s| s.node.clone())
     }
 
-    /// The warm directories a job box's spawn asked for and those wicket kept (mf-bjog): every
-    /// spawn of it (a no-room retry included) starts them afresh, with no report yet.
+    /// The warm directories a job box's spawn asked for and those wicket kept (mf-bjog). A spawn
+    /// that is refused starts no box, so there is nothing to lose when a retry sets them again; but
+    /// the box of a spawn that succeeded runs while mf is still reading spawn's answer: on a loaded
+    /// node its bootstrap can post its warm report (and fetch its payload, which times its start)
+    /// before this is called, and those are kept, not replaced (mf-bqti: the job's warm reading was
+    /// lost, "unknown", whenever the answer reached mf after the report).
     fn set_warm(&self, secret: &str, asked: &[Warm], kept: &[Warm]) {
         if let Some(s) = self.slots.lock().unwrap().get_mut(secret) {
-            s.warm = WarmState { asked: asked.iter().map(|w| w.path.clone()).collect(), kept: kept.iter().map(|w| w.path.clone()).collect(), report: None, publishing: kept.iter().filter(|w| w.publish).map(|w| (w.path.clone(), w.key.clone())).collect(), start_s: None };
+            s.warm = WarmState {
+                asked: asked.iter().map(|w| w.path.clone()).collect(),
+                kept: kept.iter().map(|w| w.path.clone()).collect(),
+                report: s.warm.report.take(),
+                publishing: kept.iter().filter(|w| w.publish).map(|w| (w.path.clone(), w.key.clone())).collect(),
+                start_s: s.warm.start_s,
+            };
         }
     }
 

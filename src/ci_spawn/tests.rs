@@ -239,6 +239,38 @@
     }
 
     #[test]
+    fn a_warm_report_a_box_posted_before_spawns_answer_was_read_survives_set_warm() {
+        // mf-bqti: the box of a spawn that succeeded runs while mf reads spawn's answer. On a loaded
+        // node its bootstrap posted its warm report (and fetched its payload) before mf called
+        // set_warm, which then replaced the state: the job's warm reading was None, not "cold".
+        // Here the report and the start time are in before set_warm, and stay.
+        let feed = Feed::shared(0).unwrap();
+        let secret = format!("bqti-{}", test_run_id());
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(Mutex::new(std::fs::File::create(dir.path().join("log")).unwrap()));
+        feed.slots.lock().unwrap().insert(
+            secret.clone(),
+            Slot { payload: Arc::new(dir.path().join("p")), log, exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+        );
+        {
+            let mut g = feed.slots.lock().unwrap();
+            let w = &mut g.get_mut(&secret).unwrap().warm;
+            w.report = Some("microforge: warm: /workspace/target at job start: absent\n".into());
+            w.start_s = Some(3.5);
+        }
+        let asked = [Warm { path: "/workspace/target".into(), key: "k".into(), publish: false }];
+        feed.set_warm(&secret, &asked, &asked);
+        let w = feed.warm(&secret);
+        assert!(w.report.is_some(), "the report posted before set_warm is kept: {w:?}");
+        assert_eq!(w.start_s, Some(3.5), "and the start time: {w:?}");
+        assert_eq!(w.verdict().0, Some("cold"), "{w:?}");
+        // A spawn's retry sets them again: still no loss, and what was asked is the new ask.
+        feed.set_warm(&secret, &asked, &[]);
+        assert_eq!(feed.warm(&secret).kept, Vec::<String>::new());
+        feed.slots.lock().unwrap().remove(&secret);
+    }
+
+    #[test]
     fn jobs_of_one_size_use_all_the_room_there_is_even_after_a_refusal() {
         // mf-26g, the property both of 2026-12-05's CI jams broke: a job waiting for room starts
         // as soon as there is room, so with room for K boxes, K run at once, before and after a
