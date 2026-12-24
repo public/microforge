@@ -1348,6 +1348,77 @@
     }
 
     #[test]
+    fn a_batch_whose_branches_all_merge_is_not_failed_by_other_entries_dropped_meanwhile() {
+        // mf-aeh8 (wicket, 23 Dec: 11 of its last 20 batches recorded as failed, in 8 of them every
+        // branch merged): any entry of the repo dropped while a batch ran counted as its failure,
+        // and halved the next. Only the batch's own failure counts: not a branch dropped for a
+        // conflict with main (in the batch here), nor one owned behind the batch.
+        let f = fx();
+        f.commit_file("agent/mf-71-x", Some("main"), "c.txt", "mine");
+        f.commit_file("main", Some("main"), "c.txt", "main's");
+        let names = ["agent/mf-72-a", "agent/mf-73-b"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+        }
+        f.main_green();
+        f.queue("agent/mf-71-x");
+        for b in names {
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/mf-71-x").state, "dropped", "{:?}", f.entry("agent/mf-71-x"));
+        assert!(f.entry("agent/mf-71-x").why.contains("conflicts with main"), "{}", f.entry("agent/mf-71-x").why);
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current), (8, Some(8)), "{s:?}");
+        // One queued behind the running batch, then owned by its author: dropped, not the batch's.
+        f.commit("agent/mf-74-y", Some("main"), "y");
+        f.queue("agent/mf-74-y");
+        step(&f.forge).unwrap();
+        own(&f.forge, &f.owner, "r", "agent/mf-74-y", "mine, not the batch's").unwrap();
+        assert_eq!(f.entry("agent/mf-74-y").state, "dropped");
+        let top = f.entry(names[1]).sha.unwrap();
+        f.note_on(&top, "refs/heads/agent/mf-73-b", "pass", 5, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        for b in names {
+            assert_eq!(f.entry(b).state, "merged", "{:?}", f.entry(b));
+        }
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current, s.failed), (12, None, false), "the batch passed: the next grows by half: {s:?}");
+        let passed: i64 = db(&f.forge).unwrap().query_row("SELECT passed FROM queue_batch_history WHERE repo = 'r' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(passed, 1, "recorded as passed");
+    }
+
+    #[test]
+    fn a_batch_whose_failure_its_author_owns_does_not_shrink_the_size() {
+        // mf-aeh8 (Alex: conflicts, `own` and infrastructure are no verdict on a batch's size): its
+        // top's run failed, the author owned it before any search, and the rest merged without it.
+        // No searched verdict dropped a branch: the batch isn't failed, and the next isn't halved.
+        let f = fx();
+        let names = ["agent/mf-75-a", "agent/mf-76-b"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            f.queue(b);
+        }
+        f.main_green();
+        step(&f.forge).unwrap();
+        let top = f.entry(names[1]).sha.unwrap();
+        a_failed_note(&f, &top, "refs/heads/agent/mf-76-b", 61, "step 3 (tests) failed: exit 101");
+        step(&f.forge).unwrap();
+        own(&f.forge, &f.owner, "r", names[1], "my test broke it").unwrap();
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+        }
+        let a = f.entry(names[0]).sha.unwrap();
+        f.note_on(&a, "refs/heads/agent/mf-75-a", "pass", 62, "2999-01-02T00:00:00Z");
+        for _ in 0..2 {
+            step(&f.forge).unwrap();
+        }
+        assert_eq!(f.entry(names[0]).state, "merged", "{:?}", f.entry(names[0]));
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.failed), (12, false), "not halved: the rest of the batch passed: {s:?}");
+    }
+
+    #[test]
     fn a_new_repos_batch_size_comes_from_its_recent_batch_pass_rate() {
         let f = fx();
         {

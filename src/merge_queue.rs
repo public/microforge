@@ -2087,6 +2087,7 @@ fn merge_passing_batch(
 /// errored on infrastructure or failed only on mf's own setup (mf-cgr) is no verdict on the
 /// candidate and never comes here: it is `INFRA`, run again by `retry_infra` (mf-gdya). Returns the
 /// index being retested, if any (none now: kept for the wordings).
+#[allow(clippy::too_many_arguments)]
 fn drop_failed_front(
     forge: &Forge,
     name: &str,
@@ -2095,6 +2096,7 @@ fn drop_failed_front(
     q: &mut [Entry],
     chain: &[(usize, String, Option<String>)],
     merged: usize,
+    batch: &mut BatchSize,
 ) -> Result<Option<usize>> {
     let rest = &chain[merged.min(chain.len())..];
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error")))
@@ -2113,6 +2115,10 @@ fn drop_failed_front(
         // of it (mf-gey1), unless its run died of infrastructure.
         let nearby = note.as_ref().filter(|n| !infra_only(n)).map(|n| failed_tests_how(forge, name, cand, n));
         let head = e.head.clone().unwrap_or_default();
+        // A candidate of this batch dropped for its own failure: the batch failed (mf-aeh8).
+        if batch.current.is_some() {
+            batch.failed = true;
+        }
         drop_with(forge, name, seams, repo, e, why, more);
         if let Some(how) = nearby {
             crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
@@ -2564,7 +2570,13 @@ fn set_batch_wordings(
 /// records its pass or failure, and sets the next batch's size. While a failure is searched its
 /// current size stays.
 fn finish_batch(forge: &Forge, name: &str, ci: &dyn CiResults, q: &[Entry], idx: &[usize], batch: &mut BatchSize) -> Result<()> {
-    let failed = batch.failed || idx.iter().any(|&i| q[i].state == "dropped");
+    // Only the batch's own failure counts (mf-aeh8): `batch.failed`, set where its search's verdict
+    // drops one of its candidates for its own failure (`drop_failed_front`). A conflict, an author
+    // owning the failure (no searched verdict) and an infrastructure error are no verdict on its
+    // size (Alex; coordinator 2026-12-23). Any entry of the repo dropped meanwhile (for a conflict with main,
+    // behind the batch, owned outside it) counted too, and wicket's batches that all merged were
+    // recorded as failed (8 of its last 20), each halving the next.
+    let failed = batch.failed;
     let spool = crate::store::open(&forge.root.dir)?;
     let mut in_flight = false;
     for &i in idx {
@@ -2611,7 +2623,7 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
     }
     let retesting = match held {
         hold::Step::NoDrop => None,
-        _ => drop_failed_front(forge, name, seams, &repo, q, &chain, merged)?,
+        _ => drop_failed_front(forge, name, seams, &repo, q, &chain, merged, &mut batch)?,
     };
     let stack = rebuild_open_candidates(forge, name, seams, &repo, q, idx, main.as_deref(), &mut batch)?;
     let (st, lo, fail) = pick_ci_state(seams.ci, q, &stack)?;
