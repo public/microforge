@@ -70,7 +70,7 @@ pub fn archive_landed(refs: &dyn Refs, full_ref: &str, sha: &str) -> Result<Opti
 /// branch that no audit merge names yet is that merge in flight, and is its head when it is the
 /// only one, so the branch never reads as gone in between (which ended `mf wait`).
 pub fn archived_head(repo: &Path, full_ref: &str) -> Result<Option<String>> {
-    let (text, _) = crate::audit::read(repo)?;
+    let text = crate::audit_map::read_saying(repo, "archive")?.text;
     let mut found = None;
     let mut named = BTreeSet::new();
     for line in text.lines() {
@@ -100,7 +100,7 @@ pub fn archived_head(repo: &Path, full_ref: &str) -> Result<Option<String>> {
 /// Every branch ref mf's audit log records as landed, with the commits that landed it.
 fn recorded_merges(repo: &Path) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let Ok((text, _)) = crate::audit::read(repo) else { return out };
+    let Ok(crate::audit_map::Log { text, .. }) = crate::audit_map::read_saying(repo, "archive") else { return out };
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if v["event"] != "merge" {

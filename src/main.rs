@@ -2,6 +2,7 @@ mod adapters;
 mod approvals;
 mod archive;
 mod audit;
+mod audit_map;
 mod backup;
 mod base;
 mod beads;
@@ -28,6 +29,7 @@ mod forge;
 mod git;
 mod hooks;
 mod hook_commands;
+mod push_guard;
 mod grants;
 mod identity_api;
 mod http;
@@ -980,6 +982,37 @@ enum AuditCmd {
         #[arg(long)]
         expect: Option<String>,
     },
+    /// On the host, after a history rewrite (mf-eh3u.3): append the repo's history_rewrite line,
+    /// naming the commit map (an mf package of the repo) that readers translate old ids through.
+    /// Offline: it writes refs/mf/audit as every mf writer does and touches no mf.db, so it is
+    /// safe while mf serve runs; it belongs in the switch, with mf stopped.
+    HistoryRewrite {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        /// The repo whose history was rewritten.
+        #[arg(long = "repo-name")]
+        repo_name: String,
+        /// Main's full id before the rewrite.
+        #[arg(long)]
+        old_main: String,
+        /// Main's full id after it (main must be there already).
+        #[arg(long)]
+        new_main: String,
+        /// The package holding the commit map, and its version.
+        #[arg(long)]
+        map_package: String,
+        #[arg(long)]
+        map_version: String,
+        /// The map's file in the package.
+        #[arg(long, default_value = audit_map::DEFAULT_FILE)]
+        map_file: String,
+        /// The map's sha256 as the rewrite script printed it: checked, if given.
+        #[arg(long)]
+        map_sha256: Option<String>,
+        /// Where the old history is kept (an archive ref, a backup name).
+        #[arg(long)]
+        archive: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1072,10 +1105,20 @@ enum PasskeyCmd {
 
 #[derive(Subcommand)]
 enum HookCmd {
+    /// The whole push's checks: old history, blobs over the size limit (mf-eh3u.2).
+    PreReceive,
     Update { refname: String, old: String, new: String },
     PostReceive,
     /// (Re)install mf's hooks into a bare repo, e.g. after a restore.
     Install { path: PathBuf },
+}
+
+/// The repos in the data root, by name.
+fn forge_repo_names(root: &config::Root) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(root.repos_dir()) else { return vec![] };
+    let mut v: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".git")).filter(|n| !n.starts_with('.')).map(str::to_string)).collect();
+    v.sort();
+    v
 }
 
 /// The data root, from --root or MF_ROOT: never guessed.
@@ -1150,6 +1193,21 @@ fn run(cli: Cli) -> Result<i32> {
             // Git locks a killed git left (mf-my3c: an OOM loop's, on wicket's CI notes, stopped its
             // CI for hours): anything older than this moment is no process of this server's.
             git::clear_stale_locks(&root.repos_dir(), std::time::SystemTime::now());
+            // Every repo gets this build's hooks (mf-eh3u.2: pre-receive, for repos made before it).
+            let failed = hooks::install_all(&root.repos_dir());
+            if !failed.is_empty() {
+                eprintln!("mf serve: {} repo(s) without this build's hooks: {}", failed.len(), failed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
+            }
+            // [push] is the forge's own: a broken one stops the start. A broken [history.<repo>]
+            // refuses only that repo's pushes, so it is said here and serving goes on.
+            push_guard::max_blob_bytes(&root).map_err(anyhow::Error::msg)?;
+            for name in forge_repo_names(&root) {
+                match push_guard::frontier(&root, &name) {
+                    Ok(f) if !f.commits.is_empty() => eprintln!("mf serve: {name}: refusing pushes of history from before its rewrite ({} frontier commits)", f.commits.len()),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("mf serve: WARNING: {name}: {e}: every push to {name} is refused until it reads"),
+                }
+            }
             // A start after a run that ended for no deploy tells the owner (mf-zow), once the root
             // is ours: two servers starting at once would tell of each other.
             restart::on_start(&root);
@@ -1585,6 +1643,12 @@ fn run(cli: Cli) -> Result<i32> {
             };
             println!("audit log verifies: {} line(s), head {}\nkeep the head; --expect {} checks no line before it changed", c.lines, c.head, &c.head[..16]);
         }
+        Cmd::Audit { cmd: AuditCmd::HistoryRewrite { root, repo_name, old_main, new_main, map_package, map_version, map_file, map_sha256, archive } } => {
+            let root = default_root(root.clone())?;
+            let w = audit_map::Rewrite { repo_name, old_main, new_main, package: map_package, version: map_version, file: map_file, sha256: map_sha256.as_deref(), archive };
+            let line = audit_map::record(&root, &w)?;
+            println!("recorded: {line}\nreaders now translate {repo_name}'s older audit lines through {map_package} {map_version}; mf audit verify still checks the raw lines");
+        }
         Cmd::Tag { cmd: TagCmd::List } => client()?.tag_list(&repo()?)?,
         Cmd::Tag { cmd: TagCmd::Create { name, rev, message } } => client()?.tag_create(&repo()?, name, rev.as_deref(), message.as_deref())?,
         Cmd::Commit { rev, since } => client()?.commit(&repo()?, rev, since.as_deref())?,
@@ -1783,6 +1847,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Review { cmd: ReviewCmd::Threads { branch, open } } => client()?.review_threads(&repo()?, branch, *open)?,
         Cmd::Hook { cmd: HookCmd::Update { refname, old, new } } => return Ok(hook_commands::run_update(refname, old, new)),
+        Cmd::Hook { cmd: HookCmd::PreReceive } => return Ok(hook_commands::run_pre_receive()),
         Cmd::Hook { cmd: HookCmd::PostReceive } => hook_commands::run_post_receive()?,
         Cmd::Hook { cmd: HookCmd::Install { path } } => hooks::install(path)?,
         Cmd::GitCredential { action, token_file } => {

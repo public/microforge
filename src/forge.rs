@@ -1046,6 +1046,12 @@ impl Forge {
                 "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons
             })));
         }
+        // Main never moves onto history from before a rewrite (mf-eh3u.2), whatever a branch
+        // pushed before the push guard holds: checked here, under the lock and before anything
+        // (a passkey approval) is used, so the queue's candidates, which land through here, are too.
+        if let Err(why) = crate::push_guard::check_merge(&self.root, &repo, repo_name, &full, &sha) {
+            return Err(Error::Refused(json!({ "error": "merge refused", "ref": full, "sha": sha, "reasons": [why] })));
+        }
         // Unresolved review threads hold the merge where main's policy says so (mf-t50.5).
         if crate::policy::unresolved_threads_hold(&repo)
             && let Some((_, at, _)) = crate::review::of_branch(&repo, &full)?.filter(|(_, _, d)| d.closed.is_none())

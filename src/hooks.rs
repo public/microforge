@@ -1,4 +1,5 @@
-//! Server-side git hooks. `update` is the push gate; `post-receive` queues CI.
+//! Server-side git hooks. `pre-receive` checks the whole push (old history, big blobs:
+//! `push_guard`), `update` is the per-ref push gate; `post-receive` queues CI.
 //!
 //! Both hooks are tiny shell stubs that exec back into `mf`. `mf serve`
 //! passes MF_EXE, MF_ROOT, MF_USER and MF_ROLE to `git http-backend`, and git
@@ -18,6 +19,20 @@ const UPDATE: &str = r#"#!/bin/sh
 exec "$MF_EXE" hook update "$@"
 "#;
 
+// An mf from before pre-receive (a deploy rolled back with this stub in place) answers `hook
+// pre-receive` with clap's usage error, exit 2: the push goes on to that mf's update hook, which
+// checks each ref as it always did. `mf hook pre-receive` itself exits 0 or 1, never 2.
+const PRE_RECEIVE: &str = r#"#!/bin/sh
+[ -n "$MF_EXE" ] || { echo "microforge: push through mf serve" >&2; exit 1; }
+"$MF_EXE" hook pre-receive
+s=$?
+if [ "$s" = 2 ]; then
+  echo "microforge: this mf has no pre-receive check (an older build): the update hook checks each ref" >&2
+  exit 0
+fi
+exit "$s"
+"#;
+
 const POST_RECEIVE: &str = r#"#!/bin/sh
 [ -n "$MF_EXE" ] || exit 0
 exec "$MF_EXE" hook post-receive
@@ -26,12 +41,36 @@ exec "$MF_EXE" hook post-receive
 pub fn install(repo: &Path) -> Result<()> {
     let dir = repo.join("hooks");
     std::fs::create_dir_all(&dir)?;
-    for (name, body) in [("update", UPDATE), ("post-receive", POST_RECEIVE)] {
+    for (name, body) in [("pre-receive", PRE_RECEIVE), ("update", UPDATE), ("post-receive", POST_RECEIVE)] {
         let p = dir.join(name);
-        std::fs::write(&p, body)?;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+        if std::fs::read(&p).is_ok_and(|b| b == body.as_bytes()) && std::fs::metadata(&p).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o755) {
+            continue;
+        }
+        // Written aside and renamed over: a push running meanwhile sees the old stub or the new.
+        let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+        std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&tmp, &p).with_context(|| format!("installing {}", p.display()))?;
     }
     Ok(())
+}
+
+/// mf serve's start (mf-eh3u.2): every repo gets the hooks this build has, so one made before a
+/// hook existed (pre-receive) checks pushes too. A repo whose hooks can't be written is said, by
+/// name, and serving goes on: that repo keeps the hooks it has. Returns the repos that failed.
+pub fn install_all(repos_dir: &Path) -> Vec<(String, String)> {
+    let mut failed = vec![];
+    let Ok(rd) = std::fs::read_dir(repos_dir) else { return failed };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && p.extension().is_some_and(|x| x == "git") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect();
+    dirs.sort();
+    for d in dirs {
+        if let Err(e) = install(&d) {
+            let name = d.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            eprintln!("mf serve: WARNING: could not install the git hooks of repo {name} ({}): {e:#}. Its pushes are checked by the hooks it already has, without this build's pre-receive (history and blob size); fix the directory and restart.", d.display());
+            failed.push((name, format!("{e:#}")));
+        }
+    }
+    failed
 }
 
 /// The push rule. `Ok` lets the ref update through; `Err` says why not.
@@ -111,7 +150,7 @@ fn added_objects(repo: &Path, old: &str, new: &str) -> std::result::Result<Vec<(
 
 /// Run a git command whose input is its stdin (many object ids, not one per process), collecting
 /// its output. The writer is a thread so a big input and a big output cannot deadlock each other.
-fn git_with_input(repo: &Path, args: &[&str], input: &str) -> std::result::Result<std::process::Output, String> {
+pub(crate) fn git_with_input(repo: &Path, args: &[&str], input: &str) -> std::result::Result<std::process::Output, String> {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = std::process::Command::new("git")
@@ -221,7 +260,7 @@ pub(crate) fn check_lfs_push(refname: &str, old: &str, new: &str) -> std::result
 /// The server's data root and config file as the hook is told them: mf serve may name its config
 /// outside the data root (`--config`, as mf on wicket does: /workspace/mf.toml), and then
 /// `<root>/mf.toml` isn't there. Without MF_CONFIG (an older server), the data root's own.
-fn hook_root(root: &str, config: Option<std::ffi::OsString>) -> crate::config::Root {
+pub(crate) fn hook_root(root: &str, config: Option<std::ffi::OsString>) -> crate::config::Root {
     let mut r = crate::config::Root::new(PathBuf::from(root));
     if let Some(c) = config.filter(|c| !c.is_empty()) {
         r.config = PathBuf::from(c);

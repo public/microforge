@@ -605,7 +605,7 @@ pub fn migrate(repo: &Path) -> Result<usize> {
     let noted: Vec<String> = run(c).unwrap_or_default().lines().filter_map(|l| l.split_whitespace().nth(1).map(str::to_string)).collect();
     // The audit log's review events: commit -> branch.
     let mut audit = std::collections::HashMap::new();
-    if let Ok((log, _)) = crate::audit::read(repo) {
+    if let Ok(crate::audit_map::Log { text: log, .. }) = crate::audit_map::read_saying(repo, "review") {
         for l in log.lines() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
             if v["event"] == "review"

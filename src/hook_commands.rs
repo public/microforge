@@ -70,6 +70,28 @@ pub fn run_update(refname: &str, old: &str, new: &str) -> i32 {
     }
 }
 
+/// `mf hook pre-receive`: the whole push's checks (`push_guard`). Exits 0 or 1, never 2 (the
+/// stub reads 2 as an mf without this command).
+pub fn run_pre_receive() -> i32 {
+    let checked = (|| -> std::result::Result<(), String> {
+        use std::io::Read;
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).map_err(|e| format!("reading the pushed refs: {e}"))?;
+        let updates = crate::push_guard::parse_updates(&input);
+        let root = std::env::var("MF_ROOT").map_err(|_| "MF_ROOT not set".to_string())?;
+        let here = std::env::current_dir().map_err(|e| e.to_string())?.canonicalize().map_err(|e| e.to_string())?;
+        let repo = repo_name().map_err(|e| format!("{e:#}"))?;
+        crate::push_guard::check(&crate::hooks::hook_root(&root, std::env::var_os("MF_CONFIG")), &here, &repo, &updates)
+    })();
+    match checked {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("microforge: refusing this push: {why}");
+            1
+        }
+    }
+}
+
 /// `mf hook post-receive`: one spool file per updated branch head.
 pub fn run_post_receive() -> Result<()> {
     let root = PathBuf::from(std::env::var("MF_ROOT").context("MF_ROOT not set")?);

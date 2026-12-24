@@ -1134,7 +1134,7 @@ fn first_parent_commits(repo: &std::path::Path, head: &str, exclude: Option<&str
 /// The main commits in `commits` that an audit line records as a branch's merge, as sha -> ref.
 fn merges_in(repo: &std::path::Path, commits: &[(String, String)]) -> std::collections::BTreeMap<String, String> {
     let mut merges = std::collections::BTreeMap::new();
-    let Ok((text, _)) = crate::audit::read(repo) else { return merges };
+    let Ok(crate::audit_map::Log { text, .. }) = crate::audit_map::read_saying(repo, "wake") else { return merges };
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         if v["event"] != "merge" {

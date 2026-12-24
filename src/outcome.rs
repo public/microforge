@@ -58,7 +58,7 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
         return Err(Error::BadRequest("give a branch or bead, or --since <date> for every bead branch merged since then".into()));
     }
     let main = git::resolve(repo, MAIN)?;
-    let (audit_text, _) = crate::audit::read(repo)?;
+    let crate::audit_map::Log { text: audit_text, warnings: audit_warnings, .. } = crate::audit_map::read(repo)?;
     let audit: Vec<Value> = audit_text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let queue: Vec<crate::merge_queue::Entry> = queue.into_iter().filter(|e| e.repo == repo_name).collect();
     let ci = ci_notes(repo)?;
@@ -337,10 +337,15 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
             })
         })
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "repo": repo_name, "target": target, "since": since, "main": main,
         "branches": branches,
-    }))
+    });
+    // A rewrite whose commit map can't be used (mf-eh3u.3): the old ids are shown as they are.
+    if !audit_warnings.is_empty() {
+        out["audit_warnings"] = json!(audit_warnings);
+    }
+    Ok(out)
 }
 
 fn ci_notes(repo: &Path) -> Result<Vec<CiNote>> {

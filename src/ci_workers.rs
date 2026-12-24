@@ -458,8 +458,8 @@ pub(crate) fn spool_lost_main_runs(forge: &Forge) -> Result<Vec<(String, String)
             continue;
         }
         // Only a commit mf merged: an imported or a new repo's main runs CI when asked (mf ci run).
-        let log = match crate::audit::read(&repo) {
-            Ok((l, _)) => l,
+        let log = match crate::audit_map::read_saying(&repo, "ci") {
+            Ok(l) => l.text,
             Err(e) => {
                 eprintln!("mf ci: {name}: reading its audit log for main's last merge: {e:#}");
                 String::new()

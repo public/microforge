@@ -1121,11 +1121,12 @@ pub fn queue_by_issue(v: &Value) -> String {
 }
 
 fn outcome_text(v: &Value) -> String {
+    let warned: Vec<String> = v["audit_warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("warning: {w}")).collect();
     let branches = v["branches"].as_array().cloned().unwrap_or_default();
     if branches.is_empty() {
-        return "no branches in this history".to_string();
+        return warned.into_iter().chain(["no branches in this history".to_string()]).collect::<Vec<_>>().join("\n");
     }
-    let mut out = vec![];
+    let mut out = warned;
     for b in branches {
         let name = b["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
         let issue = b["issue"].as_str().map(|i| format!(" ({i})")).unwrap_or_default();

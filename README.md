@@ -456,6 +456,19 @@ git config --global credential.https://home1.local:20000.helper \
   from the server and says whether it verifies; `mf audit verify --git-dir <mirror clone>` checks it
   offline, and `mf audit verify --file MF_ROOT/audit.jsonl` checks the token changes' log. Keep the
   head a check prints and pass it back with `--expect`: the chain can't protect its last line alone.
+- **After a history rewrite (mf-eh3u.3).** The audit log is never rewritten, so its lines keep the
+  old commit ids. Publish the rewrite's `commit-map.txt` as an mf package of the repo, switch main,
+  then on the host run `mf audit history-rewrite --repo-name <repo> --old-main <id> --new-main <id>
+  --map-package <p> --map-version <v> [--map-sha256 <the script's>] --archive <where the old
+  history is kept>`. It checks the map (its sha256, and that it takes old main to new main) and
+  that main is at new main. Then it appends one `history_rewrite` line naming the map and its
+  sha256. It writes `refs/mf/audit` the way every mf writer does and touches no mf.db, so it is
+  safe while mf serve runs, but it belongs in the switch, with mf stopped. Archived merges,
+  `mf outcome`, wake's suspects, review lookups and main's last merge then read the ids in older
+  lines through the map. If the map is missing, doesn't parse or its sha256 isn't the line's, the
+  old ids are shown unchanged and the reader says so: mf outcome under `audit_warnings`, the others
+  on mf serve's log. Nothing is guessed. `mf audit show` and `mf audit verify` read the raw lines
+  and never the map, so a head kept from before the rewrite still verifies with `--expect`.
 - Every record names who acted and for whom: CI notes (`pushed_by`, `on_behalf_of`), reviews
   (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
   `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.
@@ -1093,6 +1106,45 @@ itself, and git keeps unreachable objects two weeks: mf serve started without it
 every_hours = 3
 prune_hours = 2
 ```
+
+## What a push may carry (mf-eh3u.2)
+
+A `pre-receive` hook checks each push as a whole, before any ref moves. Its objects are still in
+git's quarantine then, so a refused push leaves nothing behind. mf serve installs the hook into
+every repo when it starts. A repo whose hooks folder it can't write is named in a WARNING, and the
+start goes on without it.
+
+- **Big files.** A push may not add a blob over `[push] max_blob_mb` (in MB; the default is 50, and
+  0 turns the check off). GitHub refuses files over 100 MB, and once such a file is in history only
+  a rewrite removes it. Only blobs the push adds count. A branch that carries a file some ref here
+  already holds passes, and so do the repos on a forge that already hold such files. A repo that
+  needs a bigger file keeps it in Git LFS (below; the pointer is small) or publishes it as an mf
+  package, as the Beads deploy does with dolt. Beads' `refs/dolt/*` are exempt: they hold dolt's
+  database. `mf repo import` fetches on the server and runs no hooks, so it imports a history with
+  big files as it is; the limit applies to pushes after that.
+- **History from before a rewrite.** `[history.<repo>] frontier_file` names a file written by the
+  rewrite script (`deploy/history/`). It holds one full commit id per line, and `#` comments are
+  allowed. Each id is an old commit whose id the rewrite changed while all its parents kept theirs.
+  A push is refused whole if any ref it updates (a branch, a tag, `refs/dolt/*`, anything) lands on
+  a commit that descends from one of them. The refusal says what to do: make a fresh clone, or
+  `git rebase --onto <new> <old>` with the commit map that `map` names. `mf merge` makes the same
+  check before main moves, so a branch pushed before the guard never lands either. An empty file
+  is no check. A table or file that doesn't read refuses every push and merge of that repo, and
+  of no other repo. Deletions always pass.
+
+```toml
+[push]
+max_blob_mb = 50
+
+[history.microforge]
+frontier_file = "history/microforge.frontier"   # relative to mf.toml's directory
+map = "microforge/history-map 1"                # named in the refusal (optional)
+```
+
+An mf build from before this check refuses a config with `[push]` or `[history]` (unknown table).
+Add them only once this build runs. The hook itself works with an older build, as after a deploy
+that was rolled back: that build has no `mf hook pre-receive`, so the stub lets the push on to its
+update hook, which checks each ref as before. The check costs about 0.1 s per push on microforge.
 
 ## Git LFS
 
