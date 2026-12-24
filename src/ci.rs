@@ -4055,6 +4055,47 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn the_shipped_fetch_skips_wickets_unused_lockfiles_and_keeps_web_session() {
+        // mf-1o4c: a wicket-like tree under the shipped [ci.spawn.fetch] skip: its fetch box
+        // fetches the root's and ci/determinator's Cargo.lock and web/session's package-lock.json,
+        // none of images/, examples/, ci/console-browsers/ or experiments/.
+        let doc: toml::Table = toml::from_str(include_str!("../deploy/wicket/program/mf.toml")).unwrap();
+        let skip: Vec<String> = doc["ci"]["spawn"]["fetch"]["skip"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        let w = repo_with(&[
+            ("Cargo.toml", "[workspace]\n"),
+            ("Cargo.lock", "# lock\n"),
+            ("ci/determinator/Cargo.toml", "[package]\n"),
+            ("ci/determinator/Cargo.lock", "# lock\n"),
+            ("ci/console-browsers/package.json", "{}\n"),
+            ("ci/console-browsers/package-lock.json", "{}\n"),
+            ("examples/acp-claude/package.json", "{}\n"),
+            ("examples/acp-claude/package-lock.json", "{}\n"),
+            ("examples/services/npm-cache/package-lock.json", "{}\n"),
+            ("images/claude-code/package-lock.json", "{}\n"),
+            ("images/paseo/package-lock.json", "{}\n"),
+            ("experiments/x/Cargo.lock", "# lock\n"),
+            ("web/session/package.json", "{}\n"),
+            ("web/session/package-lock.json", "{}\n"),
+        ]);
+        let out = tempfile::tempdir().unwrap();
+        let mut f = fetch_cfg(Path::new("/nonexistent"));
+        f.skip = skip;
+        assert_eq!(fetch_payload(w.path(), out.path(), &f).unwrap().locks, 3, "Cargo.lock, ci/determinator's and web/session's");
+        // The box's own selection: run.sh's two find lines, run on the payload.
+        let run = std::fs::read_to_string(out.path().join("run.sh")).unwrap();
+        let finds: Vec<String> = run.lines().filter(|l| l.starts_with("find . -name ")).map(|l| l.split(" | ").next().unwrap().to_string()).collect();
+        assert_eq!(finds.len(), 2, "{run}");
+        let found = |cmd: &str| String::from_utf8(Command::new("bash").arg("-c").arg(cmd).current_dir(out.path().join("src")).output().unwrap().stdout).unwrap();
+        let sorted = |cmd: &str| {
+            let mut v: Vec<String> = found(cmd).lines().map(String::from).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(sorted(&finds[0]), ["./Cargo.lock", "./ci/determinator/Cargo.lock"], "cargo: none under the skipped paths");
+        assert_eq!(sorted(&finds[1]), ["./web/session/package-lock.json"], "npm: web/session only");
+    }
+
+    #[test]
     fn a_fetch_box_fetches_npm_packages_and_a_job_box_gets_them_as_its_npm_cache() {
         // mf-xxc: a web project's package-lock.json, fetched into an npm cache the job reads offline.
         let t = tempfile::tempdir().unwrap();
