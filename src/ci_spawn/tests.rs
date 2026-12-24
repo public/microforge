@@ -696,6 +696,34 @@
     }
 
     #[test]
+    fn a_job_that_ends_at_once_still_reports_its_peak_and_mean_memory() {
+        // mf-u1lw: the first sample came 2 s in, so a job that ended sooner (or one on a node too
+        // loaded to fork the sampler's awk in time) had none: no peak line, "mean memory unknown".
+        let (ended, log) = go("exit 0", true);
+        assert_eq!(ended, Ended::Exited(0));
+        assert!(log.lines().any(|l| l.starts_with("mf-ci: peak memory ") && l.contains(" MiB (")), "{log}");
+        assert!(log.lines().any(|l| l.starts_with("mf-ci: mean memory ") && l.contains(" MiB (over ")), "{log}");
+    }
+
+    #[test]
+    fn a_sampler_killed_at_any_moment_leaves_its_files_whole() {
+        // mf-u1lw: the sampler is killed when its job ends; its files were emptied and rewritten
+        // (`echo > f`), and a kill between the two left an empty .mf-mean the report read as no
+        // sample. The bootstrap's own sample(), run flat out and killed at random moments.
+        let start = BOOT.find("sample() {").expect("the bootstrap's sample()");
+        let len = BOOT[start..].find("\n}\n").expect("its end") + 3;
+        let f = &BOOT[start..start + len];
+        let t = tempfile::tempdir().unwrap();
+        let script = format!(
+            "peakf={d}/peak; meanf={d}/mean\n{f}bad=0\nfor i in $(seq 300); do echo 0 > \"$peakf\"; echo '0 0' > \"$meanf\"; ( while :; do sample; done ) & p=$!; sleep 0.0$((RANDOM % 9 + 1)); kill -KILL $p; wait $p 2>/dev/null; read -r ms mc < \"$meanf\" && [ \"$mc\" -ge 0 ] 2>/dev/null && [ -n \"$(cat \"$peakf\")\" ] || bad=$((bad + 1)); done\necho bad=$bad\n",
+            d = t.path().display()
+        );
+        let out = Command::new("bash").arg("-c").arg(&script).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("bad=0"), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
     fn a_job_long_enough_to_sample_reports_its_peak_memory() {
         let (ended, log) = go("sleep 3; exit 0", true);
         assert_eq!(ended, Ended::Exited(0));

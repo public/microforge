@@ -504,11 +504,19 @@ echo 0 > "$peakf"
 # ...and the sum and count of its samples, for the mean a later run of the job reserves (mf-a0a).
 meanf="$dir/.mf-mean"
 echo "0 0" > "$meanf"
-( while sleep 2; do
-    m=$(awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t && a) print int((t - a) / 1024)}' /proc/meminfo 2>/dev/null)
-    [ -n "$m" ] && [ "$m" -gt "$(cat "$peakf")" ] && echo "$m" > "$peakf"
-    [ -n "$m" ] && read -r ms mc < "$meanf" && echo "$((ms + m)) $((mc + 1))" > "$meanf"
-  done ) &
+# Each file is replaced whole (a temp file, then mv), never emptied and rewritten: the sampler is
+# killed when the job ends, and a kill between the two left an empty file the report read as no
+# sample at all (mf-u1lw). The first sample is at once, not 2 s in, and one more is taken after the
+# sampler is stopped, so a job shorter than a loaded node's first sample still has one.
+sample() {
+  local m ms mc
+  m=$(awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t && a) print int((t - a) / 1024)}' /proc/meminfo 2>/dev/null)
+  [ -n "$m" ] || return 0
+  if [ "$m" -gt "$(cat "$peakf" 2>/dev/null || echo 0)" ]; then echo "$m" > "$peakf.t" && mv -f "$peakf.t" "$peakf"; fi
+  read -r ms mc < "$meanf" 2>/dev/null || { ms=0 mc=0; }
+  echo "$((ms + m)) $((mc + 1))" > "$meanf.t" && mv -f "$meanf.t" "$meanf"
+}
+( while :; do sample; sleep 2; done ) &
 sampler=$!
 # mf stops a job whose run is already decided (mf-b5a: a merge queue run stops at its first
 # failure). While the job runs the box asks every 10 s; 410 means stop: the job's own process group
@@ -565,6 +573,10 @@ fi
   c=$?
   : > "$jobpid"
   kill "$sampler" "$watchdog" 2>/dev/null
+  # (Not this shell's child: this block runs in the pipeline's subshell, so no wait.) Gone within a
+  # second, then the last sample, which no dying sampler's write can come after.
+  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$sampler" 2>/dev/null || break; sleep 0.1; done
+  sample
   # A warm directory that publishes drops what a later build can't use first (mf-ca4n), into the log.
   [ -r "$dir/.mf-warm-prune" ] && ( . "$dir/.mf-warm-prune" ) 2>&1
   said=
@@ -584,7 +596,7 @@ for i in $(seq 30); do
   [ "$have" -lt "$total" ] || break
   tail -c +"$((have + 1))" "$joblog" | curl -sSf --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || { sleep 2; relink; }
 done
-rm -f "$joblog" "$peakf" "$meanf"
+rm -f "$joblog" "$peakf" "$meanf" "$peakf.t" "$meanf.t"
 # The job's build output stays on the node's disk with the run's files: ~5 GB
 # a Rust job. Drop it, passed or failed, before saying the job ended (the box
 # may be stopped then). The checkout stays. A cache directory is one with a

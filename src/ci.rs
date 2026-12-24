@@ -5798,6 +5798,9 @@ test -z "$(git ls-remote origin)"
         };
         run("agent/mf-a0a-cold");
         let c = crate::store::open(&f.forge.root.dir).unwrap();
+        // The cold run's box sampled this machine's memory and recorded its own mean (every job
+        // has a sample now, mf-u1lw): the history this test is about is the three below.
+        c.execute("DELETE FROM job_memory WHERE repo = 'r' AND job = 'ci/test'", []).unwrap();
         for i in 0..3 {
             crate::store::job_memory_add(&c, "r", "ci/test", 800, 10 + i).unwrap();
         }
