@@ -1008,6 +1008,195 @@
         assert_ne!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(evil.as_str()), "the pushed head never landed");
     }
 
+    fn rev1() -> Principal {
+        Principal { user: "alex".into(), role: Role::Agent, agent: Some("rev1".into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: true }
+    }
+
+    #[test]
+    fn a_new_head_a_reviewer_approves_after_queueing_stays_queued_and_builds_that_head() {
+        // mf-4ep3 (wicket's wk-r3n6f, wk-qeoyn): queued, then a fix pushed by a token that may not
+        // merge, approved by the repo's reviewer, its own CI green: the entry takes the new head
+        // at once (the page shows it), and its turn builds it. It was dropped as never reviewed.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let fix = f.commit_file("agent/b", None, "b-fix.txt", "fixed\n");
+        f.note(&fix, "pass", 7, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&rev1(), "r", "agent/b", "approve", None, true).unwrap();
+        assert_eq!(f.entry("agent/b").approved.as_deref(), Some(fix.as_str()), "the approval updates the entry");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert!(e.open() && e.head.as_deref() == Some(fix.as_str()), "kept, building the approved head: {e:?}");
+        let cand = e.sha.clone().unwrap();
+        assert!(git::is_ancestor(&f.bare, &fix, &cand).unwrap() || f.git(&["--git-dir", f.bare.to_str().unwrap(), "show", &format!("{cand}:b-fix.txt")]) == "fixed", "the candidate is of the new head");
+    }
+
+    #[test]
+    fn a_new_head_approved_before_its_ci_passed_drops_then_queues_by_itself_once_green() {
+        // mf-4ep3: approved at the turn but its own CI hasn't passed: queued when green, as
+        // `mf merge --queue --when-green` would, and the entry's turn doesn't build it red.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let fix = f.commit_file("agent/b", None, "b-fix.txt", "fixed\n");
+        f.forge.review_with_queue(&rev1(), "r", "agent/b", "approve", None, true).unwrap();
+        assert_ne!(f.entry("agent/b").approved.as_deref(), Some(fix.as_str()), "no CI yet: not taken at the approval");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("rev1 approved it") && e.why.contains("queues by itself once green"), "{}", e.why);
+        assert!(when_green_requests(&f.forge).unwrap().iter().any(|w| w.sha == fix), "a request for the approved head");
+        f.note_on(&fix, "refs/heads/agent/b", "pass", 8, "2999-01-01T00:00:00Z");
+        sweep_when_green_all(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert!(e.open() && e.approved.as_deref() == Some(fix.as_str()), "queued again on the approved head: {e:?}");
+    }
+
+    #[test]
+    fn queueing_a_queued_branch_again_renews_its_head_when_approved_and_green_and_fails_otherwise() {
+        // mf-4ep3 (wicket's wk-j0o7m): queued, its head moved, approved before its CI passed; then
+        // `mf merge --queue --first` twice, exit 0, while the record kept the old head to drop at
+        // its turn. Queueing it again takes the new head, or fails saying why.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let old = f.commit("agent/b", Some("main"), "b");
+        f.note_on(&old, "refs/heads/agent/b", "pass", 1, "2999-01-01T00:00:00Z");
+        add(&f.forge, &f.owner, "r", &["agent/b".to_string()], false).unwrap();
+        let fix = f.commit_file("agent/b", Some("agent/b"), "b-fix.txt", "fixed\n");
+        f.forge.review_with_queue(&rev1(), "r", "agent/b", "approve", None, true).unwrap();
+        let again = || add(&f.forge, &f.owner, "r", &["agent/b".to_string()], false);
+        let err = format!("{:#}", again().unwrap_err());
+        assert!(err.contains("not its head") && err.contains("its own CI hasn't run"), "green first: {err}");
+        assert_eq!(f.entry("agent/b").approved.as_deref(), Some(old.as_str()), "a failed call changes nothing");
+        f.note_on(&fix, "refs/heads/agent/b", "pass", 2, "2999-01-01T00:00:00Z");
+        again().unwrap();
+        first(&f.forge, &f.owner, "r", &["agent/b".to_string()]).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!((e.approved.as_deref(), e.sha.as_deref()), (Some(fix.as_str()), Some(fix.as_str())), "renewed: {e:?}");
+        assert_eq!(load(&f.forge).unwrap().iter().filter(|e| e.open()).count(), 1, "still one entry");
+        let unreviewed = f.commit_file("agent/b", Some("agent/b"), "b-more.txt", "more\n");
+        f.note_on(&unreviewed, "refs/heads/agent/b", "pass", 3, "2999-01-01T00:00:00Z");
+        let err = format!("{:#}", again().unwrap_err());
+        assert!(err.contains("no approval from one of the repo's reviewers"), "{err}");
+        assert_eq!(f.entry("agent/b").approved.as_deref(), Some(fix.as_str()));
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/b").state, "dropped", "the unreviewed head still never lands");
+    }
+
+    #[test]
+    fn a_new_head_one_reviewer_approves_and_another_asks_changes_on_is_never_taken() {
+        // mf-4ep3: an approval counts only with no "changes" standing on that sha. Not at the
+        // approval, not on queueing it again, and not at its turn: it drops as never reviewed.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\", \"rev2\"]\n");
+        let old = f.commit("agent/b", Some("main"), "b");
+        f.note_on(&old, "refs/heads/agent/b", "pass", 1, "2999-01-01T00:00:00Z");
+        add(&f.forge, &f.owner, "r", &["agent/b".to_string()], false).unwrap();
+        step(&f.forge).unwrap();
+        let fix = f.commit_file("agent/b", Some("agent/b"), "b-fix.txt", "fixed\n");
+        f.note_on(&fix, "refs/heads/agent/b", "pass", 2, "2999-01-01T00:00:00Z");
+        let rev2 = Principal { agent: Some("rev2".into()), ..rev1() };
+        f.forge.review_with_queue(&rev2, "r", "agent/b", "changes", Some("not this".into()), true).unwrap();
+        f.forge.review_with_queue(&rev1(), "r", "agent/b", "approve", None, true).unwrap();
+        assert_ne!(f.entry("agent/b").approved.as_deref(), Some(fix.as_str()), "(a) not taken at the approval");
+        let err = format!("{:#}", add(&f.forge, &f.owner, "r", &["agent/b".to_string()], false).unwrap_err());
+        assert!(err.contains("no approval from one of the repo's reviewers"), "(b) {err}");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "dropped", "(c) {e:?}");
+        assert!(e.why.contains("never reviewed"), "(c) {}", e.why);
+    }
+
+    #[test]
+    fn queueing_again_with_an_unreadable_repo_config_refuses_the_renewal() {
+        // mf-4ep3: who may approve comes from main's .mf/config.toml; unread, it is not "no
+        // reviewers" (where queueing is the acceptance): the renewal is refused, saying why.
+        let f = fx();
+        let old = f.commit("agent/b", Some("main"), "b");
+        f.note_on(&old, "refs/heads/agent/b", "pass", 1, "2999-01-01T00:00:00Z");
+        add(&f.forge, &f.owner, "r", &["agent/b".to_string()], false).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = 5\n");
+        let fix = f.commit_file("agent/b", Some("agent/b"), "b-fix.txt", "fixed\n");
+        f.note_on(&fix, "refs/heads/agent/b", "pass", 2, "2999-01-01T00:00:00Z");
+        let err = format!("{:#}", add(&f.forge, &f.owner, "r", &["agent/b".to_string()], false).unwrap_err());
+        assert!(err.contains("can't be read"), "{err}");
+        assert_eq!(f.entry("agent/b").approved.as_deref(), Some(old.as_str()), "not renewed");
+    }
+
+    #[test]
+    fn a_drop_names_no_developer_as_the_reviewer_for_its_own_approval() {
+        // mf-4ep3: only a counting verdict (a repo reviewer's or an owner's) makes its actor the
+        // branch's reviewer; dev1's approval of its own branch tells dev1 as owner, not reviewer.
+        let (f, got) = notice_fixture("agent/mf-9-e");
+        f.commit("agent/mf-9-e", Some("main"), "e");
+        f.forge.request_review(&dev1(), "r", "agent/mf-9-e", None, None).unwrap();
+        f.forge.review_with_queue(&dev1(), "r", "agent/mf-9-e", "approve", None, true).unwrap();
+        f.queue("agent/mf-9-e");
+        step(&f.forge).unwrap();
+        f.commit_file("agent/mf-9-e", Some("agent/mf-9-e"), "e2.txt", "more\n");
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/mf-9-e").state, "dropped");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let drops = loop {
+            let d: Vec<serde_json::Value> = got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "queue_dropped").cloned().collect();
+            if d.len() >= 2 {
+                break d;
+            }
+            assert!(std::time::Instant::now() < deadline, "not two queue_dropped messages: {:?}", got.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let told = drops[0]["body"]["told"].as_array().unwrap().clone();
+        assert!(told.iter().all(|t| t["as"] != "reviewer"), "{told:?}");
+        assert!(got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "queue_dropped").all(|m| m["body"]["you"] != "reviewer"), "{:?}", got.lock().unwrap());
+    }
+
+    #[test]
+    fn a_push_approved_only_by_its_own_developer_still_drops_and_its_owner_and_reviewer_hear_it() {
+        // mf-14i7 kept: the developer's own approval of the head it pushed is no review. The drop
+        // tells the queuer, the owner and the branch's reviewer (mf-4ep3), not just the record.
+        let (f, got) = notice_fixture("agent/mf-9-d");
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        crate::store::identity_set(&crate::store::open(&f.forge.root.dir).unwrap(), "rev1", crate::wake::WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
+        f.commit("agent/mf-9-d", Some("main"), "d");
+        f.forge.request_review(&dev1(), "r", "agent/mf-9-d", None, None).unwrap();
+        f.forge.review_with_queue(&rev1(), "r", "agent/mf-9-d", "approve", None, true).unwrap();
+        f.queue("agent/mf-9-d");
+        step(&f.forge).unwrap();
+        let pushed = f.commit_file("agent/mf-9-d", None, "d2.txt", "more\n");
+        f.note(&pushed, "pass", 9, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&dev1(), "r", "agent/mf-9-d", "approve", None, true).unwrap();
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/mf-9-d");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("never reviewed"), "{}", e.why);
+        // The review notices come first and asynchronously too: wait for the three drops.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let seen = loop {
+            let seen = got.lock().unwrap().clone();
+            if seen.iter().filter(|m| m["body"]["kind"] == "queue_dropped").count() >= 3 {
+                break seen;
+            }
+            assert!(std::time::Instant::now() < deadline, "not three queue_dropped messages: {seen:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut to: Vec<(String, String)> = seen.iter().filter(|m| m["body"]["kind"] == "queue_dropped").map(|m| (m["to"].as_str().unwrap().to_string(), m["body"]["you"].as_str().unwrap_or("").to_string())).collect();
+        to.sort();
+        assert_eq!(
+            to,
+            [
+                ("spiffe://t/z/wicket-dev/a/dev1".to_string(), "owner".to_string()),
+                ("spiffe://t/z/wicket-review/a/rev1".to_string(), "reviewer".to_string()),
+                ("spiffe://t/z/wicket-review/a/reviewer".to_string(), "queuer".to_string()),
+            ],
+            "{seen:?}"
+        );
+    }
+
     #[test]
     fn a_clean_rebase_of_a_queued_branch_stays_queued_and_a_moved_base_is_no_new_head() {
         // mf-14i7: the same patch on a new base (a rebase, or main moving under the entry) is the
@@ -2874,6 +3063,27 @@
             .unwrap()
             .execute("INSERT INTO passkeys (id, user, x, y, sign_count, name, created) VALUES ('AAAA', 'alex', ?1, ?1, 0, 'test', '2026-12-22T00:00:00Z')", [vec![1u8; 32]])
             .unwrap();
+    }
+
+    #[test]
+    fn an_approved_new_head_that_changes_protected_files_still_asks_the_passkey() {
+        // mf-4ep3: a reviewer's approval takes a moved head, but never past the passkey: a new
+        // version of a human-only file is asked again (mf-sxdi.1), at the approval and at the turn.
+        let f = fx();
+        let (head, _) = human_only_branch(&f);
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        passkey_approved(&f, "refs/heads/agent/human", &head);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        step(&f.forge).unwrap();
+        let head2 = f.commit_file("agent/human", Some("agent/human"), ".mf/workflows/build.yml", "name: build\njobs: {}\n");
+        f.note_on(&head2, "refs/heads/agent/human", "pass", 5, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&rev1(), "r", "agent/human", "approve", None, true).unwrap();
+        assert_ne!(f.entry("agent/human").approved.as_deref(), Some(head2.as_str()), "not taken at the approval: its passkey is asked first");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("passkey approval: asked again"), "{}", e.why);
     }
 
     fn human_only_branch(f: &crate::testfx::Fx) -> (String, Vec<String>) {

@@ -961,6 +961,13 @@ impl Forge {
         mark_queue_dirty(&self.root.dir, repo_name);
         // Do not hold the write lock across the merge queue's own lock (mf-wbi.4).
         drop(_g);
+        // A queued branch's new head, approved: its entry takes it (mf-4ep3), as the queue would at
+        // its turn, so the queue page shows the head it will build.
+        if verdict == "approve"
+            && let Err(e) = crate::merge_queue::approved_while_queued(self, repo_name, &full, &sha)
+        {
+            eprintln!("mf: {repo_name}: approving {full}: its queue entry: {e:#}");
+        }
         if verdict == "approve" && !no_queue {
             let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
             if !conf.reviewers.is_empty() {

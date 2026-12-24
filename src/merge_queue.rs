@@ -361,10 +361,24 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
     let tx = c.unchecked_transaction()?;
     let mut added = vec![];
     let mut pending = vec![];
+    let mut renewed = false;
     for b in branches {
         let full = if b.starts_with("refs/") { b.clone() } else { format!("refs/heads/{b}") };
         let sha = shas[&full].clone();
-        if q.iter().any(|e| e.open() && e.repo == repo && e.git_ref == full) {
+        if let Some(e) = q.iter().find(|e| e.open() && e.repo == repo && e.git_ref == full) {
+            // Queued again on a head it moved to (mf-4ep3): the entry takes it when it is approved
+            // and green, or the call fails saying why, so a head its record doesn't hold isn't
+            // left to drop at its turn while the command said it was queued.
+            if let Some(why) = renew_head(forge, &r, &ci, e, &sha, on_behalf_of.unwrap_or(by))? {
+                bail!("{b} is queued on {}, not its head {}: {why}", e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref()).map(|s| &s[..12.min(s.len())]).unwrap_or("?"), &sha[..12.min(sha.len())]);
+            }
+            if e.approved.as_deref() != Some(sha.as_str()) {
+                tx.execute("UPDATE merge_queue SET approved = ?1 WHERE id = ?2", rusqlite::params![sha, e.id])?;
+                if e.state == "queued" {
+                    tx.execute("UPDATE merge_queue SET sha = ?1 WHERE id = ?2", rusqlite::params![sha, e.id])?;
+                }
+                renewed = true;
+            }
             // It is in the queue: a request to queue it when green has nothing left to do.
             tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, full])?;
             continue;
@@ -431,10 +445,41 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         added.push(e);
     }
     tx.commit()?;
-    if !added.is_empty() || !pending.is_empty() {
+    if !added.is_empty() || !pending.is_empty() || renewed {
         crate::base::mark_queue_dirty(&forge.root.dir, repo);
     }
     Ok((added, pending))
+}
+
+/// Why a queued entry can't take `sha`, its branch's head, when it is queued again (mf-4ep3);
+/// None when it already holds it or may take it: approved by one of the repo's reviewers or an
+/// owner (in a repo with `reviewers`), its own CI green on it, and no human-only path waiting for
+/// a passkey. In a repo without `reviewers`, queueing it is the acceptance, and no weaker than a
+/// fresh `mf merge --queue` there: the queue's add is refused to a developer's (--no-merge)
+/// token by the server, so only a token that may merge renews, and the head needs its own CI
+/// green and its passkey as a new entry does (stricter: --force doesn't skip CI here).
+fn renew_head(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, e: &Entry, sha: &str, user: &str) -> Result<Option<String>> {
+    let held = e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref().filter(|_| e.state == "queued"));
+    if held.is_none_or(|h| h == sha) {
+        return Ok(None);
+    }
+    // An unreadable config is not "no reviewers": the renewal is refused, saying why.
+    let conf = match crate::repoconf::RepoConfig::load(repo_dir) {
+        Ok(c) => c,
+        Err(x) => return Ok(Some(format!("main's {} can't be read ({x:#}), so who may approve it is unknown", crate::repoconf::PATH))),
+    };
+    let needs_review = !conf.reviewers.is_empty();
+    if needs_review && approval_of(forge, repo_dir, sha).is_none() {
+        return Ok(Some("the new head has no approval from one of the repo's reviewers: ask for a review of it, then queue it again".into()));
+    }
+    match own_ci(ci, e.git_ref.trim_start_matches("refs/heads/"), sha)? {
+        OwnCi::Pass => {}
+        OwnCi::Pending(why) | OwnCi::Failed(why) => return Ok(Some(format!("{why}; queue it again once it passes"))),
+    }
+    if let Some(paths) = passkey_needed(forge, repo_dir, &e.repo, &e.git_ref, sha, user)? {
+        return Ok(Some(format!("the new head changes human-only paths ({}) and needs {user}'s passkey approval of it first", paths.join(", "))));
+    }
+    Ok(None)
 }
 
 /// Records a `--when-green` request on its own (its own short transaction).
@@ -2181,7 +2226,69 @@ fn unaccepted_head(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, head: 
         e.approved = Some(head.to_string());
         return None;
     }
-    Some(format!("its head moved to {} after it was queued, and the new commits were never reviewed: a token that may not merge pushed them; ask for a review of the new head", &head[..12.min(head.len())]))
+    let short = &head[..12.min(head.len())];
+    // Approved since (mf-4ep3): the new head is accepted as `mf merge --queue` would take it, on a
+    // reviewer's (or an owner's) approval of exactly it and its own CI green. Its protected
+    // paths are checked after this, as for any moved head (the caller's passkey check).
+    if let Some(approver) = approval_of(forge, repo, head) {
+        let ci = crate::ci_results::CiNotes::new(forge, repo);
+        return match own_ci(&ci, e.git_ref.trim_start_matches("refs/heads/"), head) {
+            Ok(OwnCi::Pass) => {
+                e.approved = Some(head.to_string());
+                None
+            }
+            Ok(OwnCi::Failed(why)) => Some(format!("its head moved to {short} after it was queued; {approver} approved it, but {why}")),
+            Ok(OwnCi::Pending(why)) => {
+                // Queued when green: the request queues the approved head by itself once its CI passes.
+                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: head.to_string(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now() };
+                if let Err(x) = record_when_green(forge, &w) {
+                    eprintln!("mf merge queue: {name}: recording {}'s approved head: {x:#}", e.git_ref);
+                }
+                Some(format!("its head moved to {short} after it was queued; {approver} approved it, and {why}: it queues by itself once green"))
+            }
+            Err(x) => Some(format!("its head moved to {short} after it was queued; {approver} approved it, but its own CI can't be read: {x:#}")),
+        };
+    }
+    Some(format!("its head moved to {short} after it was queued, and the new commits were never reviewed: a token that may not merge pushed them; ask for a review of the new head"))
+}
+
+/// Who approved exactly `head` in a way that lets the queue take it (mf-4ep3): one of the repo's
+/// `reviewers` (main's `.mf/config.toml`) or an owner, with the verdicts on it approved (no
+/// "changes" standing). None: no such approval. A developer's own approval doesn't count, so a
+/// token that may not merge can't approve its own push in (mf-14i7).
+fn approval_of(forge: &Forge, repo: &Path, head: &str) -> Option<String> {
+    let reviews = forge.reviews(repo, head).ok()?;
+    if !crate::base::approved(&reviews, head) {
+        return None;
+    }
+    let conf = crate::repoconf::RepoConfig::load_or_default(repo);
+    reviews.iter().rev().find(|r| r.sha == head && r.verdict == "approve" && (conf.reviewers.contains(&r.actor) || r.role == Role::Owner)).map(|r| r.actor.clone())
+}
+
+/// A queued branch's head was just approved (mf-4ep3): the entry takes it now when it is
+/// ready as it stands (an approval that counts, its own CI green, no protected path to ask a
+/// passkey for); otherwise the entry's turn decides (`unaccepted_head`). True if it took it.
+pub fn approved_while_queued(forge: &Forge, repo_name: &str, full: &str, sha: &str) -> Result<bool> {
+    let _g = FILE.lock().unwrap();
+    let mut q = load(forge)?;
+    let Some(e) = q.iter_mut().find(|e| e.open() && e.repo == repo_name && e.git_ref == full) else { return Ok(false) };
+    if e.approved.as_deref() == Some(sha) {
+        return Ok(false);
+    }
+    let r = forge.repo(repo_name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    if crate::refs::BareRefs::new(&r).resolve(full)?.as_deref() != Some(sha) || approval_of(forge, &r, sha).is_none() {
+        return Ok(false);
+    }
+    if !matches!(own_ci(&crate::ci_results::CiNotes::new(forge, &r), full.trim_start_matches("refs/heads/"), sha)?, OwnCi::Pass) {
+        return Ok(false);
+    }
+    let user = e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone());
+    if passkey_needed(forge, &r, repo_name, full, sha, &user)?.is_some() {
+        return Ok(false);
+    }
+    e.approved = Some(sha.to_string());
+    save_changed(forge, &[&*e])?;
+    Ok(true)
 }
 
 fn rebuild_candidate(
@@ -2276,7 +2383,16 @@ fn rebuild_open_candidates(
         // (mf-sxdi.1): the entry drops, and mf asks again and queues it by itself on approval.
         if checked.as_deref().is_some_and(|h| h != head) {
             let user = e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone());
-            if let Ok(Some(paths)) = passkey_needed(forge, repo, name, &e.git_ref, &head, &user) {
+            let needed = match passkey_needed(forge, repo, name, &e.git_ref, &head, &user) {
+                Ok(n) => n,
+                // Unread is not unprotected (mf-4ep3): a moved head whose protected paths can't be
+                // checked is not taken.
+                Err(x) => {
+                    drop_entry(forge, name, seams, repo, e, format!("its head moved to {} and its protected paths can't be checked ({x:#}): queue it again", &head[..12.min(head.len())]));
+                    continue;
+                }
+            };
+            if let Some(paths) = needed {
                 let url = ask_passkey(forge, repo, name, &e.git_ref, &head, &paths, &user, &e.by);
                 let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: head.clone(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now() };
                 if let Err(x) = record_when_green(forge, &w) {

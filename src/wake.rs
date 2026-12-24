@@ -616,6 +616,14 @@ pub fn queue_notice(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &s
         if let Some(o) = &owner {
             who.push((o.clone(), "owner"));
         }
+        // A drop also tells the branch's reviewer, the actor of its latest verdict (mf-4ep3): a
+        // head that moved after their approval needs them to look again, and the queuer is not
+        // always the reviewer.
+        if kind == "queue_dropped"
+            && let Some(r) = branch_reviewer(&root, &repo, &full_ref)
+        {
+            who.push((r, "reviewer"));
+        }
         let mut to: Vec<(String, Vec<&str>)> = vec![];
         for (actor, role) in &who {
             let Some(id) = crate::store::identity(&c, actor, WICKET).ok().flatten() else { continue };
@@ -642,6 +650,17 @@ pub fn queue_notice(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &s
             (t, b)
         }).collect());
     });
+}
+
+/// A branch's reviewer: the actor of the latest verdict (approve or changes) on its open review
+/// whose verdict counts (one of the repo's `reviewers`, or an owner). None for a branch with only
+/// others' verdicts: a developer's own approval doesn't make it the reviewer.
+fn branch_reviewer(root: &Root, repo: &str, full_ref: &str) -> Option<String> {
+    let dir = crate::base::repo(root, repo).ok()?;
+    let (_, _, doc) = crate::review::of_branch(&dir, full_ref).ok()??;
+    let reviewers = crate::repoconf::RepoConfig::load_or_default(&dir).reviewers;
+    let verdicts: Vec<&crate::base::Review> = doc.verdicts.iter().filter(|v| matches!(v.verdict.as_str(), "approve" | "changes")).collect();
+    verdicts.iter().rev().find(|v| reviewers.contains(&v.actor) || v.role == crate::config::Role::Owner).map(|v| v.actor.clone())
 }
 
 /// A review was asked for on a branch (mf-a2w): tell the branch's own reviewer, the session that
