@@ -90,6 +90,9 @@ fn the_deploy_room_preflight_handles_no_room_and_room() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("no room turns CI's drain on"), "{stdout}");
     assert!(stdout.contains("no retry-timer or deferral wording"), "{stdout}");
+    // mf-9ycu: nothing is stopped during wicket's hourly store collection, with the drain kept leased.
+    assert!(stdout.contains("ok   mf is deployed after the window"), "{stdout}");
+    assert!(stdout.contains("ok   CI's drain lease is renewed while it waits for the window"), "{stdout}");
 }
 
 #[test]

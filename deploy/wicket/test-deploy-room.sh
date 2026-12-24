@@ -81,6 +81,7 @@ case $cmd in
     room=$(printf '%s\n' "$cmd" | sed -n "s/.*--workdir '\([^']*\)'.*/\1/p")
     cp "$room/check.yaml" "$T/probe.yaml"
     echo probe >> "$T/log"
+    cat "$T/clock" > "$T/probe-at"
     n=$(cat "$T/probes" 2>/dev/null || echo 0)
     n=$((n + 1))
     printf '%s\n' "$n" > "$T/probes"
@@ -125,6 +126,7 @@ case "$man" in */mf.yaml) ;; *) echo "manifest argument is $man" >&2; exit 2 ;; 
 c=$(basename "$(dirname "$man")")
 if [ "$kind" = deploy ] && [ -n "${REFUSE:-}" ]; then echo "wicket: manifest refused" >&2; exit 1; fi
 echo "program $kind mf $c" >> "$T/log"
+cat "$T/clock" > "$T/deploy-at"
 [ -e "$T/restarted" ] || : > "$T/restarted"
 if [ "$c" != "${BAD_SHA:-none}" ]; then
   n=$(cat "$T/runs" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\n' "$n" > "$T/runs"
@@ -169,9 +171,12 @@ unset MF_JOB MF_SHA MF_BASE MF_REF MF_CA_FILE MF_TOKEN_FILE MF_DEPLOY_PREPARE_ON
   RESERVE MF_DEPLOY_WINDOW_S MF_DEPLOY_WAIT_POLL_S MF_DEPLOY_NOW LOG_MSG MOVE_AT UNBUILT \
   ROOM_MODE MAIN_MOVED DRAIN_ON_FAIL PROG BAD_SHA REFUSE SUDO_REFUSE MF_NODE NOHOLDER UNIT_ACTIVE MF_DEPLOY_INSTALL
 export MF_DEPLOY_WINDOW_S=0   # no grouping unless a case asks (14)
+# No wait for wicket's store collection unless a case asks (15): the real clock's minute must not
+# change what the other cases see.
+export MF_DEPLOY_STORE_FROM=0 MF_DEPLOY_STORE_TO=0
 export MF_DEPLOY_HEALTH_TRIES=3 MF_DEPLOY_HEALTH_POLL_S=1
 export MF_URL=https://mf.test MF_TOKEN=x MF_SHARE="$T/share" PATH="$T/bin:$PATH"
-reset_t() { rm -rf "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote" "$T/seen-next-deploy"; }
+reset_t() { rm -rf "$T/probe-at" "$T/deploy-at" "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote" "$T/seen-next-deploy"; }
 run_deploy() { sh "$here/deploy.sh"; }
 
 # 0. The false timer wording is gone and no deferral counter remains.
@@ -446,6 +451,72 @@ env MF_DEPLOY_WINDOW_S=1800 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out14h" 2>&1
 check "a first deploy is at once" "$(cat "$T/share/wicket/deployed")" "$SHA"
 reset_t
 if env MF_DEPLOY_WINDOW_S=x sh "$here/deploy.sh" > "$T/out14i" 2>&1; then echo "FAIL a bad window exited 0"; fail=1; else echo "ok   a bad window is rejected"; fi
+
+# 15. wicket's hourly store collection (mf-9ycu): nothing is stopped while the UTC minute is in
+# [MF_DEPLOY_STORE_FROM, MF_DEPLOY_STORE_TO). The test's clock is set to a minute of the hour.
+at_minute() { h=$(( $(/bin/date +%s) / 3600 * 3600 )); echo $((h + $1 * 60 + ${2:-0})) > "$T/clock"; }
+minute_of() { echo $(( ($(cat "$1") / 60) % 60 )); }
+store() { env MF_DEPLOY_STORE_FROM=30 MF_DEPLOY_STORE_TO=46 MF_DEPLOY_STORE_POLL_S=30 "$@"; }
+# 15a. Inside the window: it says so, waits until :46, and only then probes and deploys.
+reset_t; at_minute 35
+store ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out15a" 2>&1 || { echo "FAIL a deploy in the store window exited $?"; cat "$T/out15a"; fail=1; }
+check "it says it waits for wicket's store collection" "$(grep -c "deploy: waiting for wicket's hourly store collection (until :46 UTC)" "$T/out15a" || true)" 1
+check "the room probe runs after the window" "$(minute_of "$T/probe-at")" 46
+check "mf is deployed after the window" "$(minute_of "$T/deploy-at")" 46
+check "the commit is deployed" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)" "$SHA"
+# 15b. Outside it: no wait.
+reset_t; at_minute 10
+store ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out15b" 2>&1 || { echo "FAIL a deploy outside the store window exited $?"; fail=1; }
+check "outside the window it doesn't wait" "$(grep -c 'store collection' "$T/out15b" || true)/$(minute_of "$T/deploy-at")" "0/10"
+# 15c. Waiting for room runs into the window: it waits again before stopping mf, CI's drain still
+# leased (renewed each look), and turns the drain off at the end.
+reset_t; at_minute 29 55
+store ROOM_MODE=once MF_DEPLOY_ROOM_WAIT_S=600 MF_DEPLOY_ROOM_POLL_S=10 MF_DEPLOY_ROOM_DRAIN_LEASE_S=300 sh "$here/deploy.sh" > "$T/out15c" 2>&1 || { echo "FAIL a room wait into the store window exited $?"; cat "$T/out15c"; fail=1; }
+check "the probe that found room ran at :30" "$(minute_of "$T/probe-at")" 30
+check "mf is deployed only after the window" "$(minute_of "$T/deploy-at")" 46
+n=$(grep -c "^mf ci drain --for 300 --except microforge@$SHA\$" "$T/log" || true)
+[ "$n" -ge 30 ] && echo "ok   CI's drain lease is renewed while it waits for the window ($n)" || { echo "FAIL drain renewals during the store wait: $n"; fail=1; }
+check "the drain is turned off once, after the deploy" "$(grep -c '^mf ci drain --off$' "$T/log" || true)" 1
+off=$(line 'mf ci drain --off' 1); dep=$(line "program deploy mf $SHA" 1)
+[ -n "$off" ] && [ -n "$dep" ] && [ "$dep" -lt "$off" ] && echo "ok   deploy, then drain off" || { echo "FAIL order: $(events)"; fail=1; }
+# 15d. A deploy job whose main moves on while it waits leaves the restart to the newer commit.
+reset_t; at_minute 40
+store MF_JOB=1 MF_SHA=$SHA MAIN_MOVED=1 MOVE_AT=3 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out15d" 2>&1 || { echo "FAIL a superseded job in the store window exited $?"; cat "$T/out15d"; fail=1; }
+grep -q "moved past $SHA while waiting for wicket's store collection; not restarting" "$T/out15d" && echo "ok   main moving on during the wait: not restarting" || { echo "FAIL 15d output: $(cat "$T/out15d")"; fail=1; }
+check "the superseded job probes and restarts nothing" "$(events | grep -c '^probe$\|^program ' || true)" 0
+# 15f. A window across the hour (50 to 10): at :55 it waits until :10 (mf-9ycu review), and says
+# :10, not a minute past the hour's end.
+reset_t; at_minute 55
+env MF_DEPLOY_STORE_FROM=50 MF_DEPLOY_STORE_TO=10 MF_DEPLOY_STORE_POLL_S=30 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out15f" 2>&1 || { echo "FAIL a deploy in a window across the hour exited $?"; cat "$T/out15f"; fail=1; }
+check "a window across the hour waits and says until when" "$(grep -c 'store collection (until :10 UTC)' "$T/out15f" || true)" 1
+check "a window across the hour deploys at its end" "$(minute_of "$T/deploy-at")" 10
+reset_t; at_minute 30
+env MF_DEPLOY_STORE_FROM=50 MF_DEPLOY_STORE_TO=10 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out15g" 2>&1 || { echo "FAIL a deploy outside a window across the hour exited $?"; fail=1; }
+check "outside a window across the hour: no wait" "$(grep -c 'store collection' "$T/out15g" || true)/$(minute_of "$T/deploy-at")" "0/30"
+# 15g. The default window starts two minutes early, at :28, and ends at :46; a window to the hour (45 and 0) says :00.
+reset_t; at_minute 28 10
+env -u MF_DEPLOY_STORE_FROM -u MF_DEPLOY_STORE_TO MF_DEPLOY_STORE_POLL_S=30 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out15h" 2>&1 || { echo "FAIL a deploy at :28 with the default window exited $?"; cat "$T/out15h"; fail=1; }
+check "the default window holds a deploy at :28 until :46" "$(grep -c 'until :46 UTC' "$T/out15h" || true)/$(minute_of "$T/deploy-at")" "1/46"
+reset_t; at_minute 50
+env MF_DEPLOY_STORE_FROM=45 MF_DEPLOY_STORE_TO=0 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out15i" 2>&1 || true
+check "a window to the hour's end says :00" "$(grep -c 'until :00 UTC' "$T/out15i" || true)/$(minute_of "$T/deploy-at")" "1/0"
+# 15h. A store poll longer than half the drain lease still renews the lease in time.
+reset_t; at_minute 29 55
+env MF_DEPLOY_STORE_FROM=30 MF_DEPLOY_STORE_TO=46 MF_DEPLOY_STORE_POLL_S=600 ROOM_MODE=once MF_DEPLOY_ROOM_WAIT_S=600 MF_DEPLOY_ROOM_POLL_S=10 MF_DEPLOY_ROOM_DRAIN_LEASE_S=120 sh "$here/deploy.sh" > "$T/out15j" 2>&1 || { echo "FAIL a long store poll exited $?"; cat "$T/out15j"; fail=1; }
+n=$(grep -c "^mf ci drain --for 120 --except microforge@$SHA\$" "$T/log" || true)
+[ "$n" -ge 16 ] && echo "ok   a long store poll is capped at half the lease ($n renewals)" || { echo "FAIL renewals with a long store poll: $n"; fail=1; }
+# 15i. Leading zeros are decimal (08 is 8, not a bad octal number that ends the deploy mid-wait).
+reset_t; at_minute 5
+env MF_DEPLOY_STORE_FROM=00 MF_DEPLOY_STORE_TO=08 MF_DEPLOY_STORE_POLL_S=030 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out15k" 2>&1 || { echo "FAIL a window with leading zeros exited $?"; cat "$T/out15k"; fail=1; }
+check "a window with leading zeros waits until :08 and deploys then" "$(grep -c 'until :08 UTC' "$T/out15k" || true)/$(minute_of "$T/deploy-at")" "1/8"
+# 15e. A bad window or poll is rejected.
+for bad in "MF_DEPLOY_STORE_FROM=x" "MF_DEPLOY_STORE_TO=60" "MF_DEPLOY_STORE_FROM=60" "MF_DEPLOY_STORE_FROM=-1" "MF_DEPLOY_STORE_POLL_S=0"; do
+  reset_t
+  if env "$bad" sh "$here/deploy.sh" > "$T/out15e" 2>&1; then echo "FAIL $bad exited 0"; fail=1
+  elif grep -q "deploy: MF_DEPLOY_STORE_.* must be" "$T/out15e"; then echo "ok   $bad is rejected"
+  else echo "FAIL $bad: $(cat "$T/out15e")"; fail=1; fi
+done
+/bin/date +%s > "$T/clock"
 
 # 11. mf.yaml: the restart backoff is short for a forge, and the coordinators may reach forge.mf.
 grep -Eq '^  restart: \{ min_wait: 5s, max_wait: 1m \}' "$here/mf.yaml" && echo "ok   mf.yaml sets a short restart backoff" || { echo "FAIL mf.yaml restart backoff"; fail=1; }

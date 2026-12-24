@@ -106,6 +106,28 @@ wait_poll=${MF_DEPLOY_WAIT_POLL_S:-30}
 case "$window" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_WINDOW_S must be seconds (0 or more)" >&2; exit 1 ;; esac
 case "$wait_poll" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_WAIT_POLL_S must be seconds (1 or more)" >&2; exit 1 ;; esac
 [ "$wait_poll" -ge 1 ] || { echo "deploy: MF_DEPLOY_WAIT_POLL_S must be seconds (1 or more)" >&2; exit 1; }
+# wicket's hourly store collection (mf-9ycu, until wicket fixes it): from about :30 to :44 UTC it
+# holds wicket's reconcile pass, so a `wicket program deploy` then stops the old mf and can't start
+# the new one, and the health check rolls back a good build (main 0ec898c, run 10585: stopped at
+# 06:41:20Z, reconcile held until 06:44:19Z). So nothing is stopped while the UTC minute is in
+# [MF_DEPLOY_STORE_FROM, MF_DEPLOY_STORE_TO): 28 and 46 by default, two minutes before :30 because
+# `wicket program deploy` follows the last look by some seconds. Equal turns the wait off; FROM
+# after TO is a window across the hour (50 and 10: :50 to :10; 45 and 0: :45 to the hour).
+# MF_DEPLOY_STORE_POLL_S (30) apart it looks again. Leading zeros are dropped (08 is 8: dash's
+# $((08)) is an illegal octal number). Remove this once wicket's collection no longer holds the
+# reconcile pass.
+store_from=${MF_DEPLOY_STORE_FROM:-28}
+store_to=${MF_DEPLOY_STORE_TO:-46}
+store_poll=${MF_DEPLOY_STORE_POLL_S:-30}
+for v in "$store_from" "$store_to"; do
+  case "$v" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_STORE_FROM and MF_DEPLOY_STORE_TO must be minutes (0 to 59)" >&2; exit 1 ;; esac
+  [ "$v" -le 59 ] || { echo "deploy: MF_DEPLOY_STORE_FROM and MF_DEPLOY_STORE_TO must be minutes (0 to 59)" >&2; exit 1; }
+done
+case "$store_poll" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_STORE_POLL_S must be seconds (1 or more)" >&2; exit 1 ;; esac
+[ "$store_poll" -ge 1 ] || { echo "deploy: MF_DEPLOY_STORE_POLL_S must be seconds (1 or more)" >&2; exit 1; }
+# Decimal: drop leading zeros (all digits by now), so shell arithmetic doesn't read 08 as octal.
+decimal() { d=${1#"${1%%[!0]*}"}; echo "${d:-0}"; }
+store_from=$(decimal "$store_from") store_to=$(decimal "$store_to") store_poll=$(decimal "$store_poll")
 urgent() {
   base=$(cat "$SHARE/deployed" 2>/dev/null || true)
   msgs=$(git -C "$work" log --format=%B "${base:-$sha}..$sha" 2>/dev/null) || msgs=
@@ -189,6 +211,46 @@ still_current() {
 }
 if ! still_current; then
   echo "deploy: main or the deployed commit moved past $sha; not restarting" >&2
+  exit 0
+fi
+
+# The UTC minute from the epoch (Unix time has no leap seconds), so a test's clock drives it too.
+in_store_window() {
+  m=$(( ($(date +%s) / 60) % 60 ))
+  if [ "$store_from" -le "$store_to" ]; then
+    [ "$m" -ge "$store_from" ] && [ "$m" -lt "$store_to" ]
+  else
+    # Across the hour: from FROM to :59, then :00 to TO.
+    [ "$m" -ge "$store_from" ] || [ "$m" -lt "$store_to" ]
+  fi
+}
+# Waits out wicket's store collection (above), keeping CI's drain leased when this deploy holds it.
+# store_waited=1 when it waited, so the caller looks at main again.
+store_waited=0
+wait_store_window() {
+  store_waited=0
+  in_store_window || return 0
+  store_waited=1
+  echo "deploy: waiting for wicket's hourly store collection (until :$(printf '%02d' $((store_to % 60))) UTC), so the old mf isn't stopped while wicket can't start the new one" >&2
+  # With CI drained, look at least twice a lease, so the lease never lapses between renewals.
+  pause=$store_poll
+  if [ "${drain_on:-0}" = 1 ] && [ "$pause" -gt $((lease_s / 2)) ]; then pause=$((lease_s / 2)); fi
+  [ "$pause" -ge 1 ] || pause=1
+  while in_store_window; do
+    sleep "$pause"
+    if [ "${drain_on:-0}" = 1 ]; then
+      if ! renewed=$(timeout 15 "$new/program/mf" ci drain --for "$lease_s" --except "$except" 2>&1); then
+        echo "deploy: renewing CI's drain lease failed while waiting for wicket's store collection; old mf still serving: $(printf '%s\n' "$renewed" | tail -3 | tr '\n' ' ')" >&2
+        exit 1
+      fi
+    fi
+  done
+  echo "deploy: wicket's store collection window is over" >&2
+}
+# Before the room probe, so its answer is fresh when mf is stopped.
+wait_store_window
+if [ "$store_waited" = 1 ] && ! still_current; then
+  echo "deploy: main or the deployed commit moved past $sha while waiting for wicket's store collection; not restarting" >&2
   exit 0
 fi
 
@@ -306,6 +368,13 @@ rm -rf "$room" "$SHARE/deploy-room-deferred"
 # the newer one and let the cleanup turn the drain off.
 if ! still_current; then
   echo "deploy: main or the deployed commit moved past $sha while waiting for room; not restarting" >&2
+  exit 0
+fi
+# Waiting for room may have run into wicket's store collection: wait again (CI's drain, if on,
+# stays leased), right before the old mf is stopped.
+wait_store_window
+if [ "$store_waited" = 1 ] && ! still_current; then
+  echo "deploy: main or the deployed commit moved past $sha while waiting for wicket's store collection; not restarting" >&2
   exit 0
 fi
 
