@@ -1,4 +1,4 @@
-# microforge's test job runs on GitHub's machines (mf-200p, README). Read from main only; without
+# microforge's test job runs on GitHub's machines (mf-200p, docs/manual.md). Read from main only; without
 # this file every job runs on mf's own nodes.
 repo = "public/microforge"
 jobs = ["ci/test"]

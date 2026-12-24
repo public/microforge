@@ -155,7 +155,7 @@ fn git_config(repo: &std::path::Path, args: &[&str]) -> Option<String> {
 }
 
 /// mf serve with no `[maintenance]` (mf-8qo6): the `gc.pruneExpire` a pass left in each repo goes,
-/// so git's auto gc keeps unreachable objects its own two weeks again, as the README says. Only a
+/// so git's auto gc keeps unreachable objects its own two weeks again, as docs/manual.md says. Only a
 /// value the pass marked as its own, and still unchanged, is unset. Returns the repos cleared.
 pub fn clear_own_prune_expire(root: &Root) -> Result<Vec<String>> {
     let rd = match std::fs::read_dir(root.repos_dir()) {
@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn removing_maintenance_unsets_the_prune_expire_its_pass_set_at_the_next_start() {
         // mf-8qo6: a pass persists gc.pruneExpire; with [maintenance] gone it stayed, so auto gc
-        // kept pruning at hours though the README says git keeps two weeks without the table.
+        // kept pruning at hours though the manual says git keeps two weeks without the table.
         let d = tempfile::tempdir().unwrap();
         let root = Root::new(d.path());
         root.ensure().unwrap();

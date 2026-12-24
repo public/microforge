@@ -13,7 +13,7 @@
 //!
 //! Never on main, never on a batch's first run. Tests mf quarantined are left out: they are
 //! expected to fail, and a job that stopped on one would cut its report short. mf never narrows
-//! or chooses tests itself: what a job does with the hint is its own (README, "Prior failures").
+//! or chooses tests itself: what a job does with the hint is its own (docs/manual.md, "Prior failures").
 
 use crate::ci::FailedTest;
 use anyhow::Result;

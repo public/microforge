@@ -2,7 +2,7 @@
 # microforge's CI tests step (mf-l2is): the tests a job failed before first, then the suite.
 #
 # mf may hand the job MF_PRIOR_FAILURES, a JSON Lines file naming tests it failed before, and
-# MF_BISECT=1 on a merge queue bisect retest (README, "Prior failures", mf-zgot). Then:
+# MF_BISECT=1 on a merge queue bisect retest (docs/manual.md, "Prior failures", mf-zgot). Then:
 #   1. every named test runs first, all of them, reporting each failure (no fail-fast); a name the
 #      suite no longer has is skipped;
 #   2. on a bisect retest, if any of them still failed, the job stops there, failing;

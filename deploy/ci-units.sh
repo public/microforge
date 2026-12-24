@@ -6,7 +6,7 @@
 # reused unit leaves no trace on disk (mtime unchanged, and gVisor records no atime). Cargo's
 # `--message-format=json` names every artifact of a build, reused ones too; this takes their hashes.
 #
-# The contract (README, "Warm base size"):
+# The contract (docs/manual.md, "Warm base size"):
 #   * the file is $MF_BOX/.mf-units: one unit hash (16 hex digits) per line, sorted, unique;
 #   * write it AFTER the job's cargo builds, with the SAME cargo arguments (features, --workspace,
 #     profile, --target): a unit built with other arguments has another hash and would be dropped;

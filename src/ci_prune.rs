@@ -156,7 +156,7 @@ pub fn script_for_targets(targets: &[Target]) -> String {
 }
 
 /// The file in a job box's directory that lists a build's units for any repo's job (mf-sa6t): the
-/// job runs `"$MF_UNITS_SH"` (its path is in that variable) after its builds. See the README,
+/// job runs `"$MF_UNITS_SH"` (its path is in that variable) after its builds. See docs/manual.md,
 /// "Warm base size". A box with no publishing warm directory gets a script that does nothing.
 pub const UNITS_SH_FILE: &str = ".mf-units.sh";
 
