@@ -1123,12 +1123,29 @@ fn stored_base(s3: &Client, expected: &PublicKey, key: &str) -> Result<Option<St
 /// kept backup's manifest aborts pruning before anything is deleted: failing open would delete the
 /// full a kept daily needs after one bad GET.
 fn prune_tarballs(s3: &Client, c: &BackupConfig, expected: &PublicKey, new_key: &str, new_base: Option<&str>) -> Result<usize> {
-    let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
+    let objects = s3.objects(&s3.key("mf-backup-"))?;
+    let listing: Vec<String> = objects.iter().map(|o| o.key.clone()).collect();
+    let mut tarballs: Vec<String> = listing.iter().filter(|k| is_tarball_key(k)).cloned().collect();
     tarballs.sort();
-    if tarballs.len() <= c.keep {
+    // A tarball older than this run with no manifest in the listing is what a run that failed before
+    // its signed manifest left (mf-chcz): no backup, so not counted as kept, and removed below
+    // rather than aborting every later run. Absent from the listing is the only test (a manifest
+    // that is listed but can't be read still aborts), and one a kept backup names as its base is
+    // never an orphan: that is a manifest gone from a chain, and aborts as before.
+    let have_manifest: std::collections::HashSet<&String> = listing.iter().filter(|k| k.ends_with(".manifest")).collect();
+    // Only one older than the grace (by the store's LastModified) is taken for one: a run still
+    // going has put its tarball and not its manifest yet (it signs last, after the packages and
+    // logs), and deleting that would lose the backup. A fresh manifestless tarball is neither kept
+    // nor removed.
+    let grace = orphan_grace(c);
+    let modified = |k: &String| objects.iter().find(|o| &o.key == k).map(|o| o.modified.as_str()).unwrap_or("");
+    let manifestless: Vec<String> = tarballs.iter().filter(|k| k.as_str() < new_key && !have_manifest.contains(&format!("{k}.manifest"))).cloned().collect();
+    let orphans: Vec<String> = manifestless.iter().filter(|k| older_than(modified(k), grace)).cloned().collect();
+    tarballs.retain(|k| !manifestless.contains(k));
+    if tarballs.len() <= c.keep && orphans.is_empty() {
         return Ok(0);
     }
-    let start = tarballs.len() - c.keep;
+    let start = tarballs.len().saturating_sub(c.keep);
     let mut needed: std::collections::HashSet<String> = tarballs[start..].iter().cloned().collect();
     let mut stack: Vec<String> = needed.iter().cloned().collect();
     while let Some(k) = stack.pop() {
@@ -1148,7 +1165,10 @@ fn prune_tarballs(s3: &Client, c: &BackupConfig, expected: &PublicKey, new_key: 
         };
         if let Some(b) = base {
             let bk = s3.key(&b);
-            if tarballs.binary_search(&bk).is_ok() {
+            if orphans.contains(&bk) {
+                eprintln!("mf backup: not pruning old backups: kept backup {k} needs base {b}, whose manifest is gone");
+                bail!("not pruning old backups: reading {bk}.manifest of a kept backup's base: it is not in the store");
+            } else if tarballs.binary_search(&bk).is_ok() {
                 if needed.insert(bk.clone()) {
                     stack.push(bk);
                 }
@@ -1159,10 +1179,16 @@ fn prune_tarballs(s3: &Client, c: &BackupConfig, expected: &PublicKey, new_key: 
         }
     }
     let mut gone = 0;
+    for k in &orphans {
+        eprintln!("mf backup: removing {k}: a failed run left it with no signed manifest");
+        s3.delete(k)?;
+        gone += 1;
+    }
     for k in tarballs {
         if !needed.contains(&k) {
             s3.delete(&k)?;
             s3.delete(&format!("{k}.manifest"))?;
+            eprintln!("mf backup: removed {k}: beyond the {} newest and in no kept backup's chain", c.keep);
             let bare = k.strip_prefix(&s3.key("")).unwrap_or(&k).to_string();
             for kit in s3.list(&s3.key(&format!("kits/{bare}/")))? {
                 s3.delete(&kit)?;
@@ -1184,6 +1210,25 @@ pub fn run_once(root: &Root, c: &BackupConfig) -> Result<String> {
 }
 
 fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Result<String> {
+    // One run at a time on this host: `mf backup now` and serve's schedule must not overlap, or a
+    // run's sweep could take what the other has put and not yet listed (mf-92ie).
+    std::fs::create_dir_all(&c.dir)?;
+    crate::store::with_file_lock(&c.dir.join(".backup-lock"), || run_once_locked(root, c, store))
+}
+
+/// How old an object that no manifest lists must be before a run takes it for what a failed run
+/// left: well beyond one run (a run puts its tarball and kit first and its manifest last, after
+/// the packages and logs), so a run still going is never swept (mf-92ie).
+fn orphan_grace(c: &BackupConfig) -> chrono::Duration {
+    chrono::Duration::hours(24.max(2 * c.every_hours as i64))
+}
+
+/// Whether the store's LastModified is older than `grace`. A time that doesn't parse is not old.
+fn older_than(modified: &str, grace: chrono::Duration) -> bool {
+    chrono::DateTime::parse_from_rfc3339(modified).map(|t| chrono::Utc::now() - t.with_timezone(&chrono::Utc) > grace).unwrap_or(false)
+}
+
+fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Result<String> {
     // The key is checked up front, but a missing or wrong key must not lose the data: the backup
     // still uploads the tarball, packages and restore kit, writes no manifest, and returns an
     // error at the end so the run is loud (status, notify) (mf-9e8.1 review).
@@ -1312,7 +1357,7 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     put?;
 
     let gone = prune_tarballs(&s3, c, &signing.expected, &s3.key(&name), plan.base.as_deref())?;
-    let removed = sweep_unlisted(c, &s3, &db, &pk_prefix, &have, &pending_gone)?;
+    let (removed, orphans) = sweep_unlisted(c, &s3, &db, &pk_prefix, &have, &pending_gone)?;
     // Only now that the tarball and its signed manifest are in the store does the base advance.
     let next = ChainState {
         base: Some(name.clone()),
@@ -1324,7 +1369,7 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     let kind = if plan.full { "full".to_string() } else { format!("incremental on {}", plan.base.as_deref().unwrap_or("?")) };
     let log_warn_note = if log_sync.warnings.is_empty() { String::new() } else { format!("; CI log warning(s): {}", log_sync.warnings.join("; ")) };
     Ok(format!(
-        "{name} uploaded ({kind}); {sent} package file(s) uploaded, {removed} removed; {logs_sent} log(s) uploaded, {logs_removed} removed; {gone} old tarball(s) removed from the store; {tools}; manifest {name}.manifest signed by {}{log_warn_note}",
+        "{name} uploaded ({kind}); {sent} package file(s) uploaded, {removed} removed; {logs_sent} log(s) uploaded, {logs_removed} removed; {gone} old tarball(s) removed from the store; {orphans} orphan kit/tool file(s) removed; {tools}; manifest {name}.manifest signed by {}{log_warn_note}",
         signing.id
     ))
 }
@@ -1432,17 +1477,30 @@ fn sweep_unlisted(
     pk_prefix: &str,
     have: &std::collections::HashSet<String>,
     pending_gone: &[(String, String)],
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
+    let grace = orphan_grace(c);
     let tools_prefix = s3.key("tools/mf-");
-    let tools: Vec<String> = s3.list(&tools_prefix)?;
-    if pending_gone.is_empty() && tools.len() <= 2 {
-        return Ok(0);
+    let tools: Vec<crate::s3::Object> = s3.objects(&tools_prefix)?;
+    // A kit whose backup has no manifest in the store is what a run that failed before its signed
+    // manifest left behind (mf-92ie): a candidate, removed below only if no kept manifest lists it
+    // and it is older than the grace (a run still going has put its kit and not its manifest yet).
+    let kit_prefix = s3.key("kits/");
+    let kits: Vec<crate::s3::Object> = s3.objects(&kit_prefix)?;
+    let manifests: std::collections::HashSet<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| k.ends_with(".manifest")).collect();
+    let orphan_kits: Vec<&crate::s3::Object> = kits
+        .iter()
+        .filter(|o| older_than(&o.modified, grace))
+        .filter(|o| o.key.strip_prefix(&kit_prefix).and_then(|r| r.split('/').next()).is_none_or(|b| !manifests.contains(&s3.key(&format!("{b}.manifest")))))
+        .collect();
+    let old_tools: Vec<&crate::s3::Object> = tools.iter().filter(|o| older_than(&o.modified, grace)).collect();
+    if pending_gone.is_empty() && orphan_kits.is_empty() && old_tools.is_empty() {
+        return Ok((0, 0));
     }
     let listed = match keys_in_existing_manifests(c, s3) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("mf backup: not removing files nothing lists any more: {e:#}");
-            return Ok(0);
+            return Ok((0, 0));
         }
     };
     let mut removed = 0;
@@ -1453,16 +1511,20 @@ fn sweep_unlisted(
             crate::store::gone_done(db, rel)?;
         } else if !listed.contains(key) {
             s3.delete(key)?;
+            eprintln!("mf backup: removed {key}: its version went and no kept backup lists it");
             crate::store::gone_done(db, rel)?;
             removed += 1;
         }
     }
-    for k in tools {
-        if !listed.contains(&k) {
-            s3.delete(&k)?;
+    let mut orphans = 0;
+    for o in old_tools.into_iter().chain(orphan_kits) {
+        if !listed.contains(&o.key) {
+            s3.delete(&o.key)?;
+            eprintln!("mf backup: removed {}: no kept backup lists it (left by a run that did not finish)", o.key);
+            orphans += 1;
         }
     }
-    Ok(removed)
+    Ok((removed, orphans))
 }
 
 /// What the store holds under the prefix: one line per tarball (newest last), then the package files in all.
@@ -1846,6 +1908,20 @@ mod tests {
     type FakeObjects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
     type FakeFetched = Arc<Mutex<Vec<String>>>;
 
+    /// The keys each fake store (by its url) has had put since it was made or last aged: their
+    /// LastModified is now, every other object's is long ago (mf-92ie).
+    static FRESH: Mutex<BTreeMap<String, std::collections::BTreeSet<String>>> = Mutex::new(BTreeMap::new());
+
+    fn last_modified(base: &str, key: &str) -> &'static str {
+        let fresh = FRESH.lock().unwrap().get(base).is_some_and(|s| s.contains(key));
+        if fresh { "2999-01-01T00:00:00.000Z" } else { "2020-01-01T00:00:00.000Z" }
+    }
+
+    /// Everything in the store at `endpoint` is now old (as after the grace has passed).
+    fn age_everything(endpoint: &str) {
+        FRESH.lock().unwrap().remove(endpoint);
+    }
+
     fn fake_s3() -> (String, FakeObjects) {
         let (url, objects, _fetched) = fake_s3_counted();
         (url, objects)
@@ -1858,6 +1934,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
         let objects: FakeObjects = Arc::default();
         let o = objects.clone();
+        let base = url.clone();
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
                 let url = req.url().to_string();
@@ -1867,7 +1944,7 @@ mod tests {
                 let resp = match req.method() {
                     tiny_http::Method::Get if query.contains("list-type=2") => {
                         let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
-                        let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len())).collect();
+                        let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>", v.len(), last_modified(&base, k))).collect();
                         tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
                     }
                     tiny_http::Method::Get => match m.get(&key) {
@@ -1880,6 +1957,7 @@ mod tests {
                         if key.contains(&fail) {
                             tiny_http::Response::from_string("injected failure").with_status_code(500)
                         } else {
+                            FRESH.lock().unwrap().entry(base.clone()).or_default().insert(key.clone());
                             m.insert(key, b);
                             tiny_http::Response::from_string("")
                         }
@@ -1903,6 +1981,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
         let objects: FakeObjects = Arc::default();
         let fetched: FakeFetched = Arc::default();
+        let base = url.clone();
         let o = objects.clone();
         let f = fetched.clone();
         std::thread::spawn(move || {
@@ -1914,7 +1993,7 @@ mod tests {
                 let resp = match req.method() {
                     tiny_http::Method::Get if query.contains("list-type=2") => {
                         let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
-                        let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len())).collect();
+                        let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>", v.len(), last_modified(&base, k))).collect();
                         tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
                     }
                     tiny_http::Method::Get => {
@@ -1927,7 +2006,8 @@ mod tests {
                     tiny_http::Method::Put => {
                         let mut b = vec![];
                         req.as_reader().read_to_end(&mut b).unwrap();
-                        m.insert(key, b);
+                        FRESH.lock().unwrap().entry(base.clone()).or_default().insert(key.clone());
+                            m.insert(key, b);
                         tiny_http::Response::from_string("")
                     }
                     tiny_http::Method::Delete => {
@@ -2559,6 +2639,110 @@ mod tests {
         let said = fetch(&c, Some(first), &into, Some(&fp)).unwrap();
         assert!(said.contains("1 package file(s)"), "{said}");
         assert!(into.join(format!("kits/{first}/restore.sh")).is_file());
+    }
+
+    #[test]
+    fn the_next_successful_backup_removes_the_kit_a_failed_run_left_and_keeps_every_listed_object() {
+        // mf-92ie: a run that fails before its signed manifest leaves kits/<backup>/ and maybe a
+        // tools/mf-<sha256>, which no manifest lists and nothing pruned.
+        stand_in_mf();
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let (mut c, name) = a_config_naming(d.path(), endpoint);
+        // No tarball pruning here: a manifestless tarball in the keep window is mf-chcz's.
+        c.keep = 10;
+        let fp = test_key_fingerprint(&c);
+        let (first, failed, third) = ("mf-backup-20261128T000000Z.tar.gz", "mf-backup-20261129T000000Z.tar.gz", "mf-backup-20261130T000000Z.tar.gz");
+        std::fs::write(&name, first).unwrap();
+        run_once(&root, &c).unwrap();
+        std::fs::write(&name, failed).unwrap();
+        let mut broken = c.clone();
+        broken.signing_key_file = Some(d.path().join("no-such-key.pem"));
+        assert!(run_once(&root, &broken).is_err());
+        {
+            let o = objects.lock().unwrap();
+            assert!(o.keys().any(|k| k.starts_with(&format!("mf/kits/{failed}/"))), "the failed run left its kit: {:?}", o.keys());
+            // And a binary no manifest lists.
+            drop(o);
+            objects.lock().unwrap().insert("mf/tools/mf-deadbeef".into(), b"orphan".to_vec());
+        }
+        // Within the grace the failed run's kit might be a run still going: a complete run leaves it.
+        std::fs::write(&name, third).unwrap();
+        run_once(&root, &c).unwrap();
+        assert!(objects.lock().unwrap().keys().any(|k| k.starts_with(&format!("mf/kits/{failed}/"))), "a fresh manifestless kit stays (a run may still be going)");
+        // Past the grace, the next complete run takes it.
+        age_everything(&c.s3.endpoint);
+        let fourth = "mf-backup-20261201T000000Z.tar.gz";
+        std::fs::write(&name, fourth).unwrap();
+        run_once(&root, &c).unwrap();
+        let o = objects.lock().unwrap().clone();
+        assert!(!o.keys().any(|k| k.starts_with(&format!("mf/kits/{failed}/"))), "the orphan kit is gone: {:?}", o.keys());
+        assert!(!o.contains_key("mf/tools/mf-deadbeef"), "the orphan binary is gone");
+        for b in [first, third, fourth] {
+            assert!(o.keys().any(|k| k.starts_with(&format!("mf/kits/{b}/"))), "{b}'s kit stays");
+        }
+        fetch(&c, Some(first), &d.path().join("a"), Some(&fp)).unwrap();
+        fetch(&c, Some(fourth), &d.path().join("b"), Some(&fp)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_runs_tarball_is_pruned_and_the_next_runs_succeed() {
+        // mf-chcz: a failed run leaves its tarball with no manifest. It counted as a kept backup, so
+        // pruning aborted every later run. Now the next successful run removes it.
+        stand_in_mf();
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let (c, name) = a_config_naming(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let names = ["mf-backup-20261128T000000Z.tar.gz", "mf-backup-20261129T000000Z.tar.gz", "mf-backup-20261130T000000Z.tar.gz", "mf-backup-20261201T000000Z.tar.gz"];
+        std::fs::write(&name, names[0]).unwrap();
+        run_once(&root, &c).unwrap();
+        std::fs::write(&name, names[1]).unwrap();
+        let mut broken = c.clone();
+        broken.signing_key_file = Some(d.path().join("no-such-key.pem"));
+        assert!(run_once(&root, &broken).is_err());
+        assert!(objects.lock().unwrap().contains_key(&format!("mf/{}", names[1])), "the failed run left its tarball");
+        for n in &names[2..] {
+            std::fs::write(&name, n).unwrap();
+            run_once(&root, &c).unwrap_or_else(|e| panic!("{n}: {e:#}"));
+        }
+        // Fresh, it might be a run still going (it signs last): the runs succeed and leave it.
+        assert!(objects.lock().unwrap().contains_key(&format!("mf/{}", names[1])), "a fresh manifestless tarball stays");
+        // Past the grace the next complete run removes it, with its kit.
+        age_everything(&c.s3.endpoint);
+        std::fs::write(&name, "mf-backup-20261202T000000Z.tar.gz").unwrap();
+        run_once(&root, &c).unwrap();
+        let o = objects.lock().unwrap().clone();
+        assert!(!o.contains_key(&format!("mf/{}", names[1])), "the orphan tarball is gone");
+        assert!(!o.keys().any(|k| k.starts_with(&format!("mf/kits/{}/", names[1]))), "and its kit");
+        let names = ["", "", names[3], "mf-backup-20261202T000000Z.tar.gz"];
+        for n in &names[2..] {
+            assert!(o.contains_key(&format!("mf/{n}.manifest")));
+            fetch(&c, Some(n), &d.path().join(format!("f-{n}")), Some(&fp)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_manifest_that_cannot_be_read_leaves_an_orphan_kit_in_place() {
+        stand_in_mf();
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, objects) = fake_s3();
+        let (c, name) = a_config_naming(d.path(), endpoint);
+        std::fs::write(&name, "mf-backup-20261128T000000Z.tar.gz").unwrap();
+        run_once(&root, &c).unwrap();
+        objects.lock().unwrap().insert("mf/kits/mf-backup-20261127T000000Z.tar.gz/restore.sh".into(), b"orphan".to_vec());
+        // The kept backup's manifest is damaged: nothing is judged unlisted.
+        objects.lock().unwrap().insert("mf/mf-backup-20261128T000000Z.tar.gz.manifest".into(), b"not a manifest".to_vec());
+        age_everything(&c.s3.endpoint);
+        std::fs::write(&name, "mf-backup-20261130T000000Z.tar.gz").unwrap();
+        let _ = run_once(&root, &c);
+        assert!(objects.lock().unwrap().contains_key("mf/kits/mf-backup-20261127T000000Z.tar.gz/restore.sh"), "nothing is deleted when a manifest can't be verified");
     }
 
     #[test]
