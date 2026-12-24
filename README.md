@@ -518,6 +518,48 @@ git config --global credential.https://home1.local:20000.helper \
   red main); `issue_url = "https://beads.example/microforge/{issue}"` says where an issue id in a
   branch name links, the template's `{issue}` filled in. The queue also leaves out a branch whose
   every change is already on `main`, such as one whose squashed copy was merged.
+- **Test jobs on GitHub-hosted runners (mf-200p).** Main's `.mf/github.toml` (never a branch's
+  copy): `repo = "owner/name"`, `jobs = ["ci/test"]` (`<workflow stem>/<job id>`), `home =
+  ["sec/*"]` (branches never sent), `leave_out = ["big/file"]` (paths never pushed; the job's log
+  names them) and `author_name`/`author_email` (who the pushed commits are by; else microforge
+  <mf@localhost>). It sends those jobs of a branch or queue candidate to that GitHub repo: mf
+  pushes one commit without parents, dated 1970, the tested tree with `.github/` replaced by main's
+  `.mf/workflows/github/mf.yml` (the wrapper, human-only) and the job's script in `.mf-github/`, to
+  a throwaway branch `mf/<repo>/<run>/<job>-<attempt>-<nonce>`; reads the run of exactly that
+  commit, branch, workflow and a push; writes its jobs, steps, annotations (the failed tests) and
+  logs to the job's log with a link; and deletes the branch with a push. GitHub's conclusion is the
+  verdict. Whatever else happens there (a refused push, no run, no runner, a cancelled run, no
+  answer for 10 minutes) runs the job here instead, as planned: one verdict. mf can't cancel a run
+  (its token reads Actions only): one it stopped waiting for ends at the wrapper's time limit. Never
+  there: publishing jobs, scheduled runs, a tree with a blob over 100 MiB, a repo whose
+  setting is unreadable. Main's runs go as any branch's: the setting's `jobs` alone decides, so
+  main's `ci/test` goes and its build and deploy jobs stay home. The GitHub side is `mf ci github-box --request req.json --out
+  result.json`, which pushes from a bundle of mf's commit and writes the run's verdict; `mf ci
+  github-request` writes such a request by hand, for a trial. **What goes is public**: the tree,
+  the job's steps and its log; nothing names the tested branch (the env's `MF_REF` is the throwaway
+  branch). A branch stays home if its name matches `home`, if a candidate's queue holds such a
+  branch, or if a commit of it (since main) has the line `mf: home`. That line keeps the branch home
+  only from the commit that has it: commits pushed before it may have run on GitHub already. So a
+  security fix starts on a branch whose name matches `home`, or has the line in its first commit.
+  The setting is its own file because an older mf reads a `.mf/config.toml` with a key it doesn't
+  know as broken: such an mf (a rollback) never reads `.mf/github.toml`, and only runs every job
+  here. **mf itself never reaches GitHub**: it decides, builds the commit and its bundle, and spawns
+  a small box (`mf-github`: mf's image and binary, a 512 MiB limit for packing and pushing but a
+  reserve of 128 MiB and 0.05 vCPU, as it mostly sleeps; the job's time plus 30 min) whose zone
+  alone has GitHub's reach, of the setting's repo only (`/<repo>.git/info/refs` and
+  `/<repo>.git/git-receive-pack` on github.com, GET under `/repos/<repo>/` on api.github.com, GET on
+  `*.blob.core.windows.net` for the job logs) and the token `github-write-pat` that wicket adds on
+  those same paths; no job box has either (a test checks). mf's own zone must hold the same, or
+  wicket refuses the box. The box sends its `result.json` back; mf takes a verdict only of its own
+  commit and branch. A box that ends without one, or waits over 10 minutes for room, means the job
+  runs here. If wicket refuses the box for a reason that lasts (its zone is beyond mf's: the reach
+  and token are added by hand after the deploy; or every node refuses it, as one whose CA doesn't
+  cover GitHub's hosts does), or mf's sandbox isn't `spawn`, mf's log says so in one line, GitHub is
+  off for that repo for an hour, and its jobs run here with no box asked for. Nodes short only of
+  room never turn it off. At most `[ci.spawn] github_boxes` (default 6; 0 sends nothing) run at
+  once, past which a job runs here: each is one of mf's children while it waits for GitHub, so six
+  of them leave job boxes ten of the manifest's 16 `max_children`. An mf restart ends a GitHub box
+  with its run, which is queued again; the next box deletes the branch it left.
 - `mf merge` moves `main` only to a commit with a `pass` CI note, as a fast-forward. Reviews
   (approve, changes, request) are notes for whoever reads them; they don't hold `main`.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an

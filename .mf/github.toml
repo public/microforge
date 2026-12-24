@@ -1,0 +1,6 @@
+# microforge's test job runs on GitHub's machines (mf-200p, README). Read from main only; without
+# this file every job runs on mf's own nodes.
+repo = "public/microforge"
+jobs = ["ci/test"]
+author_name = "Alex Stapleton"
+author_email = "alexs@prol.etari.at"

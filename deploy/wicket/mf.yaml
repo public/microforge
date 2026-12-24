@@ -81,6 +81,17 @@ zone:
     - { host: static.crates.io, methods: [GET, HEAD] }
     # npm's registry, for fetch boxes of web projects (mf-xxc).
     - { host: registry.npmjs.org, methods: [GET, HEAD] }
+    # mf's tests on GitHub's machines (mf-200p; Alex, 2026-12-24): test branches of public/microforge
+    # pushed and deleted, its runs read, and their logs, which GitHub keeps on Azure storage hosts
+    # whose names vary. Nothing else on GitHub. Only a child box without mounted secrets gets it: mf's
+    # own reach (own, below) stays B2 alone, since the keys it mounts may go to no other host.
+    - { host: github.com, methods: [GET, POST], paths: ["/public/microforge.git/info/refs", "/public/microforge.git/git-receive-pack"], allow_dangerous: true }
+    - { host: api.github.com, methods: [GET], paths: ["/repos/public/microforge", "/repos/public/microforge/**"] }
+    - { host: "*.blob.core.windows.net", methods: [GET] }
+  # Held for the child box that does it, never applied to mf's own requests.
+  delegate_inject:
+    - { host: github.com, header: Authorization, format: "Basic {basic:x-access-token}", secret: github-write-pat, paths: ["/public/microforge.git/info/refs", "/public/microforge.git/git-receive-pack"] }
+    - { host: api.github.com, header: Authorization, format: "Bearer {secret}", secret: github-write-pat, paths: ["/repos/public/microforge", "/repos/public/microforge/**"] }
   # What mf's own box has (wicket wk-avss5): B2 alone, so the secrets it holds are bound to the s3
   # host alone, and a small box. Its children may have anything within the zone.
   own:

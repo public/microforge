@@ -660,3 +660,26 @@ fn a_run_waiting_for_room_moves_to_the_front_behind_main_and_ahead_of_queue_and_
     let after = line.join(2, 80, "1g/1".into(), t, None, label(4, "after"));
     assert_eq!(*ids(&line).last().unwrap(), after, "a job joining after its run's mark is gone isn't first: {:?}", ids(&line));
 }
+
+#[test]
+fn a_list_of_nodes_each_refusing_for_a_lasting_reason_is_told_from_one_with_room_to_wait_for() {
+    // mf-200p: wicket-placement's own reasons. Room: "<n> vCPU, <n> MiB free", "its disk is below
+    // the floor"; one node's reasons joined with "; ".
+    use super::words::lasting_everywhere as l;
+    let n = |list: &str| format!("gateway spawn: no node of this tenant may take this box now: {list}");
+    let ca = "wicket-n2 (its CA doesn't cover github.com, *.blob.core.windows.net and its policy keeps them out)";
+    assert!(l(&n(ca)));
+    assert!(l(&n(&format!("{ca}, ovh (no label ci (wanted ci=true)), b (label zone=eu, not us), c (tainted gpu, not tolerated), d (talks protocol 3), e (not in only: x), f (runs isolation process), g (runs no isolation tier vm)"))));
+    // A node with room and a lasting reason never takes it.
+    assert!(l(&n(&format!("local (1.8 vCPU, 8125 MiB free; no label ci (wanted ci=true)), {ca}"))));
+    // Any node short only of room: wait.
+    assert!(!l(&n(&format!("local (1.8 vCPU, 8125 MiB free), {ca}"))));
+    assert!(!l(&n(&format!("local (its disk is below the floor), {ca}"))));
+    assert!(!l(&n("local (0.0 vCPU, 100 MiB free), ovh (0.1 vCPU, 64 MiB free)")));
+    // Unknown, or passing by itself: not lasting.
+    assert!(!l(&n(&format!("x (its protocol isn't known yet, so it may), {ca}"))));
+    assert!(!l(&n(&format!("x (something new), {ca}"))));
+    // Revoked nodes after ";" are no node to wait for; anything but the list is not one.
+    assert!(l(&n(&format!("{ca}; node build10 is revoked"))));
+    assert!(!l("gateway spawn: no room on this node for the box"));
+}

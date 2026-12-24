@@ -16,6 +16,7 @@ mod ci_publish;
 mod ci_workers;
 mod ci_attempts;
 mod ci_drain;
+mod ci_github;
 mod ci_results;
 mod ci_settings;
 mod ci_spawn;
@@ -876,6 +877,34 @@ enum CiCmd {
         #[arg(long = "for", value_name = "SECONDS", conflicts_with_all = ["off", "status", "in_turn", "wait"])]
         lease: Option<u64>,
     },
+    /// The GitHub box's program (mf-200p): push the request's commit to GitHub, wait for its
+    /// run, print its report, delete the branch, write the result. Run by mf in its own box.
+    #[command(name = "github-box", hide = true)]
+    GithubBox {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// mf's side of a GitHub job, by hand (a trial): the bundle and req.json for `mf ci
+    /// github-box`, from a bare repo's commit, or why it stays home.
+    #[command(name = "github-request", hide = true)]
+    GithubRequest {
+        #[arg(long)]
+        git_dir: PathBuf,
+        #[arg(long)]
+        sha: String,
+        /// The branch it is tested as.
+        #[arg(long)]
+        branch: String,
+        /// <workflow>/<job>.
+        #[arg(long)]
+        job: String,
+        #[arg(long, default_value_t = 1)]
+        run: u64,
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Print a run's log (every job's, or --job <workflow>/<job>).
     Log {
         run: u64,
@@ -1619,6 +1648,8 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Tests } => client()?.ci_tests(&repo()?)?,
         Cmd::Ci { cmd: CiCmd::Quarantine { test, classname, file, line, message } } => client()?.ci_quarantine(&repo()?, classname.as_deref(), test, file.as_deref(), *line, message.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Unquarantine { test, classname } } => client()?.ci_unquarantine(&repo()?, classname.as_deref(), test)?,
+        Cmd::Ci { cmd: CiCmd::GithubBox { request, out } } => ci_github::github_box_main(request, out)?,
+        Cmd::Ci { cmd: CiCmd::GithubRequest { git_dir, sha, branch, job, run, dir } } => ci_github::github_request_main(git_dir, sha, branch, job, *run, dir)?,
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { targets, no_queue } => {
             let c = client()?;

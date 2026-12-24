@@ -421,6 +421,8 @@ pub struct SpawnRunner {
     /// `[ci.spawn] local_node`: what people call wicket's built-in node "local" (e.g. "home1"),
     /// for the waiting list's words (mf-8h24). None: "local".
     pub local_node: Option<String>,
+    /// `[ci.spawn] github_boxes`: the most GitHub boxes at once (mf-200p).
+    pub github_boxes: usize,
 }
 
 /// `[ci.spawn.fetch]`. Every field is required.
@@ -1659,6 +1661,10 @@ pub struct Child<'a> {
     pub cpus_reserve: Option<f64>,
     /// The directories its node keeps warm for it (mf-9yp, wicket's `zone.warm`); none: it builds cold.
     pub warm: &'a [Warm],
+    /// Zone keys beyond its limits, reach and warm directories: only the GitHub box's
+    /// (`ci_github::box_zone`, mf-200p), its GitHub reach and the token wicket adds. None for every
+    /// job, fetch and canary box: they never reach GitHub, and no token reaches them (a test checks).
+    pub zone: Option<&'a Value>,
 }
 
 /// One of a job box's warm directories (wicket wk-mb5un): a cache its box may fill and a later box
@@ -1812,6 +1818,66 @@ pub fn warm_fresh_sources() -> &'static str {
 /// The `warm` list of a spawn's zone.
 fn warm_json(warm: &[Warm]) -> Value {
     warm.iter().map(|w| json!({ "path": w.path, "key": w.key, "publish": w.publish })).collect()
+}
+
+/// What `spawn` is asked for a box (factored out so a test reads every kind of box's zone, mf-200p).
+pub(crate) fn spawn_args(gateway: &str, feed_port: u16, child: &Child, secret: &str, box_timeout: Duration) -> Value {
+    let mut args = json!({
+        "name": child.name,
+        "kind": "program",
+        "command": ["bash", "-c", BOOT, "mf-ci", gateway, feed_port.to_string(), secret, BOX_DIR],
+        "zone": { "limits": child_limits(child, box_timeout) },
+        // Wherever the scheduler finds room among the nodes the manifest lets mf's children use
+        // (mf-7b2.25): without a children placement there, that's mf's own node set, as before.
+        "placement": { "any": true },
+        // A job box leaves ~5 GB of run files on its node; its log and results are in mf once it
+        // ends, so wicket deletes them after an hour, not the installation's default (it filled
+        // ovh's disk: Wicket, 2026-12-05). wicket raises it to its floor if that is longer.
+        "files_retention": CHILD_FILES_RETENTION,
+    });
+    // A job's box outlives mf's run when mf restarts (mf-vgm): wicket keeps it, and the next run
+    // adopts it, so a deploy doesn't cut a job off. A fetch box has no job to go back to without
+    // the thread that started it, so it ends with its parent and the run is queued again.
+    if child.job_box {
+        args["survive_parent"] = json!({ "grace": "1h" });
+    }
+    if !child.warm.is_empty() {
+        args["zone"]["warm"] = warm_json(child.warm);
+    }
+    if !child.reach.is_empty() {
+        args["zone"]["reach"] = child.reach.iter().map(|h| json!({ "host": h, "methods": ["GET", "HEAD"] })).collect();
+    }
+    if let Some(z) = child.zone.and_then(Value::as_object) {
+        for (k, v) in z {
+            args["zone"][k] = v.clone();
+        }
+    }
+    if let Some(i) = child.image {
+        args["image"] = i.into();
+    }
+    // Where wicket may place it (mf-30k): the suspect nodes to keep it off, and for a canary the
+    // one node it must use.
+    if !child.nodes.avoid.is_empty() {
+        args["avoid"] = json!(child.nodes.avoid);
+    }
+    if !child.nodes.prefer.is_empty() {
+        args["prefer"] = json!(child.nodes.prefer);
+    }
+    if !child.nodes.only.is_empty() {
+        args["only"] = json!(child.nodes.only);
+    }
+    args
+}
+
+/// The word for a box in its job's log.
+fn box_kind(child: &Child) -> &'static str {
+    if child.zone.is_some() {
+        "GitHub"
+    } else if child.job_box {
+        "job"
+    } else {
+        "fetch"
+    }
 }
 
 /// A child box's limits: its memory and cpus as the hard caps, and what its node reserves for it
@@ -1970,8 +2036,9 @@ pub fn run(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Pat
 /// `run`, with how long it may wait for room for its box: a job's own wait is long (ROOM_WAIT_MAX),
 /// a canary's is its own, so a node with no room doesn't hold the canaries up for hours.
 #[allow(clippy::too_many_arguments)]
-fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, room_wait: Duration) -> Result<BoxEnd> {
-    let stop = if child.job_box { run_stop() } else { None };
+pub(crate) fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, room_wait: Duration) -> Result<BoxEnd> {
+    // A GitHub box (`zone`) stops with its job's run too: its verdict would go unread.
+    let stop = if child.job_box || child.zone.is_some() { run_stop() } else { None };
     let a = begin_attempt(feed, child, boxdir, log, timeout, result, mf_out, BOX_JOB.with(|c| c.borrow().clone()), stop)?;
     let ended = run_child(r, feed, child, &a.secret, &a.log, timeout, room_wait, a.record.as_ref());
     end_attempt(feed, a, ended)
@@ -2270,7 +2337,7 @@ pub fn canary(r: &SpawnRunner, feed: &Feed, node: &str, image: Option<&str>, mem
     std::fs::write(dir.path().join("run.sh"), "# A canary box (mf-30k): it proves the node runs a job.\ntrue\n")?;
     let only = [node.to_string()];
     let avoid = avoid_or_empty(root, Some(node));
-    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, prefer: &[], only: &only }, git: None, memory_reserve: None, cpus_reserve: None, warm: &[] };
+    let child = Child { name: "mf-ci-canary", image, memory, cpus, reach: &[], job_box: true, nodes: Nodes { avoid: &avoid, prefer: &[], only: &only }, git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
     let end = run_bounded(r, feed, &child, dir.path(), &dir.path().join("log"), CANARY_TIMEOUT, None, None, CANARY_ROOM_WAIT)?;
     let pass = end.ended == Ended::Exited(0) && end.node.as_deref() == Some(node);
     if pass {
@@ -2322,7 +2389,13 @@ fn warm_refused(s: &str) -> bool {
 /// Whether a box was refused for something that frees up: room on its node, one of this box's
 /// child slots (`max_children`; a child that ends gives its slot back), or its image reaching
 /// its node.
-fn no_room(s: &str) -> bool {
+/// Whether a spawn's answer is wicket queueing it while its control host is away ("queued: spawn
+/// needs approval, and wicket's control host is unreachable from your node. It is made as q-...").
+fn queued(said: &str) -> bool {
+    said.trim_start().starts_with("queued:") && first_run_id(said).is_none()
+}
+
+pub(crate) fn no_room(s: &str) -> bool {
     // wicket's own flag on a box it refused for room (run_finished and children carry it): when
     // it is there, it decides. Only a spawn's error text (no field of its own) and an answer
     // without the flag fall to the phrases below (mf-fw1r).
@@ -2637,7 +2710,7 @@ fn run_child(r: &SpawnRunner, feed: &Feed, child: &Child, secret: &str, log: &Ar
     // A spawn refused for its memory_reserve clears it here, so the retry and any later room
     // retry carry none, and the refusal is logged once (mf-a0a).
     let mut child = *child;
-    let kind = if child.job_box { "job" } else { "fetch" };
+    let kind = box_kind(&child);
     // The job log says when it began waiting for room, so a long wait reads as one (mf-og6).
     {
         let mut f = log.lock().unwrap();
@@ -2846,6 +2919,7 @@ impl ChildSpec {
             memory_reserve: self.memory_reserve,
             cpus_reserve: self.cpus_reserve,
             warm: &self.warm,
+            zone: None,
         }
     }
 }
@@ -3835,54 +3909,21 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
     // run. The deadline is set again when the box fetches its payload (mf-9ghe).
     let limit = timeout + grace(&r.gateway);
     let deadline = Instant::now() + limit;
-    let kind = if child.job_box { "job" } else { "fetch" };
+    let kind = box_kind(child);
     let box_timeout = timeout + Duration::from_secs(60);
-    let mut args = json!({
-        "name": child.name,
-        "kind": "program",
-        "command": ["bash", "-c", BOOT, "mf-ci", r.gateway, feed.port.to_string(), secret, BOX_DIR],
-        "zone": { "limits": child_limits(child, box_timeout) },
-        // Wherever the scheduler finds room among the nodes the manifest lets mf's children use
-        // (mf-7b2.25): without a children placement there, that's mf's own node set, as before.
-        "placement": { "any": true },
-        // A job box leaves ~5 GB of run files on its node; its log and results are in mf once it
-        // ends, so wicket deletes them after an hour, not the installation's default (it filled
-        // ovh's disk: Wicket, 2026-12-05). wicket raises it to its floor if that is longer.
-        "files_retention": CHILD_FILES_RETENTION,
-    });
-    // A job's box outlives mf's run when mf restarts (mf-vgm): wicket keeps it, and the next run
-    // adopts it, so a deploy doesn't cut a job off. A fetch box has no job to go back to without
-    // the thread that started it, so it ends with its parent and the run is queued again.
-    if child.job_box {
-        args["survive_parent"] = json!({ "grace": "1h" });
-    }
-    if !child.warm.is_empty() {
-        args["zone"]["warm"] = warm_json(child.warm);
-    }
-    if !child.reach.is_empty() {
-        args["zone"]["reach"] = child.reach.iter().map(|h| json!({ "host": h, "methods": ["GET", "HEAD"] })).collect();
-    }
-    if let Some(i) = child.image {
-        args["image"] = i.into();
-    }
-    // Where wicket may place it (mf-30k): the suspect nodes to keep it off, and for a canary the
-    // one node it must use.
-    if !child.nodes.avoid.is_empty() {
-        args["avoid"] = json!(child.nodes.avoid);
-    }
-    if !child.nodes.prefer.is_empty() {
-        args["prefer"] = json!(child.nodes.prefer);
-    }
-    if !child.nodes.only.is_empty() {
-        args["only"] = json!(child.nodes.only);
-    }
+    let mut args = spawn_args(&r.gateway, feed.port, child, secret, box_timeout);
     let asked: Vec<Warm> = child.warm.to_vec();
     let said = loop {
         match call(&r.gateway, "spawn", args.clone(), SPAWN_CALL_TIMEOUT) {
+            // wicket's control host is away and the spawn is queued (q-...), with no run id: a
+            // GitHub box (mf-200p) isn't waited for, as it may come at any time or never; its job
+            // runs here at once, and GitHub stays on. If the box comes later it finds no payload:
+            // its slot goes with this attempt.
+            Ok(s) if child.zone.is_some() && queued(&s) => bail!("gateway spawn queued, not started (no run id): {}", s.chars().take(300).collect::<String>()),
             Ok(s) => break s,
             // A wrong or rolled-back zone reserve must never fail CI (mf-a0a): say so once in the
             // job log, and ask again with no memory_reserve. A second refusal is reported as any.
-            Err(e) if child.job_box && child.memory_reserve.is_some() && memory_reserve_refused(&format!("{e:#}")) => {
+            Err(e) if (child.job_box || child.zone.is_some()) && child.memory_reserve.is_some() && memory_reserve_refused(&format!("{e:#}")) => {
                 let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
                 let mut f = log.lock().unwrap();
                 append_log_best_effort(&mut f, &format!("microforge: wicket refused its job box's memory_reserve ({detail}); asking again once without a reserve\n"));
@@ -3890,7 +3931,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
                 args["zone"]["limits"] = child_limits(child, box_timeout);
             }
             // Likewise a refused cpus_reserve (mf-v3lw): it falls back to none, so wicket reserves the whole limit.
-            Err(e) if child.job_box && child.cpus_reserve.is_some() && cpus_reserve_refused(&format!("{e:#}")) => {
+            Err(e) if (child.job_box || child.zone.is_some()) && child.cpus_reserve.is_some() && cpus_reserve_refused(&format!("{e:#}")) => {
                 let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
                 let mut f = log.lock().unwrap();
                 append_log_best_effort(&mut f, &format!("microforge: wicket refused its job box's cpus_reserve ({detail}); asking again once without a reserve\n"));
@@ -3908,6 +3949,9 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
                     z.remove("warm");
                 }
             }
+            // A GitHub box no node will ever take (each refuses it for its CA, say: mf-200p) is not
+            // waited for: its job runs here, and GitHub goes off (ci_github::send).
+            Err(e) if child.zone.is_some() && crate::ci_line::words::lasting_everywhere(&format!("{e:#}")) => return Err(e),
             Err(e) if no_room(&format!("{e:#}")) => return Ok(Asked::NoRoom(format!("{e:#}"))),
             // Its box never started: none of the job ran (mf-gdya review).
             Err(e) if infra_kind(&e).is_some() => return Err(e).context("starting the job's box"),

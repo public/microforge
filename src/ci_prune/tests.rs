@@ -229,6 +229,19 @@ fn only_a_publishing_directory_gets_a_script() {
     );
 }
 
+/// What a directory holds, two levels down, for a failure message.
+fn listing(t: &Path) -> String {
+    let mut out = vec![];
+    for e in std::fs::read_dir(t).into_iter().flatten().flatten() {
+        out.push(e.file_name().to_string_lossy().into_owned());
+        for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+            out.push(format!("{}/{}", e.file_name().to_string_lossy(), f.file_name().to_string_lossy()));
+        }
+    }
+    out.sort();
+    format!("{out:?}")
+}
+
 #[test]
 fn a_warm_target_builds_warm_after_pruning() {
     // A real cargo build: a crate built, then changed (a new version, so a new unit hash) and built
@@ -245,6 +258,12 @@ fn a_warm_target_builds_warm_after_pruning() {
             .args(["build", "--offline"])
             .current_dir(&krate)
             .env("CARGO_TARGET_DIR", &t)
+            // The layout the prune script reads, as a CI job box has it (mf-200p): a unit's files
+            // under the target's own debug/. A newer cargo, or a machine's cargo config, may put
+            // them elsewhere: build.build-dir (.fingerprint and deps outside the target) or a build
+            // target (target/<triple>/debug).
+            .env("CARGO_BUILD_BUILD_DIR", &t)
+            .env_remove("CARGO_BUILD_TARGET")
             .env_remove("CARGO_INCREMENTAL")
             .output()
             .unwrap();
@@ -254,8 +273,9 @@ fn a_warm_target_builds_warm_after_pruning() {
     std::fs::write(krate.join("Cargo.toml"), manifest("0.1.0")).unwrap();
     build();
     let units = |sub: &str| {
-        std::fs::read_dir(t.join("debug").join(sub))
-            .unwrap()
+        let dir = t.join("debug").join(sub);
+        std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{}: {e}; cargo built into: {}", dir.display(), listing(&t)))
             .filter_map(|e| e.ok())
             .filter(|e| {
                 e.file_name().to_string_lossy().starts_with("warmk-")

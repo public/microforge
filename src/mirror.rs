@@ -853,17 +853,39 @@ mod tests {
         root.ensure().unwrap();
         repo_with_refs(&root);
         let good = remote_bare(d.path());
-        // A TCP listener that accepts and holds connections but never answers the HTTP request.
+        // A remote that answers git's first request with a body it never finishes: one byte every
+        // 100 ms. That is above git's own low-speed limit (http.lowSpeedLimit=1 byte/s for the
+        // push's timeout_seconds), so git never gives up by itself and only run_bounded's kill at
+        // 1 s ends the push. A remote that sent nothing raced the two: git's own 1 s low-speed abort
+        // ("failed") against the kill ("timed out"), and git won on GitHub's runners (mf-200p). The
+        // trickle stops after 30 s, so a push nobody kills fails then instead of hanging the test.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_server = stop.clone();
         let server = std::thread::spawn(move || {
-            let mut held: Vec<std::net::TcpStream> = vec![];
             loop {
                 match listener.accept() {
-                    Ok((s, _)) => held.push(s),
+                    Ok((mut s, _)) => {
+                        let stop = stop_server.clone();
+                        std::thread::spawn(move || {
+                            use std::io::{Read, Write};
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                            let _ = s.read(&mut [0u8; 4096]);
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-receive-pack-advertisement\r\nContent-Length: 100000\r\n\r\n";
+                            if s.write_all(head.as_bytes()).is_err() {
+                                return;
+                            }
+                            for _ in 0..300 {
+                                if stop.load(Ordering::Relaxed) || s.write_all(b"0").is_err() {
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                        });
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if stop_server.load(Ordering::Relaxed) {
                             break;

@@ -595,6 +595,8 @@ mod tests {
         let files: Vec<(String, String)> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())
+            // Its files: github/ holds the GitHub wrapper (mf-200p), which mf's planner never reads.
+            .filter(|p| p.is_file())
             .map(|p| (p.file_stem().unwrap().to_string_lossy().to_string(), std::fs::read_to_string(&p).unwrap()))
             .collect();
         let main = plan(&files, "main").unwrap();

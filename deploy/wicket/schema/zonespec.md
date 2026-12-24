@@ -66,5 +66,15 @@ refuse: a reader that doesn't know it refuses the whole zone, so it never runs a
 rule's limits, and never runs it wider. Its meaning (one host, one port, nothing else) can only
 narrow in later versions.
 
+`delegate_inject` (wk-onc50.12) is v1 by the same test as `tcp`: a reader that doesn't know it
+refuses the whole zone, so it never runs a zone without its limits. It lets a zone's children take
+credentials the zone holds for them; the zone never applies them itself, and a node is never sent
+them (wicket strips the field from what a node gets).
+
+`llm.max_requests` and `llm.max_output_tokens` are optional in v1, with no default (wk-lz0mk):
+leaving either unset means uncapped. Earlier v1 builds defaulted them to `300` and `400000`; a
+manifest that relied on those defaults must now state its caps explicitly. The v1 schema fixture
+records the fields as optional with no default, and a zone that leaves them out is uncapped.
+
 This version counter is the schema's own. It is not the ledger's schema version or the node
 protocol version ([protocol](protocol.md)), and it moves only when the zone's schema does.

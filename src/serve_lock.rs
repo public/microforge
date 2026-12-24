@@ -276,12 +276,42 @@ mod tests {
         // This hostname, but the pid isn't mf serve here (the host's pid 1, say): refused too.
         std::fs::write(&lock, format!("{host}:{}:ab\n{}\n", std::process::id(), now())).unwrap();
         assert!(refuse_outside_reader(d.path(), FAST).is_err(), "a pid here that isn't mf serve");
-        // A process here running `mf serve`: inside mf's own box, as its backups are.
-        let mut serve = std::process::Command::new("sh").args(["-c", "sleep 30", "mf", "serve"]).spawn().unwrap();
+        // A process here running `mf serve`: inside mf's own box, as its backups are. Its argv must
+        // keep "serve" while it is looked at: dash (GitHub's /bin/sh, mf-200p) execs the last command
+        // of `sh -c 'sleep 30'` in place, and the process became `sleep 30`. The `; exit 0` keeps the
+        // shell itself running, its argv `sh -c ... mf serve`. Its output goes nowhere and it is
+        // its own process group, killed whole, so its `sleep` neither holds the test's output open
+        // nor outlives it (nextest's LEAK).
+        use std::os::unix::process::CommandExt;
+        let mut serve = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; exit 0", "mf", "serve"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // Its cmdline is empty until the child has exec'd sh (GitHub run 51569813218 read it in that
+        // moment): wait for it, at most 10 s.
+        let t0 = std::time::Instant::now();
+        let argv = loop {
+            let argv = std::fs::read(format!("/proc/{}/cmdline", serve.id())).unwrap_or_default();
+            if !argv.is_empty() || t0.elapsed() > Duration::from_secs(10) {
+                break argv;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let kill_group = |serve: &mut std::process::Child| {
+            let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{}", serve.id())]).status();
+            serve.wait().ok();
+        };
+        if !argv.split(|b| *b == 0).any(|a| a == b"serve") {
+            kill_group(&mut serve);
+            panic!("the stand-in's argv names serve: {:?}", String::from_utf8_lossy(&argv));
+        }
         std::fs::write(&lock, format!("{host}:{}:ab\n{}\n", serve.id(), now())).unwrap();
         let here = refuse_outside_reader(d.path(), FAST);
-        serve.kill().ok();
-        serve.wait().ok();
+        kill_group(&mut serve);
         assert!(here.is_ok(), "mf serve's own box: {here:?}");
         // That server has stopped, its stamp still fresh: no process here to crash.
         assert!(refuse_outside_reader(d.path(), FAST).is_ok(), "a server here that has stopped");

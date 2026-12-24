@@ -78,6 +78,9 @@ struct SpawnConfig {
     git_reads: BTreeMap<String, Vec<String>>,
     /// What people call wicket's built-in node "local" (mf-8h24), e.g. "home1".
     local_node: Option<String>,
+    /// The most GitHub boxes at once (mf-200p; default 6): each mostly sleeps, but takes one of
+    /// mf's child slots from job boxes while it waits for GitHub's run. 0: no job goes to GitHub.
+    github_boxes: Option<usize>,
 }
 
 /// `[ci.spawn.fetch]`: the box that downloads a job's crates before it (mf-wgx.10).
@@ -320,7 +323,7 @@ impl Settings {
                     bail!("mf.toml: [ci.spawn] git_urls are like \"https://host:port/git/\", not {u:?}");
                 }
                 let git = ci_spawn::GitConfig { urls: sp.git_urls, reads: sp.git_reads };
-                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port, start_timeout: Duration::from_secs(start_timeout_s), fetch, git, local_node: sp.local_node.filter(|n| !n.is_empty()) })
+                Sandbox::Spawn(SpawnRunner { gateway: need(sp.gateway, "spawn.gateway")?, feed_port, start_timeout: Duration::from_secs(start_timeout_s), fetch, git, local_node: sp.local_node.filter(|n| !n.is_empty()), github_boxes: sp.github_boxes.unwrap_or(crate::ci_github::BOXES_AT_ONCE) })
             }
             "none" => Sandbox::None,
             "off" => Sandbox::Off,
@@ -704,11 +707,11 @@ mod tests {
     #[test]
     fn spawn_settings() {
         let s = parse("sandbox = \"spawn\"\nmemory = \"2g\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 8471\nstart_timeout_s = 300\n[profile.rust]\nimage = \"ci-rust@sha256:00\"\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471, start_timeout: Duration::from_secs(300), fetch: None, git: Default::default(), local_node: None }));
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://g/mcp".into(), feed_port: 8471, start_timeout: Duration::from_secs(300), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 }));
         assert_eq!(s.profiles["rust"].boxed.image.as_deref(), Some("ci-rust@sha256:00"));
         assert_eq!(s.profiles["rust"].boxed.memory, "2g");
         let s = parse("sandbox = \"spawn\"\n[spawn]\ngateway = \"http://gw:1/mcp\"\nfeed_port = 9000\nstart_timeout_s = 60\n").unwrap();
-        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default(), local_node: None }));
+        assert_eq!(s.sandbox, Sandbox::Spawn(SpawnRunner { gateway: "http://gw:1/mcp".into(), feed_port: 9000, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 }));
         for bad in [
             "sandbox = \"spawn\"\n[spawn]\nfeed_port = 0\n",
             "sandbox = \"bwrap\"\n[spawn]\n",

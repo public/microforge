@@ -547,30 +547,60 @@
         let f = crate::testfx::fx();
         let s3 = crate::testfx::holding_fake_s3(12);
         write_config(&f, &lfs_cfg(&f, &s3));
+        // The test's own limit, well inside nextest's 60 s and the suite's kill (mf-200p): at it, or
+        // at any upload's failure, it stops and says what each upload and the store saw.
+        let t0 = std::time::Instant::now();
+        let limit = std::time::Duration::from_secs(45);
         let batch = |start: usize| {
             let root = f.forge.root.clone();
-            let hs: Vec<_> = (0..12)
-                .map(|i| {
-                    let root = root.clone();
-                    std::thread::spawn(move || {
-                        let body = format!("object {start} of the batch: {i}");
-                        let forge = Forge::new(root);
-                        upload(&Lfs::for_root(&forge.root).unwrap().unwrap(), "r", body.as_bytes());
-                    })
-                })
-                .collect();
-            for h in hs {
-                h.join().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            for i in 0..12 {
+                let (root, tx) = (root.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let body = format!("object {start} of the batch: {i}");
+                    let forge = Forge::new(root);
+                    let began = t0.elapsed();
+                    let r = Lfs::for_root(&forge.root).map_err(|e| format!("{e:?}")).and_then(|l| {
+                        let l = l.ok_or("no [lfs] config")?;
+                        l.upload("r", &sha(body.as_bytes()), body.len() as u64, &mut Cursor::new(body.as_bytes())).map_err(|e| format!("{e:?}"))
+                    });
+                    let _ = tx.send((i, began, t0.elapsed(), r));
+                });
             }
+            drop(tx);
+            let mut state: Vec<String> = (0..12).map(|i| format!("upload {start}+{i}: still running")).collect();
+            let mut failed = false;
+            for _ in 0..12 {
+                let left = limit.saturating_sub(t0.elapsed());
+                match rx.recv_timeout(left) {
+                    Ok((i, began, ended, r)) => {
+                        failed |= r.is_err();
+                        state[i] = format!("upload {start}+{i}: started {:.3}s, ended {:.3}s: {}", began.as_secs_f64(), ended.as_secs_f64(), r.err().unwrap_or_else(|| "ok".into()));
+                    }
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                !failed,
+                "batch {start}: after {:.1}s (limit {}s), {} connection(s) to the store\n{}\n--- what the store saw ---\n{}",
+                t0.elapsed().as_secs_f64(),
+                limit.as_secs(),
+                s3.connections.load(Ordering::SeqCst),
+                state.join("\n"),
+                s3.seen.lines()
+            );
         };
         batch(0);
         // At least twelve: each of the twelve requests was waiting on its own connection when the
         // store answered. A client that retried one on a fresh connection (a broken one, under
         // load) adds to it, so what the second batch must show is that it adds nothing.
         let first = s3.connections.load(Ordering::SeqCst);
-        assert!(first >= 12, "twelve uploads at once opened twelve connections, got {first}");
+        assert!(first >= 12, "twelve uploads at once opened twelve connections, got {first}\n{}", s3.seen.lines());
         batch(12);
-        assert_eq!(s3.connections.load(Ordering::SeqCst), first, "the second batch reused the first's connections; one idle per host would have opened eleven more");
+        assert_eq!(s3.connections.load(Ordering::SeqCst), first, "the second batch reused the first's connections; one idle per host would have opened eleven more\n{}", s3.seen.lines());
     }
 
     #[test]

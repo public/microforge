@@ -696,6 +696,7 @@ pub(crate) fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, Stri
     Ok(files)
 }
 
+#[derive(Debug)]
 pub(crate) enum Outcome {
     Exited(i32),
     /// `wicket run` ended non-zero: the job failed, timed out or was stopped
@@ -2281,7 +2282,7 @@ fn run_fetch_box(
         let script = std::fs::read_to_string(&run_sh)?;
         std::fs::write(&run_sh, git_lines_first(&script, &lines))?;
     }
-    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default(), git: git.as_ref(), memory_reserve: None, cpus_reserve: None, warm: &[] };
+    let child = ci_spawn::Child { name: &fname, image: profile.boxed.image.as_deref(), memory: &f.memory, cpus: f.cpus, reach: &f.reach, job_box: false, nodes: ci_spawn::Nodes::default(), git: git.as_ref(), memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
     // A box that failed for the network's sake, not the checkout's, runs again once elsewhere
     // (mf-30k): what is in the log says which, and whether its crates came back at all.
     let infra = |e: &ci_spawn::Ended, out: &str| ci_spawn::fetch_infrastructure(e, out, dest.is_file());
@@ -3364,7 +3365,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             w.publish &= ctx.may_publish || candidate.is_some();
         }
         crate::ci_prune::write(&boxdir, &warm, |key| crate::ci_prune::cap_for(&ctx.forge.root.dir, key), crate::ci_prune::slowest_bps(&ctx.forge.root.dir))?;
-        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: Some(&job_git), memory_reserve, cpus_reserve: profile.cpu_reserve.for_job(ctx.repo_name, &job.id, profile.boxed.cpus), warm: &warm };
+        let child = ci_spawn::Child { name: &name, image: profile.boxed.image.as_deref(), memory: &profile.boxed.memory, cpus: profile.boxed.cpus, reach: &[], job_box: true, nodes: ci_spawn::Nodes { prefer: &profile.prefer, only: &profile.only, ..Default::default() }, git: Some(&job_git), memory_reserve, cpus_reserve: profile.cpu_reserve.for_job(ctx.repo_name, &job.id, profile.boxed.cpus), warm: &warm, zone: None };
         let sent = tmp.path().join("publish.tar");
         let out_tar = tmp.path().join("out.tar");
         if let Some(then) = park.take() {
@@ -4212,7 +4213,7 @@ right: 2</failure></testcase>
         let f = fetch_cfg(&t.path().join("seed"));
         let feed = ci_spawn::Feed::start(0).unwrap();
         let (gw, asks) = box_gateway(&feed, t.path().join("boxes"), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
-        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default(), local_node: None };
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default(), local_node: None, github_boxes: 6 };
         feed.offer_to_children(&r.gateway).unwrap();
         let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, warm_target: false, prefer: vec![], only: vec![], cpu_reserve: Default::default() };
         // A second fetch box that ends too ends the job as an error, never a failure (mf-gdya).
@@ -4268,8 +4269,8 @@ right: 2</failure></testcase>
         let _ = childdir;
         ci_spawn::crash_next_spawn(&sha);
         let h = std::thread::spawn(move || {
-            let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default(), local_node: None };
-            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[] };
+            let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
+            let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
             ci_spawn::with_box_job(&root, "r", "refs/heads/agent/mf-vgm", &sha, run, "ci/test", || {
                 let _ = ci_spawn::run(&r, feed, &c, &boxdir, &log, Duration::from_secs(60), None, None);
             });
@@ -6135,7 +6136,7 @@ test -z "$(git ls-remote origin)"
     fn a_fetch(gw: &str, feed: &ci_spawn::Feed, f: &ci_spawn::Fetch, work: &Path, boxdir: &Path, log: &Path, root: &Path, run: u64) -> Result<Option<Outcome>> {
         std::fs::create_dir_all(boxdir).unwrap();
         std::fs::write(log, "").unwrap();
-        let r = SpawnRunner { gateway: gw.to_string(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default(), local_node: None };
+        let r = SpawnRunner { gateway: gw.to_string(), feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default(), local_node: None, github_boxes: 6 };
         feed.offer_to_children(&r.gateway).unwrap();
         fetch_crates(&r, f, feed, work, boxdir, &fetch_profile(), "wf/job", run, log, root)
     }
@@ -7363,7 +7364,11 @@ test -z "$(git ls-remote origin)"
 
         // A draft head whose CI passes asks nobody; a push starts a new head that does ask.
         let draft = "agent/mf-10-draft";
-        let dsha = f.commit_file(draft, Some("main"), ".mf/workflows/ci.yml", workflow);
+        // Its own commit (mf-200p): the same file, body and message from main in the same second is
+        // the first branch's very commit, whose review request is already on record, and a fast
+        // machine (GitHub's runners) made both in one second.
+        let dsha = f.commit_file(draft, Some("main"), ".mf/workflows/ci.yml", &format!("# the draft's\n{workflow}"));
+        assert_ne!(dsha, sha, "the draft is a commit of its own");
         f.forge.review_draft(&f.owner, "r", draft, true).unwrap();
         let djob = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{draft}"), sha: dsha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         run_commit(&f.forge, &djob, None).unwrap();

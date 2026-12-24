@@ -1,0 +1,40 @@
+# Runs one microforge CI job on GitHub's machines (mf-200p). mf pushes the tree to test as a
+# throwaway branch mf/..., with this file as its only workflow and the job's script in
+# .mf-github/run.sh, takes the run's conclusion as the job's verdict and deletes the branch.
+# No secrets, read-only token: everything here is public.
+on:
+  push:
+    branches: ["mf/**"]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TMPDIR: /dev/shm/t
+      CARGO_TERM_COLOR: never
+      # Eight tests at a time here; mf's own nodes keep .cargo/config.toml's four.
+      NEXTEST_TEST_THREADS: 8
+      RUST_TEST_THREADS: 8
+      MF_REQUIRE_DOLT: 1
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - name: tools
+        run: |
+          mkdir -p "$TMPDIR" "$RUNNER_TEMP/out"
+          rustup toolchain install 1.99.1 --profile minimal -c clippy
+          rustup default 1.99.1
+          curl -LsSf https://get.nexte.st/0.9.152/linux | tar xz -C ~/.cargo/bin
+          curl -fsSL https://github.com/dolthub/dolt/releases/download/v2.7.7/dolt-linux-amd64.tar.gz | tar xz -C "$RUNNER_TEMP"
+          sudo install -m 755 "$RUNNER_TEMP/dolt-linux-amd64/bin/dolt" /usr/local/bin/dolt
+          echo "1a2860c712b6f82ec631a3fa3a6d4f50d630e99ee4399b5862d8ba466acb2a36  /usr/local/bin/dolt" | sha256sum -c -
+          sudo git config --system core.hooksPath /dev/null; git config --global advice.detachedHead false
+          git lfs uninstall --system || sudo git lfs uninstall --system || true; git lfs uninstall || true
+      - run: cargo fetch --locked
+      - name: the job
+        run: MF_WORK="$GITHUB_WORKSPACE" MF_OUT="$RUNNER_TEMP/out" bash .mf-github/run.sh

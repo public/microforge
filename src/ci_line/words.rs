@@ -51,6 +51,29 @@ pub fn room_detail(said: &str) -> Option<Value> {
     Some(serde_json::json!({ "resource": resource.trim(), "asked": asked.trim(), "free": free.trim(), "of": of.trim() }))
 }
 
+/// Whether no node may take the box for a reason that lasts (mf-200p): the scheduler's list of
+/// nodes (wicket-placement's `Refusal`), each refusing it for at least one reason of those that
+/// last: a label, a taint, its CA, its protocol, `only`, its isolation. A node short only of room
+/// ("1.8 vCPU, 8125 MiB free", "its disk is below the floor") or for a reason not known here is one
+/// to wait for. One node's reasons are joined with "; ". False for anything but such a list.
+pub fn lasting_everywhere(raw: &str) -> bool {
+    let Some(i) = raw.find(NO_NODE) else { return false };
+    let nodes = top_level(&raw[i + NO_NODE.len()..], ';').into_iter().next().unwrap_or_default();
+    let details: Vec<String> = top_level(&nodes, ',').into_iter().filter_map(|e| e.trim().split_once(" (").map(|(_, d)| d.strip_suffix(')').unwrap_or(d).to_string())).collect();
+    !details.is_empty() && details.iter().all(|d| top_level(d, ';').iter().any(|r| lasting_reason(r.trim())))
+}
+
+/// One of a node's reasons that lasts, as wicket words it.
+fn lasting_reason(r: &str) -> bool {
+    (r.starts_with("no label ") || r.starts_with("label ") && r.contains(", not "))
+        || (r.starts_with("tainted ") && r.ends_with("not tolerated"))
+        || (r.starts_with("its CA doesn't cover ") && r.ends_with("its policy keeps them out"))
+        || r.starts_with("talks protocol ")
+        || r.starts_with("not in only")
+        || r.starts_with("runs isolation ")
+        || r.starts_with("runs no isolation tier")
+}
+
 /// The gateway's words when no node may take a box, before each node's room.
 const NO_NODE: &str = "no node of this tenant may take this box now: ";
 

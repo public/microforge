@@ -46,6 +46,10 @@
     "InjectRule": {
       "additionalProperties": false,
       "properties": {
+        "caller": {
+          "description": "Also tell the host who is calling (wk-onc50.18): on a request this rule applies to, wicket's\negress adds a `Wicket-Caller` header, a message envelope signed with the run's agent key and\ncarrying its identity document, which the host checks against wicket's issuer key (see\n`docs/reference/manifest.md`). Not serialized when false, so a rule without it is the record\nan older node reads; a node needs protocol 52 to sign it.",
+          "type": "boolean"
+        },
         "format": {
           "default": "{secret}",
           "description": "e.g. `Bearer {secret}`, or `Basic {basic:x-access-token}` for base64(\"x-access-token:<secret>\").",
@@ -94,6 +98,11 @@
         {
           "const": "runc",
           "description": "Plain runc containers: development only.",
+          "type": "string"
+        },
+        {
+          "const": "vm",
+          "description": "A microVM (Cloud Hypervisor): each box gets its own guest kernel, above gVisor.",
           "type": "string"
         }
       ]
@@ -174,7 +183,7 @@
     },
     "LimitsOverride": {
       "additionalProperties": false,
-      "description": "Memory, cpus and pids in place of a zone's own, field by field (one left out is the zone's):\n`zone.own.limits` (wk-avss5), and `program.children` (wk-t0w0s).",
+      "description": "Memory, cpus, pids and reservations in place of a zone's own, field by field (one left out is\nthe zone's): `zone.own.limits` (wk-avss5), and `program.children` (wk-t0w0s).",
       "properties": {
         "cpus": {
           "format": "float",
@@ -184,7 +193,7 @@
           ]
         },
         "cpus_reserve": {
-          "description": "What a box of this zone reserves of its node's vCPUs, as `memory_reserve` does of memory;\n`cpus` stays the limit. Default: `cpus`.",
+          "description": "What the box reserves of its node's vCPUs (wk-mzi4f), within the zone's `cpus_reserve`.",
           "format": "float",
           "type": [
             "number",
@@ -192,6 +201,14 @@
           ]
         },
         "memory": {
+          "pattern": "^\\s*[0-9]+(\\.[0-9]+)?\\s*[kKmMgGbB]?\\s*$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "memory_reserve": {
+          "description": "What the box reserves of its node's memory (wk-mzi4f), within the zone's `memory_reserve`.",
           "pattern": "^\\s*[0-9]+(\\.[0-9]+)?\\s*[kKmMgGbB]?\\s*$",
           "type": [
             "string",
@@ -263,16 +280,22 @@
           ]
         },
         "max_output_tokens": {
-          "default": 400000,
+          "description": "Cap on output tokens over the run/agent's life. Unset: uncapped.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "max_requests": {
-          "default": 300,
+          "description": "Cap on model requests over the run/agent's life. Unset: uncapped.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "models": {
           "description": "The models a box may call (#366): each an exact name (`claude-opus-4-5`) or a prefix ending\nin `*` (`claude-sonnet-*`). The model proxy refuses a call naming any other, or none. Left\nout: any model the credential reaches. A zone a box starts may only narrow it.",
@@ -360,7 +383,7 @@
               "type": "null"
             }
           ],
-          "description": "The box's own memory, cpus and pids: each at most the zone's. One left out is the zone's."
+          "description": "The box's own memory, cpus, pids and reservations: each at most the zone's. One left out is\nthe zone's."
         },
         "reach": {
           "description": "The box's own reach: every rule within the zone's reach. Left out: the zone's; `[]`: the box\nreaches nothing itself.",
@@ -523,7 +546,7 @@
       "properties": {
         "keep": {
           "default": false,
-          "description": "Kept on the node across runs, shared by the zone's runs (#377). Not kept (the default), it\nis the run's own cache: empty when the run starts, and deleted with the box's files once\nthey are kept elsewhere, or [`Self::retention`] after the run ends if they never are.",
+          "description": "Kept on the node across runs, shared by the zone's runs (#377). Not kept (the default), it\nis the run's own cache: empty when the run starts, and dropped when its box ends (build\noutput, not files to keep; wk-1hknd.1).",
           "type": "boolean"
         },
         "name": {
@@ -543,7 +566,7 @@
         },
         "retention": {
           "default": null,
-          "description": "For a kept volume, how long it may go unused before the node deletes it (none: never); for\na run's cache, how long after the run ends it is kept if the box's files aren't kept elsewhere\n(default [`CACHE_RETENTION`]). A duration: `12h`, `7d`.",
+          "description": "For a kept volume, how long it may go unused before the node deletes it (default\n[`KEPT_RETENTION`]); for a run's cache, how long a cache a failed delete left behind is kept\nbefore the node's sweep retries it (default [`CACHE_RETENTION`]). A duration: `12h`, `7d`.",
           "pattern": "^(0|\\s*([0-9]+(\\.[0-9]+)?\\s*(nanos|nsec|ns|usec|us|µs|millis|msec|ms|seconds|second|secs|sec|s|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|months|month|M|years|year|yrs|yr|y)\\s*)+)$",
           "type": [
             "string",
@@ -618,9 +641,19 @@
   "properties": {
     "accept_from": {
       "default": [],
-      "description": "Who may send messages to agents in this zone (besides parent and children): each entry a\nzone's name (every agent in it) or one principal's id (#250, `spiffe://…/a/<agent>`, or an\noperator's `…/op/<via>/<name>`). Empty = nobody else. Senders are identified by wicket, never\nby their own claim; [`accepts`] is the one test.",
+      "description": "Who may send messages to agents in this zone (besides parent and children): each entry a\nzone's name (every agent in it, and in the zones under it: a name that starts with the entry\nand a dot, as a coordinator's generated zones do) or one principal's id (#250, `spiffe://…/a/<agent>`, or an\noperator's `…/op/<via>/<name>`). Empty = nobody else. Senders are identified by wicket, never\nby their own claim; [`accepts`] is the one test.",
       "items": {
         "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "delegate_inject": {
+      "description": "Credential injections this zone holds for its children and never applies to its own requests\n(wk-onc50.12): a child's `inject` may be one of these (or of `inject`), so a coordinator can\ngive its dev and review children different forge identities. Never sent to a node\n([`ZoneSpec::for_node`]): the box's own node neither holds nor injects these secrets.",
+      "items": {
+        "$ref": "#/$defs/InjectRule"
       },
       "type": [
         "array",

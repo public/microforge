@@ -90,8 +90,9 @@ fn every_wicket_manifest_zone_validates_against_zonespec_v1() {
 #[test]
 fn the_boxes_own_limits_take_only_memory_cpus_cpus_reserve_and_pids() {
     // The 2026-12-13 rollback (mf-a0a): zone.own's limits are LimitsOverride, memory, cpus and pids
-    // only (wicket wk-avss5); memory_reserve there refuses the whole manifest. cpus_reserve is taken
-    // since wicket's wk-mzi4f (mf-8wem; Oval's reserve of 1 for mf's own box).
+    // only (wicket wk-avss5); memory_reserve there refused the whole manifest then. cpus_reserve is
+    // taken since wicket's wk-mzi4f (mf-8wem; Oval's reserve of 1 for mf's own box), and
+    // memory_reserve since wicket f7bb46f4, but mf's manifests keep to this stricter list.
     let allowed = ["memory", "cpus", "cpus_reserve", "pids"];
     for (path, zone) in zones() {
         let Some(limits) = zone.get("own").and_then(|o| o.get("limits")) else { continue };
@@ -109,22 +110,21 @@ fn the_boxes_own_limits_take_only_memory_cpus_cpus_reserve_and_pids() {
 #[test]
 fn the_zonespec_schema_refuses_an_own_limit_wicket_does_not_take() {
     // The validator catches the regression class: a field wicket's ZoneSpec refuses under
-    // zone.own.limits (such as memory_reserve, the 2026-12-13 rollback) fails validation.
+    // zone.own.limits fails validation. memory_reserve, the 2026-12-13 rollback, is taken there
+    // since wicket f7bb46f4 (wk-mzi4f); timeout never is.
     let schema = schema();
     let validator = jsonschema::validator_for(&schema).expect("the vendored zonespec schema compiles");
     let good = serde_json::json!({ "name": "mf", "own": { "limits": { "memory": "2g", "cpus": 2, "cpus_reserve": 1, "pids": 512 } } });
     assert!(validator.is_valid(&good), "a valid own is accepted: {:?}", validator.iter_errors(&good).map(|e| e.to_string()).collect::<Vec<_>>());
-    for bad in ["memory_reserve", "timeout"] {
-        let mut z = good.clone();
-        z["own"]["limits"][bad] = serde_json::json!("1g");
-        let errors: Vec<String> = validator.iter_errors(&z).map(|e| e.to_string()).collect();
-        assert!(!validator.is_valid(&z), "zone.own.limits.{bad} must be refused by the schema");
-        assert!(errors.iter().any(|e| e.contains(bad)), "the refusal names {bad}: {errors:?}");
-    }
-    // The same key is a real field at zone.limits (Limits, for CI boxes' reserves), so it validates
-    // there; only zone.own.limits refuses it, which is why the mistake was easy to make.
+    let bad = "timeout";
+    let mut z = good.clone();
+    z["own"]["limits"][bad] = serde_json::json!("1g");
+    let errors: Vec<String> = validator.iter_errors(&z).map(|e| e.to_string()).collect();
+    assert!(!validator.is_valid(&z), "zone.own.limits.{bad} must be refused by the schema");
+    assert!(errors.iter().any(|e| e.contains(bad)), "the refusal names {bad}: {errors:?}");
+    // memory_reserve is a real field at zone.limits (Limits, for CI boxes' reserves) too.
     let zone_level = serde_json::json!({ "name": "mf", "limits": { "memory": "1g", "memory_reserve": "1g" } });
-    assert!(validator.is_valid(&zone_level), "zone.limits takes memory_reserve, unlike zone.own.limits");
+    assert!(validator.is_valid(&zone_level), "zone.limits takes memory_reserve");
     // And an unknown field anywhere in the zone is refused (additionalProperties: false).
     let mut z = good.clone();
     z["no_such_field"] = serde_json::json!(true);

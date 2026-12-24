@@ -690,7 +690,21 @@ impl Run {
             let (me, log) = (Arc::clone(&self), log.clone());
             Box::new(move |end: Result<ci_spawn::BoxEnd>, kept: SpawnKept, slot: Option<ci_spawn::JobThread>| me.parked_end(i, attempt, jt, &log, timeout, end, kept, slot)) as ParkThen
         });
+        // A job its repo sends to GitHub (mf-200p) runs there, unless GitHub gives no verdict:
+        // then here, as planned.
+        let on_github = match &adopted {
+            None => {
+                let my_stop = Arc::clone(self.box_stop(i));
+                let sandbox = match &settings.sandbox {
+                    Sandbox::Spawn(r) => Some(r),
+                    _ => None,
+                };
+                crate::ci_github::try_job(&ctx, pj, &log, timeout, sandbox, &move || my_stop.load(SeqCst))
+            }
+            Some(_) => None,
+        };
         let outcome = match (&adopted, &profile.runner) {
+            _ if on_github.is_some() => on_github.expect("checked just above"),
             // A spawn sandbox's adopted box went to the ticker above.
             (Some(_), _) => Err(anyhow::anyhow!("a spawned box was recorded for a server no longer using sandbox = \"spawn\"")),
             (None, Some(_)) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),

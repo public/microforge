@@ -3,6 +3,7 @@
 use crate::config::Principal;
 use crate::forge::Forge;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// A forge on a temporary directory with repo "r", and a work tree whose branches are fetched
@@ -16,6 +17,7 @@ pub struct Fx {
 
 pub fn fx() -> Fx {
     let d = tempfile::tempdir().unwrap();
+    watch_git(d.path());
     let root = crate::config::Root::new(d.path().join("root"));
     root.ensure().unwrap();
     // alex is one of mf's people (an ID token's rule names them; tokens minted for them need one).
@@ -43,6 +45,30 @@ pub struct FakeS3 {
     /// TCP connections opened to it, counted by the relay in front when there is one
     /// (`counting_fake_s3`); otherwise 0 (mf-1l2.11).
     pub connections: Arc<AtomicUsize>,
+    /// What the store and its relay saw, in order, each line with its time since the store
+    /// started (mf-200p): connections accepted, requests, and when held PUTs were let go. A test
+    /// that fails or gives up prints it.
+    pub seen: Seen,
+}
+
+/// The lines a fake store logs, each stamped with its time since the store started.
+#[derive(Clone)]
+pub struct Seen(Arc<(std::time::Instant, Mutex<Vec<String>>)>);
+
+impl Seen {
+    fn new() -> Seen {
+        Seen(Arc::new((std::time::Instant::now(), Mutex::new(vec![]))))
+    }
+
+    fn say(&self, what: String) {
+        let t = self.0.0.elapsed();
+        self.0.1.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{:>7.3}s {what}", t.as_secs_f64()));
+    }
+
+    /// Everything seen so far, one line each.
+    pub fn lines(&self) -> String {
+        self.0.1.lock().unwrap_or_else(|e| e.into_inner()).join("\n")
+    }
 }
 
 /// One answer the fake store writes back. Every arm builds this type.
@@ -75,12 +101,13 @@ fn fake_s3_with(fronted: bool, hold: usize) -> FakeS3 {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let addr = server.server_addr().to_ip().unwrap();
     let connections = Arc::new(AtomicUsize::new(0));
-    let url = if fronted { relay(addr, connections.clone()) } else { format!("http://127.0.0.1:{}", addr.port()) };
+    let seen = Seen::new();
+    let url = if fronted { relay(addr, connections.clone(), seen.clone()) } else { format!("http://127.0.0.1:{}", addr.port()) };
     let objects: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>> = Arc::default();
     let puts = Arc::new(AtomicUsize::new(0));
     let fail_puts = Arc::new(AtomicBool::new(false));
     let fail_delete: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let (o, n, fail, fail_del) = (objects.clone(), puts.clone(), fail_puts.clone(), fail_delete.clone());
+    let (o, n, fail, fail_del, log) = (objects.clone(), puts.clone(), fail_puts.clone(), fail_delete.clone(), seen.clone());
     std::thread::spawn(move || {
         // With a hold, requests wait here for the rest of their batch; their bodies are read
         // already (a PUT's whole object is small in tests).
@@ -95,6 +122,9 @@ fn fake_s3_with(fronted: bool, hold: usize) -> FakeS3 {
             let mut req = match got {
                 Ok(Some(req)) => req,
                 Ok(None) => {
+                    if hold > 0 {
+                        log.say(format!("nothing new for {}s: letting go of {} held PUT(s), short of a batch of {hold}", HOLD_IDLE.as_secs(), held.len()));
+                    }
                     for (req, resp) in held.drain(..) {
                         let _ = req.respond(resp);
                     }
@@ -102,6 +132,9 @@ fn fake_s3_with(fronted: bool, hold: usize) -> FakeS3 {
                 }
                 Err(_) => break,
             };
+            if hold > 0 {
+                log.say(format!("{} {}", req.method(), req.url()));
+            }
             let resp = answer(&mut req, &o, &n, &fail, &fail_del);
             if hold == 0 || *req.method() != tiny_http::Method::Put {
                 let _ = req.respond(resp);
@@ -109,13 +142,54 @@ fn fake_s3_with(fronted: bool, hold: usize) -> FakeS3 {
             }
             held.push((req, resp));
             if held.len() >= hold {
+                log.say(format!("a batch of {hold} PUTs: answering them"));
                 for (req, resp) in held.drain(..) {
                     let _ = req.respond(resp);
                 }
             }
         }
     });
-    FakeS3 { url, objects, puts, fail_puts, fail_delete, connections }
+    if hold > 0 {
+        occupy_idle_threads(addr);
+    }
+    FakeS3 { url, objects, puts, fail_puts, fail_delete, connections, seen }
+}
+
+/// How many connections `occupy_idle_threads` holds open: more than tiny_http's pool keeps idle
+/// (its MIN_THREADS, 4).
+const IDLE_THREADS_HELD: usize = 6;
+
+/// Gives each idle thread of tiny_http's connection pool a connection that never ends (mf-200p),
+/// so that every later connection gets a thread of its own at once. tiny_http serves each
+/// connection on one pool thread for as long as it lasts (keep-alive), and its pool hands a new
+/// connection to an idle thread when it counts one waiting, else starts a thread. A thread woken
+/// for an earlier connection still counts as waiting until it runs, so when connections come
+/// faster than woken threads run (twelve in 5 ms on GitHub's 4 vCPU), a connection is queued
+/// behind threads that are all busy with held, kept-alive connections, and is never read: the
+/// twelve-upload test then saw eleven PUTs, released them after HOLD_IDLE, and its twelfth upload
+/// waited for an answer for ever (GitHub run 51569813218). The holding store's batch needs every
+/// connection read at once. Each connection here is opened, answered and kept one after another,
+/// so each one takes an idle thread (or a new one) before the next comes; they go straight to the
+/// store, never through the counting relay.
+fn occupy_idle_threads(addr: std::net::SocketAddr) {
+    use std::io::{Read, Write};
+    let mut held = vec![];
+    for _ in 0..IDLE_THREADS_HELD {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+        c.write_all(b"GET /idle-thread-held HTTP/1.1\r\nHost: fake-s3\r\n\r\n").unwrap();
+        // Its answer (a 404 with no body) means a thread of the pool reads this connection now.
+        let mut got = vec![];
+        let mut b = [0u8; 1024];
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut b).expect("the fake store answers a connection that holds one of its idle threads");
+            assert!(n > 0, "the fake store closed a connection that was to hold one of its idle threads");
+            got.extend_from_slice(&b[..n]);
+        }
+        held.push(c);
+    }
+    // Held as long as the test process runs: a closed one would give its thread back idle.
+    std::mem::forget(held);
 }
 
 /// The fake store's answer to one request.
@@ -202,13 +276,17 @@ pub fn messages(got: &Arc<Mutex<Vec<serde_json::Value>>>, n: usize) -> Vec<serde
 
 /// A relay in front of the fake store, counting each connection accepted. It copies both ways, so
 /// the client's keep-alive connection stays open, and closing one side ends the other too.
-fn relay(backend: std::net::SocketAddr, connections: Arc<AtomicUsize>) -> String {
+fn relay(backend: std::net::SocketAddr, connections: Arc<AtomicUsize>, seen: Seen) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let local = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
-            connections.fetch_add(1, Ordering::SeqCst);
-            let Ok(up) = std::net::TcpStream::connect(backend) else { continue };
+            let n = connections.fetch_add(1, Ordering::SeqCst) + 1;
+            seen.say(format!("connection {n} from {:?}", client.peer_addr().ok()));
+            let Ok(up) = std::net::TcpStream::connect(backend) else {
+                seen.say(format!("connection {n}: the store refused the relay"));
+                continue;
+            };
             // As ureq sets its own: the relay's two sockets are in the path, and Nagle on them
             // would add tens of milliseconds per small request to what a test times.
             let _ = client.set_nodelay(true);
@@ -237,7 +315,7 @@ impl Fx {
     pub fn git(&self, args: &[&str]) -> String {
         let w = self.d.path().join("w");
         std::fs::create_dir_all(&w).unwrap();
-        let o = std::process::Command::new("git").arg("-C").arg(&w).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+        let o = git_bounded(std::process::Command::new("git").arg("-C").arg(&w).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args));
         assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
@@ -274,7 +352,7 @@ impl Fx {
     /// That ref is mf's, not the fixture's, and lives for one write: such a failure is tried again.
     pub fn publish(&self, branch: &str) -> String {
         for attempt in 1.. {
-            let o = std::process::Command::new("git").arg("--git-dir").arg(&self.bare).args(["fetch", "-q", "-f"]).arg(self.d.path().join("w")).arg(format!("{branch}:refs/heads/{branch}")).output().unwrap();
+            let o = git_bounded(std::process::Command::new("git").arg("--git-dir").arg(&self.bare).args(["fetch", "-q", "-f"]).arg(self.d.path().join("w")).arg(format!("{branch}:refs/heads/{branch}")));
             if o.status.success() {
                 break;
             }
@@ -296,6 +374,188 @@ impl Fx {
         .unwrap();
         self.forge.write_ci_note(&self.bare, &n).unwrap();
     }
+}
+
+/// How long one git command of a test may run (mf-200p): they take milliseconds, and a hung one on
+/// GitHub's runners held its test to the suite's 12-minute kill, saying nothing.
+pub const GIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a process is doing, from /proc, for a report on a git that hangs (mf-200p): its command
+/// line, folder, state, what it waits in (wchan), its open files (pipes and sockets by inode), and
+/// the same for each of its children.
+pub fn describe_process(pid: u32) -> String {
+    let read = |f: &str| std::fs::read(format!("/proc/{pid}/{f}")).map(|b| String::from_utf8_lossy(&b).replace('\0', " ").trim().to_string()).unwrap_or_else(|e| format!("({e})"));
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("({e})"));
+    let state = read("status").lines().find(|l| l.starts_with("State:")).unwrap_or("").to_string();
+    let mut fds: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| format!("{}->{}", e.file_name().to_string_lossy(), std::fs::read_link(e.path()).map(|p| p.display().to_string()).unwrap_or_default()))
+        .collect();
+    fds.sort();
+    let mut out = format!("pid {pid}: {}\n  cwd {cwd}; {state}; wchan {}\n  fds {}", read("cmdline"), read("wchan"), fds.join(" "));
+    for child in children_of(pid) {
+        out.push_str(&format!("\n  child {}", describe_process(child).replace('\n', "\n  ")));
+    }
+    out
+}
+
+/// The pids whose parent is `pid`.
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut kids = vec![];
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else { continue };
+        // pid (comm) state ppid ...: comm may hold spaces, so read after its closing parenthesis.
+        let ppid = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)).and_then(|s| s.parse::<u32>().ok());
+        if ppid == Some(pid) {
+            kids.push(p);
+        }
+    }
+    kids
+}
+
+/// Every process (on this machine) with one of `inodes` open: who else holds a git's output pipe.
+fn holders_of(inodes: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let held = std::fs::read_dir(format!("/proc/{p}/fd")).into_iter().flatten().flatten().any(|f| std::fs::read_link(f.path()).is_ok_and(|l| inodes.iter().any(|i| l.to_string_lossy() == *i)));
+        if held {
+            out.push(describe_process(p));
+        }
+    }
+    out
+}
+
+/// Runs a test's git command with no stdin, its output captured, and a limit (GIT_LIMIT,
+/// mf-200p). A git that outlives it is described (describe_process) and killed, and the test fails
+/// naming the command, its folder, how long it ran and what it wrote; so does a git that has exited
+/// while something else still holds its output open (a process it left behind), naming the holders.
+pub fn git_bounded(cmd: &mut std::process::Command) -> std::process::Output {
+    use std::io::Read;
+    use std::process::Stdio;
+    let what = format!("{:?} in {:?}", cmd, cmd.get_current_dir().map(|d| d.display().to_string()).unwrap_or_else(|| std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()));
+    let t0 = std::time::Instant::now();
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("starting {what}: {e}"));
+    let pid = child.id();
+    let pipe = |f: &str| std::fs::read_link(format!("/proc/self/fd/{f}")).map(|p| p.display().to_string()).unwrap_or_default();
+    let (so, se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let inodes: Vec<String> = {
+        use std::os::fd::AsRawFd;
+        [so.as_raw_fd().to_string(), se.as_raw_fd().to_string()].iter().map(|f| pipe(f)).collect()
+    };
+    let (out_buf, err_buf) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    let reader = |mut r: Box<dyn Read + Send>, buf: Arc<Mutex<Vec<u8>>>| {
+        std::thread::spawn(move || {
+            let mut b = [0u8; 8192];
+            while let Ok(n) = r.read(&mut b) {
+                if n == 0 {
+                    break;
+                }
+                buf.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&b[..n]);
+            }
+        })
+    };
+    let ro = reader(Box::new(so), out_buf.clone());
+    let re = reader(Box::new(se), err_buf.clone());
+    let text = |b: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).to_string();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t0.elapsed() > GIT_LIMIT {
+            let state = describe_process(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("git ran {:.1}s, over its {}s limit, and was killed: {what}\n{state}\n--- its stdout ---\n{}\n--- its stderr ---\n{}", t0.elapsed().as_secs_f64(), GIT_LIMIT.as_secs(), text(&out_buf), text(&err_buf));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    // git has exited: its output ends when every holder of the pipes has closed them.
+    while !(ro.is_finished() && re.is_finished()) {
+        if t0.elapsed() > GIT_LIMIT {
+            panic!(
+                "git exited ({status}) but its output was still held open {:.1}s after it started: {what}\nholders of {inodes:?}:\n{}\n--- its stdout ---\n{}\n--- its stderr ---\n{}",
+                t0.elapsed().as_secs_f64(),
+                holders_of(&inodes).join("\n"),
+                text(&out_buf),
+                text(&err_buf)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = (ro.join(), re.join());
+    let stdout = std::mem::take(&mut *out_buf.lock().unwrap());
+    let stderr = std::mem::take(&mut *err_buf.lock().unwrap());
+    std::process::Output { status, stdout, stderr }
+}
+
+/// The test folders whose git processes the watchdog looks after, wherever they run.
+static WATCHED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Looks after every git this test process starts, mf's own included (git::run, init_bare), and
+/// any git working in a watched test folder even once it has left this process (a detached
+/// maintenance or gc, which may hold a pipe its starter reads): one that has run longer than
+/// GIT_LIMIT is described (describe_process) on stderr and killed, so the call waiting on it ends
+/// and the test fails with what it was doing (mf-200p). It checks once a second.
+pub fn watch_git(folder: &Path) {
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).push(folder.to_path_buf());
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            let me = std::process::id();
+            let mut seen: std::collections::HashMap<u32, std::time::Instant> = Default::default();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let folders = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut now_git = vec![];
+                // This process's descendants, and git anywhere working in a watched folder.
+                let mut mine = vec![me];
+                let mut i = 0;
+                while i < mine.len() {
+                    let kids = children_of(mine[i]);
+                    mine.extend(kids);
+                    i += 1;
+                }
+                for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                    let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+                    if p == me {
+                        continue;
+                    }
+                    let Ok(comm) = std::fs::read_to_string(format!("/proc/{p}/comm")) else { continue };
+                    if !comm.trim().starts_with("git") {
+                        continue;
+                    }
+                    let cwd = std::fs::read_link(format!("/proc/{p}/cwd")).unwrap_or_default();
+                    let cmdline = std::fs::read(format!("/proc/{p}/cmdline")).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+                    // git_reads' pooled `cat-file --batch-command` readers live as long as their
+                    // repo is read, by design, and have their own deadline (ANSWER_WITHIN).
+                    if cmdline.contains("--batch-command") {
+                        continue;
+                    }
+                    // git_reads' pooled `cat-file --batch-command` readers live as long as their
+                    // repo is read, by design, and have their own deadline (ANSWER_WITHIN).
+                    if cmdline.contains("--batch-command") {
+                        continue;
+                    }
+                    if mine.contains(&p) || folders.iter().any(|f| cwd.starts_with(f) || cmdline.contains(&*f.to_string_lossy())) {
+                        now_git.push(p);
+                    }
+                }
+                seen.retain(|p, _| now_git.contains(p));
+                for p in now_git {
+                    let first = *seen.entry(p).or_insert_with(std::time::Instant::now);
+                    if first.elapsed() > GIT_LIMIT {
+                        eprintln!("testfx: a git ran over {}s (mf-200p), killing it:\n{}", GIT_LIMIT.as_secs(), describe_process(p));
+                        let _ = std::process::Command::new("kill").args(["-9", &p.to_string()]).status();
+                        seen.remove(&p);
+                    }
+                }
+            }
+        });
+    });
 }
 
 #[cfg(test)]
