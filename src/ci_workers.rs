@@ -5,7 +5,7 @@
 //! runs ci.rs's runs; ci.rs knows nothing of it. It changes with restarts and deploys, not with how
 //! a run is planned or a job executed.
 
-use crate::base::{CiNote, JobResult};
+use crate::base::{CiNote, JobResult, MAIN};
 use crate::ci::{Outcome, Resume, SUPERSEDED, await_remote, concluded, continue_on_error_jobs, resume_run, run_commit, settle_pending, verdict, would_run};
 use crate::ci_drain::{IN_FLIGHT, InFlight, Stage, draining, flight_done, live_turn};
 use crate::ci::{spool_finished, work_prefix};
@@ -399,6 +399,17 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
         Ok(n) => eprintln!("mf ci: dropped {n} job(s) a stopped worker had claimed"),
         Err(e) => eprintln!("mf ci: dropping a stopped worker's claims: {e:#}"),
     }
+    // A merge whose server stopped between moving main and queueing main's run (mf-zax0). After
+    // the claims are dropped: a main run a gone worker claimed but hadn't numbered (no note yet)
+    // left the spool with them, and is queued again here.
+    match spool_lost_main_runs(forge) {
+        Ok(spooled) => {
+            for (name, sha) in spooled {
+                eprintln!("mf ci: {name}@{}: main moved to it but its run was never queued (a restart between the two): queued now", &sha[..12.min(sha.len())]);
+            }
+        }
+        Err(e) => eprintln!("mf ci: looking for main heads whose run was never queued: {e:#}"),
+    }
     match sweep_work(&forge.root.work_dir(), since, &alive, &keep) {
         Ok(0) => {}
         Ok(n) => eprintln!("mf ci: removed {n} working director(ies) a stopped worker left"),
@@ -411,6 +422,61 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
             }
         }
     }
+}
+
+/// Main's head whose run was lost (mf-zax0): `Forge::merge` moves main, records main before it
+/// (`refs/mf/base/<sha>`), archives the branch, audits the merge, then spools main's run; mf has
+/// no graceful shutdown, so a server stopped anywhere after main moved left main's own jobs (its
+/// build, its publish) never run. A main head mf merged is one with that base ref (only
+/// `Forge::merge` writes it, right after moving main: a direct push has none) or the audit log's
+/// last merge. With no CI note of main's own (one from its queue candidate's run doesn't count),
+/// no run in the spool and jobs to run, main's run is spooled, as the merge would have: by its
+/// merger when the audit names it, else as "mf". Under the forge's write lock, which a merge
+/// holds until it has spooled, so a live server's recovery pass can't spool it a second time.
+/// What stays open is the base ref's one update-ref after main moves. Returns the (repo, sha)
+/// spooled.
+pub(crate) fn spool_lost_main_runs(forge: &Forge) -> Result<Vec<(String, String)>> {
+    let c = crate::store::open(&forge.root.dir)?;
+    let mut spooled = vec![];
+    for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
+        let Ok(repo) = forge.repo(&name) else { continue };
+        let _g = forge.write.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(main) = crate::git::resolve(&repo, MAIN)? else { continue };
+        if forge.ci_note(&repo, &main).map_err(|e| anyhow::anyhow!("{e:?}"))?.is_some_and(|n| n.sha == main && n.git_ref == MAIN) || crate::store::spool_holds(&c, &name, &main)? {
+            continue;
+        }
+        // Only a commit mf merged: an imported or a new repo's main runs CI when asked (mf ci run).
+        let log = match crate::audit::read(&repo) {
+            Ok((l, _)) => l,
+            Err(e) => {
+                eprintln!("mf ci: {name}: reading its audit log for main's last merge: {e:#}");
+                String::new()
+            }
+        };
+        let merge = log.lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| v["event"] == "merge").filter(|m| m["sha"].as_str() == Some(main.as_str()));
+        // Stopped after main moved but before the audit's merge landed: the base ref says mf merged it.
+        let based = crate::git::resolve(&repo, &crate::ci_publish::base_ref(&main))?.is_some();
+        if merge.is_none() && !based {
+            continue;
+        }
+        let job = Job {
+            repo: name.clone(),
+            git_ref: MAIN.into(),
+            sha: main.clone(),
+            pushed_by: merge.as_ref().and_then(|m| m["actor"].as_str()).unwrap_or("mf").to_string(),
+            on_behalf_of: merge.as_ref().and_then(|m| m["on_behalf_of"].as_str()).map(str::to_string),
+            scheduled: vec![],
+            candidate: None,
+        };
+        // A main whose plan runs nothing (its jobs all passed as the candidate) is no run lost: not
+        // spooled again on every recovery pass, nor said to be.
+        if !crate::ci::would_run(forge, &job) {
+            continue;
+        }
+        crate::hooks::spool_job(&forge.root.dir, &job)?;
+        spooled.push((name, main));
+    }
+    Ok(spooled)
 }
 
 /// Whether a leftover's owner is gone: a worker not alive, or none named (an older mf's) and
@@ -923,6 +989,94 @@ pub(crate) fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
 #[cfg(test)]
 mod failed_run_tests {
     use super::*;
+
+    /// A head on `branch` with a job only main runs (a build filtered to main): what the
+    /// candidate's run never ran, so main's run has work to lose.
+    fn head_with_main_job(f: &crate::testfx::Fx, branch: &str) -> String {
+        f.commit_file(branch, Some("main"), ".mf/workflows/main.yml", "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: rust\n    steps:\n      - run: \"true\"\n")
+    }
+
+    fn main_runs_spooled(f: &crate::testfx::Fx, sha: &str) -> usize {
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::spool_waiting(&c).unwrap().iter().filter(|j| j.sha == sha && j.git_ref == MAIN).count()
+    }
+
+    #[test]
+    fn a_restart_between_moving_main_and_queueing_its_run_queues_the_run_at_recovery() {
+        // mf-zax0: Forge::merge moves main, then spools main's run. A server stopped between the
+        // two lost main's own jobs for that commit; recovery now queues them.
+        let f = crate::testfx::fx();
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let head = head_with_main_job(&f, "agent/mf-zax0");
+        // Merged after its queue candidate's run passed: that note is the candidate's, not main's.
+        f.note_on(&head, "refs/heads/agent/mf-zax0", "pass", 3, "2026-12-23T10:00:00Z");
+        f.forge.merge(&f.owner, "r", "agent/mf-zax0").unwrap();
+        assert_eq!(crate::git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(head.as_str()));
+        assert_eq!(main_runs_spooled(&f, &head), 1, "the merge queues main's run");
+        // The server stopped after main moved, before the run was queued.
+        crate::store::open(&f.forge.root.dir).unwrap().execute("DELETE FROM spool", []).unwrap();
+        recover(&forge, chrono::Utc::now());
+        assert_eq!(main_runs_spooled(&f, &head), 1, "recovery queues main's run");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let job = crate::store::spool_waiting(&c).unwrap().into_iter().find(|j| j.sha == head).unwrap();
+        assert_eq!(job.pushed_by, f.owner.actor(), "as its merger's, as the merge would have");
+        // Recovery again, with it queued (or with main's own note), queues no second one.
+        recover(&forge, chrono::Utc::now());
+        assert_eq!(main_runs_spooled(&f, &head), 1, "not twice");
+        c.execute("DELETE FROM spool", []).unwrap();
+        f.note_on(&head, MAIN, "pass", 4, "2026-12-23T11:00:00Z");
+        recover(&forge, chrono::Utc::now());
+        assert_eq!(main_runs_spooled(&f, &head), 0, "main's own run has a note: nothing lost");
+    }
+
+    #[test]
+    fn a_restart_after_main_moved_but_before_the_merge_was_audited_queues_mains_run_as_mf() {
+        // mf-zax0 review: Forge::merge moves main, writes refs/mf/base/<sha>, archives, then
+        // audits (a commit and update-ref of its own), then spools. Stopped before the audit's
+        // update-ref, the last audited merge is the one before: the base ref says mf merged it.
+        let f = crate::testfx::fx();
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let head = head_with_main_job(&f, "agent/mf-zax0b");
+        f.note_on(&head, "refs/heads/agent/mf-zax0b", "pass", 3, "2026-12-23T10:00:00Z");
+        let audit_before = crate::git::resolve(&f.bare, crate::audit::AUDIT_REF).unwrap();
+        f.forge.merge(&f.owner, "r", "agent/mf-zax0b").unwrap();
+        crate::store::open(&f.forge.root.dir).unwrap().execute("DELETE FROM spool", []).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(args).status().unwrap().success(), "{args:?}");
+        match &audit_before {
+            Some(a) => git(&["update-ref", crate::audit::AUDIT_REF, a]),
+            None => git(&["update-ref", "-d", crate::audit::AUDIT_REF]),
+        }
+        recover(&forge, chrono::Utc::now());
+        assert_eq!(main_runs_spooled(&f, &head), 1, "recovery queues main's run");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let job = crate::store::spool_waiting(&c).unwrap().into_iter().find(|j| j.sha == head).unwrap();
+        assert_eq!((job.pushed_by.as_str(), job.on_behalf_of.as_deref()), ("mf", None), "no audited merger: as mf");
+    }
+
+    #[test]
+    fn a_merged_main_whose_jobs_all_passed_as_the_candidate_is_no_run_lost() {
+        // mf-zax0 review: main's plan runs nothing (its candidate's run passed every job), so
+        // recovery doesn't queue a no-op on every pass, nor say it was never queued.
+        let f = crate::testfx::fx();
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let head = f.commit("agent/mf-zax0c", Some("main"), "zc");
+        f.note_on(&head, "refs/heads/agent/mf-zax0c", "pass", 3, "2026-12-23T10:00:00Z");
+        f.forge.merge(&f.owner, "r", "agent/mf-zax0c").unwrap();
+        crate::store::open(&f.forge.root.dir).unwrap().execute("DELETE FROM spool", []).unwrap();
+        recover(&forge, chrono::Utc::now());
+        assert_eq!(main_runs_spooled(&f, &head), 0);
+    }
+
+    #[test]
+    fn a_main_head_mf_never_merged_is_not_queued_at_recovery() {
+        // mf-zax0: an imported or new repo's main runs CI when asked (mf ci run), not on a restart.
+        let f = crate::testfx::fx();
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let main = crate::git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        crate::store::open(&f.forge.root.dir).unwrap().execute("DELETE FROM spool", []).unwrap();
+        recover(&forge, chrono::Utc::now());
+        assert_eq!(main_runs_spooled(&f, &main), 0);
+    }
 
     fn fresh_lock(bare: &Path) -> std::path::PathBuf {
         let lock = bare.join("refs/notes/ci.lock");
