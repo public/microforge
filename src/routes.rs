@@ -145,6 +145,7 @@ routes! {
     CiAnnotations: Get "/api/repos/{r}/ci/annotations" => RepoRead,
     CiSummary: Get "/api/repos/{r}/ci/summary/{run}" => RepoRead,
     CiLog: Get "/api/repos/{r}/ci/log/{run}" => RepoRead,
+    CiAttempts: Get "/api/repos/{r}/ci/attempts/{run}" => RepoRead,
     Diff: Get "/api/repos/{r}/diff" => RepoRead,
     Review: Get "/api/repos/{r}/review" => RepoRead,
     ReviewVerdict: Post "/api/repos/{r}/review" => RepoWrite,

@@ -1956,6 +1956,8 @@ impl Forge {
                             match &ci {
                                 Some(n) if n.status == "pass" && n.sha == sha => {}
                                 Some(n) => r.push(format!("CI is {} (run {})", n.status, n.run)),
+                                // Spooled, its run not numbered yet (mf-4xpc): queued, not missing.
+                                None if spooled.contains(&(name.clone(), sha.clone())) => r.push("CI is queued, not started yet".to_string()),
                                 None => r.push("no CI result for this commit yet".to_string()),
                             }
                             // A branch behind main with nothing conflicting is the queue's: it rebases

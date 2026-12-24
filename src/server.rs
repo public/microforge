@@ -850,6 +850,30 @@ fn only_readable_drain(forge: &Forge, p: &Principal, view: &mut Value) {
 /// runner-only ones a restart wouldn't cut off apart (mf-7b2.27), the drain's turn and the nodes
 /// CI avoids (mf-30k). One read of each repo's notes for every running run, not one per run
 /// (mf-jvr): the queue page and every deploy wait on this answer.
+/// A drain's `except` (mf-ivaz): "<repo>@<commit>", or a list of them; None when not given.
+fn drain_except(body: &Value) -> Result<Option<Vec<(String, String)>>, Error> {
+    let list: Vec<&str> = match body.get("except") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(a)) => a.iter().map(|x| x.as_str().ok_or_else(|| Error::BadRequest("except: <repo>@<commit> strings".into()))).collect::<Result<_, _>>()?,
+        Some(_) => return Err(Error::BadRequest("except: <repo>@<commit>, or a list of them".into())),
+    };
+    let one = |e: &str| e.split_once('@').filter(|(r, s)| !r.is_empty() && !s.is_empty()).map(|(r, s)| (r.to_string(), s.to_string())).ok_or_else(|| Error::BadRequest(format!("except: {e:?} is not <repo>@<commit>")));
+    Ok(Some(list.into_iter().map(one).collect::<Result<Vec<_>, _>>()?))
+}
+
+/// A drain that came on, went off or lets other runs through (mf-ivaz), in every repo's audit: it
+/// holds them all. A lease's renewal is not audited.
+fn audit_drain(forge: &Forge, p: &Principal, draining: bool, lease: Option<u64>) {
+    let pz = crate::ci_drain::paused();
+    let details = json!({ "drain": draining, "by": p.actor(), "for": lease, "except": pz.as_ref().map(|z| z.through.iter().map(|(r, s)| format!("{r}@{s}")).collect::<Vec<_>>()), "said": pz.as_ref().map(|z| z.said.clone()) });
+    for name in forge.repo_list().unwrap_or_default() {
+        if let Ok(repo) = forge.repo(&name) {
+            forge.audit(&repo, p, "ci_drain", details.clone());
+        }
+    }
+}
+
 fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> Result<Value, Error> {
     let safe = crate::ci_workers::restart_safe_many(forge, &running);
     let (mut on_runners, mut still_running) = (vec![], vec![]);
@@ -1024,7 +1048,9 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
                 // A run linked with ?sha= is a merge queue candidate's (mf-lhk): its estimate is
                 // the queue's, not a branch run's.
                 let typical = forge.run_typical(r, &git_ref, true);
-                return Ok(json_resp(200, &json!({ "sha": sha, "ref": git_ref, "ci": forge.ci_of(r, &sha)?, "typical": typical_json(typical) })));
+                let mut ci = json!(forge.ci_of(r, &sha)?);
+                crate::ci_attempts::with_starts(&forge.root.dir, local_node(forge).as_deref(), r, &mut ci);
+                return Ok(json_resp(200, &json!({ "sha": sha, "ref": git_ref, "ci": ci, "typical": typical_json(typical) })));
             }
             // A long poll (mf-8sr.5): with wait=<s>, answer once the head's CI result is final, or
             // after up to CI_WAIT_MAX. Between looks it sleeps until the repo changes (mf-i3lj),
@@ -1046,7 +1072,15 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
                 }
             };
             let typical = forge.run_typical(r, st["ref"].as_str().unwrap_or(""), false);
-            json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": st["ci"], "typical": typical_json(typical) }))
+            let mut ci = st["ci"].clone();
+            crate::ci_attempts::with_starts(&forge.root.dir, local_node(forge).as_deref(), r, &mut ci);
+            // A head whose run waits in the spool, unnumbered (mf-4xpc): its place and why.
+            let head = st["sha"].as_str().unwrap_or_default();
+            // ci_seen has no note to show for a head never run before, and shows a run before's
+            // note as "waiting for a free CI worker": both are its spooled, unnumbered run.
+            let unnumbered = ci.is_null() || ci["sha"].as_str() != Some(head) || ci["summary"].as_str().is_some_and(|s| s.starts_with("waiting for a free CI worker"));
+            let waiting = unnumbered.then(|| crate::ci_attempts::spooled(&forge.root.dir, r, head)).flatten();
+            json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": ci, "waiting": waiting, "typical": typical_json(typical) }))
         }
         (Route::DrainView, []) | (Route::DrainSet, []) => {
             if *method == Post && !p.is_person_owner() {
@@ -1066,7 +1100,15 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             if in_turn {
                 crate::ci_drain::drain_in_turn(forge)?;
             }
-            let (draining, running) = crate::ci_drain::drain_with(if in_turn { None } else { on }, lease);
+            // The runs it lets through (mf-ivaz): `except`, each "<repo>@<commit>" (a deploy's own).
+            let through = drain_except(body)?;
+            if through.is_some() && (on != Some(true) || in_turn) {
+                return Err(Error::BadRequest("except needs drain: true and cannot be used with in_turn".into()));
+            }
+            let ((draining, running), moved) = crate::ci_drain::drain_through(if in_turn { None } else { on }, lease, Some(&p.actor()), through);
+            if moved {
+                audit_drain(forge, p, draining, lease);
+            }
             let mut view = drain_view(forge, draining, running)?;
             if *method != Post {
                 only_readable_drain(forge, p, &mut view);
@@ -1106,6 +1148,12 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
         (Route::CiSummary, [r, run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
             text_resp(200, forge.run_summary(r, run, query_param(query, "job").as_deref())?)
+        }
+        // A job's start attempts (mf-pg06.17): `mf ci log`'s header.
+        (Route::CiAttempts, [r, run]) => {
+            let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
+            let job = need(body, query, "job")?;
+            json_resp(200, &json!({ "run": run, "job": job, "attempts": crate::ci_attempts::attempts_json(&forge.root.dir, r, run, &job, local_node(forge).as_deref()) }))
         }
         (Route::CiLog, [r, run]) => {
             let run: u64 = run.parse().map_err(|_| Error::BadRequest("run must be a number".into()))?;
@@ -1420,6 +1468,17 @@ mod tests {
     use super::*;
     use crate::config::{NewToken, Role, Root};
     use std::time::Duration;
+
+    #[test]
+    fn a_drain_names_the_runs_it_lets_through_as_repo_at_commit() {
+        // mf-ivaz: `except`, one or a list; anything else is a bad request, not a drain.
+        assert_eq!(drain_except(&json!({})).unwrap(), None);
+        assert_eq!(drain_except(&json!({ "except": "microforge@abc" })).unwrap(), Some(vec![("microforge".into(), "abc".into())]));
+        assert_eq!(drain_except(&json!({ "except": ["a@1", "b@2"] })).unwrap().map(|v| v.len()), Some(2));
+        for bad in [json!({ "except": "abc" }), json!({ "except": "@abc" }), json!({ "except": [1] }), json!({ "except": 3 })] {
+            assert!(matches!(drain_except(&bad), Err(Error::BadRequest(_))), "{bad}");
+        }
+    }
 
     #[test]
     fn an_lfs_batchs_hrefs_say_how_the_client_reached_mf() {

@@ -361,6 +361,7 @@ fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo:
         steps: vec![],
         box_started: None,
         mf_setup: None,
+        infra: None,
         warnings: vec![],
         live: None,
         node: None,
@@ -590,6 +591,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
                     steps: vec![],
                     box_started: None,
                     mf_setup: None,
+                    infra: None,
                     warnings: vec![],
                     live: None,
                     node: None,
@@ -2542,6 +2544,8 @@ struct JobVerdict {
     summary: String,
     steps: Vec<crate::base::StepResult>,
     mf_setup: bool,
+    /// Why its error is the infrastructure's (`JobResult::infra`), if it is.
+    infra: Option<&'static str>,
     warnings: Vec<JobWarning>,
     facts: JobFacts,
 }
@@ -2629,6 +2633,9 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
     // so, and the note keeps it for the queue to test the candidate again.
     let mf_setup = matches!(&outcome, Err(e) if ci_spawn::is_setup_failure(e));
     let tests_can_quarantine = matches!(&outcome, Ok(Outcome::Exited(c)) if *c != 0);
+    let infra_node = outcome.as_ref().err().and_then(ci_spawn::infra_twice_node);
+    // mf-gdya review: only an error none of the branch's code could cause is the infrastructure's.
+    let infra = outcome.as_ref().err().and_then(ci_spawn::job_infra);
     let (mut status, raw_summary) = match outcome {
         Ok(Outcome::Exited(0)) => ("pass", "exit 0".to_string()),
         Ok(Outcome::Exited(c)) => ("fail", format!("exit {c}")),
@@ -2858,8 +2865,13 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
     if !said.is_empty() {
         append_log_best_effort(log, &format!("{}\n", said.join("\n")));
     }
+    // A job whose box ended for the infrastructure's sake twice ends with an error, not the box's
+    // end (mf-gdya): the node its last box ran on is kept for its facts all the same.
+    if let Some(node) = infra_node {
+        keep_box_facts(&forge.root.dir, &job.repo, run, &pj.id, Some(node), None);
+    }
     let facts = job_facts(log, &forge.root.dir, &job.repo, run, &pj.id);
-    JobVerdict { status, summary, steps, mf_setup, warnings, facts }
+    JobVerdict { status, summary, steps, mf_setup, infra, warnings, facts }
 }
 
 /// The checkout's tracked regular files that are LFS pointers, as (path in the checkout, oid).
@@ -4129,8 +4141,9 @@ right: 2</failure></testcase>
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, warm_target: false, prefer: vec![], only: vec![], cpu_reserve: Default::default() };
-        let out = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", 7, &log, root.path()).unwrap();
-        assert!(matches!(out, Some(Outcome::BoxFailed(-1))), "a second fetch box that ends too ends the job");
+        // A second fetch box that ends too ends the job as an error, never a failure (mf-gdya).
+        let e = fetch_crates(&r, &f, &feed, w.path(), &boxdir, &profile, "wf/job", 7, &log, root.path()).map(|_| ()).unwrap_err();
+        assert!(ci_spawn::is_infra_twice(&e), "{e:#}");
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("retried on n1: its fetch box ended without a status"), "{text}");
         assert!(text.contains("fetching crates or npm packages failed"), "{text}");
@@ -5409,6 +5422,41 @@ test -z "$(git ls-remote origin)"
         assert!(asks.lock().unwrap().is_empty(), "no box was ever spawned: the failure was mf's setup, before it");
         let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
         assert_eq!(log.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {log}");
+    }
+
+    #[test]
+    fn a_job_whose_box_dies_twice_ends_as_an_error_naming_both_ends_never_a_failure() {
+        // mf-gdya: a box that ended for the infrastructure's sake, and its retry on another node the
+        // same way, ran none of the job to its end: the job (and run) is an error, which the merge
+        // queue runs again, never a failure, which it would drop or search for.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes-gdya"), [
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true },
+            crate::ci_spawn::BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true },
+        ]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        let sha = f.commit_file("agent/mf-gdya-twice", Some("main"), ".mf/workflows/ci.yml", workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-gdya-twice".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "error", "{note:?}");
+        let j = &note.jobs[0];
+        assert_eq!(j.status, "error", "{j:?}");
+        let summary = j.summary.as_deref().unwrap_or_default();
+        assert!(summary.contains("infrastructure's sake twice: first") && summary.contains("then, retried,"), "both ends named: {summary}");
+        assert_eq!(asks.lock().unwrap().len(), 2, "one retry, then the error");
+        // mf-gdya review: both boxes had started the job, which may have ended them itself: the
+        // queue runs it again only a few times.
+        assert_eq!(j.infra.as_deref(), Some("died-twice"), "{j:?}");
     }
 
     #[test]

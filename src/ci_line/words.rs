@@ -37,6 +37,20 @@ pub fn refusal(raw: &str, local: Option<&str>) -> String {
     named(s.trim(), local).chars().take(300).collect()
 }
 
+/// What a refusal for room says it lacked, as fields (mf-pg06.17): from "no room ... for the box:
+/// CPU: it asks for 4.0 vCPU, and 1.8 of the node's 16.0 are free" the resource ("CPU"), what was
+/// asked ("4.0 vCPU"), what was free ("1.8") and of how much ("16.0"). None when it says no such
+/// thing (a gateway's list of nodes is said by `refusal`).
+pub fn room_detail(said: &str) -> Option<Value> {
+    let i = said.find("for the box: ")? + "for the box: ".len();
+    let rest = &said[i..];
+    let (resource, rest) = rest.split_once(": it asks for ")?;
+    let (asked, rest) = rest.split_once(", and ")?;
+    let (free, rest) = rest.split_once(" of the node's ")?;
+    let of = rest.split_once(" are free").map(|(t, _)| t)?;
+    Some(serde_json::json!({ "resource": resource.trim(), "asked": asked.trim(), "free": free.trim(), "of": of.trim() }))
+}
+
 /// The gateway's words when no node may take a box, before each node's room.
 const NO_NODE: &str = "no node of this tenant may take this box now: ";
 
@@ -177,6 +191,16 @@ mod tests {
         assert!(refusal(ENDED, None).starts_with("local: no room for the box: CPU"), "{}", refusal(ENDED, None));
         assert!(!refusal(ENDED, Some("home1")).contains('{'));
         assert_eq!(refusal(r#"{"kind":"run_finished","status":"failed"}"#, None), "its box ended: failed");
+    }
+
+    #[test]
+    fn a_refusal_for_room_gives_its_resource_what_was_asked_and_what_was_free() {
+        // mf-pg06.17: which resource, how much was asked, how much was free.
+        assert_eq!(room_detail(ENDED), Some(serde_json::json!({ "resource": "CPU", "asked": "4.0 vCPU", "free": "1.8", "of": "16.0" })));
+        let spawn = "home1: no room for the box: CPU: it asks for 3.0 vCPU, and 0.2 of the node's 16.0 are free (15.8 given to running and starting boxes)";
+        assert_eq!(room_detail(spawn).unwrap()["asked"], "3.0 vCPU");
+        assert_eq!(room_detail(NO_ROOM), None, "a list of nodes is no one node's room");
+        assert_eq!(room_detail("did not start the box within 120 s"), None);
     }
 
     #[test]

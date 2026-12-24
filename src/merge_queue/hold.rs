@@ -218,14 +218,15 @@ fn spool_check(forge: &Forge, name: &str, git_ref: &str, check: &str) -> Result<
 /// One standing candidate: its entry's index, the candidate, and what its CI says.
 type Link = (usize, String, Option<String>);
 
-fn failure_in_question<'a>(ci: &dyn CiResults, q: &[Entry], rest: &'a [Link]) -> Result<Option<&'a Link>> {
+fn failure_in_question<'a>(ci: &dyn CiResults, _q: &[Entry], rest: &'a [Link]) -> Result<Option<&'a Link>> {
     let Some((last, below)) = rest.split_last() else { return Ok(None) };
     if !matches!(last.2.as_deref(), Some("fail" | "error")) || below.iter().any(|(_, _, st)| st.is_some()) {
         return Ok(None);
     }
     let Some(n) = ci.result(&last.1)?.filter(|n| n.sha == last.1) else { return Ok(None) };
-    // mf's own setup is retested, not compared (mf-cgr).
-    if mf_setup_only(&n) || q[last.0].retests > 0 {
+    // mf's own setup, or a run that errored on infrastructure, is run again, not compared (mf-cgr,
+    // mf-gdya). A real failure after such runs again is compared as any.
+    if mf_setup_only(&n) {
         return Ok(None);
     }
     Ok(Some(last))
@@ -490,7 +491,14 @@ pub fn owner_release(forge: &Forge, p: &Principal, repo: &str, why: &str, rerun:
     }
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let _g = FILE.lock().unwrap();
-    let Some(mut h) = load_hold(forge, repo)?.filter(|h| matches!(h.state.as_str(), "checking" | "held")) else { bail!("{repo}'s merge queue holds nothing: nothing is held") };
+    let Some(mut h) = load_hold(forge, repo)?.filter(|h| matches!(h.state.as_str(), "checking" | "held")) else {
+        // No hold on main: --rerun runs the candidates waiting to run again after an
+        // infrastructure error now (mf-gdya).
+        if rerun {
+            return rerun_infra(forge, p, repo, &r, why);
+        }
+        bail!("{repo}'s merge queue holds nothing: nothing is held")
+    };
     let mut q = load(forge)?;
     let before = q.clone();
     let refs = crate::refs::BareRefs::new(&r);
@@ -521,6 +529,34 @@ pub fn owner_release(forge: &Forge, p: &Principal, repo: &str, why: &str, rerun:
     forge.audit(&r, p, "merge_queue_hold_release", json!({ "why": why, "rerun": rerun, "main": h.main, "failed": h.failed, "held": h.ids }));
     crate::base::mark_queue_dirty(&forge.root.dir, repo);
     Ok(json!({ "repo": repo, "released_by": who, "why": why, "rerun": rerun, "main": h.main }))
+}
+
+/// An owner's `mf queue release --rerun` with no hold (mf-gdya): every open candidate of `repo`
+/// whose run errored on infrastructure, and that waits to run again, runs again now. Audited, and
+/// said on each entry; refused when none waits so.
+fn rerun_infra(forge: &Forge, p: &Principal, repo: &str, r: &Path, why: &str) -> Result<Value> {
+    let mut q = load(forge)?;
+    let ci = crate::ci_results::CiNotes::new(forge, r);
+    let c = crate::store::open(&forge.root.dir)?;
+    let who = p.actor();
+    let mut ran: Vec<String> = vec![];
+    for e in q.iter_mut().filter(|e| e.repo == repo && e.open() && e.state == "rebased") {
+        let Some(cand) = e.sha.clone() else { continue };
+        if ci_status_of(&ci, &cand, &e.added, e.died)?.as_deref() != Some(INFRA) || crate::store::spool_holds(&c, repo, &cand)? || crate::ci_drain::in_flight_now(repo, &cand) {
+            continue;
+        }
+        e.retests += 1;
+        spool_candidate(forge, e)?;
+        e.why = format!("{who} had it run again after an infrastructure error ({why})");
+        save_changed(forge, &[&*e])?;
+        ran.push(e.git_ref.clone());
+    }
+    if ran.is_empty() {
+        bail!("{repo}'s merge queue holds nothing and no candidate waits to run again after an infrastructure error");
+    }
+    forge.audit(r, p, "merge_queue_infra_rerun", json!({ "why": why, "refs": ran }));
+    crate::base::mark_queue_dirty(&forge.root.dir, repo);
+    Ok(json!({ "repo": repo, "released_by": who, "why": why, "rerun": true, "ran": ran }))
 }
 
 /// While the queue holds, the first open entry queued --first (and not held) is built alone on
@@ -554,7 +590,7 @@ fn first_lane(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, q: &mu
         }
     };
     reuse_head_ci(seams.ci, repo, e, &head, &cand)?;
-    match ci_status_of(seams.ci, &cand, &e.added)?.as_deref() {
+    match ci_status_of(seams.ci, &cand, &e.added, e.died)?.as_deref() {
         None => {
             spool_candidate(forge, e)?;
             e.why = "queued first while the queue holds: tested alone on main".into();
@@ -564,6 +600,8 @@ fn first_lane(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, q: &mu
             let (why, more) = failed_run(&cand, note.as_ref());
             drop_with(forge, name, seams, repo, e, why, more);
         }
+        // Errored on infrastructure: run again as itself, never dropped for it (mf-gdya).
+        Some(INFRA) => retry_infra(forge, name, seams.ci, repo, e)?,
         Some(_) => e.why = "queued first while the queue holds: testing alone on main".into(),
     }
     Ok(())

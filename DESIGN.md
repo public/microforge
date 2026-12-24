@@ -187,6 +187,53 @@ which wicket's subset rule refuses a child). `[ci] cpu_reserve = false` asks for
 for its `cpus_reserve` is asked again once without it and the job log says so: a wrong reserve never
 fails CI.
 
+## A box that ended before it started is known in a minute (mf-pxkb)
+
+wicket can end a job box before it fetches its payload: its own 120 s start limit (a warm copy on a
+busy disk), or a refusal at start (the CPU it was promised gone when it came). Its run_finished
+doesn't always reach mf, which then waited its whole start wait (up to 1800 s). So while a box
+hasn't fetched its payload, 120 s after its spawn and every 60 s after that, mf asks wicket's
+`children` for the state of its runs (`ci_spawn::probe_ends`, from the gateway's reader thread).
+A run whose record names its end (`ended_at`, `exit_status`, or an ended state) is read as its
+run_finished would be; "starting" or "waiting" (a box held for room, mf-kqun) and a run wicket
+doesn't name are left to wait. If wicket doesn't answer, nothing changes: the box ends by its
+message, its status or the start wait, as before.
+
+An end that came before the box fetched its payload is the infrastructure's and never started,
+whatever wicket's status says. It gets the one retry on another node that every infrastructure
+end gets (mf-30k); a second gives the job `infra = not-started` (mf-gdya), which the merge queue
+runs again and never drops. A refusal for room still keeps the job's place in line. Each start of
+a job's box is a row of mf.db's `start_attempts`: what it came to, how mf learned it (wicket's
+message, its state when asked, the box's status, a deadline or the start wait), whether the box
+had fetched its payload, and wicket's status, cause and node (shown by mf-pg06.17).
+
+## Why a job hasn't started (mf-pg06.17)
+
+Each start of a job's box is a row of `start_attempts` (mf-pxkb): a refusal for room at its spawn
+(`no-room`: the job keeps its place in line), a spawn that failed or timed out reading wicket's
+answer (`not-started`), a box wicket ended before it fetched its payload, mf's own start wait
+(`capped`), or a box that ran. Each keeps when, the node, how mf learned it, wicket's status and
+cause, and its fields as JSON, with `room` for a refusal for room: the resource, what was asked,
+what was free and of how much (`ci_line::words::room_detail`). `ci_attempts` gives them to the
+API: each job of a run's CI (`/api/repos/{r}/ci`, so `mf ci status` and the run page, with
+`--json`) has its `attempts` with `said`, in words, and `/api/repos/{r}/ci/attempts/{run}?job=`
+heads `mf ci log --job`. Both are a repo read: a coordinator asks for its own repo. A job with
+no box while CI drains has `paused` ("paused by X until T", mf-zo62), and the queue page says
+so instead of "queued for room".
+
+## A drain lets its own deploy and the runs going through (mf-ivaz)
+
+On 23 Dec (16:34Z) a deploy's drain held back the very build it was deploying, and the jobs of runs
+already going. A drain now names the runs it lets through (`mf ci drain --for S --except
+<repo>@<commit>`, `except` in `POST /api/ci/drain`; in a CI job it defaults to the job's own run,
+and deploy.sh passes its own). While it drains, a worker takes only those from the spool
+(`store::spool_claim_of`), and the line offers, and a job box starts, only the jobs of those runs and
+of the runs going as it came on (`DrainState::started`, a snapshot of the flights). Every other job
+waits, saying "paused by X until T, except run N: CI is draining"; the run number shows once the
+let-through run has one. A drain coming on, going off, or naming other runs is audited (`ci_drain`)
+in every repo; a lease's renewal is not. A head waiting unnumbered in the spool says its place in
+line and why (mf-4xpc), not "no CI result yet".
+
 ## What one process may still assume (mf-chb.7)
 
 mf runs as one `mf serve` per data root: `serve.lock` (a heartbeat file) refuses a second, and
@@ -244,6 +291,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci/run.rs` `QUEUED` | the runs whose queued note says their place in line, refreshed by the line's walk (mf-8o9.3.2) | one process runs every run | the place read from a shared line |
 | `ci/run.rs` `DEFERRED` | runs with a job that found no thread (the 256 bound), asked again by one ticker | one process runs every job | per-worker bounds |
 | `ci_spawn.rs` `TEST_ROOM_WAIT` | (tests only) a gateway's room wait, where a test needs it longer | tests | tests |
+| `ci_spawn.rs` `TEST_PROBE` | (tests only) a gateway's state-lookup times for boxes that haven't fetched their payload, where a test drives them (mf-pxkb) | tests | tests |
 | `ci_spawn.rs` `TEST_GRACE` | (tests only) a gateway's grace past a job's timeout, where a test drives a box's deadline (mf-8o9.3.5) | tests | tests |
 | `ci_spawn.rs` `REFUSE_LOG` | (tests only) the feeds whose next log stream is answered 404, as one with no slot for the job (mf-p6n) | tests | tests |
 | `ci_spawn.rs` `REFUSE_SPAWN` | (tests only) the threads `try_spawn` refuses, by what they are for, as the OS refuses one at its limit (mf-w82b) | tests | tests |

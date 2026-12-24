@@ -176,6 +176,25 @@ pub fn open(root: &Path) -> Result<Connection> {
             why        TEXT,
             created    INTEGER NOT NULL
          );
+         -- Each start of a job's box (mf-pxkb, for mf-pg06.17 to show): what it came to, how mf
+         -- learned it (wicket's message, wicket's state when asked, the box's own status, a
+         -- deadline), whether the box had fetched its payload, and wicket's status and cause.
+         CREATE TABLE IF NOT EXISTS start_attempts (
+            repo     TEXT NOT NULL,
+            run      INTEGER NOT NULL,
+            job      TEXT NOT NULL,
+            seq      INTEGER NOT NULL,
+            box_run  TEXT,
+            node     TEXT,
+            at       INTEGER NOT NULL,
+            fetched  INTEGER NOT NULL,
+            came_to  TEXT NOT NULL,
+            learned  TEXT NOT NULL,
+            status   TEXT,
+            cause    TEXT,
+            fields   TEXT,
+            PRIMARY KEY (repo, run, job, seq)
+         );
          -- The boxes mf spawned and has not seen end (mf-vgm): a restart adopts the ones wicket
          -- still runs, so a deploy needn't cut CI off. `secret` is the feed's slot, and `run_id`
          -- is wicket's run of the child.
@@ -225,6 +244,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "scheduled", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     // How many restarts have put the row's run back (mf-w82b): a cap, and its place in line.
     retry_busy(|| add_column(&c, "spool", "requeues", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
+    // A start attempt's wicket fields (mf-pg06.17), on a table mf-pxkb made without them.
+    retry_busy(|| add_column(&c, "start_attempts", "fields", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     // How many times the row's run ended in an error mf caused and was put back (mf-my3c).
     retry_busy(|| add_column(&c, "spool", "failures", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // When a put-back row may be taken again, unix seconds (mf-61nw); NULL: at once.
@@ -553,6 +574,41 @@ mod tests {
         let c = open(old.path()).unwrap();
         spool_add(&c, &job("wicket", "z")).unwrap();
         assert_eq!(spool_first(&c, "wicket", "z", 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_drain_lets_only_its_named_commits_out_of_the_spool() {
+        // mf-ivaz: while draining, a worker takes only the runs the drain lets through.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let job = |sha: &str| Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        spool_add(&c, &job("first")).unwrap();
+        spool_add(&c, &job("deploy")).unwrap();
+        let only = [("r".to_string(), "deploy".to_string())];
+        assert_eq!(spool_claim_of(&c, "w", i64::MAX, Some(&only)).unwrap().map(|(_, j)| j.sha), Some("deploy".into()), "the named one, though another is ahead of it");
+        assert!(spool_claim_of(&c, "w", i64::MAX, Some(&only)).unwrap().is_none(), "nothing else");
+        assert!(spool_claim_of(&c, "w", i64::MAX, Some(&[])).unwrap().is_none(), "none named: none taken");
+        assert_eq!(spool_claim(&c, "w", i64::MAX).unwrap().map(|(_, j)| j.sha), Some("first".into()));
+    }
+
+    #[test]
+    fn a_spooled_commit_knows_its_place_in_line_before_its_run_has_a_number() {
+        // mf-4xpc: a head pushed during a drain waits in the spool, unnumbered; mf ci status showed
+        // "no CI result yet". Its place is in the order workers take rows: main's before branches.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let job = |git_ref: &str, sha: &str| Job { repo: "r".into(), git_ref: git_ref.into(), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        spool_add(&c, &job("refs/heads/agent/a", "a1")).unwrap();
+        spool_add(&c, &job("refs/heads/agent/b", "b1")).unwrap();
+        spool_add(&c, &job("refs/heads/main", "m1")).unwrap();
+        let at = |sha: &str| spool_place(&c, "r", sha).unwrap().map(|p| (p.claimed, p.place, p.of));
+        assert_eq!((at("m1"), at("a1"), at("b1")), (Some((false, 1, 3)), Some((false, 2, 3)), Some((false, 3, 3))));
+        assert_eq!(at("gone"), None, "a commit the spool doesn't hold has no place");
+        let (id, _) = spool_claim(&c, "w1", i64::MAX).unwrap().unwrap();
+        assert_eq!(at("m1"), Some((true, 0, 2)), "taken by a worker: no place in line");
+        assert_eq!(at("a1"), Some((false, 1, 2)), "the rest move up");
+        spool_done(&c, id).unwrap();
+        assert_eq!(at("m1"), None);
     }
 
     #[test]
@@ -1054,16 +1110,29 @@ const SPOOL_ORDER: &str = "first_at IS NULL, first_at DESC, NOT (git_ref = 'refs
 /// The first waiting job in [`SPOOL_ORDER`] whose commit no one is running, claimed for `me` in one
 /// transaction.
 pub fn spool_claim(c: &Connection, me: &str, upto: i64) -> Result<Option<(i64, Job)>> {
+    spool_claim_of(c, me, upto, None)
+}
+
+/// [`spool_claim`], of only the commits `only` names as (repo, sha) when given (mf-ivaz: the runs
+/// a drain lets through).
+pub fn spool_claim_of(c: &Connection, me: &str, upto: i64, only: Option<&[(String, String)]>) -> Result<Option<(i64, Job)>> {
+    let only_sql = match only {
+        None => String::new(),
+        Some([]) => return Ok(None),
+        Some(o) => format!(" AND (s.repo || '@' || s.sha) IN ({})", (0..o.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(", ")),
+    };
+    let mut args: Vec<rusqlite::types::Value> = vec![upto.into()];
+    args.extend(only.into_iter().flatten().map(|(r, s)| rusqlite::types::Value::from(format!("{r}@{s}"))));
     c.execute_batch("BEGIN IMMEDIATE")?;
     let r = (|| -> Result<Option<(i64, Job)>> {
         let next = c
             .query_row(
                 &format!("SELECT id, repo, git_ref, sha, pushed_by, on_behalf_of, scheduled, candidate FROM spool s
-                 WHERE claimed_by IS NULL AND s.id <= ?1
+                 WHERE claimed_by IS NULL AND s.id <= ?1{only_sql}
                    AND {DUE}
                    AND NOT EXISTS (SELECT 1 FROM spool t WHERE t.claimed_by IS NOT NULL AND t.repo = s.repo AND t.sha = s.sha)
                  ORDER BY {SPOOL_ORDER} LIMIT 1"),
-                [upto],
+                rusqlite::params_from_iter(args),
                 job_row,
             )
             .optional()?;
@@ -1542,6 +1611,31 @@ pub fn spool_unclaimed_repos_upto(c: &Connection, upto: i64) -> Result<Vec<Strin
     Ok(rows)
 }
 
+/// Where a spooled commit stands before its run has a number (mf-4xpc): its row, whether a worker
+/// has taken it, its place among the waiting rows in the order workers take them (1 = next), how
+/// many wait, when it was queued, and when a put-back run may go again (unix seconds).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpoolPlace {
+    pub id: i64,
+    pub claimed: bool,
+    pub place: usize,
+    pub of: usize,
+    pub added: String,
+    pub not_before: Option<i64>,
+}
+
+/// `repo`@`sha`'s place in the spool, if it is there (mf-4xpc).
+pub fn spool_place(c: &Connection, repo: &str, sha: &str) -> Result<Option<SpoolPlace>> {
+    let row: Option<(i64, Option<String>, String, Option<i64>)> = c
+        .query_row("SELECT id, claimed_by, added, not_before FROM spool WHERE repo = ?1 AND sha = ?2 ORDER BY claimed_by IS NULL, id LIMIT 1", params![repo, sha], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    let Some((id, claimed_by, added, not_before)) = row else { return Ok(None) };
+    let mut st = c.prepare(&format!("SELECT id FROM spool WHERE claimed_by IS NULL ORDER BY {SPOOL_ORDER}"))?;
+    let ids: Vec<i64> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let place = ids.iter().position(|&i| i == id).map_or(0, |p| p + 1);
+    Ok(Some(SpoolPlace { id, claimed: claimed_by.is_some(), place, of: ids.len(), added, not_before: not_before.filter(|t| *t > chrono::Utc::now().timestamp()) }))
+}
+
 /// Whether the spool holds a run of `sha` in `repo`, waiting or claimed.
 pub fn spool_holds(c: &Connection, repo: &str, sha: &str) -> Result<bool> {
     Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE repo = ?1 AND sha = ?2", rusqlite::params![repo, sha], |r| r.get::<_, i64>(0))? > 0)
@@ -1650,6 +1744,58 @@ fn spawn_box_row(r: &rusqlite::Row) -> rusqlite::Result<SpawnBox> {
 pub fn spawn_boxes(c: &Connection) -> Result<Vec<SpawnBox>> {
     let mut st = c.prepare("SELECT secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box FROM spawn_boxes ORDER BY started, secret")?;
     let v = st.query_map([], spawn_box_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(v)
+}
+
+/// One start of a job's box (mf-pxkb): kept for mf-pg06.17's view of a job's start attempts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartAttempt {
+    pub repo: String,
+    pub run: i64,
+    pub job: String,
+    /// 1 for the job's first box, counting every start (a no-room refusal, a retry) of it.
+    pub seq: i64,
+    /// wicket's run of the box, when its spawn named one.
+    pub box_run: Option<String>,
+    pub node: Option<String>,
+    /// When it was over, unix seconds.
+    pub at: i64,
+    /// Whether its box had fetched its payload: none of the job ran if it hadn't.
+    pub fetched: bool,
+    /// "ended", "no-room" (refused for room: the job keeps its place in line) or "capped" (mf gave
+    /// up waiting for it to start).
+    pub came_to: String,
+    /// How mf learned it: "message" (wicket's run_finished), "state" (wicket's answer when mf asked
+    /// for its runs' state), "status" (the box's own exit), "deadline", "spawn" or "wait".
+    pub learned: String,
+    /// wicket's status and cause for the box's run, when it gave them.
+    pub status: Option<String>,
+    pub cause: Option<String>,
+    /// wicket's own fields for it, as JSON (mf-pg06.17): those of its run_finished or state
+    /// record (status, cause, note, exit_status, node, refused_for_room), and `room`, what a
+    /// refusal for room lacked (`ci_line::words::room_detail`).
+    pub fields: Option<String>,
+}
+
+/// Record a start attempt as the job's next (mf-pxkb).
+pub fn start_attempt_add(c: &Connection, a: &StartAttempt) -> Result<i64> {
+    let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM start_attempts WHERE repo = ?1 AND run = ?2 AND job = ?3", params![a.repo, a.run, a.job], |r| r.get(0))?;
+    c.execute(
+        "INSERT INTO start_attempts (repo, run, job, seq, box_run, node, at, fetched, came_to, learned, status, cause, fields) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![a.repo, a.run, a.job, seq, a.box_run, a.node, a.at, a.fetched, a.came_to, a.learned, a.status, a.cause, a.fields],
+    )?;
+    Ok(seq)
+}
+
+/// A job's start attempts, in order (mf-pxkb): `mf ci status`, `mf ci log` and the run page show
+/// them (mf-pg06.17).
+pub fn start_attempts(c: &Connection, repo: &str, run: i64, job: &str) -> Result<Vec<StartAttempt>> {
+    let mut st = c.prepare("SELECT repo, run, job, seq, box_run, node, at, fetched, came_to, learned, status, cause, fields FROM start_attempts WHERE repo = ?1 AND run = ?2 AND job = ?3 ORDER BY seq")?;
+    let v = st
+        .query_map(params![repo, run, job], |r| {
+            Ok(StartAttempt { repo: r.get(0)?, run: r.get(1)?, job: r.get(2)?, seq: r.get(3)?, box_run: r.get(4)?, node: r.get(5)?, at: r.get(6)?, fetched: r.get(7)?, came_to: r.get(8)?, learned: r.get(9)?, status: r.get(10)?, cause: r.get(11)?, fields: r.get(12)? })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(v)
 }
 

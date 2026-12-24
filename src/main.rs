@@ -13,6 +13,7 @@ mod ci_nodes;
 mod ci_prune;
 mod ci_publish;
 mod ci_workers;
+mod ci_attempts;
 mod ci_drain;
 mod ci_results;
 mod ci_settings;
@@ -864,8 +865,10 @@ enum CiCmd {
         in_turn: bool,
         #[arg(long)]
         wait: Option<u64>,
-        /// With --wait: not waiting for this run (`<repo>@<commit>`): a deploy job's own.
-        #[arg(long, requires = "wait")]
+        /// Not this run (`<repo>@<commit>`), a deploy job's own: --wait doesn't wait for it, and a
+        /// drain lets it through, jobs and all (mf-ivaz). In a CI job ($MF_SHA set) it defaults to
+        /// the job's own run.
+        #[arg(long, conflicts_with_all = ["off", "status"])]
         except: Option<String>,
         /// Keep the drain on for this many seconds unless renewed; when it runs out mf clears it
         /// and CI goes on (for a deploy that renews it while it waits).
@@ -1574,7 +1577,11 @@ fn run(cli: Cli) -> Result<i32> {
                 bail!("--for needs a positive number of seconds");
             }
             let c = client()?;
-            let mut v = if *status { c.ci_drain_state()? } else { c.ci_drain(!*off, *in_turn, *lease)? };
+            // In a CI job (a deploy's), its own run goes through the drain it turns on (mf-ivaz).
+            let except = except.clone().or_else(|| std::env::var("MF_SHA").ok().filter(|s| !s.is_empty()).and_then(|sha| repo().ok().map(|r| format!("{r}@{sha}"))));
+            let except = &except;
+            let lets_through = (!*off && !*status && !*in_turn).then_some(except.as_deref()).flatten();
+            let mut v = if *status { c.ci_drain_state()? } else { c.ci_drain_except(!*off, *in_turn, *lease, lets_through)? };
             let mine = |r: &serde_json::Value| except.as_deref().is_some_and(|e| e.split_once('@').is_some_and(|(repo, sha)| r["repo"] == repo && r["sha"] == sha));
             let busy = |v: &serde_json::Value| v["running"].as_array().is_some_and(|r| r.iter().any(|x| !mine(x))) || v["before_turn"].as_u64().unwrap_or(0) > 0;
             if let Some(secs) = wait {

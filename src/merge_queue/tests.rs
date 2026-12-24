@@ -73,7 +73,7 @@
         fn queue_unchecked(&self, branch: &str) {
             let full = format!("refs/heads/{branch}");
             let sha = git::resolve(&self.bare, &full).unwrap().unwrap();
-            let e = Entry { repo: "r".into(), git_ref: full, by: "alex".into(), on_behalf_of: None, added: crate::base::now(), state: "queued".into(), why: "waiting its turn".into(), sha: Some(sha.clone()), base: None, head: None, approved: Some(sha), retests: 0, id: 0, first: false };
+            let e = Entry { repo: "r".into(), git_ref: full, by: "alex".into(), on_behalf_of: None, added: crate::base::now(), state: "queued".into(), why: "waiting its turn".into(), sha: Some(sha.clone()), base: None, head: None, approved: Some(sha), retests: 0, died: 0, id: 0, first: false };
             insert(&db(&self.forge).unwrap(), &e).unwrap();
         }
         fn entry(&self, branch: &str) -> Entry {
@@ -667,7 +667,7 @@
         drop(c);
         let o = std::process::Command::new("git").args(["--git-dir", f.bare.to_str().unwrap(), "update-ref", "-d", MAIN]).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let e = Entry { repo: "r".into(), git_ref: "refs/heads/agent/mf-7y6".into(), by: "x".into(), on_behalf_of: None, added: String::new(), state: "dropped".into(), why: String::new(), sha: None, base: None, head: None, approved: None, retests: 0, id: 0, first: false };
+        let e = Entry { repo: "r".into(), git_ref: "refs/heads/agent/mf-7y6".into(), by: "x".into(), on_behalf_of: None, added: String::new(), state: "dropped".into(), why: String::new(), sha: None, base: None, head: None, approved: None, retests: 0, died: 0, id: 0, first: false };
         let more = serde_json::json!({ "run": 506, "jobs": [{ "job": "ci/test", "status": "fail", "summary": line }] });
         record_drop(&f.forge, "r", &f.bare, &e, &more);
         let (kept, count, told) = streak_row(&f);
@@ -685,7 +685,7 @@
         let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
         let o = std::process::Command::new("git").args(["--git-dir", f.bare.to_str().unwrap(), "update-ref", "-d", MAIN]).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        let e = Entry { repo: "r".into(), git_ref: "refs/heads/agent/mf-7y6".into(), by: "x".into(), on_behalf_of: None, added: String::new(), state: "dropped".into(), why: String::new(), sha: None, base: None, head: None, approved: None, retests: 0, id: 0, first: false };
+        let e = Entry { repo: "r".into(), git_ref: "refs/heads/agent/mf-7y6".into(), by: "x".into(), on_behalf_of: None, added: String::new(), state: "dropped".into(), why: String::new(), sha: None, base: None, head: None, approved: None, retests: 0, died: 0, id: 0, first: false };
         let more = serde_json::json!({ "run": 506, "jobs": [{ "job": "ci/test", "status": "fail", "summary": line }] });
         record_drop(&f.forge, "r", &f.bare, &e, &more);
         assert_eq!(streak_row(&f).1, 1, "the first drop starts the streak with no readable main");
@@ -954,7 +954,7 @@
     fn a_stack_keeps_its_order_across_a_branch_dropped_from_its_middle() {
         // mf-wsup: c was queued --first, so the query ranks it ahead of a; b, between them, was
         // dropped by a search. c is still above a, through b's candidate.
-        let e = |id: i64, state: &str, sha: &str, base: &str, first: bool| Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{id}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: Some(sha.into()), base: Some(base.into()), head: None, approved: None, retests: 0, id, first };
+        let e = |id: i64, state: &str, sha: &str, base: &str, first: bool| Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{id}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: Some(sha.into()), base: Some(base.into()), head: None, approved: None, retests: 0, died: 0, id, first };
         let rows = vec![e(3, "rebased", "c", "b", true), e(1, "rebased", "a", "main", false), e(4, "queued", "d", "", false), e(2, "dropped", "b", "a", false)];
         let ids: Vec<i64> = in_stack_order(rows).iter().map(|e| e.id).collect();
         assert_eq!(ids, [1, 3, 4, 2], "a, then c on it through dropped b, then the rest as queried");
@@ -1446,7 +1446,7 @@
         forge.repo_create(&owner, "r").unwrap();
         let c = db(&forge).unwrap();
         for (b, state) in [("a", "rebased"), ("b", "queued"), ("c", "queued"), ("d", "merged")] {
-            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, base: None, head: None, approved: None, retests: 0, id: 0, first: false };
+            let e = Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{b}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: String::new(), sha: None, base: None, head: None, approved: None, retests: 0, died: 0, id: 0, first: false };
             insert(&c, &e).unwrap();
         }
         let moved = first(&forge, &owner, "r", &["agent/c".into(), "agent/a".into(), "agent/d".into()]).unwrap();
@@ -1504,37 +1504,380 @@
         crate::store::spool_done(&c, id).unwrap();
     }
 
+    /// The queue's waits before running an errored candidate again pass (mf-gdya): when it first
+    /// saw each errored run is moved back a day.
+    fn infra_wait_passes(f: &crate::testfx::Fx) {
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE queue_failure_seen SET at = at - 86400", []).unwrap();
+    }
+
     #[test]
-    fn a_candidate_that_failed_only_on_mfs_own_setup_is_tested_again_once_then_dropped() {
+    fn a_candidate_that_failed_only_on_mfs_own_setup_is_run_again_after_a_backoff_and_never_dropped() {
         // mf-cgr: "packing the job" is mf's setup, not the job's, yet the queue dropped 69 wicket
-        // candidates on it in one night. Such a run is no verdict on the candidate: it is tested
-        // once more, and only a second failure like it drops it, saying why.
+        // candidates on it in one night. Such a run is no verdict on the candidate. mf-gdya: it is
+        // run again as itself after 1, 3 and 9 minutes, then every 15, and never dropped (this
+        // test said "a second one drops it" before mf-gdya).
         let f = fx();
         let head = f.commit("agent/b", Some("main"), "b");
         f.queue("agent/b");
         step(&f.forge).unwrap();
         assert_eq!(f.spooled(&head), 1, "its candidate is tested");
         worker_takes_the_row(&f);
-        failed_note(&f, &head, 1, "2999-01-01T00:00:00Z", serde_json::json!([job("error", "mf: packing the job: tar: ./.mf-fetched.tar: file changed as we read it", true)]));
+        let packing = "mf: packing the job: tar: ./.mf-fetched.tar: file changed as we read it";
+        failed_note(&f, &head, 1, "2999-01-01T00:00:00Z", serde_json::json!([job("error", packing, true)]));
         step(&f.forge).unwrap();
         let e = f.entry("agent/b");
-        assert_eq!(e.state, "rebased", "not dropped on mf's own setup: {e:?}");
-        assert_eq!(e.retests, 1, "counted once: {e:?}");
-        assert!(e.why.contains("mf's own setup") && e.why.contains("tested again once"), "{}", e.why);
+        assert_eq!((e.state.as_str(), e.retests), ("rebased", 0), "not dropped, and not run again before its wait: {e:?}");
+        assert!(e.why.contains("errored on infrastructure (run 1") && e.why.contains("run again at") && e.why.contains("1 of 3"), "{}", e.why);
+        assert_eq!(f.spooled(&head), 0, "it waits a minute first");
+        infra_wait_passes(&f);
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert_eq!(e.retests, 1, "{e:?}");
         assert_eq!(f.spooled(&head), 1, "its candidate runs again");
-        // While that retest waits in the spool it must not be dropped on the old run's failure.
+        // While that run waits in the spool it is neither dropped nor spooled twice.
         step(&f.forge).unwrap();
         let e = f.entry("agent/b");
-        assert_eq!(e.state, "rebased", "not dropped while its retest waits: {e:?}");
-        assert!(e.why.contains("retest waits for a worker"), "{}", e.why);
+        assert_eq!(e.state, "rebased", "{e:?}");
+        assert!(e.why.contains("waiting for a CI slot"), "{}", e.why);
         assert_eq!(f.spooled(&head), 1, "one row, not a second");
+        // Three tries apart, then every 15 minutes, whatever the count: never dropped.
+        for run in 2..=5u64 {
+            worker_takes_the_row(&f);
+            failed_note(&f, &head, run, &format!("2999-01-0{run}T00:00:00Z"), serde_json::json!([job("error", packing, true)]));
+            step(&f.forge).unwrap();
+            assert_eq!(f.spooled(&head), 0, "run {run}: it waits first");
+            let e = f.entry("agent/b");
+            assert_eq!(e.state, "rebased", "run {run}: {e:?}");
+            if run >= 4 {
+                assert!(e.why.starts_with(&format!("held: errored on infrastructure {run} times (last run {run}")) && e.why.contains("next try at") && e.why.contains("main moving") && e.why.contains("mf queue release --rerun"), "{}", e.why);
+            }
+            infra_wait_passes(&f);
+            step(&f.forge).unwrap();
+            assert_eq!((f.entry("agent/b").retests, f.spooled(&head)), (run as u32, 1), "run {run}: run again");
+        }
+        assert!(f.entry("agent/b").why.contains("every 15 min while it errors"), "{}", f.entry("agent/b").why);
+    }
+
+    #[test]
+    fn an_errored_batch_is_run_again_as_the_same_batch_never_searched_and_nothing_dropped() {
+        // mf-gdya (Oval, 23 Dec): batch run 9130 failed on a gateway spawn timeout and was bisected;
+        // 9136 likewise. A run that never got a box is retried, never bisected.
+        let (f, got) = stuck_fixture();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", crate::wake::WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        let names = ["agent/mf-91-a", "agent/mf-92-b", "agent/mf-93-c"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{b}"), "dev1").unwrap();
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let sha = |i: usize| f.entry(names[i]).sha.unwrap();
+        let (a, b, top) = (sha(0), sha(1), sha(2));
+        assert_eq!(f.spooled(&top), 1, "the batch's top runs");
         worker_takes_the_row(&f);
-        failed_note(&f, &head, 2, "2999-01-02T00:00:00Z", serde_json::json!([job("error", "mf: packing the job: tar: ./.mf-fetched.tar: file changed as we read it", true)]));
+        // Its box never started: wicket's gateway timed out on the spawn.
+        let never = "gateway spawn: not started: timed out reading response from wicket.internal:8081";
+        failed_note(&f, &top, 9130, "2999-01-01T00:00:00Z", serde_json::json!([job("error", never, false)]));
+        f.main_green();
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+        }
+        assert_eq!((f.spooled(&a), f.spooled(&b)), (0, 0), "no search of the batch below its top");
+        for n in names {
+            let e = f.entry(n);
+            assert_eq!(e.state, "rebased", "nothing dropped: {e:?}");
+        }
+        assert!(f.entry(names[2]).why.contains("errored on infrastructure (run 9130"), "{}", f.entry(names[2]).why);
+        assert!(f.entry(names[2]).why.contains("run again at"), "it says what it waits for: {}", f.entry(names[2]).why);
+        assert!(stuck_messages(&got, 0).iter().all(|m| m["body"]["kind"] != "batch_failed"), "an infrastructure error is no batch failure to own: {:?}", got.lock().unwrap());
+        // Its wait passes: the same batch, the same top candidate, runs again.
+        infra_wait_passes(&f);
+        step(&f.forge).unwrap();
+        assert_eq!(sha(2), top, "the same candidate");
+        assert_eq!((f.spooled(&a), f.spooled(&b), f.spooled(&top)), (0, 0, 1), "the top runs again, not a half");
+        // It passes now: the whole batch merges, nothing dropped.
+        worker_takes_the_row(&f);
+        let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "pass", "run": 9131, "sha": top, "ref": "refs/heads/agent/mf-93-c", "started": "2999-01-02T00:00:00Z", "log": "mf ci log 9131",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "pass" }],
+        }))
+        .unwrap();
+        f.forge.write_ci_note(&f.bare, &n).unwrap();
+        step(&f.forge).unwrap();
+        for n in names {
+            assert_eq!(f.entry(n).state, "merged", "{:?}", f.entry(n));
+        }
+    }
+
+    #[test]
+    fn a_search_step_that_errors_runs_again_and_a_real_failure_is_still_searched() {
+        // mf-gdya: a real failure is searched as before; a step of that search whose run errored
+        // is run again as itself, not read as a failure (which would blame the wrong half).
+        let f = fx();
+        let names = ["agent/mf-94-a", "agent/mf-95-b", "agent/mf-96-c"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let sha = |i: usize| f.entry(names[i]).sha.unwrap();
+        let (a, top) = (sha(0), sha(2));
+        worker_takes_the_row(&f);
+        a_failed_note(&f, &top, "refs/heads/agent/mf-96-c", 61, "step 3 (tests) failed: exit 101");
+        f.main_green();
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+        }
+        let searching = f.spooled(&a);
+        assert_eq!(searching, 1, "a real failure is searched: the lower half runs");
+        worker_takes_the_row(&f);
+        failed_note(&f, &a, 62, "2999-01-02T00:00:00Z", serde_json::json!([job("error", "gateway spawn: not started", false)]));
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry(names[0]).state, "rebased", "an errored step blames nobody: {:?}", f.entry(names[0]));
+        assert!(f.entry(names[0]).why.contains("errored on infrastructure (run 62"), "{}", f.entry(names[0]).why);
+        infra_wait_passes(&f);
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&a), 1, "the same step runs again");
+        for n in names {
+            assert_ne!(f.entry(n).state, "dropped", "{:?}", f.entry(n));
+        }
+    }
+
+    #[test]
+    fn an_owner_rerun_runs_an_errored_candidate_again_now() {
+        // mf-gdya: with no hold, `mf queue release --rerun` runs the candidates that wait to run
+        // again after an infrastructure error now, audited; with none it is refused.
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        assert!(hold::owner_release(&f.forge, &f.owner, "r", "gateway is back", true).is_err(), "nothing waits");
+        step(&f.forge).unwrap();
+        worker_takes_the_row(&f);
+        failed_note(&f, &head, 1, "2999-01-01T00:00:00Z", serde_json::json!([job("error", "gateway spawn: not started", false)]));
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&head), 0, "it waits first");
+        let v = hold::owner_release(&f.forge, &f.owner, "r", "gateway is back", true).unwrap();
+        assert_eq!(v["ran"], serde_json::json!(["refs/heads/agent/b"]), "{v}");
+        assert_eq!(f.spooled(&head), 1, "it runs again now");
+        assert!(f.entry("agent/b").why.contains("gateway is back"), "{}", f.entry("agent/b").why);
+    }
+
+    /// A job whose box, and its retry, died after the job had started (mf-gdya review).
+    fn died_twice() -> serde_json::Value {
+        let mut j = job("error", "its box ended for the infrastructure's sake twice: first its box ended without a status: killed; then, retried, its box ended without a status: killed", false);
+        j["infra"] = serde_json::json!("died-twice");
+        j
+    }
+
+    /// Runs `head`'s candidate, errored with `jobs`, until it is no longer run again for it: each
+    /// time the worker takes its row, its run errors and its wait passes. Returns how many runs.
+    fn error_until_not_rerun(f: &crate::testfx::Fx, head: &str, first_run: u64, jobs: impl Fn() -> serde_json::Value) -> u64 {
+        let mut runs = 0;
+        while f.spooled(head) == 1 && runs < 10 {
+            worker_takes_the_row(f);
+            failed_note(f, head, first_run + runs, &format!("2999-01-{:02}T00:00:00Z", runs + 1), serde_json::json!([jobs()]));
+            runs += 1;
+            step(&f.forge).unwrap();
+            infra_wait_passes(f);
+            step(&f.forge).unwrap();
+        }
+        runs
+    }
+
+    #[test]
+    fn a_candidate_whose_box_dies_after_starting_is_run_again_three_times_then_dropped_as_its_failure() {
+        // mf-gdya review: a box killed twice after its job started may be the branch's own doing
+        // (killing its bootstrap, a fork bomb): run again after 1, 3 and 9 minutes, then a failure,
+        // dropped alone with both ends named. Retried forever, it would stall its repo's queue.
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/b").sha.unwrap();
+        assert_eq!(f.spooled(&cand), 1);
+        let runs = error_until_not_rerun(&f, &cand, 1, died_twice);
+        assert_eq!(runs, 4, "the first run and three more");
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("its box died after its job started on 4 runs") && e.why.contains("first its box ended") && e.why.contains("then, retried,"), "{}", e.why);
+        let _ = head;
+    }
+
+    #[test]
+    fn a_batch_whose_box_dies_after_starting_is_searched_after_three_runs_and_the_other_two_merge() {
+        // mf-gdya review: in a batch of three, the middle branch kills its box. The top errors four
+        // times (three runs again), then is a failure: the search finds the middle branch, and the
+        // two others merge.
+        let f = fx();
+        let names = ["agent/mf-97-a", "agent/mf-98-b", "agent/mf-99-c"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            f.queue(b);
+        }
+        f.main_green();
+        step(&f.forge).unwrap();
+        let top = f.entry(names[2]).sha.unwrap();
+        assert_eq!(f.spooled(&top), 1, "the batch's top runs");
+        assert_eq!(error_until_not_rerun(&f, &top, 100, died_twice), 4, "the top runs four times");
+        // Every run that holds b dies after starting; the rest pass.
+        let mut run = 200;
+        for _ in 0..40 {
+            let open: Vec<(String, String)> = names.iter().map(|n| f.entry(n)).filter(|e| e.open()).filter_map(|e| e.sha.clone().map(|s| (e.git_ref.clone(), s))).collect();
+            let Some((git_ref, cand)) = open.iter().find(|(_, s)| f.spooled(s) == 1).cloned() else {
+                step(&f.forge).unwrap();
+                infra_wait_passes(&f);
+                step(&f.forge).unwrap();
+                if !names.iter().any(|n| f.entry(n).open()) {
+                    break;
+                }
+                continue;
+            };
+            worker_takes_the_row(&f);
+            run += 1;
+            // A candidate holds b when b is open and at or below it in the queue.
+            let b = f.entry(names[1]);
+            let holds_b = b.open() && open.iter().position(|(r, _)| *r == git_ref) >= open.iter().position(|(r, _)| *r == b.git_ref);
+            if holds_b {
+                failed_note(&f, &cand, run, &format!("2999-02-01T00:{:02}:00Z", run % 60), serde_json::json!([died_twice()]));
+            } else {
+                f.note_on(&cand, &git_ref, "pass", run, &format!("2999-02-01T00:{:02}:00Z", run % 60));
+            }
+            step(&f.forge).unwrap();
+            infra_wait_passes(&f);
+            step(&f.forge).unwrap();
+        }
+        let states: Vec<String> = names.iter().map(|n| f.entry(n).state).collect();
+        assert_eq!(states, ["merged", "dropped", "merged"], "{:?}", names.iter().map(|n| f.entry(n)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_run_with_a_real_failure_beside_an_infrastructure_error_is_searched() {
+        // mf-gdya: a real failure mixed with an error is a failure, so its batch is searched.
+        let f = fx();
+        let names = ["agent/mf-81-a", "agent/mf-82-b", "agent/mf-83-c"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            f.queue(b);
+        }
+        f.main_green();
+        step(&f.forge).unwrap();
+        let (a, top) = (f.entry(names[0]).sha.unwrap(), f.entry(names[2]).sha.unwrap());
+        worker_takes_the_row(&f);
+        let mut never = job("error", "starting the job's box: gateway spawn: not started", false);
+        never["job"] = serde_json::json!("ci/lint");
+        never["infra"] = serde_json::json!("not-started");
+        failed_note(&f, &top, 71, "2999-01-01T00:00:00Z", serde_json::json!([job("fail", "step 3 (tests) failed: exit 101", false), never]));
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+        }
+        assert_eq!(f.spooled(&a), 1, "searched: the lower half runs");
+        assert_eq!(f.spooled(&top), 0, "the top isn't run again as an infrastructure error");
+        assert!(!f.entry(names[2]).why.contains("errored on infrastructure"), "{}", f.entry(names[2]).why);
+    }
+
+    #[test]
+    fn a_candidate_whose_job_waited_out_its_wait_for_room_is_run_again_not_dropped() {
+        // mf-gdya review: ROOM_WAIT_MAX's "not run: no node had room" never started its box. Its
+        // note says not-started (and an older note, by its words): run again, never dropped.
+        for typed in [true, false] {
+            let f = fx();
+            f.commit("agent/b", Some("main"), "b");
+            f.queue("agent/b");
+            f.main_green();
+            step(&f.forge).unwrap();
+            let cand = f.entry("agent/b").sha.unwrap();
+            worker_takes_the_row(&f);
+            let mut j = job("error", "not run: no node had room for its box in 720 min (no room on this node for a 4g box); mf ci run asks again", false);
+            if typed {
+                j["infra"] = serde_json::json!("not-started");
+            }
+            failed_note(&f, &cand, 1, "2999-01-01T00:00:00Z", serde_json::json!([j]));
+            step(&f.forge).unwrap();
+            infra_wait_passes(&f);
+            step(&f.forge).unwrap();
+            let e = f.entry("agent/b");
+            assert_ne!(e.state, "dropped", "typed {typed}: {e:?}");
+            assert_eq!(f.spooled(&cand), 1, "typed {typed}: run again: {}", e.why);
+        }
+    }
+
+    #[test]
+    fn died_twice_runs_are_counted_apart_from_not_started_ones() {
+        // mf-gdya review: three not-started runs (a gateway outage), then one whose box died after
+        // its job started, is not a failure at once: only died-twice runs bound it.
+        let f = fx();
+        f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        f.main_green();
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/b").sha.unwrap();
+        let never = || {
+            let mut j = job("error", "starting the job's box: gateway spawn: not started", false);
+            j["infra"] = serde_json::json!("not-started");
+            j
+        };
+        let n = std::cell::Cell::new(0);
+        let runs = error_until_not_rerun(&f, &cand, 1, || {
+            n.set(n.get() + 1);
+            if n.get() <= 3 { never() } else { died_twice() }
+        });
+        assert_eq!(runs, 7, "three not-started runs, then the died-twice run and three more");
+        let e = f.entry("agent/b");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("its box died after its job started on 4 runs"), "{}", e.why);
+    }
+
+    #[test]
+    fn an_error_that_is_not_the_infrastructures_is_dropped() {
+        // mf-gdya review: a missing LFS object (or a box cut off REQUEUE_MAX times) errors the job
+        // but is the branch's own: dropped as before, never run again every 15 minutes.
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        f.main_green();
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/b").sha.unwrap();
+        worker_takes_the_row(&f);
+        failed_note(&f, &cand, 1, "2999-01-01T00:00:00Z", serde_json::json!([job("error", "lfs: big.bin (oid 1234abcd): its object is missing from the store: push it with git lfs push", false)]));
         step(&f.forge).unwrap();
         let e = f.entry("agent/b");
-        assert_eq!(e.state, "dropped", "a second one drops it: {e:?}");
-        assert!(e.why.contains("run 2") && e.why.contains("mf's own setup again after a retest"), "{}", e.why);
-        assert_eq!(f.spooled(&head), 0, "no third test");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.contains("its object is missing"), "{}", e.why);
+        assert_eq!(f.spooled(&cand), 0);
+        let _ = head;
+    }
+
+    #[test]
+    fn a_search_whose_top_errored_on_a_spawn_before_the_field_runs_the_top_again_and_drops_nobody() {
+        // mf-gdya review, run 9239's shape after deploy: a note from before JobResult::infra, its
+        // top errored on a gateway spawn timeout, a search step below it pending. The top runs again
+        // as itself, the step below doesn't decide, and nobody is dropped.
+        let f = fx();
+        let names = ["agent/mf-84-a", "agent/mf-85-b", "agent/mf-86-c"];
+        for b in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            f.queue(b);
+        }
+        f.main_green();
+        step(&f.forge).unwrap();
+        let (a, top) = (f.entry(names[0]).sha.unwrap(), f.entry(names[2]).sha.unwrap());
+        worker_takes_the_row(&f);
+        let spawn = "starting the job's box: gateway spawn (http://wicket.internal:8081/mcp): http://wicket.internal:8081/mcp: Network Error: timed out reading response";
+        failed_note(&f, &top, 9239, "2999-01-01T00:00:00Z", serde_json::json!([job("error", spawn, false)]));
+        // The search had begun below it: its first step's run is queued (no verdict yet).
+        f.note_on(&a, "refs/heads/agent/mf-84-a", "running", 9240, "2999-01-01T00:01:00Z");
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+        }
+        infra_wait_passes(&f);
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&top), 1, "the top runs again as itself");
+        for n in names {
+            assert_eq!(f.entry(n).state, "rebased", "nobody dropped: {:?}", f.entry(n));
+        }
+        assert!(f.entry(names[2]).why.contains("errored on infrastructure (run 9239"), "{}", f.entry(names[2]).why);
     }
 
     /// The fixture with a gateway, and "alex" (who queues in these tests) and "dev1" (the author)
@@ -1735,8 +2078,10 @@
     }
 
     #[test]
-    fn an_infrastructure_drop_is_requeued_once_and_says_so_and_only_a_second_goes_to_the_people() {
-        // mf-wbi.1: a job that errored (its box didn't start) is no verdict on the candidate.
+    fn an_infrastructure_error_is_requeued_says_so_once_and_a_second_is_run_again_not_dropped() {
+        // mf-wbi.1: a job that errored (its box didn't start) is no verdict on the candidate. The
+        // queuer and the owner hear once that it runs again by itself. mf-gdya: a second error
+        // runs it again too, and nothing drops it (this test said a second one dropped it).
         let (f, got) = notice_fixture("agent/mf-8-i");
         let head = f.commit("agent/mf-8-i", Some("main"), "i");
         f.forge.request_review(&dev1(), "r", "agent/mf-8-i", None, None).unwrap();
@@ -1745,17 +2090,24 @@
         worker_takes_the_row(&f);
         failed_note(&f, &head, 1, "2999-01-01T00:00:00Z", serde_json::json!([job("error", "gateway spawn: not started", false)]));
         step(&f.forge).unwrap();
+        infra_wait_passes(&f);
+        step(&f.forge).unwrap();
         let e = f.entry("agent/mf-8-i");
         assert_eq!((e.state.as_str(), e.retests), ("rebased", 1), "requeued, not dropped: {e:?}");
         assert_eq!(f.spooled(&head), 1, "its candidate runs again");
         let seen = stuck_messages(&got, 2);
-        assert!(seen.iter().all(|m| m["body"]["kind"] == "queue_requeued" && m["body"]["requeued"] == true && m["body"]["why"].as_str().unwrap().contains("tested again once")), "{seen:?}");
+        assert!(seen.iter().all(|m| m["body"]["kind"] == "queue_requeued" && m["body"]["requeued"] == true && m["body"]["why"].as_str().unwrap().contains("errored on infrastructure")), "{seen:?}");
         worker_takes_the_row(&f);
         failed_note(&f, &head, 2, "2999-01-02T00:00:00Z", serde_json::json!([job("error", "gateway spawn: not started", false)]));
         step(&f.forge).unwrap();
-        assert_eq!(f.entry("agent/mf-8-i").state, "dropped", "a second infra failure drops it");
-        let seen = stuck_messages(&got, 4);
-        assert_eq!(seen.iter().filter(|m| m["body"]["kind"] == "queue_dropped").count(), 2, "the drop tells the queuer and the owner: {seen:?}");
+        infra_wait_passes(&f);
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/mf-8-i");
+        assert_eq!((e.state.as_str(), e.retests), ("rebased", 2), "a second infra error runs it again: {e:?}");
+        assert_eq!(f.spooled(&head), 1);
+        let seen = stuck_messages(&got, 2);
+        assert!(seen.iter().all(|m| m["body"]["kind"] != "queue_dropped"), "no drop to tell anyone of: {seen:?}");
+        assert_eq!(seen.iter().filter(|m| m["body"]["kind"] == "queue_requeued").count(), 2, "told once, not on every run again: {seen:?}");
     }
 
     #[test]

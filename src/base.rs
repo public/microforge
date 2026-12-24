@@ -93,6 +93,14 @@ pub struct JobResult {
     /// "mf:", and the merge queue reads this to test a candidate again rather than drop it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mf_setup: Option<bool>,
+    /// Set when this job errored for the infrastructure's sake (mf-gdya review): "not-started",
+    /// its box never started (its spawn failed, it couldn't reach the job feed, exit 97, or it
+    /// never fetched its payload), so none of the branch's code ran; or "died-twice", its box and
+    /// its retry ended without a status after the job had started, which the branch may have
+    /// caused itself. Any other error is the job's own. The merge queue reads it: a not-started
+    /// candidate is run again for as long as it errors, a died-twice one only a few times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra: Option<String>,
     /// Flaky tests that passed only on a retry (mf-wqy.1): the job still passes, and these warn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<JobWarning>,

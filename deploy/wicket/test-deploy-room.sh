@@ -188,9 +188,9 @@ grep -q 'no room on home1 for another 2g box beside mf right now; draining: no n
 grep -q 'waiting up to 5s for room' "$T/out1" && echo "ok   it says how long it will wait" || { echo "FAIL wait bound output: $(cat "$T/out1")"; fail=1; }
 grep -q 'room for another 2g box opened after .*s waiting with CI drained; deploying' "$T/out1" && echo "ok   it deploys once room opens" || { echo "FAIL room-open output: $(cat "$T/out1")"; fail=1; }
 check "two probes (no room, then room)" "$(grep -c '^probe$' "$T/log" || true)" 2
-check "drain lease turned on and renewed" "$(grep -c '^mf ci drain --for 42$' "$T/log" || true)" 2
+check "drain lease turned on and renewed" "$(grep -c "^mf ci drain --for 42 --except microforge@$SHA\$" "$T/log" || true)" 2
 check "drain turned off once" "$(grep -c '^mf ci drain --off$' "$T/log" || true)" 1
-p1=$(line probe 1); on=$(line 'mf ci drain --for 42' 1); renew=$(line 'mf ci drain --for 42' 2); p2=$(line probe 2); stop=$(line "program deploy mf $SHA" 1); restart=$stop; off=$(line 'mf ci drain --off' 1)
+p1=$(line probe 1); on=$(line "mf ci drain --for 42 --except microforge@$SHA" 1); renew=$(line "mf ci drain --for 42 --except microforge@$SHA" 2); p2=$(line probe 2); stop=$(line "program deploy mf $SHA" 1); restart=$stop; off=$(line 'mf ci drain --off' 1)
 [ -n "$p1" ] && [ -n "$on" ] && [ -n "$renew" ] && [ -n "$p2" ] && [ -n "$stop" ] && [ -n "$restart" ] && [ -n "$off" ] \
   && [ "$p1" -lt "$on" ] && [ "$on" -lt "$renew" ] && [ "$renew" -lt "$p2" ] && [ "$p2" -lt "$stop" ] && [ "$stop" -le "$restart" ] && [ "$restart" -lt "$off" ] \
   && echo "ok   probe, leased drain on, renewal, probe, program deploy, drain off in order" || { echo "FAIL order: $(events)"; fail=1; }

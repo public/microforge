@@ -66,6 +66,11 @@ pub struct RepoConfig {
     /// author hears of the failure at once either way. 0 (the default) searches at once.
     #[serde(default)]
     pub claim_wait_s: u64,
+    /// How often the merge queue runs again a candidate whose run keeps erroring on infrastructure
+    /// (its box never started, died twice, no room), after its first three tries 1, 3 and 9 min
+    /// apart (mf-gdya). Never dropped or searched for that. Unset: 900 (15 min).
+    #[serde(default)]
+    pub infra_retry_s: Option<u64>,
 }
 
 impl RepoConfig {

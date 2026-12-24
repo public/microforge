@@ -1799,6 +1799,9 @@ fn child_limits(child: &Child, box_timeout: Duration) -> Value {
 #[derive(Debug)]
 pub struct BoxEnd {
     pub ended: Ended,
+    /// Its box fetched its payload, as the feed recorded it: the job started (mf-gdya review: an
+    /// exit code says nothing of that, a step's own `exit 97` included).
+    pub fetched: bool,
     pub node: Option<String>,
     /// Its warm directories as mf recorded them (mf-bjog): `WarmState::verdict`.
     pub warm: (Option<&'static str>, Vec<(String, &'static str)>),
@@ -1830,6 +1833,68 @@ impl std::error::Error for SetupFailed {}
 /// `why`, as an error that is mf's own setup failing, not the job's (mf-cgr).
 pub fn setup_failed(why: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(SetupFailed(why.into()))
+}
+
+/// A job's box that ended for the infrastructure's sake on its retry too (mf-gdya): none of the
+/// job's own doing, so the job ends as an error (as a box that never started does), never a
+/// failure. Its text names both ends.
+#[derive(Debug)]
+struct InfraTwice(String, Option<String>, bool);
+
+impl std::fmt::Display for InfraTwice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The node the last box of a job that ended for the infrastructure's sake twice ran on (mf-gdya):
+/// the job's facts keep it, as a box that ended any other way has it kept.
+pub fn infra_twice_node(e: &anyhow::Error) -> Option<String> {
+    e.chain().find_map(|c| c.downcast_ref::<InfraTwice>()).and_then(|i| i.1.clone())
+}
+
+/// A job's box that never started: wicket's gateway refused or never answered its spawn (mf-gdya
+/// review). None of the job's code ran.
+#[derive(Debug)]
+struct NotStarted(String);
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotStarted {}
+
+/// `JobResult::infra` (mf-gdya review): "not-started" for an error no code of the job's ran
+/// before (mf's own setup, a spawn that failed, boxes that never reached the job feed or fetched
+/// their payload), "died-twice" for boxes that ended for the infrastructure's sake twice after
+/// one had started (the job may have done it), None for any other error: the job's own.
+pub fn job_infra(e: &anyhow::Error) -> Option<&'static str> {
+    if let Some(i) = e.chain().find_map(|c| c.downcast_ref::<InfraTwice>()) {
+        return Some(if i.2 { "died-twice" } else { "not-started" });
+    }
+    (is_setup_failure(e) || e.chain().any(|c| c.is::<NotStarted>())).then_some("not-started")
+}
+
+impl std::error::Error for InfraTwice {}
+
+/// The error a job ends with when its retried box ended for the infrastructure's sake as well
+/// (mf-gdya): `first` is why the first box's end was the infrastructure's (None: the retry went on
+/// mf's own setup), `second` the retried box's.
+/// `started`: whether either box had started the job (its payload fetched: `BoxEnd::fetched`).
+pub fn infra_twice(first: Option<&str>, second: &str, node: Option<String>, started: bool) -> anyhow::Error {
+    let why = match first {
+        Some(first) => format!("its box ended for the infrastructure's sake twice: first {first}; then, retried, {second}"),
+        None => format!("its box ended for the infrastructure's sake after mf's own setup was retried: {second}"),
+    };
+    anyhow::Error::new(InfraTwice(why, node, started))
+}
+
+/// Whether `e` is a job's box ending for the infrastructure's sake on its retry too (mf-gdya).
+#[cfg(test)]
+pub fn is_infra_twice(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<InfraTwice>())
 }
 
 /// Whether `e` is mf's own setup failing, not the job's (mf-cgr).
@@ -1896,11 +1961,11 @@ fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>) -> Result<BoxEnd> 
     if let Some(rec) = &a.record {
         rec.ended(&a.secret);
     }
-    let (node, state) = (feed.node(&a.secret), feed.warm(&a.secret));
+    let (node, state, fetched) = (feed.node(&a.secret), feed.warm(&a.secret), feed.fetched(&a.secret));
     let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
     feed.slots.lock().unwrap().remove(&a.secret);
     remove_file_best_effort(&a.tarball);
-    ended.map(|ended| BoxEnd { ended, node, warm, publishing, start })
+    ended.map(|ended| BoxEnd { ended, fetched, node, warm, publishing, start })
 }
 
 /// Packs a box directory as its box's payload: the checkout, the job's script and the prelude.
@@ -1935,8 +2000,9 @@ fn avoid_or_empty(root: &Path, except: Option<&str>) -> Vec<String> {
 /// with the node it failed on avoided (mf-30k). `infra` says why an end is the infrastructure's
 /// (None: the job's own). Both ends are counted against the node they ran on, and the job's log
 /// says "retried on <node>: <why>", or "retried: <why>" when its wicket names no node. A second
-/// infrastructure failure is reported as any box's is. mf's own setup failing before the box starts
-/// gets the same one retry, saying "retried: mf's own setup failed: <why>" (mf-cgr).
+/// infrastructure end is an error naming both ends (`infra_twice`, mf-gdya), never the job's
+/// failure. mf's own setup failing before the box starts gets the same one retry, saying
+/// "retried: mf's own setup failed: <why>" (mf-cgr).
 #[allow(clippy::too_many_arguments)]
 pub fn run_retrying<F>(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, root: &Path, infra: F) -> Result<BoxEnd>
 where
@@ -1970,10 +2036,10 @@ where
     let Some(why) = infra(&first.ended, &log_since(log, from)) else { return Ok(first) };
     let node = first.node.clone();
     record_failure(root, node.as_deref(), &why);
-    // Its one retry went on mf's setup: this retried box's end is the job's result, as a second
-    // infrastructure failure is.
+    // Its one retry went on mf's setup: this box's infrastructure end is the job's error, as a
+    // second infrastructure end is (mf-gdya).
     if retried_setup {
-        return Ok(first);
+        return Err(infra_twice(None, &why, first.node.clone(), first.fetched));
     }
     let line = match &node {
         Some(n) => format!("microforge: retried on {n}: {why}\n"),
@@ -2002,8 +2068,9 @@ where
     let asked = Nodes { avoid: &avoid, prefer: child.nodes.prefer, only: child.nodes.only };
     let from = log_len(log);
     let second = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
-    if let Some(why) = infra(&second.ended, &log_since(log, from)) {
-        record_failure(root, second.node.as_deref(), &why);
+    if let Some(again) = infra(&second.ended, &log_since(log, from)) {
+        record_failure(root, second.node.as_deref(), &again);
+        return Err(infra_twice(Some(&why), &again, second.node.clone(), first.fetched || second.fetched));
     }
     Ok(second)
 }
@@ -2052,10 +2119,12 @@ fn record_failure(root: &Path, node: Option<&str>, why: &str) {
 /// failed as itself (a real exit code, or its own timeout).
 pub fn job_infrastructure(e: &Ended) -> Option<String> {
     match e {
-        // mf's own bootstrap's code: the box never reached the job feed or got its job, so none
-        // of the job ran (mf-lac).
-        Ended::Exited(97) => Some("its box couldn't reach mf's job feed or fetch its job (exit 97)".into()),
-        Ended::Box(why) if why.contains("never fetched its payload") => Some("its box never fetched its payload".into()),
+        // An exit code is the status the job posted (feed.exit): its own, a step's `exit 97`
+        // included (mf-gdya review). mf's bootstrap's 97 posts nothing: it ends as a box end.
+        Ended::Box(why) if why.contains("never fetched its payload") && !why.trim_start().starts_with('{') => Some("its box never fetched its payload".into()),
+        // wicket ended it before it fetched its payload (mf-pxkb: its start limit, a refusal at
+        // start): none of the job ran, whatever wicket's status says.
+        Ended::Box(why) if ended_unfetched(why) => Some(format!("its box ended in wicket before it fetched its payload: {}", end_words(why))),
         Ended::Box(why) if jobs_own_end(why) => None,
         Ended::Box(why) => Some(format!("its box ended without a status: {}", end_words(why))),
         _ => None,
@@ -2345,6 +2414,12 @@ struct Seat {
 }
 
 impl Seat {
+    /// Whether a drain holds this seat's box back (mf-ivaz): only one of a run it neither lets
+    /// through nor found going; a seat with no run label is held while it drains.
+    fn drain_holds(&self) -> bool {
+        crate::ci_drain::draining() && self.label.as_ref().is_none_or(|(repo, run, _)| crate::ci_drain::holds_run(repo, *run))
+    }
+
     fn new(gateway: &str, child: &Child) -> Seat {
         Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false, reserve: reservation(child), cap_hits: 0 }
     }
@@ -2445,6 +2520,39 @@ pub(crate) fn set_test_grace(gateway: &str, grace: Duration) {
     g.push((gateway.to_string(), grace));
 }
 
+/// How long after its spawn a box that hasn't fetched its payload is first looked up in wicket's
+/// state of this box's runs, and how often again (mf-pxkb, Oval 23 Dec: wicket ended boxes within
+/// 2 to 3 minutes, at its own 120 s start limit or refused for CPU at start, and mf, never hearing
+/// a run_finished, waited up to 1800 s). wicket's start limit is 120 s.
+#[cfg_attr(test, allow(dead_code))]
+const PROBE_AFTER: Duration = Duration::from_secs(120);
+#[cfg_attr(test, allow(dead_code))]
+const PROBE_EVERY: Duration = Duration::from_secs(60);
+
+/// (tests only) A gateway's probe times, where a test drives it: unset, the tests' gateways (most
+/// of which know no `children`) are never asked.
+#[cfg(test)]
+static TEST_PROBE: Mutex<Vec<(String, Duration, Duration)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_probe(gateway: &str, after: Duration, every: Duration) {
+    let mut g = TEST_PROBE.lock().unwrap();
+    g.retain(|(k, _, _)| k != gateway);
+    g.push((gateway.to_string(), after, every));
+}
+
+/// When (after its spawn) and how often a box of `gateway` that hasn't fetched its payload is
+/// looked up in wicket's state; None: never (tests that didn't ask for it).
+fn probe_times(gateway: &str) -> Option<(Duration, Duration)> {
+    #[cfg(test)]
+    return TEST_PROBE.lock().unwrap().iter().find(|(k, _, _)| k == gateway).map(|(_, a, e)| (*a, *e));
+    #[cfg(not(test))]
+    {
+        let _ = gateway;
+        Some((PROBE_AFTER, PROBE_EVERY))
+    }
+}
+
 /// How long past its timeout a box of `gateway` has: GRACE, or a test's own.
 fn grace(gateway: &str) -> Duration {
     #[cfg(test)]
@@ -2460,6 +2568,10 @@ fn grace(gateway: &str) -> Duration {
 fn test_room_wait(gateway: &str, default: Duration) -> Duration {
     TEST_ROOM_WAIT.lock().unwrap().iter().find(|(g, _)| g == gateway).map_or(default, |(_, w)| *w)
 }
+
+/// How long mf waits for wicket's answer to a spawn: past it, the spawn is a box that never
+/// started (mf-gdya, Oval: runs 9329 and 9333 timed out reading it). Shorter in tests.
+const SPAWN_CALL_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(15) } else { Duration::from_secs(60) };
 
 /// How long a job may wait for room for its box (mf-1t0): past it, the job ends as not run (an
 /// error, rerun with `mf ci run`), never as a test failure. Long, so in practice it waits.
@@ -2514,7 +2626,8 @@ fn wait_over(gateway: &str, stopped: bool, since: Instant, room_wait: Duration) 
 /// A job that waited `since` for room and got none: an error saying so (an error, rerun with `mf ci
 /// run`, never a test failure: mf-1t0).
 fn not_run(since: Instant, why: &str) -> anyhow::Error {
-    anyhow::anyhow!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60)
+    // Its box never started: none of the branch's code ran (mf-gdya review): infra, not-started.
+    anyhow::Error::new(NotStarted(format!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60)))
 }
 
 /// The job's turn has come (its seat's turn is open): it asks wicket for its box. Some(end): the box
@@ -2525,14 +2638,25 @@ fn not_run(since: Instant, why: &str) -> anyhow::Error {
 fn take_turn(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Arc<Mutex<File>>, timeout: Duration, seat: &mut Seat, record: Option<&BoxRecord>, since: Instant, room_wait: Duration, no_room_said: &mut Option<(String, Instant)>) -> Result<Option<Ended>> {
     // A drain (mf-8o9.4) takes no new box: if our turn was already handed out as the drain
     // turned on, give it back without asking wicket; the line offers it once the drain is off.
-    if crate::ci_drain::draining() {
+    // Not for a run the drain lets through or one going as it came on (mf-ivaz).
+    if seat.drain_holds() {
         seat.refused(DRAINING);
         return Ok(None);
     }
     let asked = ask_for_box(r, feed, child, secret, log, timeout, seat, record, since);
     seat.reserved(child);
+    if let Err(e) = &asked {
+        record_spawn_attempt(record, "not-started", &format!("{e:#}"));
+    }
+    if let Ok(Asked::NoRoom(why)) = &asked {
+        record_spawn_attempt(record, "no-room", why);
+    }
     let t = match asked? {
-        Asked::Running(mut w) => watch_here(r, feed, &mut w),
+        Asked::Running(mut w) => {
+            let t = watch_here(r, feed, &mut w);
+            record_attempt(record, &w, &t, feed.node(secret));
+            t
+        }
         Asked::NoRoom(why) => Try::NoRoom(why),
     };
     match t {
@@ -2756,7 +2880,8 @@ pub(crate) fn run_parked(r: &SpawnRunner, feed: &'static Feed, child: &Child, bo
         room_wait: ROOM_WAIT_MAX,
         locals: JobLocals::take(),
         retried_setup: false,
-        second: false,
+        second: None,
+        first_started: false,
         done: Some(done),
     };
     p.start(None);
@@ -2777,8 +2902,10 @@ struct Parked {
     locals: JobLocals,
     /// mf's own setup failed once and was tried again (mf-cgr): the one retry is spent.
     retried_setup: bool,
-    /// This is the box run again after an infrastructure end (mf-30k).
-    second: bool,
+    /// This is the box run again after an infrastructure end (mf-30k): why the first ended.
+    second: Option<String>,
+    /// Whether the first box had started the job before it ended (mf-gdya review: `BoxEnd::fetched`).
+    first_started: bool,
     done: Option<BoxDone>,
 }
 
@@ -2794,7 +2921,7 @@ impl Parked {
                 Ok(a) => break Ok(a),
                 // mf's own setup failing (packing the payload, say) never started the box, so it isn't
                 // the job's: it gets the one retry an infrastructure end gets (mf-cgr).
-                Err(e) if is_setup_failure(&e) && !self.retried_setup && !self.second => {
+                Err(e) if is_setup_failure(&e) && !self.retried_setup && self.second.is_none() => {
                     self.retried_setup = true;
                     let line = format!("microforge: retried: mf's own setup failed: {e:#}\n");
                     match std::fs::OpenOptions::new().create(true).append(true).open(&self.log_path) {
@@ -2831,9 +2958,12 @@ impl Parked {
         };
         let Some(why) = job_infrastructure(&end.ended) else { return self.end(Ok(end), slot) };
         record_failure(&self.root, end.node.as_deref(), &why);
-        // A second infrastructure end, or one after mf's setup had its retry, is the job's result.
-        if self.second || self.retried_setup {
-            return self.end(Ok(end), slot);
+        // A second infrastructure end, or one after mf's setup had its retry, ends the job as an
+        // error naming both ends (mf-gdya): never the job's failure.
+        if self.second.is_some() || self.retried_setup {
+            let started = self.first_started || end.fetched;
+            let e = infra_twice(self.second.as_deref(), &why, end.node.clone(), started);
+            return self.end(Err(e), slot);
         }
         let line = match &end.node {
             Some(n) => format!("microforge: retried on {n}: {why}\n"),
@@ -2854,7 +2984,8 @@ impl Parked {
             remove_file_best_effort(p);
             remove_file_best_effort(&p.with_extension("toobig"));
         }
-        self.second = true;
+        self.second = Some(why);
+        self.first_started = end.fetched;
         self.start(slot);
     }
 
@@ -2914,7 +3045,7 @@ impl Waiting {
         self.seat.turn_open = true;
         // A drain (mf-8o9.4) takes no new box: the turn goes back, and the line offers it again
         // once the drain is off.
-        if crate::ci_drain::draining() {
+        if self.seat.drain_holds() {
             self.seat.refused(DRAINING);
             return self.park();
         }
@@ -2936,8 +3067,14 @@ impl Waiting {
                 drop(slot);
                 ticker_for(&self.p.r.gateway).watch(Box::new(Running { waiting: self, watch }));
             }
-            Ok(Asked::NoRoom(why)) => self.no_room(&why, Some(slot)),
-            Err(e) => self.over(e, Some(slot)),
+            Ok(Asked::NoRoom(why)) => {
+                record_spawn_attempt(self.att.record.as_ref(), "no-room", &why);
+                self.no_room(&why, Some(slot))
+            }
+            Err(e) => {
+                record_spawn_attempt(self.att.record.as_ref(), "not-started", &format!("{e:#}"));
+                self.over(e, Some(slot))
+            }
         }
     }
 
@@ -3052,6 +3189,7 @@ impl Watched for Running {
     }
 
     fn over(self: Box<Self>, t: Try, slot: JobThread) {
+        record_attempt(self.waiting.att.record.as_ref(), &self.watch, &t, self.waiting.p.feed.node(&self.watch.secret));
         self.waiting.box_over(t, slot);
     }
 }
@@ -3131,6 +3269,10 @@ struct Ticking {
     events: u64,
     /// The reader's gateway failures in a row.
     failures: u32,
+    /// When each unfetched box's run was last looked up in wicket's state (mf-pxkb).
+    probed: HashMap<String, Instant>,
+    /// The state lookups in a row wicket didn't answer.
+    probe_failures: u32,
 }
 
 static TICKERS: Mutex<Vec<Arc<Ticker>>> = Mutex::new(Vec::new());
@@ -3262,6 +3404,48 @@ impl Ticker {
         }
     }
 
+    /// Looks up in wicket's state the runs of this gateway's boxes that haven't fetched their
+    /// payload a while after their spawn (mf-pxkb), each once a PROBE_EVERY: one it says ended is
+    /// filed as its run_finished, and its box ends at its next step. Unanswered, nothing changes:
+    /// each box still ends by its message, its status or its start wait.
+    fn probe_unfetched(&self) {
+        let Some((after, every)) = probe_times(&self.gateway) else { return };
+        let now = Instant::now();
+        let due: Vec<String> = {
+            let mut st = self.st.lock().unwrap();
+            let waiting: Vec<String> = st.boxes.iter().map(|b| b.watch()).filter(|w| probe_due(w, now, after)).filter_map(|w| w.run.clone()).collect();
+            st.probed.retain(|k, _| waiting.contains(k));
+            let due: Vec<String> = waiting.into_iter().filter(|r| st.probed.get(r).is_none_or(|t| now.saturating_duration_since(*t) >= every)).collect();
+            for r in &due {
+                st.probed.insert(r.clone(), now);
+            }
+            due
+        };
+        if due.is_empty() {
+            return;
+        }
+        match probe_ends(&self.gateway, &due) {
+            Ok(n) => {
+                let mut st = self.st.lock().unwrap();
+                st.probe_failures = 0;
+                if n > 0 {
+                    st.events = st.events.wrapping_add(1);
+                    self.cv.notify_all();
+                }
+            }
+            Err(e) => {
+                let n = {
+                    let mut st = self.st.lock().unwrap();
+                    st.probe_failures = st.probe_failures.saturating_add(1);
+                    st.probe_failures
+                };
+                if n == 1 || n % 30 == 0 {
+                    eprintln!("mf ci: asking the gateway for the state of job boxes that haven't fetched their payload (failure {n} in a row; each still ends by its message, status or start wait): {e:#}");
+                }
+            }
+        }
+    }
+
     /// Reads wicket's messages while a box's end is still to be read: the only thread of this
     /// gateway's running job boxes that does. A gateway that doesn't answer is asked again after a
     /// backoff, said in the log the first time and every 30th; meanwhile each box still ends by
@@ -3275,6 +3459,7 @@ impl Ticker {
                     return;
                 }
             }
+            self.probe_unfetched();
             match read_ends(&self.gateway, "its running job boxes") {
                 Ok(()) => {
                     let mut st = self.st.lock().unwrap();
@@ -3321,8 +3506,12 @@ struct Watch {
     run: Option<String>,
     log: Arc<Mutex<File>>,
     job_box: bool,
-    /// Past this its job has timed out: its timeout and GRACE from its start.
+    /// Past this its job has timed out: its timeout and GRACE (`limit`) from its box's start, the
+    /// moment it fetched its payload (mf-9ghe: counted from the spawn, a box wicket held for room
+    /// spent the job's 1200 s waiting, and the run ended "timed out" with no step run). Before that
+    /// it isn't looked at: the start wait has its own bound (START_WAIT_FACTOR).
     deadline: Instant,
+    limit: Duration,
     /// Past this, a box that hasn't fetched its payload never will (`start_timeout`).
     start_by: Instant,
     start_timeout: Duration,
@@ -3364,6 +3553,7 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
     // A fetch box's fetch is still waiting for the job, not the job running (mf-og6).
     if fetched && !w.started {
         w.started = true;
+        w.deadline = now + w.limit;
         {
             let mut f = w.log.lock().unwrap();
             append_log_best_effort(&mut f, &format!("microforge: {} box fetched its payload at {}: it runs from here\n", w.kind(), crate::base::now()));
@@ -3398,10 +3588,11 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         }
         // Its status may still be on its way after the box's end is known.
         if now.saturating_duration_since(*at) > STATUS_AFTER_END {
-            return Some(Try::Ended(Ended::Box(why.clone())));
+            // Ended before it had its job (mf-pxkb): none of the job ran.
+            return Some(Try::Ended(Ended::Box(if fetched { why.clone() } else { unfetched_end(why) })));
         }
     }
-    if now >= w.deadline {
+    if w.started && now >= w.deadline {
         return Some(Try::Ended(Ended::TimedOut));
     }
     if w.ended_at.is_none() && !fetched && now >= w.start_by {
@@ -3442,8 +3633,114 @@ fn read_ends(gateway: &str, waiting_for: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a box is due to be looked up in wicket's state (mf-pxkb): its end not read, its payload
+/// not fetched, a run id known, and `after` past its spawn.
+fn probe_due(w: &Watch, now: Instant, after: Duration) -> bool {
+    let spawned = w.start_by.checked_sub(w.start_timeout).unwrap_or(w.start_by);
+    w.awaits_end() && !w.started && w.run.is_some() && now.saturating_duration_since(spawned) >= after
+}
+
+/// Records a job box's start attempt (mf-pxkb, for mf-pg06.17): what `t` came to, how mf learned
+/// it, whether the box had fetched its payload, and wicket's status and cause. A record that can't
+/// be kept is logged; the job goes on.
+fn record_attempt(record: Option<&BoxRecord>, w: &Watch, t: &Try, node: Option<String>) {
+    let Some(rec) = record.filter(|r| r.job_box) else { return };
+    let said = w.ended_at.as_ref().map(|(_, m)| m.as_str());
+    let field = |k: &str| said.and_then(|m| serde_json::from_str::<Value>(m).ok()).and_then(|v| end_str(&v, k));
+    let from_wicket = || match said {
+        Some(m) if m.contains("\"via\":\"children\"") => "state",
+        Some(_) => "message",
+        None => "spawn",
+    };
+    let (came_to, learned) = match t {
+        Try::Ended(Ended::Exited(_)) => ("ended", "status"),
+        Try::Ended(Ended::TimedOut) => ("ended", "deadline"),
+        Try::Ended(_) => ("ended", from_wicket()),
+        Try::NoRoom(_) => ("no-room", from_wicket()),
+        Try::Capped(..) => ("capped", "wait"),
+    };
+    let a = crate::store::StartAttempt {
+        repo: rec.job.repo.clone(),
+        run: rec.job.run as i64,
+        job: rec.job.job.clone(),
+        seq: 0,
+        box_run: w.run.clone(),
+        node: node.or_else(|| field("node")),
+        at: chrono::Utc::now().timestamp(),
+        fetched: w.started,
+        came_to: came_to.into(),
+        learned: learned.into(),
+        status: field("status"),
+        cause: field("cause"),
+        fields: said.map(attempt_fields),
+    };
+    keep_attempt(rec, &a);
+}
+
+/// What of a box's end message (or its state record) an attempt keeps as wicket's fields
+/// (mf-pg06.17), with `room`: what a refusal for room lacked.
+fn attempt_fields(said: &str) -> String {
+    let mut out = serde_json::Map::new();
+    match serde_json::from_str::<Value>(said) {
+        Ok(v) => {
+            for k in ["status", "cause", "note", "exit_status", "node", "refused_for_room", "state", "via", "mf_unfetched"] {
+                if let Some(x) = end_field(&v, k) {
+                    out.insert(k.into(), x);
+                }
+            }
+            if let Some(room) = end_str(&v, "cause").as_deref().and_then(crate::ci_line::words::room_detail) {
+                out.insert("room".into(), room);
+            }
+        }
+        Err(_) => {
+            out.insert("said".into(), json!(said.chars().take(2000).collect::<String>()));
+            if let Some(room) = crate::ci_line::words::room_detail(said) {
+                out.insert("room".into(), room);
+            }
+        }
+    }
+    Value::Object(out).to_string()
+}
+
+/// Records a start attempt that ended at its spawn (mf-pg06.17): wicket refused it for room
+/// (`no-room`: the job keeps its place in line) or its spawn failed (`not-started`: a refusal, a
+/// timeout reading wicket's answer). wicket's words are its cause.
+fn record_spawn_attempt(record: Option<&BoxRecord>, came_to: &str, why: &str) {
+    let Some(rec) = record.filter(|r| r.job_box) else { return };
+    let a = crate::store::StartAttempt {
+        repo: rec.job.repo.clone(),
+        run: rec.job.run as i64,
+        job: rec.job.job.clone(),
+        seq: 0,
+        box_run: None,
+        node: None,
+        at: chrono::Utc::now().timestamp(),
+        fetched: false,
+        came_to: came_to.into(),
+        learned: "spawn".into(),
+        status: None,
+        cause: Some(why.chars().take(2000).collect()),
+        fields: Some(attempt_fields(why)),
+    };
+    keep_attempt(rec, &a);
+}
+
+/// Writes an attempt to mf.db; one that can't be kept is logged, and the job goes on.
+fn keep_attempt(rec: &BoxRecord, a: &crate::store::StartAttempt) {
+    match crate::store::open(&rec.job.root) {
+        Ok(c) => {
+            if let Err(e) = crate::store::start_attempt_add(&c, a) {
+                eprintln!("mf ci: recording a start of run {} {}'s box: {e:#}", a.run, a.job);
+            }
+        }
+        Err(e) => eprintln!("mf ci: recording a start of run {} {}'s box: {e:#}", a.run, a.job),
+    }
+}
+
 /// Waits on this thread for a started box to be over (a fetch box's, a canary's).
 fn watch_here(r: &SpawnRunner, feed: &Feed, w: &mut Watch) -> Try {
+    let probe = probe_times(&r.gateway);
+    let mut probed: Option<Instant> = None;
     let job_box = w.job_box;
     let mut on_started = || {
         if job_box {
@@ -3453,6 +3750,17 @@ fn watch_here(r: &SpawnRunner, feed: &Feed, w: &mut Watch) -> Try {
     loop {
         if let Some(t) = step(w, feed, Instant::now(), &mut on_started) {
             return t;
+        }
+        // Its run's state, when it hasn't fetched its payload a while after its spawn (mf-pxkb).
+        let now = Instant::now();
+        if let Some((after, every)) = probe
+            && probe_due(w, now, after)
+            && probed.is_none_or(|t| now.saturating_duration_since(t) >= every)
+        {
+            probed = Some(now);
+            if let Err(e) = probe_ends(&r.gateway, &w.run.clone().into_iter().collect::<Vec<_>>()) {
+                eprintln!("mf ci: asking the gateway for the state of box {} (it still ends by its message, status or start wait): {e:#}", w.run.as_deref().unwrap_or_default());
+            }
         }
         if w.awaits_end() {
             if read_ends(&r.gateway, w.run.as_deref().unwrap_or("its box")).is_err() {
@@ -3470,8 +3778,10 @@ fn watch_here(r: &SpawnRunner, feed: &Feed, w: &mut Watch) -> Try {
 /// (mf-1t0): waiting for room took none of it.
 #[allow(clippy::too_many_arguments)]
 fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log: &Arc<Mutex<File>>, timeout: Duration, seat: &mut Seat, record: Option<&BoxRecord>, room_since: Instant) -> Result<Asked> {
-    // Waits of an hour and more for wicket's test boxes used to end those jobs as failures, no test run.
-    let deadline = Instant::now() + timeout + grace(&r.gateway);
+    // Waits of an hour and more for wicket's test boxes used to end those jobs as failures, no test
+    // run. The deadline is set again when the box fetches its payload (mf-9ghe).
+    let limit = timeout + grace(&r.gateway);
+    let deadline = Instant::now() + limit;
     let kind = if child.job_box { "job" } else { "fetch" };
     let box_timeout = timeout + Duration::from_secs(60);
     let mut args = json!({
@@ -3515,7 +3825,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
     }
     let asked: Vec<Warm> = child.warm.to_vec();
     let said = loop {
-        match call(&r.gateway, "spawn", args.clone(), Duration::from_secs(60)) {
+        match call(&r.gateway, "spawn", args.clone(), SPAWN_CALL_TIMEOUT) {
             Ok(s) => break s,
             // A wrong or rolled-back zone reserve must never fail CI (mf-a0a): say so once in the
             // job log, and ask again with no memory_reserve. A second refusal is reported as any.
@@ -3546,7 +3856,8 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
                 }
             }
             Err(e) if no_room(&format!("{e:#}")) => return Ok(Asked::NoRoom(format!("{e:#}"))),
-            Err(e) => return Err(e).context("starting the job's box"),
+            // Its box never started: none of the job ran (mf-gdya review).
+            Err(e) => return Err(anyhow::Error::new(NotStarted(format!("starting the job's box: {e:#}")))),
         }
     };
     seat.started();
@@ -3578,6 +3889,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         log: Arc::clone(log),
         job_box: child.job_box,
         deadline,
+        limit,
         start_by: Instant::now() + r.start_timeout,
         start_timeout: r.start_timeout,
         start_said: false,
@@ -3592,6 +3904,86 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
 pub fn children_running(r: &SpawnRunner) -> Result<HashMap<String, bool>> {
     let said = call(&r.gateway, "children", json!({}), Duration::from_secs(30))?;
     Ok(parse_children(&said))
+}
+
+/// The runs wicket's `children` answer says have ended (mf-pxkb), each with a run_finished made of
+/// its record (status, cause, note, exit_status, node; `via: children`), so that its end is read as
+/// a message's is. Only a record that says it ended counts: one wicket holds for room can show
+/// "starting" or "waiting" for ten minutes and more (mf-kqun), and a run it doesn't name is unknown.
+fn ended_children(said: &str) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let Ok(v) = serde_json::from_str::<Value>(said.trim()) else {
+        for line in said.lines() {
+            if let Some(i) = line.find("run_") {
+                let id: String = line[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if id.len() > 4 && line[i + id.len()..].to_ascii_lowercase().contains("ended") {
+                    let m = json!({ "kind": "run_finished", "run": id, "status": "ended", "via": "children" });
+                    out.push((id, m.to_string()));
+                }
+            }
+        }
+        return out;
+    };
+    let list = v.as_array().cloned().or_else(|| v.get("children").and_then(Value::as_array).cloned()).unwrap_or_default();
+    for c in list {
+        let Some(id) = ["run", "id", "run_id"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)).filter(|s| !s.is_empty()) else { continue };
+        let state = c.get("state").or_else(|| c.get("status")).and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+        let named = ["ended_at", "ended_ms", "exit_status"].iter().any(|k| c.get(*k).is_some_and(|x| !x.is_null()));
+        if !(named || matches!(state.as_str(), "ended" | "exited" | "failed" | "finished" | "stopped" | "refused" | "done" | "error")) {
+            continue;
+        }
+        let mut m = json!({ "kind": "run_finished", "run": id, "via": "children" });
+        for k in ["status", "state", "cause", "note", "exit_status", "node", "refused_for_room"] {
+            if let Some(x) = c.get(k).filter(|x| !x.is_null()) {
+                m[k] = x.clone();
+            }
+        }
+        if m.get("status").is_none() {
+            m["status"] = json!(state);
+        }
+        out.push((id.to_string(), m.to_string()));
+    }
+    out
+}
+
+/// Asks wicket for its runs' state and files the end of each of `runs` it says ended, as its
+/// run_finished would be (mf-pxkb): a box that ended before fetching its payload is then known in
+/// a minute, not when mf's own start wait runs out. How many it found ended; Err: wicket didn't
+/// answer, and the box's own wait stands.
+fn probe_ends(gateway: &str, runs: &[String]) -> Result<usize> {
+    let said = call(gateway, "children", json!({}), Duration::from_secs(30))?;
+    let mut n = 0;
+    for (id, m) in ended_children(&said) {
+        if runs.contains(&id) && !ended_filed(&id) {
+            file_ended(&m);
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Whether a run's end is filed and not yet read by its box.
+fn ended_filed(run: &str) -> bool {
+    ENDED.lock().unwrap().as_ref().is_some_and(|e| e.entries.contains_key(run))
+}
+
+/// A box's end that came before it fetched its payload (mf-pxkb): none of the job ran, so it is
+/// marked so (`mf_unfetched` on wicket's JSON, else said in words) for `job_infrastructure` to
+/// read; whether a job started is the feed's record of its fetch (`BoxEnd::fetched`).
+fn unfetched_end(why: &str) -> String {
+    match serde_json::from_str::<Value>(why) {
+        Ok(Value::Object(mut o)) => {
+            o.insert("mf_unfetched".into(), json!(true));
+            Value::Object(o).to_string()
+        }
+        _ => format!("{why} (its box never fetched its payload)"),
+    }
+}
+
+/// Whether a box's end says it came before the box fetched its payload (`unfetched_end`, or mf's
+/// own words for a box that never did).
+fn ended_unfetched(why: &str) -> bool {
+    why.contains("never fetched its payload") || serde_json::from_str::<Value>(why).is_ok_and(|v| v.get("mf_unfetched").and_then(Value::as_bool) == Some(true))
 }
 
 fn parse_children(said: &str) -> HashMap<String, bool> {
@@ -3637,13 +4029,15 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
         Err(e) => return done(forget_adopted(feed, b, root, Err(e)), None),
     };
     let timeout = Duration::from_secs(b.timeout_s.max(0) as u64);
-    let deadline = adopted_deadline(b.started, timeout + grace(&r.gateway), chrono::Utc::now().timestamp(), Instant::now());
+    let limit = timeout + grace(&r.gateway);
+    let deadline = adopted_deadline(b.started, limit, chrono::Utc::now().timestamp(), Instant::now());
     let watch = Watch {
         secret: b.secret.clone(),
         run: (!b.run_id.is_empty()).then(|| b.run_id.clone()),
         log,
         job_box: true,
         deadline,
+        limit,
         // It fetched its payload under the old server: no start timeout is left to it.
         start_by: deadline,
         start_timeout: r.start_timeout,
@@ -3710,7 +4104,8 @@ fn forget_adopted(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, ended: R
     {
         eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
     }
-    ended.map(|ended| BoxEnd { ended, node, warm, publishing, start })
+    // It fetched its payload under the old server.
+    ended.map(|ended| BoxEnd { ended, fetched: true, node, warm, publishing, start })
 }
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).

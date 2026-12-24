@@ -251,7 +251,9 @@ if [ "$rc" != 0 ]; then
   case "$lease_s" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_ROOM_DRAIN_LEASE_S must be seconds (1 or more)" >&2; exit 1 ;; esac
   [ "$lease_s" -ge 1 ] || { echo "deploy: MF_DEPLOY_ROOM_DRAIN_LEASE_S must be seconds (1 or more)" >&2; exit 1; }
   # A leased drain: if this deploy is killed before its cleanup, the lease runs out and CI goes on.
-  if ! said=$(timeout 15 "$new/program/mf" ci drain --for "$lease_s" 2>&1); then
+  # Its own run (main's, being deployed) goes through the drain, jobs and all (mf-ivaz).
+  except="$REPO@${MF_SHA:-$sha}"
+  if ! said=$(timeout 15 "$new/program/mf" ci drain --for "$lease_s" --except "$except" 2>&1); then
     echo "deploy: no room on home1 for another $own_mem box beside mf, and turning CI's drain on failed: $(printf '%s\n' "$said" | tail -3 | tr '\n' ' ')" >&2
     exit 1
   fi
@@ -270,7 +272,7 @@ if [ "$rc" != 0 ]; then
     now=$(date +%s)
     if [ "$now" -ge "$deadline" ]; then break; fi
     # Renew the drain lease before each probe (a probe can take up to 180 s).
-    if ! renewed=$(timeout 15 "$new/program/mf" ci drain --for "$lease_s" 2>&1); then
+    if ! renewed=$(timeout 15 "$new/program/mf" ci drain --for "$lease_s" --except "$except" 2>&1); then
       echo "deploy: renewing CI's drain lease failed while waiting for room; old mf still serving: $(printf '%s\n' "$renewed" | tail -3 | tr '\n' ' ')" >&2
       exit 1
     fi

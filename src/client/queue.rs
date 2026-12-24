@@ -75,14 +75,21 @@ impl Client {
         self.get_patiently(&format!("/api/repos/{}/ci?ref={}&wait={wait}", enc(repo), enc(branch)), p)
     }
 
-    fn ci_line(v: &Value) -> String {
+    pub(crate) fn ci_line(v: &Value) -> String {
         let sha = v["sha"].as_str().unwrap_or("");
         match &v["ci"] {
-            Value::Null => format!("{}: no CI result yet", &sha[..12.min(sha.len())]),
+            // Queued, its run not numbered yet (mf-4xpc): its place in line and why it waits.
+            Value::Null => match v["waiting"]["said"].as_str() {
+                Some(w) => format!("{}: queued, not started yet: {w}", &sha[..12.min(sha.len())]),
+                None => format!("{}: no CI result yet", &sha[..12.min(sha.len())]),
+            },
             c => {
                 let timing = timed(c);
+                // A run before's note while this head's run waits unnumbered (mf-4xpc): the note
+                // says what ran before, then its place in line and why it waits.
+                let waiting = v["waiting"]["said"].as_str().map(|w| format!("; {w}")).unwrap_or_default();
                 format!(
-                    "{}: {} (run {}, {}){}",
+                    "{}: {} (run {}, {}){waiting}{}",
                     &sha[..12.min(sha.len())],
                     status_label(c),
                     c["run"],
@@ -118,6 +125,10 @@ impl Client {
                     j["run"].as_u64().map(|r| format!(" [run {r}]")).unwrap_or_default(),
                     if timing.is_empty() { String::new() } else { format!(" — {timing}") }
                 ));
+                // Why it hasn't started: a drain's pause and its start attempts (mf-zo62, mf-pg06.17).
+                for l in start_lines(j) {
+                    s.push_str(&format!("\n      {l}"));
+                }
                 // A running job's marked lines so far (mf-h97j): its progress and what failed.
                 if let Some(live) = j["live"].as_object() {
                     if let Some(n) = live.get("progress_n").and_then(Value::as_u64) {
@@ -392,6 +403,11 @@ impl Client {
             None => format!("/api/repos/{}/ci/log/{run}", enc(repo)),
         };
         let text = self.call("GET", &path, None)?.into_string()?;
+        // A job's start attempts head its log (mf-pg06.17); a server without them says nothing.
+        let attempts = match job {
+            Some(j) => self.get(&format!("/api/repos/{}/ci/attempts/{run}?job={}", enc(repo), enc(j))).map(|v| v["attempts"].clone()).unwrap_or(Value::Null),
+            None => Value::Null,
+        };
         let text = match tail {
             Some(n) => {
                 let lines: Vec<&str> = text.lines().collect();
@@ -400,8 +416,19 @@ impl Client {
             None => text,
         };
         if self.json {
-            println!("{}", json!({ "run": run, "log": text }));
+            let mut v = json!({ "run": run, "log": text });
+            if attempts.is_array() {
+                v["attempts"] = attempts;
+            }
+            println!("{v}");
         } else {
+            if !attempts.as_array().is_none_or(|a| a.is_empty()) {
+                println!("mf: start attempts of this job:");
+                for l in attempt_lines_all(&attempts) {
+                    println!("  {l}");
+                }
+                println!();
+            }
             print!("{text}");
         }
         Ok(())
@@ -623,7 +650,15 @@ impl Client {
     }
 
     pub fn ci_drain(&self, on: bool, in_turn: bool, lease: Option<u64>) -> Result<Value> {
+        self.ci_drain_except(on, in_turn, lease, None)
+    }
+
+    /// `ci_drain`, letting `except`'s run through (mf-ivaz): "<repo>@<commit>", a deploy's own.
+    pub fn ci_drain_except(&self, on: bool, in_turn: bool, lease: Option<u64>, except: Option<&str>) -> Result<Value> {
         let mut body = json!({ "drain": on, "in_turn": in_turn });
+        if let Some(e) = except {
+            body["except"] = json!(e);
+        }
         if let Some(secs) = lease {
             body["for"] = json!(secs);
         }
@@ -733,6 +768,35 @@ fn timed_parts(waited_s: Option<u64>, ran_s: Option<u64>, duration_s: Option<u64
 
 /// Where and how a job ran (mf-ern9): its node, its warm directory, and its running time split
 /// into compiling (and the rest) and tests. Empty for a job whose note has none of them.
+/// Why a job hasn't started, under its line in `mf ci status`: held by a drain, who paused CI and
+/// until when (mf-zo62), not "queued for room"; then its start attempts (mf-pg06.17).
+fn start_lines(j: &Value) -> Vec<String> {
+    j["paused"]["said"].as_str().map(str::to_string).into_iter().chain(attempt_lines(j)).collect()
+}
+
+/// A job's start attempts (mf-pg06.17), one line each, when there is something to say: more than
+/// one, or one whose box never fetched its payload.
+fn attempt_lines(j: &Value) -> Vec<String> {
+    let Some(a) = j["attempts"].as_array() else { return vec![] };
+    if a.len() < 2 && a.iter().all(|x| x["fetched"] == true) {
+        return vec![];
+    }
+    attempt_lines_all(&j["attempts"])
+}
+
+/// Every start attempt, one line each: "start 2 at 16:04:11 on n1: no room: ...".
+fn attempt_lines_all(a: &Value) -> Vec<String> {
+    a.as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| {
+            let at = x["at"].as_str().and_then(|t| t.get(11..19)).unwrap_or("?");
+            let node = x["node"].as_str().map(|n| format!(" on {n}")).unwrap_or_default();
+            format!("start {} at {at}{node}: {}", x["seq"], x["said"].as_str().unwrap_or("?"))
+        })
+        .collect()
+}
+
 fn job_facts(v: &Value) -> String {
     let mut parts = vec![];
     if let Some(n) = v["node"].as_str() {
@@ -1133,8 +1197,21 @@ fn ci_run_said(v: &Value, branch: &str, first: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci_run_said, job_facts, outcome_text, queue_by_state};
+    use super::{attempt_lines, ci_run_said, job_facts, outcome_text, queue_by_state, start_lines};
     use serde_json::json;
+
+    #[test]
+    fn a_jobs_start_attempts_are_listed_under_it_when_there_is_something_to_say() {
+        // mf-pg06.17: each start in a line, when there were several or one never started.
+        let at = |seq: u64, fetched: bool, said: &str| json!({ "seq": seq, "at": "2026-12-23T16:04:11Z", "node": "n1", "fetched": fetched, "said": said });
+        let j = json!({ "attempts": [at(1, false, "no room: home1: no room for the box: CPU"), at(2, true, "started: ran to its own end")] });
+        assert_eq!(attempt_lines(&j), ["start 1 at 16:04:11 on n1: no room: home1: no room for the box: CPU", "start 2 at 16:04:11 on n1: started: ran to its own end"]);
+        assert!(attempt_lines(&json!({ "attempts": [at(1, true, "started: ran to its own end")] })).is_empty(), "one start that ran says nothing more");
+        assert_eq!(attempt_lines(&json!({ "attempts": [at(1, false, "ended before it started: x")] })).len(), 1, "one that never started is said");
+        assert!(attempt_lines(&json!({})).is_empty());
+        let held = json!({ "paused": { "said": "paused by oval until 17:35 UTC: CI is draining" }, "attempts": [at(1, false, "no room: x")] });
+        assert_eq!(start_lines(&held), ["paused by oval until 17:35 UTC: CI is draining", "start 1 at 16:04:11 on n1: no room: x"], "a drain's pause first");
+    }
 
     #[test]
     fn ci_run_first_names_the_waiting_jobs_it_moved() {

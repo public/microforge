@@ -64,6 +64,14 @@ const leftOf = (start, typical) => {{
   const left = typical.run_s - secsSince(start);
   return left > 60 ? 'about ' + took(left) + ' left' : 'due now';
 }};
+// A job's start attempts (mf-pg06.17), when there is something to say: more than one, or one
+// whose box never started. And a job a drain holds: who paused CI and until when (mf-zo62).
+const attemptsOf = j => {{
+  const a = j.attempts || [], out = [];
+  if (j.paused) out.push(el('div', j.paused.said, 'when mf-paused'));
+  if (a.length < 2 && a.every(x => x.fetched)) return out;
+  return out.concat(a.map(x => el('div', 'start ' + x.seq + ' at ' + (x.at || '').slice(11, 19) + (x.node ? ' on ' + x.node : '') + ': ' + x.said, 'when mf-attempt')));
+}};
 const jobTiming = (j, typical) => {{
   if (j.status === 'running' && (j.box_started || j.started)) {{
     const start = j.box_started || j.started, left = leftOf(start, typical);
@@ -181,7 +189,7 @@ async function run() {{
     get('/api/repos/' + encodeURIComponent(repo) + '/ci/annotations?ref=' + encodeURIComponent(only || branch))
   ]);
   ci = st.ci; sha = st.sha || '';
-  const parts = [st.sha ? mfId((st.sha || '').slice(0, 12), st.sha) : '', ' ', status(ci && ci.status, ci ? warnCount(ci) : 0), ' ', ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
+  const parts = [st.sha ? mfId((st.sha || '').slice(0, 12), st.sha) : '', ' ', status(ci && ci.status, ci ? warnCount(ci) : 0), ' ', st.waiting ? 'queued, not started yet: ' + st.waiting.said : ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
   if (ci && ci.status === 'running' && ci.started) {{
     const left = leftOf(ci.started, st.typical);
     parts.push(' · ', el('span', 'running ' + took(secsSince(ci.started)) + (left ? ' · ' + left : ''), 'when'));
@@ -192,7 +200,7 @@ async function run() {{
     cls: 'mf-job', on: job === j.job, click: () => {{ job = j.job; stopStream(); run(); }},
     key: [j.job, (j.status || '') + ' ' + (j.started || j.box_started || '')],
     id: j.job, name: j.summary || j.job, end: status(j.status, (j.warnings || []).length),
-    sub: [el('span', jobTiming(j, st.typical), 'when')],
+    sub: [el('span', jobTiming(j, st.typical), 'when'), ...attemptsOf(j)],
   }}));
   const t = mfSection('Jobs', jobs, {{ count: jobs.length, empty: 'No jobs.' }});
   // The whole log is a link by the log, not a list row pretending to be a job (mf-lhk).
@@ -892,6 +900,14 @@ tick();
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_run_page_shows_a_jobs_start_attempts_and_a_drains_pause() {
+        // mf-pg06.17, mf-zo62: under each job, its starts in words and who paused CI.
+        let page = super::ci_page();
+        assert!(page.contains("const attemptsOf = j =>") && page.contains("...attemptsOf(j)"), "each job row has its attempts");
+        assert!(page.contains("x.said") && page.contains("j.paused.said"), "in the API's words");
+    }
+
     #[test]
     fn the_packages_pages_list_versions_files_and_their_downloads() {
         // mf-2wg: a repo's packages with newest and pins, a package's versions newest first with

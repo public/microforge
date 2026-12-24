@@ -208,6 +208,9 @@ pub(crate) fn in_flight_stage(repo: &str, sha: &str, stage: Stage) {
     if let Some(f) = IN_FLIGHT.lock().unwrap().iter_mut().rev().find(|f| f.repo == repo && f.sha == sha) {
         f.stage = stage;
     }
+    if let Stage::Run(n) = stage {
+        through_numbered(repo, sha, n);
+    }
 }
 
 /// The run number spool row `id`'s flight is writing, once it has one (mf-my3c).
@@ -264,11 +267,20 @@ pub fn in_flight_waits_if(repo: &str, sha: &str, run: u64, would_run: impl Fn(&c
 /// a restart (which starts undrained) picks them up. Running ones finish. A drain may carry a
 /// lease (`mf ci drain --for`): it lapses on its own unless renewed, so a dead deploy's drain
 /// can't hold CI back (mf-8o9.4).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct DrainState {
     on: bool,
     /// When a leased drain ends (unix seconds); 0 for a plain drain with no lease.
     until: i64,
+    /// Who started it, as a job it holds says (mf-zo62): "paused by X until T".
+    by: Option<String>,
+    /// The runs it lets through (mf-ivaz), by (repo, commit): a deploy's own, whose build it
+    /// must not hold back. A worker still takes them from the spool, and their jobs start.
+    through: Vec<(String, String)>,
+    /// The commits whose runs were going as it came on (mf-ivaz): they finish, jobs and all.
+    started: Vec<(String, String)>,
+    /// The run numbers of `through`'s runs, once they have them: "except run N".
+    through_runs: Vec<(String, String, u64)>,
 }
 
 impl DrainState {
@@ -280,25 +292,123 @@ impl DrainState {
         if self.until > 0 && now >= self.until {
             self.on = false;
             self.until = 0;
+            self.by = None;
+            self.through.clear();
+            self.started.clear();
+            self.through_runs.clear();
             eprintln!("mf ci: a drain with a lease lapsed (not renewed before it ran out); CI goes on");
             return false;
         }
         true
     }
 
-    fn set(&mut self, on: bool, lease: Option<u64>, now: i64) {
+    fn set(&mut self, on: bool, lease: Option<u64>, now: i64, by: Option<&str>) {
         if on {
             self.on = true;
             let secs = lease.unwrap_or(0).min(i64::MAX as u64 / 2) as i64;
             self.until = if lease.is_some() { now.saturating_add(secs) } else { 0 };
+            if let Some(by) = by {
+                self.by = Some(by.to_string());
+            }
         } else {
             self.on = false;
             self.until = 0;
+            self.by = None;
+            self.through.clear();
+            self.started.clear();
+            self.through_runs.clear();
+        }
+    }
+
+    /// Whether it holds back the jobs of `repo`@`sha`'s run (mf-ivaz): not one it lets through,
+    /// nor one going as it came on.
+    fn holds(&self, repo: &str, sha: &str) -> bool {
+        let is = |(r, s): &(String, String)| r == repo && s == sha;
+        self.on && !self.through.iter().any(is) && !self.started.iter().any(is)
+    }
+
+    /// "except run 10234" (or the commit, before its run has a number), for each run let through.
+    fn except_words(&self) -> String {
+        let one = |(r, s): &(String, String)| match self.through_runs.iter().find(|(rr, ss, _)| rr == r && ss == s) {
+            Some((_, _, n)) => format!("run {n}"),
+            None => format!("{r}@{}", &s[..12.min(s.len())]),
+        };
+        let names: Vec<String> = self.through.iter().map(one).collect();
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!(", except {}", names.join(", "))
         }
     }
 }
 
-static DRAIN_STATE: Mutex<DrainState> = Mutex::new(DrainState { on: false, until: 0 });
+static DRAIN_STATE: Mutex<DrainState> = Mutex::new(DrainState { on: false, until: 0, by: None, through: Vec::new(), started: Vec::new(), through_runs: Vec::new() });
+
+/// A drain in force, as a job it holds shows it (mf-zo62, mf-ivaz).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paused {
+    pub by: Option<String>,
+    /// When its lease ends (unix seconds); None for a drain with no lease.
+    pub until: Option<i64>,
+    /// The runs it lets through, as (repo, commit).
+    pub through: Vec<(String, String)>,
+    /// "paused by alex until 17:35 UTC, except run 10234: CI is draining".
+    pub said: String,
+}
+
+/// "paused by alex until 17:35 UTC: CI is draining" (mf-zo62): a drain's holder and its lease's
+/// end, as known.
+fn paused_words(by: Option<&str>, until: Option<i64>, except: &str) -> String {
+    let by = by.map(|b| format!(" by {b}")).unwrap_or_default();
+    let until = until.and_then(|u| chrono::DateTime::from_timestamp(u, 0)).map(|t| format!(" until {}", t.format("%H:%M UTC"))).unwrap_or_else(|| " until the drain is lifted".into());
+    format!("paused{by}{until}{except}: CI is draining")
+}
+
+/// While CI is draining (mf-zo62): who started the drain (when known), when its lease ends, the
+/// runs it lets through (mf-ivaz), in words. None when not draining.
+pub fn paused() -> Option<Paused> {
+    let mut st = DRAIN_STATE.lock().unwrap();
+    if !st.active(chrono::Utc::now().timestamp()) {
+        return None;
+    }
+    let until = (st.until > 0).then_some(st.until);
+    Some(Paused { by: st.by.clone(), until, through: st.through.clone(), said: paused_words(st.by.as_deref(), until, &st.except_words()) })
+}
+
+/// Whether the drain holds `repo`@`sha` back from the spool (mf-ivaz): draining, and not a run
+/// it lets through.
+pub fn holds_spooled(repo: &str, sha: &str) -> bool {
+    let mut st = DRAIN_STATE.lock().unwrap();
+    st.active(chrono::Utc::now().timestamp()) && !st.through.iter().any(|(r, s)| r == repo && s == sha)
+}
+
+/// The runs a drain in force lets through the spool (mf-ivaz); empty when not draining.
+pub fn let_through() -> Vec<(String, String)> {
+    let mut st = DRAIN_STATE.lock().unwrap();
+    if !st.active(chrono::Utc::now().timestamp()) {
+        return vec![];
+    }
+    st.through.clone()
+}
+
+/// Whether the drain holds back the next box of run `run` of `repo` (mf-ivaz: a drain held the
+/// jobs of runs already going, and its own deploy's build): only a run neither let through nor
+/// going as it came on. A run this process has no flight for (adopted, or done) is not held.
+pub fn holds_run(repo: &str, run: u64) -> bool {
+    let sha = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|f| f.repo == repo && matches!(f.stage, Stage::Run(n) if n == run)).map(|f| f.sha.clone());
+    let Some(sha) = sha else { return false };
+    let mut st = DRAIN_STATE.lock().unwrap();
+    st.active(chrono::Utc::now().timestamp()) && st.holds(repo, &sha)
+}
+
+/// A let-through run got its number (mf-ivaz): the pause says "except run N" from now on.
+fn through_numbered(repo: &str, sha: &str, run: u64) {
+    let mut st = DRAIN_STATE.lock().unwrap();
+    if st.through.iter().any(|(r, s)| r == repo && s == sha) && !st.through_runs.iter().any(|(r, s, n)| r == repo && s == sha && *n == run) {
+        st.through_runs.retain(|(r, s, _)| !(r == repo && s == sha));
+        st.through_runs.push((repo.to_string(), sha.to_string(), run));
+    }
+}
 
 /// Whether CI is draining now, with an expired lease cleared and logged.
 pub fn draining() -> bool {
@@ -351,25 +461,45 @@ pub fn drain(on: Option<bool>) -> (bool, Vec<(String, String)>) {
 /// itself when it runs out); then whether draining, and the (repo, commit) of every run going.
 /// Any change of the drain state wakes the lines so the offering loop pauses or resumes.
 pub fn drain_with(on: Option<bool>, lease: Option<u64>) -> (bool, Vec<(String, String)>) {
+    drain_by(on, lease, None)
+}
+
+/// `drain_with`, saying who starts it (mf-zo62): a job it holds says "paused by <by>".
+pub fn drain_by(on: Option<bool>, lease: Option<u64>, by: Option<&str>) -> (bool, Vec<(String, String)>) {
+    drain_through(on, lease, by, None).0
+}
+
+/// `drain_by`, naming the runs it lets through (mf-ivaz; None keeps those named before, and a
+/// drain that comes on keeps the runs going then as `started`). Also whether the drain's state
+/// changed (on, off, or the runs let through), for the audit.
+pub fn drain_through(on: Option<bool>, lease: Option<u64>, by: Option<&str>, through: Option<Vec<(String, String)>>) -> ((bool, Vec<(String, String)>), bool) {
     let now = chrono::Utc::now().timestamp();
-    let (draining, changed) = {
+    let (draining, changed, moved) = {
         let mut st = DRAIN_STATE.lock().unwrap();
-        let was_on = st.on;
         st.active(now);
+        let was_on = st.on;
+        let was_through = st.through.clone();
         if let Some(on) = on {
-            st.set(on, lease, now);
+            st.set(on, lease, now, by);
             if !on {
                 TURN.store(i64::MAX, std::sync::atomic::Ordering::SeqCst);
             }
+            if on && !was_on {
+                st.started = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|f| (f.repo.clone(), f.sha.clone())).collect();
+            }
+            if let (true, Some(t)) = (on, through) {
+                st.through_runs.retain(|(r, s, _)| t.iter().any(|(tr, ts)| tr == r && ts == s));
+                st.through = t;
+            }
         }
         let active = st.active(now);
-        (active, was_on != st.on)
+        (active, was_on != st.on, was_on != st.on || was_through != st.through)
     };
     if changed {
         crate::ci_line::kick_all();
     }
     let running = IN_FLIGHT.lock().unwrap().iter().map(|f| (f.repo.clone(), f.sha.clone())).collect();
-    (draining, running)
+    ((draining, running), moved)
 }
 
 /// Drain in turn, as a deploy waits (mf-ils): the commits spooled now still run, in their order;
@@ -404,18 +534,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_job_a_drain_holds_says_who_paused_ci_and_until_when() {
+        // mf-zo62: "paused by X until T", not "queued for room".
+        let mut d = DrainState::default();
+        d.set(true, Some(600), 1_798_000_000, Some("oval"));
+        assert_eq!(d.by.as_deref(), Some("oval"));
+        assert_eq!(paused_words(d.by.as_deref(), Some(d.until), ""), "paused by oval until 04:36 UTC: CI is draining");
+        assert_eq!(paused_words(None, None, ""), "paused until the drain is lifted: CI is draining");
+        d.set(true, Some(600), 1_798_000_100, None);
+        assert_eq!(d.by.as_deref(), Some("oval"), "a renewal that names nobody keeps who started it");
+        d.set(false, None, 1_798_000_200, None);
+        assert_eq!(d.by, None);
+    }
+
+    #[test]
+    fn a_drain_lets_its_named_runs_and_the_runs_going_as_it_came_on_through() {
+        // mf-ivaz (16:34Z): a drain held back the build of the very deploy it was turned on for,
+        // and the jobs of runs already going. Only a run neither named nor going is held.
+        let mut d = DrainState::default();
+        d.set(true, Some(600), 1_798_000_000, Some("oval"));
+        d.through = vec![("microforge".into(), "deploy1".into())];
+        d.started = vec![("microforge".into(), "going1".into())];
+        assert!(!d.holds("microforge", "deploy1"), "the deploy's own run goes on");
+        assert!(!d.holds("microforge", "going1"), "a run going as the drain came on finishes");
+        assert!(d.holds("microforge", "later1"), "any other run waits");
+        assert!(d.holds("other", "deploy1"), "a commit of another repo is not the deploy's");
+        assert_eq!(d.except_words(), ", except microforge@deploy1");
+        d.through_runs.push(("microforge".into(), "deploy1".into(), 10234));
+        assert_eq!(paused_words(d.by.as_deref(), Some(d.until), &d.except_words()), "paused by oval until 04:36 UTC, except run 10234: CI is draining");
+        d.set(false, None, 1_798_000_100, None);
+        assert!(d.through.is_empty() && d.started.is_empty() && !d.holds("microforge", "later1"), "off: nothing held, nothing kept");
+    }
+
+    #[test]
     fn a_drain_lease_that_is_not_renewed_ends_by_itself() {
         let mut d = DrainState::default();
-        d.set(true, Some(10), 100);
+        d.set(true, Some(10), 100, None);
         assert!(d.active(109), "the lease holds while it has time left");
-        d.set(true, Some(10), 118); // renewed
+        d.set(true, Some(10), 118, None); // renewed
         assert!(d.active(127), "a renewed lease holds to its new end");
         assert!(!d.active(128), "an unrenewed lease ends by itself");
         assert!(!d.on, "and the state is cleared");
-        d.set(true, Some(10), 200);
-        d.set(true, None, 200);
+        d.set(true, Some(10), 200, None);
+        d.set(true, None, 200, None);
         assert!(d.active(10_000), "a plain drain has no lease and does not lapse");
-        d.set(false, None, 10_000);
+        d.set(false, None, 10_000, None);
         assert!(!d.active(10_000));
     }
 

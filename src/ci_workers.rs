@@ -956,7 +956,9 @@ pub(crate) fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
 /// The oldest spooled commit no other worker is running, claimed (mf-chb.1: one transaction in
 /// the server's database, so no two workers or processes take it).
 pub(crate) fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
-    if draining() {
+    // Draining: only the runs it lets through (mf-ivaz: a deploy's own) leave the spool.
+    let through = draining().then(crate::ci_drain::let_through);
+    if through.as_ref().is_some_and(Vec::is_empty) {
         return Ok(None);
     }
     // The claim and its flight are one step to a reader (mf-61h). A status read looks at the spool's
@@ -966,7 +968,11 @@ pub(crate) fn take(forge: &Forge) -> Result<Option<(i64, Job)>> {
     // before the claim until the flight is pushed makes a reader that saw the row claimed wait
     // for the flight.
     let mut flights = IN_FLIGHT.lock().unwrap();
-    let Some((id, job)) = crate::forge::InProcess::new(forge).claim_job(me(), live_turn())? else { return Ok(None) };
+    let claimed = match &through {
+        None => crate::forge::InProcess::new(forge).claim_job(me(), live_turn())?,
+        Some(t) => crate::store::spool_claim_of(&crate::store::open(&forge.root.dir)?, me(), live_turn(), Some(t))?,
+    };
+    let Some((id, job)) = claimed else { return Ok(None) };
     #[cfg(test)]
     crate::ci::after_claim(&job);
     flights.push(InFlight { repo: job.repo.clone(), sha: job.sha.clone(), stage: Stage::Planning, spool: Some(id), job: Some(job.clone()) });

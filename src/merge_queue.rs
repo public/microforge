@@ -68,6 +68,11 @@ pub struct Entry {
     /// setup (mf-cgr): at most once, then a failure like it is the candidate's drop.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub retests: u32,
+    /// How many of those runs again were for a box that died after its job started (mf-gdya
+    /// review): only these bound `Infra::Started`, so a gateway outage's not-started runs before
+    /// don't make the first died-twice a failure at once.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub died: u32,
     /// Its row in mf.db (0 before it has one).
     #[serde(skip)]
     pub id: i64,
@@ -132,6 +137,7 @@ fn db_root(root: &Root) -> Result<rusqlite::Connection> {
     crate::store::add_column(&c, "merge_queue", "head", "TEXT")?;
     crate::store::add_column(&c, "merge_queue", "retests", "INTEGER")?;
     crate::store::add_column(&c, "merge_queue", "approved", "TEXT")?;
+    crate::store::add_column(&c, "merge_queue", "died", "INTEGER")?;
     // Each repo's adaptive batch size (mf-dd7): the size the next batch starts at, the size of
     // the batch now being searched (kept until that search ends), and whether it has failed yet.
     // The history is the recent pass rate a new repo's first size comes from.
@@ -198,11 +204,11 @@ pub fn queued_refs(root: &Root, repo: &str) -> std::collections::HashSet<String>
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
     let c = db(forge)?;
-    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head, retests, first_at IS NOT NULL, approved FROM merge_queue
+    let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head, retests, first_at IS NOT NULL, approved, died FROM merge_queue
          ORDER BY CASE WHEN state = 'rebased' THEN 0 WHEN first_at IS NOT NULL THEN 1 ELSE 2 END, first_at DESC, id")?;
     let v = st
         .query_map([], |r| {
-            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)?, retests: r.get::<_, Option<u32>>(11)?.unwrap_or(0), first: r.get(12)?, approved: r.get(13)? })
+            Ok(Entry { id: r.get(0)?, repo: r.get(1)?, git_ref: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, added: r.get(5)?, state: r.get(6)?, why: r.get(7)?, sha: r.get(8)?, base: r.get(9)?, head: r.get(10)?, retests: r.get::<_, Option<u32>>(11)?.unwrap_or(0), first: r.get(12)?, approved: r.get(13)?, died: r.get::<_, Option<u32>>(14)?.unwrap_or(0) })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(in_stack_order(v))
@@ -260,7 +266,7 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
     let c = db(forge)?;
     let tx = c.unchecked_transaction()?;
     for e in changed {
-        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3, base = ?4, head = ?5, retests = ?6, approved = ?7 WHERE id = ?8", rusqlite::params![e.state, e.why, e.sha, e.base, e.head, e.retests, e.approved, e.id])?;
+        tx.execute("UPDATE merge_queue SET state = ?1, why = ?2, sha = ?3, base = ?4, head = ?5, retests = ?6, approved = ?7, died = ?9 WHERE id = ?8", rusqlite::params![e.state, e.why, e.sha, e.base, e.head, e.retests, e.approved, e.id, e.died])?;
     }
     tx.execute(
         "DELETE FROM merge_queue WHERE state NOT IN ('queued', 'rebased') AND id NOT IN
@@ -415,6 +421,7 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             base: None,
             head: None,
             retests: 0,
+            died: 0,
             id: 0,
             first: false,
         };
@@ -1233,31 +1240,35 @@ fn swap_retrying(refs: &dyn Refs, name: &str, sha: Option<&str>) -> Result<()> {
 /// place 1 too, while place 8 was testing).
 pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes: &std::collections::HashMap<String, CiNote>, size: usize) -> Value {
     // A candidate is an entry step 4 rebuilt (`rebased`); one still holding its head waits on.
-    let mut cands: Vec<(&str, usize, &str, Option<&CiNote>, &str)> = vec![];
+    // Its ref, place, candidate, note, reason, and how often it was run again (mf-gdya review).
+    type Cand<'a> = (&'a str, usize, &'a str, Option<&'a CiNote>, &'a str, u32);
+    let mut cands: Vec<Cand> = vec![];
     let mut next = vec![];
     for (_, full, place, e) in entries {
         match e.sha.as_deref().filter(|_| e.state == "rebased") {
-            Some(cand) => cands.push((full, *place, cand, notes.get(cand).filter(|n| n.sha == cand), &e.why)),
+            Some(cand) => cands.push((full, *place, cand, notes.get(cand).filter(|n| n.sha == cand), &e.why, e.died)),
             None => next.push(json!({ "place": place, "ref": full })),
         }
     }
-    let st = |k: usize| cands[k].3.map(|n| n.status.as_str());
+    let st = |k: usize| cands[k].3.map(|n| queue_status(n, cands[k].5));
     // The bisection step 5 runs, read back from what the candidates' notes say: everything up to
     // the highest pass is known, the first failure above it brackets the rest, and the middle of
     // that is being tested. A failure directly on a pass (or main) is step 3's to drop.
     let lo = (0..cands.len()).rev().find(|&k| st(k) == Some("pass")).map_or(0, |p| p + 1);
-    let fail = (lo..cands.len()).find(|&k| matches!(st(k), Some("fail") | Some("error")));
+    // A failure below a run that errored on infrastructure, to run again, is no search yet (mf-gdya).
+    let fail = (lo..cands.len()).find(|&k| matches!(st(k), Some("fail") | Some("error")) && !(k + 1..cands.len()).any(|j| st(j) == Some(INFRA)));
     let run = match fail {
         Some(f) if f > lo => Some(lo + (f - lo - 1) / 2),
         Some(_) => None,
         None => cands.len().checked_sub(1),
     };
     let mut branches = vec![];
-    for (k, (full, place, cand, note, why)) in cands.iter().enumerate() {
+    for (k, (full, place, cand, note, why, _)) in cands.iter().enumerate() {
         let jobs: Vec<Value> = note.map(|n| n.jobs.iter().map(|j| job_json(repo, n, j)).collect()).unwrap_or_default();
         let state = match st(k) {
             Some("pass") => "passed",
             Some("fail") | Some("error") => "failed",
+            Some(INFRA) => "errored on infrastructure: run again",
             Some(s) => s,
             None if Some(k) == run => "testing",
             None => "in the batch",
@@ -1297,7 +1308,10 @@ pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes
 /// start comes from the worker while the job runs; the note keeps it once it has ended.
 fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
     let box_started = j.box_started.clone().or_else(|| crate::ci::job_box_started(repo, note.run, &j.job));
+    // A job a drain holds says who paused CI and until when (mf-zo62), not "queued for room".
+    let paused = crate::ci_drain::paused().map(|z| z.said);
     let state = match j.status.as_str() {
+        "running" | "queued" if box_started.is_none() && paused.is_some() && (j.status == "running" || j.started.is_some()) => paused.as_deref().unwrap_or_default(),
         "pass" if !j.warnings.is_empty() => "passed with warnings",
         "pass" => "passed",
         "fail" | "error" => "failed",
@@ -1748,12 +1762,49 @@ fn failed_run(cand: &str, n: Option<&crate::base::CiNote>) -> (String, serde_jso
 /// whose run failed only that way says nothing about the candidate, so the queue tests it again
 /// rather than dropping it.
 ///
-/// Infrastructure is wider than mf's setup (mf-wbi.1): a job that errored rather than failed (its
-/// box couldn't start or get room, "gateway spawn: not started", a runner that died) says nothing
-/// about the candidate either. Only a job that ran and failed is the candidate's.
+/// Infrastructure is wider than mf's setup (mf-wbi.1, mf-gdya): a job whose box never started says
+/// nothing about the candidate either. mf-gdya review: but only what the job's note says was the
+/// infrastructure's (`JobResult::infra`), never any error: a missing LFS object, a box cut off
+/// REQUEUE_MAX times or a run that kept stopping the server is the branch's own.
 fn mf_setup_only(n: &crate::base::CiNote) -> bool {
+    infra_of(n).is_some()
+}
+
+/// How a run that didn't pass errored on infrastructure (mf-gdya review), when every job of it that
+/// didn't pass did.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Infra {
+    /// No code of the branch's ran: mf's own setup, or boxes that never started. Run again for as
+    /// long as it errors: the branch can't cause it.
+    NotStarted,
+    /// A box (and its retry) died after the job had started, which the branch may have done itself
+    /// (killing its bootstrap, a fork bomb): run again only `INFRA_BACKOFF_S` times, then a failure.
+    Started,
+}
+
+fn infra_of(n: &crate::base::CiNote) -> Option<Infra> {
     let bad: Vec<&crate::base::JobResult> = n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).collect();
-    !bad.is_empty() && bad.iter().all(|j| j.mf_setup == Some(true) || j.status == "error")
+    if bad.is_empty() {
+        return None;
+    }
+    let mut kind = Infra::NotStarted;
+    for j in bad {
+        match j.infra.as_deref() {
+            _ if j.mf_setup == Some(true) => {}
+            Some("not-started") => {}
+            Some(_) => kind = Infra::Started,
+            // A note from before the field (runs 9130, 9136, 9239): its never-started words.
+            None if j.status == "error" && legacy_not_started(j.summary.as_deref().unwrap_or("")) => {}
+            None => return None,
+        }
+    }
+    Some(kind)
+}
+
+/// Whether an errored job's summary, from a note written before `JobResult::infra`, says its box
+/// never started (mf-gdya review): its spawn failed or timed out, or it never fetched its payload.
+fn legacy_not_started(s: &str) -> bool {
+    s.starts_with("starting the job's box") || s.contains("gateway spawn") || s.contains("not started") || s.contains("never fetched its payload") || s.contains("(exit 97)") || s.contains("no node had room")
 }
 
 /// Queues a run of `e`'s candidate for CI, once: a candidate already in the spool isn't spooled
@@ -1830,9 +1881,102 @@ fn step_repo(forge: &Forge, name: &str, refs: &dyn Refs, ci: &dyn CiResults, q: 
 /// was queued is no verdict on it (mf-hss, 2026-12-06: a branch requeued after its run died of an
 /// infrastructure fault, on a main that hadn't moved, got the same candidate and was dropped
 /// again at once): it is run again, as if it had none.
-fn ci_status_of(ci: &dyn CiResults, sha: &str, added: &str) -> Result<Option<String>> {
+///
+/// A run that errored on infrastructure (every job that didn't pass errored or failed on mf's own
+/// setup: `mf_setup_only`) is `INFRA` (mf-gdya): no verdict on its candidate, which is run again as
+/// itself, never searched or dropped for it.
+///
+/// `died`: how many times its entry's candidate was run again for a box that died after its job
+/// started, which bounds such a run (`Infra::Started`).
+fn ci_status_of(ci: &dyn CiResults, sha: &str, added: &str, died: u32) -> Result<Option<String>> {
     let n = ci.result(sha)?;
-    Ok(n.filter(|n| n.sha == sha).filter(|n| n.status != "superseded").filter(|n| !(matches!(n.status.as_str(), "fail" | "error") && started_before(&n.started, added))).map(|n| n.status))
+    Ok(n.filter(|n| n.sha == sha).filter(|n| n.status != "superseded").filter(|n| !(matches!(n.status.as_str(), "fail" | "error") && started_before(&n.started, added))).map(|n| queue_status(&n, died).to_string()))
+}
+
+/// A candidate whose run errored on infrastructure, as the queue counts it (mf-gdya).
+pub(crate) const INFRA: &str = "infra";
+
+/// A candidate's run's status as the queue counts it: its note's, but `INFRA` for a run that
+/// errored on infrastructure (mf-gdya). A real failure beside an error is a failure. A run whose box
+/// died after starting is `INFRA` only while its candidate was run again fewer than
+/// `INFRA_BACKOFF_S` times (`died`, counted apart from not-started runs): after that it is the failure it may be (mf-gdya review),
+/// searched for in a batch and dropped alone.
+fn queue_status(n: &CiNote, died: u32) -> &str {
+    if !matches!(n.status.as_str(), "fail" | "error") {
+        return n.status.as_str();
+    }
+    match infra_of(n) {
+        Some(Infra::NotStarted) => INFRA,
+        Some(Infra::Started) if (died as usize) < INFRA_BACKOFF_S.len() => INFRA,
+        _ => n.status.as_str(),
+    }
+}
+
+/// The waits before an errored candidate's first, second and third run again (mf-gdya, coordinator
+/// 2026-12-23): a gateway blip has time to clear. After those, every `infra_retry_s` (.mf/config.toml).
+const INFRA_BACKOFF_S: [u64; 3] = [60, 180, 540];
+
+/// How often a candidate that errored on infrastructure more than `INFRA_BACKOFF_S` times is run
+/// again, unless .mf/config.toml says `infra_retry_s` (mf-gdya): it is never dropped or searched for
+/// it, and never waits on a person.
+pub(crate) const INFRA_RETRY_S: u64 = 900;
+
+/// An entry whose candidate's run errored on infrastructure (mf-gdya: run 9130's gateway spawn timed
+/// out and the batch was searched): run again as the same candidate, after INFRA_BACKOFF_S and then
+/// every infra_retry_s, never searched or dropped for it. Its reason says what it waits for. The
+/// first run again tells the queuer and the owner (`queue_requeued`).
+fn retry_infra(forge: &Forge, name: &str, ci: &dyn CiResults, repo: &Path, e: &mut Entry) -> Result<()> {
+    let Some(cand) = e.sha.clone() else { return Ok(()) };
+    let Some(n) = ci.result(&cand)?.filter(|n| n.sha == cand) else { return Ok(()) };
+    let (_, more) = failed_run(&cand, Some(&n));
+    let said = infra_said(&n);
+    let c = crate::store::open(&forge.root.dir)?;
+    let tries = INFRA_BACKOFF_S.len() as u32;
+    if crate::store::spool_holds(&c, name, &cand)? || crate::ci_drain::in_flight_now(name, &cand) {
+        e.why = format!("its run errored on infrastructure (run {}: {said}); run again, {} of {tries}: waiting for a CI slot", n.run, e.retests.max(1));
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp();
+    // When the queue first saw this run errored, kept in mf.db so a restart doesn't wait again.
+    let (_, seen) = crate::store::queue_failure_seen(&c, name, &format!("{cand}#infra-run-{}", n.run), now)?;
+    let every = crate::repoconf::RepoConfig::load_or_default(repo).infra_retry_s.unwrap_or(INFRA_RETRY_S).max(1);
+    let wait = INFRA_BACKOFF_S.get(e.retests as usize).copied().unwrap_or(every);
+    let at = seen + wait as i64;
+    let errored = e.retests + 1;
+    if now < at {
+        let when = chrono::DateTime::from_timestamp(at, 0).map(|t| t.format("%H:%M UTC").to_string()).unwrap_or_default();
+        e.why = if e.retests < tries {
+            format!("its run errored on infrastructure (run {}: {said}); not searched or dropped for that: run again at {when}, {} of {tries}", n.run, e.retests + 1)
+        } else {
+            format!("held: errored on infrastructure {errored} times (last run {}: {said}); next try at {when}, or on main moving, or an owner's `mf queue release --rerun -m <why>`", n.run)
+        };
+        return Ok(());
+    }
+    e.retests += 1;
+    if matches!(infra_of(&n), Some(Infra::Started)) {
+        e.died += 1;
+    }
+    spool_candidate(forge, e)?;
+    e.why = if e.retests <= tries {
+        format!("its run errored on infrastructure (run {}: {said}); not searched or dropped for that: run again, {} of {tries}", n.run, e.retests)
+    } else {
+        format!("held: errored on infrastructure {errored} times (last run {}: {said}); run again now, every {} min while it errors", n.run, every.div_ceil(60))
+    };
+    if e.retests == 1 {
+        // Said once to the queuer and the owner: it is requeued by itself, nothing to do yet.
+        let sha = e.head.clone().or(e.sha.clone()).unwrap_or_default();
+        let mut body = more;
+        body["why"] = json!(e.why);
+        body["requeued"] = json!(true);
+        crate::wake::queue_notice(&forge.root, "queue_requeued", name, &e.git_ref, &sha, &e.by, body);
+    }
+    Ok(())
+}
+
+/// What an errored run's failing jobs say, short (mf-gdya).
+fn infra_said(n: &CiNote) -> String {
+    let cut = |s: &str| if s.chars().count() > 160 { format!("{}…", s.chars().take(160).collect::<String>()) } else { s.to_string() };
+    n.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).map(|j| format!("{} {}: {}", j.job, j.status, cut(j.summary.as_deref().unwrap_or("")))).collect::<Vec<_>>().join("; ")
 }
 
 /// Loads the batch size, keeping one whose candidates a restart left in flight.
@@ -1879,7 +2023,7 @@ fn standing_chain(
         }
         let stacked = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == below;
         let Some(cand) = e.sha.clone().filter(|_| stacked) else { break };
-        chain.push((i, cand.clone(), ci_status_of(seams.ci, &cand, &e.added)?));
+        chain.push((i, cand.clone(), ci_status_of(seams.ci, &cand, &e.added, e.died)?));
         below = Some(cand);
     }
     Ok(chain)
@@ -1938,8 +2082,9 @@ fn merge_passing_batch(
 }
 
 /// A failure directly on a pass (or on main) is that branch's own: drops it alone. A run that
-/// failed only on mf's own setup (mf-cgr) is no verdict on the candidate: it is tested once more
-/// before it is dropped, saying why. Returns the index being retested, if any.
+/// errored on infrastructure or failed only on mf's own setup (mf-cgr) is no verdict on the
+/// candidate and never comes here: it is `INFRA`, run again by `retry_infra` (mf-gdya). Returns the
+/// index being retested, if any (none now: kept for the wordings).
 fn drop_failed_front(
     forge: &Forge,
     name: &str,
@@ -1949,7 +2094,6 @@ fn drop_failed_front(
     chain: &[(usize, String, Option<String>)],
     merged: usize,
 ) -> Result<Option<usize>> {
-    let mut retesting: Option<usize> = None;
     let rest = &chain[merged.min(chain.len())..];
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error")))
         && f == 0
@@ -1958,40 +2102,21 @@ fn drop_failed_front(
         let note = seams.ci.result(cand)?.filter(|n| &n.sha == cand);
         let (why, more) = failed_run(cand, note.as_ref());
         let e = &mut q[*i];
-        let mf_only = note.as_ref().is_some_and(mf_setup_only);
-        if mf_only && e.retests == 0 {
-            e.retests = 1;
-            e.why = format!("{why}; that is mf's own setup, so its candidate is tested again once");
-            spool_candidate(forge, e)?;
-            // Said once to the queuer and the owner: it is requeued by itself, nothing to do yet.
-            let sha = e.head.clone().or(e.sha.clone()).unwrap_or_default();
-            let mut body = more.clone();
-            body["why"] = serde_json::json!(e.why);
-            body["requeued"] = serde_json::json!(true);
-            crate::wake::queue_notice(&forge.root, "queue_requeued", name, &e.git_ref, &sha, &e.by, body);
-            retesting = Some(*i);
-        } else if mf_only {
-            // Its retest hasn't run yet (its row is still in the spool, or a worker has it):
-            // wait for that run's verdict, not the old failure's.
-            let c = crate::store::open(&forge.root.dir)?;
-            if crate::store::spool_holds(&c, &e.repo, cand)? {
-                e.why = format!("{why}; that is mf's own setup, and its retest waits for a worker");
-                retesting = Some(*i);
-            } else {
-                drop_with(forge, name, seams, repo, e, format!("{why}; mf's own setup again after a retest"), more);
-            }
-        } else {
-            // Named as the failure (alone, or by the search): the branches sharing its files hear
-            // of it (mf-gey1), unless its run died of infrastructure.
-            let nearby = note.as_ref().filter(|n| !infra_only(n)).map(|n| failed_tests_how(forge, name, cand, n));
-            let head = e.head.clone().unwrap_or_default();
-            drop_with(forge, name, seams, repo, e, why, more);
-            if let Some(how) = nearby {
-                crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
-            }
+        // Its box died after starting more times than it is run again for (mf-gdya review).
+        let why = match note.as_ref().and_then(infra_of) {
+            Some(Infra::Started) => format!("its box died after its job started on {} runs, so it is read as its own failure (it may kill its box itself): {why}", e.died + 1),
+            _ => why,
+        };
+        // Named as the failure (alone, or by the search): the branches sharing its files hear
+        // of it (mf-gey1), unless its run died of infrastructure.
+        let nearby = note.as_ref().filter(|n| !infra_only(n)).map(|n| failed_tests_how(forge, name, cand, n));
+        let head = e.head.clone().unwrap_or_default();
+        drop_with(forge, name, seams, repo, e, why, more);
+        if let Some(how) = nearby {
+            crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
         }
     }
-    Ok(retesting)
+    Ok(None)
 }
 
 /// Whether a failed run says nothing about its candidate (mf-gey1): every failing job failed on
@@ -2080,6 +2205,11 @@ fn rebuild_candidate(
     e.state = "rebased".into();
     e.head = Some(head.to_string());
     e.base = base.clone();
+    // A new candidate has had no infrastructure error yet (mf-gdya).
+    if e.sha.as_deref() != Some(cand.as_str()) {
+        e.retests = 0;
+        e.died = 0;
+    }
     e.sha = Some(cand.clone());
     Ok(Ok(cand))
 }
@@ -2165,7 +2295,7 @@ fn rebuild_open_candidates(
         reuse_head_ci(seams.ci, repo, e, &head, &cand)?;
         base = Some(cand);
         if let Some(c) = e.sha.as_deref() {
-            in_flight |= matches!(ci_status_of(seams.ci, c, &e.added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, c)?;
+            in_flight |= matches!(ci_status_of(seams.ci, c, &e.added, e.died)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, c)?;
         }
         heads.push(head);
         ahead += 1;
@@ -2177,11 +2307,12 @@ fn rebuild_open_candidates(
 /// Which of the stack's candidates has CI pending/failing, where the last known pass is, and the
 /// failure to search for (step 5).
 fn pick_ci_state(ci: &dyn CiResults, q: &[Entry], stack: &[usize]) -> Result<(Vec<Option<String>>, usize, Option<usize>)> {
-    let st: Vec<Option<String>> = stack.iter().map(|&i| ci_status_of(ci, q[i].sha.as_deref().unwrap_or_default(), &q[i].added)).collect::<Result<_>>()?;
+    let st: Vec<Option<String>> = stack.iter().map(|&i| ci_status_of(ci, q[i].sha.as_deref().unwrap_or_default(), &q[i].added, q[i].died)).collect::<Result<_>>()?;
     let lo = st.iter().rposition(|s| s.as_deref() == Some("pass")).map_or(0, |p| p + 1);
     // The top decides (mf-49m): a run below that fails while one above it is still going starts no
-    // search; the run above's verdict does. A run below that passes still merges (step 2).
-    let pending = |s: &Option<String>| matches!(s.as_deref(), Some("queued") | Some("running"));
+    // search; the run above's verdict does. A run below that passes still merges (step 2). A run
+    // that errored on infrastructure is run again (mf-gdya): pending, never a failure to search.
+    let pending = |s: &Option<String>| matches!(s.as_deref(), Some("queued") | Some("running") | Some(INFRA));
     let fail = st.iter().enumerate().skip(lo).find(|(k, s)| matches!(s.as_deref(), Some("fail") | Some("error")) && !st[k + 1..].iter().any(pending)).map(|(k, _)| k);
     Ok((st, lo, fail))
 }
@@ -2360,6 +2491,8 @@ fn entry_reason(
     match st {
         _ if claiming.is_some() && fail.is_some_and(|f| k >= lo && k <= f) => (format!("the run of {n} branches failed; its branches' authors have {}s to own the failure (mf own <branch> -m <why>) before the search for it starts", claiming.unwrap_or(0)), false),
         Some("pass") => ("passed with its batch; merging".to_string(), false),
+        // retry_infra says what it waits for (mf-gdya).
+        Some(INFRA) => (old.to_string(), false),
         Some("fail") | Some("error") if retesting == Some(i) => (old.to_string(), false),
         Some("fail") | Some("error") => (format!("the run of {n} branches failed; finding which branch broke it"), false),
         Some(_) if bisecting => (format!("retesting the first {} of {n} to find which branch broke the batch", k + 1), false),
@@ -2437,7 +2570,7 @@ fn finish_batch(forge: &Forge, name: &str, ci: &dyn CiResults, q: &[Entry], idx:
             continue;
         }
         let Some(cand) = q[i].sha.as_deref() else { continue };
-        if matches!(ci_status_of(ci, cand, &q[i].added)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, cand)? {
+        if matches!(ci_status_of(ci, cand, &q[i].added, q[i].died)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, cand)? {
             in_flight = true;
             break;
         }
@@ -2489,6 +2622,12 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
     let run = if claiming.is_some() { None } else { run };
     let lingering = batch_linger(forge, name, &repo, seams.refs, seams.ci, q, &stack, fail, &st)?;
     set_batch_wordings(forge, &stack, q, &st, lo, fail, retesting, run, claiming, lingering.as_ref())?;
+    // The candidate due to run whose run errored on infrastructure runs again as itself (mf-gdya).
+    if let Some(k) = run
+        && st[k].as_deref() == Some(INFRA)
+    {
+        retry_infra(forge, name, seams.ci, &repo, &mut q[stack[k]])?;
+    }
     if held == hold::Step::NoDrop {
         hold::waiting_front(q, &chain, merged, hold::infra_note(forge, name).as_deref());
     }

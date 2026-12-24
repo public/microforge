@@ -549,11 +549,12 @@ impl Run {
         {
             let mut st = self.st.lock().unwrap();
             let n = &mut st.note;
-            let JobVerdict { status, summary, steps, mf_setup, warnings, facts } = v;
+            let JobVerdict { status, summary, steps, mf_setup, infra, warnings, facts } = v;
             n.jobs[i].status = status.into();
             n.jobs[i].summary = Some(summary);
             n.jobs[i].steps = steps;
             n.jobs[i].mf_setup = mf_setup.then_some(true);
+            n.jobs[i].infra = infra.map(String::from);
             n.jobs[i].warnings = warnings;
             // Its annotations say it now.
             n.jobs[i].live = None;

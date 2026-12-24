@@ -268,15 +268,25 @@ pub struct Line {
     /// Whether CI is draining now (mf-8o9.4): while true the offering loop walks nothing. A
     /// function pointer so a unit test can drive its own line without the process-wide drain.
     draining: fn() -> bool,
+    /// Whether the drain holds back a job of this run (mf-ivaz): not one of a run it lets
+    /// through, nor of a run going as it came on. Asked only while `draining`.
+    holds: fn(Option<&(String, u64, String)>) -> bool,
+}
+
+/// What a drain holds of a job in a line (mf-ivaz): a job of a run it doesn't let through.
+fn drain_holds(label: Option<&(String, u64, String)>) -> bool {
+    label.is_none_or(|(repo, run, _)| crate::ci_drain::holds_run(repo, *run))
 }
 
 impl Line {
     pub fn new() -> Arc<Line> {
-        Self::with_draining(crate::ci_drain::draining)
+        Arc::new(Line { st: Mutex::new(State::default()), cv: Condvar::new(), draining: crate::ci_drain::draining, holds: drain_holds })
     }
 
+    /// A line for a test, on its own drain: while `draining` says so it holds every job.
+    #[cfg(test)]
     fn with_draining(draining: fn() -> bool) -> Arc<Line> {
-        Arc::new(Line { st: Mutex::new(State::default()), cv: Condvar::new(), draining })
+        Arc::new(Line { st: Mutex::new(State::default()), cv: Condvar::new(), draining, holds: |_| true })
     }
 
     /// A job joins the list. `since` and `blocked_since` carry over when it rejoins after a box that
@@ -569,14 +579,15 @@ impl Line {
             for w in expired {
                 w.give_up();
             }
-            // Draining (mf-8o9.4): offer nothing while it lasts; a kick or the lease ending wakes
-            // this loop again, and already-running boxes keep finishing.
-            if (self.draining)() {
+            // Draining (mf-8o9.4): offer nothing it holds while it lasts; a kick or the lease
+            // ending wakes this loop again, and already-running boxes keep finishing. The jobs of
+            // runs it lets through, and of runs going as it came on, are offered (mf-ivaz).
+            let mut order = self.st.lock().unwrap_or_else(PoisonError::into_inner).order.clone();
+            if (self.draining)() && order.items.iter().all(|i| (self.holds)(i.label.as_ref())) {
                 continue;
             }
-            let mut order = self.st.lock().unwrap_or_else(PoisonError::into_inner).order.clone();
             order.walk(Instant::now(), &mut |item| {
-                if (self.draining)() {
+                if (self.draining)() && (self.holds)(item.label.as_ref()) {
                     Answer::Refused(Refusal::Transient, "CI is draining: no new runs start".into())
                 } else {
                     self.offer(item.id)
