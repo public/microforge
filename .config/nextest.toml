@@ -1,9 +1,16 @@
 # microforge's CI profile (mf-i1t): failures only, and a JUnit report mf turns into annotations.
 [profile.ci]
 fail-fast = false
-failure-output = "final"
-status-level = "fail"
+# A failure's output at once as well as at the end: a box stopped before the end kept none (mf-8clm).
+failure-output = "immediate-final"
+status-level = "slow"
 final-status-level = "fail"
+# No test may hold the suite to the box's backstop (mf-8clm): runs 10553 and 10555 showed one FAIL
+# and then nothing more until wicket stopped the box at 2700 s, with every panic lost (failure
+# output comes at the end). A test still running at 3 minutes is named (SLOW, which status-level
+# shows), and one at 12 minutes is ended as a TIMEOUT failure, so the suite reaches its end and its
+# report.
+slow-timeout = { period = "180s", terminate-after = 4 }
 
 [profile.ci.junit]
 path = "junit.xml"

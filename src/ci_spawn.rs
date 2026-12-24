@@ -508,9 +508,12 @@ echo "0 0" > "$meanf"
 # killed when the job ends, and a kill between the two left an empty file the report read as no
 # sample at all (mf-u1lw). The first sample is at once, not 2 s in, and one more is taken after the
 # sampler is stopped, so a job shorter than a loaded node's first sample still has one.
+mem_now() {
+  awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t && a) print int((t - a) / 1024)}' /proc/meminfo 2>/dev/null
+}
 sample() {
   local m ms mc
-  m=$(awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {if (t && a) print int((t - a) / 1024)}' /proc/meminfo 2>/dev/null)
+  m=$(mem_now)
   [ -n "$m" ] || return 0
   if [ "$m" -gt "$(cat "$peakf" 2>/dev/null || echo 0)" ]; then echo "$m" > "$peakf.t" && mv -f "$peakf.t" "$peakf"; fi
   read -r ms mc < "$meanf" 2>/dev/null || { ms=0 mc=0; }
@@ -573,19 +576,24 @@ fi
   c=$?
   : > "$jobpid"
   kill "$sampler" "$watchdog" 2>/dev/null
-  # (Not this shell's child: this block runs in the pipeline's subshell, so no wait.) Gone within a
-  # second, then the last sample, which no dying sampler's write can come after.
-  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$sampler" 2>/dev/null || break; sleep 0.1; done
-  sample
+  # The last sample is kept here, never written to the sampler's files: so nothing waits for the
+  # sampler to be gone (a wait of up to a second, after the job and before its status, counted in
+  # its timeout: mf-8clm), and a dying sampler's late write can't overwrite it. Its files are whole
+  # whenever they are read (mf-u1lw), and the report adds this sample to them.
+  last=$(mem_now)
   # A warm directory that publishes drops what a later build can't use first (mf-ca4n), into the log.
   [ -r "$dir/.mf-warm-prune" ] && ( . "$dir/.mf-warm-prune" ) 2>&1
   said=
   for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
     if [ -r "$f" ]; then echo "mf-ci: peak memory $(( $(cat "$f") / 1048576 )) MiB ($f)"; said=1; break; fi
   done
-  [ -n "$said" ] || [ "$(cat "$peakf")" = 0 ] || echo "mf-ci: peak memory $(cat "$peakf") MiB (sampled from /proc/meminfo every 2 s)"
+  peak=$(cat "$peakf" 2>/dev/null); [ -n "$peak" ] || peak=0
+  [ -z "$last" ] || [ "$last" -le "$peak" ] || peak=$last
+  [ -n "$said" ] || [ "$peak" = 0 ] || echo "mf-ci: peak memory $peak MiB (sampled from /proc/meminfo every 2 s)"
+  read -r ms mc < "$meanf" 2>/dev/null || { ms=0 mc=0; }
+  [ -z "$last" ] || { ms=$((ms + last)) mc=$((mc + 1)); }
   # Always, and last: mf reads only the log's last line of this kind, so a job can't set its own.
-  if read -r ms mc < "$meanf" 2>/dev/null && [ "${mc:-0}" -gt 0 ]; then echo "mf-ci: mean memory $((ms / mc)) MiB (over $mc samples)"; else echo "mf-ci: mean memory unknown (no sample)"; fi
+  if [ "${mc:-0}" -gt 0 ]; then echo "mf-ci: mean memory $((ms / mc)) MiB (over $mc samples)"; else echo "mf-ci: mean memory unknown (no sample)"; fi
   exit "$c"
 } 2>&1 | tee "$joblog" | { curl -sSf --noproxy '*' -H 'Expect:' -T - "$u/log" >/dev/null || say "log stream broke; the rest of the log goes after the job"; cat >/dev/null; }
 code=${PIPESTATUS[0]}

@@ -710,8 +710,9 @@
         // mf-u1lw: the sampler is killed when its job ends; its files were emptied and rewritten
         // (`echo > f`), and a kill between the two left an empty .mf-mean the report read as no
         // sample. The bootstrap's own sample(), run flat out and killed at random moments.
-        let start = BOOT.find("sample() {").expect("the bootstrap's sample()");
-        let len = BOOT[start..].find("\n}\n").expect("its end") + 3;
+        let start = BOOT.find("mem_now() {").expect("the bootstrap's mem_now() and sample()");
+        let from = BOOT[start..].find("sample() {").expect("the bootstrap's sample()");
+        let len = from + BOOT[start + from..].find("\n}\n").expect("its end") + 3;
         let f = &BOOT[start..start + len];
         let t = tempfile::tempdir().unwrap();
         let script = format!(
@@ -2045,8 +2046,11 @@
         // mf-9ghe (footprint, run 10056): "got room" at 18:31:20Z, wicket held the box and then
         // refused it for room, mf put the job back in line ("its timeout starts with its box"), yet
         // the run ended "timed out after 1200s" with no step run: the clock ran from the spawn.
-        // Here the timeout is 2 s; wicket holds the first box 4 s, then refuses it for room; the
-        // second box runs, and the job is no time-out.
+        // Here the timeout is 10 s; wicket holds the first box 14 s, then refuses it for room; the
+        // second box starts, boots 12 s after its spawn, and runs: the job is no time-out. A clock
+        // from the first box's spawn, or from the second's ("got room"), times it out. (mf-8clm: it
+        // was a 2 s timeout and a 4 s hold, and a loaded CI box took more than 2 s from the second
+        // box's fetch to its status: runs 10553 and 10555.)
         let feed = Feed::start(0).unwrap();
         let feed_port = feed.port;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -2072,15 +2076,19 @@
                             let dir = bdir.join(format!("box{i}"));
                             std::fs::create_dir_all(&dir).unwrap();
                             args[4] = dir.display().to_string();
-                            let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
-                            std::thread::spawn(move || child.wait());
+                            // Started, and its warm copy takes 12 s before it boots: still no time of its job's.
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_secs(12));
+                                let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                                child.wait()
+                            });
                             format!("started {base}h{i} on node n2")
                         }
                     }
                     "await_message" => {
                         std::thread::sleep(Duration::from_millis(200));
                         match first_at {
-                            Some(t) if !refused && t.elapsed() >= Duration::from_secs(4) => {
+                            Some(t) if !refused && t.elapsed() >= Duration::from_secs(14) => {
                                 refused = true;
                                 format!(r#"{{"kind":"run_finished","run":"{base}h1","status":"failed","cause":"its box didn't start: no room for the box: CPU: it asks for 3.0 vCPU, and 0.0 of the node's 16.0 are free","refused_for_room":true}}"#)
                             }
@@ -2097,13 +2105,15 @@
             }
         });
         set_test_grace(&gw, Duration::ZERO);
-        let r = SpawnRunner { gateway: gw.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(5), fetch: None, git: Default::default(), local_node: None };
+        // The first box is held past the tests' 10 s wait for room: this job waits as a real one does.
+        set_test_room_wait(&gw, Duration::from_secs(120));
+        let r = SpawnRunner { gateway: gw.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(20), fetch: None, git: Default::default(), local_node: None };
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[] };
         let dir = job_dir("true");
         let logdir = tempfile::tempdir().unwrap();
         let logp = logdir.path().join("log");
-        let ended = run(&r, &feed, &c, dir.path(), &logp, Duration::from_secs(2), None, None);
+        let ended = run(&r, &feed, &c, dir.path(), &logp, Duration::from_secs(10), None, None);
         let log = std::fs::read_to_string(&logp).unwrap_or_default();
         let ended = ended.unwrap_or_else(|e| panic!("{e:#}\n{log}"));
         assert!(log.contains("no room on the node for the job's box yet"), "the refusal put it back in line: {log}");
