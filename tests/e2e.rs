@@ -230,7 +230,8 @@ fn start_serving_how(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: b
 }
 
 fn token(root: &Path, user: &str, role: &str) -> String {
-    let out = Command::new(MF).args(["token", "add", "--user", user, "--role", role, "--root"]).arg(root).output().unwrap();
+    // --new-person: made if new, and the same person again if not (mf-spl.7.3).
+    let out = Command::new(MF).args(["token", "add", "--user", user, "--role", role, "--new-person", "--root"]).arg(root).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
@@ -5671,6 +5672,11 @@ fn records_name_who_acted_and_for_whom() {
     let out = Command::new(MF).args(["token", "add", "--user", "alex", "--role", "agent", "--agent", "claude", "--root"]).arg(&root).output().unwrap();
     let claude = ok(&out).trim().to_string();
     refused(&Command::new(MF).args(["token", "add", "--user", "alex", "--role", "owner", "--agent", "x", "--root"]).arg(&root).output().unwrap(), "an owner token naming an agent");
+    // mf-spl.7.3: --user names one of mf's people; a typo makes no one.
+    let typo = Command::new(MF).args(["token", "add", "--user", "alexx", "--role", "agent", "--root"]).arg(&root).output().unwrap();
+    assert!(!typo.status.success() && String::from_utf8_lossy(&typo.stderr).contains("--new-person"), "{}", String::from_utf8_lossy(&typo.stderr));
+    let listed = ok(&Command::new(MF).args(["person", "list", "--root"]).arg(&root).output().unwrap());
+    assert!(listed.lines().any(|l| l == "alex active, admin") && !listed.contains("alexx"), "{listed}");
     let s = start(&root);
     ok(&mf(&s, &owner, &["repo", "create", "at"]));
     assert!(ok(&mf(&s, &claude, &["whoami"])).starts_with("claude for alex"));

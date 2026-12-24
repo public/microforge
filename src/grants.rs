@@ -128,9 +128,27 @@ pub fn of_token(t: &TokenEntry) -> Vec<(String, GrantRole, Option<Vec<String>>)>
     v
 }
 
+/// The key a principal's grants are held under (mf-spl.7.3): a person's is `person:<handle>`, an
+/// agent's its bare name (agents' names carry no ':'), so a person and an agent never share
+/// grants, whatever they are called.
+pub fn key(agent: Option<&str>, user: &str) -> String {
+    match agent {
+        Some(a) => a.to_string(),
+        None => format!("{PERSON}{user}"),
+    }
+}
+
+/// The prefix of a person's grant key.
+pub const PERSON: &str = "person:";
+
+/// The key of the principal a request acts as.
+pub fn key_of(p: &Principal) -> String {
+    key(p.agent.as_deref(), &p.user)
+}
+
 /// Records a token's grants (the highest role per repo wins when its principal has several).
 pub fn for_token(c: &Connection, t: &TokenEntry) -> anyhow::Result<()> {
-    let who = t.agent.clone().unwrap_or_else(|| t.user.clone());
+    let who = key(t.agent.as_deref(), &t.user);
     for (repo, role, push) in of_token(t) {
         merge(c, &Grant { principal: who.clone(), repo, role, push, expires: None, created_by: "token".into(), created: chrono::Utc::now().to_rfc3339() })?;
     }
@@ -158,7 +176,38 @@ fn merge(c: &Connection, g: &Grant) -> anyhow::Result<()> {
     }
 }
 
+/// The bare-name row kept beside a person's grant (mf-spl.7.3 review): the previous build reads a
+/// person's grants by their bare name, so until a later bead drops it every write and removal of
+/// `person:<h>` is mirrored there, and a rollback finds each person's grants as they were. None for
+/// an agent's key, and for a person whose name is also an agent's (possible before mf-spl.7.3):
+/// that bare row is the agent's own. The new build reads a person only under `person:<h>`, and no
+/// new agent can take a person's name, so nothing new reads the mirror.
+fn legacy_twin(c: &Connection, principal: &str) -> anyhow::Result<Option<String>> {
+    let Some(h) = principal.strip_prefix(PERSON) else { return Ok(None) };
+    let agents: i64 = c.query_row("SELECT count(*) FROM tokens WHERE agent = ?1", [h], |r| r.get(0))?;
+    Ok((agents == 0).then(|| h.to_string()))
+}
+
+/// Whether person `handle` holds a live admin grant on every repo (`*`): under their person key,
+/// or their bare name before the grants are typed (the people migration runs first).
+pub fn admin_everywhere(c: &Connection, handle: &str) -> anyhow::Result<bool> {
+    for k in [key(None, handle), handle.to_string()] {
+        if let Some(g) = get(c, &k, "*")? {
+            return Ok(g.role == GrantRole::Admin && !g.expired(chrono::Utc::now()));
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn put(c: &Connection, g: &Grant) -> anyhow::Result<()> {
+    put_one(c, g)?;
+    if let Some(bare) = legacy_twin(c, &g.principal)? {
+        put_one(c, &Grant { principal: bare, ..g.clone() })?;
+    }
+    Ok(())
+}
+
+fn put_one(c: &Connection, g: &Grant) -> anyhow::Result<()> {
     c.execute(
         "INSERT INTO grants (principal, repo, role, push, expires, created_by, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(principal, repo) DO UPDATE SET role = excluded.role, push = excluded.push, expires = excluded.expires, created_by = excluded.created_by, created = excluded.created",
@@ -212,7 +261,10 @@ fn held(c: &Connection, who: &str) -> anyhow::Result<Held> {
     if all.is_empty() {
         // Someone with tokens whose grants were all removed has lost their access; only a
         // principal mf holds no token for keeps its own flags.
-        let tokens: i64 = c.query_row("SELECT count(*) FROM tokens WHERE COALESCE(agent, user) = ?1", [who], |r| r.get(0))?;
+        let tokens: i64 = match who.strip_prefix(PERSON) {
+            Some(person) => c.query_row("SELECT count(*) FROM tokens WHERE agent IS NULL AND user = ?1", [person], |r| r.get(0))?,
+            None => c.query_row("SELECT count(*) FROM tokens WHERE agent = ?1", [who], |r| r.get(0))?,
+        };
         return Ok(if tokens > 0 { Held::Revoked } else { Held::Legacy });
     }
     Ok(Held::Grants(all))
@@ -242,7 +294,7 @@ fn on_repo(all: &[Grant], repo: &str, now: chrono::DateTime<chrono::Utc>) -> Opt
 /// Sets `p`'s per-request rights for a request on `repo` from its grants, or says why it may not
 /// use the repo. Without any grant or token, the principal's own flags decide as they did.
 pub fn resolve(root: &Root, p: &mut Principal, repo: &str) -> Result<(), String> {
-    let who = p.actor();
+    let who = key_of(p);
     let found = crate::store::open(&root.dir).and_then(|c| held(&c, &who));
     match found {
         Err(e) => Err(format!("reading grants: {e:#}")),
@@ -291,7 +343,7 @@ fn set_role(p: &mut Principal, role: GrantRole, push: Option<Vec<String>>) {
 /// flags, capped by the best live grant the principal holds anywhere, and an owner's powers only
 /// with an admin grant on `*`. Refused when the principal holds tokens but no live grant.
 pub fn resolve_global(root: &Root, p: &mut Principal) -> Result<(), String> {
-    let who = p.actor();
+    let who = key_of(p);
     let found = crate::store::open(&root.dir).and_then(|c| held(&c, &who));
     match found {
         Err(e) => Err(format!("reading grants: {e:#}")),
@@ -321,7 +373,7 @@ pub fn resolve_global(root: &Root, p: &mut Principal) -> Result<(), String> {
 /// whoever holds grants needs that role on `*`. A principal without grants or tokens keeps its
 /// flags (as everywhere).
 pub fn require_star(root: &Root, p: &Principal, min: GrantRole) -> Result<(), Error> {
-    let who = p.actor();
+    let who = key_of(p);
     let c = crate::store::open(&root.dir)?;
     match held(&c, &who)? {
         Held::Legacy => Ok(()),
@@ -422,6 +474,86 @@ fn may_manage(p: &Principal) -> Result<(), Error> {
     Ok(())
 }
 
+/// The grant key a name given to the grants API means (mf-spl.7.3): `person:<h>` and
+/// `agent:<name>` say which; a bare name is a person if it is one of mf's people, else an agent.
+fn typed(c: &Connection, given: &str) -> Result<String, Error> {
+    if let Some(h) = given.strip_prefix(PERSON) {
+        return match crate::people::get(c, h)? {
+            Some(p) if p.state == "active" => Ok(key(None, &p.handle)),
+            _ => Err(Error::BadRequest(format!("{h} is not one of mf's people (mf person list)"))),
+        };
+    }
+    if let Some(a) = given.strip_prefix("agent:") {
+        if a.contains(':') {
+            return Err(Error::BadRequest(format!("agent:{a}: an agent's name has no ':'")));
+        }
+        // A name that is both a person's and an agent's (from before mf-spl.7.3): agent: names
+        // the agent's own bare row.
+        let agent: i64 = c.query_row("SELECT count(*) FROM tokens WHERE agent = ?1", [a], |r| r.get(0)).map_err(anyhow::Error::from)?;
+        if agent == 0
+            && let Some(why) = crate::people::reserved_for_agent(c, a)?
+        {
+            return Err(Error::BadRequest(format!("agent:{a}: {why}")));
+        }
+        return Ok(a.to_string());
+    }
+    let agent: i64 = c.query_row("SELECT count(*) FROM tokens WHERE agent = ?1", [given], |r| r.get(0)).map_err(anyhow::Error::from)?;
+    Ok(match crate::people::get(c, given)? {
+        Some(p) if p.state == "active" && agent > 0 => {
+            return Err(Error::BadRequest(format!("{given} is both a person and an agent's name: say person:{given} or agent:{given}")));
+        }
+        Some(p) if p.state == "active" => key(None, &p.handle),
+        _ => given.to_string(),
+    })
+}
+
+/// Types the grants of people, once (`meta` key `grants_typed`): each bare name that is one of
+/// mf's people is copied to `person:<handle>`, and the bare row kept, for a rollback (see
+/// `legacy_twin`) and, for a name that is both a person and an agent's (possible before
+/// mf-spl.7.3), as the agent's. Grants are state, not history: one `grants_typed` line in the token log lists each.
+pub fn type_principals(c: &Connection, dir: &std::path::Path) -> anyhow::Result<()> {
+    const DONE: &str = "grants_typed";
+    let done = |c: &Connection| -> rusqlite::Result<bool> { c.query_row("SELECT count(*) FROM meta WHERE key = ?1", [DONE], |r| r.get::<_, i64>(0)).map(|n| n > 0) };
+    if done(c)? {
+        return Ok(());
+    }
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let r = (|| -> anyhow::Result<Option<Value>> {
+        if done(c)? {
+            return Ok(None);
+        }
+        let mut copied = vec![];
+        let mut shared = vec![];
+        for g in list(c, None, None)? {
+            if g.principal.contains(':') {
+                continue;
+            }
+            let Some(person) = crate::people::get(c, &g.principal)?.filter(|p| p.state == "active" && p.handle == g.principal) else { continue };
+            let agent: i64 = c.query_row("SELECT count(*) FROM tokens WHERE agent = ?1", [&g.principal], |r| r.get(0))?;
+            // Copied, never moved: the bare row stays for the previous build (a rollback), and
+            // for a name that is also an agent's, as the agent's own.
+            merge(c, &Grant { principal: key(None, &person.handle), ..g.clone() })?;
+            let entry = json!({ "principal": g.principal, "repo": g.repo });
+            if agent > 0 { shared.push(entry) } else { copied.push(entry) }
+        }
+        c.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", params![DONE, chrono::Utc::now().to_rfc3339()])?;
+        Ok((!copied.is_empty() || !shared.is_empty()).then(|| json!({ "copied_to_person": copied, "also_an_agents": shared })))
+    })();
+    match r {
+        Ok(said) => {
+            c.execute_batch("COMMIT")?;
+            if let Some(d) = said {
+                crate::audit::append_file(&dir.join("audit.jsonl"), "mf", "grants_typed", d)?;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
 fn valid_principal(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
@@ -433,6 +565,7 @@ pub fn add(root: &Root, p: &Principal, repo: &str, body: &Value) -> Result<Value
     if !valid_principal(&principal) {
         return Err(Error::BadRequest("principal: a non-empty name without spaces".into()));
     }
+    let principal = typed(&crate::store::open(&root.dir)?, &principal)?;
     let role = body.get("role").and_then(Value::as_str).and_then(GrantRole::parse).ok_or_else(|| Error::BadRequest("role: read, write, maintain or admin".into()))?;
     let push = match body.get("push") {
         Some(Value::Array(a)) => {
@@ -463,15 +596,21 @@ pub fn list_json(root: &Root, repo: &str) -> Result<Value, Error> {
     let c = crate::store::open(&root.dir)?;
     // The grants on every repo (`*`) count for this one too.
     let all = list(&c, None, None)?;
-    Ok(json!(all.iter().filter(|g| g.repo == repo || g.repo == "*").map(Grant::json).collect::<Vec<_>>()))
+    // A person's bare-name mirror (`legacy_twin`) isn't a grant of its own: not shown.
+    let mirror = |g: &Grant| !g.principal.contains(':') && all.iter().any(|o| o.repo == g.repo && o.principal == format!("{PERSON}{}", g.principal)) && legacy_twin(&c, &format!("{PERSON}{}", g.principal)).ok().flatten().is_some();
+    Ok(json!(all.iter().filter(|g| (g.repo == repo || g.repo == "*") && !mirror(g)).map(Grant::json).collect::<Vec<_>>()))
 }
 
 /// `DELETE /api/repos/<repo>/grants/<principal>`.
 pub fn remove(root: &Root, p: &Principal, repo: &str, principal: &str) -> Result<Value, Error> {
     may_manage(p)?;
     let c = crate::store::open(&root.dir)?;
+    let principal = &typed(&c, principal)?;
     if c.execute("DELETE FROM grants WHERE principal = ?1 AND repo = ?2", params![principal, repo]).map_err(anyhow::Error::from)? == 0 {
         return Err(Error::NotFound(format!("{principal} has no grant on {repo}")));
+    }
+    if let Some(bare) = legacy_twin(&c, principal)? {
+        c.execute("DELETE FROM grants WHERE principal = ?1 AND repo = ?2", params![bare, repo]).map_err(anyhow::Error::from)?;
     }
     crate::audit::append_file(&root.audit_path(), &p.actor(), "grant_remove", json!({ "principal": principal, "repo": repo }))?;
     Ok(json!({ "removed": { "principal": principal, "repo": repo } }))
@@ -726,29 +865,29 @@ mod tests {
         let mut p = owner();
         resolve_global(&root, &mut p).unwrap();
         assert!(p.role == Role::Owner && require_star(&root, &p, GrantRole::Admin).is_ok());
-        grant(&root, "alex", "*", GrantRole::Maintain, None);
+        grant(&root, "person:alex", "*", GrantRole::Maintain, None);
         let mut p = owner();
         resolve_global(&root, &mut p).unwrap();
         assert!(p.role == Role::Agent, "identities, quarantine and the rest read an owner role: gone");
         assert!(require_star(&root, &p, GrantRole::Admin).is_err(), "import needs admin on *");
         assert!(require_star(&root, &p, GrantRole::Maintain).is_ok(), "create needs maintain on *");
-        grant(&root, "alex", "*", GrantRole::Write, None);
+        grant(&root, "person:alex", "*", GrantRole::Write, None);
         let mut p = owner();
         resolve_global(&root, &mut p).unwrap();
         assert!(p.no_merge && require_star(&root, &p, GrantRole::Maintain).is_err());
-        grant(&root, "alex", "*", GrantRole::Read, None);
+        grant(&root, "person:alex", "*", GrantRole::Read, None);
         let mut p = owner();
         resolve_global(&root, &mut p).unwrap();
         assert!(p.read_only, "tokens list/revoke and the rest: read only");
         // A repo admin that holds no admin on * is no owner for the non-repo endpoints.
-        grant(&root, "alex", "*", GrantRole::Read, None);
-        grant(&root, "alex", "r1", GrantRole::Admin, None);
+        grant(&root, "person:alex", "*", GrantRole::Read, None);
+        grant(&root, "person:alex", "r1", GrantRole::Admin, None);
         let mut p = owner();
         resolve_global(&root, &mut p).unwrap();
         assert!(p.role == Role::Agent && !p.read_only, "an admin of one repo is no owner of mf");
         // Grants gone, tokens still there: no access to any of it.
         let c = crate::store::open(&root.dir).unwrap();
-        c.execute("DELETE FROM grants WHERE principal = 'alex'", []).unwrap();
+        c.execute("DELETE FROM grants WHERE principal = 'person:alex'", []).unwrap();
         assert!(resolve_global(&root, &mut owner()).is_err());
         assert!(require_star(&root, &owner(), GrantRole::Maintain).is_err());
         assert!(!may_read(&root, &owner(), "r1"), "lists show nothing the grants don't");
@@ -790,9 +929,76 @@ mod tests {
         let mut p = principal("agentx");
         resolve(&root, &mut p, "r1").unwrap();
         assert!(p.role == Role::Agent && may_manage(&p).is_err(), "an agent token is capped at maintain");
-        grant(&root, "alex", "r1", GrantRole::Admin, None);
+        grant(&root, "person:alex", "r1", GrantRole::Admin, None);
         let mut o = Principal { user: "alex".into(), role: Role::Owner, agent: None, ..principal("") };
         resolve(&root, &mut o, "r1").unwrap();
         assert!(may_manage(&o).is_ok());
+    }
+
+    #[test]
+    fn a_persons_grants_are_held_under_their_person_key_and_migrate_to_it() {
+        // mf-spl.7.3: bare names were shared by a person and an agent of the same name.
+        let (_d, root) = root();
+        root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let c = crate::store::open(&root.dir).unwrap();
+        let keys = |c: &Connection| list(c, None, None).unwrap().into_iter().map(|g| g.principal).collect::<Vec<_>>();
+        assert_eq!(keys(&c), ["alex", "person:alex"], "a new person's token writes the person key, and its bare mirror for a rollback");
+        // Today's mf.db: the bare name, not yet typed.
+        c.execute_batch("DELETE FROM grants WHERE principal = 'person:alex'; DELETE FROM meta WHERE key = 'grants_typed';").unwrap();
+        put(&c, &Grant { principal: "dev1".into(), repo: "r".into(), role: GrantRole::Write, push: None, expires: None, created_by: "t".into(), created: String::new() }).unwrap();
+        type_principals(&c, &root.dir).unwrap();
+        let mut k = keys(&c);
+        k.sort();
+        assert_eq!(k, ["alex", "dev1", "person:alex"], "the person's copied (the bare row kept), the agent's kept");
+        let log = std::fs::read_to_string(root.audit_path()).unwrap();
+        assert!(log.lines().last().unwrap().contains("grants_typed"), "{log}");
+        // The person still resolves by its key; an agent named alex can't be minted.
+        let mut p = Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        resolve(&root, &mut p, "r").unwrap();
+        assert_eq!(p.role, Role::Owner, "admin on * by the person's grant");
+        assert!(root.add_token("bob", Role::Agent, &NewToken { agent: Some("alex".into()), ..Default::default() }).is_err());
+        // The API: a bare person's name is their person key; agent: and person: say which.
+        let owner = Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        assert_eq!(add(&root, &owner, "r", &json!({ "principal": "alex", "role": "read" })).unwrap()["principal"], "person:alex");
+        assert_eq!(add(&root, &owner, "r", &json!({ "principal": "agent:dev2", "role": "read" })).unwrap()["principal"], "dev2");
+        assert!(add(&root, &owner, "r", &json!({ "principal": "agent:alex", "role": "read" })).is_err(), "a person's name is no agent's");
+        assert!(add(&root, &owner, "r", &json!({ "principal": "person:nobody", "role": "read" })).is_err());
+        assert!(add(&root, &owner, "r", &json!({ "principal": "agent:person:alex", "role": "read" })).is_err(), "no ':' in an agent's name");
+        assert_eq!(list(&c, Some("r"), Some("alex")).unwrap().len(), 1, "the person's grant mirrored bare");
+        let shown = list_json(&root, "r").unwrap();
+        assert!(!shown.as_array().unwrap().iter().any(|g| g["principal"] == "alex"), "the mirror isn't listed: {shown}");
+        remove(&root, &owner, "r", "alex").unwrap();
+        assert!(list(&c, Some("r"), Some("person:alex")).unwrap().is_empty() && list(&c, Some("r"), Some("alex")).unwrap().is_empty(), "removed with its mirror");
+    }
+
+    #[test]
+    fn after_typing_the_previous_builds_lookup_still_finds_each_persons_grants() {
+        // mf-spl.7.3 review (1): the rewrite moved a person's bare grants, so a rollback found
+        // tokens and no grant (Revoked) for every person, the only admin included.
+        let (_d, root) = root();
+        root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let c = crate::store::open(&root.dir).unwrap();
+        // Today's mf.db: alex's grants bare, untyped.
+        c.execute_batch("DELETE FROM grants WHERE principal = 'person:alex'; DELETE FROM meta WHERE key = 'grants_typed';").unwrap();
+        type_principals(&c, &root.dir).unwrap();
+        // The previous build: grants by the bare name, else tokens by COALESCE(agent, user).
+        let old = |c: &Connection, who: &str| -> Option<GrantRole> {
+            let all = list(c, None, Some(who)).unwrap();
+            let tokens: i64 = c.query_row("SELECT count(*) FROM tokens WHERE COALESCE(agent, user) = ?1", [who], |r| r.get(0)).unwrap();
+            assert!(!all.is_empty() || tokens == 0, "{who}: tokens and no grant is Revoked in the previous build");
+            all.iter().find(|g| g.repo == "*").map(|g| g.role)
+        };
+        assert_eq!(old(&c, "alex"), Some(GrantRole::Admin), "alex still admin on * after a rollback");
+        // A grant made by the new build is mirrored too, and so is its removal.
+        let owner = Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        root.add_token("sam", Role::Agent, &NewToken::default()).unwrap();
+        add(&root, &owner, "r1", &json!({ "principal": "person:sam", "role": "write" })).unwrap();
+        assert_eq!(list(&c, Some("r1"), Some("sam")).unwrap().first().map(|g| g.role), Some(GrantRole::Write));
+        remove(&root, &owner, "r1", "person:sam").unwrap();
+        assert!(list(&c, Some("r1"), Some("sam")).unwrap().is_empty());
+        // Typing again does nothing.
+        let before = list(&c, None, None).unwrap().len();
+        type_principals(&c, &root.dir).unwrap();
+        assert_eq!(list(&c, None, None).unwrap().len(), before);
     }
 }

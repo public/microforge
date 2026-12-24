@@ -259,6 +259,10 @@ pub fn open(root: &Path) -> Result<Connection> {
     // Grants (mf-hz1.2): tokens' flags become grants, once.
     retry_busy(|| crate::grants::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     crate::grants::migrate(&c).with_context(|| format!("migrating tokens to grants in {}", path.display()))?;
+    // People (mf-spl.7.3): each token's person a people row, and the records' other names reserved.
+    retry_busy(|| crate::people::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
+    crate::people::migrate(&c, root).with_context(|| format!("migrating people in {}", path.display()))?;
+    crate::grants::type_principals(&c, root).with_context(|| format!("typing the grants' principals in {}", path.display()))?;
     import_spool_files(&c, root)?;
     SET_UP.lock().unwrap().get_or_insert_with(Default::default).insert(path);
     Ok(c)
@@ -373,13 +377,48 @@ pub fn tokens(c: &Connection) -> Result<Vec<TokenEntry>> {
 /// token an operator makes locally; a token minted over the API (`raise` false) only gives grants
 /// to a principal mf has no grant or token for, so it never raises or revives anyone's.
 pub fn add(c: &Connection, t: &TokenEntry, raise: bool) -> Result<()> {
+    // A token is a person's (mf-spl.7.3): its person is a people row (made here for a new one,
+    // never from a tombstone), and an agent's name is never a person's.
+    if let Some(a) = &t.agent
+        && let Some(why) = crate::people::reserved_for_agent(c, a)?
+    {
+        bail!("the agent name {a:?} is taken: {why}");
+    }
+    // One write transaction, taken at once (IMMEDIATE, so racing mints wait instead of failing
+    // to upgrade a read lock): the person, the token, its grants and an admin role land together.
+    retry_busy(|| c.execute_batch("BEGIN IMMEDIATE"))?;
+    let r = add_in(c, t, raise);
+    match r {
+        Ok(()) => retry_busy(|| c.execute_batch("COMMIT")).map_err(Into::into),
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn add_in(c: &Connection, t: &TokenEntry, raise: bool) -> Result<()> {
+    if raise {
+        crate::people::add(c, &t.user, "token")?;
+    } else if !crate::people::get(c, &t.user)?.is_some_and(|p| p.state == "active" && p.handle == t.user) {
+        // A token minted over the API never makes a person (fail closed, as the design does for
+        // an unknown person): only an operator on the server's machine does.
+        bail!("{} is not one of mf's people (an operator adds them: mf token add --root --new-person)", t.user);
+    }
     if raise {
         insert(c, t)?;
-        return crate::grants::for_token(c, t);
+        crate::grants::for_token(c, t)?;
+        // A person's own unrestricted owner token, made on the server's machine, makes them the
+        // forge's admin, as the migration makes today's owners (after its grants: they decide).
+        crate::people::admin_from_token(c, t)?;
+    } else {
+        let fresh = crate::grants::is_new_principal(c, &crate::grants::key(t.agent.as_deref(), &t.user))?;
+        insert(c, t)?;
+        if fresh {
+            crate::grants::for_token(c, t)?;
+        }
     }
-    let fresh = crate::grants::is_new_principal(c, &t.agent.clone().unwrap_or_else(|| t.user.clone()))?;
-    insert(c, t)?;
-    if fresh { crate::grants::for_token(c, t) } else { Ok(()) }
+    Ok(())
 }
 
 #[cfg(test)]

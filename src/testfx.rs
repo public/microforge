@@ -18,6 +18,8 @@ pub fn fx() -> Fx {
     let d = tempfile::tempdir().unwrap();
     let root = crate::config::Root::new(d.path().join("root"));
     root.ensure().unwrap();
+    // alex is one of mf's people (an ID token's rule names them; tokens minted for them need one).
+    crate::people::add(&crate::store::open(&root.dir).unwrap(), "alex", "test").unwrap();
     let forge = Arc::new(Forge::new(root));
     let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.repo_create(&owner, "r").unwrap();

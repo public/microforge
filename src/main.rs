@@ -60,6 +60,7 @@ mod setup;
 mod tls;
 mod webauthn;
 mod passkeys;
+mod people;
 mod policy;
 mod prior_failures;
 mod refs;
@@ -349,6 +350,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
+    /// The people mf knows (mf-spl.7.3), on the server's machine: handles, admins, and the names
+    /// its records hold that no new person may take (tombstones).
+    Person {
+        #[command(subcommand)]
+        cmd: PersonCmd,
+    },
     /// A principal's identities at other providers (mf-7b2.4): `mf identity add dev1 wicket
     /// spiffe://…/a/dev1`. mf tells a branch's owner of its CI, review and merge there.
     Identity {
@@ -609,6 +616,15 @@ enum GrantCmd {
 }
 
 #[derive(Subcommand)]
+enum PersonCmd {
+    /// Every person and tombstone.
+    List {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum IdentityCmd {
     /// Link a principal (an agent's name, or a person) to its identity at a provider; one per
     /// provider, so a new one replaces it. Owners only.
@@ -659,6 +675,10 @@ enum TokenCmd {
         /// approves, tags, publishes, mints or administers (mf-ufy.3).
         #[arg(long)]
         no_merge: bool,
+        /// With --root: --user is a new person, made now (mf-spl.7.3). Without it, --user must
+        /// already be one of mf's people (mf person list), so a typo makes no one.
+        #[arg(long)]
+        new_person: bool,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
@@ -1118,6 +1138,12 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: reporting open issues named by commits on main every {}h on each repo's standing bead", o.every_hours);
                 orphans::spawn(root.clone(), o);
             }
+            // The repos' records' names, once (mf-spl.7.3): none of them may become a new person.
+            match people::scan_history(&root) {
+                Ok(made) if !made.is_empty() => eprintln!("mf serve: reserved {} name(s) from the repos' records as tombstones", made.len()),
+                Ok(_) => {}
+                Err(e) => eprintln!("mf serve: scanning the repos' records for people's names: {e:#} (tried again at the next start)"),
+            }
             if let Some(w) = passkeys::WebConfig::load(&root)? {
                 eprintln!("mf serve: passkeys for {} (pages at {})", w.rp_id, w.origin);
                 // Asks a token's person to keep it, a week before it expires, if in use (mf-hz1.6).
@@ -1404,13 +1430,22 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Token { cmd: TokenCmd::List { root: None } } => client()?.token_list()?,
         Cmd::Token { cmd: TokenCmd::Revoke { id, root: None } } => client()?.token_revoke(id)?,
-        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, read_repos, expires, read_only, push, no_merge, root: Some(root) } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, read_repos, expires, read_only, push, no_merge, new_person, root: Some(root) } } => {
             if let Some(p) = push.iter().find(|p| !token_api::valid_push(p)) {
                 bail!("--push {p:?}: a branch name, maybe ending in * (agent/*); never main");
             }
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
             let user = user.as_deref().context("--user is required with --root")?;
             let root = default_root(Some(root.clone()))?;
+            // --user names a person mf holds (mf-spl.7.3), unless --new-person makes one.
+            match people::get(&store::open(&root.dir)?, user)? {
+                Some(p) if p.state == "active" && p.handle == user => {}
+                Some(p) if p.state == "active" => bail!("--user {user:?}: the person is {}", p.handle),
+                Some(p) if p.state == "tombstone" => bail!("--user {user:?} is a name mf's records already hold (a former {}), not a person: choose another", p.seen_as.as_deref().unwrap_or("person")),
+                Some(p) => bail!("--user {user:?} is {}", p.state),
+                None if *new_person => {}
+                None => bail!("--user {user:?} is not one of mf's people (mf person list --root): add --new-person to make them one"),
+            }
             // A named agent's token expires by default; a person's doesn't.
             let default = if agent.is_some() { "30d" } else { "never" };
             let opts = config::NewToken {
@@ -1471,6 +1506,23 @@ fn run(cli: Cli) -> Result<i32> {
             let details = serde_json::json!({ "token": gone.id(), "user": gone.user, "role": gone.role.to_string(), "agent": gone.agent });
             audit::append_file(&root.audit_path(), &config::shell_actor(), "token_revoke", details)?;
             println!("revoked {} ({} {})", gone.id(), gone.user, gone.role);
+        }
+        Cmd::Person { cmd: PersonCmd::List { root } } => {
+            let root = default_root(root.clone())?;
+            let v = people::list_json(&store::open(&root.dir)?)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                for p in v.as_array().into_iter().flatten() {
+                    let s = |k: &str| p[k].as_str().unwrap_or("").to_string();
+                    let what = match (s("state").as_str(), p["admin"] == true) {
+                        ("tombstone", _) => format!("tombstone (a former {} in the records)", s("seen_as")),
+                        (state, true) => format!("{state}, admin"),
+                        (state, false) => state.to_string(),
+                    };
+                    println!("{} {what}", s("handle"));
+                }
+            }
         }
         Cmd::Identity { cmd: IdentityCmd::Add { actor, provider, subject } } => client()?.identity_add(actor, provider, subject)?,
         Cmd::Identity { cmd: IdentityCmd::List { actor } } => client()?.identity_list(actor.as_deref())?,

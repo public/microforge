@@ -212,7 +212,7 @@ every repository through it with a short-lived read-only token:
 printf '[serve]\nlisten = "127.0.0.1:47760"\n[ci]\nsandbox = "off"\njobs = 1\ntimeout_s = 60\n' > verify.toml
 ./mf config check --config verify.toml
 sqlite3 root/mf.db 'pragma integrity_check'                      # ok (if sqlite3 is installed)
-./mf token add --user restore-check --role reader --read-only --expires 1h --root ./root | tail -1 > tok
+./mf token add --user restore-check --new-person --role reader --read-only --expires 1h --root ./root | tail -1 > tok
 ./mf serve --root ./root --config verify.toml > serve.log 2>&1 & echo $! > serve.pid
 sleep 2; curl -fsS http://127.0.0.1:47760/healthz && echo
 for r in root/repos/*.git; do

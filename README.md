@@ -8,7 +8,7 @@ HTTP, gates `main`, and runs CI. Design in [DESIGN.md](DESIGN.md).
 ```sh
 cargo build --release
 MF=target/release/mf
-$MF token add --root ~/.microforge --user alex   # prints a token once; every token may do everything
+$MF token add --root ~/.microforge --user alex --new-person   # prints a token once; --new-person makes alex one of mf's people (mf person list --root)
 $MF token add --root ~/.microforge --user alex --agent claude   # records name claude, acting for alex
 $MF token add --root ~/.microforge --user alex --repos wicket --expires 7d   # one repo, a week
 $MF token list --root ~/.microforge        # ids, people, repos, expiry; never the tokens

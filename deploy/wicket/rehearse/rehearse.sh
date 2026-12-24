@@ -35,7 +35,7 @@ np=$(find "$R/packages" -type f | wc -l); nf=$(find f/packages -type f | wc -l)
 # Serve the restored root and clone each repo over HTTP at main.
 mv "$R/mf.toml" "$R/mf.toml.backup"
 printf '[serve]\nlisten = "127.0.0.1:18470"\n[ci]\nsandbox = "off"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = "/usr/bin:/bin"\nHOME = "/tmp"\n' > "$R/mf.toml"
-tok=$(./mf token add --root "$R" --user rehearsal --expires 1h 2>/dev/null | grep -Eo '[A-Za-z0-9_-]{32,}' | head -1)
+tok=$(./mf token add --root "$R" --user rehearsal --new-person --expires 1h 2>/dev/null | grep -Eo '[A-Za-z0-9_-]{32,}' | head -1)
 ./mf serve --root "$R" >serve.log 2>&1 & sp=$!
 for i in $(seq 50); do curl -fsS http://127.0.0.1:18470/healthz >/dev/null 2>&1 && break; sleep 0.2; done
 for b in "$src"/repos/*.bundle; do

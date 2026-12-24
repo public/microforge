@@ -421,6 +421,7 @@ pub fn verify(issuers: &[Issuer], token: &str, now: i64) -> Result<Option<(Princ
     if crate::config::RESERVED_ACTORS.contains(&actor.as_str()) {
         return Err(no(403, format!("an OIDC actor may not be named {actor}: mf acts under that name")));
     }
+
     let p = Principal {
         user: rule.user.clone(),
         role: if rule.role.as_deref() == Some("reader") { Role::Reader } else { Role::Agent },
@@ -467,6 +468,13 @@ pub fn authenticate(root: &Root, token: &str) -> Result<Option<Principal>, Refus
     {
         return Err(no(403, format!("an OIDC actor may not be named {a}: that is a person's name")));
     }
+    // Nor one mf's people hold, a person with no token or a former person (mf-spl.7.3).
+    if let Some((p, _)) = &got
+        && let Some(a) = p.agent.as_deref()
+        && let Some(why) = crate::store::open(&root.dir).ok().and_then(|c| crate::people::reserved_for_agent(&c, a).ok().flatten())
+    {
+        return Err(no(403, format!("an OIDC actor may not be named {a}: {why}")));
+    }
     // A reviewer's name is theirs too: the agent claim is chosen by whoever spawns the agent, so an
     // ID token may take a configured reviewer's name only as the identity registered for it.
     if let Some((p, sub)) = &got
@@ -476,6 +484,22 @@ pub fn authenticate(root: &Root, token: &str) -> Result<Option<Principal>, Refus
         let registered = crate::store::open(&root.dir).ok().and_then(|c| crate::store::identity(&c, a, crate::wake::WICKET).ok().flatten());
         if registered.as_deref() != Some(sub.as_str()) {
             return Err(no(403, format!("an OIDC actor may not be named {a}: that is a reviewer of {repo}, and {sub} is not the identity registered for it (mf identity add)")));
+        }
+    }
+    // One actor name, one issuer (mf-spl.7.3): agents' grants are held by name, so a second
+    // issuer naming the same actor would take the first one's grants. The first issuer to name an
+    // actor keeps it, claimed last, so a token refused for another reason claims nothing. The
+    // first issuer after this build is deployed wins, not the one that named it before: mf kept no
+    // issuer per name until now (DESIGN-people.md says so).
+    if let Some((p, _)) = &got
+        && let Some(a) = p.agent.as_deref()
+    {
+        let iss = token.split('.').nth(1).and_then(|b| B64.decode(b).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["iss"].as_str().map(str::to_string)).unwrap_or_default();
+        let c = crate::store::open(&root.dir).map_err(|e| no(503, format!("reading mf.db: {e:#}")))?;
+        c.execute("INSERT OR IGNORE INTO oidc_actors (actor, issuer, first_seen) VALUES (?1, ?2, ?3)", rusqlite::params![a, iss, chrono::Utc::now().to_rfc3339()]).map_err(|e| no(503, format!("recording the actor's issuer: {e}")))?;
+        let first: String = c.query_row("SELECT issuer FROM oidc_actors WHERE actor = ?1", [a], |r| r.get(0)).map_err(|e| no(503, format!("reading the actor's issuer: {e}")))?;
+        if first != iss {
+            return Err(no(403, format!("an OIDC actor may not be named {a} by {iss}: {first} names that agent")));
         }
     }
     Ok(got.map(|(p, sub)| {
@@ -796,5 +820,33 @@ role = "reader"
         crate::store::identity_set(&c, "dev1", crate::wake::WICKET, sub).unwrap();
         assert_eq!(authenticate(root, &tok("dev1", sub)).unwrap().unwrap().actor(), "dev1");
         assert!(authenticate(root, &tok("dev2", "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev2")).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_second_issuer_may_not_name_an_actor_the_first_named_nor_any_a_person() {
+        // mf-spl.7.3: agents' grants are held by name, so one actor name belongs to one issuer.
+        let f = crate::testfx::fx();
+        let root = &f.forge.root;
+        let (s1, s2) = (serve(), serve());
+        let (k1, k2) = (TestKey::ed("k1"), TestKey::ed("k2"));
+        s1.keys.lock().unwrap().push(k1.jwk());
+        s2.keys.lock().unwrap().push(k2.jwk());
+        let section = |url: &str| format!("[[auth.oidc]]\nissuer = \"{url}\"\naudience = \"mf\"\njwks_min_refresh_s = 0\n[[auth.oidc.rules]]\nmatch = {{ zone = \"wicket-dev\" }}\nuser = \"alex\"\nrepos = [\"r\"]\nno_merge = true\n");
+        std::fs::write(&root.config, format!("{}{}", section(&s1.url), section(&s2.url))).unwrap();
+        let t = now();
+        let tok = |k: &TestKey, iss: &str, agent: &str| {
+            let mut c = claims(iss, t);
+            c["agent"] = agent.into();
+            k.sign(&c)
+        };
+        assert!(authenticate(root, &tok(&k1, &s1.url, "dev7")).unwrap().is_some(), "the first issuer to name dev7");
+        assert!(authenticate(root, &tok(&k1, &s1.url, "dev7")).unwrap().is_some(), "and again");
+        let e = authenticate(root, &tok(&k2, &s2.url, "dev7")).unwrap_err();
+        assert!(e.status == 403 && e.why.contains("names that agent"), "{}", e.why);
+        assert!(authenticate(root, &tok(&k2, &s2.url, "dev8")).unwrap().is_some(), "its own names are its");
+        // A person with no token (a migrated passkey person, say) is still a person's name.
+        crate::people::add(&crate::store::open(&root.dir).unwrap(), "pat", "t").unwrap();
+        let e = authenticate(root, &tok(&k1, &s1.url, "pat")).unwrap_err();
+        assert!(e.status == 403 && e.why.contains("is a person"), "{}", e.why);
     }
 }
