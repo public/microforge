@@ -519,20 +519,21 @@ sampler=$!
 # its rerun (mf-k6rk, 2026-12-21: run 8021's box after mf's 09:37 restart).
 # Bounded, from the last 200: a feed that answers 404 for this box (mf has no record of it: a
 # restart queued its run again) for gone_max seconds, or nothing mf-like for lost_max, ends the job
-# as a 410 does; a blip shorter than that only links again. ($dir/.mf-watch may set them: tests.)
+# as a 410 does; a blip shorter than that only links again. ($dir/.mf-watch may set them, and
+# watch_every, the seconds between asks: tests, mf-q8p8.)
 jobpid="$dir/.mf-job.pid"
-gone_max=300 lost_max=1800
+gone_max=300 lost_max=1800 watch_every=10
 [ -r "$dir/.mf-watch" ] && . "$dir/.mf-watch"
 ( gone=0 lost=0
-  while sleep 10 && [ -s "$jobpid" ]; do
+  while sleep "$watch_every" && [ -s "$jobpid" ]; do
     a=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --noproxy '*' "$u/alive" 2>/dev/null)
     case "$a" in
       200) gone=0 lost=0; continue ;;
       410) why="its run had already failed" ;;
-      404) gone=$((gone + 10)) lost=$((lost + 10)); relink
+      404) gone=$((gone + watch_every)) lost=$((lost + watch_every)); relink
            [ "$gone" -ge "$gone_max" ] || continue
            why="mf has had no record of it for ${gone}s (a restarted mf queued its run again)" ;;
-      *) gone=0 lost=$((lost + 10)); relink
+      *) gone=0 lost=$((lost + watch_every)); relink
          [ "$lost" -ge "$lost_max" ] || continue
          why="no answer from mf for ${lost}s" ;;
     esac

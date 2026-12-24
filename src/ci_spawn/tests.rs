@@ -446,8 +446,12 @@
     /// A box running `script` whose first link is cut once the job touches `cut-now`; later
     /// connects answer `later(n)` (the n-th connect, from 1). `watch` goes in $dir/.mf-watch.
     /// Returns whether the job ran to its end (it touches ran-to-its-end), how long the box took,
-    /// and how many connects it made.
-    fn watched_box(script: &str, watch: &str, stop_on_cut: bool, later: impl Fn(usize, u16) -> String + Send + 'static) -> (bool, Duration, usize) {
+    /// and how many connects it made. wicket's run_finished comes once the box has ended, as
+    /// wicket sends it, so `run` returns then rather than at its timeout and GRACE (mf-q8p8).
+    /// With `end_when_decided`, the box is killed as soon as its job's fate is known (the job
+    /// touched ran-to-its-end or `stopped`), not left to try posting its log and status to an mf
+    /// that is gone for a minute and more: `took` is then the job's end, not the box's.
+    fn watched_box(script: &str, watch: &str, stop_on_cut: bool, end_when_decided: bool, later: impl Fn(usize, u16) -> String + Send + 'static) -> (bool, Duration, usize) {
         let feed = Feed::start(0).unwrap();
         let (link, cut) = cuttable_link(feed.port);
         let boxdir = job_dir(script);
@@ -460,6 +464,10 @@
         let n = connects.clone();
         let done = Arc::new(Mutex::new(None::<Instant>));
         let d = done.clone();
+        // The box's process group, for end_when_decided to kill.
+        let pgid = Arc::new(Mutex::new(None::<u32>));
+        let pg = pgid.clone();
+        let run_id = test_run_id();
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
                 let mut body = String::new();
@@ -470,13 +478,14 @@
                         let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
                         let mut args = cmd[3..].to_vec();
                         args[4] = dir.display().to_string();
-                        let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let mut child = std::os::unix::process::CommandExt::process_group(Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()), 0).spawn().unwrap();
+                        *pg.lock().unwrap() = Some(child.id());
                         let d = d.clone();
                         std::thread::spawn(move || {
                             child.wait().ok();
                             *d.lock().unwrap() = Some(Instant::now());
                         });
-                        "started run_01watched".to_string()
+                        format!("started {run_id}")
                     }
                     "connect" => match n.fetch_add(1, Ordering::SeqCst) {
                         0 => format!("linked: parent at 127.0.0.1:{link}"),
@@ -485,7 +494,7 @@
                     "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
                     "await_message" => {
                         std::thread::sleep(Duration::from_millis(200));
-                        "no message".to_string()
+                        if d.lock().unwrap().is_some() { format!(r#"{{"kind":"run_finished","run":"{run_id}","node":"local","status":"succeeded"}}"#) } else { "no message".to_string() }
                     }
                     other => panic!("unexpected tool {other}"),
                 };
@@ -509,6 +518,17 @@
                     stop.store(true, Ordering::SeqCst);
                 }
             });
+            if end_when_decided {
+                sc.spawn(|| {
+                    let decided = || ["ran-to-its-end", "stopped"].iter().any(|m| childdir.path().join(m).exists());
+                    while !decided() && done.lock().unwrap().is_none() && t0.elapsed() < Duration::from_secs(120) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    if let Some(p) = *pgid.lock().unwrap() {
+                        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{p}")]).status();
+                    }
+                });
+            }
             // Its result is not the point (a box mf lost posts nowhere): the box's own end is.
             let _ = run(&r, &feed, &c, boxdir.path(), &logdir.path().join("log"), Duration::from_secs(70), None, None);
         });
@@ -527,7 +547,7 @@
         // mf-k6rk (2026-12-21): after mf's restart the box of run 8021 kept asking `alive` on its
         // old link, never heard the restarted mf's 410, and its job ran to its end beside the
         // run's rerun. The watchdog links again, hears the 410 and stops the job.
-        let (ran, took, connects) = watched_box("touch \"$MF_BOX/cut-now\"; sleep 45; touch \"$MF_BOX/ran-to-its-end\"; exit 3", "", true, |_, feed| format!("linked: parent at 127.0.0.1:{feed}"));
+        let (ran, took, connects) = watched_box("touch \"$MF_BOX/cut-now\"; sleep 45; touch \"$MF_BOX/ran-to-its-end\"; exit 3", "", true, false, |_, feed| format!("linked: parent at 127.0.0.1:{feed}"));
         assert!(!ran && took < Duration::from_secs(44), "stopped well before its 45 s: {took:?}");
         assert!(connects >= 2, "it linked again");
     }
@@ -544,16 +564,47 @@
             }
         });
         // (The box itself lives on a while after, trying to post its status somewhere: its job is
-        // what must not run on.)
-        let (ran, _, _) = watched_box("touch \"$MF_BOX/cut-now\"; sleep 50; touch \"$MF_BOX/ran-to-its-end\"; exit 3", "gone_max=20 lost_max=600", false, move |_, _| format!("linked: parent at 127.0.0.1:{gone_port}"));
+        // what must not run on, so the test ends the box once the job has ended either way.) The
+        // watchdog asks every second here, not every 10 s, and gives up after 3 s of 404s, not
+        // 300 s: the same bound, in seconds a test can wait (mf-q8p8: it took 190 s).
+        let job = "trap 'touch \"$MF_BOX/stopped\"; exit 143' TERM; touch \"$MF_BOX/cut-now\"; sleep 50 & wait; touch \"$MF_BOX/ran-to-its-end\"; exit 3";
+        let (ran, took, _) = watched_box(job, "gone_max=3 lost_max=600 watch_every=1", false, true, move |_, _| format!("linked: parent at 127.0.0.1:{gone_port}"));
         assert!(!ran, "a box mf has no record of stops its job");
+        assert!(took < Duration::from_secs(45), "stopped well before its 50 s, by the watchdog: {took:?}");
+    }
+
+    #[test]
+    fn only_tests_change_the_watchdogs_bounds() {
+        // mf-q8p8: the tests shorten the watchdog's bounds and ask interval through $dir/.mf-watch.
+        // Production keeps BOOT's defaults: mf's code never writes that file (only tests do), and
+        // BOOT reads it before the job starts, so a job can't set it either.
+        assert!(BOOT.contains("gone_max=300 lost_max=1800 watch_every=10\n"), "the defaults");
+        let boot_at = BOOT.find(". \"$dir/.mf-watch\"").expect("BOOT reads .mf-watch");
+        assert!(boot_at < BOOT.find("setsid bash \"$dir/run.sh\"").unwrap(), "read before the job starts");
+        fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() { walk(&p, out) } else if p.extension().is_some_and(|x| x == "rs") { out.push(p) }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![];
+        walk(&src, &mut files);
+        for f in files {
+            if f.ends_with("ci_spawn/tests.rs") {
+                continue;
+            }
+            // BOOT itself is where it is read: what is left of the file must not name it.
+            let text = std::fs::read_to_string(&f).unwrap().replace(BOOT, "");
+            assert!(!text.contains(".mf-watch"), "{} names .mf-watch outside BOOT: only BOOT reads it, only tests write it", f.display());
+        }
     }
 
     #[test]
     fn a_blip_shorter_than_its_bound_stops_no_job() {
         // A blip (no address for a while) shorter than lost_max, then mf again: the job runs on.
         let t0 = Instant::now();
-        let (ran, _, _) = watched_box("touch \"$MF_BOX/cut-now\"; sleep 30; touch \"$MF_BOX/ran-to-its-end\"; exit 3", "gone_max=20 lost_max=40", false, move |_, feed| {
+        let (ran, _, _) = watched_box("touch \"$MF_BOX/cut-now\"; sleep 30; touch \"$MF_BOX/ran-to-its-end\"; exit 3", "gone_max=20 lost_max=40", false, false, move |_, feed| {
             if t0.elapsed() < Duration::from_secs(18) { "no link now".to_string() } else { format!("linked: parent at 127.0.0.1:{feed}") }
         });
         assert!(ran, "a blip shorter than its bound stops nothing");
