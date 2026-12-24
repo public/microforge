@@ -300,3 +300,11 @@ rp_id = "forge.prol.etari.at"
 # (deploy/wicket/README.md, "Who hears of mf"); until then mf logs "nobody to tell".
 [wake]
 owners = ["alex"]
+
+# The push guard's list of old history (mf-eh3u): after microforge's history was rewritten, a push
+# that descends from one of these old commits is refused with a message naming the commit map.
+# swap.sh writes the file; an EMPTY file is no check (create it first, before the swap), a missing
+# one refuses every push to microforge. Read at every push: filling it needs no restart.
+[history.microforge]
+frontier_file = "/volumes/mf/history/microforge.frontier"
+map = "history-map 1"
