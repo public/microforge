@@ -228,6 +228,11 @@ fn relay(backend: std::net::SocketAddr, connections: Arc<AtomicUsize>) -> String
     format!("http://{local}")
 }
 
+/// Whether git's error is a walk that met a notes writer's private ref mid-write (mf-mmt0).
+fn private_ref_race(err: &str) -> bool {
+    err.lines().any(|l| l.starts_with("fatal: bad object refs/notes/mf-tmp/"))
+}
+
 impl Fx {
     pub fn git(&self, args: &[&str]) -> String {
         let w = self.d.path().join("w");
@@ -261,9 +266,22 @@ impl Fx {
         self.publish(branch)
     }
     /// Puts the work tree's HEAD at `branch` in the repo, with no commit of its own; its sha.
+    ///
+    /// The fetch's connectivity check walks every ref of the bare (`--not --all`), and a test's
+    /// dispatcher may be writing a note there meanwhile: its private ref
+    /// (`refs/notes/mf-tmp/<pid>-<rand>`, git.rs note_update) can read as "bad object" at that
+    /// moment (mf-mmt0, CI run 10255: "fatal: bad object refs/notes/mf-tmp/54507-fb502fbe5dc7").
+    /// That ref is mf's, not the fixture's, and lives for one write: such a failure is tried again.
     pub fn publish(&self, branch: &str) -> String {
-        let o = std::process::Command::new("git").arg("--git-dir").arg(&self.bare).args(["fetch", "-q", "-f"]).arg(self.d.path().join("w")).arg(format!("{branch}:refs/heads/{branch}")).output().unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        for attempt in 1.. {
+            let o = std::process::Command::new("git").arg("--git-dir").arg(&self.bare).args(["fetch", "-q", "-f"]).arg(self.d.path().join("w")).arg(format!("{branch}:refs/heads/{branch}")).output().unwrap();
+            if o.status.success() {
+                break;
+            }
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(attempt < 20 && private_ref_race(&err), "{err}");
+            std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
+        }
         self.git(&["rev-parse", "HEAD"])
     }
     pub fn note(&self, sha: &str, status: &str, run: u64, started: &str) {
@@ -277,5 +295,47 @@ impl Fx {
         }))
         .unwrap();
         self.forge.write_ci_note(&self.bare, &n).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_walk_that_met_a_private_notes_ref_is_tried_again() {
+        // The words of CI run 10255's failure, and others that must still fail the test at once.
+        assert!(super::private_ref_race("fatal: bad object refs/notes/mf-tmp/54507-fb502fbe5dc7\nerror: /workspace/.tmp/.tmpHfsB4b/w did not send all necessary objects\n"));
+        assert!(!super::private_ref_race("fatal: bad object refs/heads/agent/x\n"));
+        assert!(!super::private_ref_race("fatal: couldn't find remote ref agent/x\n"));
+    }
+
+    #[test]
+    fn publishing_while_mf_writes_a_note_never_fails_on_its_private_ref() {
+        // mf-mmt0 (run 10255): publish's fetch into the bare walked every ref (`--not --all`) and
+        // died on "bad object refs/notes/mf-tmp/<pid>-<rand>", the private ref of a note being
+        // written by the dispatcher at that moment.
+        let f = super::fx();
+        let main = f.git(&["rev-parse", "HEAD"]);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: usize = std::env::var("MF_MMT0_WRITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let writers: Vec<_> = (0..writers)
+            .map(|_| {
+                let (bare, s, main) = (f.bare.clone(), stop.clone(), main.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                        n += 1;
+                        crate::git::note_write(&bare, crate::base::CI_NOTES, &main, &format!("{{\"n\":{n}}}")).unwrap();
+                    }
+                    n
+                })
+            })
+            .collect();
+        let rounds: usize = std::env::var("MF_MMT0_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        for i in 0..rounds {
+            f.commit_file("agent/stress", Some("main"), "stress.txt", &format!("{i}\n"));
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let written: u64 = writers.into_iter().map(|w| w.join().unwrap()).sum();
+        assert!(written > 0, "notes were written meanwhile");
     }
 }
