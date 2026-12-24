@@ -3505,6 +3505,20 @@ mod tests {
     }
 
     #[test]
+    fn recovery_sweeps_the_temporary_files_a_dead_mf_left_in_work() {
+        // mf-6om1: a server's start (its recovery) takes what a killed mf's uploads left in work/.
+        let f = crate::testfx::fx();
+        let work = f.forge.root.work_dir();
+        std::fs::create_dir_all(&work).unwrap();
+        let old = work.join(format!("{}deadbeef", crate::lfs::TMP_PREFIX));
+        std::fs::write(&old, vec![1u8; 1 << 20]).unwrap();
+        std::fs::File::open(&old).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600)).unwrap();
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        assert!(!old.exists(), "the dead mf's temporary file went at start");
+    }
+
+    #[test]
     fn recovery_leaves_a_live_workers_directories_and_runs_alone() {
         let t = tempfile::tempdir().unwrap();
         let work = t.path().join("work");
@@ -5613,7 +5627,7 @@ test -z "$(git ls-remote origin)"
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let forge = Arc::new(Forge::new(f.forge.root.clone()));
-        let d = { let (forge, stop) = (forge.clone(), stop.clone()); std::thread::spawn(move || crate::ci_workers::run_dispatcher(forge, 256, stop)) };
+        let d = { let (forge, stop) = (forge.clone(), stop.clone()); std::thread::spawn(move || crate::ci_workers::run_dispatcher(forge, 256, stop, chrono::Utc::now())) };
         let place = |sha: &str| -> Option<String> { f.forge.ci_note(&f.bare, sha).ok().flatten().filter(|n| n.status == "queued").and_then(|n| n.summary).map(|s| s.split(' ').next().unwrap_or("").to_string()) };
         let seen = || shas.iter().map(|s| f.forge.ci_note(&f.bare, s).ok().flatten().map(|n| (n.status, n.summary, n.jobs.iter().map(|j| j.summary.clone()).collect::<Vec<_>>()))).collect::<Vec<_>>();
         let t0 = Instant::now();
@@ -5689,7 +5703,7 @@ test -z "$(git ls-remote origin)"
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let forge = Arc::new(Forge::new(f.forge.root.clone()));
-        let d = { let (forge, stop) = (forge.clone(), stop.clone()); std::thread::spawn(move || crate::ci_workers::run_dispatcher(forge, 256, stop)) };
+        let d = { let (forge, stop) = (forge.clone(), stop.clone()); std::thread::spawn(move || crate::ci_workers::run_dispatcher(forge, 256, stop, chrono::Utc::now())) };
         let status = |sha: &str| f.forge.ci_note(&f.bare, sha).ok().flatten().map(|n| (n.status, n.summary));
         let checkouts = || std::fs::read_dir(f.forge.root.work_dir()).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("mf-ci-")).count()).unwrap_or(0);
         // The first two are prepared at least. How many more depends on the speed of a checkout (a job

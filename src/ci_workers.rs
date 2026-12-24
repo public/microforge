@@ -57,7 +57,7 @@ pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
         // gone one left (mf-chb.3): never a live peer's runs, claims or directories.
         crate::serve_lock::as_leader(|| recover(&forge, since));
         // Then this thread is the dispatcher, in every sandbox (mf-8o9.3.4: no worker pool).
-        run_dispatcher(forge, MAX_RUNS, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        run_dispatcher(forge, MAX_RUNS, Arc::new(std::sync::atomic::AtomicBool::new(false)), since);
     });
 }
 
@@ -415,12 +415,24 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
         Ok(n) => eprintln!("mf ci: removed {n} working director(ies) a stopped worker left"),
         Err(e) => eprintln!("mf ci: sweeping old working directories: {e:#}"),
     }
+    sweep_tmp(forge, since);
     if let Ok(c) = crate::store::open(&forge.root.dir) {
         for g in &gone {
             if let Err(e) = crate::store::worker_forget(&c, g) {
                 eprintln!("mf ci: forgetting stopped worker {g}: {e:#}");
             }
         }
+    }
+}
+
+/// Removes the temporary files a dead mf left in `work/` (lfs::sweep_tmp, mf-6om1), saying how
+/// many and how big. The leader's, at start and after each run: a crash or a restart mid-upload
+/// leaves one at its object's whole size.
+pub(crate) fn sweep_tmp(forge: &Forge, since: chrono::DateTime<chrono::Utc>) {
+    match crate::lfs::sweep_tmp(&forge.root.work_dir(), std::time::SystemTime::from(since), std::time::SystemTime::now()) {
+        Ok((0, _)) => {}
+        Ok((n, bytes)) => eprintln!("mf: removed {n} temporary file(s) a stopped mf left in work/ ({} MiB)", bytes >> 20),
+        Err(e) => eprintln!("mf: sweeping work/'s temporary files: {e:#}"),
     }
 }
 
@@ -526,7 +538,7 @@ pub(crate) const MAX_RUNS: usize = 256;
 /// each ran one commit, and its `start_workers` are gone). A run's jobs wait for what bounds them:
 /// a spawn box in its gateway's line, a process mf starts itself (bwrap, none, wicket run) for one
 /// of the `[ci] jobs` slots (`ci_spawn::take_slot`, in the line's order).
-pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync::atomic::AtomicBool>) {
+pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync::atomic::AtomicBool>, since: chrono::DateTime<chrono::Utc>) {
     let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut said = false;
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -547,6 +559,9 @@ pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync:
                 let (f, l) = (forge.clone(), live.clone());
                 let run = move || {
                     run_taken(&f, &job, id);
+                    // What a dead mf left in work/ goes after each run too, not only at start: the
+                    // start's sweep leaves what was under an hour old then (mf-6om1).
+                    crate::serve_lock::as_leader(|| sweep_tmp(&f, since));
                     // Still running until here, for a drain or a deploy: what follows the verdict is
                     // lost if mf restarts in the middle of it.
                     flight_done(id);

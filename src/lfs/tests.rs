@@ -490,6 +490,55 @@
     }
 
     #[test]
+    fn a_dead_mfs_temporary_files_are_swept_and_a_live_ones_are_not() {
+        // mf-6om1: work/ held 22 GB, much of it temporary files an mf killed mid-transfer left
+        // (a crash, or a restart's SIGTERM). The sweep takes a `.tmp*` older than this server and
+        // than TMP_SWEEP_AGE, file or directory, and nothing else.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let work = f.forge.root.dir.join("work");
+        let now = std::time::SystemTime::now();
+        let started = now - std::time::Duration::from_secs(600);
+        let ago = |secs: u64| now - std::time::Duration::from_secs(secs);
+        let aged = |p: &std::path::Path, t: std::time::SystemTime| std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        // What Lfs::tmp makes, kept as a dead process's would be: named so the sweep knows it.
+        let leaked = l.tmp().unwrap().into_temp_path().keep().unwrap();
+        assert!(leaked.file_name().unwrap().to_string_lossy().starts_with(TMP_PREFIX), "{}", leaked.display());
+        assert_eq!(leaked.parent().unwrap(), work);
+        std::fs::write(&leaked, vec![0u8; 4096]).unwrap();
+        aged(&leaked, ago(86_400));
+        // An older mf's (tempfile's default name), and a directory of the same age.
+        let legacy = work.join(".tmpAbC123");
+        std::fs::write(&legacy, b"from 23 Dec").unwrap();
+        aged(&legacy, ago(7200));
+        std::fs::create_dir_all(work.join(".tmpDir456/inner")).unwrap();
+        aged(&work.join(".tmpDir456"), ago(7200));
+        // Kept: one newer than this server (this process's own), one older than this server but
+        // under an hour old (another live process's upload), and what isn't a temporary file.
+        let mine = work.join(".tmp-lfs-mine");
+        std::fs::write(&mine, b"in flight").unwrap();
+        aged(&mine, ago(60));
+        let young = work.join(".tmp-lfs-young");
+        std::fs::write(&young, b"a peer's").unwrap();
+        aged(&young, ago(1200));
+        std::fs::create_dir_all(work.join("mf-ci-old")).unwrap();
+        aged(&work.join("mf-ci-old"), ago(86_400));
+        let (n, bytes) = sweep_tmp(&work, started, now).unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&work).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, [".tmp-lfs-mine", ".tmp-lfs-young", "mf-ci-old"], "the dead mf's three went");
+        assert_eq!(n, 3);
+        assert!(bytes >= 4096 + 11, "their bytes are counted: {bytes}");
+        // Once the peer's is an hour old, a later sweep (after a run) takes it too.
+        let (n, _) = sweep_tmp(&work, started, now + std::time::Duration::from_secs(3600)).unwrap();
+        assert_eq!(n, 1);
+        assert!(!young.exists() && mine.exists(), "this server's own is never taken");
+        // No work/ at all: nothing to do.
+        assert_eq!(sweep_tmp(&f.d.path().join("nowhere"), started, now).unwrap(), (0, 0));
+    }
+
+    #[test]
     fn twelve_parallel_uploads_keep_their_connections_for_the_next_batch() {
         // ureq keeps one idle connection per host by default: after twelve uploads at once, the
         // next twelve would handshake eleven times more. The store's client keeps 32, and this

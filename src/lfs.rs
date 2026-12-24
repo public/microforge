@@ -291,6 +291,46 @@ fn is_part(p: &Path) -> bool {
 static UPLOADS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, UploadWindow>>> = std::sync::OnceLock::new();
 
 /// The windows, without a poisoned lock keeping every later upload from being measured.
+/// The name LFS's temporary files in `work/` start with (Lfs::tmp). Before mf-6om1 they were
+/// tempfile's default `.tmpXXXXXX`, which the sweep takes too: nothing else of mf's leaves that
+/// name at the top of `work/`.
+pub const TMP_PREFIX: &str = ".tmp-lfs-";
+
+/// How old a leftover temporary file must be, besides older than this server, before the sweep
+/// takes it: an upload of another live process (one that started before this one) still writes
+/// or reads its own, and a whole object's transfer is minutes, never an hour.
+pub const TMP_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Removes the temporary files a dead mf left at the top of `work` (mf-6om1: 22 GB of them,
+/// some from a day before): each entry named `.tmp*` last modified before `before` (this server's
+/// start) and at least TMP_SWEEP_AGE before `now`. Files this process has open are newer than
+/// its start, so never taken. Returns how many it removed and their bytes.
+pub fn sweep_tmp(work: &Path, before: std::time::SystemTime, now: std::time::SystemTime) -> anyhow::Result<(usize, u64)> {
+    let Ok(rd) = std::fs::read_dir(work) else { return Ok((0, 0)) };
+    let cutoff = now.checked_sub(TMP_SWEEP_AGE).map_or(before, |t| t.min(before));
+    let (mut n, mut bytes) = (0, 0);
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(".tmp") {
+            continue;
+        }
+        let Ok(m) = e.path().symlink_metadata() else { continue };
+        if !m.modified().is_ok_and(|t| t < cutoff) {
+            continue;
+        }
+        let r = if m.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
+        match r {
+            Ok(()) => {
+                n += 1;
+                bytes += m.len();
+            }
+            // Another sweep (or its own process) took it first.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(anyhow::Error::new(err).context(format!("removing {}", e.path().display()))),
+        }
+    }
+    Ok((n, bytes))
+}
+
 fn uploads() -> &'static std::sync::Mutex<HashMap<PathBuf, UploadWindow>> {
     UPLOADS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
@@ -391,11 +431,13 @@ impl Lfs {
         self.root.join("lfs/cache")
     }
 
-    /// A temporary file on the data root's disk (a big object never sits in memory).
+    /// A temporary file on the data root's disk (a big object never sits in memory), named
+    /// TMP_PREFIX so a sweep knows it: it goes when dropped, but an mf that dies mid-transfer (a
+    /// crash, or a restart's SIGTERM) leaves it, at the object's whole size (mf-6om1).
     fn tmp(&self) -> std::io::Result<tempfile::NamedTempFile> {
         let d = self.root.join("work");
         std::fs::create_dir_all(&d)?;
-        tempfile::NamedTempFile::new_in(d)
+        tempfile::Builder::new().prefix(TMP_PREFIX).tempfile_in(d)
     }
 
     fn held(&self, repo: &str, oid: &str) -> Result<Option<u64>, Error> {
