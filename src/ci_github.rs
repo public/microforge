@@ -72,6 +72,10 @@ pub struct Setting {
     pub author_name: Option<String>,
     #[serde(default)]
     pub author_email: Option<String>,
+    /// Main goes there too, after it moves (mf-eh3u.5): a plain fast-forward of
+    /// refs/heads/main, never a force, never another ref ([`push_main`]).
+    #[serde(default)]
+    pub push_main: bool,
 }
 
 impl Setting {
@@ -837,6 +841,10 @@ pub struct BoxRequest {
     /// mf's own boxes are given these, never a prefix to sweep, which would race a box beside it.
     #[serde(default)]
     pub delete: Vec<String>,
+    /// A push of main (mf-eh3u.5) instead of a job: `branch` is "main", `commit` main's head with
+    /// all its history in the bundle, pushed without force; no run, no deletes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
 }
 
 /// What the box hands back (`result.json`): data to mf, which takes a verdict from it only for
@@ -900,9 +908,6 @@ fn sha_ok(s: &str) -> bool {
 impl BoxRequest {
     pub fn check(&self) -> Result<()> {
         Setting { repo: self.repo.clone(), ..Default::default() }.check()?;
-        if !branch_ok(&self.branch) {
-            bail!("branch {:?} is not one of mf's", self.branch);
-        }
         if !sha_ok(&self.commit) {
             bail!("commit {:?} is not a sha", self.commit);
         }
@@ -911,6 +916,15 @@ impl BoxRequest {
         }
         if self.timeout_s == 0 || self.timeout_s > 24 * 3600 {
             bail!("timeout_s {} is out of range", self.timeout_s);
+        }
+        if self.main {
+            if self.branch != "main" || self.sweep_prefix.is_some() || !self.live.is_empty() || !self.delete.is_empty() {
+                bail!("a push of main pushes main alone, and deletes nothing");
+            }
+            return Ok(());
+        }
+        if !branch_ok(&self.branch) {
+            bail!("branch {:?} is not one of mf's", self.branch);
         }
         if let Some(px) = &self.sweep_prefix {
             if !(branch_ok(px.trim_end_matches('/')) && px.ends_with('/') && px.matches('/').count() >= 2) {
@@ -979,6 +993,7 @@ pub fn write_request_with(a: &Ask, setting: &Setting, sweep: Option<&[String]>, 
         sweep_prefix: sweep.map(|_| prefix(a.repo_name)),
         live: sweep.unwrap_or_default().to_vec(),
         delete: delete.to_vec(),
+        main: false,
     };
     req.check()?;
     let tmp = dir.join(".req.json");
@@ -1037,6 +1052,17 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
     if got != req.commit {
         bail!("the bundle holds {got}, not {}", req.commit);
     }
+    if req.main {
+        // mf-eh3u.5: `<sha>:refs/heads/main`, no `+`, no --force: git refuses what isn't a
+        // fast-forward, and its words are the why.
+        let (conclusion, why) = match gh.push(&repo, &req.commit, "main") {
+            Ok(()) => ("pushed".to_string(), None),
+            Err(e) => ("home".to_string(), Some(format!("{e:#}"))),
+        };
+        let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: None, conclusion, why, deleted: vec![] };
+        write_result(out, &res)?;
+        return Ok(res);
+    }
     // Only a commit without history ever leaves (mf-200p): checked here too.
     let head = git_out(&repo, &["cat-file", "commit", &req.commit])?;
     if String::from_utf8_lossy(&head).lines().take_while(|l| !l.is_empty()).any(|l| l.starts_with("parent ")) {
@@ -1074,10 +1100,15 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
     };
     let deleted = std::mem::take(&mut *gh.deleted.lock().unwrap_or_else(|e| e.into_inner()));
     let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: r.run_id, conclusion, why, deleted };
-    let t = out.with_extension("json.part");
-    std::fs::write(&t, format!("{:#}\n", serde_json::to_value(&res)?)).with_context(|| format!("writing {}", t.display()))?;
-    std::fs::rename(&t, out).with_context(|| format!("writing {}", out.display()))?;
+    write_result(out, &res)?;
     Ok(res)
+}
+
+fn write_result(out: &Path, res: &BoxResult) -> Result<()> {
+    let t = out.with_extension("json.part");
+    std::fs::write(&t, format!("{:#}\n", serde_json::to_value(res)?)).with_context(|| format!("writing {}", t.display()))?;
+    std::fs::rename(&t, out).with_context(|| format!("writing {}", out.display()))?;
+    Ok(())
 }
 
 /// `mf ci github-box`: the real GitHub, of the request's repo.
@@ -1686,6 +1717,8 @@ fn send(a: &Ask, s: &Setting, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
 
 #[cfg(test)]
 pub const TEST_PATIENCE: Patience = Patience { find: Duration::from_secs(2), queued: Duration::from_secs(2), quiet: Duration::from_millis(300), poll: Duration::from_millis(20), grace: Duration::from_secs(1) };
+
+pub mod push_main;
 
 #[cfg(test)]
 mod tests;

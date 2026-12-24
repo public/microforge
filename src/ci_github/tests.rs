@@ -567,7 +567,7 @@ fn a_job_kept_home_writes_no_request_and_mf_never_starts_a_box() {
 #[test]
 fn mf_takes_no_verdict_from_a_result_that_is_big_malformed_or_of_another_commit() {
     let d = tempfile::tempdir().unwrap();
-    let req = BoxRequest { repo: "o/r".into(), branch: "mf/r/1/ci/test-1-ab".into(), commit: "a".repeat(40), bundle: "commit.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![] };
+    let req = BoxRequest { repo: "o/r".into(), branch: "mf/r/1/ci/test-1-ab".into(), commit: "a".repeat(40), bundle: "commit.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: false };
     let p = d.path().join("result.json");
     let ok = serde_json::json!({"commit": req.commit, "branch": req.branch, "run_id": 7, "conclusion": "pass"});
     std::fs::write(&p, ok.to_string()).unwrap();
@@ -697,12 +697,12 @@ fn the_setting_file_leaves_the_repos_config_readable_by_any_mf() {
 }
 
 /// The tests that turn GitHub off, or set the box's command, one at a time: both are mf's own.
-static BOXES: Mutex<()> = Mutex::new(());
+pub(super) static BOXES: Mutex<()> = Mutex::new(());
 
 /// A stand-in wicket for the GitHub box (mf-200p): `spawn` runs the bootstrap here, or refuses
 /// with `refusal`; it records each spawn's arguments. `await_message` reports a box's end once its
 /// process has exited.
-fn github_gateway(dir: PathBuf, refusal: Option<&'static str>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+pub(super) fn github_gateway(dir: PathBuf, refusal: Option<&'static str>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
     static N: AtomicUsize = AtomicUsize::new(0);
     let feed_port = crate::ci_spawn::Feed::shared(0).unwrap().port;
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -768,7 +768,7 @@ fn github_gateway(dir: PathBuf, refusal: Option<&'static str>) -> (String, Arc<M
     (format!("http://127.0.0.1:{port}/mcp"), asks)
 }
 
-fn runner(gateway: String) -> crate::ci_spawn::SpawnRunner {
+pub(super) fn runner(gateway: String) -> crate::ci_spawn::SpawnRunner {
     crate::ci_spawn::SpawnRunner { gateway, feed_port: 0, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 }
 }
 

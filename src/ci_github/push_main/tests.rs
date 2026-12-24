@@ -1,0 +1,191 @@
+use super::*;
+use crate::testfx::{Fx, fx};
+use std::cell::RefCell;
+
+const ON: &str = "repo = \"public/microforge\"\njobs = [\"ci/test\"]\npush_main = true\n";
+
+/// mf with main's setting, and a bare repo standing in for GitHub's (its git over file://).
+struct T {
+    f: Fx,
+    github: PathBuf,
+    http: Http,
+}
+
+fn setup(setting: &str) -> T {
+    let f = fx();
+    f.commit_file("main", Some("main"), SETTING, setting);
+    let dir = f.d.path().join("gh");
+    let github = dir.join("public/microforge.git");
+    let o = Command::new("git").args(["init", "--quiet", "--bare"]).arg(&github).output().unwrap();
+    assert!(o.status.success());
+    let http = Http { api: "http://127.0.0.1:1".into(), git: format!("file://{}", dir.display()), repo: "public/microforge".into(), ca: None, agent: ureq::agent() };
+    T { f, github, http }
+}
+
+impl T {
+    fn main(&self) -> String {
+        String::from_utf8(git_out(&self.f.bare, &["rev-parse", "main"]).unwrap()).unwrap().trim().to_string()
+    }
+    fn githubs_main(&self) -> Option<String> {
+        git_out(&self.github, &["rev-parse", "--verify", "refs/heads/main"]).ok().map(|o| String::from_utf8(o).unwrap().trim().to_string())
+    }
+    /// The GitHub box as it runs: mf's request, `mf ci github-box`'s program, mf reading its result.
+    fn push<'a>(&'a self, n: &'a RefCell<usize>) -> impl Fn(&Path, &Setting, &str) -> std::result::Result<(), String> + 'a {
+        move |repo, s, sha| {
+            *n.borrow_mut() += 1;
+            let dir = tempfile::tempdir().unwrap();
+            let req = write_request(repo, s, sha, &dir.path().join("box")).map_err(|e| format!("{e:#}"))?;
+            let out = dir.path().join("result.json");
+            github_box(&self.http, &dir.path().join("box/req.json"), &out, TEST_PATIENCE).map_err(|e| format!("{e:#}"))?;
+            read_result(&out, &req)
+        }
+    }
+    fn state(&self) -> State {
+        load(&crate::store::open(&self.f.forge.root.dir).unwrap(), "r").unwrap()
+    }
+}
+
+fn tick_at(t: &T, now: i64, push: &dyn Fn(&Path, &Setting, &str) -> std::result::Result<(), String>, told: &RefCell<Vec<String>>) {
+    tick(&t.f.forge.root, "r", now, push, &|kind, summary, _| told.borrow_mut().push(format!("{kind}: {summary}"))).unwrap();
+}
+
+#[test]
+fn main_goes_to_github_as_a_fast_forward_and_merges_in_a_row_are_one_push_of_main_as_it_is() {
+    let t = setup(ON);
+    let (n, told) = (RefCell::new(0), RefCell::new(vec![]));
+    let push = t.push(&n);
+    tick_at(&t, 1000, &push, &told);
+    assert_eq!(t.githubs_main(), Some(t.main()), "all of main went, from its bundle");
+    let st = t.state();
+    assert_eq!((st.pushed.as_deref(), st.pushed_at, st.behind_since, st.github.as_str()), (Some(t.main().as_str()), Some(1000), None, "public/microforge"));
+    // Nothing moved: no box.
+    tick_at(&t, 1060, &push, &told);
+    assert_eq!(*n.borrow(), 1);
+    // Two merges, then one look: one push, of main as it is.
+    t.f.commit("main", None, "a.rs");
+    t.f.commit("main", None, "b.rs");
+    tick_at(&t, 1120, &push, &told);
+    assert_eq!(*n.borrow(), 2);
+    assert_eq!(t.githubs_main(), Some(t.main()));
+    assert!(told.borrow().is_empty(), "never behind for long: {:?}", told.borrow());
+    let lines = status(&t.f.forge.root, None).unwrap().concat();
+    assert!(lines.contains("r -> GitHub public/microforge") && lines.contains(&format!("main pushed {}", &t.main()[..12])), "{lines}");
+}
+
+#[test]
+fn a_main_github_has_moved_past_is_refused_never_forced_tried_again_and_the_watchers_hear_once_each_way() {
+    let t = setup(ON);
+    let (n, told) = (RefCell::new(0), RefCell::new(vec![]));
+    let push = t.push(&n);
+    tick_at(&t, 0, &push, &told);
+    let first = t.main();
+    // Someone else's commit on GitHub's main: mf's next main isn't a fast-forward of it.
+    let tree = String::from_utf8(git_out(&t.github, &["hash-object", "-t", "tree", "-w", "/dev/null"]).unwrap()).unwrap().trim().to_string();
+    let theirs = String::from_utf8(Command::new("git").arg("--git-dir").arg(&t.github).args(["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", &tree, "-p", &first, "-m", "theirs"]).output().unwrap().stdout).unwrap().trim().to_string();
+    git_out(&t.github, &["update-ref", "refs/heads/main", &theirs]).unwrap();
+    t.f.commit("main", None, "a.rs");
+    tick_at(&t, 100, &push, &told);
+    assert_eq!(t.githubs_main().as_deref(), Some(theirs.as_str()), "never forced");
+    let st = t.state();
+    assert_eq!((st.failures, st.next_try, st.behind_since), (1, 100 + RETRY, Some(100)));
+    assert!(st.error.as_deref().is_some_and(|e| e.contains("rejected") || e.contains("fast-forward")), "git's own words: {:?}", st.error);
+    // Not before its time; then again, minutes apart.
+    tick_at(&t, 200, &push, &told);
+    assert_eq!(*n.borrow(), 2);
+    tick_at(&t, 100 + RETRY, &push, &told);
+    assert_eq!(*n.borrow(), 3);
+    assert!(told.borrow().is_empty(), "not yet 15 minutes");
+    // Past 15 minutes behind: the watchers hear once, with why.
+    tick_at(&t, 100 + BEHIND + 1, &push, &told);
+    tick_at(&t, 100 + BEHIND + 61, &push, &told);
+    assert_eq!(told.borrow().len(), 1, "{:?}", told.borrow());
+    assert!(told.borrow()[0].starts_with("github_main_behind: GitHub's main (public/microforge) is behind mf's since 1970-01-01 00:01 UTC: git:"), "{:?}", told.borrow());
+    let lines = status(&t.f.forge.root, Some("r")).unwrap().concat();
+    assert!(lines.contains("behind since") && lines.contains("failure(s) in a row"), "{lines}");
+    // GitHub's commit gone again (by a human): the next try goes, and they hear it caught up, once.
+    git_out(&t.github, &["update-ref", "refs/heads/main", &first]).unwrap();
+    tick_at(&t, 100 + BEHIND + 2 * RETRY, &push, &told);
+    assert_eq!(t.githubs_main(), Some(t.main()));
+    tick_at(&t, 100 + BEHIND + 3 * RETRY, &push, &told);
+    assert_eq!(told.borrow().len(), 2, "{:?}", told.borrow());
+    assert!(told.borrow()[1].starts_with("github_main_caught_up: "), "{:?}", told.borrow());
+    assert_eq!(t.state().failures, 0);
+}
+
+#[test]
+fn a_failed_push_survives_a_restart_and_a_push_mf_didnt_hear_of_goes_again_harmlessly() {
+    let t = setup(ON);
+    let told = RefCell::new(vec![]);
+    // GitHub gives no answer: recorded in mf.db, which is all a restarted mf has.
+    tick_at(&t, 0, &|_, _, _| Err("git: unable to access: 503".into()), &told);
+    assert_eq!(t.state().failures, 1);
+    assert_eq!(t.githubs_main(), None);
+    // mf restarts: the new one's first look at its time pushes main.
+    let n = RefCell::new(0);
+    let push = t.push(&n);
+    tick_at(&t, RETRY, &push, &told);
+    assert_eq!((t.githubs_main(), *n.borrow()), (Some(t.main()), 1));
+    // A box that pushed while mf restarted under it: mf pushes again, and GitHub has it already.
+    t.f.commit("main", None, "a.rs");
+    push(&t.f.bare, &Setting::load(&t.f.bare).unwrap().unwrap(), &t.main()).unwrap();
+    tick_at(&t, RETRY + 60, &push, &told);
+    assert_eq!(t.state().pushed, Some(t.main()));
+    assert_eq!(t.state().failures, 0);
+}
+
+#[test]
+fn without_push_main_on_main_no_box_starts_and_nothing_is_kept() {
+    let t = setup("repo = \"public/microforge\"\njobs = [\"ci/test\"]\n");
+    let told = RefCell::new(vec![]);
+    tick_at(&t, 0, &|_, _, _| panic!("no box"), &told);
+    assert_eq!(t.state(), State::default());
+    assert!(status(&t.f.forge.root, None).unwrap().is_empty());
+    // A branch's own setting never turns it on: main's alone counts.
+    t.f.commit_file("agent/x", Some("main"), SETTING, ON);
+    tick_at(&t, 60, &|_, _, _| panic!("no box"), &told);
+}
+
+#[test]
+fn a_push_of_main_pushes_main_alone_and_a_job_never_pushes_main() {
+    let req = BoxRequest { repo: "o/r".into(), branch: "main".into(), commit: "a".repeat(40), bundle: "main.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: true };
+    req.check().unwrap();
+    for bad in [
+        BoxRequest { branch: "mf/r/1/x".into(), ..req.clone() },
+        BoxRequest { delete: vec!["mf/r/1/x".into()], ..req.clone() },
+        BoxRequest { sweep_prefix: Some("mf/r/".into()), ..req.clone() },
+    ] {
+        assert!(bad.check().unwrap_err().to_string().contains("main alone"), "{bad:?}");
+    }
+    assert!(BoxRequest { main: false, ..req.clone() }.check().unwrap_err().to_string().contains("not one of mf's"));
+    // A job's request reads as before, without the field.
+    let json = serde_json::to_value(BoxRequest { main: false, ..req }).unwrap();
+    assert!(json.get("main").is_none(), "{json}");
+}
+
+/// The box's stand-in: main pushed, as `mf ci github-box` says it.
+fn box_pushes(r: &BoxRequest) -> String {
+    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: None, conclusion: "pushed".into(), why: None, deleted: vec![] };
+    format!("cat \"$MF_BOX/req.json\"; printf '%s' '{}' > \"$MF_BOX/result.json\"", serde_json::to_string(&res).unwrap())
+}
+
+#[test]
+fn main_goes_from_a_github_box_with_the_jobs_zone_and_token_never_from_mf() {
+    use crate::ci_github::tests::{BOXES, github_gateway, runner};
+    let _one = BOXES.lock().unwrap_or_else(|e| e.into_inner());
+    reset_off();
+    let t = setup(ON);
+    let s = Setting::load(&t.f.bare).unwrap().unwrap();
+    let (gw, asks) = github_gateway(t.f.d.path().join("boxes"), None);
+    *BOX_COMMAND.lock().unwrap() = Some(box_pushes);
+    let work = t.f.d.path().join("work");
+    push_in_box(&runner(gw.clone()), &work, &t.f.bare, &s, &t.main()).unwrap();
+    let args = asks.lock().unwrap()[0].clone();
+    assert_eq!(args["name"], BOX_NAME);
+    assert_eq!((&args["zone"]["reach"], &args["zone"]["inject"]), (&box_zone(&s)["reach"], &box_zone(&s)["inject"]), "{args}");
+    // Past the server's GitHub boxes it waits for the next look; a box that says nothing pushed nothing.
+    let full = crate::ci_spawn::SpawnRunner { github_boxes: 0, ..runner(gw.clone()) };
+    assert!(push_in_box(&full, &work, &t.f.bare, &s, &t.main()).unwrap_err().contains("github_boxes"));
+    *BOX_COMMAND.lock().unwrap() = Some(|_| "exit 0".into());
+    assert!(push_in_box(&runner(gw), &work, &t.f.bare, &s, &t.main()).unwrap_err().contains("no result"));
+    *BOX_COMMAND.lock().unwrap() = None;
+}

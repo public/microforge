@@ -1163,6 +1163,8 @@ fn run(cli: Cli) -> Result<i32> {
                 eprintln!("mf serve: mirroring {} repo(s) to {} external remote(s)", mirrors.iter().map(|m| m.repo.as_str()).collect::<std::collections::BTreeSet<_>>().len(), mirrors.len());
                 mirror::spawn(root.clone(), mirrors);
             }
+            // Main to GitHub where main's .mf/github.toml says push_main (mf-eh3u.5).
+            ci_github::push_main::spawn(root.clone());
             if let Some(m) = maintenance::at_serve_start(&root)? {
                 eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable since {}", m.every_hours, m.prune_expire());
                 maintenance::spawn(root.clone(), m);
@@ -1376,13 +1378,18 @@ fn run(cli: Cli) -> Result<i32> {
             let entries = mirror::MirrorEntry::load(&root)?;
             let entries: Vec<_> = entries.into_iter().filter(|e| cli.repo.as_deref().is_none_or(|r| e.repo == r)).collect();
             let statuses = mirror::status(&root, &entries)?;
+            // And main on GitHub (mf-eh3u.5): its last push.
+            let github = ci_github::push_main::status(&root, cli.repo.as_deref())?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&statuses)?);
-            } else if statuses.is_empty() {
+            } else if statuses.is_empty() && github.is_empty() {
                 println!("no [mirror] configured");
             } else {
                 for st in &statuses {
                     print!("{}", st.text());
+                }
+                for g in &github {
+                    print!("{g}");
                 }
             }
         }

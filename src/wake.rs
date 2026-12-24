@@ -44,6 +44,10 @@
 //! `main_watchers` hear kind `queue_stuck`, with `repo`, the first `line`, `drops`, `runs` and
 //! `candidates`, as a red main's watchers do. The owner hears the same through notify.toml.
 //!
+//! When GitHub's main stays behind mf's for over 15 minutes (mf-eh3u.5, `.mf/github.toml`
+//! `push_main`), the `main_watchers` hear kind `github_main_behind` once, with `github`, `sha`,
+//! `pushed`, `since` and the last push's `error`; and `github_main_caught_up` once it is pushed.
+//!
 //! mf's own trouble (a backup that failed, mf-5y9) has no repo to say who hears of it: `[wake]
 //! owners` in mf.toml names the actors (`tell_owner`).
 //!
@@ -914,6 +918,13 @@ pub fn when_green_lapsed(root: &Root, w: &crate::merge_queue::WhenGreen, why: &s
 /// red main does. The queue repeats one line across different candidates when the cause is mf's or
 /// main's, not each candidate's own. Best effort, off the queue's thread.
 pub fn queue_stuck(root: &Root, repo: &str, summary: &str, details: serde_json::Value) {
+    tell_watchers(root, repo, "queue_stuck", summary, details);
+}
+
+/// Tells the repo's `main_watchers`, at their linked identities, `kind` about main, with
+/// `summary` and `details`' fields: `queue_stuck`, and `github_main_behind` / `github_main_caught_up`
+/// (mf-eh3u.5). Best effort.
+pub fn tell_watchers(root: &Root, repo: &str, kind: &str, summary: &str, details: serde_json::Value) {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
     let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
     if config.main_watchers.is_empty() {
@@ -924,7 +935,7 @@ pub fn queue_stuck(root: &Root, repo: &str, summary: &str, details: serde_json::
     let mut to: Vec<String> = config.main_watchers.iter().filter_map(|a| crate::store::identity(&c, a, WICKET).ok().flatten()).collect();
     to.sort();
     to.dedup();
-    let mut body = serde_json::json!({ "kind": "queue_stuck", "repo": repo, "branch": "main", "summary": summary });
+    let mut body = serde_json::json!({ "kind": kind, "repo": repo, "branch": "main", "summary": summary });
     if let (Some(b), Some(d)) = (body.as_object_mut(), details.as_object()) {
         for (k, v) in d {
             b.insert(k.clone(), v.clone());
