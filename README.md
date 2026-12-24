@@ -16,6 +16,13 @@ $MF token revoke --root ~/.microforge 3f2a9c01   # by id; ends it at once
 $MF serve --root ~/.microforge             # as its mf.toml says
 ```
 
+`mf token list` also says when each token was last used. A week before a token that was used in
+the last 30 days expires, mf asks its person to keep it 90 more days, with a passkey (mf passkey
+enrol; mf.toml's `[web]`), and tells them at their linked wicket identity (`mf identity add`), with
+one reminder. Approving moves the same token's expiry: its secret stays as it is. With no answer
+it expires as before. Only the person's passkey approves; no token renews itself or another
+(mf-hz1.6).
+
 Without `--root`, `mf token add/list/revoke` ask the server (`MF_URL`, `MF_TOKEN`), for a
 server whose data root you can't reach (mf in a wicket box). A token mints only an agent's token,
 for its own person, no wider than itself: the same repos or fewer, expiring no later.

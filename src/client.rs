@@ -14,7 +14,7 @@ mod packages;
 pub(crate) mod queue;
 mod reviews;
 mod tags;
-mod tokens;
+pub(crate) mod tokens;
 mod watch;
 
 pub use queue::PRIME_PATH;

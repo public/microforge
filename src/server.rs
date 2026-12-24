@@ -231,6 +231,11 @@ fn handle(forge: &Forge, mut req: Request) {
     let found = match (session, token_from(&req), forge.root.users()) {
         (Some(p), _, _) => crate::config::Lookup::Valid(p),
         (None, Some(t), Ok(users)) => match users.find(&t, chrono::Utc::now()) {
+            // Its last use, for `mf token list` and the renewal asks (mf-hz1.6).
+            crate::config::Lookup::Valid(p) => {
+                crate::token_renewal::touch(&forge.root, &crate::config::hash_token(&t), chrono::Utc::now().timestamp());
+                crate::config::Lookup::Valid(p)
+            }
             // Not one of mf's tokens: an ID token from a trusted issuer (mf-9o4)?
             crate::config::Lookup::Unknown => match crate::oidc::authenticate(&forge.root, &t) {
                 Ok(Some(p)) => crate::config::Lookup::Valid(p),

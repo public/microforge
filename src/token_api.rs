@@ -196,11 +196,12 @@ pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, own_token:
 pub fn list(root: &Root, p: &Principal) -> Result<Value, Error> {
     let now = chrono::Utc::now();
     let users = root.users()?;
+    let used = crate::token_renewal::last_used(&crate::store::open(&root.dir)?)?;
     let v: Vec<Value> = users
         .tokens
         .iter()
         .filter(|t| t.user == p.user)
-        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "read_repos": t.read_repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge }))
+        .map(|t| json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "read_repos": t.read_repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge, "last_used": crate::token_renewal::shown(used.get(&t.sha256)) }))
         .collect();
     Ok(json!(v))
 }

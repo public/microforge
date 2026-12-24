@@ -73,7 +73,7 @@ fn web(root: &Root) -> Result<WebConfig, Error> {
     WebConfig::load(root).map_err(Error::Internal)?.ok_or_else(|| Error::NotFound("no passkeys here: mf.toml has no [web]".into()))
 }
 
-fn random_hex(n: usize) -> String {
+pub(crate) fn random_hex(n: usize) -> String {
     use rand::RngCore;
     let mut b = vec![0u8; n];
     rand::thread_rng().fill_bytes(&mut b);
@@ -217,6 +217,17 @@ pub fn revoke(root: &Root, p: &Principal, id: &str) -> Result<Value, Error> {
 
 /// Ask `user` (the token's person) to approve `action` with a passkey: the approval's id and page.
 pub fn ask(root: &Root, user: &str, asked_by: &str, action: &str) -> Result<Value, Error> {
+    ask_until(root, user, asked_by, action, now() + APPROVAL_TTL)
+}
+
+/// The page where approval `id` is given.
+pub fn approval_url(root: &Root, id: &str) -> Result<String, Error> {
+    Ok(format!("{}/ui/approve/{id}", web(root)?.origin))
+}
+
+/// As `ask`, waiting until `expires` (unix seconds) instead of an hour: a token's renewal waits
+/// as long as the token lives (mf-hz1.6).
+pub fn ask_until(root: &Root, user: &str, asked_by: &str, action: &str, expires: i64) -> Result<Value, Error> {
     let w = web(root)?;
     if action.trim().is_empty() || action.len() > 2000 {
         return Err(Error::BadRequest("action: what is to be approved, at most 2000 characters".into()));
@@ -230,7 +241,7 @@ pub fn ask(root: &Root, user: &str, asked_by: &str, action: &str) -> Result<Valu
     let t = now();
     c.execute(
         "INSERT INTO approvals (id, user, action, asked_by, nonce, state, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', ?6, ?7)",
-        rusqlite::params![id, user, action, asked_by, nonce, t, t + APPROVAL_TTL],
+        rusqlite::params![id, user, action, asked_by, nonce, t, expires],
     )
     .map_err(|e| Error::Internal(e.into()))?;
     Ok(json!({ "id": id, "user": user, "action": action, "url": format!("{}/ui/approve/{id}", w.origin), "state": "waiting" }))
@@ -445,6 +456,10 @@ pub fn approve_finish(root: &Root, id: &str, body: &Value) -> Result<Value, Erro
     tx.execute("UPDATE passkeys SET sign_count = ?1 WHERE id = ?2", rusqlite::params![count as i64, cred_id]).map_err(|e| Error::Internal(e.into()))?;
     tx.commit().map_err(|e| Error::Internal(e.into()))?;
     crate::audit::append_file(&root.audit_path(), &a.user, "approval", json!({ "id": id, "user": a.user, "action": a.action, "passkey": cred_id }))?;
+    // A token's renewal (mf-hz1.6) takes effect at once; anything else is acted on by its asker.
+    if let Err(e) = crate::token_renewal::renew(root, id) {
+        eprintln!("mf: renewing the token of approval {id}: {e:#}");
+    }
     Ok(json!({ "id": id, "state": "approved", "action": a.action }))
 }
 

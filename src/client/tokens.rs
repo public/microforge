@@ -243,7 +243,7 @@ impl Client {
 }
 
 /// `mf token list`'s text: a line per token, never the token itself.
-pub(super) fn tokens_text(v: &Value) -> String {
+pub(crate) fn tokens_text(v: &Value) -> String {
     v.as_array().into_iter().flatten().map(|t| {
         let who = match t["agent"].as_str() { Some(a) => format!("{a} for {}", t["user"].as_str().unwrap_or("")), None => t["user"].as_str().unwrap_or("").to_string() };
         let repos = t["repos"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "all repos".into());
@@ -252,6 +252,7 @@ pub(super) fn tokens_text(v: &Value) -> String {
         let repos = match t["read_repos"].as_array() { Some(r) => format!("{repos} (reads also {})", r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")), None => repos };
         let push = t["push"].as_array().map(|p| format!(", pushes {}", p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))).unwrap_or_default();
         let nm = if t["no_merge"] == true { ", no merge" } else { "" };
-        format!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
+        let last = t["last_used"].as_str().map_or_else(|| "never used".to_string(), |u| format!("last used {u}"));
+        format!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}, {last}", t["id"].as_str().unwrap_or(""), t["role"].as_str().unwrap_or(""))
     }).collect::<Vec<_>>().join("\n")
 }

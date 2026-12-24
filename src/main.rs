@@ -66,6 +66,7 @@ mod refs;
 mod reviews;
 mod web;
 mod token_api;
+mod token_renewal;
 mod workflow;
 mod review;
 mod routes;
@@ -1119,6 +1120,8 @@ fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(w) = passkeys::WebConfig::load(&root)? {
                 eprintln!("mf serve: passkeys for {} (pages at {})", w.rp_id, w.origin);
+                // Asks a token's person to keep it, a week before it expires, if in use (mf-hz1.6).
+                token_renewal::spawn(root.clone());
             }
             for r in &repo_adapters {
                 if !r.losses.is_empty() {
@@ -1430,13 +1433,15 @@ fn run(cli: Cli) -> Result<i32> {
             println!("{token}");
         }
         Cmd::Token { cmd: TokenCmd::List { root: Some(root) } } => {
-            let users = default_root(Some(root.clone()))?.users()?;
+            let root = default_root(Some(root.clone()))?;
+            let users = root.users()?;
+            let used = token_renewal::last_used(&store::open(&root.dir)?)?;
             let now = chrono::Utc::now();
             if cli.json {
                 let v: Vec<_> = users
                     .tokens
                     .iter()
-                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "read_repos": t.read_repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge }))
+                    .map(|t| serde_json::json!({ "id": t.id(), "user": t.user, "role": t.role, "agent": t.agent, "repos": t.repos, "read_repos": t.read_repos, "created": t.created, "expires": t.expires, "expired": t.expired_at(now), "read_only": t.read_only, "push": t.push, "no_merge": t.no_merge, "last_used": token_renewal::shown(used.get(&t.sha256)) }))
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
@@ -1455,7 +1460,8 @@ fn run(cli: Cli) -> Result<i32> {
                     let repos = match &t.read_repos { Some(r) => format!("{repos} (reads also {})", r.join(",")), None => repos };
                     let push = t.push.as_ref().map(|p| format!(", pushes {}", p.join(","))).unwrap_or_default();
                     let nm = if t.no_merge { ", no merge" } else { "" };
-                    println!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}", t.id(), t.role);
+                    let last = token_renewal::shown(used.get(&t.sha256)).map_or_else(|| "never used".to_string(), |u| format!("last used {u}"));
+                    println!("{} {who} ({}) {repos}{ro}{push}{nm}, {exp}, {last}", t.id(), t.role);
                 }
             }
         }

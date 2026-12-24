@@ -253,6 +253,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "tokens", "no_merge", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // Read scope (mf-hz1.1): repos a token may only read (JSON list; `*` for all).
     retry_busy(|| add_column(&c, "tokens", "read_repos", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    // When each token was last used, and its renewal asks (mf-hz1.6).
+    retry_busy(|| crate::token_renewal::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
     // Grants (mf-hz1.2): tokens' flags become grants, once.
     retry_busy(|| crate::grants::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
@@ -409,6 +411,8 @@ pub fn revoke(c: &mut Connection, prefix: &str) -> Result<TokenEntry> {
         _ => bail!("{prefix} matches {} tokens: give more digits", hits.len()),
     };
     tx.execute("DELETE FROM tokens WHERE sha256 = ?1", [&gone.sha256])?;
+    tx.execute("DELETE FROM token_use WHERE sha256 = ?1", [&gone.sha256])?;
+    tx.execute("DELETE FROM token_renewals WHERE sha256 = ?1", [&gone.sha256])?;
     tx.commit()?;
     Ok(gone)
 }

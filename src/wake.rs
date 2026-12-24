@@ -115,6 +115,29 @@ pub fn tell_owner(root: &crate::config::Root, kind: &str, body: serde_json::Valu
     true
 }
 
+/// What `tell_person` could do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Told {
+    Sent,
+    /// mf has no wicket gateway (`[wake] gateway`): nobody can be told anything.
+    NoGateway,
+    /// The person has no linked wicket identity.
+    NoInbox,
+}
+
+/// Tells one person (their linked wicket identity) something about their own tokens (mf-hz1.6),
+/// as `tell_owner` tells `[wake] owners`. Best effort; says whether there was anyone to tell.
+pub fn tell_person(root: &crate::config::Root, user: &str, kind: &str, body: serde_json::Value) -> Told {
+    let Some(gateway) = gateway_for_root(root) else { return Told::NoGateway };
+    let to = crate::store::open(&root.dir).ok().and_then(|c| crate::store::identity(&c, user, WICKET).ok().flatten());
+    let Some(to) = to else {
+        eprintln!("mf: nobody to tell {kind}: {user} has no linked wicket identity (mf identity add)");
+        return Told::NoInbox;
+    };
+    send_each(&gateway, kind, vec![(to, body)]);
+    Told::Sent
+}
+
 pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fields: serde_json::Value) {
     let Some(issue) = crate::base::issue_of(full_ref) else { return };
     let Some(gateway) = gateway(root) else { return };
