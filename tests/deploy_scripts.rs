@@ -409,3 +409,34 @@ fn the_beads_build_takes_dolt_through_fetch_dolt() {
     assert!(build.contains("\"$here/fetch-dolt.sh\" ${DOLT_ARCH:+--arch \"$DOLT_ARCH\"} --mf -o \"$here/program/dolt\""), "build.sh fetches the mf package");
     assert!(build.contains("--from \"$1\" -o \"$here/program/dolt\""), "a given dolt is checked too");
 }
+
+#[test]
+fn the_third_party_notices_are_current_and_in_the_binary() {
+    // mf-7eky: the crates section is generated from Cargo.lock's normal dependencies and the
+    // registry licence files; the binary carries the notices so a copy without the repository
+    // still has them via `mf license`.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("python3")
+        .arg(root.join("scripts/third-party-notices.py"))
+        .arg("--check")
+        .current_dir(root)
+        .output()
+        .expect("run the notices generator");
+    assert!(
+        out.status.success(),
+        "third-party notices are stale:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mf"))
+        .arg("license")
+        .output()
+        .expect("run mf license");
+    assert!(out.status.success(), "mf license failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Copyright (c) 2026 Alex Stapleton"), "mf license prints the MIT licence");
+    assert!(text.contains("# Third-party notices"), "mf license prints THIRD-PARTY-NOTICES.md");
+    assert!(text.contains("| `webpki-roots` | 1.0.12 | `CDLA-Permissive-2.0` |"), "the chosen crate licences are in the binary");
+    assert!(text.contains("Copyright (c) 2003-2008 Yuta Mori All Rights Reserved."), "zstd-sys's divsufsort MIT notice is in the binary");
+    assert!(text.contains("Copyright (c) The Rust Project Developers"), "the Rust standard library notice is in the binary");
+}
