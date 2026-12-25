@@ -991,7 +991,7 @@ impl Forge {
     /// (mf-1ta, mf-wbi.6): the merge queue rebases a branch onto a newer main, and a rebase over
     /// commits that don't change its own diff lands the same files the person approved. The
     /// branch's own diff against its merge base must have the same patch-id, and every human-only
-    /// path must hold the same blob in the approved and rebased trees; anything else asks again.
+    /// path must hold the same tree entry (mode, type and object) in the approved and rebased trees; anything else asks again.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str, approvals: &dyn crate::approvals::Approvals) -> Result<Option<String>> {
         let Some(now_patch) = git::carried_patch_id(repo, main, sha) else { return Ok(None) };
@@ -1005,7 +1005,7 @@ impl Forge {
             }
             let mut same_trees = true;
             for path in human_only {
-                match (git::blob_id(repo, old, path), git::blob_id(repo, sha, path)) {
+                match (git::tree_entry(repo, old, path), git::tree_entry(repo, sha, path)) {
                     (Ok(a), Ok(b)) if a == b => {}
                     _ => {
                         same_trees = false;
@@ -1084,7 +1084,7 @@ impl Forge {
         let human_only = crate::policy::human_only_changes(&repo, main.as_deref(), &sha)?;
         let mut approval = None;
         if !human_only.is_empty() {
-            let digest = crate::policy::protected_digest(&repo, main.as_deref(), &sha, &human_only);
+            let digest = crate::policy::protected_digest(&repo, main.as_deref(), &sha, &human_only)?;
             let action_text = crate::policy::merge_action(repo_name, &full, &sha, &human_only, &digest);
             let carried = self.approval_carried_over(&repo, p, &full, &sha, main.as_deref(), &human_only, &action_text, approvals)?;
             let found: std::result::Result<String, Value> = match carried {
@@ -1991,8 +1991,18 @@ impl Forge {
                 let ci_status = ci.as_ref().filter(|n| n.sha == sha).map(|n| n.status.clone());
                 // A green branch whose merge changes human-only paths waits for a passkey
                 // (mf-wbi.4): show that as its reason when it is otherwise ready to merge.
+                // A protected change mf can't ask a passkey for holds the branch: say why, rather than
+                // only in mf's log (mf-o17n review).
+                let mut held = None;
                 let human_only = if check && reasons.is_empty() && (approved(&reviews, &sha) || !needs_review) {
-                    crate::policy::human_only_changes(&repo, main.as_deref(), &sha).unwrap_or_default()
+                    match crate::policy::human_only_changes(&repo, main.as_deref(), &sha) {
+                        Ok(h) => h,
+                        Err(Error::Refused(v)) => {
+                            held = Some(v["error"].as_str().unwrap_or("merge refused").to_string());
+                            vec![]
+                        }
+                        Err(_) => vec![],
+                    }
                 } else {
                     vec![]
                 };
@@ -2017,6 +2027,7 @@ impl Forge {
                         _ if pending => ("pending", "working out where it stands against main"),
                         _ if reasons.is_empty() && needs_review && !approved(&reviews, &sha) => ("review", "green, needs review"),
                         _ if reasons.is_empty() && !human_only.is_empty() => ("merge", "needs a passkey"),
+                        _ if held.is_some() => ("agent", held.as_deref().unwrap_or_default()),
                         _ if reasons.is_empty() => ("merge", "green: ready to merge"),
                         _ => ("agent", "rebase onto main"),
                     };

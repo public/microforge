@@ -370,9 +370,14 @@ fn merge_review(root: &Root, action: &str) -> Value {
         Ok(p) => p,
         Err(e) => return json!({ "repo": repo, "ref": git_ref, "sha": sha, "diff_ok": false, "problem": format!("mf can't work out the protected files: {e:?}") }),
     };
-    let now = crate::policy::protected_digest(&dir, main.as_deref(), &sha, &paths);
+    // The diff shown, the paths and the digest all from one base (mf-o17n): what the branch
+    // itself changes in its protected files, the change the signature covers.
+    let (base, now) = match crate::policy::protected_base(&dir, main.as_deref(), &sha).and_then(|b| crate::policy::protected_digest(&dir, main.as_deref(), &sha, &paths).map(|d| (b, d))) {
+        Ok(x) => x,
+        Err(e) => return json!({ "repo": repo, "ref": git_ref, "sha": sha, "diff_ok": false, "problem": format!("mf can't work out the protected change: {e:?}") }),
+    };
     const SHOWN: usize = 400_000;
-    let (diff, cut) = match crate::git::diff_of_paths(&dir, main.as_deref().unwrap_or(crate::git::EMPTY_TREE), &sha, &paths) {
+    let (diff, cut) = match crate::git::diff_of_paths(&dir, &base, &sha, &paths) {
         Ok(mut d) => {
             let cut = d.len() > SHOWN;
             if cut {
@@ -788,7 +793,7 @@ mod review_tests {
     fn action_for(f: &crate::testfx::Fx, sha: &str) -> String {
         let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap();
         let paths = crate::policy::human_only_changes(&f.bare, main.as_deref(), sha).unwrap();
-        crate::policy::merge_action("r", "refs/heads/agent/x", sha, &paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, &paths))
+        crate::policy::merge_action("r", "refs/heads/agent/x", sha, &paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, &paths).unwrap())
     }
 
     #[test]
@@ -809,10 +814,12 @@ mod review_tests {
         let head3 = f.commit_file("agent/x", None, "MORE", "plain\n");
         let (_, _, _, d3) = crate::policy::parse_merge_action(&action_for(&f, &head3)).unwrap();
         assert_eq!(d3, d_new, "unprotected files are not in the digest");
-        // What main holds there is in it too: main changing the file is another action.
+        // mf-o17n: what is signed is the branch's own change since its merge base, so main
+        // changing the file under it leaves that change, and the action, as they were. What lands
+        // then is another change, and the landing (main..candidate) asks again for it.
         f.commit_file("main", Some("main"), WF, "name: build\n# changed on main\n");
         let (_, _, _, d_moved) = crate::policy::parse_merge_action(&action_for(&f, &head3)).unwrap();
-        assert_ne!(d_moved, d3);
+        assert_eq!(d_moved, d3);
     }
 
     #[test]
@@ -826,11 +833,20 @@ mod review_tests {
         assert_eq!(r["paths"], json!([WF]));
         assert_eq!(r["title"], WF, "the commit's subject");
         assert!(r["links"]["review"].as_str().unwrap().ends_with("/ui/review/r/agent/x"), "{r}");
-        // main moves under the same protected file: what the person would sign no longer matches.
+        // mf-o17n: main moves under the same protected file. The page still shows, and the
+        // digest still covers, the branch's own change from its merge base, not main's change
+        // read backwards; the landing asks again for the merged version.
         f.commit_file("main", Some("main"), WF, "name: build\n# changed on main\n");
         let r = merge_review(&f.forge.root, &action);
-        assert_eq!(r["diff_ok"].as_bool(), Some(false), "{r}");
-        assert!(r["problem"].as_str().unwrap().contains("Ask again"), "{r}");
+        assert_eq!(r["diff_ok"].as_bool(), Some(true), "{r}");
+        let diff = r["diff"].as_str().unwrap();
+        assert!(diff.contains("+run: echo signed") && !diff.contains("changed on main"), "the branch's own diff: {diff}");
+        // A protected change that isn't the one named is not approvable.
+        let head2 = f.commit_file("agent/x", Some("agent/x"), WF, "name: build\nrun: echo other\n");
+        let stale = action.replace(&head, &head2);
+        let r2 = merge_review(&f.forge.root, &stale);
+        assert_eq!(r2["diff_ok"].as_bool(), Some(false), "{r2}");
+        assert!(r2["problem"].as_str().unwrap().contains("Ask again"), "{r2}");
         // A claimed digest that isn't the repo's is never trusted: the page only ever gets mf's own.
         let forged = action.replace(&r["digest"].as_str().unwrap()[..8], "00000000");
         assert!(merge_review(&f.forge.root, &forged)["diff_ok"].as_bool() != Some(true) || forged == action);

@@ -3235,7 +3235,7 @@
     fn passkey_approved(f: &crate::testfx::Fx, full: &str, sha: &str) {
         let paths = crate::policy::human_only_changes(&f.bare, git::resolve(&f.bare, MAIN).unwrap().as_deref(), sha).unwrap();
         let main = git::resolve(&f.bare, MAIN).unwrap();
-        let action = crate::policy::merge_action("r", full, sha, &paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, &paths));
+        let action = crate::policy::merge_action("r", full, sha, &paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, &paths).unwrap());
         let n = crate::store::open(&f.forge.root.dir).unwrap().execute("UPDATE approvals SET state = 'approved' WHERE action = ?1", [&action]).unwrap();
         assert_eq!(n, 1, "an approval was asked for {action}");
     }
@@ -3369,7 +3369,7 @@
 
     fn approve_passkey(f: &crate::testfx::Fx, id: &str, full: &str, sha: &str, paths: &[String], state: &str) {
         let main = git::resolve(&f.bare, MAIN).unwrap();
-        let action = crate::policy::merge_action("r", full, sha, paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, paths));
+        let action = crate::policy::merge_action("r", full, sha, paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, paths).unwrap());
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         let now = chrono::Utc::now().timestamp();
         c.execute(
@@ -3469,6 +3469,367 @@
         let show = f.forge.review_show("r", "agent/human").unwrap();
         assert_eq!((show["for_head"].as_bool(), show["reviewed"].as_str()), (Some(true), Some(cand.as_str())), "{show}");
         assert_eq!(show["review"]["carried_from"].as_str(), Some(head.as_str()), "the reader can tell where the carried verdict came from: {show}");
+    }
+
+    #[test]
+    fn a_branch_based_before_a_workflow_change_queues_without_a_passkey() {
+        // mf-o17n: mf-4ep3 changed no workflow, yet `mf merge --queue` held it for a passkey
+        // because main changed both workflows after it branched (main..sha read as reverting
+        // them). Its own change since its merge base is what counts. Kills: the old two-dot pair.
+        let f = fx();
+        enrol_alex(&f);
+        f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+        f.commit_file("main", None, ".mf/workflows/build.yml", "name: build\n");
+        let head = f.commit("agent/stale", Some("main"), "src.rs");
+        f.note_on(&head, "refs/heads/agent/stale", "pass", 1, "2999-01-01T00:00:00Z");
+        f.commit_file("main", Some("main"), ".mf/workflows/build.yml", "name: build\njobs: {}\n");
+        assert_eq!(passkey_needed(&f.forge, &f.bare, "r", "refs/heads/agent/stale", &head, "alex").unwrap(), None);
+        let added = add(&f.forge, &f.owner, "r", &["agent/stale".to_string()], false).unwrap();
+        assert_eq!(added.len(), 1, "queued with no passkey");
+        assert_eq!(waiting_passkeys(&f), 0, "nobody asked");
+        // The candidate lands main's workflow as main has it: nothing protected changes.
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/stale").sha.unwrap();
+        f.note_on(&cand, "refs/heads/agent/stale", "pass", 2, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/stale").state, "merged", "{:?}", f.entry("agent/stale"));
+        assert_eq!(waiting_passkeys(&f), 0);
+    }
+
+    #[test]
+    fn a_signed_change_that_main_merged_into_is_asked_once_more_at_landing_and_then_lands() {
+        // mf-o17n: alex signed the branch's own change to build.yml (base blob -> branch blob);
+        // main then changed the same file elsewhere and the squash merged both. The candidate's
+        // blob is neither: the landing must not pass on the old signature, nor stay dropped with
+        // only a refusal. The queue asks once more, for what lands, and lands after that.
+        // Kills: landing compared from a merge base rather than main (the candidate holds main);
+        // a carry-over that ignores the blob; the old drop with nothing to requeue it.
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
+        assert_eq!(passkey_needed(&f.forge, &f.bare, "r", "refs/heads/agent/human", &head, "alex").unwrap(), None, "signed");
+        f.commit_file("main", Some("main"), ".mf/workflows/build.yml", "name: build\njobs:\n  build:\n    steps:\n      - run: echo signed\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo changed\n");
+        assert_eq!(passkey_needed(&f.forge, &f.bare, "r", "refs/heads/agent/human", &head, "alex").unwrap(), None, "the branch's own change is still the signed one");
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/human").sha.unwrap();
+        assert_ne!(cand, head);
+        f.note_on(&cand, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        let main = git::resolve(&f.bare, MAIN).unwrap();
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "not on the old signature: {e:?}");
+        assert!(e.why.contains("passkey") && e.why.contains("queues by itself"), "{}", e.why);
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap(), main, "main did not move");
+        assert_eq!(waiting_passkeys(&f), 1, "asked once more");
+        assert_eq!(when_green_requests(&f.forge).unwrap().iter().map(|w| w.sha.clone()).collect::<Vec<_>>(), vec![cand.clone()]);
+        // No loop while no new approval exists: the sweep and later steps leave it out of the
+        // queue, main where it was, and the one ask standing.
+        for _ in 0..2 {
+            sweep_when_green_all(&f.forge).unwrap();
+            step(&f.forge).unwrap();
+        }
+        assert!(load(&f.forge).unwrap().iter().all(|e| !e.open()), "not queued again unapproved: {:?}", load(&f.forge).unwrap());
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap(), main);
+        assert_eq!(waiting_passkeys(&f), 1, "and only once");
+        passkey_approved(&f, "refs/heads/agent/human", &cand);
+        sweep_when_green_all(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/human").approved.as_deref(), Some(cand.as_str()), "queued again, on the approved candidate");
+        // Its own CI is the candidate's: the first step takes it as it is, the next merges it.
+        step(&f.forge).unwrap();
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "merged", "{e:?}");
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(cand.as_str()));
+    }
+
+    #[test]
+    fn a_signed_branch_lands_without_a_second_question_when_main_changed_another_protected_file() {
+        // mf-o17n: alex signed the branch's change to build.yml; main then changed ci.yml, also
+        // human-only. What lands changes only build.yml, as signed: no second ask, and main's
+        // ci.yml stays as main has it. Uses mf's own approvals table (step's MfApprovals).
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
+        f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", "name: ci\njobs: {}\n");
+        let ci_on_main = git::blob_id(&f.bare, MAIN, ".mf/workflows/ci.yml").unwrap().unwrap();
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/human").sha.unwrap();
+        assert_ne!(cand, head);
+        f.note_on(&cand, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "merged", "{e:?}");
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(cand.as_str()));
+        assert_eq!(waiting_passkeys(&f), 0, "no second question");
+        assert_eq!(git::blob_id(&f.bare, MAIN, ".mf/workflows/ci.yml").unwrap().as_deref(), Some(ci_on_main.as_str()), "main's change to ci.yml is still there");
+        assert_eq!(git::blob_id(&f.bare, MAIN, ".mf/workflows/build.yml").unwrap(), git::blob_id(&f.bare, &head, ".mf/workflows/build.yml").unwrap(), "the signed build.yml landed");
+    }
+
+    #[test]
+    fn signing_an_ask_left_open_while_main_changed_the_same_file_does_not_land_the_merged_version() {
+        // mf-o17n: mf asked alex for the branch's change to build.yml; before alex signed, main
+        // changed the same file elsewhere. Signing the old action (still open on the page) covers
+        // the branch's own change, so it queues; what lands merges main's change too, and that
+        // asks once more. Main doesn't move on the old signature. Main also changed ci.yml (human-
+        // only too): the new ask names only build.yml, what lands against main. Kills: the landing
+        // compared from the branch's merge base (it would name ci.yml, main's own change, too).
+        // Uses mf's own approvals table.
+        let f = fx();
+        let (head, _paths) = human_only_branch(&f);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        assert_eq!(waiting_passkeys(&f), 1, "asked for the branch's change");
+        f.commit_file("main", Some("main"), ".mf/workflows/build.yml", "name: build\njobs:\n  build:\n    steps:\n      - run: echo signed\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo changed\n");
+        let main = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", "name: ci\n");
+        passkey_approved(&f, "refs/heads/agent/human", &head);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/human").sha.unwrap();
+        f.note_on(&cand, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "main did not move on the old signature");
+        assert_eq!(waiting_passkeys(&f), 1, "a new ask, for the merged version");
+        let action: String = crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT action FROM approvals WHERE state = 'waiting'", [], |r| r.get(0)).unwrap();
+        assert!(action.contains(&cand) && action.contains("changing human-only paths: .mf/workflows/build.yml ("), "only build.yml, what lands against main: {action}");
+    }
+
+    #[test]
+    fn a_type_change_main_made_under_a_signed_branch_is_asked_again_at_merge() {
+        // mf-o17n review (the reviewer's repro): main M0 has build.yml as a file; M1 on a branch makes
+        // it a symlink with the same blob; O on M1 makes it executable, same blob again. Signed while
+        // main is M0 (file -> executable). Once M1 is main, O really turns a symlink into an
+        // executable file: the digest hashes the tree entries, so that is another action and the old
+        // signature doesn't merge it; signing the new one does. Through forge.merge (mf's approvals).
+        const W: &str = ".mf/workflows/build.yml";
+        let f = fx();
+        enrol_alex(&f);
+        f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+        let m0 = f.commit_file("main", None, W, "foo");
+        let b = git::blob_id(&f.bare, &m0, W).unwrap().unwrap();
+        let m1 = f.commit_entry("agent/link", Some("main"), "120000", W, &b);
+        let o = f.commit_entry("agent/human", Some(&m1), "100755", W, &b);
+        let paths = crate::policy::human_only_changes(&f.bare, Some(&m0), &o).unwrap();
+        assert_eq!(paths, vec![W.to_string()]);
+        approve_passkey(&f, "signed-on-m0", "refs/heads/agent/human", &o, &paths, "approved");
+        // M1 lands, with its own signature.
+        assert!(std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "refs/heads/main", &m1]).status().unwrap().success());
+        f.note_on(&o, "refs/heads/agent/human", "pass", 1, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", "agent/human", "approve", None, true).unwrap();
+        match f.forge.merge(&f.owner, "r", "agent/human").unwrap_err() {
+            crate::base::Error::Refused(v) => assert_eq!(v["approval"]["state"], "waiting", "{v}"),
+            other => panic!("expected a passkey refusal: {other:?}"),
+        }
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(m1.as_str()), "main did not move on the old signature");
+        passkey_approved(&f, "refs/heads/agent/human", &o);
+        f.forge.merge(&f.owner, "r", "agent/human").unwrap();
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(o.as_str()), "the new signature lands it");
+    }
+
+    #[test]
+    fn a_mode_or_type_change_past_an_approved_head_needs_a_fresh_passkey() {
+        // mf-o17n review: the approval doesn't carry to a head whose protected file holds the same
+        // blob with an executable bit or as a symlink.
+        const W: &str = ".mf/workflows/build.yml";
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
+        assert_eq!(passkey_needed(&f.forge, &f.bare, "r", "refs/heads/agent/human", &head, "alex").unwrap(), None, "signed");
+        let b = git::blob_id(&f.bare, &head, W).unwrap().unwrap();
+        let exec = f.commit_entry("agent/human", None, "100755", W, &b);
+        assert!(passkey_needed(&f.forge, &f.bare, "r", "refs/heads/agent/human", &exec, "alex").unwrap().is_some(), "an executable bit is another change");
+        let link = f.commit_entry("agent/human", Some(&head), "120000", W, &b);
+        assert!(passkey_needed(&f.forge, &f.bare, "r", "refs/heads/agent/human", &link, "alex").unwrap().is_some(), "a symlink is another change");
+    }
+
+    #[test]
+    fn an_ask_waiting_over_the_digest_change_ends_in_one_fresh_ask_and_never_merges_on_the_old_text() {
+        // mf-o17n review: after the deploy that hashes tree entries, an ask (and its ask key) made
+        // with the old blob-only digest no longer matches. The branch is asked once afresh, asking
+        // again finds that same ask (no loop), and signing the old text merges nothing.
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        let (url, got) = crate::testfx::fake_gateway();
+        told_alex(&f, &url);
+        let full = "refs/heads/agent/human";
+        // The old ask told of this head.
+        crate::store::mark_merge_ready_seen(&crate::store::open(&f.forge.root.dir).unwrap(), "r", full, &head, chrono::Utc::now().timestamp()).unwrap();
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let blob = |c: &str| git::blob_id(&f.bare, c, &paths[0]).unwrap().unwrap();
+        use sha2::{Digest, Sha256};
+        let old_digest = hex::encode(Sha256::digest(format!("{}\0{}\0{}\n", paths[0], blob(&main), blob(&head))));
+        let old_action = crate::policy::merge_action("r", full, &head, &paths, &old_digest);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        c.execute(
+            "INSERT INTO approvals (id, user, action, asked_by, nonce, state, created, expires) VALUES ('before-deploy', 'alex', ?1, 'mf-queue', X'00', 'waiting', ?2, ?3)",
+            rusqlite::params![old_action, now, now + 3600],
+        )
+        .unwrap();
+        crate::store::set_passkey_asked(&c, "r", full, "alex", &old_digest, "before-deploy", &old_action).unwrap();
+        let fresh = || -> Vec<String> {
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            let mut st = c.prepare("SELECT action FROM approvals WHERE state = 'waiting' AND id != 'before-deploy'").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        let asked = fresh();
+        assert_eq!(asked.len(), 1, "one fresh ask: {asked:?}");
+        assert_ne!(asked[0], old_action);
+        for _ in 0..2 {
+            add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+            sweep_when_green_all(&f.forge).unwrap();
+        }
+        assert_eq!(fresh(), asked, "asking again finds the same ask");
+        assert_eq!(passkey_notices(&got), 1, "the fresh ask is told once, though the head was told of the old one");
+        c.execute("UPDATE approvals SET state = 'approved' WHERE id = 'before-deploy'", []).unwrap();
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        assert!(load(&f.forge).unwrap().iter().all(|e| !e.open()), "not queued on the old text");
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()));
+        passkey_approved(&f, full, &head);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        assert!(f.entry("agent/human").open(), "queued on the new signature");
+    }
+
+    /// mf's config with a [wake] gateway that tells alex, linked.
+    fn told_alex(f: &crate::testfx::Fx, url: &str) {
+        std::fs::write(&f.forge.root.config, format!("[web]\norigin = \"http://localhost:1234\"\nrp_id = \"localhost\"\n[wake]\ngateway = \"{url}\"\nowners = [\"alex\"]\n")).unwrap();
+        crate::store::identity_set(&crate::store::open(&f.forge.root.dir).unwrap(), "alex", crate::wake::WICKET, "spiffe://t/z/wicket-owner/a/alex").unwrap();
+    }
+
+    /// The needs_passkey notices the fake gateway got, once any in flight have arrived.
+    fn passkey_notices(got: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) -> usize {
+        std::thread::sleep(Duration::from_millis(500));
+        got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "needs_passkey").count()
+    }
+
+    #[test]
+    fn a_second_ask_at_landing_for_a_head_already_told_of_is_told_once() {
+        // mf-o17n review: alex signed H (build.yml v0 -> high, H on a branch `low` that also changes
+        // it) while main was M0. `low` lands; H is one commit on main, so the candidate is H itself,
+        // and the landing (from main) is low -> high: asked again, for a head told of already. That
+        // new ask is told once; sweeps after it tell nothing more. Kills: the old condition (told
+        // per head only), under which nobody heard of the second ask.
+        const W: &str = ".mf/workflows/build.yml";
+        let f = fx();
+        let (url, got) = crate::testfx::fake_gateway();
+        enrol_alex(&f);
+        told_alex(&f, &url);
+        f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+        f.commit_file("main", None, W, "v0\n");
+        let low = f.commit_file("agent/low", Some("main"), W, "low\n");
+        let head = f.commit_file("agent/human", Some(&low), W, "high\n");
+        f.note_on(&head, "refs/heads/agent/human", "pass", 1, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", "agent/human", "approve", None, true).unwrap();
+        add_when_green(&f.forge, &f.owner, "r", &["agent/human".to_string()]).unwrap();
+        assert_eq!(passkey_notices(&got), 1, "the first ask is told");
+        passkey_approved(&f, "refs/heads/agent/human", &head);
+        sweep_when_green_all(&f.forge).unwrap();
+        assert!(f.entry("agent/human").open(), "queued on the signature");
+        assert!(std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "refs/heads/main", &low]).status().unwrap().success());
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+            if !f.entry("agent/human").open() {
+                break;
+            }
+        }
+        let e = f.entry("agent/human");
+        assert_eq!((e.state.as_str(), e.sha.as_deref()), ("dropped", Some(head.as_str())), "refused at landing, its candidate H itself: {e:?}");
+        assert!(e.why.contains("queues by itself"), "{}", e.why);
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(low.as_str()), "main did not move");
+        for _ in 0..3 {
+            sweep_when_green_all(&f.forge).unwrap();
+        }
+        assert_eq!(waiting_passkeys(&f), 1, "one new ask");
+        assert_eq!(passkey_notices(&got), 2, "the new ask is told once, and only once");
+    }
+
+    #[test]
+    fn a_failed_ask_never_repeats_a_notice_nor_uses_up_the_one_with_the_link() {
+        // mf-o17n review: a failed ask has no link and no record. It told with an empty link on
+        // every sweep (for an ask replacing another version's), and a first one counted the head as
+        // told, so nobody got the link once the ask worked. Now: over failing sweeps, at most one
+        // notice per head (a first ask's, saying it waits, with no link); once the ask works, one
+        // with the link; then none. Also when recording the ask fails: no repeat.
+        for (case, replacing, fail, op) in [
+            ("first ask", false, "approvals", "INSERT"),
+            ("replacing, head told", true, "approvals", "INSERT"),
+            ("record fails", true, "passkey_asked", "INSERT"),
+            ("record's delete fails", true, "passkey_asked", "DELETE"),
+        ] {
+            let f = fx();
+            let (head, paths) = human_only_branch(&f);
+            let (url, got) = crate::testfx::fake_gateway();
+            told_alex(&f, &url);
+            let full = "refs/heads/agent/human";
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            crate::store::passkey_asked(&c, "r", full, "alex", "").unwrap();
+            if replacing {
+                crate::store::set_passkey_asked(&c, "r", full, "alex", &"0".repeat(64), "older", "an older version").unwrap();
+                crate::store::mark_merge_ready_seen(&c, "r", full, &head, chrono::Utc::now().timestamp()).unwrap();
+            }
+            c.execute_batch(&format!("CREATE TRIGGER no_asks BEFORE {op} ON {fail} BEGIN SELECT RAISE(ABORT, 'failing in this test'); END;")).unwrap();
+            let ask = || ask_passkey(&f.forge, &f.bare, "r", full, &head, &paths, "alex", "mf-queue");
+            let rows = || -> Vec<String> {
+                let mut st = c.prepare("SELECT digest FROM passkey_asked WHERE git_ref = ?1").unwrap();
+                st.query_map([full], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+            };
+            for _ in 0..3 {
+                ask();
+            }
+            if replacing {
+                // A record that failed, at its insert or at its delete, is taken back whole: only
+                // the earlier version's row, so the next recorded ask is still another version.
+                assert_eq!(rows(), vec!["0".repeat(64)], "{case}: only the old row");
+            }
+            let failing = passkey_notices(&got);
+            assert!(failing <= 1, "{case}: at most one notice while it fails, got {failing}");
+            if replacing {
+                assert_eq!(failing, 0, "{case}: the head was told of already");
+            }
+            c.execute_batch("DROP TRIGGER no_asks;").unwrap();
+            assert!(!ask().is_empty(), "{case}: the ask works");
+            for _ in 0..3 {
+                ask();
+            }
+            assert_eq!(passkey_notices(&got), failing + 1, "{case}: one more notice, once");
+            assert_eq!(rows().len(), 1, "{case}: one row, this version's");
+            let sent = got.lock().unwrap().clone();
+            let last = sent.iter().rev().find(|m| m["body"]["kind"] == "needs_passkey").unwrap();
+            assert!(!last["body"]["approve"].as_str().unwrap_or("").is_empty(), "{case}: with its link: {last}");
+        }
+    }
+
+    #[test]
+    fn a_held_merge_of_a_protected_name_that_isnt_utf8_says_why_to_merge_the_queue_and_the_page() {
+        // mf-o17n review: a held branch says why, not only mf's log.
+        use std::os::unix::ffi::OsStrExt;
+        let f = fx();
+        enrol_alex(&f);
+        f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+        let main = git::resolve(&f.bare, MAIN).unwrap();
+        f.git(&["checkout", "-q", "-B", "agent/bad", "main"]);
+        let p = f.d.path().join("w").join(std::ffi::OsStr::from_bytes(b".mf/workflows/b\xffd.yml"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x\n").unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "a name"]);
+        let head = f.publish("agent/bad");
+        f.note_on(&head, "refs/heads/agent/bad", "pass", 1, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", "agent/bad", "approve", None, true).unwrap();
+        match f.forge.merge(&f.owner, "r", "agent/bad").unwrap_err() {
+            crate::base::Error::Refused(v) => assert!(v["error"].as_str().unwrap_or("").contains(r"b\xffd.yml"), "{v}"),
+            other => panic!("expected a refusal: {other:?}"),
+        }
+        let err = format!("{:#}", add(&f.forge, &f.owner, "r", &["agent/bad".to_string()], false).unwrap_err());
+        assert!(err.contains(r"b\xffd.yml") && err.contains("UTF-8"), "{err}");
+        assert!(load(&f.forge).unwrap().iter().all(|e| !e.open()));
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap(), main);
+        let _ = f.forge.queue(Some("r")).unwrap();
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/bad").cloned().unwrap();
+        assert!(row["why"].as_str().unwrap_or("").contains(r"b\xffd.yml"), "{row}");
     }
 
     #[test]

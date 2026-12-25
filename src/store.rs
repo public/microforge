@@ -1817,6 +1817,18 @@ pub fn mark_merge_ready_seen(c: &Connection, repo: &str, git_ref: &str, sha: &st
     Ok(())
 }
 
+/// Whether the head was told it waits for a passkey with no ask to link to (mf-o17n review): kept
+/// apart from `merge_ready_told`, so the notice with the link still goes out once an ask works.
+/// Stored in merge_ready_seen under the head's sha with a suffix no sha has.
+pub fn passkey_wait_told(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> Result<bool> {
+    merge_ready_told(c, repo, git_ref, &format!("{sha} no-link"))
+}
+
+/// Marks `passkey_wait_told`.
+pub fn mark_passkey_wait_told(c: &Connection, repo: &str, git_ref: &str, sha: &str, now: i64) -> Result<()> {
+    mark_merge_ready_seen(c, repo, git_ref, &format!("{sha} no-link"), now)
+}
+
 /// A branch's own run, as pushed.
 pub const RUN_BRANCH: i64 = 0;
 /// A run of main.
@@ -2456,15 +2468,28 @@ pub fn passkey_asked(c: &Connection, repo: &str, git_ref: &str, user: &str, dige
     Ok(c.query_row("SELECT approval, action FROM passkey_asked WHERE repo = ?1 AND git_ref = ?2 AND user = ?3 AND digest = ?4", params![repo, git_ref, user, digest], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
 }
 
+/// Whether `user` was asked about another version of the branch's protected change than `digest`
+/// (mf-o17n review: an ask that replaces it is news, though the head may have been told of).
+pub fn passkey_asked_other(c: &Connection, repo: &str, git_ref: &str, user: &str, digest: &str) -> Result<bool> {
+    passkey_asked(c, repo, git_ref, user, digest)?;
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM passkey_asked WHERE repo = ?1 AND git_ref = ?2 AND user = ?3 AND digest != ?4", params![repo, git_ref, user, digest], |r| r.get(0))?;
+    Ok(n > 0)
+}
+
 /// Remembers the ask for that version; only the branch's latest version is kept per user.
 pub fn set_passkey_asked(c: &Connection, repo: &str, git_ref: &str, user: &str, digest: &str, approval: &str, action: &str) -> Result<()> {
     passkey_asked(c, repo, git_ref, user, digest)?;
-    c.execute("DELETE FROM passkey_asked WHERE repo = ?1 AND git_ref = ?2 AND user = ?3 AND digest != ?4", params![repo, git_ref, user, digest])?;
-    c.execute(
+    // The new row and the others' removal in one transaction (mf-o17n review): a failed insert or
+    // delete, or mf stopping between them, leaves only the earlier version's row, so the next ask
+    // that is recorded still reads as another version, and is told.
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO passkey_asked (repo, git_ref, user, digest, approval, action) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(repo, git_ref, user, digest) DO UPDATE SET approval = excluded.approval, action = excluded.action",
         params![repo, git_ref, user, digest, approval, action],
     )?;
+    tx.execute("DELETE FROM passkey_asked WHERE repo = ?1 AND git_ref = ?2 AND user = ?3 AND digest != ?4", params![repo, git_ref, user, digest])?;
+    tx.commit()?;
     Ok(())
 }
 

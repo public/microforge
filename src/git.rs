@@ -632,15 +632,43 @@ pub fn patches_all_in(repo: &Path, upstream: &str, branch: &str) -> Result<bool>
 
 /// A blob's text by `<rev>:<path>`, or None if it isn't there.
 /// The blob id of `path` in `commit`, or None when the commit or the path isn't there.
+#[cfg(test)]
 pub fn blob_id(repo: &Path, commit: &str, path: &str) -> Result<Option<String>> {
     let out = git(repo).args(["rev-parse", "--verify", "--quiet", &format!("{commit}:{path}")]).stderr(Stdio::null()).output()?;
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+/// `path`'s tree entry in `commit` as `<mode> <type> <oid>` (so a symlink, an executable bit or a
+/// submodule is part of it, not just the blob), or None when `commit` has no such path. A git that
+/// fails (a commit that isn't there) is an error, never "no entry" (mf-o17n).
+pub fn tree_entry(repo: &Path, commit: &str, path: &str) -> Result<Option<String>> {
+    // Literally (mf-o17n review): a name like ":foo" or ":(glob)x" is a pathspec with magic to
+    // git, and found nothing or failed.
+    let out = git(repo).args(["ls-tree", "-z", "--full-tree", commit, "--"]).arg(format!(":(literal){path}")).stderr(Stdio::piped()).output().context("running git ls-tree")?;
+    if !out.status.success() {
+        bail!("git ls-tree {commit} -- {path} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    Ok(s.split('\0').find_map(|e| e.split_once('\t').filter(|(_, p)| *p == path).map(|(meta, _)| meta.to_string())))
 }
 
 /// The best common ancestor of two commits, or None (unrelated, or one isn't there).
 pub fn merge_base(repo: &Path, a: &str, b: &str) -> Result<Option<String>> {
     let out = git(repo).args(["merge-base", a, b]).stderr(Stdio::null()).output()?;
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+/// Every best common ancestor of two commits (`git merge-base --all`): none for unrelated
+/// histories, several for a criss-cross. Unlike `merge_base`, a git that fails (a commit that
+/// isn't there, a killed git) is an error, never "no merge base" (mf-o17n).
+pub fn merge_bases(repo: &Path, a: &str, b: &str) -> Result<Vec<String>> {
+    let out = git(repo).args(["merge-base", "--all", a, b, "--"]).stderr(Stdio::piped()).output().context("running git merge-base")?;
+    match out.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()),
+        // No common ancestor: git says nothing and exits 1.
+        Some(1) if out.stdout.is_empty() && out.stderr.is_empty() => Ok(vec![]),
+        _ => bail!("git merge-base --all {a} {b} failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
 }
 
 /// The most branch diff bytes patch-id reads: a bigger diff does not carry an approval across a
@@ -826,9 +854,17 @@ pub fn first_parent_chain(repo: &Path, head: &str) -> Result<Vec<String>> {
 
 /// The paths that differ between two commits (renames as a delete and an add, so both sides count).
 pub fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
-    let mut c = git(repo);
-    c.args(["diff", "--name-only", "--no-renames", "-z", from, to, "--"]);
-    Ok(run(c)?.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
+    Ok(changed_path_bytes(repo, from, to)?.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+}
+
+/// `changed_paths` as git wrote them: the exact bytes, not trimmed, not made UTF-8 (mf-o17n
+/// review: a name that isn't UTF-8 read as U+FFFD, and a first name's leading spaces were lost).
+pub fn changed_path_bytes(repo: &Path, from: &str, to: &str) -> Result<Vec<Vec<u8>>> {
+    let out = git(repo).args(["diff", "--name-only", "--no-renames", "-z", from, to, "--"]).stderr(Stdio::piped()).output().context("running git diff")?;
+    if !out.status.success() {
+        bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
 /// The diff from `from` to `to` limited to `paths` (taken literally), as git prints it.
@@ -1033,6 +1069,69 @@ mod resolve_tests {
         let unreadable = d.path().join("not-a-repo");
         let err = resolve(Path::new(&unreadable), "refs/heads/main").expect_err("a repo git cannot read is not a missing ref");
         assert!(format!("{err:#}").contains("reading refs/heads/main^{commit}"), "{err:#}");
+    }
+}
+
+#[cfg(test)]
+mod tree_entry_tests {
+    #[test]
+    fn file_executable_symlink_submodule_and_directory_are_all_different_entries() {
+        // mf-o17n review: the passkey digest hashes tree entries, so each kind of entry with the
+        // same object reads differently; a missing path is None, and a git failure an error.
+        let f = crate::testfx::fx();
+        let first = f.commit_file("main", Some("main"), "same", "x\n");
+        let b = super::blob_id(&f.bare, &first, "same").unwrap().unwrap();
+        for (mode, path, oid) in [("100755", "exec", b.as_str()), ("120000", "link", b.as_str()), ("160000", "sub", first.as_str()), ("100644", "d/f", b.as_str())] {
+            f.commit_entry("main", None, mode, path, oid);
+        }
+        let head = f.git(&["rev-parse", "main"]);
+        let e = |p: &str| super::tree_entry(&f.bare, &head, p).unwrap();
+        assert_eq!(e("same").as_deref(), Some(format!("100644 blob {b}").as_str()));
+        assert_eq!(e("exec").as_deref(), Some(format!("100755 blob {b}").as_str()));
+        assert_eq!(e("link").as_deref(), Some(format!("120000 blob {b}").as_str()));
+        assert_eq!(e("sub").as_deref(), Some(format!("160000 commit {first}").as_str()));
+        assert!(e("d").unwrap().starts_with("040000 tree "), "{:?}", e("d"));
+        assert_eq!(e("d/f").as_deref(), Some(format!("100644 blob {b}").as_str()));
+        assert_eq!(e("gone"), None, "a missing path is none");
+        assert_eq!(e("d/gone"), None);
+        assert!(super::tree_entry(&f.bare, "0123456789abcdef0123456789abcdef01234567", "same").is_err(), "a commit git can't read is an error");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod literal_path_tests {
+    /// Names git reads as pathspec magic or globs, and ones with a backslash, a tab or leading
+    /// spaces: each must be looked up as it is (mf-o17n review).
+    pub(crate) const NAMES: [&str; 10] = [":foo", ":(literal)x", ":(glob)x", ":!foo", "*", "[", "?", "back\\slash", "tab\there", "  lead"];
+
+    #[test]
+    fn a_name_git_could_read_as_a_pathspec_finds_exactly_its_own_entry() {
+        let f = crate::testfx::fx();
+        let mut want = vec![];
+        for (i, n) in NAMES.iter().enumerate() {
+            let c = f.commit_file("main", Some("main"), n, &format!("{i}\n"));
+            want.push(super::blob_id(&f.bare, &c, n).unwrap().unwrap());
+        }
+        let head = f.git(&["rev-parse", "main"]);
+        for (n, b) in NAMES.iter().zip(&want) {
+            assert_eq!(super::tree_entry(&f.bare, &head, n).unwrap(), Some(format!("100644 blob {b}")), "{n:?}");
+        }
+        assert_eq!(super::tree_entry(&f.bare, &head, "foo").unwrap(), None, "no glob or magic: foo isn't there");
+        assert_eq!(super::tree_entry(&f.bare, &head, "x").unwrap(), None);
+    }
+
+    #[test]
+    fn changed_paths_keep_their_exact_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let f = crate::testfx::fx();
+        let base = f.commit_file("main", Some("main"), "README", "x\n");
+        let w = f.d.path().join("w");
+        std::fs::write(w.join("  lead"), "a\n").unwrap();
+        std::fs::write(w.join(std::ffi::OsStr::from_bytes(b"bad\xff")), "b\n").unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "names"]);
+        let head = f.publish("main");
+        assert_eq!(super::changed_path_bytes(&f.bare, &base, &head).unwrap(), vec![b"  lead".to_vec(), b"bad\xff".to_vec()], "untrimmed, not made UTF-8");
     }
 }
 

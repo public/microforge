@@ -369,6 +369,18 @@ impl Fx {
         self.git(&["commit", "-q", "-m", file]);
         self.publish(branch)
     }
+    /// A commit setting `file` on `branch` (from `from`, or where it is) to the tree entry `mode`
+    /// `oid` (a symlink, an executable bit, a submodule: what `commit_file` can't write), put in the
+    /// repo; its sha. The work tree is reset to it.
+    pub fn commit_entry(&self, branch: &str, from: Option<&str>, mode: &str, file: &str, oid: &str) -> String {
+        if let Some(b) = from {
+            self.git(&["checkout", "-q", "-B", branch, b]);
+        }
+        self.git(&["update-index", "--add", "--cacheinfo", &format!("{mode},{oid},{file}")]);
+        self.git(&["commit", "-q", "-m", &format!("{file} as {mode}")]);
+        self.git(&["reset", "-q", "--hard"]);
+        self.publish(branch)
+    }
     /// A merge of main into `branch` (from where it is), put in the repo; its sha.
     pub fn merge_main(&self, branch: &str) -> String {
         self.git(&["checkout", "-q", branch]);

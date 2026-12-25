@@ -74,11 +74,16 @@ pub fn file_is_version(file: &str, version: &str) -> bool {
 /// Whether `path` matches `pat`: `**` any number of path segments, `*` within one segment,
 /// anything else literally.
 pub fn matches(pat: &str, path: &str) -> bool {
-    fn segs(p: &[&str], s: &[&str]) -> bool {
+    matches_bytes(pat, path.as_bytes())
+}
+
+/// `matches` on a path's exact bytes, which need not be UTF-8.
+fn matches_bytes(pat: &str, path: &[u8]) -> bool {
+    fn segs(p: &[&str], s: &[&[u8]]) -> bool {
         match (p.first(), s.first()) {
             (None, None) => true,
             (Some(&"**"), _) => segs(&p[1..], s) || (!s.is_empty() && segs(p, &s[1..])),
-            (Some(a), Some(b)) => seg(a.as_bytes(), b.as_bytes()) && segs(&p[1..], &s[1..]),
+            (Some(a), Some(b)) => seg(a.as_bytes(), b) && segs(&p[1..], &s[1..]),
             _ => false,
         }
     }
@@ -91,7 +96,7 @@ pub fn matches(pat: &str, path: &str) -> bool {
         }
     }
     let p: Vec<&str> = pat.trim_matches('/').split('/').collect();
-    let s: Vec<&str> = path.split('/').collect();
+    let s: Vec<&[u8]> = path.split(|b| *b == b'/').collect();
     segs(&p, &s)
 }
 
@@ -106,27 +111,80 @@ fn human_only(repo: &Path) -> Result<Vec<String>, Error> {
     Ok(pats)
 }
 
-/// The human-only paths a merge of `sha` onto `main` would change, in order.
-pub fn human_only_changes(repo: &Path, main: Option<&str>, sha: &str) -> Result<Vec<String>, Error> {
-    let pats = human_only(repo)?;
-    let from = main.unwrap_or(crate::git::EMPTY_TREE);
-    Ok(crate::git::changed_paths(repo, from, sha)?.into_iter().filter(|f| pats.iter().any(|p| matches(p, f))).collect())
+/// Where a merge of `sha` onto `main` is compared from to find its protected change (mf-o17n):
+/// the same commit for the paths, the digest a person signs and the diff they are shown.
+///
+/// - No main yet: the empty tree.
+/// - The one merge base of main and `sha`: what the branch itself changes, so a branch based
+///   before a change to a protected file doesn't read as reverting it. That is what a three-way
+///   merge from that base lands in those files. When `sha` holds main (a fast-forward, which is
+///   all that ever lands: `merge_with` refuses anything else, and the queue moves a branch to its
+///   candidate on main first) that base is main itself, so a landing is checked against exactly
+///   what lands.
+/// - No merge base, or several (a criss-cross, where git merges from a virtual base): main, as a
+///   two-dot diff, which may ask when nothing changes but never misses a change.
+///
+/// A git that fails is an error, never a base (and so never "no protected paths").
+pub fn protected_base(repo: &Path, main: Option<&str>, sha: &str) -> Result<String, Error> {
+    let Some(main) = main else { return Ok(crate::git::EMPTY_TREE.to_string()) };
+    let bases = crate::git::merge_bases(repo, main, sha)?;
+    Ok(match bases.as_slice() {
+        [one] => one.clone(),
+        _ => main.to_string(),
+    })
 }
 
-/// A digest of what a merge of `sha` changes in `paths` against `main`: each path with its blob in
-/// main and in `sha`. mf computes it from the repo itself, never from what a page or a caller says,
-/// and it goes into the action a person signs (mf-sxdi.2), so the signature covers the protected
-/// change, not only the commit's name: a protected blob that changes makes another action.
-pub fn protected_digest(repo: &Path, main: Option<&str>, sha: &str, paths: &[String]) -> String {
+/// The human-only paths a merge of `sha` onto `main` would change, in order: those `sha` changes
+/// since `protected_base`.
+pub fn human_only_changes(repo: &Path, main: Option<&str>, sha: &str) -> Result<Vec<String>, Error> {
+    let pats = human_only(repo)?;
+    let from = protected_base(repo, main, sha)?;
+    let mut paths = vec![];
+    let mut unreadable: Vec<String> = vec![];
+    for raw in crate::git::changed_path_bytes(repo, &from, sha)? {
+        if !pats.iter().any(|p| matches_bytes(p, &raw)) {
+            continue;
+        }
+        match String::from_utf8(raw) {
+            Ok(p) => paths.push(p),
+            Err(e) => unreadable.push(e.into_bytes().escape_ascii().to_string()),
+        }
+    }
+    // A protected name that isn't UTF-8 can't be named in a signed action or looked up by it
+    // (mf-o17n review): such a merge is held, saying which. One that isn't protected is no matter.
+    if !unreadable.is_empty() {
+        return Err(Error::Refused(serde_json::json!({
+            "error": format!("merge refused: it changes human-only paths whose names aren't UTF-8, which mf can't ask a passkey for: {}", unreadable.join(", ")),
+            "sha": sha, "unreadable_paths": unreadable,
+        })));
+    }
+    Ok(paths)
+}
+
+/// A digest of what a merge of `sha` changes in `paths`: each path with its blob at
+/// `protected_base` (the same base `human_only_changes` found them from) and in `sha`. mf computes
+/// it from the repo itself, never from what a page or a caller says, and it goes into the action a
+/// person signs (mf-sxdi.2), so the signature covers the protected change, not only the commit's
+/// name: a protected blob that changes on either side makes another action.
+pub fn protected_digest(repo: &Path, main: Option<&str>, sha: &str, paths: &[String]) -> Result<String, Error> {
     use sha2::{Digest, Sha256};
-    let blob = |c: Option<&str>, p: &str| c.and_then(|c| crate::git::blob_id(repo, c, p).ok().flatten()).unwrap_or_else(|| "none".into());
+    let base = protected_base(repo, main, sha)?;
+    // The whole tree entry (mode, type and oid), not only the blob: a protected file that turns
+    // into a symlink or gains its executable bit with the same contents is another change.
+    let blob = |c: &str, p: &str| -> Result<String, Error> { Ok(crate::git::tree_entry(repo, c, p)?.unwrap_or_else(|| "none".into())) };
     let mut h = Sha256::new();
     let mut sorted: Vec<&String> = paths.iter().collect();
     sorted.sort();
     for p in sorted {
-        h.update(format!("{p}\0{}\0{}\n", blob(main, p), blob(Some(sha), p)));
+        let (old, new) = (blob(&base, p)?, blob(sha, p)?);
+        // Each path came from the change, so it is on one side at least: an entry found on
+        // neither means it wasn't looked up as it is, and is never hashed as "none, none".
+        if old == "none" && new == "none" {
+            return Err(Error::Refused(serde_json::json!({ "error": format!("merge refused: the human-only path {p:?} it changes can't be found on either side of the change"), "sha": sha })));
+        }
+        h.update(format!("{p}\0{old}\0{new}\n"));
     }
-    hex::encode(h.finalize())
+    Ok(hex::encode(h.finalize()))
 }
 
 /// The exact action a person approves to let such a merge through: it names the commit, the
@@ -175,6 +233,276 @@ mod tests {
             assert!(super::unresolved_threads_hold(&f.bare), "a policy that can't be read holds");
             assert!(super::tag_protected(&f.bare, "v1"), "and protects every tag");
         }
+    }
+
+    const POLICY: &str = "human_only = [\".mf/workflows/**\"]\n";
+    const CI: &str = ".mf/workflows/ci.yml";
+
+    /// A repo whose main holds the policy and ci.yml at `v1`; main's sha.
+    fn protected_main() -> (crate::testfx::Fx, String) {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), super::PATH, POLICY);
+        let m = f.commit_file("main", None, CI, "v1\n");
+        (f, m)
+    }
+
+    fn changes(f: &crate::testfx::Fx, sha: &str) -> Vec<String> {
+        let main = crate::git::resolve(&f.bare, "refs/heads/main").unwrap();
+        super::human_only_changes(&f.bare, main.as_deref(), sha).unwrap()
+    }
+
+    fn digest(f: &crate::testfx::Fx, sha: &str) -> String {
+        let main = crate::git::resolve(&f.bare, "refs/heads/main").unwrap();
+        super::protected_digest(&f.bare, main.as_deref(), sha, &[CI.to_string()]).unwrap()
+    }
+
+    #[test]
+    fn a_branch_based_before_a_protected_change_on_main_changes_no_protected_path() {
+        // mf-o17n: mf-4ep3 (no workflow change of its own) asked for a passkey because main had
+        // changed both workflows since it branched: main..sha read that as the branch reverting
+        // them. Kills: comparing from main (the old two-dot diff) when main isn't in the branch.
+        let (f, _) = protected_main();
+        let branch = f.commit_file("agent/x", Some("main"), "src/a.rs", "fn a() {}\n");
+        f.commit_file("main", Some("main"), CI, "v2\n");
+        assert_eq!(changes(&f, &branch), Vec::<String>::new());
+        // Its own change to a protected file still counts. Kills: an always-empty list, or
+        // comparing the branch with itself.
+        let branch2 = f.commit_file("agent/x", Some("agent/x"), CI, "mine\n");
+        assert_eq!(changes(&f, &branch2), vec![CI.to_string()]);
+    }
+
+    #[test]
+    fn a_merge_of_main_that_resolves_a_protected_file_away_from_both_sides_changes_it() {
+        // mf-o17n: the branch never touches ci.yml in a commit of its own; it merges main and the
+        // merge writes a third version. Kills: counting only the paths of the branch's own
+        // (non-merge) commits, and comparing from where the branch first left main.
+        let (f, _) = protected_main();
+        f.commit_file("agent/x", Some("main"), "src/a.rs", "a\n");
+        f.commit_file("main", Some("main"), CI, "v2\n");
+        f.git(&["checkout", "-q", "agent/x"]);
+        let o = std::process::Command::new("git").arg("-C").arg(f.d.path().join("w")).args(["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-commit", "main"]).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let evil = f.commit_file("agent/x", None, CI, "neither\n");
+        assert_eq!(f.git(&["rev-list", "--parents", "-n1", "HEAD"]).split(' ').count(), 3, "a merge commit");
+        assert_eq!(changes(&f, &evil), vec![CI.to_string()]);
+        // A clean merge of main that keeps main's version changes nothing protected.
+        let (f, _) = protected_main();
+        f.commit_file("agent/y", Some("main"), "src/a.rs", "a\n");
+        f.commit_file("main", Some("main"), CI, "v2\n");
+        let clean = f.merge_main("agent/y");
+        assert_eq!(changes(&f, &clean), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_branch_that_merges_main_then_puts_back_an_old_protected_version_changes_it() {
+        // mf-o17n: after merging main (ci.yml v2) the branch writes v1 back, the version at its
+        // fork point. Kills: comparing from the fork point (v1 there, so "no change") rather than
+        // the merge base, which is main's v2 since the merge.
+        let (f, _) = protected_main();
+        f.commit_file("agent/x", Some("main"), "src/a.rs", "a\n");
+        f.commit_file("main", Some("main"), CI, "v2\n");
+        f.merge_main("agent/x");
+        let back = f.commit_file("agent/x", None, CI, "v1\n");
+        assert_eq!(changes(&f, &back), vec![CI.to_string()]);
+    }
+
+    #[test]
+    fn a_protected_change_below_the_branch_but_not_on_main_still_counts() {
+        // mf-o17n: the branch is built on another branch that changed ci.yml and never landed.
+        // The merge base is where that other branch left main, so the change is the branch's own.
+        // Kills: comparing from the branch's first parent, or from where it left its parent branch.
+        let (f, _) = protected_main();
+        let other = f.commit_file("agent/other", Some("main"), CI, "theirs\n");
+        let branch = f.commit_file("agent/x", Some(&other), "src/a.rs", "a\n");
+        f.commit_file("main", Some("main"), "NOTES", "moved\n");
+        assert_eq!(changes(&f, &branch), vec![CI.to_string()]);
+    }
+
+    #[test]
+    fn a_landing_is_checked_against_main_itself() {
+        // mf-o17n: what lands is a fast-forward of main; its base is main, so the check is exactly
+        // main..candidate. Here the branch was signed for its own change (v1 -> mine), main then
+        // changed the same file, and the candidate merged both: the landing sees ci.yml change
+        // against main and its digest is not the signed one. A main the branch already holds
+        // with no protected change of its own lands nothing protected.
+        let (f, _) = protected_main();
+        let branch = f.commit_file("agent/x", Some("main"), CI, "mine\nv1\n");
+        let signed = digest(&f, &branch);
+        let main = f.commit_file("main", Some("main"), CI, "mine\nv1\nmain\n");
+        let cand = f.commit_file("agent/x", Some("main"), CI, "mine\nv1\nmain\nmerged\n");
+        assert_eq!(super::protected_base(&f.bare, Some(&main), &cand).unwrap(), main);
+        assert_eq!(changes(&f, &cand), vec![CI.to_string()]);
+        assert_ne!(digest(&f, &cand), signed);
+        let plain = f.commit_file("agent/y", Some("main"), "src/b.rs", "b\n");
+        assert_eq!(changes(&f, &plain), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_branch_with_several_merge_bases_is_compared_with_main() {
+        // mf-o17n: a criss-cross. X (on main) leaves ci.yml at v1; Y changes it to v2. main merges
+        // Y into X (v2); the branch merges X into Y and writes v1 back. Against X the branch
+        // changes nothing protected, yet a merge from git's virtual base (v2) lands v1. Kills:
+        // taking one of several bases (here the one that hides the change) instead of main.
+        let (f, a) = protected_main();
+        let x = f.commit_file("main", None, "x", "x\n");
+        let y = f.commit_file("side", Some(&a), CI, "v2\n");
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--no-ff", "-m", "main takes y", "side"]);
+        let main = f.publish("main");
+        f.git(&["checkout", "-q", "-B", "agent/x", &y]);
+        f.git(&["merge", "-q", "--no-ff", "--no-commit", &x]);
+        let branch = f.commit_file("agent/x", None, CI, "v1\n");
+        let mut bases = crate::git::merge_bases(&f.bare, &main, &branch).unwrap();
+        bases.sort();
+        let mut want = vec![x.clone(), y.clone()];
+        want.sort();
+        assert_eq!(bases, want, "two merge bases");
+        assert!(crate::git::changed_paths(&f.bare, &x, &branch).unwrap().iter().all(|p| p != CI), "X hides it");
+        assert_eq!(super::protected_base(&f.bare, Some(&main), &branch).unwrap(), main);
+        assert_eq!(changes(&f, &branch), vec![CI.to_string()]);
+    }
+
+    #[test]
+    fn a_branch_with_no_history_in_common_with_main_is_compared_with_main() {
+        // mf-o17n: an unrelated history has no merge base: compared with main, fail closed. A
+        // root commit without ci.yml deletes it. Kills: no base read as the empty tree (nothing
+        // deleted) or as no protected change.
+        let (f, main) = protected_main();
+        f.git(&["checkout", "-q", "--orphan", "agent/x"]);
+        f.git(&["rm", "-q", "-r", "-f", "."]);
+        let root = f.commit_file("agent/x", None, "README", "unrelated\n");
+        assert_eq!(crate::git::merge_bases(&f.bare, &main, &root).unwrap(), Vec::<String>::new());
+        assert_eq!(super::protected_base(&f.bare, Some(&main), &root).unwrap(), main);
+        assert_eq!(changes(&f, &root), vec![super::PATH.to_string(), CI.to_string()], "both deleted");
+    }
+
+    #[test]
+    fn a_git_that_fails_finding_the_base_is_an_error_never_no_protected_paths() {
+        // mf-o17n: a merge base git can't work out (here a commit that isn't there) is an error,
+        // in the paths and in the digest. Kills: merge_bases mapping a failure to "no base"
+        // (today's merge_base does), or protected_digest hashing a base it couldn't find.
+        let (f, main) = protected_main();
+        let gone = "0123456789abcdef0123456789abcdef01234567";
+        assert!(crate::git::merge_bases(&f.bare, &main, gone).is_err());
+        assert!(super::protected_base(&f.bare, Some(&main), gone).is_err());
+        assert!(super::human_only_changes(&f.bare, Some(&main), gone).is_err());
+        assert!(super::protected_digest(&f.bare, Some(&main), gone, &[CI.to_string()]).is_err());
+    }
+
+    #[test]
+    fn the_digest_covers_the_branch_own_protected_change_from_the_same_base() {
+        // mf-o17n: the digest pairs the blob at the base the paths came from with the branch's,
+        // so what is signed is the change found. Kills: the digest still pairing main's blob
+        // (it would move when main changes the file under a stale branch) or only the branch's
+        // (it would not move when the base's blob does).
+        let (f, a) = protected_main();
+        let branch = f.commit_file("agent/x", Some("main"), CI, "mine\n");
+        let d = digest(&f, &branch);
+        let v1 = crate::git::blob_id(&f.bare, &a, CI).unwrap().unwrap();
+        let mine = crate::git::blob_id(&f.bare, &branch, CI).unwrap().unwrap();
+        use sha2::{Digest, Sha256};
+        assert_eq!(d, hex::encode(Sha256::digest(format!("{CI}\0100644 blob {v1}\0100644 blob {mine}\n"))), "base entry, then branch entry");
+        f.commit_file("main", Some("main"), "NOTES", "unrelated\n");
+        assert_eq!(digest(&f, &branch), d, "main moving elsewhere changes nothing signed");
+        f.commit_file("main", Some("main"), CI, "v2\n");
+        assert_eq!(digest(&f, &branch), d, "nor main changing the file: the branch's own change is the same (landing asks again)");
+        let again = f.commit_file("agent/x", Some("agent/x"), CI, "mine, again\n");
+        assert_ne!(digest(&f, &again), d, "the branch's protected blob is in it");
+        // The same blob written on a branch from main's v2 is another change: v2 -> mine.
+        let later = f.commit_file("agent/y", Some("main"), CI, "mine\n");
+        assert_eq!(crate::git::blob_id(&f.bare, &later, CI).unwrap().unwrap(), mine);
+        assert_ne!(digest(&f, &later), d, "the base's blob is in it");
+    }
+
+    #[test]
+    fn a_mode_or_type_change_with_the_same_blob_is_another_digest_on_either_side() {
+        // mf-o17n review: the digest hashes each side's whole tree entry, so an executable bit or a
+        // symlink with the same blob is another signed change. Kills: the mode left out on the
+        // branch side, or on the base side.
+        let (f, _) = protected_main();
+        let mine = f.commit_file("agent/x", Some("main"), CI, "mine\n");
+        let blob = crate::git::blob_id(&f.bare, &mine, CI).unwrap().unwrap();
+        // Branch side: the same base, the same blob, another mode or type.
+        let exec = f.commit_entry("agent/exec", Some("main"), "100755", CI, &blob);
+        let link = f.commit_entry("agent/link", Some("main"), "120000", CI, &blob);
+        let ds = [digest(&f, &mine), digest(&f, &exec), digest(&f, &link)];
+        assert!(ds[0] != ds[1] && ds[0] != ds[2] && ds[1] != ds[2], "file, executable and symlink differ: {ds:?}");
+        // Base side: the same branch entry, on bases whose ci.yml differs only in mode or type.
+        let v1 = crate::git::blob_id(&f.bare, "main", CI).unwrap().unwrap();
+        let on = |base_mode: &str, name: &str| {
+            let base = f.commit_entry(&format!("base/{name}"), Some("main"), base_mode, CI, &v1);
+            let head = f.commit_entry(&format!("agent/{name}"), Some(&base), "100644", CI, &blob);
+            assert!(std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "refs/heads/main", &base]).status().unwrap().success());
+            let d = digest(&f, &head);
+            assert_eq!(changes(&f, &head), vec![CI.to_string()]);
+            d
+        };
+        let main0 = f.git(&["rev-parse", "main"]);
+        let from_file = digest(&f, &mine);
+        let from_exec = on("100755", "b1");
+        assert!(std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "refs/heads/main", &main0]).status().unwrap().success());
+        let from_link = on("120000", "b2");
+        assert!(from_file != from_exec && from_file != from_link && from_exec != from_link, "a base of file, executable or symlink differs: {from_file} {from_exec} {from_link}");
+    }
+
+    #[test]
+    fn a_protected_name_git_could_read_as_a_pathspec_is_in_the_digest_by_its_content() {
+        // mf-o17n review: ":foo" under human_only = ["**"] was looked up as pathspec magic, found
+        // on neither side, and its content changed no digest. Each name is changed alone, two
+        // ways: the digests differ, and it is the only change found.
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), super::PATH, "human_only = [\"**\"]\n");
+        for n in crate::git::literal_path_tests::NAMES {
+            f.commit_file("main", Some("main"), n, "one\n");
+        }
+        let main = crate::git::resolve(&f.bare, "refs/heads/main").unwrap();
+        for n in crate::git::literal_path_tests::NAMES {
+            let d = |body: &str| {
+                let b = f.commit_file("agent/x", Some("main"), n, body);
+                assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &b).unwrap(), vec![n.to_string()], "{n:?}");
+                super::protected_digest(&f.bare, main.as_deref(), &b, &[n.to_string()]).unwrap()
+            };
+            assert_ne!(d("two\n"), d("three\n"), "{n:?}: its content is in the digest");
+        }
+    }
+
+    #[test]
+    fn a_changed_path_found_on_neither_side_is_refused_not_hashed_as_none() {
+        // mf-o17n review: every path comes from the change, so none on both sides means it wasn't
+        // looked up as it is.
+        let (f, _) = protected_main();
+        let branch = f.commit_file("agent/x", Some("main"), CI, "mine\n");
+        let main = crate::git::resolve(&f.bare, "refs/heads/main").unwrap();
+        let err = super::protected_digest(&f.bare, main.as_deref(), &branch, &[".mf/workflows/not-there.yml".to_string()]).unwrap_err();
+        assert!(matches!(&err, super::Error::Refused(v) if v["error"].as_str().unwrap_or("").contains("not-there.yml")), "{err:?}");
+        assert!(super::protected_digest(&f.bare, main.as_deref(), &branch, &[CI.to_string()]).is_ok());
+    }
+
+    #[test]
+    fn a_protected_name_that_isnt_utf8_is_refused_by_name_and_an_unprotected_one_is_no_matter() {
+        // mf-o17n review: such a name read as U+FFFD, was found on neither side (or as another
+        // file that really has that name), and hashed as "none". Refused, naming it; a name that
+        // isn't protected doesn't hold the merge.
+        use std::os::unix::ffi::OsStrExt;
+        let (f, _) = protected_main();
+        let main = crate::git::resolve(&f.bare, "refs/heads/main").unwrap();
+        let put = |branch: &str, name: &[u8]| {
+            f.git(&["checkout", "-q", "-B", branch, "main"]);
+            let p = f.d.path().join("w").join(std::ffi::OsStr::from_bytes(name));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x\n").unwrap();
+            f.git(&["add", "-A"]);
+            f.git(&["commit", "-q", "-m", "a name"]);
+            f.publish(branch)
+        };
+        let bad = put("agent/bad", b".mf/workflows/b\xffd.yml");
+        let err = super::human_only_changes(&f.bare, main.as_deref(), &bad).unwrap_err();
+        assert!(matches!(&err, super::Error::Refused(v) if v["error"].as_str().unwrap_or("").contains(r".mf/workflows/b\xffd.yml")), "{err:?}");
+        // A real file named with U+FFFD is that file, not a stand-in for the bytes.
+        let real = put("agent/real", ".mf/workflows/b\u{fffd}d.yml".as_bytes());
+        assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &real).unwrap(), vec![".mf/workflows/b\u{fffd}d.yml".to_string()]);
+        let docs = put("agent/docs", b"docs/b\xffd.md");
+        assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &docs).unwrap(), Vec::<String>::new(), "not protected: no matter");
     }
 
     #[test]

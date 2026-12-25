@@ -509,11 +509,17 @@ pub(crate) struct PasskeyHold {
 /// paths it changes when it is held.
 pub(crate) fn passkey_needed(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, user: &str) -> Result<Option<Vec<String>>> {
     let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN)?;
-    let paths = crate::policy::human_only_changes(repo_dir, main.as_deref(), sha).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    // A refusal is said as it is (mf-o17n review: the caller of `mf merge --queue` sees why).
+    let said = |e: crate::base::Error| match e {
+        crate::base::Error::Refused(v) => anyhow::anyhow!("{} isn't queued: {}", full.trim_start_matches("refs/heads/"), v["error"].as_str().unwrap_or("merge refused")),
+        e => anyhow::anyhow!("{e:?}"),
+    };
+    let paths = crate::policy::human_only_changes(repo_dir, main.as_deref(), sha).map_err(said)?;
     if paths.is_empty() {
         return Ok(None);
     }
-    let action = crate::policy::merge_action(repo, full, sha, &paths, &crate::policy::protected_digest(repo_dir, main.as_deref(), sha, &paths));
+    let digest = crate::policy::protected_digest(repo_dir, main.as_deref(), sha, &paths).map_err(said)?;
+    let action = crate::policy::merge_action(repo, full, sha, &paths, &digest);
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
     if approvals.approved_starting(user, &format!("merge {full} at {sha} ")).map_err(|e| anyhow::anyhow!("{e:?}"))?.iter().any(|(_, a)| *a == action) {
         return Ok(None);
@@ -523,16 +529,13 @@ pub(crate) fn passkey_needed(forge: &Forge, repo_dir: &Path, repo: &str, full: &
     Ok(carried.is_none().then_some(paths))
 }
 
-/// A digest of the protected files a merge of `sha` changes: their paths and blob ids. The
-/// same digest is the same version of what the person is asked to approve.
-pub(crate) fn protected_digest(repo_dir: &Path, sha: &str, paths: &[String]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    for p in paths {
-        let blob = git::blob_id(repo_dir, sha, p).ok().flatten().unwrap_or_else(|| "gone".into());
-        h.update(format!("{p}\0{blob}\n"));
-    }
-    hex::encode(h.finalize())
+/// A digest of the protected files a merge of `sha` changes: their paths and tree entries, at
+/// `policy::protected_base` and in `sha` (mf-o17n: the same pair as the change found and signed).
+/// The same digest is the same version of what the person is asked to approve. None when git
+/// can't say what the base is: then no earlier ask is this one.
+pub(crate) fn protected_digest(repo_dir: &Path, main: Option<&str>, sha: &str, paths: &[String]) -> Option<String> {
+    // The very digest the signed action carries (mf-o17n), so the two can't drift apart.
+    crate::policy::protected_digest(repo_dir, main, sha, paths).ok()
 }
 
 /// What became of the passkey ask for this version of the branch's protected files, if one was
@@ -540,7 +543,8 @@ pub(crate) fn protected_digest(repo_dir: &Path, sha: &str, paths: &[String]) -> 
 pub(crate) fn passkey_ask_state(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, paths: &[String], user: &str) -> Option<crate::approvals::Approval> {
     use crate::approvals::Approvals;
     let c = crate::store::open(&forge.root.dir).ok()?;
-    let (id, action) = crate::store::passkey_asked(&c, repo, full, user, &protected_digest(repo_dir, sha, paths)).ok().flatten()?;
+    let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN).ok()?;
+    let (id, action) = crate::store::passkey_asked(&c, repo, full, user, &protected_digest(repo_dir, main.as_deref(), sha, paths)?).ok().flatten()?;
     crate::approvals::MfApprovals::new(&forge.root).state(&crate::approvals::Ask { id, url: String::new(), user: user.to_string(), action }).ok()
 }
 
@@ -552,11 +556,31 @@ pub(crate) fn passkey_ask_state(forge: &Forge, repo_dir: &Path, repo: &str, full
 pub(crate) fn ask_passkey(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, paths: &[String], user: &str, by: &str) -> String {
     use crate::approvals::Approvals;
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
-    let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN).ok().flatten();
-    let text = crate::policy::merge_action(repo, full, sha, paths, &crate::policy::protected_digest(repo_dir, main.as_deref(), sha, paths));
-    let digest = protected_digest(repo_dir, sha, paths);
+    // A main or a base git can't read asks nothing: the merge stays held, and is tried again.
+    let main = match crate::refs::BareRefs::new(repo_dir).resolve(MAIN) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("mf queue: {repo}: asking {user} for a passkey approval of {full}: reading main: {e:#}");
+            return String::new();
+        }
+    };
+    let (signed, digest) = match (crate::policy::protected_digest(repo_dir, main.as_deref(), sha, paths), protected_digest(repo_dir, main.as_deref(), sha, paths)) {
+        (Ok(s), Some(d)) => (s, d),
+        (signed, _) => {
+            eprintln!("mf queue: {repo}: asking {user} for a passkey approval of {full}: its protected change can't be read: {:?}", signed.err());
+            return String::new();
+        }
+    };
+    let text = crate::policy::merge_action(repo, full, sha, paths, &signed);
     let c = crate::store::open(&forge.root.dir).ok();
     let mut superseded = false;
+    // An ask for a version of the protected files other than the one asked about before (main
+    // changed a signed file under the branch, or the digest's form changed with a deploy) is news,
+    // told once though this head was told of already (mf-o17n review). Once asked, it is the
+    // recorded version, and asking again tells nothing more.
+    let replaces = c.as_ref().is_some_and(|c| {
+        crate::store::passkey_asked(c, repo, full, user, &digest).is_ok_and(|v| v.is_none()) && crate::store::passkey_asked_other(c, repo, full, user, &digest).unwrap_or(false)
+    });
     if let Some(c) = &c
         && let Ok(Some((_, old))) = crate::store::passkey_asked(c, repo, full, user, &digest)
         && old != text
@@ -564,10 +588,16 @@ pub(crate) fn ask_passkey(forge: &Forge, repo_dir: &Path, repo: &str, full: &str
         superseded = approvals.retarget(user, &old, &text).unwrap_or(false);
     }
     let action = crate::approvals::Action { user: user.to_string(), asked_by: by.to_string(), text: text.clone() };
+    // Whether this version's ask is recorded: until it is, asking again is still "another
+    // version", so nobody is told of it before it is (mf-o17n review).
+    let mut recorded = false;
     let url = match approvals.ask(&action) {
         Ok(ask) => {
             if let Some(c) = &c {
-                let _ = crate::store::set_passkey_asked(c, repo, full, user, &digest, &ask.id, &text);
+                match crate::store::set_passkey_asked(c, repo, full, user, &digest, &ask.id, &text) {
+                    Ok(()) => recorded = true,
+                    Err(e) => eprintln!("mf queue: {repo}: recording the passkey ask for {full}: {e:#}"),
+                }
             }
             ask.url
         }
@@ -581,8 +611,20 @@ pub(crate) fn ask_passkey(forge: &Forge, repo_dir: &Path, repo: &str, full: &str
         if superseded {
             // Told already for this version of the protected files.
             let _ = crate::store::mark_merge_ready_seen(c, repo, full, sha, now);
-        } else if !crate::store::merge_ready_told(c, repo, full, sha).unwrap_or(true) && crate::wake::needs_passkey(&forge.root, repo, full, sha, paths, &url) {
-            let _ = crate::store::mark_merge_ready_seen(c, repo, full, sha, now);
+        } else if recorded && !url.is_empty() {
+            // An ask made and recorded, with its link: told once per head, and once more for a
+            // version of the protected files other than the one asked about before (mf-o17n review).
+            if (replaces || !crate::store::merge_ready_told(c, repo, full, sha).unwrap_or(true)) && crate::wake::needs_passkey(&forge.root, repo, full, sha, paths, &url) {
+                let _ = crate::store::mark_merge_ready_seen(c, repo, full, sha, now);
+            }
+        } else if !crate::store::merge_ready_told(c, repo, full, sha).unwrap_or(true)
+            && !crate::store::passkey_wait_told(c, repo, full, sha).unwrap_or(true)
+            && crate::wake::needs_passkey(&forge.root, repo, full, sha, paths, &url)
+        {
+            // No ask to link to (or none recorded): the person still learns, once per head, that
+            // the branch waits for a passkey. Marked apart from the told head, so the first ask
+            // that works still tells, with its link (mf-o17n review).
+            let _ = crate::store::mark_passkey_wait_told(c, repo, full, sha, now);
         }
     }
     url
@@ -2406,6 +2448,23 @@ fn merge_passing_batch(
                 *main = Some(cand.clone());
                 merged += 1;
                 clear_streak(forge, name);
+            }
+            // What lands is the candidate, checked against main (mf-o17n). When main changed a
+            // protected file the branch changes too, the squash merged them and the signed change
+            // is not this one: merge_with asked for the merged version. The candidate queues by
+            // itself once that is approved, rather than stay dropped with only the refusal.
+            // Told apart by merge_with's own `approval` object (waiting or expired), never by wording.
+            Err(crate::base::Error::Refused(v)) if matches!(v["approval"]["state"].as_str(), Some("waiting" | "expired")) => {
+                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: cand.clone(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now() };
+                let requeue = match record_when_green(forge, &w) {
+                    Ok(()) => "; it queues by itself once approved",
+                    Err(x) => {
+                        eprintln!("mf merge queue: {name}: recording {}'s passkey request: {x:#}", e.git_ref);
+                        ""
+                    }
+                };
+                drop_entry(forge, name, seams, repo, e, format!("the merge was refused: {v}{requeue}"));
+                break;
             }
             Err(x) => {
                 drop_entry(forge, name, seams, repo, e, format!("the merge was refused: {x:?}"));

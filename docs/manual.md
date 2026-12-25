@@ -479,11 +479,19 @@ git config --global credential.https://home1.local:20000.helper \
   one is held, and asks the token's person to approve exactly that merge (repo, branch, commit and
   paths) at a link; once approved, the same `mf merge` goes through, and the audit names the
   approval. The policy is always main's, never the branch's. Everything else merges on green CI.
+  What a branch changes is read from its merge base with main (mf-o17n), so a branch based before
+  a change to a protected file doesn't read as reverting it; with no common history, several merge
+  bases, or a git that can't say, it is compared with main itself (an error never means "nothing
+  protected"). The approved digest covers each path's tree entry (mode, type and object) at that
+  base and in the branch, and the
+  approval page shows the diff from the same base. What lands is a fast-forward of main, checked
+  against main itself: when main changed a signed file meanwhile, the merged version is asked
+  for once more, and the branch queues by itself once that is approved.
   An approval (and a reviewer's approve or changes verdict) carries over when the merge queue
   rebases a branch onto a newer main and the branch's own diff against its merge base keeps the
   same patch-id (whitespace included; patch-id also hashes context lines, so a rebase changing a
   neighbouring line in the same hunk does not carry); for a passkey, every human-only path must
-  also hold the same blob in the approved and rebased trees. A changed branch diff (including an
+  also hold the same tree entry (mode, type and blob) in the approved and rebased trees. A changed branch diff (including an
   indentation-only change), a main change to the same human-only file, or a diff over 16 MiB
   asks again. This comparison needs `git patch-id --verbatim` (git 2.39 or newer; the Debian
   bookworm agent image mf runs in has 2.39.5); on an older git it fails and approvals simply do
