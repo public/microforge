@@ -900,6 +900,18 @@ git config --global credential.https://home1.local:20000.helper \
   failure: the named tests run first only so their failures are known early. Stopping early
   never turns a failure into a pass, so a retest's verdict is as sound as a full run's. Jobs
   of an outside runner (`mf runner`) get neither variable yet.
+- **Flaky rerun on a merge queue candidate (mf-hpwj).** mf sets `MF_QUEUE_CANDIDATE=1` only for
+  a real candidate's run (a spooled run whose `refs/mf/queue/<id>` names its commit), in local
+  boxes, outside runners and GitHub jobs; never for main or a branch, and a profile's own env
+  cannot set it there. `deploy/ci-tests.sh` uses it only when `MF_BISECT` is not 1 and an earlier
+  pass did not already fail: if the full `nextest` run fails with tests failed, its readable
+  report names every failed test the root's failures/errors count, there are at most 3, and none
+  failed by timeout, it runs exactly those tests once more in the same box (`--retries 0
+  --no-tests=fail`). If all pass and the rerun report names exactly them, it rewrites the full
+  report with each passed and a `<flakyFailure>` carrying the first failure's text, so mf shows
+  the job "pass with warnings" and counts them in `mf ci tests`; any failure, timeout, unreadable
+  report, missing python3, or report mismatch leaves the original report and failure as today.
+  A branch's own run stays strict.
 - `sandbox = "off"` turns CI off: every push gets an `error` verdict saying so, and no job runs.
   For a server that has no sandbox for jobs.
 - Several commits' runs go side by side, and within a run every job whose `needs` have passed

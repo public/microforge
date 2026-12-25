@@ -320,6 +320,9 @@ pub fn job_env(a: &Ask, branch: &str) -> BTreeMap<String, String> {
     env.insert("MF_SHA".into(), a.sha.into());
     env.insert("MF_REF".into(), format!("refs/heads/{branch}"));
     env.insert("MF_JOB".into(), a.job.id.clone());
+    if a.candidate.is_some_and(|c| crate::ci_spawn::queue_candidate(c) && crate::ci::candidate_is(a.repo, c, a.sha)) {
+        env.insert("MF_QUEUE_CANDIDATE".into(), "1".into());
+    }
     if let Some(m) = a.main {
         env.insert("MF_BASE".into(), m.into());
     }

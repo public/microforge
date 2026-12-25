@@ -11,6 +11,8 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$3], got [$2]"; fail=1; fi; }
+has() { grep -Fq -- "$2" "$3" && echo "ok   $1" || { echo "FAIL $1: missing [$2] in $3"; fail=1; }; }
+hasnot() { ! grep -Fq -- "$2" "$3" && echo "ok   $1" || { echo "FAIL $1: found [$2] in $3"; fail=1; }; }
 
 mkdir -p "$T/bin" "$T/work/deploy"
 cp "$here/ci-tests.sh" "$T/work/deploy/ci-tests.sh"
@@ -23,16 +25,29 @@ E2E
 # not $CARGO_TARGET_DIR (which a CI job box points at its warm target). FAKE_NO_REPORT=1 writes none.
 cat > "$T/bin/cargo" <<'CARGO'
 #!/bin/sh
+orig="$*"
 pass=full
 filter=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-tests=pass) pass=prior ;;
+    --no-tests=fail) pass=rerun ;;
     -E) shift; filter=$1 ;;
   esac
   shift
 done
 echo "$pass${filter:+ $filter}" >> "$FAKE_LOG"
+echo "$orig" >> "$FAKE_ARGS"
+case "$pass" in
+  full) rep=${FAKE_FULL_REPORT:-}; code=${FAKE_FULL_EXIT:-0} ;;
+  rerun) rep=${FAKE_RERUN_REPORT:-}; code=${FAKE_RERUN_EXIT:-0} ;;
+  *) rep=""; code=${FAKE_EXIT:-0} ;;
+esac
+if [ -n "$rep" ]; then
+  mkdir -p target/nextest/ci
+  cp "$rep" target/nextest/ci/junit.xml
+  exit "$code"
+fi
 [ "${FAKE_NO_REPORT:-}" = 1 ] && exit 0
 mkdir -p target/nextest/ci
 case " ${FAKE_FAIL:-} " in
@@ -47,9 +62,9 @@ chmod +x "$T/bin/cargo"
 run() {
   name=$1; shift
   rm -rf "$T/mfout" "$T/target" "$T/work/target" "$T/log"
-  : > "$T/log"
+  : > "$T/log"; : > "$T/args"
   rc=0
-  (cd "$T/work" && env -u MF_PRIOR_FAILURES -u MF_BISECT PATH="$T/bin:$PATH" MF_OUT="$T/mfout" CARGO_TARGET_DIR="$T/target" FAKE_LOG="$T/log" "$@" sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
+  (cd "$T/work" && env -u MF_PRIOR_FAILURES -u MF_BISECT PATH="$T/bin:$PATH" MF_OUT="$T/mfout" CARGO_TARGET_DIR="$T/target" FAKE_LOG="$T/log" FAKE_ARGS="$T/args" "$@" sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
   echo "$rc" > "$T/rc"
 }
 runs() { paste -sd';' "$T/log"; }
@@ -60,6 +75,7 @@ P='(binary_id(=mf) & test(=ci::tests::a_test)) | (binary_id(=mf::e2e) & test(=me
 
 run "no variables"
 check "no variables: one full run" "$(runs)" "full"
+has "no variables: full run always passes --no-fail-fast" "--no-fail-fast" "$T/args"
 check "no variables: passes" "$(cat "$T/rc")" 0
 check "no variables: its report" "$(report junit.xml)" '<testsuite name="full"/>'
 
@@ -117,6 +133,118 @@ check "partly garbled file: its usable names first" "$(runs)" "prior test(=ok::n
 run "no report" FAKE_NO_REPORT=1
 check "no report: still one full run" "$(runs)" "full"
 grep -q 'no JUnit report at target/nextest/ci/junit.xml' "$T/out" && echo "ok   no report: says so" || { echo "FAIL no report: not logged"; fail=1; }
+
+# mf-hpwj: candidate flaky rerun fixtures.
+cat > "$T/full1.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="2" failures="1" errors="0">
+  <testsuite name="probe" tests="2" failures="1" errors="0">
+    <testcase name="bad" classname="probe"><failure message="panicked &quot;x&quot;" type="test failure with exit code 101">first &lt;fail&gt; &amp; ]]&gt; "q"
+line2</failure></testcase>
+    <testcase name="good" classname="probe"/>
+  </testsuite>
+</testsuites>
+XML
+cat > "$T/rerun1.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="1" failures="0" errors="0"><testsuite name="probe" tests="1" failures="0" errors="0"><testcase name="bad" classname="probe"/></testsuite></testsuites>
+XML
+cat > "$T/fail1.xml" <<'XML'
+<testsuites name="nextest-run" tests="1" failures="1" errors="0"><testsuite name="probe" tests="1" failures="1" errors="0"><testcase name="bad" classname="probe"><failure>second failure</failure></testcase></testsuite></testsuites>
+XML
+cat > "$T/full2.xml" <<'XML'
+<testsuites name="nextest-run" tests="3" failures="2" errors="0"><testsuite name="probe" tests="3" failures="2" errors="0">
+<testcase name="bad" classname="probe"><failure>one</failure></testcase>
+<testcase name="worse" classname="probe"><failure>two</failure></testcase>
+<testcase name="good" classname="probe"/></testsuite></testsuites>
+XML
+cat > "$T/rerun2one.xml" <<'XML'
+<testsuites name="nextest-run" tests="1" failures="0" errors="0"><testsuite name="probe" tests="1" failures="0" errors="0"><testcase name="bad" classname="probe"/></testsuite></testsuites>
+XML
+cat > "$T/full4.xml" <<'XML'
+<testsuites name="nextest-run" tests="4" failures="4" errors="0"><testsuite name="probe" tests="4" failures="4" errors="0">
+<testcase name="a" classname="probe"><failure>a</failure></testcase>
+<testcase name="b" classname="probe"><failure>b</failure></testcase>
+<testcase name="c" classname="probe"><failure>c</failure></testcase>
+<testcase name="d" classname="probe"><failure>d</failure></testcase></testsuite></testsuites>
+XML
+cat > "$T/timeout.xml" <<'XML'
+<testsuites name="nextest-run" tests="1" failures="1" errors="0"><testsuite name="probe" tests="1" failures="1" errors="0"><testcase name="slow" classname="probe"><failure type="test timeout"/></testcase></testsuite></testsuites>
+XML
+cat > "$T/mismatch.xml" <<'XML'
+<testsuites name="nextest-run" tests="2" failures="2" errors="0"><testsuite name="probe" tests="2" failures="2" errors="0"><testcase name="bad" classname="probe"><failure>one</failure></testcase></testsuite></testsuites>
+XML
+printf '<testsuites' > "$T/bad.xml"
+mkdir -p "$T/nopy"
+cat > "$T/nopy/python3" <<'NOPY'
+#!/bin/sh
+exit 127
+NOPY
+chmod +x "$T/nopy/python3"
+FULL1='MF_QUEUE_CANDIDATE=1 MF_REF=refs/heads/agent/x FAKE_FULL_REPORT='"$T"'/full1.xml FAKE_FULL_EXIT=100'
+
+# shellcheck disable=SC2086
+run "candidate: one fails then passes" $FULL1 FAKE_RERUN_REPORT="$T/rerun1.xml"
+check "candidate pass: reran just the failed test" "$(runs)" "full;rerun (binary_id(=probe) & test(=bad))"
+check "candidate pass: full and rerun both pass --no-fail-fast" "$(grep -c -- '--no-fail-fast' "$T/args")" 2
+check "candidate pass: job passes" "$(cat "$T/rc")" 0
+has "candidate pass: report has flakyFailure" '<flakyFailure' "$T/mfout/artifacts/junit.xml"
+hasnot "candidate pass: no failure left" '<failure' "$T/mfout/artifacts/junit.xml"
+has "candidate pass: root failures 0" 'failures="0"' "$T/mfout/artifacts/junit.xml"
+has "candidate pass: test count kept" 'tests="2"' "$T/mfout/artifacts/junit.xml"
+has "candidate pass: log names ran again" 'running exactly those once more: probe::bad' "$T/out"
+has "candidate pass: log says it passed" 'reran 1 test(s) once: all passed' "$T/out"
+
+run "candidate: fails again" $FULL1 FAKE_RERUN_REPORT="$T/fail1.xml" FAKE_RERUN_EXIT=100
+check "fails again: reran the same test" "$(runs)" "full;rerun (binary_id(=probe) & test(=bad))"
+check "fails again: job fails" "$(cat "$T/rc")" 100
+has "fails again: original failure report kept" 'first &lt;fail&gt;' "$T/mfout/artifacts/junit.xml"
+hasnot "fails again: no flaky rewrite" '<flakyFailure' "$T/mfout/artifacts/junit.xml"
+has "fails again: log says it failed" 'did not all pass or verify (exit 100)' "$T/out"
+
+run "candidate: four failures" MF_QUEUE_CANDIDATE=1 MF_REF=refs/heads/agent/x FAKE_FULL_REPORT="$T/full4.xml" FAKE_FULL_EXIT=100
+check "four failures: no rerun" "$(runs)" "full"
+check "four failures: fails" "$(cat "$T/rc")" 100
+has "four failures: says more than 3" '4 failed tests (more than 3)' "$T/out"
+
+run "candidate: bisect retest" $FULL1 MF_BISECT=1
+check "bisect: no rerun" "$(runs)" "full"
+check "bisect: fails" "$(cat "$T/rc")" 100
+
+run "not a candidate" MF_REF=refs/heads/agent/x FAKE_FULL_REPORT="$T/full1.xml" FAKE_FULL_EXIT=100
+check "not candidate: no rerun" "$(runs)" "full"
+check "not candidate: fails" "$(cat "$T/rc")" 100
+
+run "candidate: main ref" MF_QUEUE_CANDIDATE=1 MF_REF=refs/heads/main FAKE_FULL_REPORT="$T/full1.xml" FAKE_FULL_EXIT=100
+check "main ref: no rerun" "$(runs)" "full"
+
+run "candidate: unreadable report" MF_QUEUE_CANDIDATE=1 MF_REF=refs/heads/agent/x FAKE_FULL_REPORT="$T/bad.xml" FAKE_FULL_EXIT=100
+check "unreadable report: no rerun" "$(runs)" "full"
+check "unreadable report: fails" "$(cat "$T/rc")" 100
+
+run "candidate: report short of root failures" MF_QUEUE_CANDIDATE=1 MF_REF=refs/heads/agent/x FAKE_FULL_REPORT="$T/mismatch.xml" FAKE_FULL_EXIT=100
+check "short report: no rerun" "$(runs)" "full"
+check "short report: fails" "$(cat "$T/rc")" 100
+
+run "candidate: timeout failure" MF_QUEUE_CANDIDATE=1 MF_REF=refs/heads/agent/x FAKE_FULL_REPORT="$T/timeout.xml" FAKE_FULL_EXIT=100
+check "timeout: no rerun" "$(runs)" "full"
+check "timeout: fails" "$(cat "$T/rc")" 100
+has "timeout: says why" 'a failed test timed out' "$T/out"
+
+run "candidate: no python3" $FULL1 PATH="$T/nopy:$T/bin:$PATH"
+check "no python3: no rerun" "$(runs)" "full"
+check "no python3: fails" "$(cat "$T/rc")" 100
+has "no python3: says so" 'no usable python3' "$T/out"
+
+run "candidate: rerun report names fewer" MF_QUEUE_CANDIDATE=1 MF_REF=refs/heads/agent/x FAKE_FULL_REPORT="$T/full2.xml" FAKE_FULL_EXIT=100 FAKE_RERUN_REPORT="$T/rerun2one.xml"
+check "fewer rerun names: tried both" "$(runs)" "full;rerun (binary_id(=probe) & test(=bad)) | (binary_id(=probe) & test(=worse))"
+check "fewer rerun names: fails" "$(cat "$T/rc")" 100
+has "fewer rerun names: original report kept" '<failure>one</failure>' "$T/mfout/artifacts/junit.xml"
+has "fewer rerun names: says why" 'does not name exactly the failed tests' "$T/out"
+
+run "candidate: prior first pass failed" $FULL1 MF_PRIOR_FAILURES="$T/prior.jsonl" FAKE_FAIL=prior
+check "prior failed: no rerun" "$(runs)" "prior $P;full"
+check "prior failed: job fails" "$(cat "$T/rc")" 100
 
 [ "$fail" = 0 ] || { echo "--- last output ---"; cat "$T/out"; }
 exit "$fail"

@@ -501,6 +501,9 @@ pub fn script(job: &PlannedJob) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let mut s = String::from("#!/bin/bash\nset -eo pipefail\n");
     for (k, v) in &job.env {
+        if k == "MF_QUEUE_CANDIDATE" {
+            continue; // only mf sets this (mf-hpwj): a branch workflow cannot make itself a candidate
+        }
         s.push_str(&format!("export {k}={}\n", q(v)));
     }
     for (i, step) in job.steps.iter().enumerate() {
@@ -510,6 +513,9 @@ pub fn script(job: &PlannedJob) -> String {
         s.push_str("t0=$SECONDS; c=0\n(\n");
         s.push_str(&format!("  cd \"$MF_WORK\"/{}\n", q(step.working_directory.as_deref().unwrap_or("."))));
         for (k, v) in &step.env {
+            if k == "MF_QUEUE_CANDIDATE" {
+                continue;
+            }
             s.push_str(&format!("  export {k}={}\n", q(v)));
         }
         s.push_str(&format!("  bash -eo pipefail -c {}\n", q(&step.run)));
@@ -731,6 +737,14 @@ jobs:
         assert!(s.contains("export B='it'\\''s'"), "{s}");
         assert!(s.contains("cd \"$MF_WORK\"/'sub'"), "{s}");
         assert!(check_env_keys(&p).is_ok());
+    }
+
+    #[test]
+    fn script_never_exports_the_candidate_signal_from_a_workflow() {
+        let wf = "jobs:\n  t:\n    env:\n      MF_QUEUE_CANDIDATE: \"1\"\n    steps:\n      - run: \"true\"\n        env:\n          MF_QUEUE_CANDIDATE: \"1\"\n";
+        let p = plan(&[("ci".into(), wf.into())], "agent/x").unwrap();
+        let s = script(&p[0]);
+        assert!(!s.contains("MF_QUEUE_CANDIDATE"), "{s}");
     }
 
     #[test]

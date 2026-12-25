@@ -1185,6 +1185,7 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
     if let Some(m) = ctx.main {
         env.insert("MF_BASE".into(), m.into());
     }
+    set_queue_candidate_env(&mut env, queue_candidate_ref(ctx).is_some());
     let mut text = String::new();
     if let Some(n) = &job.notice {
         text.push_str(n);
@@ -3298,8 +3299,23 @@ const ORIGIN_LINES: &str = "# The checkout's missing blobs come from its own rep
 
 /// Whether `candidate` (a merge queue candidate's ref) names `sha` in the bare repo `repo` now
 /// (mf-9yp): a candidate the queue has since replaced or dropped no longer does.
-fn candidate_is(repo: &Path, candidate: &str, sha: &str) -> bool {
+pub(crate) fn candidate_is(repo: &Path, candidate: &str, sha: &str) -> bool {
     Command::new("git").arg("--git-dir").arg(repo).args(["rev-parse", "--verify", "--quiet", &format!("{candidate}^{{commit}}")]).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == sha)
+}
+
+/// A merge queue candidate's ref, when it is a real candidate run: `refs/mf/queue/<digits>` and
+/// it still names this run's commit.
+fn queue_candidate_ref<'a>(ctx: &JobCtx<'a>) -> Option<&'a str> {
+    ctx.candidate.filter(|r| ci_spawn::queue_candidate(r) && candidate_is(ctx.repo, r, ctx.sha))
+}
+
+/// `MF_QUEUE_CANDIDATE=1` only for a real candidate; a profile's env cannot set it on a branch or
+/// main run (mf-hpwj).
+fn set_queue_candidate_env(env: &mut BTreeMap<String, String>, candidate: bool) {
+    env.remove("MF_QUEUE_CANDIDATE");
+    if candidate {
+        env.insert("MF_QUEUE_CANDIDATE".into(), "1".into());
+    }
 }
 
 /// git for a job's checkout, with an identity of its own. A checkout writes the HEAD reflog, which
@@ -3407,6 +3423,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     if let Some(m) = ctx.main {
         env.insert("MF_BASE".into(), m.into());
     }
+    set_queue_candidate_env(&mut env, queue_candidate_ref(ctx).is_some());
 
     // Its prior failures (mf-zgot): a file beside job.sh, said in its log, and where the box
     // finds it (below).
@@ -3496,7 +3513,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         let warm_paths: Vec<&str> = warm_decl.iter().map(|w| w.path.as_str()).collect();
         // A candidate's run is on its branch's ref, with the candidate ref the queue spooled it
         // with (never a push's), still naming this commit: only mf writes refs/mf/.
-        let candidate = ctx.candidate.filter(|r| ci_spawn::queue_candidate(r) && candidate_is(ctx.repo, r, ctx.sha));
+        let candidate = queue_candidate_ref(ctx);
         let mut warm = ci_spawn::warm_dirs_at(ctx.repo_name, &job.id, &warm_paths, profile.boxed.image.as_deref(), env.get("RUSTUP_TOOLCHAIN").map(String::as_str), candidate.unwrap_or(ctx.git_ref));
         // On main, only of a commit that is on main (mf-22u), as a publishing job's files are. A
         // candidate isn't on main yet: it is the commit main fast-forwards to.
@@ -3853,6 +3870,55 @@ mod tests {
         std::fs::File::create(&junit).unwrap().set_len(JUNIT_READ_MAX + 1).unwrap();
         let (_, wrong) = job_annotations(&log);
         assert!(wrong.iter().any(|w| w.contains("junit.xml") && w.contains("over 8 MiB")), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_report_rewritten_by_the_candidate_rerun_is_read_as_one_flaky_warning_not_a_failure() {
+        // mf-hpwj: the real deploy/ci-tests.sh rewrite, with XML-special failure text, fed to mf's
+        // own JUnit reader: pass, one flaky warning with the first failure's text, no failure,
+        // same test count.
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let work = d.path().join("w");
+        std::fs::create_dir_all(work.join("deploy")).unwrap();
+        std::fs::create_dir_all(work.join("bin")).unwrap();
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::copy(here.join("deploy/ci-tests.sh"), work.join("deploy/ci-tests.sh")).unwrap();
+        std::fs::write(work.join("deploy/e2e-needed.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let cargo = work.join("bin/cargo");
+        std::fs::write(&cargo, "#!/bin/sh\nmkdir -p target/nextest/ci\ncase \" $* \" in\n  *\" --no-tests=fail \"*) cp \"$FAKE_RERUN\" target/nextest/ci/junit.xml ;;\n  *) cp \"$FAKE_FULL\" target/nextest/ci/junit.xml; exit 100 ;;\nesac\n").unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let full = d.path().join("full.xml");
+        let rerun = d.path().join("rerun.xml");
+        std::fs::write(&full, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"nextest-run\" tests=\"2\" failures=\"1\" errors=\"0\">\n<testsuite name=\"probe\" tests=\"2\" failures=\"1\" errors=\"0\">\n<testcase name=\"bad\" classname=\"probe\"><failure message=\"panicked &quot;x&quot;\" type=\"test failure with exit code 101\">thread &apos;bad&apos; panicked at src/lib.rs:4:9:\nfirst &lt;fail&gt; &amp; ]]&gt; &quot;q&quot;\nline2</failure></testcase>\n<testcase name=\"good\" classname=\"probe\"/>\n</testsuite>\n</testsuites>\n").unwrap();
+        std::fs::write(&rerun, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"nextest-run\" tests=\"1\" failures=\"0\" errors=\"0\"><testsuite name=\"probe\" tests=\"1\" failures=\"0\" errors=\"0\"><testcase name=\"bad\" classname=\"probe\"/></testsuite></testsuites>\n").unwrap();
+        let log = d.path().join("1-ci.test.log");
+        let out = out_dir(&log);
+        let o = Command::new("sh")
+            .arg(work.join("deploy/ci-tests.sh"))
+            .current_dir(&work)
+            .env("PATH", format!("{}:{}", work.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
+            .env("MF_OUT", &out)
+            .env("CARGO_TARGET_DIR", d.path().join("target"))
+            .env("MF_QUEUE_CANDIDATE", "1")
+            .env("MF_REF", "refs/heads/agent/x")
+            .env("MF_BISECT", "0")
+            .env("FAKE_FULL", &full)
+            .env("FAKE_RERUN", &rerun)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "ci-tests: {}", String::from_utf8_lossy(&o.stderr));
+        let report = std::fs::read_to_string(out.join("artifacts/junit.xml")).unwrap();
+        assert!(report.contains("<flakyFailure") && !report.contains("<failure"), "{report}");
+        assert!(report.contains("]]&gt;") && report.contains("&lt;fail&gt;") && report.contains("&amp;") && report.contains("line2"), "first failure text kept: {report}");
+        let r = job_report(&log);
+        assert!(r.wrong.is_empty(), "{:?}", r.wrong);
+        assert_eq!(r.tests_run, Some(2), "same test count");
+        assert!(r.annotations.is_empty() && r.failed.is_empty(), "no failure: {:?} {:?}", r.annotations, r.failed);
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        let w = &r.warnings[0];
+        assert_eq!((w.kind.as_str(), w.test.as_str(), w.classname.as_deref(), w.retries), ("flaky", "bad", Some("probe"), 1));
+        assert_eq!((w.file.as_deref(), w.line), (Some("src/lib.rs"), Some(4)), "the first failure's text survived: {w:?}");
     }
 
     #[test]
@@ -8653,6 +8719,16 @@ test -z "$(git ls-remote origin)"
         until("the older run to take the head's outcome", || f.forge.ci_note(&f.bare, &older).unwrap().unwrap().status == "pass");
         assert_eq!(main_job(&f, &older, "e2e/suite").status, "pass");
         assert_eq!(main_job(&f, &older, "checks/check").summary.as_deref(), Some(superseded_by_head(&head).as_str()));
+    }
+
+    #[test]
+    fn a_queue_candidate_signal_cannot_come_from_a_profiles_own_env() {
+        let mut env = std::collections::BTreeMap::from([("MF_QUEUE_CANDIDATE".to_string(), "1".to_string()), ("KEEP".to_string(), "v".to_string())]);
+        set_queue_candidate_env(&mut env, false);
+        assert_eq!(env.get("MF_QUEUE_CANDIDATE"), None, "a branch or main run never carries the signal");
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("v"), "other profile env stays");
+        set_queue_candidate_env(&mut env, true);
+        assert_eq!(env.get("MF_QUEUE_CANDIDATE").map(String::as_str), Some("1"), "only mf sets it, to 1");
     }
 
     #[test]

@@ -268,7 +268,13 @@ fn a_queue_candidate_runs_there_too() {
     let gh = Fake::passing();
     let mut a = t.ask(&sha, "refs/heads/agent/x");
     a.candidate = Some("refs/mf/queue/3");
+    assert!(std::process::Command::new("git").arg("--git-dir").arg(&t.f.bare).args(["update-ref", "refs/mf/queue/3", &sha]).status().unwrap().success());
     assert!(matches!(go(&gh, &a, &t.log), Ran::Done(Outcome::Exited(0))));
+    let (commit, _) = gh.pushes.lock().unwrap()[0].clone();
+    let job_json: serde_json::Value = serde_json::from_str(&git_in(&t.f.bare, &["show", &format!("{commit}:{JOB_DIR}/job.json")])).unwrap();
+    assert_eq!(job_json["env"]["MF_QUEUE_CANDIDATE"], "1", "a candidate has the signal: {job_json}");
+    let keys: Vec<&String> = job_json["env"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["MF_BASE", "MF_JOB", "MF_QUEUE_CANDIDATE", "MF_REF", "MF_SHA"]);
     assert_eq!(gh.pushes.lock().unwrap().len(), 1);
 }
 
