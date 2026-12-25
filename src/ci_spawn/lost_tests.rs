@@ -90,6 +90,9 @@ struct Seen {
     refuse_first_delay: Option<Duration>,
     /// Its spawn time and delay, once spawned.
     refuse_first_at: Option<(Instant, Duration)>,
+    /// For `Says::UnknownThenRefused`: only list it refused once the test has set the room wait
+    /// and opened this gate, so a loaded machine can't fire the refusal before the wait is set.
+    refuse_first_enabled: bool,
 }
 
 /// A gateway that answers each spawn as `script` says (the last entry for every later one) and
@@ -211,7 +214,7 @@ fn scripted_gateway(feed: &Feed, dir: std::path::PathBuf, script: Vec<Says>, gra
                 }
                 "children" => {
                     g.children_calls += 1;
-                    let refused = g.refuse_first_at.is_some_and(|(at, delay)| at.elapsed() >= delay);
+                    let refused = g.refuse_first_enabled && g.refuse_first_at.is_some_and(|(at, delay)| at.elapsed() >= delay);
                     let list: Vec<Value> = g.boxes.iter().enumerate().map(|(i, b)| {
                         let ended = b.done.load(Ordering::SeqCst) || b.stopped;
                         if i == 0 && refused {
@@ -575,13 +578,19 @@ fn a_box_refused_for_room_at_the_no_run_deadline_keeps_its_place_and_is_not_aske
     let job = with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, "ci/test", || park_job_on(&r, feed, root.path(), "ci/test", "mf-ci-deadline", "true"));
     // The wait for room counts from parking: set it only once this attempt has asked for its first
     // box, or on a loaded machine the 1 ms wait is over before the first turn and no box is asked
-    // for at all (mf-hg1.2 review round 5).
+    // for at all (mf-hg1.2 review round 5). The fake refuses only after the wait is set too, so
+    // the refusal can't beat it on a loaded machine.
     let until = Instant::now() + Duration::from_secs(30);
     while seen.lock().unwrap().spawns.is_empty() {
         assert!(Instant::now() < until, "the first spawn was asked for");
         std::thread::sleep(Duration::from_millis(10));
     }
     set_test_room_wait(&gw, Duration::from_millis(1));
+    {
+        let mut g = seen.lock().unwrap();
+        g.refuse_first_at = Some((Instant::now(), Duration::ZERO));
+        g.refuse_first_enabled = true;
+    }
     let end = job.end.recv_timeout(Duration::from_secs(30)).expect("the job ends at its refusal for room");
     let e = end.expect_err("the job ends with no room, not the job's own result");
     assert!(format!("{e:#}").contains("no node had room for its box"), "{e:#}");
@@ -597,10 +606,10 @@ fn a_box_refused_for_room_at_the_no_run_deadline_keeps_its_place_and_is_not_aske
 }
 
 #[test]
-fn a_known_run_whose_deadline_probe_never_answers_is_asked_for_again_after_a_minute() {
+fn a_known_run_whose_deadline_probe_never_answers_is_asked_for_again_after_90_seconds() {
     // mf-hg1.2 review round 5: if the probing thread panics, probe_in_flight stays true and the
-    // known run's deadline would wait for its answer forever (up to the 1800 s start cap). Past a
-    // minute of grace, the deadline still expires and the box is asked for again.
+    // known run's deadline would wait for its answer forever (up to the 1800 s start cap). Past
+    // DEADLINE_PROBE_GRACE (90 s), the deadline still expires and the box is asked for again.
     let feed = Feed::start(0).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(File::create(dir.path().join("l")).unwrap()));
@@ -615,11 +624,12 @@ fn a_known_run_whose_deadline_probe_never_answers_is_asked_for_again_after_a_min
         start_timeout: Duration::from_secs(60), start_said: false, ended_at: None, started: false,
         spawned: Some(now - Duration::from_secs(120)), spawned_unix: 1,
     };
-    assert!(step(&mut w, &feed, now, &mut || {}).is_none(), "within the minute past its deadline, the probe answer is still waited for");
-    w.no_run_by = Some(now - Duration::from_secs(61));
+    w.no_run_by = Some(now - Duration::from_secs(90));
+    assert!(step(&mut w, &feed, now, &mut || {}).is_none(), "within the 90 s grace past its deadline, the probe answer is still waited for");
+    w.no_run_by = Some(now - Duration::from_secs(91));
     match step(&mut w, &feed, now, &mut || {}) {
         Some(Try::Lost(Some(run), _)) => assert_eq!(run, "run_01stuck"),
-        _ => panic!("past the minute of grace the deadline still expires it as lost"),
+        _ => panic!("past the 90 s of grace the deadline still expires it as lost"),
     }
     assert_ne!(feed.current_box("s-probe").0, "s-probe", "its old secret is revoked so the job can ask again");
 }

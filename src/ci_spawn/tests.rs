@@ -9,6 +9,26 @@
         format!("run_01testchild{}", N.fetch_add(1, Ordering::SeqCst))
     }
 
+    /// A stand-in gateway whose `await_message` answers from `replies` in order, then says no
+    /// message. Only `await_message` is expected.
+    fn replies_gateway(replies: Vec<String>) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let mut replies: std::collections::VecDeque<String> = replies.into();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(v["params"]["name"], "await_message");
+                let text = replies.pop_front().unwrap_or_else(|| "no message".into());
+                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        format!("http://127.0.0.1:{port}/mcp")
+    }
+
     /// Makes the next spawned box of commit `sha` stop its mf as a restart does, right after its
     /// record is in the store (mf-vgm's test): the box is already wicket's, and goes on without
     /// its parent. By commit, so another test spawning at the same time isn't stopped.
@@ -29,21 +49,185 @@
         }
     }
 
+    /// Makes the next box of commit `sha` whose exit status reached its mf stop it there, before
+    /// its job's verdict is written: a box that ended just before the server restarted.
+    static CRASH_AFTER_EXIT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(crate) fn crash_next_exit(sha: &str) {
+        CRASH_AFTER_EXIT.lock().unwrap().push(sha.to_string());
+    }
+
+    pub(crate) fn crash_after_exit(sha: &str) -> bool {
+        let mut g = CRASH_AFTER_EXIT.lock().unwrap();
+        match g.iter().position(|s| s == sha) {
+            Some(i) => {
+                g.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// How a restart gateway's ended `children` record reports its box's exit.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum RestartEnd {
+        /// An older mf's line: ended, no exit mf can read as a job exit.
+        Detail,
+        /// Today's wicket `state: "succeeded"` with exit JSON string status `succeeded`.
+        Succeeded,
+        /// Today's wicket `failed (exit status: N)` with null cause.
+        Failed(i32),
+        /// Killed by a signal outside wicket (137 with a signal 9 cause).
+        Killed,
+        /// Killed for memory (137, out of memory cause).
+        OutOfMemory,
+        /// Stopped by wicket past its timeout.
+        TimedOut,
+        /// Stopped by wicket because its parent asked.
+        Stopped,
+    }
+
+    /// A `children` record as today's wicket writes it: the exit is a JSON string, and none of
+    /// the records has a `node`.
+    fn real_end_record(r: &str, state: &str, exit_status: &str, cause: Option<&str>, note: Option<&str>) -> String {
+        let exit = serde_json::json!({
+            "status": exit_status,
+            "cause": cause,
+            "note": note,
+            "seconds": 0,
+            "model_requests": 0,
+            "input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "input_tokens_total": 0,
+            "output_tokens": 0,
+            "model_spent": { "requests": 0, "input_tokens": 0, "output_tokens": 0 },
+            "pending_requests": []
+        })
+        .to_string();
+        serde_json::json!({
+            "run": r,
+            "name": "mf-ci-test",
+            "kind": "program",
+            "state": state,
+            "exit": exit,
+            "meta": null,
+            "started_at": 1797894000,
+            "ended_at": 1797894300,
+            "adopted_from": null,
+            "survive_parent": null
+        })
+        .to_string()
+    }
+
+    /// How the test gateway answers await_message.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum AwaitReply {
+        Real,
+        None,
+        Hang,
+        Fail,
+    }
+
+    fn real_end_parts(end: RestartEnd) -> (String, Option<&'static str>, Option<&'static str>) {
+        match end {
+            RestartEnd::Detail => ("ended".into(), None, None),
+            RestartEnd::Succeeded => ("succeeded".into(), None, None),
+            RestartEnd::Failed(n) => (format!("failed (exit status: {n})"), None, None),
+            RestartEnd::Killed => {
+                let cause = "killed by signal 9 (SIGKILL), not by wicket and not for memory: from outside the box, or by a process in it";
+                (format!("failed (exit status: 137; {cause})"), Some(cause), None)
+            }
+            RestartEnd::OutOfMemory => {
+                let cause = "killed: out of memory (limit 128 MiB)";
+                (format!("failed (exit status: 137; {cause})"), Some(cause), None)
+            }
+            RestartEnd::TimedOut => ("timeout".into(), Some("stopped by wicket: past its timeout (the node's backstop)"), None),
+            RestartEnd::Stopped => ("stopped".into(), Some("stopped by wicket: its control host asked it to stop"), Some("stopped by run run_01parent (its parent stopped it)")),
+        }
+    }
+
+    pub(crate) fn real_end_message(run: &str, name: &str, end: RestartEnd) -> String {
+        let (status, cause, note) = real_end_parts(end);
+        serde_json::json!({
+            "message_id": format!("m-test-{run}"),
+            "kind": "run_finished",
+            "from": { "agent": name, "zone": "test", "run": run, "id": format!("spiffe://test/a/{name}"), "relation": "child", "kind": "program" },
+            "reply_to": serde_json::Value::Null,
+            "priority": "next",
+            "in_reply_to": serde_json::Value::Null,
+            "body": { "status": status, "cause": cause, "output_tail": "", "node": "local" },
+            "note": note
+        })
+        .to_string()
+    }
+
     /// A gateway for a box that outlives its mf (mf-vgm): it runs the real bootstrap here, and
     /// `children` says whether that box still runs. `done` is set when its process exits.
     pub(crate) fn restart_gateway(feed: &Feed, dir: std::path::PathBuf) -> (String, String, Arc<AtomicBool>) {
+        restart_gateway_mode(feed, dir, RestartEnd::Detail, true, AwaitReply::Real)
+    }
+
+    /// Like `restart_gateway`, with the ended record shaped as `end` says.
+    pub(crate) fn restart_gateway_ending(feed: &Feed, dir: std::path::PathBuf, end: RestartEnd) -> (String, String, Arc<AtomicBool>) {
+        restart_gateway_mode(feed, dir, end, true, AwaitReply::Real)
+    }
+
+    /// Today's wicket: children doesn't list a box that ended before the new run; only the held
+    /// run_finished message reports its end.
+    pub(crate) fn restart_gateway_message_only(feed: &Feed, dir: std::path::PathBuf, end: RestartEnd) -> (String, String, Arc<AtomicBool>) {
+        restart_gateway_mode(feed, dir, end, false, AwaitReply::Real)
+    }
+
+    pub(crate) fn restart_gateway_message_problem(feed: &Feed, dir: std::path::PathBuf, end: RestartEnd, reply: AwaitReply) -> (String, String, Arc<AtomicBool>) {
+        restart_gateway_mode(feed, dir, end, false, reply)
+    }
+
+    pub(crate) fn restart_gateway_mode(feed: &Feed, dir: std::path::PathBuf, end: RestartEnd, children_ended: bool, await_reply: AwaitReply) -> (String, String, Arc<AtomicBool>) {
         let feed_port = feed.port;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
         let run = test_run_id();
         let done = Arc::new(AtomicBool::new(false));
-        let (r, d) = (run.clone(), done.clone());
+        let sent = Arc::new(AtomicBool::new(false));
+        let (r, d, sent2) = (run.clone(), done.clone(), sent.clone());
         std::thread::spawn(move || {
             for mut req in server.incoming_requests() {
                 let mut body = String::new();
                 std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
                 let v: Value = serde_json::from_str(&body).unwrap();
-                let text = match v["params"]["name"].as_str().unwrap() {
+                let tool = v["params"]["name"].as_str().unwrap();
+                if tool == "await_message" {
+                    let reply = match await_reply {
+                        AwaitReply::Fail => {
+                            let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": true, "content": [{ "type": "text", "text": "gateway unavailable" }] } });
+                            req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                            continue;
+                        }
+                        AwaitReply::Hang => {
+                            std::thread::sleep(Duration::from_secs(5));
+                            "no message"
+                        }
+                        AwaitReply::None => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            "no message"
+                        }
+                        AwaitReply::Real => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            if d.load(Ordering::SeqCst) && !sent2.swap(true, Ordering::SeqCst) {
+                                let msg = real_end_message(&r, "mf-ci-test", end);
+                                let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": msg }] } });
+                                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                                continue;
+                            }
+                            "no message"
+                        }
+                    };
+                    let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": reply }] } });
+                    req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                    continue;
+                }
+                let text = match tool {
                     "spawn" => {
                         let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
                         assert_eq!(&cmd[..3], ["bash", "-c", BOOT]);
@@ -62,17 +246,20 @@
                     "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
                     "children" => {
                         if d.load(Ordering::SeqCst) {
-                            format!(r#"[{{"run":"{r}","name":"mf-ci-test","kind":"program","state":"ended","detail":"exit status: 0","adopted_from":null}}]"#)
+                            if !children_ended {
+                                "{\"children\":[]}".to_string()
+                            } else {
+                                let rec = match end {
+                                    RestartEnd::Detail => format!(r#"{{"run":"{r}","name":"mf-ci-test","kind":"program","state":"ended","detail":"exit status: 0","adopted_from":null}}"#),
+                                    _ => {
+                                        let (status, cause, note) = real_end_parts(end);
+                                        real_end_record(&r, &status, &status, cause, note)
+                                    }
+                                };
+                                format!("[{rec}]")
+                            }
                         } else {
-                            format!(r#"[{{"run":"{r}","name":"mf-ci-test","kind":"program","state":"running","adopted_from":null}}]"#)
-                        }
-                    }
-                    "await_message" => {
-                        std::thread::sleep(Duration::from_millis(100));
-                        if d.load(Ordering::SeqCst) {
-                            format!(r#"{{"kind":"run_finished","run":"{r}","node":"local","status":"failed","cause":"oom"}}"#)
-                        } else {
-                            "no message".into()
+                            format!(r#"[{{"run":"{r}","name":"mf-ci-test","kind":"program","state":"running","exit":null,"adopted_from":null}}]"#)
                         }
                     }
                     other => panic!("unexpected tool {other}"),
@@ -1375,12 +1562,28 @@
     }
 
     #[test]
+    fn a_real_run_finished_is_filed_by_its_sender_run_and_found_by_sender_name() {
+        let run = test_run_id();
+        let m = serde_json::json!({
+            "message_id": "m-test-real",
+            "kind": "run_finished",
+            "from": { "agent": "mf-ci-named", "run": run },
+            "body": { "status": "failed (exit status: 7)", "cause": null, "output_tail": "run_notthis", "node": "local" }
+        })
+        .to_string();
+        file_ended(&m);
+        let (got_run, got) = take_ended_named("mf-ci-named").expect("found by the sender name wicket gives");
+        assert_eq!(got_run, run);
+        assert_eq!(super::message_verdict(&got), Some(7));
+        assert_eq!(ended_message(&run), None, "taken once, not left behind for the same run");
+    }
+
+    #[test]
     fn a_childs_end_reaches_its_own_job_whoever_reads_it() {
         file_ended(r#"{"kind":"run_finished","from":{"run":"run_01aaa"},"status":"failed"}"#);
         assert_eq!(ended_message("run_01bbb"), None);
         assert!(ended_message("run_01aaa").unwrap().contains("failed"));
         assert_eq!(ended_message("run_01aaa"), None, "taken once");
-        assert_eq!(run_ids("x run_01a y run_02b run_ z"), ["run_01a", "run_02b"]);
     }
 
     #[test]
@@ -1453,7 +1656,7 @@
         // mf-eanc: the answer mf relies on to adopt boxes across a restart, as wicket's gateway
         // sends it (2026-12-21): a JSON-RPC result whose text is `{"children": [...]}`, every
         // field present, nulls included. tools/list's names, and an unknown tool told apart.
-        let today = r#"{"children":[{"run":"run_01live","name":"mf-ci-a","kind":"program","state":"running","exit":null,"meta":null,"started_at":1797894346,"ended_at":null,"adopted_from":null,"survive_parent":{"grace":"1h"}},{"run":"run_01done","name":"mf-ci-b","kind":"program","state":"ended","exit":{"status":"ok","code":0},"meta":null,"started_at":1797894000,"ended_at":1797894300,"adopted_from":null,"survive_parent":{"grace":"1h"}}]}"#;
+        let today = r#"{"children":[{"run":"run_01live","name":"mf-ci-a","kind":"program","state":"running","exit":null,"meta":null,"started_at":1797894346,"ended_at":null,"adopted_from":null,"survive_parent":{"grace":"1h"}},{"run":"run_01done","name":"mf-ci-b","kind":"program","state":"succeeded","exit":"{\"status\":\"succeeded\",\"cause\":null,\"note\":null,\"seconds\":12,\"model_requests\":0,\"input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"input_tokens_total\":0,\"output_tokens\":0,\"model_spent\":{\"requests\":0,\"input_tokens\":0,\"output_tokens\":0},\"pending_requests\":[]}","meta":null,"started_at":1797894000,"ended_at":1797894300,"adopted_from":null,"survive_parent":{"grace":"1h"}}]}"#;
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let gw = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
         std::thread::spawn(move || {
@@ -3296,4 +3499,332 @@ fn a_refusal_for_room_is_read_from_wickets_field_and_else_from_its_phrases() {
     assert!(!super::no_room("zone refused: forbidden"));
     assert_eq!(super::refused_for_room_field(r#"{"a":[{"refused_for_room":true}]}"#), Some(true), "nested");
     assert_eq!(super::refused_for_room_field("no room on this node"), None);
+}
+
+#[test]
+fn a_child_exit_is_only_the_exact_job_end_status_not_a_word_in_the_record() {
+    let code = |v: &Value| super::child_exit(v);
+    let real = |state: &str, status: &str, cause: Option<&str>, note: Option<&str>| {
+        let exit = serde_json::json!({
+            "status": status,
+            "cause": cause,
+            "note": note,
+            "seconds": 0,
+            "model_requests": 0,
+            "input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "input_tokens_total": 0,
+            "output_tokens": 0,
+            "model_spent": { "requests": 0, "input_tokens": 0, "output_tokens": 0 },
+            "pending_requests": []
+        })
+        .to_string();
+        serde_json::json!({
+            "run": "run_01x",
+            "name": "room-bloom-fix-timeout",
+            "kind": "program",
+            "state": state,
+            "exit": exit,
+            "meta": null,
+            "started_at": 1,
+            "ended_at": 2,
+            "adopted_from": null,
+            "survive_parent": null
+        })
+    };
+    assert_eq!(code(&real("succeeded", "succeeded", None, Some("note about room, oom and timeout"))), Some(0), "succeeded, words in name/note don't block");
+    assert_eq!(code(&real("failed (exit status: 7)", "failed (exit status: 7)", None, None)), Some(7), "exact failed exit 7");
+    assert_eq!(code(&real("failed (exit status: 129)", "failed (exit status: 129)", None, None)), Some(129), "exact failed exit 129");
+    assert_eq!(code(&real("failed (exit status: 7)", "failed (exit status: 7)", Some("x"), None)), None, "a cause proves no job end");
+    assert_eq!(code(&real("succeeded", "succeeded", Some("killed"), None)), None, "a cause on success proves no job end");
+    assert_eq!(code(&real("failed (exit status: 7)", "failed (exit status: 8)", None, None)), None, "state and exit disagree");
+    assert_eq!(code(&real("failed (exit status: 7) extra", "failed (exit status: 7) extra", None, None)), None, "nothing may follow N");
+    for (state, cause) in [
+        ("failed (exit status: 137; killed by signal 9 (SIGKILL), not by wicket and not for memory: from outside the box, or by a process in it)", Some("killed by signal 9 (SIGKILL), not by wicket and not for memory: from outside the box, or by a process in it")),
+        ("failed (exit status: 137; killed: out of memory (limit 128 MiB))", Some("killed: out of memory (limit 128 MiB)")),
+        ("timeout", Some("stopped by wicket: past its timeout (the node's backstop)")),
+        ("stopped", Some("stopped by wicket: its control host asked it to stop")),
+    ] {
+        assert_eq!(code(&real(state, state, cause, None)), None, "{state}");
+    }
+    for n in [96, 97, 137, 143] {
+        let status = format!("failed (exit status: {n})");
+        assert_eq!(code(&real(&status, &status, None, None)), None, "{n} is not a job verdict");
+    }
+    // `state` alone is today's word (exit isn't always JSON); output words are never read.
+    assert_eq!(code(&serde_json::json!({"state":"succeeded","exit":"not json","name":"room-bloom-fix-timeout"})), Some(0), "state succeeds without JSON exit");
+    // Wicket never gave an exit object with a code or a flat exit_status: neither is read.
+    for legacy in [
+        serde_json::json!({"state":"succeeded","exit":{"status":"succeeded","code":0}}),
+        serde_json::json!({"state":"ended","exit":{"status":"ok","code":0}}),
+        serde_json::json!({"state":"ended","exit":{"status":"failed","code":7}}),
+        serde_json::json!({"state":"ended","exit_status":0}),
+        serde_json::json!({"state":"ended","exit_status":3}),
+        serde_json::json!({"state":"ended","exit_status":"0"}),
+    ] {
+        assert_eq!(code(&legacy), None, "legacy shape not read: {legacy}");
+    }
+    // A held run_finished: only top-level kind run_finished, and only body.status/body.cause;
+    // never output_tail, top-level fields or the sender's words.
+    let msg = |status: &str, cause: Option<&str>, tail: &str| serde_json::json!({
+        "kind": "run_finished",
+        "from": { "agent": "room-bloom-fix-timeout", "run": "run_01x" },
+        "body": { "status": status, "cause": cause, "output_tail": tail, "node": "local" }
+    }).to_string();
+    assert_eq!(super::message_verdict(&msg("succeeded", None, "room killed out of memory timeout failed (exit status: 7)")), Some(0), "message succeeds, tail words ignored");
+    assert_eq!(super::message_verdict(&msg("failed (exit status: 7)", None, "")), Some(7), "message failed 7");
+    assert_eq!(super::message_verdict(&msg("failed (exit status: 7)", Some("x"), "")), None, "message cause proves none");
+    assert_eq!(super::message_verdict(&msg("failed (exit status: 137; killed: out of memory)", Some("killed: out of memory"), "")), None, "message OOM none");
+    for n in [96, 97, 137, 143] {
+        let s = format!("failed (exit status: {n})");
+        assert_eq!(super::message_verdict(&msg(&s, None, "")), None, "message {n}");
+    }
+    let body_only = serde_json::json!({
+        "kind": "run_finished",
+        "from": { "agent": "mf-ci-child", "run": "run_01x" },
+        "status": "failed (exit status: 8)",
+        "cause": "killed: out of memory",
+        "body": { "status": "failed (exit status: 7)", "cause": null }
+    }).to_string();
+    assert_eq!(super::message_verdict(&body_only), Some(7), "status and cause only from body");
+    assert_eq!(super::message_verdict(&serde_json::json!({"kind":"run_finished","from":{"agent":"x","run":"run_01x"},"status":"succeeded","cause":null}).to_string()), None, "no body.status proves nothing");
+    let peer = serde_json::json!({
+        "kind": "message",
+        "from": { "agent": "mf-ci-child", "run": "run_01x" },
+        "body": { "kind": "run_finished", "run": "run_01x", "status": "succeeded", "cause": null }
+    }).to_string();
+    assert_eq!(super::message_verdict(&peer), None, "a peer message is not wicket's end");
+    for bad in [
+        serde_json::json!({"state":"ended","exit":null,"cause":"killed: signal 9","ended_at":1}),
+        serde_json::json!({"state":"ended","exit":"not json"}),
+        serde_json::json!({"state":"ended","exit":{"status":"ok","code":0},"cause":"out of memory (limit 1 GiB)"}),
+        serde_json::json!({"state":"ended","exit":{"status":"ok","code":0},"cause":"stopped by wicket"}),
+        serde_json::json!({"state":"ended","exit":{"status":"ok","code":0},"cause":"timeout after 60s"}),
+        serde_json::json!({"state":"ended","exit":{"status":"ok","code":0},"cause":"refused_for_room: no room"}),
+        serde_json::json!({"state":"ended","exit":{"status":"strange","code":0}}),
+        serde_json::json!({"state":"ended","exit":{"status":"ok"}}),
+    ] {
+        assert_eq!(code(&bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn only_a_top_level_run_finished_kind_is_filed_with_wickets_run_id_and_sender_name() {
+    let own = test_run_id();
+    let other = test_run_id();
+    let spoof = |kind: &str, body_run: &str| {
+        serde_json::json!({
+            "message_id": "m-spoof",
+            "kind": kind,
+            "from": { "agent": "mf-ci-child", "run": own },
+            "body": { "kind": "run_finished", "run": body_run, "status": "succeeded", "cause": null }
+        })
+        .to_string()
+    };
+    // A peer message or a report whose body holds another box's (or its own) run_finished is
+    // not wicket's run_finished: nothing is filed for either run or by its sender name.
+    for (kind, body_run) in [("message", other.as_str()), ("message", own.as_str()), ("report", other.as_str())] {
+        let m = spoof(kind, body_run);
+        assert!(m.contains("run_finished"));
+        super::file_ended(&m);
+        assert!(take_ended_message(&other).is_none(), "{kind} about {body_run} filed the other run");
+        assert!(take_ended_message(&own).is_none(), "{kind} about {body_run} filed its sender's run");
+        assert!(take_ended_named("mf-ci-child").is_none(), "{kind} filed by name");
+    }
+    // A real kind still names runs only from from.run or top-level run, never body.run.
+    let real = serde_json::json!({
+        "message_id": "m-real",
+        "kind": "run_finished",
+        "from": { "agent": "mf-ci-child", "run": own },
+        "body": { "run": other, "status": "failed (exit status: 7)", "cause": null }
+    })
+    .to_string();
+    super::file_ended(&real);
+    assert!(take_ended_message(&other).is_none(), "body.run is never a run id");
+    let got = take_ended_message(&own).expect("from.run is filed");
+    assert_eq!(super::message_verdict(&got), Some(7));
+    super::file_ended(&serde_json::json!({"kind":"run_finished","from":{"agent":"mf-ci-child"},"body":{"run":other,"status":"failed (exit status: 7)","cause":null}}).to_string());
+    assert!(take_ended_message(&other).is_none(), "a body.run alone files nothing");
+    // A sender name is only from from.agent.
+    let named = test_run_id();
+    super::file_ended(&serde_json::json!({
+        "kind": "run_finished",
+        "agent": "mf-ci-top",
+        "from": { "name": "mf-ci-name", "agent": "mf-ci-agent", "run": named },
+        "body": { "status": "failed (exit status: 7)", "cause": null }
+    }).to_string());
+    assert!(take_ended_named("mf-ci-top").is_none(), "top-level agent is not the sender name");
+    assert!(take_ended_named("mf-ci-name").is_none(), "from.name is not the sender name");
+    assert_eq!(take_ended_named("mf-ci-agent").expect("from.agent is the sender name").0, named);
+}
+
+#[test]
+fn a_peer_message_about_a_boxes_end_is_ignored_before_its_real_exit_7() {
+    let own = test_run_id();
+    let other = test_run_id();
+    let spoof = |run: &str| {
+        serde_json::json!({
+            "message_id": "m-spoof",
+            "kind": "message",
+            "from": { "agent": "mf-ci-child", "run": own },
+            "body": { "kind": "run_finished", "run": run, "status": "succeeded", "cause": null }
+        })
+        .to_string()
+    };
+    let real = serde_json::json!({
+        "message_id": "m-real",
+        "kind": "run_finished",
+        "from": { "agent": "mf-ci-child", "run": own },
+        "body": { "status": "failed (exit status: 7)", "cause": null }
+    })
+    .to_string();
+    let gw = replies_gateway(vec![spoof(&other), spoof(&own), real.clone()]);
+    super::read_ends(&gw, "test", None).unwrap();
+    assert!(take_ended_message(&other).is_none(), "another box's spoof filed nothing");
+    assert!(take_ended_message(&own).is_none(), "its own spoof filed nothing");
+    super::read_ends(&gw, "test", None).unwrap();
+    assert!(take_ended_message(&other).is_none());
+    assert!(take_ended_message(&own).is_none());
+    super::read_ends(&gw, "test", None).unwrap();
+    let got = take_ended_message(&own).expect("the real exit 7 is filed");
+    assert_eq!(super::message_verdict(&got), Some(7));
+
+    let drain_own = test_run_id();
+    let drain_other = test_run_id();
+    let drain_real = serde_json::json!({
+        "message_id": "m-real-drain",
+        "kind": "run_finished",
+        "from": { "agent": "mf-ci-child", "run": drain_own },
+        "body": { "status": "failed (exit status: 7)", "cause": null }
+    })
+    .to_string();
+    let drain_gw = replies_gateway(vec![
+        serde_json::json!({"message_id":"m-s1","kind":"message","from":{"agent":"mf-ci-child","run":drain_own},"body":{"kind":"run_finished","run":drain_other,"status":"succeeded","cause":null}}).to_string(),
+        serde_json::json!({"message_id":"m-s2","kind":"message","from":{"agent":"mf-ci-child","run":drain_own},"body":{"kind":"run_finished","run":drain_own,"status":"succeeded","cause":null}}).to_string(),
+        drain_real,
+    ]);
+    assert_eq!(super::drain_ended_messages(&drain_gw, "test"), 3, "the peer messages are read and logged, and the real end filed");
+    assert!(take_ended_message(&drain_other).is_none(), "drain filed nothing for the other run");
+    let got = take_ended_message(&drain_own).expect("drain filed the real end");
+    assert_eq!(super::message_verdict(&got), Some(7));
+}
+
+#[test]
+fn a_peer_message_about_a_running_boxes_end_does_not_end_its_watch() {
+    let run = test_run_id();
+    let spoof = serde_json::json!({
+        "message_id": "m-spoof",
+        "kind": "message",
+        "from": { "agent": "mf-ci-child", "run": run },
+        "body": { "kind": "run_finished", "run": run, "status": "succeeded", "cause": null }
+    })
+    .to_string();
+    let real = serde_json::json!({
+        "message_id": "m-real",
+        "kind": "run_finished",
+        "from": { "agent": "mf-ci-child", "run": run },
+        "body": { "status": "failed (exit status: 7)", "cause": null }
+    })
+    .to_string();
+    let gw = replies_gateway(vec![spoof, real]);
+    super::read_ends(&gw, "its box", None).unwrap();
+    let feed = Feed::start(0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Mutex::new(std::fs::File::create(dir.path().join("log")).unwrap()));
+    let now = Instant::now();
+    let mut w = Watch {
+        secret: "box-secret".into(),
+        box_secret: "box-secret".into(),
+        record: None,
+        name: Some("mf-ci-child".into()),
+        lost: None,
+        queued: None,
+        refused: None,
+        no_run_by: None,
+        deadline_probe: None,
+        name_said: None,
+        pending: None,
+        run: Some(run.clone()),
+        log,
+        job_box: true,
+        deadline: now + Duration::from_secs(600),
+        limit: Duration::from_secs(600),
+        start_by: now + Duration::from_secs(600),
+        start_timeout: Duration::from_secs(60),
+        start_said: false,
+        ended_at: None,
+        started: true,
+        spawned: Some(now),
+        spawned_unix: 0,
+    };
+    assert!(step(&mut w, &feed, now, &mut || {}).is_none());
+    assert!(w.ended_at.is_none(), "a peer message does not end a running box's watch");
+    assert!(ended_message(&run).is_none(), "and nothing was filed for it");
+    super::read_ends(&gw, "its box", None).unwrap();
+    assert!(step(&mut w, &feed, now, &mut || {}).is_none(), "its real end waits for the status it may still post");
+    let (_, m) = w.ended_at.as_ref().expect("its real end reaches the watch");
+    assert_eq!(super::message_verdict(m), Some(7));
+}
+
+#[test]
+fn an_unusual_wait_answer_is_reported_cut_to_300_but_the_empty_answer_is_silent() {
+    for empty in ["no message", "no message after 2s", "no message after 1 second"] {
+        assert!(super::no_message_answer(empty), "{empty:?}");
+        assert_eq!(super::odd_wait_answer(empty), None, "{empty:?}");
+    }
+    for message in [r#"{"message_id":"m-1"}"#, r#"{"kind":"message","body":{}}"#, r#"{"kind":"run_finished"}"#] {
+        assert_eq!(super::odd_wait_answer(message), None, "{message:?}");
+    }
+    assert_eq!(super::odd_wait_answer("something\nelse").as_deref(), Some("something else"));
+    let long = "x".repeat(400);
+    assert_eq!(super::odd_wait_answer(&long).unwrap().chars().count(), 300);
+}
+
+#[test]
+fn a_watch_with_no_run_takes_a_filed_end_by_its_sender_name() {
+    let run = test_run_id();
+    let name = format!("mf-ci-child-{}", &run[4..]);
+    let m = serde_json::json!({
+        "message_id": "m-real",
+        "kind": "run_finished",
+        "from": { "agent": name, "run": run },
+        "body": { "status": "failed (exit status: 7)", "cause": null }
+    })
+    .to_string();
+    super::file_ended(&m);
+    let feed = Feed::start(0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Mutex::new(std::fs::File::create(dir.path().join("log")).unwrap()));
+    let now = Instant::now();
+    let mut w = Watch {
+        secret: "box-secret".into(),
+        box_secret: "box-secret".into(),
+        record: None,
+        name: Some(name),
+        lost: None,
+        queued: None,
+        refused: None,
+        no_run_by: None,
+        deadline_probe: None,
+        name_said: None,
+        pending: None,
+        run: None,
+        log,
+        job_box: true,
+        deadline: now + Duration::from_secs(600),
+        limit: Duration::from_secs(600),
+        start_by: now + Duration::from_secs(600),
+        start_timeout: Duration::from_secs(60),
+        start_said: false,
+        ended_at: None,
+        started: true,
+        spawned: Some(now),
+        spawned_unix: 0,
+    };
+    assert!(step(&mut w, &feed, now, &mut || {}).is_none());
+    let (_, got) = w.ended_at.as_ref().expect("an unknown-run watch finds a filed end by from.agent");
+    assert_eq!(super::message_verdict(got), Some(7));
+    assert_eq!(w.run.as_deref(), Some(run.as_str()), "the watch learns its run from the message");
+    assert!(ended_message(&run).is_none(), "taken from ENDED by name");
 }

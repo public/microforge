@@ -73,6 +73,41 @@ impl LiveRun {
 /// queue saves its candidate before it spools the run, but a step may be mid-way.
 const CANDIDATE_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
 
+/// The merge queue candidates a run may belong to, read once. `known` is false when the queue
+/// couldn't be read: a queue that can't be read is not an empty one (mf-4czk).
+pub(crate) struct QueueCandidates {
+    pub(crate) known: bool,
+    pub(crate) candidates: Vec<(String, String)>,
+}
+
+/// Reads a merge queue's rebased candidates, plus the checks a held queue's main run is.
+pub(crate) fn queue_candidates(forge: &Forge) -> anyhow::Result<QueueCandidates> {
+    let mut candidates: Vec<(String, String)> = crate::merge_queue::load(forge)?.into_iter().filter(|e| e.open() && e.state == "rebased").filter_map(|e| e.sha.map(|s| (e.repo, s))).collect();
+    // A held queue's run of main alone (mf-zy1d) is the queue's too.
+    candidates.extend(crate::merge_queue::hold::checks(forge));
+    Ok(QueueCandidates { known: true, candidates })
+}
+
+/// Why a branch or merge queue run is no longer wanted, as the live sweep and a restart's
+/// adoption both decide it: a branch's commit its branch no longer points at, or a queue run's
+/// commit that is no open entry's current candidate (never inside `CANDIDATE_GRACE` of its start).
+/// None when it is still wanted, unknown, or too new to tell. Not for a run on main.
+pub(crate) fn branch_or_queue_unwanted(forge: &Forge, repo_name: &str, sha: &str, git_ref: &str, queue: bool, age: Duration, queue_state: &QueueCandidates) -> Option<String> {
+    if queue {
+        if !queue_state.known || age < CANDIDATE_GRACE || queue_state.candidates.iter().any(|(r, s)| r == repo_name && s == sha) {
+            return None;
+        }
+        return Some(format!("superseded: {} is no longer a merge queue candidate", &sha[..12.min(sha.len())]));
+    }
+    let Ok(repo) = forge.repo(repo_name) else { return None };
+    // A read that fails is not a branch that moved.
+    let Ok(head) = git::resolve(&repo, git_ref) else { return None };
+    if head.as_deref() == Some(sha) {
+        return None;
+    }
+    Some(format!("superseded: {} no longer points at {}", git_ref.trim_start_matches("refs/heads/"), &sha[..12.min(sha.len())]))
+}
+
 /// Stops the runs nobody needs (mf-b5a): a branch's run of a commit its branch no longer points at
 /// (pushed again, or deleted), and a merge queue run of a commit that is no open entry's current
 /// candidate (replaced, or dropped). Never a queue's current candidate. A stopped run's boxes
@@ -83,17 +118,13 @@ pub fn cancel_unneeded(forge: &Forge) -> usize {
     let mut n = 0;
     // A queue that can't be read is not an empty one (mf-4czk): with no candidates known, every
     // live queue run would be stopped as superseded. Queue runs are left alone then.
-    let mut queue_known = true;
-    let mut candidates: Vec<(String, String)> = match crate::merge_queue::load(forge) {
-        Ok(v) => v.into_iter().filter(|e| e.open() && e.state == "rebased").filter_map(|e| e.sha.map(|s| (e.repo, s))).collect(),
+    let queue_state = match queue_candidates(forge) {
+        Ok(q) => q,
         Err(e) => {
             eprintln!("mf ci: cancelling unneeded runs: reading the merge queue: {e}; leaving every queue run alone");
-            queue_known = false;
-            vec![]
+            QueueCandidates { known: false, candidates: vec![] }
         }
     };
-    // A held queue's run of main alone (mf-zy1d) is the queue's too.
-    candidates.extend(crate::merge_queue::hold::checks(forge));
     // Read before the lock: a repo read under it would hold up every run starting or ending.
     // repo, sha, ref, a queue run's, since, a main run's jobs, and those a stop lets finish
     type Seen = (String, String, String, bool, Instant, Option<Vec<String>>, Vec<String>);
@@ -127,19 +158,9 @@ pub fn cancel_unneeded(forge: &Forge) -> usize {
             crate::ci::superseded_by_head(&head)
         } else if git_ref == MAIN {
             continue;
-        } else if queue {
-            if !queue_known || since.elapsed() < CANDIDATE_GRACE || candidates.iter().any(|(r, s)| *r == repo_name && *s == sha) {
-                continue;
-            }
-            format!("superseded: {} is no longer a merge queue candidate", &sha[..12.min(sha.len())])
         } else {
-            let Ok(repo) = forge.repo(&repo_name) else { continue };
-            // A read that fails is not a branch that moved.
-            let Ok(head) = git::resolve(&repo, &git_ref) else { continue };
-            if head.as_deref() == Some(sha.as_str()) {
-                continue;
-            }
-            format!("superseded: {} no longer points at {}", git_ref.trim_start_matches("refs/heads/"), &sha[..12.min(sha.len())])
+            let Some(why) = branch_or_queue_unwanted(forge, &repo_name, &sha, &git_ref, queue, since.elapsed(), &queue_state) else { continue };
+            why
         };
         // The wakes run after the lock: a run moving forward may itself list or unlist runs.
         let mut wakes = vec![];

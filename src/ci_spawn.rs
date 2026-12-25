@@ -442,7 +442,7 @@ pub struct Fetch {
 
 
 /// How a job in a child box ended, as mf saw it.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Ended {
     /// The job posted its exit status.
     Exited(i32),
@@ -1697,19 +1697,6 @@ struct EndedMap {
 static ENDED: Mutex<Option<EndedMap>> = Mutex::new(None);
 const ENDED_MAX: usize = 4096;
 
-fn run_ids(s: &str) -> Vec<String> {
-    let mut out = vec![];
-    let mut rest = s;
-    while let Some(i) = rest.find("run_") {
-        let id: String = rest[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-        rest = &rest[i + id.len().max(4)..];
-        if id.len() > 4 {
-            out.push(id);
-        }
-    }
-    out
-}
-
 fn insert_ended(ended: &mut EndedMap, id: String, m: &str) {
     if ended.entries.len() >= ENDED_MAX
         && !ended.entries.contains_key(&id)
@@ -1722,10 +1709,47 @@ fn insert_ended(ended: &mut EndedMap, id: String, m: &str) {
     ended.entries.insert(id, (m.to_string(), seq));
 }
 
-fn file_ended(m: &str) {
+/// The run a wicket `run_finished` names: `from.run` on today's wicket, or the top-level `run`
+/// (mf's own via-children entries have it there). Never `body.run`: the sender writes the body.
+fn message_run_ids(v: &Value) -> Vec<String> {
+    let mut ids = vec![];
+    for id in [v.get("from").and_then(|f| f.get("run")), v.get("run")].into_iter().flatten().filter_map(Value::as_str) {
+        if id.starts_with("run_") && id.len() > 4 && !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// Wicket's own `run_finished`, and nothing else: a JSON object whose top-level `kind` is
+/// exactly `run_finished`. A peer's message says `message`, a report `report`, whatever its body
+/// holds. Only this decides that a message is an end (mf-hg1.1 review round 4).
+fn run_finished(m: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(m).ok()?;
+    (v.get("kind").and_then(Value::as_str) == Some("run_finished")).then_some(v)
+}
+
+/// Whether an `await_message` answer is a message at all (not wicket saying there is none): a
+/// JSON object with a message id or kind. Used only to log what is not its end.
+fn is_message(m: &str) -> bool {
+    serde_json::from_str::<Value>(m).ok().is_some_and(|v| v.get("message_id").is_some() || v.get("kind").is_some())
+}
+
+pub(crate) fn file_ended(m: &str) {
+    let Some(v) = run_finished(m) else {
+        // Everything else is logged as not its end, never filed.
+        eprintln!("mf ci: a message, not its end (not filed): {}", m.chars().take(300).collect::<String>());
+        return;
+    };
+    let ids = message_run_ids(&v);
+    if ids.is_empty() {
+        // Reading takes the message away: never drop it silently.
+        eprintln!("mf ci: a run_finished message naming no run id was read (not filed): {}", m.chars().take(300).collect::<String>());
+        return;
+    }
     let mut g = ENDED.lock().unwrap();
     let ended = g.get_or_insert_with(|| EndedMap { entries: HashMap::new(), next: 0 });
-    for id in run_ids(m) {
+    for id in ids {
         // Whole: wicket's run_finished is JSON, and its cause (e.g. "no room on this node") can
         // come after the first few hundred characters. The log trims it.
         insert_ended(ended, id, m);
@@ -1734,6 +1758,29 @@ fn file_ended(m: &str) {
 
 fn ended_message(run: &str) -> Option<String> {
     ENDED.lock().unwrap().as_mut().and_then(|e| e.entries.remove(run)).map(|(m, _)| m)
+}
+
+pub(crate) fn take_ended_message(run: &str) -> Option<String> {
+    ended_message(run)
+}
+
+/// A filed run_finished whose sender name (wicket's `from.agent`, and nowhere else) is `name`: a
+/// box whose record was written before its run id was learned.
+pub(crate) fn take_ended_named(name: &str) -> Option<(String, String)> {
+    let mut g = ENDED.lock().unwrap();
+    let e = g.as_mut()?;
+    let key = e.entries.iter().find_map(|(run, (m, _))| {
+        let v = run_finished(m)?;
+        let who = v.get("from")?.get("agent")?.as_str()?;
+        (who == name).then(|| run.clone())
+    })?;
+    e.entries.remove(&key).map(|(m, _)| (key, m))
+}
+
+/// Drops a run's filed end message: a box already resumed from wicket's children must not
+/// leave its old run_finished to end a later box of the same run.
+pub(crate) fn forget_ended(run: &str) {
+    ENDED.lock().unwrap().as_mut().map(|e| e.entries.remove(run));
 }
 
 /// A spawn's answer for a log line (mf-hg1.3): on one line, at most 400 characters, each of
@@ -2092,7 +2139,7 @@ fn child_limits(child: &Child, box_timeout: Duration) -> Value {
 
 /// How a box ended, and the node it ran on (spawn's answer, else its run_finished; None with an
 /// older wicket that names neither).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BoxEnd {
     pub ended: Ended,
     /// Its box fetched its payload, as the feed recorded it: the job started (mf-gdya review: an
@@ -4527,6 +4574,12 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         }
     }
     if let Some(c) = feed.exit(&w.secret) {
+        #[cfg(test)]
+        if let Some(rec) = &w.record
+            && tests::crash_after_exit(&rec.job.sha)
+        {
+            panic!("test: the server stops after its box posted its exit");
+        }
         forget_step_row(w);
         return Some(Try::Ended(Ended::Exited(c)));
     }
@@ -4542,14 +4595,22 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         return Some(Try::NoRoom(why));
     }
     // Only this box's own end: whichever thread reads a message files a run_finished under the runs
-    // it names, and each box looks for its own. Without a run id from spawn, mf waits for the
-    // status or the deadline. Read before the deadline below so a refusal for room filed by the
-    // deadline's state probe keeps its place (mf-hg1.2).
-    if w.ended_at.is_none()
-        && let Some(m) = w.run.as_deref().and_then(ended_message)
-    {
-        feed.note_node(&w.secret, node_of_end(&m));
-        w.ended_at = Some((now, m));
+    // it names, and each box looks for its own. A box whose run id was never learned finds its end
+    // by the sender name wicket gives (from.agent), so an end filed while its run is unknown is
+    // not lost. Read before the deadline below so a refusal for room filed by the deadline's
+    // state probe keeps its place (mf-hg1.2).
+    if w.ended_at.is_none() {
+        let found = match w.run.clone() {
+            Some(run) => ended_message(&run).map(|m| (None, m)),
+            None => w.name.as_deref().and_then(take_ended_named).map(|(run, m)| (Some(run), m)),
+        };
+        if let Some((run, m)) = found {
+            if let Some(run) = run {
+                w.learned_run(run);
+            }
+            feed.note_node(&w.secret, node_of_end(&m));
+            w.ended_at = Some((now, m));
+        }
     }
     // Its spawn's answer named no run, and its own deadline passed (mf-hg1.3 review): decide now.
     // A box that fetched in the meantime runs the job (above); one that hasn't is asked for again,
@@ -4637,12 +4698,97 @@ fn read_ends(gateway: &str, waiting_for: &str, budget: Option<Duration>) -> Resu
         None => (2, Duration::from_secs(15)),
     };
     let m = call(gateway, "await_message", json!({ "timeout_seconds": wait_s }), timeout)?;
-    if m.contains("run_finished") {
+    if run_finished(&m).is_some() {
         file_ended(&m);
-    } else if m.contains("message_id") {
+    } else if is_message(&m) {
         eprintln!("mf ci: a message while waiting for {waiting_for}, not its end: {}", m.chars().take(300).collect::<String>());
+    } else if let Some(odd) = odd_wait_answer(&m) {
+        log_odd_wait_answer(waiting_for, &odd);
     }
     Ok(())
+}
+
+/// `await_message`'s ordinary empty answer (wicket's `no message after ...`, and the tests' `no
+/// message`): silent. Anything else that is neither that nor a message is logged once, cut to
+/// 300 characters, so it is not dropped silently (mf-hg1.1 review round 5 C).
+fn no_message_answer(m: &str) -> bool {
+    let t = m.trim();
+    t == "no message" || t.starts_with("no message after")
+}
+
+fn odd_wait_answer(m: &str) -> Option<String> {
+    if no_message_answer(m) || is_message(m) {
+        return None;
+    }
+    let one = m.replace(['\n', '\r'], " ");
+    let cut: String = one.chars().take(300).collect();
+    Some(if cut.is_empty() { "(empty)".into() } else { cut })
+}
+
+/// Says once per waiting box/answer, not on every read poll, that `await_message` gave neither a
+/// message nor its ordinary empty answer.
+fn log_odd_wait_answer(waiting_for: &str, odd: &str) {
+    static SAID: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    let key = format!("{waiting_for}\0{odd}");
+    let mut g = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let set = g.get_or_insert_with(std::collections::HashSet::new);
+    if set.len() < 64 && set.insert(key) {
+        eprintln!("mf ci: await_message while waiting for {waiting_for} gave neither a message nor no message: {odd}");
+    }
+}
+
+/// How long a restart reads waiting run_finished messages before adopting boxes (all of it, and a
+/// cap on how many messages read; each await is short).
+const START_END_BOUND: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(20) };
+const START_END_MAX: usize = 64;
+
+/// Reads the run_finished messages wicket holds, until it says there is none, filing each as
+/// `read_ends` does so a box that ended before the restart can be judged from its message. Any
+/// error or the bound leaves what is known; the caller goes on.
+pub(crate) fn drain_ended_messages(gateway: &str, waiting_for: &str) -> usize {
+    let start = Instant::now();
+    let mut read = 0;
+    let mut timed_out = false;
+    let mut failed = None;
+    while read < START_END_MAX {
+        let left = START_END_BOUND.saturating_sub(start.elapsed());
+        if left <= Duration::from_millis(1) {
+            timed_out = true;
+            break;
+        }
+        let timeout = left.min(Duration::from_secs(5));
+        let m = match call(gateway, "await_message", json!({ "timeout_seconds": 1 }), timeout) {
+            Ok(m) => m,
+            Err(e) => {
+                if start.elapsed() >= START_END_BOUND.saturating_sub(Duration::from_millis(1)) {
+                    timed_out = true;
+                } else {
+                    failed = Some(format!("{e:#}"));
+                }
+                break;
+            }
+        };
+        if run_finished(&m).is_some() {
+            file_ended(&m);
+            read += 1;
+        } else if is_message(&m) {
+            eprintln!("mf ci: a message while waiting for {waiting_for}, not a run_finished: {}", m.chars().take(300).collect::<String>());
+            read += 1;
+        } else if let Some(odd) = odd_wait_answer(&m) {
+            log_odd_wait_answer(waiting_for, &odd);
+            break;
+        } else {
+            break;
+        }
+    }
+    if read >= START_END_MAX {
+        eprintln!("mf ci: stopped reading waiting messages for {waiting_for}: the {START_END_MAX}-message limit was used up; going on with what is known");
+    } else if timed_out {
+        eprintln!("mf ci: stopped reading waiting messages for {waiting_for}: the {:?} limit was used up; going on with what is known", START_END_BOUND);
+    } else if let Some(e) = failed {
+        eprintln!("mf ci: reading waiting messages for {waiting_for} (going on with what is known): {e}");
+    }
+    read
 }
 
 /// Whether a box is due to be looked up in wicket's state (mf-pxkb): its end not read, its payload
@@ -4669,10 +4815,10 @@ fn no_run_times(gateway: &str) -> Option<(Duration, Duration)> {
 #[cfg_attr(test, allow(dead_code))]
 const NO_RUN_LIMIT: Duration = Duration::from_secs(60);
 /// How long past its no-run deadline a known run waits for its state probe's answer before the
-/// deadline decides anyway (mf-hg1.2 review round 5): a bit over the longest honest case, a probe
-/// in flight plus its own 30 s call, so a probing thread that panicked cannot hold the job to the
-/// 1800 s start wait.
-const DEADLINE_PROBE_GRACE: Duration = Duration::from_secs(60);
+/// deadline decides anyway (mf-hg1.2 review round 5): three times the longest honest probe wait
+/// (its own 30 s call), so a loaded machine or a slow gateway still lets the refusal-for-room
+/// answer win while a probing thread that panicked cannot hold the job to the 1800 s start wait.
+const DEADLINE_PROBE_GRACE: Duration = Duration::from_secs(90);
 /// Each ask waits up to QUEUED_ASK_WAIT_S itself: a queued spawn's answer is known within seconds.
 #[cfg_attr(test, allow(dead_code))]
 const QUEUED_ASK_EVERY: Duration = Duration::from_secs(5);
@@ -5220,14 +5366,96 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndSource {
+    Children,
+    Message,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ChildEnd {
+    pub exit: i32,
+    pub node: Option<String>,
+    pub source: EndSource,
+}
+
 /// Wicket's `children` answer as a restart uses it (mf-hg1.3 review round 2): running by run id,
 /// run by name for records that name both, and whether every record was mappable (only then does
 /// a missing name prove absence).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ChildrenAnswer {
     pub running: HashMap<String, bool>,
     pub named: HashMap<String, String>,
     pub complete: bool,
+    pub ended: HashMap<String, ChildEnd>,
+}
+
+/// A job exit code mf can use as a verdict: never 96 or 97 (mf's own upload/bootstrap exits),
+/// nor 137/143 (the box killed or stopped by wicket: a lost mf, not the job's own failure).
+fn job_exit_code(code: i64) -> Option<i32> {
+    i32::try_from(code).ok().filter(|c| !matches!(c, 96 | 97 | 137 | 143))
+}
+
+/// The exact status wicket writes for a job that exited on its own: `succeeded`, or
+/// `failed (exit status: N)` with nothing after N. Every other state (killed, out of memory,
+/// timeout, stopped, a bootstrap/upload code) proves no verdict. The cause must be absent or null.
+fn exit_status_verdict(status: &str) -> Option<i32> {
+    if status == "succeeded" {
+        return Some(0);
+    }
+    let n = status.strip_prefix("failed (exit status: ")?.strip_suffix(')')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code: i32 = n.parse().ok()?;
+    (code > 0).then_some(code).and_then(|c| job_exit_code(c as i64))
+}
+
+/// A child's own exit as wicket's record gives it, when the record proves the job itself exited
+/// normally. Wicket puts `state` and `exit` (a JSON string with the same status and a cause) on
+/// the record; an exit object or flat `exit_status` it never gave isn't read. None when the
+/// record says anything else (a refusal for room, killed/out of memory/stopped/timed out, a
+/// bootstrap/upload code, or a status that doesn't say a job exit).
+fn child_exit(c: &Value) -> Option<i32> {
+    if c.get("cause").is_some_and(|x| !x.is_null()) {
+        return None;
+    }
+    let status = c.get("state").and_then(Value::as_str).filter(|s| *s != "ended")?;
+    if let Some(exit) = c.get("exit").filter(|x| !x.is_null()) {
+        // An exit object was never wicket's form; reject it rather than read a legacy shape.
+        let s = exit.as_str()?;
+        if let Ok(parsed) = serde_json::from_str::<Value>(s)
+            && let Some(o) = parsed.as_object()
+        {
+            if o.get("cause").is_some_and(|x| !x.is_null()) {
+                return None;
+            }
+            if let Some(st) = o.get("status").and_then(Value::as_str)
+                && st != status
+            {
+                return None;
+            }
+        }
+    }
+    exit_status_verdict(status)
+}
+
+/// A held `run_finished` message's job exit, through the same strict status rule as a children
+/// record: only wicket's `run_finished`, and only body.status and body.cause count, never
+/// output_tail, top-level/from fields or the sender's words.
+pub(crate) fn message_verdict(m: &str) -> Option<i32> {
+    let v = run_finished(m)?;
+    let body = v.get("body")?;
+    let status = body.get("status")?.as_str()?;
+    let mut rec = json!({ "state": status });
+    if let Some(c) = body.get("cause").filter(|x| !x.is_null()) {
+        rec["cause"] = c.clone();
+    }
+    child_exit(&rec)
+}
+
+pub(crate) fn message_node(m: &str) -> Option<String> {
+    node_of_end(m)
 }
 
 /// Asks wicket for its children, keeping names and whether the list was complete.
@@ -5238,7 +5466,27 @@ pub(crate) fn children_state(r: &SpawnRunner) -> Result<ChildrenAnswer> {
         Some(ch) => (ch.records.into_iter().map(|(name, run, _)| (name, run)).collect(), ch.complete),
         None => (HashMap::new(), false),
     };
-    Ok(ChildrenAnswer { running, named, complete })
+    let ended = ended_exits(&said);
+    Ok(ChildrenAnswer { running, named, complete, ended })
+}
+
+/// The children that ended with a readable job exit, by run id; only a wholly readable list
+/// proves one (an unreadable or partial answer leaves what it says unknown).
+fn ended_exits(said: &str) -> HashMap<String, ChildEnd> {
+    let mut out = HashMap::new();
+    let Ok(v) = serde_json::from_str::<Value>(said.trim()) else { return out };
+    let Some(list) = v.as_array().cloned().or_else(|| v.get("children").and_then(Value::as_array).cloned()) else { return out };
+    for c in list {
+        let Some(id) = ["run", "id", "run_id"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)).filter(|s| !s.is_empty()) else { continue };
+        if ended_message_of_child(&c, id).is_none() {
+            continue;
+        }
+        if let Some(exit) = child_exit(&c) {
+            let node = c.get("node").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            out.insert(id.to_string(), ChildEnd { exit, node, source: EndSource::Children });
+        }
+    }
+    out
 }
 
 
@@ -5523,7 +5771,7 @@ fn forget_adopted(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, ended: R
 
 /// The test boxes' stand-in gateway, for the tests of what runs a box (ci.rs, mf-30k).
 #[cfg(test)]
-pub(crate) use tests::{BoxPlan, box_gateway, capacity_gateway, crash_next_spawn, fail_packing, passing_gateway, restart_gateway, SpawnGate};
+pub(crate) use tests::{AwaitReply, BoxPlan, box_gateway, capacity_gateway, crash_next_exit, crash_next_spawn, fail_packing, passing_gateway, restart_gateway, restart_gateway_ending, restart_gateway_message_only, restart_gateway_message_problem, real_end_message, RestartEnd, SpawnGate};
 
 #[cfg(test)]
 mod tests;

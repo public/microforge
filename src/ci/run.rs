@@ -202,6 +202,7 @@ pub(super) struct Run {
     pub(super) handover: Arc<std::sync::atomic::AtomicBool>,
     pub(super) cancelled: Arc<Mutex<Option<String>>>,
     pub(super) resume_boxes: HashMap<String, crate::store::SpawnBox>,
+    pub(super) resume_ends: HashMap<String, ci_spawn::BoxEnd>,
     pub(super) t0: Instant,
     /// Run once the verdict is written and the spool row released (a test holds it there).
     pub(super) after_verdict: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -237,6 +238,8 @@ pub(super) struct Planned {
     pub(super) not_gating: Vec<String>,
     pub(super) queue_run: bool,
     pub(super) resume_boxes: HashMap<String, crate::store::SpawnBox>,
+    pub(super) resume_ends: HashMap<String, ci_spawn::BoxEnd>,
+    pub(super) cancelled: Option<String>,
     pub(super) t0: Instant,
     pub(super) note: CiNote,
     pub(super) after_verdict: Box<dyn FnOnce() + Send>,
@@ -264,7 +267,7 @@ const TICK: Duration = Duration::from_millis(500);
 
 impl Run {
     pub(super) fn new(p: Planned) -> Arc<Run> {
-        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(p.cancelled.is_some()));
         let hard_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // A push's run on main: the jobs it runs (not those kept from an earlier run), for the sweep
         // to stop it once main's head covers them (mf-myo.4).
@@ -279,10 +282,11 @@ impl Run {
             .filter(|(i, j)| lets_finish(&p.job, &p.settings, j, p.consumes_signed[*i]))
             .map(|(_, j)| j.id.clone())
             .collect();
-        let cancelled: Arc<Mutex<Option<String>>> = Arc::default();
+        let was_cancelled = p.cancelled.is_some();
+        let cancelled: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(p.cancelled));
         let jobs = p.plan.len();
         let mut machine = Machine::new(jobs);
-        if !p.resume_boxes.is_empty() {
+        if !p.resume_boxes.is_empty() || !p.resume_ends.is_empty() || was_cancelled {
             machine.resumed(&p.note);
         }
         let run = Arc::new(Run {
@@ -309,6 +313,7 @@ impl Run {
             handover: Arc::default(),
             cancelled,
             resume_boxes: p.resume_boxes,
+            resume_ends: p.resume_ends,
             t0: p.t0,
             after_verdict: Mutex::new(Some(p.after_verdict)),
             st: Mutex::new(State { note: p.note, machine, released: false, concluded: false, deferred: false, said_at: None, waiting: HashMap::new() }),
@@ -435,7 +440,7 @@ impl Run {
     /// sandbox's own box (a runner's, an adopted box's and a local process's start at once).
     fn waits_for_grant(&self, i: usize) -> bool {
         let pj = &self.plan[i];
-        matches!(self.settings.sandbox, Sandbox::Spawn(_)) && self.settings.profiles[&pj.runs_on].runner.is_none() && !self.resume_boxes.contains_key(&pj.id)
+        matches!(self.settings.sandbox, Sandbox::Spawn(_)) && self.settings.profiles[&pj.runs_on].runner.is_none() && !self.resume_boxes.contains_key(&pj.id) && !self.resume_ends.contains_key(&pj.id)
     }
 
     /// Main's jobs, then a merge queue candidate's, then a branch's get a slot and room first, each
@@ -675,6 +680,12 @@ impl Run {
             clear_current_job();
             ci_spawn::set_box_hook(None);
             ci_spawn::set_run_stop(None);
+            if let Some(end) = self.resume_ends.get(&pj.id) {
+                // It was already over when this mf took the run on: judged exactly as one that
+                // ends while mf is up (`adopted_end` and what it uses).
+                self.adopted_end(i, attempt, jt, &log, timeout, b, Ok(end.clone()), Some(thread_slot));
+                return;
+            }
             let (me, b2, log2) = (Arc::clone(&self), b.clone(), log.clone());
             let done: ci_spawn::BoxDone = Box::new(move |end, slot| me.adopted_end(i, attempt, jt, &log2, timeout, &b2, end, slot));
             // The same stop a box this process starts has (mf-mwwx).
@@ -780,6 +791,14 @@ impl Run {
         let box_started = chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339());
         let stopped_summary = || self.stopped_summary();
         let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome);
+        // Forget the row before writing the verdict: if mf dies between the two, the note still
+        // says running with no row, so the next restart queues the commit again (the job repeats;
+        // it is never lost, and no pass exists without the note's own verdict).
+        if let Ok(c) = crate::store::open(&forge.root.dir)
+            && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret)
+        {
+            eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
+        }
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(slot);
         self.job_ended(i, verdict, jt, box_started);

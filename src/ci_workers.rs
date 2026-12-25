@@ -197,10 +197,34 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             }
         }
     };
+    // A recorded, fetched job box that children doesn't show running may have ended before this
+    // server's run: wicket doesn't list it, and its end is in the held run_finished messages.
+    let shows_running = |b: &crate::store::SpawnBox| -> bool {
+        if !b.run_id.is_empty() {
+            children.running.get(&b.run_id) == Some(&true)
+        } else if let Some(name) = &b.name {
+            children.named.get(name).is_some_and(|run| children.running.get(run) == Some(&true))
+        } else {
+            false
+        }
+    };
+    if records.iter().any(|b| b.job_box && b.fetched && !shows_running(b)) {
+        let n = ci_spawn::drain_ended_messages(&r.gateway, "boxes a stopped server left");
+        if n > 0 {
+            eprintln!("mf ci: read {n} waiting run_finished message(s) for boxes a stopped server left");
+        }
+    }
     let mut groups: HashMap<(String, String), Vec<crate::store::SpawnBox>> = HashMap::new();
     for b in records {
         groups.entry((b.repo.clone(), b.sha.clone())).or_default().push(b);
     }
+    let queue_state = match crate::ci_drain::queue_candidates(forge) {
+        Ok(q) => q,
+        Err(e) => {
+            eprintln!("mf ci: reading the merge queue for unwanted runs: {e}; leaving queue runs alone");
+            crate::ci_drain::QueueCandidates { known: false, candidates: vec![] }
+        }
+    };
     for ((name, sha), boxes) in groups {
         let repo = match forge.repo(&name) {
             Ok(r) => r,
@@ -237,13 +261,37 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         if boxes.is_empty() {
             continue;
         }
+        // A run nobody wants any more (its branch moved on, its queue candidate changed) ends
+        // superseded: its boxes are stopped and no job starts a new one. A run cancelled before
+        // the restart is already out of the note filter above; one whose note was still running
+        // while mf was away is caught here before its box's end could give it a verdict or its job
+        // could launch again. A run on main is not decided here: a publishing or deploying job
+        // already running finishes, and the live sweep decides what is no longer needed.
+        if let Some(why) = unwanted_why(forge, &name, &note, &queue_state) {
+            for b in &boxes {
+                stop_unadopted_box(feed, &c, b);
+            }
+            let mut resume_note = note;
+            resume_note.worker = Some(me().to_string());
+            if let Err(e) = crate::forge::InProcess::new(forge).post_result(&name, &resume_note) {
+                eprintln!("mf ci: {name}@{sha}: taking over an unwanted run: {e:?}");
+                continue;
+            }
+            let spool = match crate::forge::reassign_claim(forge, &name, &sha, me()) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("mf ci: {name}@{sha}: keeping an unwanted run's job claimed while it ends: {e:#}");
+                    None
+                }
+            };
+            adoptions.push(BoxAdoption { repo: name, sha, resume: Resume { note: resume_note, boxes: HashMap::new(), ends: HashMap::new(), cancelled: Some(why), spool } });
+            continue;
+        }
         let open: Vec<String> = note.jobs.iter().filter(|j| matches!(j.status.as_str(), "queued" | "running")).map(|j| j.job.clone()).collect();
-        // The run a recorded job box is running, if wicket's children show it running: Some("") when
-        // the answer is incomplete and a fetched box with an unknown run isn't listed by name (it
-        // must still be adopted, not duplicated), None when it isn't running. An unfetched box is
-        // never adopted: starting it again after stopping it is how a row written before its fetch
-        // is retried within the minute (review round 2).
-        let running_box = |b: &crate::store::SpawnBox| -> Option<String> {
+        // The run a recorded job box is running, when wicket's children name it running. This is
+        // only what children prove: an incomplete or failed answer's unknown-run box is settled
+        // below against any end already filed for its name before it is allowed to look running.
+        let known_running = |b: &crate::store::SpawnBox| -> Option<String> {
             if !b.job_box || !b.fetched {
                 return None;
             }
@@ -251,19 +299,82 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
                 return (children.running.get(&b.run_id) == Some(&true)).then(|| b.run_id.clone());
             }
             let name = b.name.as_ref()?;
-            if let Some(run) = children.named.get(name) {
-                return (children.running.get(run) == Some(&true)).then(|| run.clone());
+            let run = children.named.get(name)?;
+            (children.running.get(run) == Some(&true)).then(|| run.clone())
+        };
+        // Ends are judged once per box: reading a run_finished message takes it away. A box
+        // children still shows running is left for its watcher to consume the message. Every
+        // consumed end is remembered even when it proves no verdict or its files weren't kept:
+        // the box is over, so an unknown-run one must not be adopted as running just because
+        // children was incomplete or failed (mf-hg1.1 review round 5 A). With a verdict and all
+        // files kept it gets that verdict; otherwise the job starts again through the ordinary
+        // unadopted path, never as a running box.
+        let mut ends_by_box: HashMap<String, (String, ci_spawn::ChildEnd)> = HashMap::new();
+        let mut ended_seen = std::collections::HashSet::new();
+        for b in &boxes {
+            if !b.job_box || !b.fetched || known_running(b).is_some() {
+                continue;
+            }
+            let kept_files = deliverables_kept(b);
+            let named_run = match b.run_id.is_empty() {
+                true => b.name.as_ref().and_then(|n| children.named.get(n)).cloned(),
+                false => Some(b.run_id.clone()),
+            };
+            if children.complete
+                && let Some(run) = &named_run
+                && let Some(end) = children.ended.get(run)
+            {
+                ended_seen.insert(b.secret.clone());
+                if kept_files {
+                    ends_by_box.insert(b.secret.clone(), (run.clone(), end.clone()));
+                }
+                continue;
+            }
+            let got = match &named_run {
+                Some(run) if !run.is_empty() => ci_spawn::take_ended_message(run).map(|m| (run.clone(), m)),
+                _ => b.name.as_ref().and_then(|n| ci_spawn::take_ended_named(n)),
+            };
+            let Some((run, m)) = got else { continue };
+            ended_seen.insert(b.secret.clone());
+            if let Some(exit) = ci_spawn::message_verdict(&m) {
+                if kept_files {
+                    let node = ci_spawn::message_node(&m);
+                    ends_by_box.insert(b.secret.clone(), (run, ci_spawn::ChildEnd { exit, node, source: ci_spawn::EndSource::Message }));
+                }
+            } else if let Err(e) = crate::ci_worker::append_log(Path::new(&b.log), format!("microforge: the run_finished message wicket held for run {run} proved no job exit; its job starts again\n").as_bytes()) {
+                eprintln!("mf ci: {}: saying its run_finished message proved no verdict: {e:#}", b.log);
+            }
+        }
+        // The run a recorded job box is running: Some("") when the answer is incomplete and a
+        // fetched box with an unknown run isn't listed by name (it must still be adopted, not
+        // duplicated), None when it isn't running. A filed end for its name (above) settles it as
+        // ended, never running. An unfetched box is never adopted: starting it again after
+        // stopping it is how a row written before its fetch is retried within the minute.
+        let running_box = |b: &crate::store::SpawnBox| -> Option<String> {
+            if let Some(run) = known_running(b) {
+                return Some(run);
+            }
+            if !b.job_box || !b.fetched || ended_seen.contains(&b.secret) || !b.run_id.is_empty() {
+                return None;
+            }
+            let name = b.name.as_ref()?;
+            if children.named.contains_key(name) {
+                return None;
             }
             (!children.complete).then(String::new)
         };
         let running_job = |job: &str| boxes.iter().any(|b| b.job_box && b.job == job && running_box(b).is_some());
+        let ended_box = |b: &crate::store::SpawnBox| -> Option<(String, ci_spawn::ChildEnd)> {
+            (b.job_box && b.fetched).then(|| ends_by_box.get(&b.secret).cloned()).flatten()
+        };
+        let ended_job = |job: &str| boxes.iter().any(|b| b.job_box && b.job == job && ended_box(b).is_some());
         // No recorded job box for this job: either it was waiting for room, or the old mf died
         // between wicket answering its spawn and the spawn_boxes record being written. Neither can
         // be adopted; starting it again is no worse than the old whole-run requeue, which did too.
-        // A job whose box ended while mf was down (its status went to a feed that is gone) starts
-        // again too, in the resumed run: a run is never queued again while one of its boxes runs
-        // (mf-8o9.3.3; it used to be, and the running boxes were stopped).
-        let adoptable = open.iter().any(|job| running_job(job));
+        // A job whose box ended while mf was down with a verdict wicket still reports is resumed,
+        // not run again; one whose box ended without a complete verdict starts again in the
+        // resumed run (a run is never queued again while one of its boxes runs, mf-8o9.3.3).
+        let adoptable = open.iter().any(|job| running_job(job) || ended_job(job));
         if !adoptable {
             // A run with no running box left is queued again as any restart's run was; its boxes
             // are stopped so they don't outlive their feed.
@@ -277,7 +388,7 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         // Its boxes run, whatever the note said when the old server stopped.
         resume_note.status = "running".into();
         for j in resume_note.jobs.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")) {
-            if running_job(&j.job) {
+            if running_job(&j.job) || ended_job(&j.job) {
                 j.status = "running".into();
             } else {
                 // It starts again in the resumed run: queued until its new box runs.
@@ -300,6 +411,10 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             }
         };
         let mut adopted = HashMap::new();
+        let mut ends = HashMap::new();
+        let mut taken = std::collections::HashSet::new();
+        // A running box wins over an ended record for the same job, whatever order the rows are
+        // in: a newer rerun's box is the one to adopt, not an older ended row.
         for b in &boxes {
             let take = open.iter().any(|job| job == &b.job) && !adopted.contains_key(&b.job);
             if let Some(run) = running_box(b).filter(|_| take) {
@@ -311,17 +426,77 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
                     }
                 }
                 keep.push(std::path::PathBuf::from(&b.dir));
+                taken.insert(b.secret.clone());
                 adopted.insert(b.job.clone(), kept);
-            } else {
-                // A fetch box, one that ended, an unfetched one, or one for a job no longer open:
-                // no job comes back to it.
+            }
+        }
+        for b in &boxes {
+            let take = open.iter().any(|job| job == &b.job) && !adopted.contains_key(&b.job);
+            if let Some((run, end)) = ended_box(b).filter(|_| take) {
+                let mut kept = b.clone();
+                if kept.run_id != run {
+                    kept.run_id = run.clone();
+                    if let Err(e) = crate::store::spawn_box_set_run(&c, &b.secret, &run) {
+                        eprintln!("mf ci: recording the run of box {} of run {} {}: {e:#}", b.secret, b.run, b.job);
+                    }
+                }
+                let node = end.node.as_deref().unwrap_or("an unknown node");
+                let source = match end.source {
+                    ci_spawn::EndSource::Children => "wicket's children report",
+                    ci_spawn::EndSource::Message => "wicket's held run_finished message",
+                };
+                if let Err(e) = crate::ci_worker::append_log(
+                    std::path::Path::new(&b.log),
+                    format!("microforge: its box ended while mf was away (run {run} on {node}): exit {}; its verdict comes from {source}\n", end.exit).as_bytes(),
+                ) {
+                    eprintln!("mf ci: {}: saying its box ended while mf was away: {e:#}", b.log);
+                }
+                ci_spawn::forget_ended(&run);
+                keep.push(std::path::PathBuf::from(&b.dir));
+                ends.insert(b.job.clone(), ci_spawn::BoxEnd { ended: ci_spawn::Ended::Exited(end.exit), fetched: true, node: end.node.clone(), warm: (None, vec![]), publishing: vec![], start: None });
+                taken.insert(b.secret.clone());
+                adopted.insert(b.job.clone(), kept);
+            }
+        }
+        for b in &boxes {
+            // A fetch box, one that ended without a complete verdict, an unfetched one, a duplicate
+            // row for a job already adopted, or one for a job no longer open: no job comes back to
+            // it.
+            if !taken.contains(&b.secret) {
                 stop_unadopted_box(feed, &c, b);
             }
         }
         eprintln!("mf ci: {name}@{}: run {} goes on with the box of {}; taken over", &sha[..12.min(sha.len())], resume_note.run, open.join(", "));
-        adoptions.push(BoxAdoption { repo: name, sha, resume: Resume { note: resume_note, boxes: adopted, spool } });
+        adoptions.push(BoxAdoption { repo: name, sha, resume: Resume { note: resume_note, boxes: adopted, ends, cancelled: None, spool } });
     }
     (adoptions, keep)
+}
+
+/// Why a run's commit is no longer wanted, using the live sweep's own branch/queue decision. A
+/// queue run gets the same grace as in the sweep, measured from the run's start (a just-spooled
+/// candidate whose queue entry is still being saved is not called replaced). A run on main is
+/// left alone: the live sweep decides it, so a publishing or deploying job already running can
+/// finish.
+fn unwanted_why(forge: &Forge, repo_name: &str, note: &crate::base::CiNote, queue_state: &crate::ci_drain::QueueCandidates) -> Option<String> {
+    if note.git_ref == crate::base::MAIN {
+        return None;
+    }
+    let age = chrono::DateTime::parse_from_rfc3339(&note.started)
+        .ok()
+        .and_then(|started| chrono::Utc::now().signed_duration_since(started.with_timezone(&chrono::Utc)).to_std().ok())
+        .unwrap_or(Duration::ZERO);
+    crate::ci_drain::branch_or_queue_unwanted(forge, repo_name, &note.sha, &note.git_ref, note.pushed_by.as_deref() == Some("mf-queue"), age, queue_state)
+}
+
+/// Whether the files a job's box uploaded are all on disk now: an upload is renamed into place
+/// only after the whole body was written, so a `.part` or a missing file is one mf didn't keep.
+fn deliverables_kept(b: &crate::store::SpawnBox) -> bool {
+    let result = b.result.as_deref().is_none_or(|p| std::path::Path::new(p).is_file());
+    let out = b.out.as_deref().is_none_or(|p| {
+        let p = std::path::Path::new(p);
+        p.is_file() || p.with_extension("toobig").is_file()
+    });
+    result && out
 }
 
 /// How often, and how far apart, a restart asks wicket which boxes still run before it gives up.

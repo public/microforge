@@ -165,14 +165,47 @@ row stays claimed, and the same run continues from the old note (`resume_run`). 
 gets a feed slot again with the secret it already knows, and its gateway's ticker watches it as
 it watches a box this process started (`Adopted`, beside mf-8o9.3.5's `Running`): no job thread
 waits for it, and its end goes to `Run::adopted_end`, which reads its results and writes the job's
-verdict as it would have. The run's other open jobs (their box ended while mf was down, or was
-never recorded) are queued again inside the resumed run and start new boxes through the line;
+verdict as it would have. A box that ended while mf was down is resumed too when wicket reports
+its exit with a proved job exit and all its uploaded files (`$MF_OUT`, a publish result) are on
+disk. A proved exit is the exact status `succeeded` (exit 0) or `failed (exit status: N)` with
+nothing after N and no cause, for a job exit other than 96/97 (mf's own upload/bootstrap) and
+137/143 (the box killed or stopped, a lost mf rather than the job); killed, out of memory,
+timeout, stopped, room and unreadable or incomplete answers prove none. Wicket's `children` asked
+by a new run lists only boxes still running when it adopts them; a box that ended before is not in
+the list, and the restart reads the held `run_finished` messages at start instead (bounded to 20 s
+and 64 messages; an error or the bound goes on with what is known). Both a children record and a
+message are judged by the same status rule (`children` `state` or message `body.status`; only
+`body.cause` and `state`/`body.status` are read, never output words). Only a message whose
+top-level `kind` is exactly `run_finished` counts (a peer's `message` or a `report` does not,
+whatever its body says); its run id comes only from `from.run` or the top level, its sender name
+only from `from.agent`, and a message's status and cause only from `body`. A message is taken by
+reading; every `run_finished` read is filed under its run id, or logged if it has no run id, and
+one for a box whose run id the record never learned is matched by its sender name; one for a run
+known to nobody stays filed. The gap: if the old mf took the message without confirming it as
+read before stopping, the new one never gets it (wicket's wk-pbo1d fixes that later); in neither
+place the box is unknown and its job is queued again. Its exit is judged through the same
+`adopted_end` path as one that ends while mf is up, one line in its log says the box ended while
+mf was away and whether the verdict came from `children` or the held `run_finished` message, and
+its record goes. Before a failed or incomplete `children` answer lets a fetched box whose run is
+still unknown look running, a held end already filed under its name settles it: with a proved exit
+and all its files kept that is its verdict, and without a verdict or with files missing the box
+has ended and its job starts again, never adopted as running. A `Watch` with no run id but a name
+takes a filed end by its sender name and learns the run from it. An `await_message` answer that is
+neither a message nor wicket's ordinary `no message after ...` empty answer is logged once, cut to
+300 characters. A box that ended without a proved verdict is not given one; its job starts again
+in the resumed run as before. The run's other open jobs (their box was never recorded, or ended
+without a verdict) are queued again inside the resumed run and start new boxes through the line;
 their old boxes are stopped (the feed answers their `alive` with 410) and their records go. Jobs
-that already have a verdict on the note never start again (`Machine::resumed`). The sweep keeps an
-adopted box's working directory. A run with no running job box left is queued again as any
-restart's was, in the spool row its gone worker had claimed, so it keeps its place. Fetch boxes
-don't outlive mf (no job would come back for their result), so they are stopped. Runner jobs keep
-their own takeover (mf-7b2.27).
+that already have a verdict on the note never start again (`Machine::resumed`).
+A run nobody wants any more while mf is down (its branch moved on, its queue candidate changed, or
+its note was already cancelled) is not brought back: its boxes are stopped and it ends superseded
+without starting a new one; branch and queue use the live sweep's own decision, with the queue's
+30-second candidate grace. A run on main is adopted as today, not decided at restart: the live
+sweep decides it, so a publishing or deploying job already running finishes. The sweep keeps an
+adopted box's working directory. A run with no running or proved-ended job box left is queued
+again as any restart's was, in the spool row its gone worker had claimed, so it keeps its place.
+Fetch boxes don't outlive mf (no job would come back for its result), so they are stopped. Runner
+jobs keep their own takeover (mf-7b2.27).
 
 `children` is asked three times, a few seconds apart, before a restart gives up on adoption. If it
 gives up, the runs are queued again, and never silently: each run's audit log gets a
@@ -197,13 +230,16 @@ doesn't always reach mf, which then waited its whole start wait (up to 1800 s). 
 hasn't fetched its payload, 60 s after its spawn and every 60 s after that (mf-hg1.2: wicket lost
 124 end notices in a day, wk-pbo1d), mf asks wicket's
 `children` for the state of its runs (`ci_spawn::probe_state`, from the gateway's ticker and
-reader threads). A run whose record names its end (`ended_at`, `exit_status`, or an ended state)
+reader threads, and synchronously on the job thread in `watch_here` for a box that thread watches,
+such as a fetch box). A run whose record names its end (`ended_at`, `exit_status`, or an ended state)
 is read as its run_finished would be; "starting" or "waiting" (a box held for room, mf-kqun) and a
 run wicket doesn't name are left to wait. For a box whose spawn answer named no run and whose run
 wicket's children listed, its step waits for the probe due at its no-run deadline before deciding
 it lost, so a refusal for room in wicket's state keeps its place in line; a failed probe counts as
-asked. Otherwise, if wicket doesn't answer, nothing changes: the box ends by its message, its
-status or the start wait, as before.
+asked. A known run's deadline waits for that probe's answer at most `DEADLINE_PROBE_GRACE` (90 s)
+past the deadline, so a stuck probe cannot hold the job to the 1800 s start cap. Otherwise, if
+wicket doesn't answer, nothing changes: the box ends by its message, its status or the start wait,
+as before.
 
 An end that came before the box fetched its payload is the infrastructure's and never started,
 whatever wicket's status says. It gets the one retry on another node that every infrastructure
@@ -361,6 +397,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci_spawn.rs` `ME` | this process's id for spool claims | per process by design | already per process |
 | `ci_spawn.rs` `FEED` | this process's job feed (one port) | per process by design | per worker |
 | `ci_spawn.rs` `ENDED` | ends of child boxes this process started | per process by design | per worker |
+| `ci_spawn.rs` `SAID` | (mf-hg1.1 review round 5) `await_message` answers already logged as neither a message nor wicket's ordinary empty answer; bounded to 64 entries, so an unchanged odd answer is said once and not once per poll forever; losing it at a restart only repeats a log line | one process watches all its job boxes | at worst one repeat per worker after a restart |
 | `ci_spawn.rs` `TICKERS` | one ticker per wicket gateway: the running job boxes this process started, watched by one ticking thread and one reading wicket's messages, with no thread per box (mf-8o9.3.5) | one process starts and watches every job box | a box's end read from wicket by whichever process holds its record, if two processes ever spawn boxes |
 | `http.rs` `RT` | the HTTP runtime | per process by design | none needed |
 | `client.rs` `PROXIED`, `DIRECT` | the CLI's HTTP agents | the client, not the server | none needed |
