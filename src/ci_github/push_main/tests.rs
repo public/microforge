@@ -13,6 +13,7 @@ struct T {
 
 fn setup(setting: &str) -> T {
     let f = fx();
+    std::fs::write(f.forge.root.config.with_file_name(REPOS_FILE), "[repos]\nr = \"public/microforge\"\n").unwrap();
     f.commit_file("main", Some("main"), SETTING, setting);
     let dir = f.d.path().join("gh");
     let github = dir.join("public/microforge.git");
@@ -29,8 +30,11 @@ impl T {
     fn githubs_main(&self) -> Option<String> {
         git_out(&self.github, &["rev-parse", "--verify", "refs/heads/main"]).ok().map(|o| String::from_utf8(o).unwrap().trim().to_string())
     }
+    fn allowed(&self) -> Allowed {
+        Allowed::check(&self.f.forge.root, "r", &self.f.bare).unwrap().expect("r is listed")
+    }
     /// The GitHub box as it runs: mf's request, `mf ci github-box`'s program, mf reading its result.
-    fn push<'a>(&'a self, n: &'a RefCell<usize>) -> impl Fn(&Path, &Setting, &str) -> std::result::Result<(), String> + 'a {
+    fn push<'a>(&'a self, n: &'a RefCell<usize>) -> impl Fn(&Path, &Allowed, &str) -> std::result::Result<(), String> + 'a {
         move |repo, s, sha| {
             *n.borrow_mut() += 1;
             let dir = tempfile::tempdir().unwrap();
@@ -45,7 +49,7 @@ impl T {
     }
 }
 
-fn tick_at(t: &T, now: i64, push: &dyn Fn(&Path, &Setting, &str) -> std::result::Result<(), String>, told: &RefCell<Vec<String>>) {
+fn tick_at(t: &T, now: i64, push: &dyn Fn(&Path, &Allowed, &str) -> std::result::Result<(), String>, told: &RefCell<Vec<String>>) {
     tick(&t.f.forge.root, "r", now, push, &|kind, summary, _| told.borrow_mut().push(format!("{kind}: {summary}"))).unwrap();
 }
 
@@ -127,7 +131,7 @@ fn a_failed_push_survives_a_restart_and_a_push_mf_didnt_hear_of_goes_again_harml
     assert_eq!((t.githubs_main(), *n.borrow()), (Some(t.main()), 1));
     // A box that pushed while mf restarted under it: mf pushes again, and GitHub has it already.
     t.f.commit("main", None, "a.rs");
-    push(&t.f.bare, &Setting::load(&t.f.bare).unwrap().unwrap(), &t.main()).unwrap();
+    push(&t.f.bare, &t.allowed(), &t.main()).unwrap();
     tick_at(&t, RETRY + 60, &push, &told);
     assert_eq!(t.state().pushed, Some(t.main()));
     assert_eq!(t.state().failures, 0);
@@ -169,12 +173,82 @@ fn box_pushes(r: &BoxRequest) -> String {
 }
 
 #[test]
+fn a_server_denial_sends_no_push_main_box_and_says_why_in_state_status_and_notice() {
+    let t = setup(ON);
+    let file = t.f.forge.root.config.with_file_name("github.toml");
+    std::fs::write(&file, "[repos]\nother = \"public/microforge\"\n").unwrap();
+    let told = RefCell::new(vec![]);
+    tick_at(&t, 0, &|_, _, _| panic!("no box"), &told);
+    let st = t.state();
+    assert_eq!((st.failures, st.next_try, st.behind_since), (0, 0, Some(0)));
+    assert!(st.error.as_deref().is_some_and(|e| e.contains("r is not listed in github.toml")), "{:?}", st.error);
+    let lines = status(&t.f.forge.root, Some("r")).unwrap().concat();
+    assert!(lines.contains("r is not listed in github.toml") && !lines.contains("failure(s) in a row"), "{lines}");
+    tick_at(&t, BEHIND + 1, &|_, _, _| panic!("no box"), &told);
+    assert_eq!(told.borrow().len(), 1, "{:?}", told.borrow());
+    assert!(told.borrow()[0].starts_with("github_main_behind: ") && told.borrow()[0].contains("r is not listed in github.toml"), "{:?}", told.borrow());
+    // The server file fixed: the next look pushes and clears the denial.
+    std::fs::write(&file, "[repos]\nr = \"public/microforge\"\n").unwrap();
+    let (n, told2) = (RefCell::new(0), RefCell::new(vec![]));
+    let push = t.push(&n);
+    tick_at(&t, BEHIND + 2, &push, &told2);
+    assert_eq!(*n.borrow(), 1);
+    let st = t.state();
+    assert_eq!((st.failures, st.next_try, st.behind_since), (0, 0, None));
+    assert!(st.error.is_none(), "{:?}", st.error);
+    assert!(told2.borrow().iter().any(|s| s.starts_with("github_main_caught_up: ")), "{:?}", told2.borrow());
+}
+
+#[test]
+fn a_missing_or_broken_server_list_sends_no_push_main_box() {
+    for (server, want) in [
+        (None, "github.toml is missing"),
+        (Some("[repos]\nr = \"someone/else\"\n"), "lists someone/else for r"),
+        (Some("[repos]\nr = \"public/microforge\"\nother = \"Public/MicroForge\"\n"), "both name GitHub repo"),
+        (Some("[repos]\nr = \"public/microforge\"\n[extra]\nx = 1\n"), "unknown"),
+        (Some("[repos]\nr = \"public/microforge\n"), "github.toml is unreadable"),
+    ] {
+        let t = setup(ON);
+        let file = t.f.forge.root.config.with_file_name("github.toml");
+        match server {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::remove_file(&file).unwrap_or(()),
+        }
+        let told = RefCell::new(vec![]);
+        tick_at(&t, 0, &|_, _, _| panic!("no box"), &told);
+        let st = t.state();
+        assert_eq!((st.failures, st.next_try, st.behind_since), (0, 0, Some(0)), "{server:?}");
+        assert!(st.error.as_deref().is_some_and(|e| e.contains(want)), "{server:?}: {:?}", st.error);
+    }
+}
+
+#[test]
+fn a_second_repo_naming_the_same_github_repo_sends_no_main_box() {
+    let t = setup(ON);
+    let other = t.f.forge.root.repo_path("other").unwrap();
+    let o = Command::new("git").args(["init", "--quiet", "--bare"]).arg(&other).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new("git").arg("--git-dir").arg(&other).args(["fetch", "--quiet", &t.f.bare.to_string_lossy(), "refs/heads/main:refs/heads/main"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let told = RefCell::new(vec![]);
+    let work = t.f.d.path().join("work");
+    tick(&t.f.forge.root, "other", 10, &|_, _, _| panic!("no main box"), &|kind, summary, _| told.borrow_mut().push(format!("{kind}: {summary}"))).unwrap();
+    let c = crate::store::open(&t.f.forge.root.dir).unwrap();
+    let st = load(&c, "other").unwrap();
+    assert_eq!((st.failures, st.next_try, st.behind_since), (0, 0, Some(10)));
+    assert!(st.error.as_deref().is_some_and(|e| e.contains("other is not listed in github.toml")), "{:?}", st.error);
+    assert!(work.read_dir().is_err() || work.read_dir().unwrap().next().is_none(), "no main request written");
+    let lines = status(&t.f.forge.root, Some("other")).unwrap().concat();
+    assert!(lines.contains("other is not listed in github.toml") && !lines.contains("failure(s) in a row"), "{lines}");
+}
+
+#[test]
 fn main_goes_from_a_github_box_with_the_jobs_zone_and_token_never_from_mf() {
     use crate::ci_github::tests::{BOXES, github_gateway, runner};
     let _one = BOXES.lock().unwrap_or_else(|e| e.into_inner());
     reset_off();
     let t = setup(ON);
-    let s = Setting::load(&t.f.bare).unwrap().unwrap();
+    let s = t.allowed();
     let (gw, asks) = github_gateway(t.f.d.path().join("boxes"), None);
     *BOX_COMMAND.lock().unwrap() = Some(box_pushes);
     let work = t.f.d.path().join("work");

@@ -544,7 +544,16 @@ git config --global credential.https://home1.local:20000.helper \
   copy): `repo = "owner/name"`, `jobs = ["ci/test"]` (`<workflow stem>/<job id>`), `home =
   ["sec/*"]` (branches never sent), `leave_out = ["big/file"]` (paths never pushed; the job's log
   names them) and `author_name`/`author_email` (who the pushed commits are by; else microforge
-  <mf@localhost>). It sends those jobs of a branch or queue candidate to that GitHub repo: mf
+  <mf@localhost>). The server too must name that pair (mf-ym0a): `github.toml` beside `mf.toml`
+  (as `release.toml`) has one table `[repos]` mapping each mf repo to the one GitHub `owner/name`
+  it may use, e.g. `microforge = "public/microforge"`. mf uses GitHub only when the list has
+  exactly the pair: a repo not listed, a different GitHub repo, or a missing, unreadable or
+  malformed `github.toml` (unknown tables, malformed names, or one GitHub repo listed for two mf
+  repos, case-insensitive) sends nothing to GitHub; its test jobs run here with a line in the
+  job's log, and `push_main` pushes nothing and says why in `mf mirror status` and the behind
+  notice. The list is read at every use, so a change needs no restart. The shipped
+  `deploy/wicket/program/github.toml` names `microforge = "public/microforge"` alone. It sends
+  those jobs of a branch or queue candidate to that GitHub repo: mf
   pushes one commit without parents, dated 1970, the tested tree with `.github/` replaced by main's
   `.mf/workflows/github/mf.yml` (the wrapper, human-only) and the job's script in `.mf-github/`, to
   a throwaway branch `mf/<repo>/<run>/<job>-<attempt>-<nonce>`; reads the run of exactly that

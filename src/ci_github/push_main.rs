@@ -72,7 +72,11 @@ impl State {
         if let Some(since) = self.behind_since {
             out.push_str(&format!("  behind since {}", clock(since)));
             if let Some(e) = &self.error {
-                out.push_str(&format!(" ({} failure(s) in a row): {e}", self.failures));
+                if self.failures == 0 {
+                    out.push_str(&format!(": {e}"));
+                } else {
+                    out.push_str(&format!(" ({} failure(s) in a row): {e}", self.failures));
+                }
             }
             out.push('\n');
         }
@@ -83,37 +87,61 @@ impl State {
 /// One look at `repo`: when main has moved past the last push and a try is due, `push` it (the
 /// GitHub box, in mf); then the watchers are `tell`(kind, summary, details) once it is behind past
 /// [`BEHIND`], and once it has caught up. Nothing at all without `push_main` on main.
-pub fn tick(root: &Root, repo: &str, now: i64, push: &dyn Fn(&Path, &Setting, &str) -> std::result::Result<(), String>, tell: &dyn Fn(&str, &str, serde_json::Value)) -> Result<()> {
+pub fn tick(root: &Root, repo: &str, now: i64, push: &dyn Fn(&Path, &Allowed, &str) -> std::result::Result<(), String>, tell: &dyn Fn(&str, &str, serde_json::Value)) -> Result<()> {
     let dir = root.repo_path(repo)?;
-    let Some(s) = Setting::load(&dir)? else { return Ok(()) };
+    let s = match Setting::load(&dir) {
+        Ok(Some(s)) => s,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            let why = format!("its GitHub setting is unreadable: {e:#}");
+            log_denied(root, repo, &why);
+            return Ok(());
+        }
+    };
     if !s.push_main {
         return Ok(());
     }
-    s.check()?;
     let Ok(main) = git_out(&dir, &["rev-parse", "--verify", &format!("{}^{{commit}}", crate::base::MAIN)]) else { return Ok(()) };
     let main = String::from_utf8_lossy(&main).trim().to_string();
     let c = crate::store::open(&root.dir)?;
     let mut st = load(&c, repo)?;
-    st.github.clone_from(&s.repo);
-    if st.pushed.as_deref() != Some(main.as_str()) {
-        st.behind_since.get_or_insert(now);
-        if now >= st.next_try {
-            match push(&dir, &s, &main) {
-                Ok(()) => {
-                    (st.pushed, st.pushed_at, st.failures, st.error, st.next_try) = (Some(main.clone()), Some(now), 0, None, 0);
-                    eprintln!("mf: {repo}: main {} pushed to GitHub {}", &main[..12], s.repo);
-                }
-                Err(why) => {
-                    eprintln!("mf: {repo}: pushing main {} to GitHub {}: {why}", &main[..12], s.repo);
-                    (st.failures, st.error, st.next_try) = (st.failures + 1, Some(why), now + RETRY);
+    if !s.repo.is_empty() {
+        st.github.clone_from(&s.repo);
+    }
+    let allowed = match Allowed::check(root, repo, &dir) {
+        Ok(Some(a)) => Some(a),
+        Ok(None) => return Ok(()),
+        Err(why) => {
+            if st.pushed.as_deref() != Some(main.as_str()) {
+                st.behind_since.get_or_insert(now);
+                (st.failures, st.error, st.next_try) = (0, Some(why), 0);
+            }
+            None
+        }
+    };
+    if let Some(s) = &allowed {
+        st.github.clone_from(&s.repo);
+        if st.pushed.as_deref() != Some(main.as_str()) {
+            st.behind_since.get_or_insert(now);
+            if now >= st.next_try {
+                match push(&dir, s, &main) {
+                    Ok(()) => {
+                        (st.pushed, st.pushed_at, st.failures, st.error, st.next_try) = (Some(main.clone()), Some(now), 0, None, 0);
+                        eprintln!("mf: {repo}: main {} pushed to GitHub {}", &main[..12], s.repo);
+                    }
+                    Err(why) => {
+                        eprintln!("mf: {repo}: pushing main {} to GitHub {}: {why}", &main[..12], s.repo);
+                        (st.failures, st.error, st.next_try) = (st.failures + 1, Some(why), now + RETRY);
+                    }
                 }
             }
         }
     }
-    let details = |st: &State| serde_json::json!({ "github": s.repo, "sha": main, "pushed": st.pushed, "since": st.behind_since.map(clock), "error": st.error });
+    let github = st.github.clone();
+    let details = |st: &State| serde_json::json!({ "github": github, "sha": main, "pushed": st.pushed, "since": st.behind_since.map(clock), "error": st.error });
     if st.pushed.as_deref() == Some(main.as_str()) {
         if st.told {
-            tell("github_main_caught_up", &format!("GitHub's main ({}) has caught up with mf's: {}", s.repo, &main[..12]), details(&st));
+            tell("github_main_caught_up", &format!("GitHub's main ({github}) has caught up with mf's: {}", &main[..12]), details(&st));
         }
         (st.behind_since, st.told) = (None, false);
     } else if let Some(since) = st.behind_since
@@ -121,14 +149,14 @@ pub fn tick(root: &Root, repo: &str, now: i64, push: &dyn Fn(&Path, &Setting, &s
         && !st.told
     {
         let why = st.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
-        tell("github_main_behind", &format!("GitHub's main ({}) is behind mf's since {}{why}", s.repo, clock(since)), details(&st));
+        tell("github_main_behind", &format!("GitHub's main ({github}) is behind mf's since {}{why}", clock(since)), details(&st));
         st.told = true;
     }
     save(&c, repo, &st)
 }
 
 /// The box's request: all of main, under BUNDLE_REF, and `sha` to push as main.
-pub fn write_request(repo: &Path, s: &Setting, sha: &str, dir: &Path) -> Result<BoxRequest> {
+pub fn write_request(repo: &Path, s: &Allowed, sha: &str, dir: &Path) -> Result<BoxRequest> {
     std::fs::create_dir_all(dir)?;
     let bundle = "main.bundle";
     write_bundle(repo, sha, &dir.join(bundle)).context("writing main's bundle")?;
@@ -152,7 +180,7 @@ pub fn read_result(path: &Path, req: &BoxRequest) -> std::result::Result<(), Str
 }
 
 /// The push itself: a GitHub box, as a job's (`send`).
-pub fn push_in_box(r: &crate::ci_spawn::SpawnRunner, work: &Path, repo: &Path, s: &Setting, sha: &str) -> std::result::Result<(), String> {
+pub fn push_in_box(r: &crate::ci_spawn::SpawnRunner, work: &Path, repo: &Path, s: &Allowed, sha: &str) -> std::result::Result<(), String> {
     use crate::ci_spawn::{Child, Ended, Feed, Nodes};
     if let Some(why) = off(&s.repo) {
         return Err(format!("GitHub is off for this mf: {why}"));
@@ -207,7 +235,7 @@ pub fn spawn(root: Root) {
                 let mut names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".git").map(String::from)).collect();
                 names.sort();
                 for repo in names {
-                    let push = |dir: &Path, s: &Setting, sha: &str| match crate::ci_settings::Settings::load(&root) {
+                    let push = |dir: &Path, s: &Allowed, sha: &str| match crate::ci_settings::Settings::load(&root) {
                         Ok(cs) => match &cs.sandbox {
                             crate::ci_settings::Sandbox::Spawn(r) => push_in_box(r, &root.work_dir(), dir, s, sha),
                             _ => Err("mf's CI sandbox isn't \"spawn\": the GitHub box needs one".into()),
@@ -232,10 +260,18 @@ pub fn status(root: &Root, only: Option<&str>) -> Result<Vec<String>> {
     names.sort();
     let mut out = vec![];
     for n in names {
-        let on = root.repo_path(&n).ok().and_then(|d| Setting::load(&d).ok().flatten()).is_some_and(|s| s.push_main);
+        let dir = root.repo_path(&n).ok();
+        let on = dir.as_ref().and_then(|d| Setting::load(d).ok().flatten()).is_some_and(|s| s.push_main);
         let st = load(&c, &n)?;
         if on || st.pushed.is_some() {
-            out.push(st.text(&n));
+            let mut text = st.text(&n);
+            if let Some(d) = &dir
+                && let Err(why) = Allowed::check(root, &n, d)
+                && (st.error.as_deref() != Some(why.as_str()) || st.behind_since.is_none())
+            {
+                text.push_str(&format!("  GitHub not used: {why}\n"));
+            }
+            out.push(text);
         }
     }
     Ok(out)

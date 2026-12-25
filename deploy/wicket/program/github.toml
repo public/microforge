@@ -1,0 +1,5 @@
+# The GitHub repositories mf may use, read beside mf.toml (mf-ym0a). Each mf repo maps to the
+# one GitHub repo it may send test jobs to and push main to; a repo not listed here, or listed
+# for another GitHub repo, sends nothing to GitHub. Read on every use: a change needs no restart.
+[repos]
+microforge = "public/microforge"

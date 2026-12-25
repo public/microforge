@@ -911,6 +911,10 @@ enum CiCmd {
         run: u64,
         #[arg(long)]
         dir: PathBuf,
+        /// The server's config (default: mf.toml in the data root above git-dir); its directory
+        /// also holds github.toml.
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
     },
     /// Print a run's log (every job's, or --job <workflow>/<job>).
     Log {
@@ -1731,7 +1735,13 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Quarantine { test, classname, file, line, message } } => client()?.ci_quarantine(&repo()?, classname.as_deref(), test, file.as_deref(), *line, message.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Unquarantine { test, classname } } => client()?.ci_unquarantine(&repo()?, classname.as_deref(), test)?,
         Cmd::Ci { cmd: CiCmd::GithubBox { request, out } } => ci_github::github_box_main(request, out)?,
-        Cmd::Ci { cmd: CiCmd::GithubRequest { git_dir, sha, branch, job, run, dir } } => ci_github::github_request_main(git_dir, sha, branch, job, *run, dir)?,
+        Cmd::Ci { cmd: CiCmd::GithubRequest { git_dir, sha, branch, job, run, dir, config } } => {
+            let mut root = ci_github::root_for_repo(git_dir)?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            ci_github::github_request_main(git_dir, &root, sha, branch, job, *run, dir)?
+        }
         Cmd::Ci { cmd: CiCmd::Log { run, job, tail } } => client()?.ci_log(&repo()?, *run, job.as_deref(), *tail)?,
         Cmd::Approve { targets, no_queue } => {
             let c = client()?;

@@ -19,6 +19,10 @@ listen = "127.0.0.1:8470"
 #                        # closed at once. Clients behind one proxy share an address, so this mostly bounds bursts:
 #                        # header_timeout_s is what closes a stalled connection
 
+# GitHub test jobs and main push (mf-200p, mf-ym0a): which mf repo may use which GitHub repo is in
+# `github.toml` beside this file (`[repos]` with `"<mf repo>" = "owner/name"`), not here. The list
+# is read at every use; a repo not listed there sends nothing to GitHub.
+
 # [ci]: runner profiles for CI jobs. [ci] itself is the `default` profile; a job picks another
 # with `runs-on:` in its workflow. Workflows (in the repo) say what runs; this file (on the
 # server) says what a job gets, so a branch can't widen it.

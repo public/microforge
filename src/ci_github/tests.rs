@@ -144,6 +144,7 @@ struct T {
 
 fn setup_with(config: &str) -> T {
     let f = fx();
+    std::fs::write(f.forge.root.config.with_file_name(REPOS_FILE), "[repos]\nr = \"public/microforge\"\n").unwrap();
     f.commit_file("main", Some("main"), WRAPPER, WRAPPER_TEXT);
     // The tests' settings are written as a `[github]` table, for reading; the file has none.
     let main = if config.is_empty() { f.commit("main", None, "nothing") } else { f.commit_file("main", None, SETTING, config.strip_prefix("[github]\n").unwrap_or(config)) };
@@ -188,6 +189,9 @@ impl T {
     }
     fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+    fn allowed(&self) -> Allowed {
+        Allowed::check(&self.f.forge.root, "r", &self.f.bare).unwrap().expect("r is listed")
     }
 }
 
@@ -513,7 +517,7 @@ fn the_github_box_runs_mfs_request_from_its_bundle_and_mf_takes_its_verdict() {
     gh.extra.lock().unwrap().extend(["mf/r/1/ci/test-1-dead".to_string(), "mf/r/2/ci/test-1-live".to_string(), "other/keep".to_string()]);
     let dir = t.f.d.path().join("box");
     let a = t.ask(&sha, "refs/heads/agent/x");
-    let req = write_request(&a, &setup_setting(), &["mf/r/2/ci/test-1-live".to_string()], &dir, &|_| {}).unwrap().unwrap();
+    let req = write_request(&a, &t.allowed(), &["mf/r/2/ci/test-1-live".to_string()], &dir, &|_| {}).unwrap().unwrap();
     assert!(req.branch.starts_with("mf/r/5/ci/test-1-") && req.sweep_prefix.as_deref() == Some("mf/r/"), "{req:?}");
     // The bundle's ref doesn't stay in mf's repo.
     assert!(git_out(&t.f.bare, &["rev-parse", "--verify", BUNDLE_REF]).is_err());
@@ -539,7 +543,7 @@ fn the_github_box_runs_mfs_request_from_its_bundle_and_mf_takes_its_verdict() {
             fake.refuse_push.store(true, Ordering::SeqCst);
         }
         let dir = t.f.d.path().join(format!("box-{}", want.is_ok()));
-        let req = write_request(&a, &setup_setting(), &[], &dir, &|_| {}).unwrap().unwrap();
+        let req = write_request(&a, &t.allowed(), &[], &dir, &|_| {}).unwrap().unwrap();
         github_box(fake.as_ref(), &dir.join("req.json"), &dir.join("result.json"), TEST_PATIENCE).unwrap();
         let got = read_result(&dir.join("result.json"), &req);
         match (&got, &want) {
@@ -550,20 +554,16 @@ fn the_github_box_runs_mfs_request_from_its_bundle_and_mf_takes_its_verdict() {
     }
 }
 
-fn setup_setting() -> Setting {
-    Setting { repo: "public/microforge".into(), jobs: vec!["ci/test".into()], home: vec!["secret/*".into()], ..Default::default() }
-}
-
 #[test]
 fn a_job_kept_home_writes_no_request_and_mf_never_starts_a_box() {
     let t = setup();
     let sha = t.f.commit("secret/fix", Some("main"), "a.rs");
     let dir = t.f.d.path().join("box");
-    let got = write_request(&t.ask(&sha, "refs/heads/secret/fix"), &setup_setting(), &[], &dir, &|_| {}).unwrap();
+    let got = write_request(&t.ask(&sha, "refs/heads/secret/fix"), &t.allowed(), &[], &dir, &|_| {}).unwrap();
     assert!(matches!(&got, Err(why) if why.contains("kept home")), "{got:?}");
     // Never there (a scheduled run): no request either.
     let main = t.main.clone();
-    let got = write_request(&Ask { scheduled: true, ..t.ask(&main, crate::base::MAIN) }, &setup_setting(), &[], &dir, &|_| {}).unwrap();
+    let got = write_request(&Ask { scheduled: true, ..t.ask(&main, crate::base::MAIN) }, &t.allowed(), &[], &dir, &|_| {}).unwrap();
     assert!(matches!(&got, Err(why) if why.contains("scheduled")), "{got:?}");
     assert!(!dir.join("req.json").exists());
 }
@@ -613,7 +613,7 @@ fn the_box_refuses_a_request_not_of_mfs_shape_or_a_commit_with_parents() {
     let sha = t.f.commit("agent/x", Some("main"), "a.rs");
     let dir = t.f.d.path().join("box");
     let a = t.ask(&sha, "refs/heads/agent/x");
-    let req = write_request(&a, &setup_setting(), &[], &dir, &|_| {}).unwrap().unwrap();
+    let req = write_request(&a, &t.allowed(), &[], &dir, &|_| {}).unwrap().unwrap();
     let gh = Fake::passing();
     let try_req = |r: &BoxRequest| {
         std::fs::write(dir.join("req.json"), serde_json::to_string(r).unwrap()).unwrap();
@@ -804,7 +804,7 @@ fn box_says_nothing(_: &BoxRequest) -> String {
 fn send_as(t: &T, a: &Ask, r: Option<&crate::ci_spawn::SpawnRunner>, cmd: fn(&BoxRequest) -> String) -> Option<Result<Outcome>> {
     *BOX_COMMAND.lock().unwrap() = Some(cmd);
     let work = t.f.d.path().join("work");
-    send(a, &setup_setting(), &t.log, r, &never, &work)
+    send(a, &t.allowed(), &t.log, r, &never, &work)
 }
 
 #[test]
@@ -839,8 +839,8 @@ fn a_job_goes_to_github_from_a_box_of_its_own_and_its_verdict_comes_back_from_it
     assert_eq!(args["zone"]["reach"][0]["paths"], serde_json::json!(["/public/microforge.git/info/refs"]));
     assert_eq!(args["zone"]["reach"][2]["paths"], serde_json::json!(["/repos/public/microforge/**"]));
     assert!(args.get("image").is_none() && args.get("survive_parent").is_none(), "{args}");
-    assert_eq!(args["zone"]["reach"], box_zone(&setup_setting())["reach"]);
-    assert_eq!(args["zone"]["inject"], box_zone(&setup_setting())["inject"]);
+    assert_eq!(args["zone"]["reach"], box_zone(&t.allowed())["reach"]);
+    assert_eq!(args["zone"]["inject"], box_zone(&t.allowed())["inject"]);
 
     // A failure is the job's failure.
     let got = send_as(&t, &Ask { attempt: 2, ..t.ask(&sha, "refs/heads/agent/x") }, Some(&r), box_fails).expect("a verdict").unwrap();
@@ -908,7 +908,8 @@ fn no_box_but_the_github_boxs_has_githubs_reach_or_its_token() {
         assert!(!s.contains(GITHUB_SECRET) || p == "src/ci_github.rs", "{p} names the token");
     }
     let job = crate::ci_spawn::Child { name: "mf-ci-x", image: None, memory: "1g", cpus: 1, reach: &["index.crates.io".to_string()], job_box: true, nodes: Default::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
-    let zone = box_zone(&setup_setting());
+    let t = setup();
+    let zone = box_zone(&t.allowed());
     for (c, github) in [(job, false), (crate::ci_spawn::Child { job_box: false, ..job }, false), (crate::ci_spawn::Child { zone: Some(&zone), job_box: false, reach: &[], ..job }, true)] {
         let args = crate::ci_spawn::spawn_args("http://gw", 1, &c, "s", Duration::from_secs(60)).to_string();
         assert_eq!(args.contains("github") || args.contains("inject"), github, "{args}");
@@ -989,7 +990,7 @@ fn jobs_preparing_at_once_each_bundle_their_own_commit_and_leave_no_ref_in_mfs_r
     let t = setup();
     let sha = t.f.commit("agent/x", Some("main"), "a.rs");
     let a = t.ask(&sha, "refs/heads/agent/x");
-    let s = setup_setting();
+    let s = t.allowed();
     let wrong = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for th in 0..4 {
@@ -1068,4 +1069,154 @@ fn a_candidates_queue_mf_cant_read_is_an_error_never_an_empty_queue() {
     let db = t.f.forge.root.dir.join(crate::store::FILE);
     std::fs::write(&db, b"not a database, not at all: a file of plain words long enough to be read").unwrap();
     assert!(queue_branches(&t.f.forge, "r").is_err());
+}
+
+/// The server's github.toml: without an exact entry for the repo and its GitHub repo, nothing
+/// goes to GitHub and the job's log says why.
+#[test]
+fn a_server_list_that_does_not_allow_the_pair_sends_nothing_to_github() {
+    for (server, want) in [
+        (None, "github.toml is missing"),
+        (Some("[repos]\nr = \"someone/else\"\n"), "lists someone/else for r, not public/microforge"),
+        (Some("[repos]\nother = \"public/microforge\"\n"), "r is not listed in github.toml"),
+        (Some("[repos]\nr = \"public/microforge\"\nother = \"Public/MicroForge\"\n"), "both name GitHub repo"),
+        (Some("[repos]\nr = \"public/microforge\"\n[extra]\nx = 1\n"), "unknown"),
+        (Some("[repos]\nr = \"public/microforge/extra\"\n"), "owner/name"),
+        (Some("[repos]\nr = \"public/microforge\n"), "github.toml is unreadable"),
+    ] {
+        let t = setup();
+        let file = t.f.forge.root.config.with_file_name("github.toml");
+        match server {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+        let gh = Fake::passing();
+        let ran = go(&gh, &t.ask(&sha, "refs/heads/agent/x"), &t.log);
+        assert!(matches!(&ran, Ran::Home(_)), "{server:?}: {ran:?}");
+        assert!(gh.pushes.lock().unwrap().is_empty(), "{server:?}: a push");
+        let log = t.log();
+        assert!(log.contains("runs here, not on GitHub") && log.contains(want), "{server:?}: {log}");
+    }
+}
+
+#[test]
+fn a_second_repo_naming_the_same_github_repo_sends_no_test_box_or_request() {
+    let t = setup();
+    let other = t.f.forge.root.repo_path("other").unwrap();
+    let o = Command::new("git").args(["init", "--quiet", "--bare"]).arg(&other).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new("git").arg("--git-dir").arg(&other).args(["fetch", "--quiet", &t.f.bare.to_string_lossy(), "refs/heads/main:refs/heads/main"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let main = git_in(&other, &["rev-parse", "main"]);
+    let work = t.f.d.path().join("work");
+    let (gw, asks) = github_gateway(t.f.d.path().join("boxes"), None);
+    let r = runner(gw);
+    let ctx = crate::ci::JobCtx {
+        forge: t.f.forge.as_ref(),
+        repo_name: "other",
+        run: 6,
+        attempt: 1,
+        may_publish: true,
+        hold_publish: false,
+        repo: &other,
+        sha: &main,
+        git_ref: "refs/heads/agent/x",
+        candidate: None,
+        main: Some(&main),
+        work: &work,
+        scheduled: false,
+        mark: "",
+        queue_run: false,
+    };
+    assert!(try_job(&ctx, &t.job, &t.log, Duration::from_secs(60), Some(&r), &never).is_none());
+    assert!(asks.lock().unwrap().is_empty(), "no box asked for: {:?}", asks.lock().unwrap());
+    assert!(work.read_dir().is_err() || work.read_dir().unwrap().next().is_none(), "no request written");
+    assert!(t.log().contains("other is not listed in github.toml"), "{}", t.log());
+}
+
+#[test]
+fn a_branchs_own_github_file_changes_nothing() {
+    // The server allows r -> public/microforge: a branch's files naming another GitHub repo change nothing.
+    let t = setup();
+    t.f.commit_file("agent/x", Some("main"), SETTING, "repo = \"evil/other\"\njobs = [\"ci/test\"]\n");
+    t.f.commit_file("agent/x", None, "github.toml", "[repos]\nr = \"evil/other\"\n");
+    let sha = t.f.commit("agent/x", None, "a.rs");
+    let gh = Fake::passing();
+    assert!(matches!(go(&gh, &t.ask(&sha, "refs/heads/agent/x"), &t.log), Ran::Done(Outcome::Exited(0))), "{}", t.log());
+    assert_eq!(gh.pushes.lock().unwrap().len(), 1);
+    // The server denies r: a branch's own copy allowing it changes nothing either.
+    let t = setup();
+    t.f.commit_file("agent/x", Some("main"), "github.toml", "[repos]\nr = \"public/microforge\"\n");
+    t.f.commit_file("agent/x", None, SETTING, "repo = \"public/microforge\"\njobs = [\"ci/test\"]\n");
+    let sha = t.f.commit("agent/x", None, "a.rs");
+    std::fs::remove_file(t.f.forge.root.config.with_file_name("github.toml")).unwrap();
+    let gh = Fake::passing();
+    let ran = go(&gh, &t.ask(&sha, "refs/heads/agent/x"), &t.log);
+    assert!(matches!(ran, Ran::Home(_)), "{ran:?}");
+    assert!(gh.pushes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_shipped_github_toml_lists_only_microforge() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/wicket/program/github.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let repos = GithubRepos::parse(&text).unwrap();
+    assert_eq!(repos.repos.len(), 1, "{text}");
+    assert_eq!(repos.get("microforge"), Some("public/microforge"), "{text}");
+}
+
+#[test]
+fn the_github_repos_parser_refuses_unknown_tables_bad_names_and_duplicates() {
+    for (text, want) in [
+        ("", "no [repos]"),
+        ("repos = \"x\"\n", "[repos] must be a table"),
+        ("[repos]\nr = \"public/microforge\"\n[extra]\nx = 1\n", "unknown"),
+        ("[repos]\n\"../r\" = \"public/microforge\"\n", "invalid repo name"),
+        ("[repos]\nr = \"public\"\n", "owner/name"),
+        ("[repos]\nr = \"public/microforge/extra\"\n", "owner/name"),
+        ("[repos]\nr = 3\n", "must be a string owner/name"),
+        ("[repos]\nr = \"public/microforge\"\nother = \"PUBLIC/MICROFORGE\"\n", "both name GitHub repo"),
+    ] {
+        let e = format!("{:#}", GithubRepos::parse(text).unwrap_err());
+        assert!(e.contains(want), "{text:?}: {e}");
+    }
+    let empty = GithubRepos::parse("[repos]\n").unwrap();
+    assert!(empty.repos.is_empty());
+    let one = GithubRepos::parse("[repos]\nr = \"public/microforge\"\n").unwrap();
+    assert_eq!(one.get("r"), Some("public/microforge"));
+    assert_eq!(one.get("other"), None);
+}
+
+#[test]
+fn a_denial_is_logged_once_per_repo_and_reason_and_cleared_when_allowed() {
+    let t = setup();
+    let file = t.f.forge.root.config.with_file_name(REPOS_FILE);
+    let key = denial_key(&t.f.forge.root, "r");
+    std::fs::write(&file, "[repos]\nother = \"public/microforge\"\n").unwrap();
+    assert!(Allowed::check(&t.f.forge.root, "r", &t.f.bare).is_err());
+    let last = |k: &str| DENIED.get().unwrap().lock().unwrap().get(k).cloned();
+    assert_eq!(last(&key).as_deref(), Some("r is not listed in github.toml"));
+    // Same reason again leaves the one record; a new reason replaces it.
+    assert!(Allowed::check(&t.f.forge.root, "r", &t.f.bare).is_err());
+    assert_eq!(last(&key).as_deref(), Some("r is not listed in github.toml"));
+    std::fs::write(&file, "[repos]\nr = \"someone/else\"\n").unwrap();
+    assert!(Allowed::check(&t.f.forge.root, "r", &t.f.bare).is_err());
+    assert!(last(&key).is_some_and(|e| e.contains("lists someone/else for r")));
+    // Allowed clears it for a later denial to be logged again.
+    std::fs::write(&file, "[repos]\nr = \"public/microforge\"\n").unwrap();
+    assert!(Allowed::check(&t.f.forge.root, "r", &t.f.bare).unwrap().is_some());
+    assert_eq!(last(&key), None);
+}
+
+#[test]
+fn github_request_main_uses_the_server_list_and_names_why_it_stays_home() {
+    let t = setup();
+    let main = t.main.clone();
+    std::fs::remove_file(t.f.forge.root.config.with_file_name(REPOS_FILE)).unwrap();
+    let dir = t.f.d.path().join("req");
+    let e = github_request_main(&t.f.bare, &t.f.forge.root, &main, "main", "ci/test", 1, &dir).unwrap_err().to_string();
+    assert!(e.contains("it stays home: github.toml is missing"), "{e}");
+    assert!(!dir.join("req.json").exists());
+    assert_eq!(root_for_repo(&t.f.bare).unwrap().dir, t.f.forge.root.dir);
 }

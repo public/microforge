@@ -15,9 +15,12 @@
 //!
 //! Trust: the wrapper is main's [`WRAPPER`], under `.mf/workflows/` and so human-only; a branch's
 //! own `.github/` never goes. The job's steps are the commit's own, as on our nodes. mf accepts
-//! only a push run of [`WORKFLOW_PATH`] whose head is the commit mf pushed on mf's branch.
+//! only a push run of [`WORKFLOW_PATH`] whose head is the commit mf pushed on mf's branch. The
+//! server's [`REPOS_FILE`] beside mf.toml must name exactly the repo's GitHub repo too; without
+//! it nothing goes to GitHub and the job runs here.
 
 use crate::ci::Outcome;
+use crate::config::Root;
 use crate::workflow::PlannedJob;
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
@@ -49,6 +52,156 @@ pub const HOME_MARK: &str = "mf: home";
 /// mf-200p reads a config with a key it doesn't know as broken, and a rollback to one would then
 /// lose the repo's whole config; this file it never reads, so it only runs every job at home.
 pub const SETTING: &str = ".mf/github.toml";
+
+/// The server's list of the GitHub repositories mf may use, beside mf.toml as release.toml is:
+/// `[repos]` with each mf repo mapped to its GitHub `owner/name`. Read at every use, so a change
+/// counts without a restart.
+pub const REPOS_FILE: &str = "github.toml";
+
+fn github_owner_ok(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && s != "." && s != ".."
+}
+
+fn github_repo_ok(s: &str) -> bool {
+    matches!(s.split_once('/'), Some((o, n)) if github_owner_ok(o) && github_owner_ok(n))
+}
+
+/// `[repos]` of [`REPOS_FILE`]: each mf repo to the one GitHub repo it may use.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GithubRepos {
+    repos: BTreeMap<String, String>,
+}
+
+impl GithubRepos {
+    /// The server's list: None without the file, Err when it is unreadable, malformed or names one
+    /// GitHub repo for two mf repos (compared case-insensitively).
+    pub fn load(root: &Root) -> Result<Option<GithubRepos>> {
+        let file = root.config.with_file_name(REPOS_FILE);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Self::parse(&text).with_context(|| format!("parsing {}", file.display())).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<GithubRepos> {
+        let mut doc: toml::Table = toml::from_str(text).context("parsing github.toml")?;
+        if let Some(k) = doc.keys().find(|k| *k != "repos") {
+            bail!("unknown table or key [{k}] (only [repos])");
+        }
+        let value = doc.remove("repos").context("no [repos]")?;
+        let toml::Value::Table(table) = value else { bail!("[repos] must be a table") };
+        let mut repos = BTreeMap::new();
+        let mut by_github: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for (name, value) in table {
+            crate::config::valid_repo_name(&name).with_context(|| format!("[repos] key {name:?}"))?;
+            let toml::Value::String(github) = value else { bail!("[repos] {name}: the GitHub repo must be a string owner/name") };
+            if !github_repo_ok(&github) {
+                bail!("[repos] {name}: GitHub repo {github:?} must be owner/name");
+            }
+            if let Some((prev_name, prev_github)) = by_github.insert(github.to_ascii_lowercase(), (name.clone(), github.clone())) {
+                bail!("[repos]: {prev_name} and {name} both name GitHub repo {prev_github} (and {github}, case-insensitive)");
+            }
+            repos.insert(name, github);
+        }
+        Ok(GithubRepos { repos })
+    }
+
+    pub fn get(&self, repo_name: &str) -> Option<&str> {
+        self.repos.get(repo_name).map(String::as_str)
+    }
+}
+
+/// The last denial logged per data root and repo, so mf's own log says it once per repo and reason.
+static DENIED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, String>>> = std::sync::OnceLock::new();
+
+fn denial_key(root: &Root, repo_name: &str) -> String {
+    format!("{}\0{repo_name}", root.config.display())
+}
+
+fn log_denied(root: &Root, repo_name: &str, why: &str) {
+    let mut denied = DENIED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new())).lock().unwrap_or_else(|e| e.into_inner());
+    let key = denial_key(root, repo_name);
+    if denied.get(&key).map(String::as_str) == Some(why) {
+        return;
+    }
+    eprintln!("mf: {repo_name}: GitHub not used: {why}");
+    denied.insert(key, why.to_string());
+}
+
+fn clear_denied(root: &Root, repo_name: &str) {
+    if let Some(denied) = DENIED.get() {
+        denied.lock().unwrap_or_else(|e| e.into_inner()).remove(&denial_key(root, repo_name));
+    }
+}
+
+/// A repo's setting and the server's list, checked together: only [`Allowed::check`] makes one,
+/// and every GitHub request, zone and box demands one.
+mod allowed {
+    use super::*;
+
+    #[derive(Debug)]
+    pub(crate) struct Allowed {
+        setting: Setting,
+    }
+
+    impl Allowed {
+        pub(crate) fn check(root: &Root, repo_name: &str, repo: &Path) -> std::result::Result<Option<Allowed>, String> {
+            let setting = match Setting::load(repo) {
+                Ok(Some(s)) => s,
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    let why = format!("its GitHub setting is unreadable: {e:#}");
+                    log_denied(root, repo_name, &why);
+                    return Err(why);
+                }
+            };
+            if let Err(e) = setting.check() {
+                let why = format!("{e:#}");
+                log_denied(root, repo_name, &why);
+                return Err(why);
+            }
+            let repos = match GithubRepos::load(root) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    let why = format!("{REPOS_FILE} is missing beside mf.toml");
+                    log_denied(root, repo_name, &why);
+                    return Err(why);
+                }
+                Err(e) => {
+                    let why = format!("{REPOS_FILE} is unreadable: {e:#}");
+                    log_denied(root, repo_name, &why);
+                    return Err(why);
+                }
+            };
+            match repos.get(repo_name) {
+                None => {
+                    let why = format!("{repo_name} is not listed in {REPOS_FILE}");
+                    log_denied(root, repo_name, &why);
+                    Err(why)
+                }
+                Some(gh) if gh != setting.repo => {
+                    let why = format!("{REPOS_FILE} lists {gh} for {repo_name}, not {}", setting.repo);
+                    log_denied(root, repo_name, &why);
+                    Err(why)
+                }
+                Some(_) => {
+                    clear_denied(root, repo_name);
+                    Ok(Some(Allowed { setting }))
+                }
+            }
+        }
+    }
+
+    impl std::ops::Deref for Allowed {
+        type Target = Setting;
+        fn deref(&self) -> &Setting {
+            &self.setting
+        }
+    }
+}
+
+pub(crate) use allowed::Allowed;
 
 /// The repo's GitHub setting, main's [`SETTING`].
 #[derive(Debug, Default, Deserialize, Clone, PartialEq)]
@@ -88,11 +241,9 @@ impl Setting {
     }
 
     pub fn check(&self) -> Result<()> {
-        let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && s != "." && s != "..";
-        match self.repo.split_once('/') {
-            Some((o, n)) if ok(o) && ok(n) => Ok::<(), anyhow::Error>(()),
-            _ => bail!("{SETTING}: repo must be owner/name, not {:?}", self.repo),
-        }?;
+        if !github_repo_ok(&self.repo) {
+            bail!("{SETTING}: repo must be owner/name, not {:?}", self.repo);
+        }
         let plain = |s: &str| !s.trim().is_empty() && s.len() <= 200 && !s.chars().any(|c| c.is_control() || "<>\n".contains(c));
         match (&self.author_name, &self.author_email) {
             (None, None) => Ok(()),
@@ -242,7 +393,7 @@ fn git_out(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 /// Why this branch, or this candidate, stays home: its name, a branch in the candidate's queue,
 /// or a commit saying `mf: home`. Unreadable is home.
-pub fn kept_home(a: &Ask, s: &Setting) -> Option<String> {
+pub fn kept_home(a: &Ask, s: &Allowed) -> Option<String> {
     let branch = a.git_ref.strip_prefix("refs/heads/").unwrap_or(a.git_ref);
     if let Some(p) = s.home.iter().find(|p| glob(p, branch)) {
         return Some(format!("branch {branch} is kept home ({p})"));
@@ -565,7 +716,7 @@ fn say(log: &Path, text: &str) {
 
 /// mf's side, before anything leaves it (mf-200p): whether the job stays home (Err, why), and
 /// otherwise its throwaway branch and the commit built for it, in `a.repo`. `say` is the job's log.
-pub fn prepare(a: &Ask, setting: &Setting, say: &dyn Fn(&str)) -> std::result::Result<(String, String), String> {
+pub fn prepare(a: &Ask, setting: &Allowed, say: &dyn Fn(&str)) -> std::result::Result<(String, String), String> {
     if let Some(why) = kept_home(a, setting) {
         return Err(why);
     }
@@ -599,10 +750,14 @@ pub fn prepare(a: &Ask, setting: &Setting, say: &dyn Fn(&str)) -> std::result::R
 /// its GitHub box does (`try_job`). `stop`: whether its run was stopped meanwhile.
 #[cfg(test)]
 pub fn run_job(gh: &dyn Github, a: &Ask, log: &Path, stop: &dyn Fn() -> bool, p: Patience) -> Ran {
-    let setting = match Setting::load(a.repo) {
+    let root = Root::new(a.db_root);
+    let setting = match Allowed::check(&root, a.repo_name, a.repo) {
         Ok(Some(s)) => s,
         Ok(None) => return Ran::Home("the repo sends nothing to GitHub".into()),
-        Err(e) => return Ran::Home(format!("its GitHub setting is unreadable: {e:#}")),
+        Err(why) => {
+            say(log, &format!("microforge: runs here, not on GitHub: {why}\n"));
+            return Ran::Home(why);
+        }
     };
     if !setting.jobs.iter().any(|j| j == &a.job.id) {
         return Ran::Home("not one of the repo's GitHub jobs".into());
@@ -949,7 +1104,7 @@ impl BoxRequest {
 
 /// mf's side of the box (mf-200p): decides as `prepare` does and, for a job that goes, writes
 /// the bundle and `req.json` into `dir`. Err(why) inside: it stays home.
-pub fn write_request(a: &Ask, setting: &Setting, live: &[String], dir: &Path, say: &dyn Fn(&str)) -> Result<std::result::Result<BoxRequest, String>> {
+pub fn write_request(a: &Ask, setting: &Allowed, live: &[String], dir: &Path, say: &dyn Fn(&str)) -> Result<std::result::Result<BoxRequest, String>> {
     write_request_with(a, setting, Some(live), &[], dir, say)
 }
 
@@ -973,7 +1128,7 @@ fn write_bundle(repo: &Path, commit: &str, to: &Path) -> Result<()> {
 
 /// `write_request`: `sweep`, the live branches of a prefix sweep (a trial's), or None for none;
 /// `delete`, the leftovers the box deletes.
-pub fn write_request_with(a: &Ask, setting: &Setting, sweep: Option<&[String]>, delete: &[String], dir: &Path, say: &dyn Fn(&str)) -> Result<std::result::Result<BoxRequest, String>> {
+pub fn write_request_with(a: &Ask, setting: &Allowed, sweep: Option<&[String]>, delete: &[String], dir: &Path, say: &dyn Fn(&str)) -> Result<std::result::Result<BoxRequest, String>> {
     if let Err(e) = setting.check() {
         return Ok(Err(format!("{e:#}")));
     }
@@ -1132,10 +1287,25 @@ pub fn github_box_main(req_path: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The data root a bare repo under `repos/` belongs to (whose mf.toml is beside github.toml).
+pub fn root_for_repo(repo: &Path) -> Result<Root> {
+    let abs = std::fs::canonicalize(repo)?;
+    let root = abs.parent().and_then(Path::parent).with_context(|| format!("{}: not under a data root's repos/", repo.display()))?;
+    Ok(Root::new(root))
+}
+
 /// `mf ci github-request` (by hand, for a trial): mf's side for job `job_id` of `sha`, tested
 /// as branch `branch` of the bare repo `repo`, into `dir`.
-pub fn github_request_main(repo: &Path, sha: &str, branch: &str, job_id: &str, run: u64, dir: &Path) -> Result<()> {
-    let setting = Setting::load(repo)?.with_context(|| format!("main has no {SETTING}"))?;
+pub fn github_request_main(repo: &Path, root: &Root, sha: &str, branch: &str, job_id: &str, run: u64, dir: &Path) -> Result<()> {
+    // The repo's name in its branches: `x.git` or `x/.git` is x.
+    let abs = std::fs::canonicalize(repo)?;
+    let base = if abs.file_name().is_some_and(|n| n == ".git") { abs.parent().unwrap_or(&abs) } else { &abs };
+    let name: String = base.file_name().map(|n| n.to_string_lossy().trim_end_matches(".git").chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect()).filter(|n: &String| !n.is_empty() && !n.starts_with('.')).unwrap_or_else(|| "repo".into());
+    let setting = match Allowed::check(root, &name, repo) {
+        Ok(Some(s)) => s,
+        Ok(None) => bail!("main has no {SETTING}"),
+        Err(why) => bail!("it stays home: {why}"),
+    };
     if !setting.jobs.iter().any(|j| j == job_id) {
         bail!("{job_id} is not one of {SETTING}'s jobs");
     }
@@ -1145,10 +1315,6 @@ pub fn github_request_main(repo: &Path, sha: &str, branch: &str, job_id: &str, r
     let jobs = crate::workflow::plan(&files, branch.trim_start_matches("refs/heads/"))?;
     let job = jobs.iter().find(|j| j.id == job_id).with_context(|| format!("{sha} plans no job {job_id} for {branch}"))?;
     let git_ref = format!("refs/heads/{}", branch.trim_start_matches("refs/heads/"));
-    // The repo's name in its branches: `x.git` or `x/.git` is x.
-    let abs = std::fs::canonicalize(repo)?;
-    let base = if abs.file_name().is_some_and(|n| n == ".git") { abs.parent().unwrap_or(&abs) } else { &abs };
-    let name: String = base.file_name().map(|n| n.to_string_lossy().trim_end_matches(".git").chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect()).filter(|n: &String| !n.is_empty() && !n.starts_with('.')).unwrap_or_else(|| "repo".into());
     let a = Ask {
         repo,
         repo_name: &name,
@@ -1489,7 +1655,7 @@ fn lasting(e: &str) -> Option<String> {
 /// The GitHub box's zone beyond its limits (mf-200p): GitHub's git and API for the setting's repo
 /// alone, the job logs' storage, and the token wicket adds on the way. Only this box's zone has
 /// any of it: mf's own box never reaches GitHub, and no job box does (a test checks).
-pub fn box_zone(s: &Setting) -> serde_json::Value {
+pub fn box_zone(s: &Allowed) -> serde_json::Value {
     let repo = &s.repo;
     serde_json::json!({
         "reach": [
@@ -1573,10 +1739,27 @@ exit "$c"
 /// the commit, the box pushes it, waits for its run, and hands back the verdict.
 pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, timeout: Duration, sandbox: Option<&crate::ci_spawn::SpawnRunner>, stop: &dyn Fn() -> bool) -> Option<Result<Outcome>> {
     // Cheap first: most repos and jobs never ask.
-    let s = Setting::load(ctx.repo).ok()??;
+    let s = match Setting::load(ctx.repo) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(e) => {
+            let why = format!("its GitHub setting is unreadable: {e:#}");
+            log_denied(&ctx.forge.root, ctx.repo_name, &why);
+            say(log, &format!("microforge: runs here, not on GitHub: {why}\n"));
+            return None;
+        }
+    };
     if !s.jobs.iter().any(|j| j == &job.id) {
         return None;
     }
+    let s = match Allowed::check(&ctx.forge.root, ctx.repo_name, ctx.repo) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(why) => {
+            say(log, &format!("microforge: runs here, not on GitHub: {why}\n"));
+            return None;
+        }
+    };
     // A candidate holds its queue's branches: each is checked against `home`, so a queue mf can't
     // read keeps it home (rev-github), never reads as an empty one.
     let queue: Vec<String> = match ctx.candidate {
@@ -1614,7 +1797,7 @@ fn queue_branches(forge: &crate::forge::Forge, repo: &str) -> Result<Vec<String>
 
 /// `try_job`'s job, once it is one its repo sends: Some(its outcome), or None to run it here.
 /// `work`: where its box's directory goes.
-fn send(a: &Ask, s: &Setting, log: &Path, sandbox: Option<&crate::ci_spawn::SpawnRunner>, stop: &dyn Fn() -> bool, work: &Path) -> Option<Result<Outcome>> {
+fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::SpawnRunner>, stop: &dyn Fn() -> bool, work: &Path) -> Option<Result<Outcome>> {
     use crate::ci_spawn::{Child, Ended, Feed, Nodes, STOPPED};
     let home = |why: &str| {
         say(log, &format!("microforge: runs here, not on GitHub: {why}\n"));

@@ -300,6 +300,7 @@ is still process-local, and why it's safe while there is one process:
 | `ci_spawn.rs` `CHECKOUTS` | (mf-my1p) the places for a job's checkout, CHECKOUTS_MAX at once in the line's order, since each clone reads the repo's whole pack into the box's memory (a restart's 16 at once passed 2 GiB) | one process checks out its jobs | a per-worker cap, each worker's box its own memory |
 | `ci_spawn.rs` `CHECKOUTS_SEEN` | (tests only) per repo, the checkouts execute has under way and the most at once | tests | tests |
 | `ci_github.rs` `OFF` | (mf-200p) per GitHub repo, why GitHub is off and since when: wicket refused its box for a reason that lasts, so its jobs run here for an hour without asking | one process asks wicket for its boxes | per worker, each worker's own boxes |
+| `ci_github.rs` `DENIED` | (mf-ym0a) the last server-list denial logged per data root and repo, so mf's own log says why GitHub is not used once per repo and reason, not on every tick or job | one process logs its own; only suppresses duplicate log lines, no decision | each process logs its own |
 | `ci_github.rs` `LIVE` | (mf-200p) the throwaway branches of the GitHub boxes this process runs: never another box's leftovers, and their count is `[ci.spawn] github_boxes`'s | one process's boxes | per worker, with the cap shared |
 | `ci_github.rs` `FAKE` | (tests only) the fake GitHub `mf ci github-box` uses in a test | tests | tests |
 | `ci_github.rs` `BOX_COMMAND` | (tests only) the GitHub box's command in a test, in place of `mf ci github-box` | tests | tests |
