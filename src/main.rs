@@ -24,6 +24,7 @@ mod ci_spawn;
 mod ci_worker;
 mod client;
 mod config;
+mod credit;
 mod diff;
 mod forge;
 mod git;

@@ -605,7 +605,8 @@ fn first_lane(
         drop_entry(forge, name, seams, repo, e, "the branch is gone".into());
         return Ok(());
     };
-    let cand = match rebuild_candidate(repo, seams.refs, e, &head, &Some(main.to_string()), Some(main), None)? {
+    let pusher = pusher_of(forge, name, &e.git_ref);
+    let cand = match rebuild_candidate(repo, seams.refs, e, &head, &Some(main.to_string()), Some(main), None, pusher.as_deref())? {
         Ok(c) => c,
         Err(files) => {
             drop_entry(forge, name, seams, repo, e, format!("conflicts with main: {}", files.join(", ")));
@@ -1184,6 +1185,29 @@ mod tests {
         let rebuilt = entry(&f, NAMES[2]).sha.unwrap();
         assert_ne!(rebuilt, top, "the held batch is rebuilt on the fix");
         assert_eq!(entry(&f, NAMES[0]).base.as_deref(), Some(cand.as_str()));
+    }
+
+    #[test]
+    fn a_fix_queued_first_during_a_hold_is_credited_to_its_recorded_pusher() {
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "commit_author = \"Alex <alex@example.com>\"\n");
+        let (_, _, _top) = failed_batch(&f);
+        let main = main_sha(&f);
+        note(&f, &main, MAIN, "fail", 40, &[("ci/test", "fail", &format!("{T} (run 40)"), None)]);
+        step(&f.forge).unwrap();
+        assert!(held(&f));
+        f.commit("agent/mf-9-fix", Some("main"), "fix");
+        f.commit("agent/mf-9-fix", None, "fix2");
+        {
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            crate::store::set_branch_caller(&c, "r", "refs/heads/agent/mf-9-fix", "pusher", "spiffe://t/z/wicket-dev/a/dev-lane", None, false).unwrap();
+        }
+        add(&f.forge, &f.owner, "r", &["agent/mf-9-fix".to_string()], true).unwrap();
+        first(&f.forge, &f.owner, "r", &["agent/mf-9-fix".to_string()]).unwrap();
+        step(&f.forge).unwrap();
+        let cand = entry(&f, "agent/mf-9-fix").sha.unwrap();
+        let msg = String::from_utf8_lossy(&git_output(&f.bare, &["log", "-1", "--format=%B", &cand]).unwrap().stdout).to_string();
+        assert!(msg.contains("Co-authored-by: dev-lane <dev-lane@agents.invalid>"), "the first lane credits the pusher: {msg}");
     }
 
     #[test]

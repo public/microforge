@@ -409,7 +409,7 @@ pub fn main_finished(root: &Root, repo_name: &str, note: &CiNote) {
         return;
     }
     let Ok(repo) = crate::base::repo(root, repo_name) else { return };
-    if !crate::repoconf::RepoConfig::load(&repo).is_ok_and(|c| c.file_main_failures) {
+    if !crate::repoconf::RepoConfig::load_or_default(&repo).file_main_failures {
         return;
     }
     let (repo_name, note) = (repo_name.to_string(), note.clone());

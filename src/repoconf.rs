@@ -16,6 +16,9 @@
 //! # when left out ({issue}, {deadline} and {suspects} are filled in).
 //! # red_main_author_actions = "If it's yours: claim {issue} and fix or revert it by {deadline}."
 //! # red_main_watcher_actions = "If no one claims {issue} by {deadline}, revert {suspects}."
+//! # Who the merge queue's squashed commits are by (mf-d9bo): author and committer, with everyone
+//! # else in one `Co-authored-by` block at the end of the message.
+//! # commit_author = "Name <address>"
 //! ```
 
 use crate::git;
@@ -75,7 +78,17 @@ pub struct RepoConfig {
     /// reported without stopping the queue: pass_chance, remember, min_batch, max_batch.
     #[serde(default)]
     pub merge_queue: Option<toml::Value>,
+    /// `Name <address>` (mf-d9bo): who a squashed merge-queue commit is by, author and committer.
+    /// Unset or not in that form: the queue's commits are as they were.
+    #[serde(default)]
+    pub commit_author: Option<String>,
 }
+
+/// The keys `RepoConfig` knows: another key is ignored at load (an older or newer mf's file), and
+/// refused by the CI check.
+const KNOWN_KEYS: [&str; 12] = [
+    "ignore_branches", "file_main_failures", "main_watchers", "reviewers", "issue_url", "red_main_author_actions", "red_main_watcher_actions", "batch_linger_s", "claim_wait_s", "infra_retry_s", "merge_queue", "commit_author",
+];
 
 /// The merge queue's batch-size settings (mf-olrp): the largest batch that passes with
 /// probability `pass_chance`, over an exponentially weighted history of `remember` branches.
@@ -102,16 +115,57 @@ impl RepoConfig {
         }
     }
 
+    /// As `load`, but what this mf can't use is left out and named: unknown keys, an unusable
+    /// `commit_author`. For callers that fall back to defaults; one that refuses on an error uses `load`.
+    pub fn load_noted(repo: &Path) -> Result<(RepoConfig, Vec<String>)> {
+        match git::read_blob(repo, &format!("{}:{PATH}", crate::base::MAIN))? {
+            None => Ok((RepoConfig::default(), vec![])),
+            Some(s) => Self::parse_lenient(&s),
+        }
+    }
+
+    /// As `parse`, but a key this mf doesn't know is left out and named in the notes, so an
+    /// older mf (a rollback) keeps the settings it does know (`reviewers`).
+    pub fn parse_lenient(s: &str) -> Result<(RepoConfig, Vec<String>)> {
+        let mut t: toml::Table = toml::from_str(s).with_context(|| format!("{PATH} on main"))?;
+        let unknown: Vec<String> = t.keys().filter(|k| !KNOWN_KEYS.contains(&k.as_str())).cloned().collect();
+        for k in &unknown {
+            t.remove(k);
+        }
+        let c: RepoConfig = toml::Value::Table(t).try_into().with_context(|| format!("{PATH} on main"))?;
+        let mut notes: Vec<String> = unknown.iter().map(|k| format!("ignoring the unknown key {k:?}")).collect();
+        if let Some(v) = &c.commit_author
+            && crate::credit::parse_identity(v).is_none()
+        {
+            notes.push(format!("commit_author {v:?} is not \"Name <address>\": ignored"));
+        }
+        Ok((c, notes))
+    }
+
+    /// `commit_author` when it is a good `Name <address>`.
+    pub fn commit_author(&self) -> Option<(String, String)> {
+        self.commit_author.as_deref().and_then(crate::credit::parse_identity)
+    }
+
     /// `load`, but a broken config logs once per distinct error and falls back to the defaults
     /// instead of failing the queue view, warmer or gate: a bad `.mf/config.toml` must not make
     /// the repo unusable (mf-b38.3 review).
     pub fn load_or_default(repo: &Path) -> RepoConfig {
         use std::sync::{Mutex, OnceLock};
         static LOGGED: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, String>>> = OnceLock::new();
-        match Self::load(repo) {
-            Ok(c) => {
-                if let Some(all) = LOGGED.get() {
-                    all.lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
+        match Self::load_noted(repo) {
+            Ok((c, notes)) => {
+                if notes.is_empty() {
+                    if let Some(all) = LOGGED.get() {
+                        all.lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
+                    }
+                } else {
+                    let msg = notes.join("; ");
+                    let mut all = LOGGED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+                    if all.get(repo).map(String::as_str) != Some(msg.as_str()) {
+                        eprintln!("mf: {}: reading {}: {msg}", repo.display(), PATH);
+                        all.insert(repo.to_path_buf(), msg);
+                    }
                 }
                 c
             }
@@ -182,6 +236,11 @@ impl RepoConfig {
     #[allow(dead_code)]
     pub fn check(s: &str) -> Result<()> {
         let c = Self::parse(s)?;
+        if let Some(v) = &c.commit_author
+            && crate::credit::parse_identity(v).is_none()
+        {
+            bail!("commit_author {v:?} must be \"Name <address>\"");
+        }
         let (_, problems) = c.merge_queue_settings();
         if !problems.is_empty() {
             bail!("{}", problems.join("; "));
@@ -298,6 +357,36 @@ mod tests {
         let c = RepoConfig::parse("issue_url = \"https://beads.example/microforge/{issue}\"\n").unwrap();
         assert_eq!(c.issue_link("mf-7b2").as_deref(), Some("https://beads.example/microforge/mf-7b2"));
         assert_eq!(RepoConfig::default().issue_link("mf-7b2"), None);
+    }
+
+    #[test]
+    fn known_keys_are_exactly_the_structs_fields() {
+        // serde's unknown-field error lists the struct's fields: a key added to one and not the other fails here.
+        let e = RepoConfig::parse("zz_unknown = 1").unwrap_err();
+        let msg = format!("{e:#}");
+        let list = msg.split("expected one of ").nth(1).unwrap_or_else(|| panic!("no field list in {msg}"));
+        let mut fields: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
+        let mut known: Vec<&str> = KNOWN_KEYS.to_vec();
+        fields.sort();
+        known.sort();
+        assert_eq!(fields, known);
+    }
+
+    #[test]
+    fn an_unknown_key_is_ignored_at_load_but_refused_by_the_check_and_commit_author_is_read() {
+        let s = "reviewers = [\"rev\"]\nfuture_key = 1\ncommit_author = \"Alex <a@x.org>\"\n";
+        let (c, notes) = RepoConfig::parse_lenient(s).unwrap();
+        assert_eq!(c.reviewers, ["rev"], "the known keys stand");
+        assert_eq!(c.commit_author(), Some(("Alex".into(), "a@x.org".into())));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(RepoConfig::check(s).is_err() && RepoConfig::parse(s).is_err());
+        assert!(RepoConfig::parse_lenient("reviewers = [").is_err(), "a broken file is still broken");
+        let (c, notes) = RepoConfig::parse_lenient("commit_author = \"nobody\"\n").unwrap();
+        assert_eq!((c.commit_author(), notes.len()), (None, 1));
+        assert!(RepoConfig::check("commit_author = \"nobody\"\n").is_err());
+        assert!(RepoConfig::check("commit_author = \"A B <a@b.c>\"\n").is_ok());
+        let (c, notes) = RepoConfig::parse_lenient("commit_author = \"A <a@b.c\\n>\"\n").unwrap();
+        assert_eq!((c.commit_author(), notes.len()), (None, 1), "a control character in the address");
     }
 
     #[test]

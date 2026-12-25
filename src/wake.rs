@@ -683,7 +683,7 @@ pub fn tests_quarantined(root: &Root, repo: &str, sha: &str, run: u64, tests: &[
     std::thread::spawn(move || {
         let Ok(c) = crate::store::open(&root.dir) else { return };
         let Ok(repo_dir) = crate::base::repo(&root, &repo) else { return };
-        let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+        let config = crate::repoconf::RepoConfig::load_or_default(&repo_dir);
         let sha12 = &sha[..12.min(sha.len())];
         let (branch, by, behalf) = match crate::store::queued_by(&c, &repo, sha12) {
             Ok(Some((r, by, behalf))) => (Some(r), Some(by), behalf),
@@ -788,7 +788,7 @@ fn branch_reviewer(root: &Root, repo: &str, full_ref: &str) -> Option<String> {
 /// verdicts, not who is woken: no standing reviewer hears a request (mf-dlf.8).
 pub fn review_requested(root: &Root, repo: &str, full_ref: &str, sha: &str, ci: Option<&str>, at: &str) {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
-    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    let config = crate::repoconf::RepoConfig::load_or_default(&repo_dir);
     let Some(gateway) = gateway(root) else { return };
     let Ok(c) = crate::store::open(&root.dir) else { return };
     // No standing reviewer hears a request (mf-dlf.8): a branch is reviewed by the reviewer its
@@ -825,7 +825,7 @@ fn branch_link(root: &Root, repo: &str, full_ref: &str) -> String {
 /// whether at least one message was queued for send (so the sweep only marks heads that were told).
 pub fn review_merge_ready(root: &Root, repo: &str, full_ref: &str, sha: &str) -> bool {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return false };
-    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    let config = crate::repoconf::RepoConfig::load_or_default(&repo_dir);
     if config.reviewers.is_empty() {
         return false;
     }
@@ -858,7 +858,7 @@ pub fn review_merge_ready(root: &Root, repo: &str, full_ref: &str, sha: &str) ->
 /// whoever holds a passkey can approve. Returns whether at least one message was queued.
 pub fn needs_passkey(root: &Root, repo: &str, full_ref: &str, sha: &str, human_only: &[String], approve_url: &str) -> bool {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return false };
-    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    let config = crate::repoconf::RepoConfig::load_or_default(&repo_dir);
     let mut actors = config.main_watchers.clone();
     actors.extend(owner_names(root));
     actors.sort();
@@ -1101,7 +1101,7 @@ pub fn merge_queue_config_problem(root: &Root, repo: &str, problem: &str) {
 /// (mf-eh3u.5). Best effort.
 pub fn tell_watchers(root: &Root, repo: &str, kind: &str, summary: &str, details: serde_json::Value) {
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
-    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    let config = crate::repoconf::RepoConfig::load_or_default(&repo_dir);
     if config.main_watchers.is_empty() {
         return;
     }
@@ -1142,7 +1142,7 @@ pub fn main_finished(root: &Root, repo: &str, note: &crate::base::CiNote) {
     let was_red = red_sha.is_some();
     let told: Vec<String> = crate::store::meta_get(&c, &told_key).ok().flatten().map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()).unwrap_or_default();
     let Ok(repo_dir) = crate::base::repo(root, repo) else { return };
-    let config = crate::repoconf::RepoConfig::load(&repo_dir).unwrap_or_default();
+    let config = crate::repoconf::RepoConfig::load_or_default(&repo_dir);
     let ident = |a: &str| crate::store::identity(&c, a, WICKET).ok().flatten();
     let sha12 = |s: &str| s[..12.min(s.len())].to_string();
     if !red {

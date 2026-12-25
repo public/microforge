@@ -108,10 +108,8 @@ pub fn run_post_receive() -> Result<()> {
     let on_behalf_of = std::env::var("MF_ON_BEHALF_OF").ok().filter(|s| !s.is_empty());
     // main's .mf/config.toml: branches it ignores get no CI. A broken file
     // ignores nothing, and says so.
-    let conf = crate::repoconf::RepoConfig::load(&cwd).unwrap_or_else(|e| {
-        println!("microforge: {e:#}: ignoring no branches");
-        crate::repoconf::RepoConfig::default()
-    });
+    let conf = crate::repoconf::RepoConfig::load_or_default(&cwd);
+
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         let parts: Vec<&str> = line.split_whitespace().collect();

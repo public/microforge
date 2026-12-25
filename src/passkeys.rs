@@ -394,16 +394,43 @@ fn merge_review(root: &Root, action: &str) -> Value {
     let branch = git_ref.trim_start_matches("refs/heads/");
     let (title, commit_author) = crate::git::subject_and_author(&dir, &sha).unwrap_or_default();
     let c = db(root).ok();
-    let author = c.as_ref().and_then(|c| crate::store::branch_owner(c, &repo, &git_ref).ok().flatten()).unwrap_or(commit_author);
+    let author = c.as_ref().and_then(|c| crate::store::branch_owner(c, &repo, &git_ref).ok().flatten()).unwrap_or_else(|| commit_author.clone());
     let reviewer = c.as_ref().and_then(|c| crate::store::branch_caller(c, &repo, &git_ref, "reviewer").ok().flatten()).map(|(p, _)| p.rsplit('/').next().unwrap_or(&p).to_string());
+    // Who pushed it (the recorded wicket caller's agent, else the branch's owner) and who the head's
+    // message credits (mf-d9bo): with a repo's `commit_author` the commit's own author is one name.
+    let pushed_by = c.as_ref().and_then(|c| crate::store::branch_caller(c, &repo, &git_ref, "pusher").ok().flatten()).map(|(p, _)| p.rsplit('/').next().unwrap_or(&p).to_string()).or_else(|| c.as_ref().and_then(|c| crate::store::branch_owner(c, &repo, &git_ref).ok().flatten()));
+    let co_authors = branch_credits(&dir, main.as_deref(), &sha);
     let origin = web(root).map(|w| w.origin.trim_end_matches('/').to_string()).unwrap_or_default();
     json!({
         "repo": repo, "ref": git_ref, "branch": branch, "sha": sha, "paths": paths, "diff": diff, "diff_cut": cut,
         "digest": now, "diff_ok": now == digest,
         "problem": if now == digest { Value::Null } else { json!("main or the branch has changed since this was asked: the protected change is no longer the one this approval names. Ask again.") },
-        "title": title, "author": author, "reviewer": reviewer,
+        "title": title, "author": author, "commit_author": commit_author, "pushed_by": pushed_by, "co_authors": co_authors, "reviewer": reviewer,
         "links": { "review": format!("{origin}/ui/review/{repo}/{branch}"), "diff": format!("{origin}/ui/review/{repo}/{branch}") },
     })
+}
+
+/// Everyone the branch's own commits credit (mf-d9bo), once each in any spelling of case: their
+/// authors, then the `Co-authored-by` lines of their messages.
+fn branch_credits(dir: &std::path::Path, main: Option<&str>, sha: &str) -> Vec<String> {
+    let range = main.map_or(sha.to_string(), |m| format!("{m}..{sha}"));
+    let Ok(o) = std::process::Command::new("git").arg("--git-dir").arg(dir).args(["log", "--reverse", "--format=%an <%ae>%x1f%B%x1e", &range]).output() else { return vec![] };
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    let (mut writers, mut co): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    for rec in text.split('\x1e').filter(|r| !r.trim().is_empty()) {
+        let (who, msg) = rec.trim_start_matches('\n').split_once('\x1f').unwrap_or((rec, ""));
+        writers.push(who.trim().to_string());
+        for l in msg.lines() {
+            let l = l.trim();
+            if let (Some(k), Some(v)) = (l.get(..15), l.get(15..))
+                && k.eq_ignore_ascii_case("co-authored-by:")
+            {
+                co.push(v.trim().to_string());
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    writers.into_iter().chain(co).filter(|c| seen.insert(c.to_ascii_lowercase())).collect()
 }
 
 /// `GET /api/approvals/<id>/options` (public): what the browser's get() needs, and the action.
@@ -694,7 +721,7 @@ function showReview(r) {{
     if (r.diff_cut) box.append(el('p', null, 'The diff is cut here: read the rest in the full diff.'));
   }}
   const dl = el('dl');
-  for (const [k, v] of [['Branch', r.branch], ['Title', r.title], ['Author', r.author], ['Reviewer', r.reviewer || 'none recorded'], ['Commit', r.sha]]) {{ dl.append(el('dt', null, k), el('dd', null, v)); }}
+  for (const [k, v] of [['Branch', r.branch], ['Title', r.title], ['Author', r.author], ['Commit author', r.commit_author || ''], ['Pushed by', r.pushed_by || 'none recorded'], ['Co-authors', (r.co_authors || []).join(', ') || 'none'], ['Reviewer', r.reviewer || 'none recorded'], ['Commit', r.sha]]) {{ dl.append(el('dt', null, k), el('dd', null, v)); }}
   box.append(dl);
   if (r.links) {{ const a = el('a', null, 'The whole diff and review'); a.href = r.links.review; box.append(a); }}
   return r.diff_ok;
@@ -832,6 +859,15 @@ mod review_tests {
         assert!(diff.contains("+run: echo signed") && diff.contains("a very long line"), "{diff}");
         assert_eq!(r["paths"], json!([WF]));
         assert_eq!(r["title"], WF, "the commit's subject");
+        assert_eq!(r["commit_author"], "t", "the commit's own author");
+        assert!(r["pushed_by"].is_null() && r["co_authors"] == json!(["t <t@t>"]), "the branch's writers: {r}");
+        {
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            crate::store::set_branch_caller(&c, "r", "refs/heads/agent/x", "pusher", "spiffe://t/z/wicket-dev/a/dev9", None, false).unwrap();
+        }
+        assert_eq!(merge_review(&f.forge.root, &action)["pushed_by"], "dev9");
+        let page = approve_page();
+        assert!(page.contains("r.pushed_by") && page.contains("r.co_authors") && page.contains("r.commit_author"));
         assert!(r["links"]["review"].as_str().unwrap().ends_with("/ui/review/r/agent/x"), "{r}");
         // mf-o17n: main moves under the same protected file. The page still shows, and the
         // digest still covers, the branch's own change from its merge base, not main's change
@@ -852,6 +888,23 @@ mod review_tests {
         assert!(merge_review(&f.forge.root, &forged)["diff_ok"].as_bool() != Some(true) || forged == action);
         // Not a merge: no review.
         assert!(merge_review(&f.forge.root, "deploy it").is_null());
+    }
+
+    #[test]
+    fn the_pages_credits_read_every_commit_once_and_survive_wide_characters() {
+        let (f, head) = protected();
+        let action = action_for(&f, &head);
+        f.git(&["commit", "-q", "--allow-empty", "-m", "more\n\nco-authored-BY: Bo <bo@x.org>\nCo-authored-by: bo <BO@x.org>"]);
+        f.publish("agent/x");
+        let c2 = branch_credits(&f.bare, crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().as_deref(), &crate::git::resolve(&f.bare, "refs/heads/agent/x").unwrap().unwrap());
+        assert_eq!(c2, ["t <t@t>", "Bo <bo@x.org>"], "every commit, any case, once each");
+        // A multi-byte character across byte 15 of a line is no panic.
+        f.git(&["commit", "-q", "--allow-empty", "-m", "wide\n\nFixes:ééééééé ok\nCo-authored-by: Zoë <zoe@x.org>"]);
+        f.publish("agent/x");
+        let head = crate::git::resolve(&f.bare, "refs/heads/agent/x").unwrap().unwrap();
+        let c3 = branch_credits(&f.bare, crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().as_deref(), &head);
+        assert_eq!(c3.last().map(String::as_str), Some("Zoë <zoe@x.org>"), "{c3:?}");
+        assert!(merge_review(&f.forge.root, &action)["co_authors"].is_array());
     }
 
     #[test]

@@ -1331,7 +1331,9 @@ pub fn places(forge: &Forge) -> Vec<(String, String, usize, Entry)> {
 /// stacked on one. Then only `head`'s own changes since `below` go onto `base` (mf-uar, 2026-12-09: a
 /// branch stacked on another in one batch always conflicted, because the lower branch's original
 /// commits and its squashed candidate brought the same changes twice).
-fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
+/// `pusher`: the wicket caller recorded as the branch's last pusher (mf-d9bo), credited when the
+/// repo sets `commit_author`.
+fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option<&str>, pusher: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
     let below = below.filter(|b| git::is_ancestor(repo, b, head).unwrap_or(false));
     let onto = stacked_onto(repo, base, below)?;
     let tree = match merge_tree(repo, &onto, head)? {
@@ -1339,8 +1341,68 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option
         Err(files) => return Ok(Err(files)),
     };
     let commits = branch_commits(repo, head, main, below)?;
+    if let Some(ca) = crate::repoconf::RepoConfig::load_or_default(repo).commit_author() {
+        let (msg, author) = credited_message(repo, &commits, head, &ca, pusher)?;
+        return Ok(Ok(commit_squashed_as(repo, &tree, base, &author, &ca, &msg)?));
+    }
     let (msg, authors) = squash_message(repo, &commits, head)?;
     Ok(Ok(commit_squashed(repo, &tree, base, &authors, &msg)?))
+}
+
+/// The wicket caller recorded as `git_ref`'s last pusher (mf-d9bo), for the squash's credit.
+fn pusher_of(forge: &Forge, repo_name: &str, git_ref: &str) -> Option<String> {
+    let c = crate::store::open(&forge.root.dir).ok()?;
+    crate::store::branch_caller(&c, repo_name, git_ref, "pusher").ok().flatten().map(|(p, _)| p)
+}
+
+/// The message of a squash under the repo's `commit_author` (mf-d9bo), and its author: the
+/// configured identity, or the one bot that wrote every commit. Same layout as `squash_message`,
+/// but the trailers of every message and everyone to credit are one block at the end.
+fn credited_message(repo: &Path, commits: &[String], head: &str, ca: &(String, String), pusher: Option<&str>) -> Result<(String, (String, String))> {
+    use crate::credit;
+    let mut subjects = vec![];
+    let mut bodies = vec![];
+    let mut writers: Vec<credit::Identity> = vec![];
+    for c in commits {
+        subjects.push(commit_field(repo, c, "%s")?);
+        bodies.push(commit_field(repo, c, "%b")?);
+        let a = (commit_field(repo, c, "%an")?, commit_field(repo, c, "%ae")?);
+        if !writers.contains(&a) {
+            writers.push(a);
+        }
+    }
+    let sifted = credit::sift(&bodies);
+    let mut msg = String::new();
+    if let Some(last) = subjects.last() {
+        msg.push_str(last);
+        msg.push('\n');
+        if commits.len() > 1 {
+            msg.push_str(&format!("\n{} commits, squashed by the merge queue; each one's message follows, in order.\n", commits.len()));
+        }
+        for (subject, body) in subjects.iter().zip(&sifted.bodies) {
+            if commits.len() > 1 {
+                msg.push_str(&format!("\n{subject}\n"));
+            }
+            if !body.is_empty() {
+                msg.push_str(&format!("\n{body}\n"));
+            }
+        }
+    } else {
+        msg = format!("merge {}\n", &head[..12.min(head.len())]);
+    }
+    let author = match writers.as_slice() {
+        [one] if credit::is_bot(one) => one.clone(),
+        _ => ca.clone(),
+    };
+    let mut found = writers.clone();
+    found.extend(sifted.co_authors.iter().cloned());
+    found.extend(pusher.and_then(credit::agent_of_principal));
+    let mut block = sifted.trailers.clone();
+    block.extend(credit::co_author_lines(&found, &[ca, &author]));
+    if !block.is_empty() {
+        msg.push_str(&format!("\n{}\n", block.join("\n")));
+    }
+    Ok((msg, author))
 }
 
 /// Runs one git command in `repo` and returns its output.
@@ -1438,6 +1500,21 @@ fn squash_message(repo: &Path, commits: &[String], head: &str) -> Result<(String
         }
     }
     Ok((msg, authors))
+}
+
+/// Commits `tree` onto `base` by `author`, committed by `committer` (dates are git's own: now).
+fn commit_squashed_as(repo: &Path, tree: &str, base: &str, author: &(String, String), committer: &(String, String), msg: &str) -> Result<String> {
+    let mut c = std::process::Command::new("git");
+    c.arg("--git-dir").arg(repo).args(["commit-tree", tree, "-p", base, "-F", "-"]);
+    c.env("GIT_AUTHOR_NAME", &author.0).env("GIT_AUTHOR_EMAIL", &author.1).env("GIT_COMMITTER_NAME", &committer.0).env("GIT_COMMITTER_EMAIL", &committer.1);
+    c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().context("running git commit-tree")?;
+    std::io::Write::write_all(child.stdin.as_mut().context("git commit-tree's stdin")?, msg.as_bytes())?;
+    let o = child.wait_with_output()?;
+    if !o.status.success() {
+        bail!("git commit-tree: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 /// Commits `tree` onto `base` as microforge, crediting `authors` (the first as author, the rest as
@@ -3220,6 +3297,7 @@ pub fn approved_while_queued(forge: &Forge, repo_name: &str, full: &str, sha: &s
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_candidate(
     repo: &Path,
     refs: &dyn Refs,
@@ -3228,6 +3306,7 @@ fn rebuild_candidate(
     base: &Option<String>,
     main: Option<&str>,
     below: Option<&str>,
+    pusher: Option<&str>,
 ) -> Result<std::result::Result<String, Vec<String>>> {
     let kept = e.state == "rebased" && e.head.as_deref() == Some(head) && e.base == *base && e.sha.is_some();
     if kept {
@@ -3238,7 +3317,7 @@ fn rebuild_candidate(
         // Already one commit on its base: its own commit, and its CI counts, unless the repo
         // has `on: merge_queue` workflows its branch runs didn't run.
         Some(b) if one_commit_on(repo, head, b) && !crate::ci::workflow_files(repo, head).is_ok_and(|f| crate::workflow::has_merge_queue(&f)) => head.to_string(),
-        Some(b) => match squash(repo, head, b, main, below)? {
+        Some(b) => match squash(repo, head, b, main, below, pusher)? {
             Ok(new) => new,
             Err(files) => return Ok(Err(files)),
         },
@@ -3348,7 +3427,8 @@ fn rebuild_open_candidates(
         // The nearest entry below whose head this branch holds: its head is the merge base its
         // squash needs, since everything between is already in `base`'s tree.
         let below = heads.iter().rev().find(|h| git::is_ancestor(repo, h, &head).unwrap_or(false));
-        let cand = match rebuild_candidate(repo, refs, e, &head, &base, main, below.map(String::as_str))? {
+        let pusher = pusher_of(forge, name, &e.git_ref);
+        let cand = match rebuild_candidate(repo, refs, e, &head, &base, main, below.map(String::as_str), pusher.as_deref())? {
             Ok(cand) => cand,
             Err(files) => {
                 let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
@@ -3431,7 +3511,7 @@ fn tell_batch_failure(
                 crate::wake::event_quiet(&forge.root, "batch_failed", name, &e.git_ref, &head, body);
             }
         }
-        let wait = crate::repoconf::RepoConfig::load(repo).map(|c| c.claim_wait_s).unwrap_or(0);
+        let wait = crate::repoconf::RepoConfig::load_or_default(repo).claim_wait_s;
         let age = (chrono::Utc::now().timestamp() - first.1).max(0) as u64;
         if age < wait {
             claiming = Some(wait - age);
@@ -3465,7 +3545,7 @@ fn batch_linger(
     fail: Option<usize>,
     st: &[Option<String>],
 ) -> Result<Option<Linger>> {
-    let linger = crate::repoconf::RepoConfig::load(repo).map(|c| c.batch_linger_s).unwrap_or(0);
+    let linger = crate::repoconf::RepoConfig::load_or_default(repo).batch_linger_s;
     if linger == 0 || stack.is_empty() || fail.is_some() || stack.iter().any(|&i| q[i].first) {
         return Ok(None);
     }

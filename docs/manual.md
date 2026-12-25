@@ -583,7 +583,18 @@ git config --global credential.https://home1.local:20000.helper \
   `ignore_branches = ["__dolt_*"]` gives the branches it matches no CI and leaves them out of the
   queue; `reviewers = ["..."]` names who hears of every review request (as `main_watchers` do of a
   red main); `issue_url = "https://beads.example/microforge/{issue}"` says where an issue id in a
-  branch name links, the template's `{issue}` filled in. The queue also leaves out a branch whose
+  branch name links, the template's `{issue}` filled in.
+  `commit_author = "Name <address>"` makes the merge queue's squashed commits by that identity (author
+  and committer; dates stay the squash time). The message then ends with one trailer block: the
+  trailers found in the squashed messages (`Signed-off-by`, `Fixes`...) once each, and a
+  `Co-authored-by` for each other writer of the branch's commits and for the agent that pushed it
+  (the recorded wicket caller), as `<name> <<name>@agents.invalid>` for an agent. A model's or tool's
+  `Co-authored-by` and "Generated with" lines are dropped; a bot is a person here. A branch whose
+  commits are all by one bot keeps it as author (the committer is still `commit_author`). A branch
+  that already is one commit on main's head lands as pushed. Unset or not `Name <address>` (logged
+  once): as before. A key this mf doesn't know in `.mf/config.toml` is ignored (logged once) when
+  read, and refused by CI's config check. The approval page also shows the commit author, who pushed
+  the branch and its co-authors. The queue also leaves out a branch whose
   every change is already on `main`, such as one whose squashed copy was merged.
 - **Test jobs on GitHub-hosted runners (mf-200p).** Main's `.mf/github.toml` (never a branch's
   copy): `repo = "owner/name"`, `jobs = ["ci/test"]` (`<workflow stem>/<job id>`), `home =

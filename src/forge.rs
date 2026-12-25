@@ -989,7 +989,7 @@ impl Forge {
         }
         let mut moved = None;
         if verdict == "approve" && !no_queue {
-            let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
+            let conf = crate::repoconf::RepoConfig::load_or_default(&repo);
             if !conf.reviewers.is_empty() {
                 // A branch whose merge changes human-only paths is held by the queue until its
                 // passkey approval exists (mf-sxdi.1): the request below asks for it, and queues

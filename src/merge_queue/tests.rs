@@ -52,7 +52,7 @@
         g(&["cherry-pick", &x]);
         let main = g(&["rev-parse", "HEAD"]);
         let repo = w.join(".git");
-        let cand = squash(&repo, &head, &main, Some(&main), None).unwrap().unwrap();
+        let cand = squash(&repo, &head, &main, Some(&main), None, None).unwrap().unwrap();
         let msg = g(&["log", "-1", "--format=%B", &cand]);
         assert!(msg.starts_with("what it ended as\n"), "titled by its last commit: {msg}");
         assert!(msg.contains("first of its own") && msg.contains("Its body."), "{msg}");
@@ -4015,6 +4015,172 @@
     }
 
 
+    /// A commit on `branch` by a chosen author, pushing to the fixture's bare repo.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_as_author(f: &crate::testfx::Fx, branch: &str, from: Option<&str>, file: &str, body: &str, name: &str, email: &str, msg: &str) -> String {
+        if let Some(b) = from {
+            f.git(&["checkout", "-q", "-B", branch, b]);
+        }
+        let path = f.d.path().join("w").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["-c", &format!("user.name={name}"), "-c", &format!("user.email={email}"), "commit", "-q", "-m", msg]);
+        f.publish(branch)
+    }
+
+    /// One `git --git-dir <bare>` command's trimmed output.
+    fn bare_git(f: &crate::testfx::Fx, args: &[&str]) -> String {
+        let o = crate::testfx::git_bounded(std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(args));
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim_end().to_string()
+    }
+
+    #[test]
+    fn commit_author_setting_sets_both_identities_and_one_trailer_block_with_the_pusher() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "commit_author = \"Alex Stapleton <alex@example.com>\"\n");
+        let _c1 = commit_as_author(
+            &f, "agent/feat", Some("main"), "a",
+            "First prose.\n\nSigned-off-by: dev-a <dev-a@mf>\nCo-authored-by: Claude <noreply@anthropic.com>\nGenerated with [Some AI](https://example.invalid)\nMiddle prose stays.\n",
+            "dev-a", "dev-a@mf", "feat: start\n\nFirst prose.\n\nSigned-off-by: dev-a <dev-a@mf>\nCo-authored-by: Claude <noreply@anthropic.com>\nGenerated with [Some AI](https://example.invalid)\nMiddle prose stays.",
+        );
+        let _c2 = commit_as_author(
+            &f, "agent/feat", None, "b",
+            "Second prose.\n\nFixes: #7\nCo-authored-by: dev-a <dev-a@agents.local>\n",
+            "dev-b", "dev-b@microforge.invalid", "feat: second\n\nSecond prose.\n\nFixes: #7\nCo-authored-by: dev-a <dev-a@agents.local>",
+        );
+        let head = commit_as_author(
+            &f, "agent/feat", None, "c",
+            "Third prose.\n\nCo-authored-by: dev-b <dev-b@agents.local>\n",
+            "Bob Person", "bob@example.com", "feat: third\n\nThird prose.\n\nCo-authored-by: dev-b <dev-b@agents.local>",
+        );
+        {
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            crate::store::set_branch_caller(&c, "r", "refs/heads/agent/feat", "pusher", "spiffe://t/z/wicket-dev/a/dev-pusher", None, false).unwrap();
+        }
+        let before = chrono::Utc::now().timestamp();
+        f.queue("agent/feat");
+        step(&f.forge).unwrap();
+        let after = chrono::Utc::now().timestamp();
+        let e = f.entry("agent/feat");
+        assert_eq!(e.state, "rebased", "{e:?}");
+        let cand = e.sha.unwrap();
+        assert_ne!(cand, head, "two or more commits are squashed");
+        let (an, ae, cn, ce, at, ct) = {
+            let o = bare_git(&f, &["log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce%x00%at%x00%ct", &cand]);
+            let v: Vec<&str> = o.split('\0').collect();
+            (v[0].to_string(), v[1].to_string(), v[2].to_string(), v[3].to_string(), v[4].parse::<i64>().unwrap(), v[5].parse::<i64>().unwrap())
+        };
+        assert_eq!((an.as_str(), ae.as_str()), ("Alex Stapleton", "alex@example.com"), "the configured author");
+        assert_eq!((cn.as_str(), ce.as_str()), ("Alex Stapleton", "alex@example.com"), "the configured committer");
+        assert_eq!(at, ct, "git's squash time for both, no date env override");
+        assert!(before <= at && at <= after, "dated at the squash: {at} not in [{before}, {after}]");
+        let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+        for prose in ["First prose.", "Middle prose stays.", "Second prose.", "Third prose."] {
+            assert!(msg.contains(prose), "{prose:?} missing from {msg}");
+        }
+        assert!(!msg.contains("Generated with") && !msg.contains("Claude") && !msg.contains("noreply@anthropic.com"), "model/tool line dropped: {msg}");
+        assert_eq!(msg.matches("Signed-off-by: dev-a <dev-a@mf>").count(), 1, "moved once: {msg}");
+        assert_eq!(msg.matches("Fixes: #7").count(), 1, "moved once: {msg}");
+        assert_eq!(msg.matches("Co-authored-by: dev-a <dev-a@agents.invalid>").count(), 1, "two spellings, one agent: {msg}");
+        assert_eq!(msg.matches("Co-authored-by: dev-b <dev-b@agents.invalid>").count(), 1, "{msg}");
+        assert_eq!(msg.matches("Co-authored-by: Bob Person <bob@example.com>").count(), 1, "{msg}");
+        assert_eq!(msg.matches("Co-authored-by: dev-pusher <dev-pusher@agents.invalid>").count(), 1, "the recorded wicket caller who pushed: {msg}");
+        assert_eq!(msg.matches("Co-authored-by:").count(), 4, "exactly the other two agents, the person and the pusher: {msg}");
+        assert!(!msg.contains("Alex Stapleton"), "never the commit_author itself: {msg}");
+        let block = msg.rsplit("\n\n").next().unwrap();
+        assert!(block.lines().all(|l| l.contains(": ")), "all trailers in one block at the end: {msg}");
+        assert!(block.contains("Signed-off-by: dev-a") && block.contains("Fixes: #7") && block.contains("Co-authored-by: dev-pusher"), "{block}");
+        assert!(msg.find("Signed-off-by").unwrap() > msg.find("Middle prose stays.").unwrap(), "moved from the middle to the end: {msg}");
+    }
+
+    #[test]
+    fn commit_author_bots_and_agents_are_told_apart() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "commit_author = \"Alex Stapleton <alex@example.com>\"\n");
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let squash_branch = |branch: &str, commits: &[(&str, &str, &str)]| -> String {
+            let mut head = String::new();
+            for (k, (name, email, msg)) in commits.iter().enumerate() {
+                let from = if k == 0 { Some(main.as_str()) } else { None };
+                head = commit_as_author(&f, branch, from, &format!("{branch}-{k}"), msg, name, email, msg);
+            }
+            let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+            bare_git(&f, &["log", "-1", "--format=%an|%ae|%cn|%ce", &cand])
+        };
+        let bot = ("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com", "bot commit");
+        let who = squash_branch("agent/bot", &[bot, bot]);
+        assert_eq!(who, "dependabot[bot]|49699333+dependabot[bot]@users.noreply.github.com|Alex Stapleton|alex@example.com", "all one bot: bot author, configured committer");
+        let head = git::resolve(&f.bare, "refs/heads/agent/bot").unwrap().unwrap();
+        let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+        let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+        assert!(!msg.contains("Co-authored-by: dependabot[bot]"), "the author bot is not a co-author too: {msg}");
+        let who = squash_branch("agent/bot-person", &[bot, ("Bob Person", "bob@example.com", "person commit")]);
+        assert_eq!(who, "Alex Stapleton|alex@example.com|Alex Stapleton|alex@example.com", "bot with a person: configured author and committer");
+        let head = git::resolve(&f.bare, "refs/heads/agent/bot-person").unwrap().unwrap();
+        let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+        let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+        assert!(msg.contains("Co-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"), "a bot beside another writer is a co-author, not a model/tool: {msg}");
+        assert!(msg.contains("Co-authored-by: Bob Person <bob@example.com>"), "{msg}");
+        let who = squash_branch("agent/not-bots", &[("dev-bot", "dev-bot@agents.invalid", "agent one"), ("abbot", "abbot@example.com", "abbot commit")]);
+        assert_eq!(who, "Alex Stapleton|alex@example.com|Alex Stapleton|alex@example.com", "agents and people with bot in their name are not bots");
+        let head = git::resolve(&f.bare, "refs/heads/agent/not-bots").unwrap().unwrap();
+        let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+        let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+        assert!(msg.contains("Co-authored-by: dev-bot <dev-bot@agents.invalid>") && msg.contains("Co-authored-by: abbot <abbot@example.com>"), "{msg}");
+    }
+
+    #[test]
+    fn without_or_with_an_invalid_commit_author_the_squash_stays_as_it_was() {
+        for setting in ["", "commit_author = \"not an identity\"\n"] {
+            let f = crate::testfx::fx();
+            if !setting.is_empty() {
+                f.commit_file("main", Some("main"), crate::repoconf::PATH, setting);
+            }
+            let _ = commit_as_author(&f, "agent/old", Some("main"), "a", "First.\n\nCo-authored-by: Claude <noreply@anthropic.com>\n", "Ada", "ada@example.invalid", "first\n\nFirst.\n\nCo-authored-by: Claude <noreply@anthropic.com>");
+            let head = commit_as_author(&f, "agent/old", None, "b", "Second.\n", "Bob", "bob@example.invalid", "second\n\nSecond.");
+            {
+                let c = crate::store::open(&f.forge.root.dir).unwrap();
+                crate::store::set_branch_caller(&c, "r", "refs/heads/agent/old", "pusher", "spiffe://t/z/wicket-dev/a/dev-pusher", None, false).unwrap();
+            }
+            f.queue("agent/old");
+            step(&f.forge).unwrap();
+            let cand = f.entry("agent/old").sha.unwrap();
+            assert_ne!(cand, head);
+            assert_eq!(bare_git(&f, &["log", "-1", "--format=%an|%ae|%cn|%ce", &cand]), "Ada|ada@example.invalid|microforge|mf@localhost", "{setting:?}");
+            let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+            assert!(msg.contains("Co-authored-by: Bob <bob@example.invalid>"), "{msg}");
+            assert!(!msg.contains("dev-pusher"), "no pusher co-author without the setting: {msg}");
+            assert!(msg.contains("Claude <noreply@anthropic.com>") || msg.contains("claude"), "old message handling left as it was: {msg}");
+        }
+    }
+
+
+    #[test]
+    fn an_unknown_key_in_mains_config_leaves_the_reviewers_in_force() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\nsome_future_key = true\n");
+        let strict = format!("{:#}", crate::repoconf::RepoConfig::load(&f.bare).unwrap_err());
+        assert!(strict.contains("some_future_key"), "load stays strict and names the key: {strict}");
+        assert_eq!(crate::repoconf::RepoConfig::load_or_default(&f.bare).reviewers, ["rev1"]);
+    }
+
+    #[test]
+    fn a_renewal_is_refused_when_mains_config_has_an_unknown_key_and_names_it() {
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let old = f.commit("agent/b", Some("main"), "b");
+        f.note_on(&old, "refs/heads/agent/b", "pass", 1, "2999-01-01T00:00:00Z");
+        add(&f.forge, &f.owner, "r", &["agent/b".to_string()], false).unwrap();
+        let fix = f.commit_file("agent/b", Some("agent/b"), "b-fix.txt", "fixed\n");
+        f.forge.review_with_queue(&rev1(), "r", "agent/b", "approve", None, true).unwrap();
+        f.note_on(&fix, "refs/heads/agent/b", "pass", 2, "2999-01-01T00:00:00Z");
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewrs = [\"rev1\"]\n");
+        let err = format!("{:#}", add(&f.forge, &f.owner, "r", &["agent/b".to_string()], false).unwrap_err());
+        assert!(err.contains("can't be read") && err.contains("reviewrs"), "{err}");
+
+    }
 /// A repo whose main names `rev1` as a reviewer; a branch queued and approved on its head.
 fn reviewer_fixture() -> crate::testfx::Fx {
     let f = fx();
