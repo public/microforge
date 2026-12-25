@@ -3071,9 +3071,12 @@ pub(crate) fn set_test_grace(gateway: &str, grace: Duration) {
 /// How long after its spawn a box that hasn't fetched its payload is first looked up in wicket's
 /// state of this box's runs, and how often again (mf-pxkb, Oval 23 Dec: wicket ended boxes within
 /// 2 to 3 minutes, at its own 120 s start limit or refused for CPU at start, and mf, never hearing
-/// a run_finished, waited up to 1800 s). wicket's start limit is 120 s.
+/// a run_finished, waited up to 1800 s). 60 s, not wicket's 120 s start limit (mf-hg1.2): wicket
+/// lost 124 end notices in a day (wk-pbo1d), many of boxes refused for room a second after their
+/// spawn, which then held their job's place for minutes. One `children` call a tick asks for every
+/// due box of the gateway at once.
 #[cfg_attr(test, allow(dead_code))]
-const PROBE_AFTER: Duration = Duration::from_secs(120);
+const PROBE_AFTER: Duration = Duration::from_secs(60);
 #[cfg_attr(test, allow(dead_code))]
 const PROBE_EVERY: Duration = Duration::from_secs(60);
 
@@ -3904,6 +3907,8 @@ struct Ticking {
     probe_failures: u32,
     /// A children lookup the ticker started is running (mf-hg1.3 review: never the reader's).
     probe_in_flight: bool,
+    /// Known runs whose no-run deadline is waiting for this probe's answer (mf-hg1.2).
+    deadline_probe_runs: HashSet<String>,
     /// Queued spawns whose await_grant is running on a short thread of its own.
     queued_asking: HashSet<String>,
     /// Answers that arrived while the ticker had the boxes out to step them (mf-hg1.3 review
@@ -4023,6 +4028,18 @@ fn apply_probe(st: &mut Ticking, res: Result<(usize, HashMap<String, NamedBox>)>
             }
         }
     }
+    let deadline_runs = std::mem::take(&mut st.deadline_probe_runs);
+    if !deadline_runs.is_empty() {
+        for b in st.boxes.iter_mut() {
+            let w = b.watch_mut();
+            if w.deadline_probe == Some(false)
+                && w.run.as_deref().is_some_and(|r| deadline_runs.contains(r))
+            {
+                w.deadline_probe = Some(true);
+                changed = true;
+            }
+        }
+    }
     if st.boxes.iter().any(|b| {
         let w = b.watch();
         no_run_waiting(w) && done >= w.no_run_by.unwrap()
@@ -4045,6 +4062,7 @@ impl Ticker {
                     st.ticking = false;
                     st.stepping = false;
                     st.probe_in_flight = false;
+                    st.deadline_probe_runs.clear();
                     st.pending_queued.clear();
                     st.pending_probe = None;
                 }
@@ -4095,6 +4113,9 @@ impl Ticker {
                     f();
                 }
             }
+            // A box whose deadline just passed needs a state probe before it can decide; start it
+            // here too, since the reader may be waiting on a message (mf-hg1.2).
+            self.probe_unfetched();
             let st = self.st.lock().unwrap();
             if st.events == seen && !st.boxes.is_empty() {
                 drop(self.cv.wait_timeout(st, TICK).unwrap());
@@ -4149,7 +4170,11 @@ impl Ticker {
             let waiting: Vec<String> = if st.probe_in_flight {
                 vec![]
             } else {
-                watches.iter().filter(|w| probe_due(w, now, after)).filter_map(|w| w.run.clone()).collect()
+                watches
+                    .iter()
+                    .filter(|w| probe_due(w, now, after) || w.deadline_probe == Some(false))
+                    .filter_map(|w| w.run.clone())
+                    .collect()
             };
             let unnamed: Vec<(String, Duration)> = if st.probe_in_flight {
                 vec![]
@@ -4197,7 +4222,21 @@ impl Ticker {
                 .collect();
             st.probed.retain(|k, _| current.contains(k));
             if !st.probe_in_flight {
-                let due: Vec<String> = waiting.into_iter().filter(|r| st.probed.get(r).is_none_or(|t| now.saturating_duration_since(*t) >= every)).collect();
+                let deadline_runs: HashSet<String> = st
+                    .boxes
+                    .iter()
+                    .filter_map(|b| {
+                        let w = b.watch();
+                        (w.deadline_probe == Some(false)).then_some(w.run.clone()).flatten()
+                    })
+                    .collect();
+                let due: Vec<String> = waiting
+                    .into_iter()
+                    .filter(|r| {
+                        deadline_runs.contains(r)
+                            || st.probed.get(r).is_none_or(|t| now.saturating_duration_since(*t) >= every)
+                    })
+                    .collect();
                 let names_due: Vec<(String, Duration)> = unnamed
                     .into_iter()
                     .filter(|(n, rem)| *rem > Duration::from_millis(10) && st.probed.get(n).is_none_or(|t| now.saturating_duration_since(*t) >= ask_every))
@@ -4211,6 +4250,9 @@ impl Ticker {
                     let names: Vec<String> = names_due.iter().map(|(n, _)| n.clone()).collect();
                     for r in &due {
                         st.probed.insert(r.clone(), now);
+                        if deadline_runs.contains(r) {
+                            st.deadline_probe_runs.insert(r.clone());
+                        }
                     }
                     for n in &names_due {
                         st.probed.insert(n.0.clone(), now);
@@ -4266,6 +4308,7 @@ impl Ticker {
             {
                 let mut st = self.st.lock().unwrap();
                 st.probe_in_flight = false;
+                st.deadline_probe_runs.clear();
                 for k in keys {
                     st.probed.remove(&k);
                 }
@@ -4354,6 +4397,10 @@ struct Watch {
     /// deadline, at most NO_RUN_LIMIT from the spawn. Before it, its name is looked up and a queued
     /// spawn is followed; at it, a box that hasn't fetched is asked for again under a new secret.
     no_run_by: Option<Instant>,
+    /// mf-hg1.2: for a box whose run is known at its no-run deadline, whether wicket's state has
+    /// been asked for that run at the deadline (None: not due; Some(false): due to ask; Some(true):
+    /// asked), so a refusal for room is not mistaken for a lost spawn and asked for again.
+    deadline_probe: Option<bool>,
     /// What wicket's children last said about its name before the deadline: a miss or why the
     /// answer couldn't be read, for the lost reason at the deadline.
     name_said: Option<String>,
@@ -4458,6 +4505,7 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         // apply (mf-hg1.3 review 2). A queued answer with no run yet is still followed, and its
         // name still looked up, until its run is learned (review round 2 finding 1).
         w.no_run_by = None;
+        w.deadline_probe = None;
         w.name_said = None;
         if w.run.is_some() {
             w.queued = None;
@@ -4493,15 +4541,33 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         forget_step_row(w);
         return Some(Try::NoRoom(why));
     }
+    // Only this box's own end: whichever thread reads a message files a run_finished under the runs
+    // it names, and each box looks for its own. Without a run id from spawn, mf waits for the
+    // status or the deadline. Read before the deadline below so a refusal for room filed by the
+    // deadline's state probe keeps its place (mf-hg1.2).
+    if w.ended_at.is_none()
+        && let Some(m) = w.run.as_deref().and_then(ended_message)
+    {
+        feed.note_node(&w.secret, node_of_end(&m));
+        w.ended_at = Some((now, m));
+    }
     // Its spawn's answer named no run, and its own deadline passed (mf-hg1.3 review): decide now.
     // A box that fetched in the meantime runs the job (above); one that hasn't is asked for again,
     // and its old secret is revoked just below so it can never fetch it after that. This holds even
-    // if wicket's children already listed its run (review round 2 finding 2).
+    // if wicket's children already listed its run (review round 2 finding 2). For a known run whose
+    // deadline and state probe fall due together, wait for that probe's answer first (mf-hg1.2): a
+    // refusal for room found there is the job's place in line, not a lost spawn.
     if w.lost.is_none()
         && no_run_waiting(w)
         && now >= w.no_run_by.unwrap()
     {
-        expire_no_run(w, now);
+        let waiting_for_probe = w.run.is_some() && w.deadline_probe != Some(true);
+        if waiting_for_probe && w.deadline_probe.is_none() {
+            w.deadline_probe = Some(false);
+        }
+        if !waiting_for_probe || now.saturating_duration_since(w.no_run_by.unwrap()) > DEADLINE_PROBE_GRACE {
+            expire_no_run(w, now);
+        }
     }
     // wicket listed no box of its name, or its deadline passed (mf-hg1.3): ask again, unless it
     // fetched in the meantime (then it runs the job, and the lookup was early). A late box of it
@@ -4512,15 +4578,6 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
     {
         forget_step_row(w);
         return Some(Try::Lost(w.run.clone(), why));
-    }
-    // Only this box's own end: whichever thread reads a message files a run_finished under the runs
-    // it names, and each box looks for its own. Without a run id from spawn, mf waits for the
-    // status or the deadline.
-    if w.ended_at.is_none()
-        && let Some(m) = w.run.as_deref().and_then(ended_message)
-    {
-        feed.note_node(&w.secret, node_of_end(&m));
-        w.ended_at = Some((now, m));
     }
     if let Some((at, why)) = &w.ended_at {
         if !fetched && no_room(why) {
@@ -4611,6 +4668,11 @@ fn no_run_times(gateway: &str) -> Option<(Duration, Duration)> {
 /// A wicket deploy should cost a job a minute at most (mf-hg1.3).
 #[cfg_attr(test, allow(dead_code))]
 const NO_RUN_LIMIT: Duration = Duration::from_secs(60);
+/// How long past its no-run deadline a known run waits for its state probe's answer before the
+/// deadline decides anyway (mf-hg1.2 review round 5): a bit over the longest honest case, a probe
+/// in flight plus its own 30 s call, so a probing thread that panicked cannot hold the job to the
+/// 1800 s start wait.
+const DEADLINE_PROBE_GRACE: Duration = Duration::from_secs(60);
 /// Each ask waits up to QUEUED_ASK_WAIT_S itself: a queued spawn's answer is known within seconds.
 #[cfg_attr(test, allow(dead_code))]
 const QUEUED_ASK_EVERY: Duration = Duration::from_secs(5);
@@ -4966,8 +5028,10 @@ fn watch_here(r: &SpawnRunner, feed: &Feed, w: &mut Watch) -> Try {
         let now = Instant::now();
         // Its run's state, when it hasn't fetched its payload a while after its spawn (mf-pxkb),
         // or its name, before its no-run deadline (mf-hg1.3 review), in one children call.
+        let deadline_probe = w.deadline_probe == Some(false);
         let run_due = probe.is_some_and(|(after, every)| {
-            probe_due(w, now, after) && probed.is_none_or(|t| now.saturating_duration_since(t) >= every)
+            (deadline_probe || probe_due(w, now, after))
+                && (deadline_probe || probed.is_none_or(|t| now.saturating_duration_since(t) >= every))
         });
         let name_due = identity_unknown(w)
             && w.name.is_some()
@@ -4985,6 +5049,9 @@ fn watch_here(r: &SpawnRunner, feed: &Feed, w: &mut Watch) -> Try {
                         apply_named(std::iter::once(&mut *w), &named, Instant::now());
                     }
                     Err(e) => eprintln!("mf ci: asking the gateway for the state of box {} (it still ends by its message, status or start wait): {e:#}", w.run.as_deref().or(w.name.as_deref()).unwrap_or_default()),
+                }
+                if w.deadline_probe == Some(false) {
+                    w.deadline_probe = Some(true);
                 }
             }
         }
@@ -5135,6 +5202,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         queued,
         refused: None,
         no_run_by: deadline_no_run,
+        deadline_probe: None,
         name_said: None,
         pending,
         run,
@@ -5369,6 +5437,7 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
         queued: None,
         refused: None,
         no_run_by: None,
+        deadline_probe: None,
         name_said: None,
         pending: None,
         run: (!b.run_id.is_empty()).then(|| b.run_id.clone()),

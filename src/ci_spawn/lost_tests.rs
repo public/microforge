@@ -30,6 +30,10 @@ enum Says {
     UnknownBoxLate,
     /// An Ok text nobody knows, with no run, though the box runs: wicket's children list it.
     UnknownButRunning,
+    /// Like UnknownButRunning, but wicket lists it as refused for room once `refuse_first_delay`
+    /// has passed since its spawn (mf-hg1.2: the no-run deadline and its state probe fall due
+    /// together).
+    UnknownThenRefused,
     /// Started: the box runs, and the answer names its run.
     Started,
 }
@@ -82,6 +86,10 @@ struct Seen {
     children_calls: usize,
     /// Answer `children` with a list whose records can't be mapped (a partial, unreadable answer).
     children_garbled: bool,
+    /// For `Says::UnknownThenRefused`: how long after its spawn its box is first listed refused.
+    refuse_first_delay: Option<Duration>,
+    /// Its spawn time and delay, once spawned.
+    refuse_first_at: Option<(Instant, Duration)>,
 }
 
 /// A gateway that answers each spawn as `script` says (the last entry for every later one) and
@@ -152,6 +160,15 @@ fn scripted_gateway(feed: &Feed, dir: std::path::PathBuf, script: Vec<Says>, gra
                             start(&mut g, &name, &cmd, true);
                             "spawned".into()
                         }
+                        Says::UnknownThenRefused => {
+                            let run = run_id();
+                            let secret = cmd[6].clone();
+                            g.boxes.push(Box_ { name: name.clone(), secret, run, done: Arc::new(AtomicBool::new(false)), code: Arc::new(Mutex::new(None)), reported: false, stopped: false, stop_flag: None });
+                            if let Some(delay) = g.refuse_first_delay {
+                                g.refuse_first_at = Some((Instant::now(), delay));
+                            }
+                            "spawned".into()
+                        }
                         Says::Started => format!("started {} on node n1", start(&mut g, &name, &cmd, false)),
                     }
                 }
@@ -194,9 +211,14 @@ fn scripted_gateway(feed: &Feed, dir: std::path::PathBuf, script: Vec<Says>, gra
                 }
                 "children" => {
                     g.children_calls += 1;
-                    let list: Vec<Value> = g.boxes.iter().map(|b| {
+                    let refused = g.refuse_first_at.is_some_and(|(at, delay)| at.elapsed() >= delay);
+                    let list: Vec<Value> = g.boxes.iter().enumerate().map(|(i, b)| {
                         let ended = b.done.load(Ordering::SeqCst) || b.stopped;
-                        json!({ "run": b.run, "name": b.name, "kind": "program", "state": if ended { "ended" } else { "running" }, "ended_at": if ended { json!(1) } else { Value::Null } })
+                        if i == 0 && refused {
+                            json!({ "run": b.run, "name": b.name, "kind": "program", "state": "failed", "status": "failed", "cause": "no room on this node for the box: CPU", "refused_for_room": true, "node": "n1", "ended_at": "2026-12-23T17:00:00Z" })
+                        } else {
+                            json!({ "run": b.run, "name": b.name, "kind": "program", "state": if ended { "ended" } else { "running" }, "ended_at": if ended { json!(1) } else { Value::Null } })
+                        }
                     }).collect();
                     json!({ "children": list }).to_string()
                 }
@@ -534,6 +556,73 @@ fn a_late_children_answer_proves_nothing_and_never_asks_again() {
     assert!(!log.contains("list no box"), "the timed-out answer was not taken as no box: {log}");
 }
 
+
+#[test]
+fn a_box_refused_for_room_at_the_no_run_deadline_keeps_its_place_and_is_not_asked_again() {
+    // mf-hg1.2 + mf-hg1.3: a spawn answer names no run, wicket's children first list the box as
+    // running (learning its run), and the no-run deadline and the state probe (after 60 s now)
+    // fall due together. If the box was refused for room, that end is a refusal for room, not a
+    // lost spawn: the job keeps its place, spends no retry, and no second box is asked for.
+    let feed: &'static Feed = Box::leak(Box::new(Feed::start(0).unwrap()));
+    let boxes = tempfile::tempdir().unwrap();
+    let (gw, seen) = scripted_gateway(feed, boxes.path().into(), vec![Says::UnknownThenRefused, Says::Started], Grant::Never, false);
+    let limit = Duration::from_millis(500);
+    seen.lock().unwrap().refuse_first_delay = Some(limit);
+    set_test_probe(&gw, limit, Duration::from_millis(100));
+    let root = tempfile::tempdir().unwrap();
+    let r = SpawnRunner { gateway: gw.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(600), fetch: None, git: Default::default(), local_node: None, github_boxes: 0 };
+    feed.offer_to_children(&gw).unwrap();
+    let job = with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, "ci/test", || park_job_on(&r, feed, root.path(), "ci/test", "mf-ci-deadline", "true"));
+    // The wait for room counts from parking: set it only once this attempt has asked for its first
+    // box, or on a loaded machine the 1 ms wait is over before the first turn and no box is asked
+    // for at all (mf-hg1.2 review round 5).
+    let until = Instant::now() + Duration::from_secs(30);
+    while seen.lock().unwrap().spawns.is_empty() {
+        assert!(Instant::now() < until, "the first spawn was asked for");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    set_test_room_wait(&gw, Duration::from_millis(1));
+    let end = job.end.recv_timeout(Duration::from_secs(30)).expect("the job ends at its refusal for room");
+    let e = end.expect_err("the job ends with no room, not the job's own result");
+    assert!(format!("{e:#}").contains("no node had room for its box"), "{e:#}");
+    let g = seen.lock().unwrap();
+    assert_eq!(g.spawns.len(), 1, "a box refused for room at its deadline is not asked again: {:?}", g.spawns);
+    assert!(g.stops.is_empty(), "no stop of a box that was already refused: {:?}", g.stops);
+    let c = crate::store::open(root.path()).unwrap();
+    let a = crate::store::start_attempts(&c, "r", 7, "ci/test").unwrap();
+    let brief: Vec<(&str, &str)> = a.iter().map(|x| (x.came_to.as_str(), x.learned.as_str())).collect();
+    assert_eq!(brief, [("no-run", "spawn"), ("no-room", "state")], "the spawn answer named no run, then wicket's state said refused for room: {a:?}");
+    let last = a.last().unwrap();
+    assert_eq!(last.box_run.as_deref(), g.boxes.first().map(|b| b.run.as_str()), "the refusal is for the listed run: {a:?}");
+}
+
+#[test]
+fn a_known_run_whose_deadline_probe_never_answers_is_asked_for_again_after_a_minute() {
+    // mf-hg1.2 review round 5: if the probing thread panics, probe_in_flight stays true and the
+    // known run's deadline would wait for its answer forever (up to the 1800 s start cap). Past a
+    // minute of grace, the deadline still expires and the box is asked for again.
+    let feed = Feed::start(0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Mutex::new(File::create(dir.path().join("l")).unwrap()));
+    feed.slots.lock().unwrap().insert("s-probe".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log: log.clone(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() });
+    let now = Instant::now();
+    let mut w = Watch {
+        secret: "s-probe".into(), box_secret: "s-probe".into(), record: None, run: Some("run_01stuck".into()),
+        name: Some("mf-ci-stuck".into()), lost: None, queued: None, refused: None,
+        no_run_by: Some(now - Duration::from_secs(60)), deadline_probe: Some(false), name_said: None,
+        pending: None, log, job_box: true, deadline: now + Duration::from_secs(60),
+        limit: Duration::from_secs(60), start_by: now + Duration::from_secs(60),
+        start_timeout: Duration::from_secs(60), start_said: false, ended_at: None, started: false,
+        spawned: Some(now - Duration::from_secs(120)), spawned_unix: 1,
+    };
+    assert!(step(&mut w, &feed, now, &mut || {}).is_none(), "within the minute past its deadline, the probe answer is still waited for");
+    w.no_run_by = Some(now - Duration::from_secs(61));
+    match step(&mut w, &feed, now, &mut || {}) {
+        Some(Try::Lost(Some(run), _)) => assert_eq!(run, "run_01stuck"),
+        _ => panic!("past the minute of grace the deadline still expires it as lost"),
+    }
+    assert_ne!(feed.current_box("s-probe").0, "s-probe", "its old secret is revoked so the job can ask again");
+}
 
 /// A box of the concurrent gateway: a name, its secret, its run, and whether it ended.
 #[derive(Clone)]
@@ -877,7 +966,7 @@ fn a_run_learned_after_its_spawn_is_recorded_under_its_boxs_secret() {
     let watch = |secret: &str, box_secret: &str, name: Option<&str>, queued: Option<&str>, log: Arc<Mutex<File>>| Watch {
         secret: secret.into(), box_secret: box_secret.into(), record: Some(rec.clone()), run: None,
         name: name.map(str::to_string), lost: None, queued: queued.map(str::to_string), refused: None,
-        pending: None, no_run_by: Some(now + Duration::from_secs(60)), name_said: None,
+        pending: None, no_run_by: Some(now + Duration::from_secs(60)), deadline_probe: None, name_said: None,
         log, job_box: true, deadline: now + Duration::from_secs(60),
         limit: Duration::from_secs(60), start_by: now + Duration::from_secs(60),
         start_timeout: Duration::from_secs(60), start_said: false, ended_at: None, started: false,
@@ -975,7 +1064,7 @@ fn a_box_listed_as_ended_by_children_is_filed_as_ended_not_adopted_running() {
     let mut w = Watch {
         secret: "s-ended".into(), box_secret: "s-ended".into(), record: None, run: None,
         name: Some("mf-ci-ended".into()), lost: None, queued: None, refused: None,
-        no_run_by: Some(now + Duration::from_secs(60)), name_said: None, pending: None, log,
+        no_run_by: Some(now + Duration::from_secs(60)), deadline_probe: None, name_said: None, pending: None, log,
         job_box: true, deadline: now + Duration::from_secs(60), limit: Duration::from_secs(60),
         start_by: now + Duration::from_secs(60), start_timeout: Duration::from_secs(60),
         start_said: false, ended_at: None, started: false, spawned: Some(now), spawned_unix: 1,

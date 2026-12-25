@@ -192,17 +192,22 @@ fails CI.
 wicket can end a job box before it fetches its payload: its own 120 s start limit (a warm copy on a
 busy disk), or a refusal at start (the CPU it was promised gone when it came). Its run_finished
 doesn't always reach mf, which then waited its whole start wait (up to 1800 s). So while a box
-hasn't fetched its payload, 120 s after its spawn and every 60 s after that, mf asks wicket's
-`children` for the state of its runs (`ci_spawn::probe_ends`, from the gateway's reader thread).
-A run whose record names its end (`ended_at`, `exit_status`, or an ended state) is read as its
-run_finished would be; "starting" or "waiting" (a box held for room, mf-kqun) and a run wicket
-doesn't name are left to wait. If wicket doesn't answer, nothing changes: the box ends by its
-message, its status or the start wait, as before.
+hasn't fetched its payload, 60 s after its spawn and every 60 s after that (mf-hg1.2: wicket lost
+124 end notices in a day, wk-pbo1d), mf asks wicket's
+`children` for the state of its runs (`ci_spawn::probe_state`, from the gateway's ticker and
+reader threads). A run whose record names its end (`ended_at`, `exit_status`, or an ended state)
+is read as its run_finished would be; "starting" or "waiting" (a box held for room, mf-kqun) and a
+run wicket doesn't name are left to wait. For a box whose spawn answer named no run and whose run
+wicket's children listed, its step waits for the probe due at its no-run deadline before deciding
+it lost, so a refusal for room in wicket's state keeps its place in line; a failed probe counts as
+asked. Otherwise, if wicket doesn't answer, nothing changes: the box ends by its message, its
+status or the start wait, as before.
 
 An end that came before the box fetched its payload is the infrastructure's and never started,
 whatever wicket's status says. It gets the one retry on another node that every infrastructure
 end gets (mf-30k); a second gives the job `infra = not-started` (mf-gdya), which the merge queue
-runs again and never drops. A refusal for room still keeps the job's place in line. Each start of
+runs again and never drops. A refusal for room still keeps the job's place in line, and spends no retry: wicket's message
+or its state marks it `refused_for_room` (run 10458's box, refused for CPU the second it was started). Each start of
 a job's box is a row of mf.db's `start_attempts`: what it came to, how mf learned it (wicket's
 message, its state when asked, the box's status, a deadline or the start wait), whether the box
 had fetched its payload, and wicket's status, cause and node (shown by mf-pg06.17).

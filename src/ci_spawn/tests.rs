@@ -1854,6 +1854,12 @@
         Ended(&'static str),
         /// `children` errors: wicket can't be asked.
         Down,
+        /// The first box ended at once refused for room (wicket's `refused_for_room`, as run
+        /// 10458's ci/checks box: "no room: CPU" the second it was started), every later one
+        /// ended failed with this cause (mf-hg1.2).
+        RefusedForRoom(&'static str),
+        /// Each still running, never having fetched its payload (a live box, slow to start).
+        Running,
     }
 
     /// A gateway whose spawned boxes never run and whose end no message ever says (mf-pxkb): only its
@@ -1889,6 +1895,17 @@
                             (json!({ "children": list }).to_string(), false)
                         }
                         Children::Down => ("gateway children: the control host is away".into(), true),
+                        Children::RefusedForRoom(cause) => {
+                            let list: Vec<Value> = r2.lock().unwrap().iter().enumerate().map(|(i, r)| match i {
+                                0 => json!({ "run": r, "state": "failed", "status": "failed", "cause": "no room on this node for the box: CPU", "refused_for_room": true, "node": "n1", "ended_at": "2026-12-23T17:00:00Z" }),
+                                _ => json!({ "run": r, "state": "failed", "status": "failed", "cause": cause, "node": "n1", "ended_at": "2026-12-23T17:00:01Z" }),
+                            }).collect();
+                            (json!({ "children": list }).to_string(), false)
+                        }
+                        Children::Running => {
+                            let list: Vec<Value> = r2.lock().unwrap().iter().map(|r| json!({ "run": r, "state": "running", "status": "running", "node": "n1" })).collect();
+                            (json!({ "children": list }).to_string(), false)
+                        }
                     },
                     _ => ("ok".into(), false),
                 };
@@ -1953,6 +1970,57 @@
         assert!(took < Duration::from_secs(60), "{took:?}");
         assert_eq!(job_infra(&e), Some("not-started"), "{e:#}");
         assert!(format!("{e:#}").contains("cpus reservation"), "{e:#}");
+    }
+
+    #[test]
+    fn the_state_probe_starts_within_a_minute_not_at_wichets_120s_start_limit() {
+        // mf-hg1.2: undoing PROBE_AFTER back to 120 s made no existing test fail, because each
+        // test drives its own probe times. Pin the production delay without waiting a minute.
+        assert!(PROBE_AFTER <= Duration::from_secs(60), "PROBE_AFTER is {PROBE_AFTER:?}, not within the minute wicket loses end notices in");
+    }
+
+    #[test]
+    fn a_box_wickets_state_says_was_refused_for_room_keeps_its_place_and_is_asked_for_again() {
+        // mf-hg1.2 (run 10458, ci/checks): wicket refused the box for room a second after it
+        // answered the spawn, and its run_finished never reached mf (wicket's wk-pbo1d). Asked for
+        // its runs' state, wicket says it ended with `refused_for_room`: that is a refusal for room,
+        // as its message would be, not an infrastructure end, so the job keeps its place and asks
+        // again at once; the next box's end (here a plain failure) is the infrastructure's.
+        let feed = Feed::start(0).unwrap();
+        let (gw, runs) = silent_gateway(&feed, Children::RefusedForRoom("did not start the box within 120 s"));
+        set_test_probe(&gw, Duration::from_secs(1), Duration::from_secs(1));
+        let root = tempfile::tempdir().unwrap();
+        let (end, took) = run_silent(&gw, &feed, root.path(), Duration::from_secs(600));
+        let e = end.unwrap_err();
+        assert!(took < Duration::from_secs(60), "known from wicket's state, not the start wait: {took:?}");
+        assert_eq!(job_infra(&e), Some("not-started"), "{e:#}");
+        let c = crate::store::open(root.path()).unwrap();
+        let a = crate::store::start_attempts(&c, "r", 7, "ci/test").unwrap();
+        let brief: Vec<(&str, &str)> = a.iter().map(|x| (x.came_to.as_str(), x.learned.as_str())).collect();
+        assert_eq!(brief.first(), Some(&("no-room", "state")), "the first box: a refusal for room, learned from wicket's state: {a:#?}");
+        assert!(brief[1..].iter().all(|b| *b == ("ended", "state")), "the later ones: ended, the infrastructure's: {a:#?}");
+        assert_eq!(runs.lock().unwrap().len(), 3, "a refusal for room spends no retry: the room box, then one and its retry");
+    }
+
+    #[test]
+    fn a_live_box_that_hasnt_fetched_its_payload_is_left_to_its_start_wait() {
+        // mf-hg1.2: wicket's state says the box still runs (slow to start, or held for room):
+        // asking changes nothing, and it ends by mf's own start wait, as with no answer at all.
+        let feed = Feed::start(0).unwrap();
+        let (gw, _) = silent_gateway(&feed, Children::Running);
+        set_test_probe(&gw, Duration::from_millis(500), Duration::from_millis(500));
+        let root = tempfile::tempdir().unwrap();
+        let (end, took) = run_silent(&gw, &feed, root.path(), Duration::from_secs(1));
+        let cap = Duration::from_secs(START_WAIT_FACTOR as u64);
+        assert!(took >= cap, "not ended sooner than its start wait: {took:?}");
+        let said = match &end {
+            Ok(b) => format!("{:?}", b.ended),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(said.contains("never fetched its payload"), "mf's own start wait ended it: {said}");
+        let c = crate::store::open(root.path()).unwrap();
+        let a = crate::store::start_attempts(&c, "r", 7, "ci/test").unwrap();
+        assert!(!a.is_empty() && a.iter().all(|x| x.learned == "wait" && !x.fetched), "never from wicket's state: {a:?}");
     }
 
     #[test]
