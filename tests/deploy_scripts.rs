@@ -55,9 +55,18 @@ fn ci_tests_runs_prior_failures_first_and_stops_a_failing_bisect() {
     // mf-l2is: CI's tests step runs the tests MF_PRIOR_FAILURES names first, stops a bisect
     // retest (MF_BISECT=1) whose named tests still fail, and otherwise runs the full suite; with
     // neither variable, or a missing or garbled file, it runs the suite once, as before.
+    // mf-0g0l: start it as a merge queue job does, so its own run() must clear the candidate env
+    // for the non-candidate cases instead of inheriting it and rerunning.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let script = root.join("deploy/test-ci-tests.sh");
-    let out = Command::new("sh").arg(&script).output().expect("run ci-tests.sh test");
+    let out = Command::new("sh")
+        .arg(&script)
+        .env("MF_QUEUE_CANDIDATE", "1")
+        .env("MF_REF", "refs/heads/agent/x")
+        .env("MF_BISECT", "1")
+        .env("MF_PRIOR_FAILURES", "/nonexistent")
+        .output()
+        .expect("run ci-tests.sh test");
     assert!(
         out.status.success(),
         "{} failed ({})\n--- stdout ---\n{}\n--- stderr ---\n{}",

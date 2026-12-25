@@ -64,7 +64,7 @@ run() {
   rm -rf "$T/mfout" "$T/target" "$T/work/target" "$T/log"
   : > "$T/log"; : > "$T/args"
   rc=0
-  (cd "$T/work" && env -u MF_PRIOR_FAILURES -u MF_BISECT PATH="$T/bin:$PATH" MF_OUT="$T/mfout" CARGO_TARGET_DIR="$T/target" FAKE_LOG="$T/log" FAKE_ARGS="$T/args" "$@" sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
+  (cd "$T/work" && env -u MF_PRIOR_FAILURES -u MF_BISECT -u MF_QUEUE_CANDIDATE -u MF_REF PATH="$T/bin:$PATH" MF_OUT="$T/mfout" CARGO_TARGET_DIR="$T/target" FAKE_LOG="$T/log" FAKE_ARGS="$T/args" "$@" sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
   echo "$rc" > "$T/rc"
 }
 runs() { paste -sd';' "$T/log"; }
