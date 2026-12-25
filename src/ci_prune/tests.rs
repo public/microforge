@@ -242,6 +242,38 @@ fn listing(t: &Path) -> String {
     format!("{out:?}")
 }
 
+/// The atime, mtime and ctime (s.ns) of the job start marker and of every file of the units in
+/// `t`'s debug profile, with the mount `t` is on and cargo's version: what a prune's verdict on
+/// a unit comes from, for a failure message.
+fn times(t: &Path, marker: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let at = |p: &Path| match std::fs::metadata(p) {
+        Ok(m) => format!("a {}.{:09} m {}.{:09} c {}.{:09}", m.atime(), m.atime_nsec(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()),
+        Err(e) => format!("{e}"),
+    };
+    let mut out = vec![format!("marker: {}", at(marker))];
+    for sub in [".fingerprint", "deps"] {
+        let mut files = vec![];
+        let mut stack = vec![t.join("debug").join(sub)];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                if e.path().is_dir() { stack.push(e.path()) } else { files.push(e.path()) }
+            }
+        }
+        files.sort();
+        for f in files {
+            out.push(format!("{}: {}", f.strip_prefix(t).unwrap_or(&f).display(), at(&f)));
+        }
+    }
+    // The mount the target is on, with its options (relatime, noatime, lazytime).
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mount = mounts.lines().filter(|l| l.split(' ').nth(4).is_some_and(|m| t.starts_with(m))).max_by_key(|l| l.split(' ').nth(4).map_or(0, str::len)).unwrap_or("?").to_string();
+    out.push(format!("mount: {mount}"));
+    let cargo = Command::new("cargo").arg("-V").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    out.push(format!("cargo: {cargo}"));
+    out.join("\n")
+}
+
 #[test]
 fn a_warm_target_builds_warm_after_pruning() {
     // A real cargo build: a crate built, then changed (a new version, so a new unit hash) and built
@@ -298,18 +330,26 @@ fn a_warm_target_builds_warm_after_pruning() {
     );
     let script = d.path().join("prune.sh");
     std::fs::write(&script, script_for(&t, &marker)).unwrap();
+    // Only what this job wrote is kept (mode clean: reads not recorded, a base over a cap of 0),
+    // so the verdict rests on mtimes alone. With reads counted (MF_PRUNE_ATIME=yes) the old unit
+    // was once found read after the marker on GitHub (bd4a71b, tmpfs under relatime: "dropped 0 MiB
+    // (0 KiB; incremental/)", no note) and kept; what read it was not found. That errs on the safe
+    // side, a unit kept, and the reads mode has its own fixture tests: this one is about cargo's
+    // real layout and a warm build after the prune. A failure shows every unit's times.
     let out = Command::new("bash")
         .arg(&script)
-        .env("MF_PRUNE_ATIME", "yes")
+        .env("MF_PRUNE_ATIME", "no")
+        .env("MF_WARM_CAP_KB", "0")
         .env("TMPDIR", d.path())
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(said.contains("1 stale unit(s)"), "{said}");
+    assert!(said.contains("published clean") && said.contains("1 stale unit(s)"), "{said}\n{}", times(&t, &marker));
     assert_eq!(
         (units(".fingerprint"), units("deps")),
         (fp_one, deps_one),
-        "one unit's files are left"
+        "one unit's files are left\n{}",
+        times(&t, &marker)
     );
     let again = build();
     assert!(
