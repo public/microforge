@@ -743,12 +743,110 @@ fn box_prelude(env: &BTreeMap<String, String>) -> String {
 /// spawned child, which unpacks its payload where its bootstrap says).
 /// `ro` and `overlays` are the profile's paths in the image: each read-only one
 /// linked at its path in the job, each overlay copied there, writable.
+/// How long an upload keeps trying to outlast an mf restart (mf-0h3g), unless the job's own
+/// timeout is shorter; the pause between tries doubles from 2 s to 60 s.
+const UPLOAD_MAX_S: u64 = 300;
+
+/// The shell function that sends one file to mf's feed with growing pauses and a fresh link
+/// after each one. The @MAX@ s window decides only whether another try may START; a transfer
+/// that makes progress may run until the job's own end, while one that stalls is cut and tried
+/// again. A 404 means the feed has no slot yet (a restarted mf before it has adopted the box) and
+/// is retried; a 4xx refusal (404, 408, 425 and 429 aside, e.g. 409, 410, 413) says the upload
+/// will never be taken and returns at once. It sets mf_upload_elapsed and mf_upload_why for the
+/// caller's final line; 0 is success, 2 a refusal, 1 gave up.
+fn upload_retry_fn(dir: &str) -> String {
+    r#"mf_upload() {
+  mf_upload_why=
+  mf_upload_elapsed=0
+  mf_what=$1 file=$2 path=$3 timeout_s=$4
+  mf_start=$(date +%s)
+  mf_deadline=$((mf_start + @MAX@))
+  mf_job_end=$(( ${mf_job_start:-$mf_start} + timeout_s ))
+  [ "$mf_deadline" -le "$mf_job_end" ] || mf_deadline=$mf_job_end
+  mf_pause=2
+  mf_tries=0
+  while :; do
+    if [ "$mf_tries" -gt 0 ]; then
+      mf_now=$(date +%s)
+      [ "$mf_now" -lt "$mf_deadline" ] || break
+    fi
+    mf_tries=$((mf_tries + 1))
+    mf_now=$(date +%s)
+    # --max-time is the job's own end, not the retry window: a slow upload that keeps moving may
+    # finish. A stalled connect is cut in 10 s, and a transfer under 1 byte/s for 30 s is cut and
+    # tried again. --speed-time also counts while curl waits for mf's answer after the last byte:
+    # mf answers a received upload by renaming one small file, normally in milliseconds even when
+    # its disk is slow, so 30 s is far longer than a live mf needs and leaves several tries inside
+    # the retry window.
+    mf_transfer=$((mf_job_end - mf_now))
+    [ "$mf_transfer" -ge 1 ] || mf_transfer=1
+    mf_code=$(curl -sS --max-time "$mf_transfer" --connect-timeout 10 --speed-limit 1 --speed-time 30 --noproxy '*' -H 'Expect:' -o /dev/null -w '%{http_code}' -T "$file" "$MF_FEED$path" 2>@DIR@/.mf-upload.err)
+    mf_rc=$?
+    if [ "$mf_rc" -eq 0 ] && { [ -z "$mf_code" ] || [ "${mf_code#2}" != "$mf_code" ]; }; then
+      mf_now=$(date +%s)
+      mf_elapsed=$((mf_now - mf_start))
+      if [ "$mf_tries" -gt 1 ]; then
+        echo "microforge: $mf_what: upload succeeded after ${mf_elapsed}s ($mf_tries tries)" >&2
+      fi
+      return 0
+    fi
+    mf_err=$(head -n 1 @DIR@/.mf-upload.err 2>/dev/null | tr -d '\r')
+    if [ "$mf_rc" -eq 0 ]; then
+      mf_why="HTTP $mf_code"
+    elif [ -n "$mf_code" ] && [ "$mf_code" != 000 ]; then
+      mf_why="curl exit $mf_rc, HTTP $mf_code"
+      [ -z "$mf_err" ] || mf_why="$mf_why: $mf_err"
+    else
+      mf_why="${mf_err:-connection failed (curl exit $mf_rc)}"
+    fi
+    mf_now=$(date +%s)
+    mf_upload_elapsed=$((mf_now - mf_start))
+    mf_upload_why=$mf_why
+    case "$mf_code" in
+      4??)
+        case "$mf_code" in
+          404|408|425|429) ;;
+          *) mf_upload_why="refused ($mf_why); not retrying"; return 2 ;;
+        esac ;;
+    esac
+    [ "$mf_now" -lt "$mf_deadline" ] || break
+    mf_left=$((mf_deadline - mf_now))
+    mf_wait=$mf_pause
+    [ "$mf_wait" -le "$mf_left" ] || mf_wait=$mf_left
+    echo "microforge: $mf_what: upload failed: $mf_why; trying again in ${mf_wait}s" >&2
+    sleep "$mf_wait"
+    mf_pause=$((mf_pause * 2))
+    [ "$mf_pause" -le 60 ] || mf_pause=60
+    MF_FEED=$(bash @DIR@/.mf-feed 2>/dev/null || echo "$MF_FEED")
+  done
+  mf_now=$(date +%s)
+  mf_upload_elapsed=$((mf_now - mf_start))
+  return 1
+}
+"#
+    .replace("@DIR@", dir)
+    .replace("@MAX@", &UPLOAD_MAX_S.to_string())
+}
+
+/// Records when the job's box script began, so an upload's retries count against the job's own
+/// timeout (MF_JOB_TIMEOUT_S), not just their own few minutes.
+fn with_upload_clock(script: String) -> String {
+    if script.contains("mf_job_start=$(date +%s)") {
+        return script;
+    }
+    match script.strip_prefix("#!/bin/bash\n") {
+        Some(rest) => format!("#!/bin/bash\nmf_job_start=$(date +%s)\n{rest}"),
+        None => format!("mf_job_start=$(date +%s)\n{script}"),
+    }
+}
+
 /// The job box's script, sending the files a passed job publishes to mf's feed before it ends
 /// (mf-22u). Patterns are expanded in the checkout; one that matches nothing fails the job.
 fn with_publish_upload(prelude: &str, dir: &str, patterns: &[String]) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let pats: Vec<String> = patterns.iter().map(|p| q(p)).collect();
     let tail = format!("exec bash {dir}/job.sh\n");
+    let retry = if prelude.contains("mf_upload() {") { String::new() } else { upload_retry_fn(dir) };
     let body = format!(
         r#"bash {dir}/job.sh
 code=$?
@@ -760,23 +858,24 @@ if [ "$code" = 0 ]; then
     while IFS= read -r f; do files+=("$f"); done <<< "$m"
   done
   tar -cf {dir}/.mf-publish.tar -- "${{files[@]}}" || {{ echo "microforge: publish: packing the files failed" >&2; exit 96; }}
-  # Asked again on a fresh link if the first fails: a wicket update cuts the box's link (BOOT).
-  sent=
-  for i in 1 2 3 4 5; do
-    curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-publish.tar "$MF_FEED/result" && {{ sent=1; break; }}
-    sleep 2; MF_FEED=$(bash {dir}/.mf-feed 2>/dev/null || echo "$MF_FEED")
-  done
-  [ -n "$sent" ] || {{ echo "microforge: publish: sending the files to mf failed" >&2; exit 96; }}
-  echo "microforge: sent ${{#files[@]}} file(s) to publish"
+  mf_upload publish {dir}/.mf-publish.tar /result "${{MF_JOB_TIMEOUT_S:-300}}"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "microforge: sent ${{#files[@]}} file(s) to publish"
+  else
+    echo "microforge: publish: sending the files to mf failed after ${{mf_upload_elapsed}}s: ${{mf_upload_why}}" >&2
+    exit 96
+  fi
 fi
 exit "$code"
 "#,
-        pats = pats.join(" ")
+        pats = pats.join(" "),
     );
-    match prelude.strip_suffix(&tail) {
-        Some(head) => format!("{head}{body}"),
-        None => format!("{prelude}\n{body}"),
-    }
+    let out = match prelude.strip_suffix(&tail) {
+        Some(head) => format!("{head}{retry}{body}"),
+        None => format!("{prelude}\n{retry}{body}"),
+    };
+    with_upload_clock(out)
 }
 
 
@@ -1883,32 +1982,37 @@ fn take_out_note(log_path: &Path) -> Option<String> {
 /// feed after the job, whatever its status.
 fn with_out_upload(prelude: &str, dir: &str) -> String {
     let setup = format!("mkdir -p {dir}/out && export MF_OUT={dir}/out\n");
+    let retry = if prelude.contains("mf_upload() {") { String::new() } else { upload_retry_fn(dir) };
     let send = format!(
         // Even an empty $MF_OUT is sent (mf-c2uj): mf then knows one that never came failed.
         r#"if [ -d {dir}/out ]; then
-  sent=
-  tar -C {dir}/out -cf {dir}/.mf-out.tar . && for i in 1 2 3 4 5; do
-    curl -sSf --noproxy '*' -H 'Expect:' -T {dir}/.mf-out.tar "$MF_FEED/out" && {{ sent=1; break; }}
-    sleep 2; MF_FEED=$(bash {dir}/.mf-feed 2>/dev/null || echo "$MF_FEED")
-  done
-  [ -n "$sent" ] || echo "microforge: sending \$MF_OUT to mf failed" >&2
+  if tar -C {dir}/out -cf {dir}/.mf-out.tar .; then
+{retry}
+    mf_upload '$MF_OUT' {dir}/.mf-out.tar /out "${{MF_JOB_TIMEOUT_S:-300}}" || \
+      echo "microforge: sending \$MF_OUT to mf failed after ${{mf_upload_elapsed}}s: ${{mf_upload_why}}" >&2
+  else
+    echo "microforge: packing \$MF_OUT failed" >&2
+  fi
 fi
-"#
+"#,
+        retry = retry
     );
     let exec = format!("exec bash {dir}/job.sh\n");
     let run = format!("bash {dir}/job.sh\ncode=$?\n");
     let exit = "exit \"$code\"\n";
-    if let Some(head) = prelude.strip_suffix(&exec) {
-        return format!("{head}{setup}{run}{send}{exit}");
-    }
-    // The publishing form: the job's run, then what it publishes, then its exit.
-    match (prelude.split_once(&run), prelude.strip_suffix(exit)) {
-        (Some((head, _)), Some(body)) => {
-            let rest = &body[head.len() + run.len()..];
-            format!("{head}{setup}{run}{rest}{send}{exit}")
+    let out = if let Some(head) = prelude.strip_suffix(&exec) {
+        format!("{head}{setup}{run}{send}{exit}")
+    } else {
+        // The publishing form: the job's run, then what it publishes, then its exit.
+        match (prelude.split_once(&run), prelude.strip_suffix(exit)) {
+            (Some((head, _)), Some(body)) => {
+                let rest = &body[head.len() + run.len()..];
+                format!("{head}{setup}{run}{rest}{send}{exit}")
+            }
+            _ => return prelude.to_string(),
         }
-        _ => prelude.to_string(),
-    }
+    };
+    with_upload_clock(out)
 }
 
 /// The file a fetch box's crates come back in, in the job's box directory (and so its payload).
@@ -2029,12 +2133,15 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
     let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let skips: String = f.skip.iter().map(|s| format!(" -not -path {}", q(&format!("./{s}*")))).collect();
     let seed = q(&f.seed.to_string_lossy());
+    let retry = upload_retry_fn("\"$MF_BOX\"");
+    let fetch_timeout = f.timeout.as_secs().max(1);
     std::fs::write(
         dir.join("run.sh"),
         format!(
             r#"#!/bin/bash
 # A fetch box (mf-wgx.10): the crates this checkout's lockfiles name that the image lacks.
 set -eu
+mf_job_start=$(date +%s)
 export CARGO_HOME="$MF_BOX/.cargo" CARGO_NET_OFFLINE=false TMPDIR="$MF_BOX/.tmp"
 mkdir -p "$CARGO_HOME/registry/cache" "$TMPDIR"
 # Start from the image's registry: its crates linked (cargo then downloads only what's missing),
@@ -2068,7 +2175,11 @@ if [ -d "$MF_BOX/.npm-cache" ]; then
   tar -rf "$MF_BOX/fetched.tar" -C "$MF_BOX" .npm-cache
   echo "microforge: npm cache $(du -sh "$MF_BOX/.npm-cache" | cut -f1)"
 fi
-curl -sSf --noproxy '*' -H 'Expect:' -T "$MF_BOX/fetched.tar" "$MF_FEED/result"
+{retry}
+mf_upload 'fetching crates' "$MF_BOX/fetched.tar" /result {fetch_timeout} || {{
+  echo "microforge: fetch: sending the crates to mf failed after ${{mf_upload_elapsed}}s: ${{mf_upload_why}}" >&2
+  exit 96
+}}
 "#
         ),
     )?;
@@ -3285,6 +3396,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     env.insert("MF_SHA".into(), ctx.sha.into());
     env.insert("MF_REF".into(), ctx.git_ref.into());
     env.insert("MF_JOB".into(), job.id.clone());
+    env.insert("MF_JOB_TIMEOUT_S".into(), timeout.as_secs().max(1).to_string());
     if !ctx.mark.is_empty() {
         env.insert(crate::marks::ENV.into(), ctx.mark.into());
     }
@@ -3886,8 +3998,8 @@ right: 2</failure></testcase>
         let sent = t.path().join("sent.tar");
         std::fs::write(bin.join("curl"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -T ] && cp \"$2\" {}; shift; done\n", sent.display())).unwrap();
         Command::new("chmod").arg("+x").arg(bin.join("curl")).status().unwrap();
-        for (exit, publish) in [("3", false), ("0", true)] {
-            let b = t.path().join(format!("box-{exit}"));
+        for (exit, publish) in [("3", false), ("3", true), ("0", true)] {
+            let b = t.path().join(format!("box-{exit}-{publish}"));
             std::fs::create_dir_all(b.join("work/dist")).unwrap();
             std::fs::write(b.join("work/dist/a"), "a").unwrap();
             std::fs::write(b.join("job.sh"), format!("echo report > \"$MF_OUT/r.txt\"\nexit {exit}\n")).unwrap();
@@ -3950,6 +4062,388 @@ right: 2</failure></testcase>
         let (code, err) = run("0", &["dist/*.zip"]);
         assert_eq!(code, Some(96), "{err}");
         assert!(err.contains("dist/*.zip matched no file"), "{err}");
+    }
+
+    /// Fake `date`/`sleep` for upload retry tests: the clock is a file; `sleep N` advances it by
+    /// N seconds and logs N. No test waits a real second.
+    fn fake_clock_bin(t: &std::path::Path, start: i64) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let bin = t.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let clock = t.join("clock");
+        let sleeps = t.join("sleeps");
+        std::fs::write(&clock, start.to_string()).unwrap();
+        let date = bin.join("date");
+        std::fs::write(&date, format!("#!/bin/sh\ncat '{}'\n", clock.display())).unwrap();
+        let sleep = bin.join("sleep");
+        std::fs::write(
+            &sleep,
+            format!(
+                "#!/bin/sh\nn=$(cat '{}')\necho $((n + ${{1%.*}})) > '{}'\necho \"$1\" >> '{}'\n",
+                clock.display(),
+                clock.display(),
+                sleeps.display()
+            ),
+        )
+        .unwrap();
+        for f in [&date, &sleep] {
+            Command::new("chmod").arg("+x").arg(f).status().unwrap();
+        }
+        (bin, clock, sleeps)
+    }
+
+    /// A fake curl for the upload tests. It counts attempts, advances the test clock by a second,
+    /// logs the URL, and either fails connections, refuses with `status`, or copies the upload.
+    fn fake_upload_curl(t: &std::path::Path, bin: &std::path::Path, clock: &std::path::Path, mode: &str, arg: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let attempts = t.join("attempts");
+        let sent = t.join("sent.tar");
+        let urls = t.join("urls");
+        let successes = t.join("successes");
+        let body = format!(
+            r#"#!/bin/sh
+want_code=0
+has_f=0
+file=
+url=
+max_time=
+connect_timeout=
+speed_limit=
+speed_time=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -T) file=$2; shift 2 ;;
+    --max-time) max_time=$2; shift 2 ;;
+    --connect-timeout) connect_timeout=$2; shift 2 ;;
+    --speed-limit) speed_limit=$2; shift 2 ;;
+    --speed-time) speed_time=$2; shift 2 ;;
+    -o|-H|--noproxy) shift 2 ;;
+    -w) want_code=1; shift 2 ;;
+    -f|-sSf) has_f=1; shift ;;
+    -sS|-s) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+n=$(cat '{attempts}' 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > '{attempts}'
+c=$(cat '{clock}')
+echo "$url" >> '{urls}'
+mode='{mode}'
+arg='{arg}'
+if [ "$mode" = slow ] || [ "$mode" = stall_once ]; then
+  adv=1
+  timedout=0
+  if [ "$mode" = slow ]; then
+    adv=$arg
+    if [ -n "$max_time" ] && [ "$adv" -gt "$max_time" ]; then adv=$max_time; timedout=1; fi
+  elif [ "$n" -eq 1 ]; then
+    adv=${{speed_time:-$max_time}}
+    [ -n "$adv" ] || adv=1
+    if [ -n "$max_time" ] && [ "$adv" -gt "$max_time" ]; then adv=$max_time; fi
+    timedout=1
+  fi
+  echo $((c + adv)) > '{clock}'
+  if [ "$timedout" = 1 ]; then
+    echo "curl: (28) Operation timed out after $adv seconds with 0 bytes received" >&2
+    [ "$want_code" = 0 ] || printf '000'
+    exit 28
+  fi
+  [ "$want_code" = 0 ] || printf '200'
+  cp "$file" '{sent}'
+  echo ok >> '{successes}'
+  exit 0
+fi
+echo $((c + 1)) > '{clock}'
+if [ "$mode" = status ]; then
+  if [ "$has_f" = 1 ] && [ "$arg" != 200 ]; then
+    echo "curl: (22) The requested URL returned error: $arg" >&2
+    exit 22
+  fi
+  [ "$want_code" = 0 ] || printf '%s' "$arg"
+  if [ "$arg" = 200 ] && [ -n "$file" ]; then cp "$file" '{sent}'; echo ok >> '{successes}'; fi
+  exit 0
+fi
+if [ "$mode" = refuse_once ] && [ "$n" -eq 1 ]; then
+  if [ "$has_f" = 1 ]; then
+    echo "curl: (22) The requested URL returned error: $arg" >&2
+    exit 22
+  fi
+  [ "$want_code" = 0 ] || printf '%s' "$arg"
+  exit 0
+fi
+if {{ [ "$mode" = fail_first ] && [ "$n" -gt "$arg" ]; }} || [ "$mode" = refuse_once ]; then
+  [ "$want_code" = 0 ] || printf '200'
+  cp "$file" '{sent}'
+  echo ok >> '{successes}'
+  exit 0
+fi
+# A connection reset, as the incident's curl reported it.
+echo "curl: (55) Send failure: Connection reset by peer" >&2
+[ "$want_code" = 0 ] || printf '000'
+exit 55
+"#,
+            attempts = attempts.display(),
+            clock = clock.display(),
+            urls = urls.display(),
+            successes = successes.display(),
+            sent = sent.display(),
+            mode = mode,
+            arg = arg
+        );
+        let curl = bin.join("curl");
+        std::fs::write(&curl, body).unwrap();
+        Command::new("chmod").arg("+x").arg(&curl).status().unwrap();
+        (attempts, sent, urls)
+    }
+
+    /// A publishing job's box dir with `dist/a` and a passing job.
+    fn upload_box(t: &std::path::Path) -> String {
+        let b = t.join("box");
+        std::fs::create_dir_all(b.join("work/dist")).unwrap();
+        std::fs::write(b.join("work/dist/a"), "a").unwrap();
+        std::fs::write(b.join("job.sh"), "exit 0\n").unwrap();
+        b.display().to_string()
+    }
+
+    #[test]
+    fn an_upload_outlasts_a_restart_and_is_published_once() {
+        let t = tempfile::tempdir().unwrap();
+        let (bin, clock, sleeps) = fake_clock_bin(t.path(), 1000);
+        let (attempts, sent, urls) = fake_upload_curl(t.path(), &bin, &clock, "fail_first", "6");
+        let dir = upload_box(t.path());
+        // Each retry asks for a fresh link after its pause.
+        let feed_n = t.path().join("feed-n");
+        std::fs::write(
+            t.path().join("box/.mf-feed"),
+            format!("#!/bin/sh\nn=$(cat '{0}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{0}'; echo http://feed-$n\n", feed_n.display()),
+        )
+        .unwrap();
+        let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &["dist/a".to_string()]);
+        let o = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("MF_FEED", "http://feed-0")
+            .env("MF_JOB_TIMEOUT_S", "300")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(0), "the job passes after the feed comes back, not exit 96: {err}");
+        assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "7", "six refused connections, then the answer: {err}");
+        assert_eq!(std::fs::read_to_string(&sleeps).unwrap().split_whitespace().collect::<Vec<_>>(), ["2", "4", "8", "16", "32", "60"], "pauses grow and last longer than today's 10s: {err}");
+        assert_eq!(std::fs::read_to_string(t.path().join("successes")).unwrap().lines().count(), 1, "the files are published once: {err}");
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        assert!(listed.lines().any(|l| l == "dist/a"), "{listed}");
+        let urls = std::fs::read_to_string(&urls).unwrap();
+        let urls: Vec<&str> = urls.lines().collect();
+        assert_eq!(urls.len(), 7, "{err}");
+        assert!(urls.windows(2).all(|w| w[0] != w[1]), "each retry used a fresh link: {urls:?}");
+        assert!(err.matches("upload failed:").count() == 6, "one line per pause: {err}");
+    }
+
+    #[test]
+    fn a_final_upload_refusal_ends_at_once() {
+        for status in ["409", "410", "413"] {
+            let t = tempfile::tempdir().unwrap();
+            let (bin, clock, sleeps) = fake_clock_bin(t.path(), 1000);
+            let (attempts, _sent, _urls) = fake_upload_curl(t.path(), &bin, &clock, "status", status);
+            let dir = upload_box(t.path());
+            let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &["dist/a".to_string()]);
+            let o = Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .env("MF_FEED", "http://feed")
+                .env("MF_JOB_TIMEOUT_S", "300")
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(96), "HTTP {status}: {err}");
+            assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "1", "HTTP {status} is refused at once, no retry: {err}");
+            assert!(!sleeps.exists(), "no pause on a refusal: {err}");
+            assert!(err.contains(status) && err.to_lowercase().contains("refused") && err.contains("not retrying"), "the log says why it stopped: {err}");
+        }
+    }
+
+    #[test]
+    fn a_404_from_a_restarted_mf_before_adoption_is_retried() {
+        let t = tempfile::tempdir().unwrap();
+        let (bin, clock, sleeps) = fake_clock_bin(t.path(), 1000);
+        let (attempts, sent, _urls) = fake_upload_curl(t.path(), &bin, &clock, "refuse_once", "404");
+        let dir = upload_box(t.path());
+        let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &["dist/a".to_string()]);
+        let o = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("MF_FEED", "http://feed")
+            .env("MF_JOB_TIMEOUT_S", "300")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(0), "a restarted mf with no slot yet (404) is retried: {err}");
+        assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "2", "{err}");
+        assert_eq!(std::fs::read_to_string(&sleeps).unwrap().split_whitespace().collect::<Vec<_>>(), ["2"], "{err}");
+        assert!(err.contains("HTTP 404") && err.contains("trying again in 2s"), "{err}");
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        assert!(listed.lines().any(|l| l == "dist/a"), "{listed}");
+    }
+
+    #[test]
+    fn an_upload_that_never_gets_through_fails_within_the_jobs_timeout_and_says_how_long() {
+        for (timeout, want_clock, want_attempts, want_sleeps, want_elapsed) in [
+            ("15", "1015", "3", vec!["2", "4", "6"], "15"),
+            ("3600", "1300", "9", vec!["2", "4", "8", "16", "32", "60", "60", "60", "49"], "300"),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let (bin, clock, sleeps) = fake_clock_bin(t.path(), 1000);
+            let (attempts, _sent, _urls) = fake_upload_curl(t.path(), &bin, &clock, "fail_forever", "");
+            let dir = upload_box(t.path());
+            let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &["dist/a".to_string()]);
+            let o = Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .env("MF_FEED", "http://feed")
+                .env("MF_JOB_TIMEOUT_S", timeout)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(96), "{err}");
+            assert_eq!(std::fs::read_to_string(&clock).unwrap().trim(), want_clock, "timeout {timeout}: stopped at min(300s, job timeout): {err}");
+            assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), want_attempts, "timeout {timeout}: {err}");
+            let sleep_text = std::fs::read_to_string(&sleeps).unwrap();
+            let got: Vec<&str> = sleep_text.split_whitespace().collect();
+            assert_eq!(got, want_sleeps, "timeout {timeout}: {err}");
+            assert!(err.contains(&format!("failed after {want_elapsed}s")), "the final line says how long it tried: {err}");
+            assert!(err.contains("Connection reset by peer"), "and what failed: {err}");
+        }
+    }
+
+    #[test]
+    fn a_slow_upload_may_run_longer_than_the_retry_window() {
+        let t = tempfile::tempdir().unwrap();
+        let (bin, clock, _sleeps) = fake_clock_bin(t.path(), 1000);
+        let (attempts, sent, _urls) = fake_upload_curl(t.path(), &bin, &clock, "slow", "400");
+        let dir = upload_box(t.path());
+        let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &["dist/a".to_string()]);
+        let o = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("MF_FEED", "http://feed")
+            .env("MF_JOB_TIMEOUT_S", "3600")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(0), "a slow transfer that makes progress may outlast the 300s retry window: {err}");
+        assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "1", "{err}");
+        assert_eq!(std::fs::read_to_string(&clock).unwrap().trim(), "1400", "the transfer took 400s: {err}");
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        assert!(listed.lines().any(|l| l == "dist/a"), "{listed}");
+    }
+
+    #[test]
+    fn the_jobs_own_timeout_still_cuts_a_slow_upload() {
+        let t = tempfile::tempdir().unwrap();
+        let (bin, clock, sleeps) = fake_clock_bin(t.path(), 1000);
+        let (attempts, _sent, _urls) = fake_upload_curl(t.path(), &bin, &clock, "slow", "7000");
+        let dir = upload_box(t.path());
+        let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &["dist/a".to_string()]);
+        let o = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("MF_FEED", "http://feed")
+            .env("MF_JOB_TIMEOUT_S", "3600")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(96), "{err}");
+        assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "1", "{err}");
+        assert!(!sleeps.exists(), "no retry starts after the job's own end: {err}");
+        assert_eq!(std::fs::read_to_string(&clock).unwrap().trim(), "4600", "cut at the job's 3600s timeout, not the 300s window: {err}");
+        assert!(err.contains("failed after 3600s"), "{err}");
+    }
+
+    #[test]
+    fn a_stalled_transfer_is_cut_and_tried_again() {
+        let t = tempfile::tempdir().unwrap();
+        let (bin, clock, sleeps) = fake_clock_bin(t.path(), 1000);
+        let (attempts, sent, _urls) = fake_upload_curl(t.path(), &bin, &clock, "stall_once", "");
+        let dir = upload_box(t.path());
+        let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &["dist/a".to_string()]);
+        assert!(script.contains("--connect-timeout 10"), "{script}");
+        assert!(script.contains("--speed-limit 1 --speed-time 30"), "{script}");
+        let o = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("MF_FEED", "http://feed")
+            .env("MF_JOB_TIMEOUT_S", "3600")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(0), "a stalled try is cut and another starts inside the window: {err}");
+        assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "2", "{err}");
+        assert_eq!(std::fs::read_to_string(&sleeps).unwrap().split_whitespace().collect::<Vec<_>>(), ["2"], "{err}");
+        assert_eq!(std::fs::read_to_string(&clock).unwrap().trim(), "1033", "30s stall cut, 2s pause, 1s retry: {err}");
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        assert!(listed.lines().any(|l| l == "dist/a"), "{listed}");
+    }
+
+    #[test]
+    fn the_out_and_fetch_uploads_retry_like_the_publish_upload() {
+        // $MF_OUT has the same short loop; a restarted mf must not lose a job's report either.
+        let t = tempfile::tempdir().unwrap();
+        let (bin, clock, sleeps) = fake_clock_bin(t.path(), 1000);
+        let (attempts, sent, _urls) = fake_upload_curl(t.path(), &bin, &clock, "fail_first", "6");
+        let b = t.path().join("box");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        std::fs::write(b.join("job.sh"), "echo report > \"$MF_OUT/r.txt\"\nexit 0\n").unwrap();
+        let dir = b.display().to_string();
+        let script = with_out_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir);
+        let o = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("MF_FEED", "http://feed")
+            .env("MF_JOB_TIMEOUT_S", "300")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(0), "{err}");
+        assert_eq!(std::fs::read_to_string(&attempts).unwrap().trim(), "7", "{err}");
+        assert_eq!(std::fs::read_to_string(&sleeps).unwrap().split_whitespace().collect::<Vec<_>>(), ["2", "4", "8", "16", "32", "60"], "{err}");
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        assert!(listed.lines().any(|l| l == "./r.txt"), "{listed}");
+
+        // A fetch box's result upload is the same route, and used to give up at once.
+        let t2 = tempfile::tempdir().unwrap();
+        let (bin2, clock2, _sleeps2) = fake_clock_bin(t2.path(), 1000);
+        let (attempts2, sent2, _urls2) = fake_upload_curl(t2.path(), &bin2, &clock2, "fail_first", "6");
+        let seed = t2.path().join("seed");
+        std::fs::create_dir_all(seed.join("cache/reg")).unwrap();
+        std::fs::create_dir_all(seed.join("index/reg/.cache")).unwrap();
+        let w = repo_with(&[("Cargo.toml", "[package]\n"), ("Cargo.lock", "# lock\n"), ("src/main.rs", "fn main() {}\n")]);
+        let mut f = fetch_cfg(&seed);
+        f.timeout = Duration::from_secs(300);
+        let boxdir = t2.path().join("fetch");
+        fetch_payload(w.path(), &boxdir, &f).unwrap();
+        std::fs::write(
+            bin2.join("cargo"),
+            "#!/bin/sh\nmkdir -p \"$CARGO_HOME/registry/cache/reg\"\necho new > \"$CARGO_HOME/registry/cache/reg/new-2.0.crate\"\necho i > \"$CARGO_HOME/registry/index/reg/.cache/new\"\n",
+        )
+        .unwrap();
+        Command::new("chmod").arg("+x").arg(bin2.join("cargo")).status().unwrap();
+        let o = Command::new("bash")
+            .arg(boxdir.join("run.sh"))
+            .env("MF_BOX", &boxdir)
+            .env("MF_FEED", "http://feed")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin2.display()))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read_to_string(&attempts2).unwrap().trim(), "7", "the fetch's result upload also outlasts the restart: {}", String::from_utf8_lossy(&o.stderr));
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent2).output().unwrap().stdout).unwrap();
+        assert!(listed.lines().any(|l| l == "registry/cache/reg/new-2.0.crate"), "{listed}");
     }
 
     #[test]
