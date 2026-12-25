@@ -242,24 +242,57 @@ fn answer(req: &mut tiny_http::Request, o: &Arc<Mutex<std::collections::BTreeMap
     }
 }
 
+/// Arguments a fake gateway recorded (each `send_message` or `principals` call).
+type GatewayArgs = Arc<Mutex<Vec<serde_json::Value>>>;
+
+/// What a fake wicket gateway answers a `principals` call with.
+#[derive(Clone)]
+pub enum PrincipalsReply {
+    /// The tool's text answer (a JSON object with `principals`).
+    Answer(serde_json::Value),
+    /// The call fails at the JSON-RPC level.
+    Fail,
+}
+
 /// A stand-in wicket gateway: records each `send_message`'s arguments and answers as wicket does.
-pub fn fake_gateway() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+/// `principals` answers an empty list (the agent isn't listed, so a notice is sent as before).
+pub fn fake_gateway() -> (String, GatewayArgs) {
+    let (url, got, _) = fake_gateway_principals(PrincipalsReply::Answer(serde_json::json!({ "principals": [] })));
+    (url, got)
+}
+
+/// A stand-in wicket gateway whose `principals` answers `reply`; records each `send_message`'s
+/// arguments (the second item) and each `principals` call's arguments (the third).
+pub fn fake_gateway_principals(reply: PrincipalsReply) -> (String, GatewayArgs, GatewayArgs) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let port = server.server_addr().to_ip().unwrap().port();
     let got = Arc::new(Mutex::new(vec![]));
-    let g = got.clone();
+    let asked = Arc::new(Mutex::new(vec![]));
+    let (g, a) = (got.clone(), asked.clone());
     std::thread::spawn(move || {
         for mut req in server.incoming_requests() {
             let mut body = String::new();
             std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
             let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(v["params"]["name"], "send_message", "{v}");
-            g.lock().unwrap().push(v["params"]["arguments"].clone());
-            let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "routed" }] } }).to_string();
-            req.respond(tiny_http::Response::from_string(answer)).unwrap();
+            let id = v.get("id").cloned().unwrap_or(serde_json::json!(1));
+            let answer = match v["params"]["name"].as_str() {
+                Some("send_message") => {
+                    g.lock().unwrap().push(v["params"]["arguments"].clone());
+                    serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": "routed" }] } })
+                }
+                Some("principals") => {
+                    a.lock().unwrap().push(v["params"]["arguments"].clone());
+                    match &reply {
+                        PrincipalsReply::Answer(v) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": v.to_string() }] } }),
+                        PrincipalsReply::Fail => serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "principals refused" } }),
+                    }
+                }
+                other => panic!("unexpected gateway tool {other:?}: {v}"),
+            };
+            req.respond(tiny_http::Response::from_string(answer.to_string())).unwrap();
         }
     });
-    (format!("http://127.0.0.1:{port}/mcp"), got)
+    (format!("http://127.0.0.1:{port}/mcp"), got, asked)
 }
 
 /// Waits (up to 30 s) for `n` `send_message` calls at the fake gateway, then gives what it has.

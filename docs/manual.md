@@ -166,7 +166,9 @@ wicket message through its gateway, which wakes a sleeping agent. The message's 
 `kind` (`ci`, `ci_finished`, `review`, `merged`, `review_requested` or `behind_main`), `repo`,
 `branch`, `issue`, `sha`, and the result. A branch head's CI result goes to its owner once per
 current head: kind `ci_finished` with `status`, `run`, the failing `jobs`, the first lines of
-failure and `mf ci log <run>` (mf-wbi.3). A changes-requested verdict goes to the branch's owner
+failure and `mf ci log <run>` (mf-wbi.3); a green result does not wake a hibernated agent when
+that head already has its review requested, is set to queue when green, or is already queued or
+merged (the skipped notice is logged, and the result stays in `mf status`). A changes-requested verdict goes to the branch's owner
 (the agent in its latest review request, else the bead's assignee, else its last pusher) with the
 verdict's first lines and `mf review show <branch>` (mf-wbi.2). When main moves past an approved
 branch and it now conflicts with main, its owner hears kind `behind_main`, naming the conflicting

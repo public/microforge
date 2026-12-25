@@ -623,13 +623,35 @@ pub fn when_green_requests(forge: &Forge) -> Result<Vec<WhenGreen>> {
 
 /// The request for one branch, if it is still waiting.
 pub fn when_green_for(forge: &Forge, repo: &str, git_ref: &str) -> Result<Option<WhenGreen>> {
-    let c = db(forge)?;
+    when_green_for_root(&forge.root, repo, git_ref)
+}
+
+/// The pending `--when-green` request for one branch, from a root (for callers with no Forge).
+pub fn when_green_for_root(root: &Root, repo: &str, git_ref: &str) -> Result<Option<WhenGreen>> {
+    let c = db_root(root)?;
     Ok(c.query_row(
         "SELECT repo, git_ref, sha, by, on_behalf_of, at FROM when_green WHERE repo = ?1 AND git_ref = ?2",
         rusqlite::params![repo, git_ref],
         |r| Ok(WhenGreen { repo: r.get(0)?, git_ref: r.get(1)?, sha: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, at: r.get(5)? }),
     )
     .optional()?)
+}
+
+/// Whether `git_ref`'s head `sha` is already queued or merged by the queue: an open entry on that
+/// head, or a merged entry whose head was it. `when_green_ci` takes a passed branch's WhenGreen
+/// record away as it queues it, so a green notice racing it finds no record left; this entry is
+/// then the branch's record for the same head.
+pub fn queued_or_merged_on_head(root: &Root, repo: &str, git_ref: &str, sha: &str) -> bool {
+    let Ok(c) = db_root(root) else { return false };
+    let Ok(mut st) = c.prepare("SELECT state, sha, head, approved FROM merge_queue WHERE repo = ?1 AND git_ref = ?2 ORDER BY id DESC") else { return false };
+    let Ok(rows) = st.query_map(rusqlite::params![repo, git_ref], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))) else { return false };
+    for (state, cand, head, approved) in rows.flatten() {
+        let on_head = approved.as_deref() == Some(sha) || head.as_deref() == Some(sha) || (state == "queued" && cand.as_deref() == Some(sha));
+        if on_head && matches!(state.as_str(), "queued" | "rebased" | "merged") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Take a request back, only if it is still the same head's.

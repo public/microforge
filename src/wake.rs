@@ -213,6 +213,26 @@ fn send_args(to: &str, body: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// The state wicket's `principals` tool reports for the agent `to` names, if it lists it. `to`
+/// may carry a session (`split_target`): the agent is looked up, not the session. None when the
+/// call fails, the agent isn't listed, or its state isn't given: the caller then sends as usual.
+fn wicket_agent_state(gateway: &str, to: &str) -> Option<String> {
+    let (agent, _) = split_target(to);
+    let said = crate::ci_spawn::call(gateway, "principals", serde_json::json!({}), Duration::from_secs(5)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&said).ok()?;
+    let rows = v.get("principals")?.as_array()?;
+    rows.iter()
+        .find(|p| p.get("id").and_then(|id| id.as_str()) == Some(agent))
+        .and_then(|p| p.get("state").and_then(|s| s.as_str()).map(str::to_string))
+}
+
+/// Logs a skipped notice as one line (and keeps it for the tests to check).
+fn log_skipped(line: &str) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    tests::record_skipped(line);
+}
+
 /// Whether notices go to the session that asked for them: `[wake] sessions = true`, once every
 /// wicket node speaks protocol 51 and `send_message` takes `session` and `if_gone` (mf-dlf.7).
 fn sessions_on(root: &Root) -> bool {
@@ -841,6 +861,45 @@ pub fn ci_finished(root: &Root, repo: &str, full_ref: &str, note: &crate::base::
         let Some(to) = recorded.or_else(|| crate::store::identity(&c, &owner, WICKET).ok().flatten()) else { return };
         let branch = full_ref.trim_start_matches("refs/heads/");
         let issue = crate::base::issue_of(&full_ref);
+        if note.status == "pass" {
+            // A green result needn't wake a sleeping agent that has nothing left to do on this
+            // head: the branch's review is already requested on it, or it is set to queue when
+            // green. The result stays in mf status; the skipped notice is logged and marked told
+            // so it is not sent later. Anything else (no such record, a lookup that fails or
+            // doesn't list the agent, any state but hibernated) sends as before.
+            let review_requested = crate::review::of_branch(&repo_dir, &full_ref)
+                .ok()
+                .flatten()
+                .is_some_and(|(_, _, d)| {
+                    let on_head: Vec<_> = d.verdicts.iter().filter(|r| r.sha == note.sha).cloned().collect();
+                    review_waiting(&on_head)
+                });
+            let when_green = crate::merge_queue::when_green_for_root(&root, &repo, &full_ref)
+                .ok()
+                .flatten()
+                .is_some_and(|w| w.sha == note.sha);
+            // when_green_ci takes the record away and queues the branch as the run turns green, so
+            // ci_finished can arrive after the record is gone. A queue entry on this same head
+            // (still open, or already merged) counts too, as does the head already being in main.
+            let settled = crate::merge_queue::queued_or_merged_on_head(&root, &repo, &full_ref, &note.sha)
+                || crate::git::resolve(&repo_dir, crate::base::MAIN)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| crate::git::is_ancestor(&repo_dir, &note.sha, &m).unwrap_or(false));
+            if (review_requested || when_green || settled) && wicket_agent_state(&gateway, &to).as_deref() == Some("hibernated") {
+                let why = if review_requested {
+                    "review requested"
+                } else if when_green {
+                    "queue when green"
+                } else {
+                    "already queued or merged on this head"
+                };
+                let line = format!("mf: skipped ci_finished on {branch} for {to}: agent hibernated and {why} on {}", &note.sha[..12.min(note.sha.len())]);
+                log_skipped(&line);
+                let _ = crate::store::mark_ci_finished_seen(&c, &repo, &full_ref, &note.sha, chrono::Utc::now().timestamp());
+                return;
+            }
+        }
         let (summary, truncated) = clip_lines(note.summary.as_deref().unwrap_or(""), 12, 2000);
         let failed: Vec<serde_json::Value> = note
             .jobs
@@ -1285,6 +1344,12 @@ mod tests {
     use super::*;
     use crate::base::CiNote;
     use crate::testfx::{fake_gateway, fx, Fx};
+
+    static SKIPPED_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn record_skipped(line: &str) {
+        SKIPPED_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(line.to_string());
+    }
 
     /// A main run's note, as a CI worker writes it: `fail` on the red commits, `pass` on a green.
     fn main_run(f: &Fx, sha: &str, status: &str, run: u64, at: &str) -> CiNote {
@@ -2055,4 +2120,340 @@ mod tests {
         assert_eq!(f.forge.review_show("r", draft2).unwrap()["requested"], true);
     }
 
+
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+    type Got = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    /// A branch owned by dev1 (linked to wicket), one commit off main, with a fake gateway whose
+    /// `principals` answers `reply`.
+    fn green_case(branch: &str, reply: crate::testfx::PrincipalsReply) -> (Fx, String, Got, Asked, String) {
+        let f = fx();
+        let (url, got, asked) = crate::testfx::fake_gateway_principals(reply);
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        let sha = f.commit(branch, Some("main"), "work");
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "dev1").unwrap();
+        (f, sha, got, asked, url)
+    }
+
+    fn dev1_principal() -> Principal {
+        Principal { user: "alex".into(), role: Role::Agent, agent: Some("dev1".into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    }
+
+    fn principals_list(id: &str, state: &str) -> crate::testfx::PrincipalsReply {
+        crate::testfx::PrincipalsReply::Answer(serde_json::json!({
+            "you": "spiffe://t/z/mf/a/mf",
+            "principals": [{ "id": id, "kind": "agent", "agent": "dev1", "state": state, "may_send_to": true, "may_hear_from": true }],
+        }))
+    }
+
+    fn wait_until(what: &str, f: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn skipped_lines(branch: &str) -> Vec<String> {
+        SKIPPED_LOG.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|l| l.contains(branch)).cloned().collect()
+    }
+
+    /// The `ci_finished` notices sent at the fake gateway, ignoring any review notices.
+    fn ci_finished_messages(got: &Got) -> Vec<serde_json::Value> {
+        got.lock().unwrap().iter().filter(|m| m["body"]["kind"].as_str() == Some("ci_finished")).cloned().collect()
+    }
+
+    /// Waits (up to 30 s) for `n` `ci_finished` notices, then gives them.
+    fn wait_ci_finished(got: &Got, n: usize) -> Vec<serde_json::Value> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let sent = ci_finished_messages(got);
+            if sent.len() >= n || std::time::Instant::now() >= deadline {
+                return sent;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn pass_note(f: &Fx, branch: &str, sha: &str, run: u64) -> CiNote {
+        let full = format!("refs/heads/{branch}");
+        f.note_on(sha, &full, "pass", run, "2026-12-24T10:00:00Z");
+        f.forge.ci_note(&f.bare, sha).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_green_run_with_review_requested_does_not_wake_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-green-review-sleep";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 41);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        wait_until("the skipped notice is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ci_finished_messages(&got).is_empty(), "nothing is sent: {:?}", got.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
+        let lines = skipped_lines(branch);
+        assert_eq!(lines.len(), 1, "one log line: {lines:?}");
+        assert!(lines[0].contains("hibernated") && lines[0].contains("review requested"), "{}", lines[0]);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::ci_finished_told(&c, "r", &full, &sha).unwrap(), "marked told so it is not sent late");
+        // A later call for the same head must not send it late.
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ci_finished_messages(&got).is_empty(), "not sent late: {:?}", got.lock().unwrap());
+    }
+
+    #[test]
+    fn a_green_run_with_review_requested_reaches_a_running_agent() {
+        let branch = "agent/mf-iro0-green-review-awake";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "running"));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 42);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["kind"].as_str(), sent[0]["body"]["status"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some("ci_finished"), Some("pass")), "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
+        assert!(skipped_lines(branch).is_empty(), "nothing skipped");
+    }
+
+    #[test]
+    fn a_green_run_with_queue_when_green_does_not_wake_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-green-wg-sleep";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        let full = format!("refs/heads/{branch}");
+        f.note_on(&sha, &full, "running", 43, "2026-12-24T09:00:00Z");
+        let (added, pending) = crate::merge_queue::add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+        assert!(added.is_empty() && pending.len() == 1, "the when-green request is recorded: {added:?} {pending:?}");
+        let note = pass_note(&f, branch, &sha, 43);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        wait_until("the skipped notice is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ci_finished_messages(&got).is_empty(), "nothing is sent: {:?}", got.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
+        let lines = skipped_lines(branch);
+        assert_eq!(lines.len(), 1, "one log line: {lines:?}");
+        assert!(lines[0].contains("queue when green"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_green_run_with_neither_review_nor_when_green_reaches_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-green-plain";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 44);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["status"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some("pass")), "{sent:?}");
+        assert!(asked.lock().unwrap().is_empty(), "no lookup when neither record exists");
+    }
+
+    #[test]
+    fn a_review_request_on_an_older_head_does_not_suppress_a_green_run() {
+        let branch = "agent/mf-iro0-green-old-review";
+        let (f, old, got, _, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let sha = f.commit(branch, None, "newer");
+        assert_ne!(old, sha);
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 45);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["body"]["sha"].as_str(), sent[0]["body"]["status"].as_str()), (Some(sha.as_str()), Some("pass")), "{sent:?}");
+    }
+
+    #[test]
+    fn a_failed_run_with_review_requested_still_wakes_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-fail-review";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let full = format!("refs/heads/{branch}");
+        f.note_on(&sha, &full, "fail", 46, "2026-12-24T10:00:00Z");
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["body"]["status"].as_str(), sent[0]["body"]["sha"].as_str()), (Some("fail"), Some(sha.as_str())), "{sent:?}");
+        assert!(asked.lock().unwrap().is_empty(), "no lookup for a failed run");
+    }
+
+    #[test]
+    fn a_failed_principals_call_sends_the_green_run_as_before() {
+        let branch = "agent/mf-iro0-green-principals-fail";
+        let (f, sha, got, asked, _url) = green_case(branch, crate::testfx::PrincipalsReply::Fail);
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 47);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup was tried");
+    }
+
+    #[test]
+    fn principals_not_listing_the_agent_sends_the_green_run_as_before() {
+        let branch = "agent/mf-iro0-green-not-listed";
+        let other = serde_json::json!({ "principals": [{ "id": "spiffe://t/z/other/a/someone", "state": "hibernated" }] });
+        let (f, sha, got, asked, _url) = green_case(branch, crate::testfx::PrincipalsReply::Answer(other));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 48);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup was tried");
+    }
+
+    #[test]
+    fn an_unknown_principals_state_sends_the_green_run_as_before() {
+        let branch = "agent/mf-iro0-green-unknown-state";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "dozing"));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 49);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup was tried");
+    }
+
+    #[test]
+    fn a_session_recipient_is_looked_up_by_its_agent_not_its_session() {
+        let branch = "agent/mf-iro0-green-session";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{_url}\"\nsessions = true\n")).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::set_branch_caller(&c, "r", &full, "pusher", "spiffe://t/z/wicket-dev/a/dev1", Some("ps"), false).unwrap();
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let note = pass_note(&f, branch, &sha, 50);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        wait_until("the skipped notice is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ci_finished_messages(&got).is_empty(), "nothing is sent to the session or agent: {:?}", got.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
+        assert!(skipped_lines(branch)[0].contains("spiffe://t/z/wicket-dev/a/dev1#ps"), "{}", skipped_lines(branch)[0]);
+    }
+
+    #[test]
+    fn a_when_green_record_on_an_older_head_does_not_suppress_a_green_run() {
+        let branch = "agent/mf-iro0-green-old-wg";
+        let (f, old, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        let full = format!("refs/heads/{branch}");
+        f.note_on(&old, &full, "running", 51, "2026-12-24T09:00:00Z");
+        let (added, pending) = crate::merge_queue::add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+        assert!(added.is_empty() && pending.len() == 1, "the when-green request is for the old head: {added:?} {pending:?}");
+        let sha = f.commit(branch, None, "newer");
+        assert_ne!(old, sha);
+        let note = pass_note(&f, branch, &sha, 52);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["body"]["sha"].as_str(), sent[0]["body"]["status"].as_str()), (Some(sha.as_str()), Some("pass")), "{sent:?}");
+        assert!(asked.lock().unwrap().is_empty(), "no lookup when the record is for another head");
+    }
+
+    #[test]
+    fn a_green_run_whose_when_green_record_was_taken_into_the_queue_still_does_not_wake_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-green-wg-taken";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        let full = format!("refs/heads/{branch}");
+        f.note_on(&sha, &full, "running", 53, "2026-12-24T09:00:00Z");
+        let (added, pending) = crate::merge_queue::add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+        assert!(added.is_empty() && pending.len() == 1, "the when-green request is recorded: {added:?} {pending:?}");
+        let note = pass_note(&f, branch, &sha, 53);
+        // The real order: when_green_ci takes the record and queues the branch before ci_finished
+        // gets to look.
+        let queued = crate::merge_queue::when_green_ci(&f.forge, "r", &full, &sha, "pass").unwrap().expect("queued on green");
+        assert_eq!((queued.git_ref.as_str(), queued.state.as_str(), queued.approved.as_deref()), (full.as_str(), "queued", Some(sha.as_str())), "{queued:?}");
+        assert!(crate::merge_queue::when_green_for(&f.forge, "r", &full).unwrap().is_none(), "the record is gone");
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        wait_until("the skipped notice is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ci_finished_messages(&got).is_empty(), "nothing is sent: {:?}", got.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
+        let lines = skipped_lines(branch);
+        assert_eq!(lines.len(), 1, "one log line: {lines:?}");
+        assert!(lines[0].contains("already queued or merged on this head"), "{}", lines[0]);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::ci_finished_told(&c, "r", &full, &sha).unwrap(), "marked told so it is not sent late");
+    }
+
+    #[test]
+    fn a_green_run_already_merged_on_its_head_does_not_wake_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-green-merged";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 54);
+        // The head is already in main (merged) while the branch still resolves to it.
+        let o = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", crate::base::MAIN, &sha]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        wait_until("the skipped notice is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ci_finished_messages(&got).is_empty(), "nothing is sent: {:?}", got.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
+        let lines = skipped_lines(branch);
+        assert_eq!(lines.len(), 1, "one log line: {lines:?}");
+        assert!(lines[0].contains("already queued or merged on this head"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_green_run_after_changes_on_the_same_head_reaches_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-green-changes-sleep";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        f.forge.review(&f.owner, "r", branch, "changes", Some("fix it".into())).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 55);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "the green run reaches the hibernated owner after changes: {sent:?}");
+        assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["kind"].as_str(), sent[0]["body"]["status"].as_str(), sent[0]["body"]["sha"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some("ci_finished"), Some("pass"), Some(sha.as_str())), "{sent:?}");
+        assert!(asked.lock().unwrap().is_empty(), "no principals lookup when no open request or queue record");
+        assert!(skipped_lines(branch).is_empty(), "nothing skipped: {:?}", skipped_lines(branch));
+    }
+
+    #[test]
+    fn a_green_run_after_approval_on_the_same_head_without_a_queue_record_reaches_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-green-approved-sleep";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        let full = format!("refs/heads/{branch}");
+        assert!(crate::merge_queue::when_green_for(&f.forge, "r", &full).unwrap().is_none(), "no queue-when-green record");
+        assert!(crate::merge_queue::queued_refs(&f.forge.root, "r").is_empty(), "no queue entry");
+        let note = pass_note(&f, branch, &sha, 56);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        let sent = wait_ci_finished(&got, 1);
+        assert_eq!(sent.len(), 1, "the green run reaches the hibernated owner after approval without a queue record: {sent:?}");
+        assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["kind"].as_str(), sent[0]["body"]["status"].as_str(), sent[0]["body"]["sha"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some("ci_finished"), Some("pass"), Some(sha.as_str())), "{sent:?}");
+        assert!(asked.lock().unwrap().is_empty(), "no principals lookup when no open request or queue record");
+        assert!(skipped_lines(branch).is_empty(), "nothing skipped: {:?}", skipped_lines(branch));
+    }
+
+    #[test]
+    fn a_green_run_after_changes_and_a_new_request_on_the_same_head_is_skipped_for_a_hibernated_agent() {
+        let branch = "agent/mf-iro0-green-rerequest-sleep";
+        let (f, sha, got, asked, _url) = green_case(branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        f.forge.review(&f.owner, "r", branch, "changes", Some("fix it".into())).unwrap();
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 57);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        wait_until("the skipped notice is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ci_finished_messages(&got).is_empty(), "nothing is sent: {:?}", ci_finished_messages(&got));
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
+        let lines = skipped_lines(branch);
+        assert_eq!(lines.len(), 1, "one log line: {lines:?}");
+        assert!(lines[0].contains("hibernated") && lines[0].contains("review requested"), "{}", lines[0]);
+    }
 }
