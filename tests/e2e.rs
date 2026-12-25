@@ -6950,6 +6950,197 @@ fn backups_go_to_s3_and_restore() {
     std::fs::write(&manifest, good).unwrap();
 }
 
+/// mf-pgco: the restore rehearsal fetches and restores the newest backup's whole chain (or the
+/// one --name gives), says which backup and how many layers it restored, and compares each repo's
+/// refs with that newest layer's repos/<repo>.refs. A chain of a full and two dailies moves one
+/// branch, creates one and deletes one: the rehearsal passes on the newest state, and fails when
+/// a restore leaves out the newest daily.
+#[test]
+fn the_restore_rehearsal_takes_the_newest_backup_and_checks_the_newest_refs() {
+    use base64::Engine;
+    use sha2::Digest;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let _owner = token(&root, "alex", "owner");
+    let (s3url, store) = fake_s3();
+    let secret = tmp.path().join("s3.secret");
+    std::fs::write(&secret, "the-secret\n").unwrap();
+    let key = tmp.path().join("backup-signing-key.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let pubkey = ok(&Command::new(MF).args(["release", "pubkey", "--key"]).arg(&key).output().unwrap());
+    let field = |name: &str| pubkey.lines().find_map(|l| l.strip_prefix(name)).unwrap_or("").trim().to_string();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(field("public key ")).unwrap();
+    let fingerprint = hex::encode(sha2::Sha256::digest(&raw));
+    let public = tmp.path().join("backup-signing.pub");
+    {
+        let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        der.extend_from_slice(&raw);
+        let body = base64::engine::general_purpose::STANDARD.encode(&der);
+        std::fs::write(&public, format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")).unwrap();
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh");
+    let cfg = format!(
+        "[backup]\nevery_hours = 24\nscript = \"{}\"\ndir = \"{}\"\nkeep_local = 1\nkeep = 2\nsigning_key_file = \"{}\"\nsigning_public_key_file = \"{}\"\n[backup.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"mf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
+        script.display(),
+        root.join("backups").display(),
+        key.display(),
+        public.display(),
+        secret.display()
+    );
+    std::fs::write(root.join("mf.toml"), &cfg).unwrap();
+    std::fs::create_dir_all(root.join("packages/bk/builds/v1")).unwrap();
+    std::fs::write(root.join("packages/bk/builds/v1/app.tar.gz"), "a build").unwrap();
+
+    // A repo whose refs change over a full and two dailies: a branch is moved, one is created and
+    // one deleted after the full. The newest daily also moves main, so leaving it out is visible.
+    let bare = root.join("repos/bk.git");
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    let o = Command::new("git").args(["init", "-q", "--bare", "--initial-branch=main"]).arg(&bare).output().unwrap();
+    assert!(o.status.success(), "git init --bare: {}", String::from_utf8_lossy(&o.stderr));
+    let work = tmp.path().join("bk-work");
+    let gitw = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .args(["-C", work.to_str().unwrap(), "-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let publish = |branch: &str| {
+        let o = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["fetch", "-q", "-f"])
+            .arg(&work)
+            .arg(format!("{branch}:refs/heads/{branch}"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "publish {branch}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    let commit = |branch: &str, from: Option<&str>, file: &str| -> String {
+        match from {
+            Some(b) => gitw(&["checkout", "-q", "-B", branch, b]),
+            None => gitw(&["checkout", "-q", "-B", branch]),
+        };
+        std::fs::write(work.join(file), file).unwrap();
+        gitw(&["add", "-A"]);
+        gitw(&["commit", "-q", "-m", file]);
+        let sha = gitw(&["rev-parse", "HEAD"]);
+        publish(branch);
+        sha
+    };
+    assert!(Command::new("git").args(["init", "-q", "-b", "main"]).arg(&work).status().unwrap().success());
+    let _base = commit("main", None, "base");
+    let _gone1 = commit("agent/gone", Some("main"), "gone");
+    let _move1 = commit("agent/move", Some("main"), "move1");
+    let now = || Command::new(MF).args(["backup", "now", "--root"]).arg(&root).output().unwrap();
+    let o = now();
+    let said = ok(&o);
+    assert!(said.contains("(full)"), "{said}");
+    std::thread::sleep(Duration::from_millis(1100)); // backup.sh names tarballs by the second
+
+    // Daily 1: main moves and agent/move is force-moved (the branch move).
+    let main1 = commit("main", Some("main"), "daily1");
+    let move2 = commit("agent/move", Some("agent/move"), "move2");
+    let said = ok(&now());
+    assert!(said.contains("(incremental on "), "{said}");
+    std::thread::sleep(Duration::from_millis(1100));
+
+    // Daily 2: main moves again, a new branch appears and agent/gone is deleted.
+    let main2 = commit("main", Some("main"), "daily2");
+    let new_sha = commit("agent/new", Some("main"), "new-branch");
+    let d = Command::new("git").arg("--git-dir").arg(&bare).args(["update-ref", "-d", "refs/heads/agent/gone"]).output().unwrap();
+    assert!(d.status.success(), "delete agent/gone: {}", String::from_utf8_lossy(&d.stderr));
+    let said = ok(&now());
+    assert!(said.contains("(incremental on "), "{said}");
+
+    let keys: Vec<String> = store.lock().unwrap().keys().cloned().collect();
+    let mut tarballs: Vec<String> = keys.iter().filter(|k| k.starts_with("mf/mf-backup-") && !k.ends_with(".manifest")).cloned().collect();
+    tarballs.sort();
+    assert_eq!(tarballs.len(), 3, "a full and two dailies: {keys:?}");
+    let daily1 = tarballs[1].trim_start_matches("mf/").to_string();
+    let newest = tarballs[2].trim_start_matches("mf/").to_string();
+
+    let rehearse = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/wicket/rehearse/rehearse.sh");
+    let restore = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/restore.sh");
+    let mf_bin = Path::new(MF);
+    // A work directory whose path has spaces, as the fetch and restore paths then do too.
+    let setup = |name: &str, omit_newest_daily: bool| -> std::path::PathBuf {
+        let wd = tmp.path().join(name);
+        std::fs::create_dir_all(&wd).unwrap();
+        if omit_newest_daily {
+            // A test-only mf wrapper: restore.sh's `backup chain` drops the newest (last) layer,
+            // so the restore leaves the newest daily out while the rehearsal checks its refs.
+            let real = wd.join("mf.real");
+            symlink(mf_bin, &real).unwrap();
+            let wrapper = wd.join("mf");
+            std::fs::write(
+                &wrapper,
+                "#!/bin/sh\nif [ -n \"${MF_BIN:-}\" ] && [ \"${1:-}\" = backup ] && [ \"${2:-}\" = chain ]; then\n  out=$(\"$REHEARSE_REAL_MF\" \"$@\") || exit $?\n  printf '%s\\n' \"$out\" | sed '$d'\n  exit 0\nfi\nexec \"$REHEARSE_REAL_MF\" \"$@\"\n",
+            )
+            .unwrap();
+            let mut perm = std::fs::metadata(&wrapper).unwrap().permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&wrapper, perm).unwrap();
+        } else {
+            symlink(mf_bin, wd.join("mf")).unwrap();
+        }
+        symlink(&restore, wd.join("restore.sh")).unwrap();
+        std::fs::write(wd.join("b2.toml"), &cfg).unwrap();
+        wd
+    };
+    let run = |wd: &Path, omit_newest_daily: bool, name: Option<&str>| -> Output {
+        let mut cmd = Command::new("sh");
+        cmd.arg(&rehearse).args(["--key-fingerprint", &fingerprint]).env("MF_REHEARSE_WORKDIR", wd).env("MF_REHEARSE_PORT", free_port().to_string());
+        if let Some(n) = name {
+            cmd.args(["--name", n]);
+        }
+        if omit_newest_daily {
+            cmd.env("REHEARSE_REAL_MF", wd.join("mf.real"));
+        }
+        cmd.output().unwrap()
+    };
+
+    // The rehearsal fetches the newest backup (not the oldest tarball in f/), restores all three
+    // layers, reports them, and checks the refs of the newest state.
+    let wd = setup("rehearse work dir", false);
+    let o = run(&wd, false, None);
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "the newest-backup rehearsal failed: {out}");
+    assert!(out.contains(&format!("PASS backup {newest}: 3 layer(s) restored")), "the rehearsal names the backup fetch fetched ({newest}) and how many layers it restored: {out}");
+    assert!(out.contains(&format!("tarball {newest}")), "the rehearsal took the tarball fetch named: {out}");
+    assert!(out.contains("--key-fingerprint") && out.contains("(not the pinned backup key)"), "a test key fingerprint is printed plainly: {out}");
+    assert!(out.contains("refs match the newest layer's .refs"), "{out}");
+    let refs = Command::new("git").arg("--git-dir").arg(wd.join("restored/repos/bk.git")).args(["for-each-ref", "--format=%(objectname) %(refname)"]).output().unwrap();
+    assert!(refs.status.success(), "{}", String::from_utf8_lossy(&refs.stderr));
+    let refs = String::from_utf8_lossy(&refs.stdout).to_string();
+    for want in [format!("{main2} refs/heads/main"), format!("{move2} refs/heads/agent/move"), format!("{new_sha} refs/heads/agent/new")] {
+        assert!(refs.contains(&want), "restored newest state lacks {want}: {refs}");
+    }
+    assert!(!refs.contains("refs/heads/agent/gone"), "the deleted branch stays deleted: {refs}");
+
+    // --name rehearses the backup named: the first daily with its two-layer chain, not the newest.
+    let wd = setup("rehearse named", false);
+    let o = run(&wd, false, Some(&daily1));
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success(), "the named-backup rehearsal failed: {out}");
+    assert!(out.contains(&format!("PASS backup {daily1}: 2 layer(s) restored")), "{out}");
+    let refs = Command::new("git").arg("--git-dir").arg(wd.join("restored/repos/bk.git")).args(["for-each-ref", "--format=%(objectname) %(refname)"]).output().unwrap();
+    let refs = String::from_utf8_lossy(&refs.stdout).to_string();
+    assert!(refs.contains(&format!("{main1} refs/heads/main")) && refs.contains("refs/heads/agent/gone"), "named backup restored its own state: {refs}");
+    assert!(!refs.contains("refs/heads/agent/new"), "the later daily's branch is not in the named backup: {refs}");
+
+    // Leaving out the newest daily (restoring only the full and the first daily) must fail the
+    // rehearsal's refs check, not pass on the older state.
+    let wd = setup("rehearse left out", true);
+    let o = run(&wd, true, None);
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(!o.status.success(), "a rehearsal that leaves out the newest daily must fail: {out}");
+    assert!(out.contains("FAIL bk: refs differ from the newest layer's .refs"), "{out}");
+}
+
 /// mf-9e8.3: `mf backup scrub` re-checks the newest backup's manifest and files and a sample of
 /// LFS objects; a clean store is clean, an altered tarball and chunk are both reported and alerted
 /// through notify.toml, and the report is in `mf backup status` and `mf lfs status`.
