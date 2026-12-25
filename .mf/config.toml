@@ -15,3 +15,6 @@ batch_linger_s = 180
 # After a batch's run fails, the queue waits this long for one of its branches' authors to own the
 # failure (mf own <branch> -m <why>) before it searches for the branch that broke it (mf-26o).
 claim_wait_s = 300
+# Commits mf makes when it squashes a branch carry this author and committer, and everybody else
+# who worked on the branch is named as co-author (mf-d9bo).
+commit_author = "Alex Stapleton <alexs@prol.etari.at>"
