@@ -146,6 +146,7 @@ mod tests {
         assert_eq!(row["merge_queue"]["paused"], "paused by alex: main is red", "{row}");
         let said = crate::client::queue::queue_by_issue(&q);
         assert!(said.contains("r:\n  merge queue paused by alex: main is red"), "{said}");
+        assert!(said.contains("  merge queue: n=7 "), "the stats line comes too: {said}");
         assert!(said.contains("merge queue #1 (paused by alex: main is red)"), "{said}");
         let page = f.forge.merge_queue_known(Some("r")).unwrap();
         assert_eq!(page["paused"]["why"], "main is red", "{page}");

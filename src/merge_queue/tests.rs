@@ -13,6 +13,10 @@
         HUMAN_ONLY_CHECKS.with(|c| c.get())
     }
 
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "{a} != {b}");
+    }
+
     #[test]
     fn a_squash_is_titled_by_its_last_commit_and_leaves_out_what_main_has() {
         // mf-cu4: a branch carrying a copy of a commit main already has (by content) lists it no more.
@@ -374,6 +378,66 @@
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::identity_set(&c, "reviewer", crate::wake::WICKET, "spiffe://t/z/wicket-review/a/reviewer").unwrap();
         (f, got)
+    }
+
+    #[test]
+    fn a_bad_merge_queue_setting_uses_its_default_and_tells_main_watchers_once_per_problem() {
+        let (f, got) = stuck_fixture();
+        f.commit_file(
+            "main",
+            Some("main"),
+            crate::repoconf::PATH,
+            "main_watchers = [\"reviewer\"]\n[merge_queue]\npass_chance = 2.0\nremember = 2\nunknown_key = 1\n",
+        );
+        f.commit("agent/s", Some("main"), "s");
+        f.queue("agent/s");
+        step(&f.forge).unwrap();
+        let msgs = stuck_messages(&got, 3);
+        let mut problems: Vec<String> = msgs.iter().filter(|m| m["body"]["kind"] == "merge_queue_config_problem").filter_map(|m| m["body"]["problem"].as_str().map(str::to_string)).collect();
+        problems.sort();
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("pass_chance")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("remember")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("unknown_key")), "{problems:?}");
+        let stats = queue_stats(&f.forge, "r");
+        assert_eq!(stats.settings, crate::repoconf::MergeQueueSettings::default(), "bad values fall back to defaults");
+        // Reading again, and stepping again, does not tell the same problem twice.
+        let _ = queue_stats(&f.forge, "r");
+        step(&f.forge).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let count = got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "merge_queue_config_problem").count();
+        assert_eq!(count, 3, "once per distinct problem");
+    }
+
+    #[test]
+    fn reading_merge_queue_stats_does_not_record_or_tell_a_bad_setting() {
+        let (f, got) = stuck_fixture();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "main_watchers = [\"reviewer\"]\n[merge_queue]\npass_chance = 2.0\n");
+        let told = |f: &crate::testfx::Fx| -> i64 {
+            let c = db(&f.forge).unwrap();
+            c.query_row("SELECT COUNT(*) FROM queue_config_told WHERE repo = 'r'", [], |r| r.get(0)).unwrap()
+        };
+        let config_msgs = |got: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>| {
+            got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "merge_queue_config_problem").count()
+        };
+        // Reads see the default in force but record nothing and tell nobody.
+        assert_eq!(queue_stats(&f.forge, "r").settings, crate::repoconf::MergeQueueSettings::default(), "reader sees the default");
+        assert_eq!(batch_size(&f.forge, "r"), 7, "reader computes with the default");
+        assert_eq!(told(&f), 0, "a read leaves queue_config_told empty");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(config_msgs(&got), 0, "a read sends nothing");
+        // The queue step records and tells once; a second step does not tell again.
+        f.commit("agent/s", Some("main"), "s");
+        f.queue("agent/s");
+        step(&f.forge).unwrap();
+        assert_eq!(told(&f), 1, "the step records the bad setting");
+        let msgs = stuck_messages(&got, 1);
+        assert_eq!(msgs.iter().filter(|m| m["body"]["kind"] == "merge_queue_config_problem").count(), 1, "{msgs:?}");
+        assert!(msgs[0]["body"]["problem"].as_str().unwrap_or("").contains("pass_chance"), "{msgs:?}");
+        step(&f.forge).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(told(&f), 1, "still one row");
+        assert_eq!(config_msgs(&got), 1, "a second step tells nothing again");
     }
 
     fn a_failed_note(f: &crate::testfx::Fx, sha: &str, git_ref: &str, run: u64, summary: &str) {
@@ -923,11 +987,9 @@
     }
 
     #[test]
-    fn a_branch_queued_first_joins_behind_the_running_batch_and_leaves_its_run_alone() {
-        // mf-wsup (2026-12-21): wicket's wk-8q46x.3 and .2 were queued --first while a batch ran.
-        // They joined on top of it, then sorted ahead of it on the next step (rebased entries were
-        // ordered by first_at), so the queue rebuilt every candidate and the running batch's run
-        // was thrown away for a new one. --first goes behind the entries in CI (mf-62g).
+    fn a_branch_queued_first_waits_for_the_running_batch_and_leads_the_next() {
+        // mf-olrp: --first waits for the running batch like every other queued branch, then leads
+        // the next batch (ordered ahead of the rest, newest first, as mf-wsup established).
         let f = fx();
         for b in ["agent/a", "agent/b"] {
             two_commit_branch(&f, b);
@@ -942,12 +1004,21 @@
         for _ in 0..3 {
             step(&f.forge).unwrap();
             assert_eq!((f.entry("agent/a").sha.unwrap(), f.entry("agent/b").sha.unwrap()), (a.clone(), b.clone()), "the running batch keeps its candidates, so its run goes on");
+            let c = f.entry("agent/c");
+            let d = f.entry("agent/d");
+            assert_eq!((c.state.as_str(), c.why.as_str()), ("queued", "waiting for the next batch: the one ahead of it is under test"), "{c:?}");
+            assert_eq!((d.state.as_str(), d.why.as_str()), ("queued", "waiting for the next batch: the one ahead of it is under test"), "{d:?}");
             let order: Vec<String> = places(&f.forge).into_iter().map(|(_, r, ..)| r.trim_start_matches("refs/heads/agent/").to_string()).collect();
-            assert_eq!(order, ["a", "b", "c", "d"], "the branches queued first are behind the batch in CI, newest first");
+            assert_eq!(order, ["a", "b", "c", "d"], "the first branch leads the waiting ones, all behind the running batch");
         }
+        // The running batch merges: c leads the next batch with d on top of it.
+        f.note(&b, "pass", 8, &chrono::Utc::now().to_rfc3339());
+        step(&f.forge).unwrap();
+        assert_eq!((f.entry("agent/a").state.as_str(), f.entry("agent/b").state.as_str()), ("merged", "merged"));
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
         let (c, d) = (f.entry("agent/c"), f.entry("agent/d"));
-        assert_eq!((c.state.as_str(), c.base.as_deref()), ("rebased", Some(b.as_str())), "c stacks on the batch: {c:?}");
-        assert_eq!(d.base, c.sha, "d on c: {d:?}");
+        assert_eq!((c.state.as_str(), c.base.as_deref()), ("rebased", Some(main.as_str())), "c leads the next batch on the new main: {c:?}");
+        assert_eq!((d.state.as_str(), d.base.as_deref()), ("rebased", c.sha.as_deref()), "d joins c's batch: {d:?}");
     }
 
     #[test]
@@ -1382,9 +1453,9 @@
     }
 
     #[test]
-    fn a_batch_whose_run_started_takes_no_new_branch_but_one_queued_first() {
-        // mf-49m (Alex 2026-12-13): a branch queued while a batch's run goes waits for the next
-        // batch instead of starting a second run of the batch beside the first; --first still joins.
+    fn a_batch_whose_run_started_takes_no_new_branch_even_one_queued_first() {
+        // mf-olrp: a branch queued while a batch's run goes waits for the next batch instead of
+        // starting a second run beside the first, --first included.
         let f = fx();
         for b in ["agent/a", "agent/b"] {
             f.commit(b, Some("main"), b.trim_start_matches("agent/"));
@@ -1403,7 +1474,49 @@
         f.queue("agent/d");
         first(&f.forge, &f.owner, "r", &["agent/d".to_string()]).unwrap();
         step(&f.forge).unwrap();
-        assert_eq!(f.entry("agent/d").state, "rebased", "--first joins the stack at once");
+        let d = f.entry("agent/d");
+        assert_eq!((d.state.as_str(), d.why.as_str()), ("queued", "waiting for the next batch: the one ahead of it is under test"), "--first waits too: {d:?}");
+        assert_eq!(f.entry("agent/b").sha.unwrap(), b_cand, "still the running batch");
+    }
+
+    #[test]
+    fn a_first_branch_left_behind_a_merged_batch_leads_the_next_with_everything_waiting() {
+        // mf-olrp (wicket run 10775): wk-u7u50-3 was queued --first while a batch ran, joined its
+        // stack, and after that batch merged its leftover candidate in flight got a run to itself
+        // while 12 branches waited. Now it waits, then leads the next batch with all of them.
+        let f = fx();
+        for b in ["agent/a", "agent/b"] {
+            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let b_cand = f.entry("agent/b").sha.unwrap();
+        f.note(&b_cand, "running", 7, &chrono::Utc::now().to_rfc3339());
+        for c in ["agent/c", "agent/d", "agent/e"] {
+            f.commit(c, Some("main"), c.trim_start_matches("agent/"));
+            f.queue(c);
+        }
+        first(&f.forge, &f.owner, "r", &["agent/c".to_string()]).unwrap();
+        for _ in 0..3 {
+            step(&f.forge).unwrap();
+            for c in ["agent/c", "agent/d", "agent/e"] {
+                let e = f.entry(c);
+                assert_eq!(e.state, "queued", "{c} waits for the running batch: {e:?}");
+            }
+            assert_eq!(f.spooled(&b_cand), 1, "only the running batch's run");
+        }
+        // The run ahead merges: c leads the next batch, with d and e together, not alone.
+        f.note(&b_cand, "pass", 8, &chrono::Utc::now().to_rfc3339());
+        step(&f.forge).unwrap();
+        assert_eq!((f.entry("agent/a").state.as_str(), f.entry("agent/b").state.as_str()), ("merged", "merged"));
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let (c, d, e) = (f.entry("agent/c"), f.entry("agent/d"), f.entry("agent/e"));
+        assert_eq!((c.state.as_str(), c.base.as_deref()), ("rebased", Some(main.as_str())), "c leads the next batch: {c:?}");
+        assert_eq!((d.state.as_str(), d.base.as_deref()), ("rebased", c.sha.as_deref()), "d joins it: {d:?}");
+        assert_eq!((e.state.as_str(), e.base.as_deref()), ("rebased", d.sha.as_deref()), "e joins it: {e:?}");
+        let e_cand = e.sha.unwrap();
+        assert_eq!(f.spooled(&e_cand), 1, "the next batch runs once, at its top");
+        assert_eq!(f.spooled(c.sha.as_deref().unwrap()), 0, "c is not left with a lone run");
     }
 
     #[test]
@@ -1495,10 +1608,22 @@
     }
 
     #[test]
-    fn a_batch_grows_by_half_after_a_pass_and_halves_after_a_failure() {
-        // mf-dd7: AIMD, per repo. A failing batch is searched at its own size; only the next one
-        // halves. Here: 2 branches pass (8 -> 12), then a batch of 2 starts at 12, one fails and
-        // the search keeps 12, and when the other passes the next is 6.
+    fn batch_size_math_uses_the_prior_decay_and_bounds() {
+        let s = crate::repoconf::MergeQueueSettings::default();
+        assert_eq!(batch_size_for(20.0, 2.0, &s), 7, "ln(0.5)/ln(0.9) rounds to 7");
+        assert_eq!(batch_size_for(20.0, 0.0, &s), 32, "no bad: the maximum");
+        assert_eq!(batch_size_for(20.0, 1e-15, &s), 32, "bad ~ 0: the maximum");
+        assert_eq!(batch_size_for(10.0, 10.0, &s), 1, "p=0 clamps to min_batch");
+        let bounds = crate::repoconf::MergeQueueSettings { pass_chance: 0.5, remember: 10, min_batch: 3, max_batch: 5 };
+        assert_eq!(batch_size_for(100.0, 0.0, &bounds), 5, "clamped to max_batch");
+        assert_eq!(batch_size_for(100.0, 0.1, &bounds), 5, "clamped to max_batch even with some bad");
+        assert_eq!(batch_size_for(10.0, 9.5, &bounds), 3, "clamped to min_batch");
+    }
+
+    #[test]
+    fn a_new_repo_starts_at_20_seen_2_bad_and_decays_each_verdict() {
+        // mf-olrp: seen = seen*29/30 + 1; bad = bad*29/30 + (1 if own failure); a new repo is
+        // seen 20, bad 2; a batch's size is frozen in current while verdicts set the next size.
         let f = fx();
         for b in ["agent/a", "agent/b"] {
             f.commit(b, Some("main"), b.trim_start_matches("agent/"));
@@ -1506,42 +1631,57 @@
         }
         step(&f.forge).unwrap();
         let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.current), (8, Some(8)), "a repo with no history starts at 8: {s:?}");
+        assert_eq!((s.size, s.current), (7, Some(7)), "no fixed minimum of 8: {s:?}");
+        close(s.seen, 20.0);
+        close(s.bad, 2.0);
+        let top = f.entry("agent/b").sha.unwrap();
+        f.note(&top, "pass", 1, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
         for b in ["agent/a", "agent/b"] {
-            let cand = f.entry(b).sha.unwrap();
-            f.note(&cand, "pass", 1, "2999-01-01T00:00:00Z");
+            assert_eq!(f.entry(b).state, "merged");
         }
-        step(&f.forge).unwrap();
-        let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.current), (12, None), "a passing batch grows the next by half: {s:?}");
-        assert_eq!(batch_size(&f.forge, "r"), 12);
-        for b in ["agent/d", "agent/e"] {
-            f.commit(b, Some("main"), b.trim_start_matches("agent/"));
-            f.queue(b);
+        let d = 29.0 / 30.0;
+        let mut seen = 20.0;
+        let mut bad = 2.0;
+        for _ in 0..2 {
+            seen = seen * d + 1.0;
+            bad *= d;
         }
-        step(&f.forge).unwrap();
         let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.current), (12, Some(12)), "the next batch starts at 12: {s:?}");
-        let d = f.entry("agent/d").sha.unwrap();
-        f.note(&d, "fail", 100, "2999-01-01T00:00:00Z");
-        step(&f.forge).unwrap();
-        assert_eq!(f.entry("agent/d").state, "dropped");
-        let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.current, s.failed), (12, Some(12), true), "the search keeps its size: {s:?}");
-        // e was rebuilt on main when d dropped; its pass ends the batch, and the next is halved.
-        let e = f.entry("agent/e").sha.unwrap();
-        f.note(&e, "pass", 101, "2999-01-01T00:00:00Z");
-        step(&f.forge).unwrap();
-        let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.current), (6, None), "a failing batch halves the next: {s:?}");
+        close(s.seen, seen);
+        close(s.bad, bad);
+        assert_eq!((s.current, s.size), (None, batch_size_for(seen, bad, &crate::repoconf::MergeQueueSettings::default())), "{s:?}");
+        assert_eq!(s.size, 7, "two passes still round to 7");
+        assert_eq!(batch_size(&f.forge, "r"), 7);
     }
 
     #[test]
-    fn a_batch_whose_branches_all_merge_is_not_failed_by_other_entries_dropped_meanwhile() {
-        // mf-aeh8 (wicket, 23 Dec: 11 of its last 20 batches recorded as failed, in 8 of them every
-        // branch merged): any entry of the repo dropped while a batch ran counted as its failure,
-        // and halved the next. Only the batch's own failure counts: not a branch dropped for a
-        // conflict with main (in the batch here), nor one owned behind the batch.
+    fn an_own_failure_decays_and_adds_bad_and_is_taken_back_if_the_same_head_passes() {
+        let f = fx();
+        let repo = f.forge.repo("r").unwrap();
+        let settings = crate::repoconf::MergeQueueSettings::default();
+        let mut b = load_batch_size_for(&f.forge, "r", &repo, &settings).unwrap();
+        close(b.seen, 20.0);
+        close(b.bad, 2.0);
+        let d = 29.0 / 30.0;
+        apply_verdict(&f.forge, "r", &mut b, &settings, false, Some("head1")).unwrap();
+        close(b.seen, 20.0 * d + 1.0);
+        close(b.bad, 2.0 * d + 1.0);
+        // The same commit passing later takes the drop's decayed weight back from both.
+        apply_verdict(&f.forge, "r", &mut b, &settings, true, Some("head1")).unwrap();
+        close(b.seen, (20.0 * d + 1.0) * d + 1.0 - d);
+        close(b.bad, (2.0 * d + 1.0) * d - d);
+        assert!(b.bad > 0.0 && b.bad < 3.0);
+        // A different head's merge does not take it back.
+        apply_verdict(&f.forge, "r", &mut b, &settings, false, Some("head2")).unwrap();
+        let before = b.bad;
+        apply_verdict(&f.forge, "r", &mut b, &settings, true, Some("head3")).unwrap();
+        close(b.bad, before * d);
+    }
+
+    #[test]
+    fn conflicts_owned_and_infrastructure_failures_change_neither_seen_nor_bad() {
+        // mf-olrp/mf-aeh8: only an own failure (drop_failed_front) or a merge counts.
         let f = fx();
         f.commit_file("agent/mf-71-x", Some("main"), "c.txt", "mine");
         f.commit_file("main", Some("main"), "c.txt", "main's");
@@ -1558,30 +1698,53 @@
         assert_eq!(f.entry("agent/mf-71-x").state, "dropped", "{:?}", f.entry("agent/mf-71-x"));
         assert!(f.entry("agent/mf-71-x").why.contains("conflicts with main"), "{}", f.entry("agent/mf-71-x").why);
         let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.current), (8, Some(8)), "{s:?}");
-        // One queued behind the running batch, then owned by its author: dropped, not the batch's.
+        assert_eq!((s.size, s.current), (7, Some(7)), "{s:?}");
+        close(s.seen, 20.0);
+        close(s.bad, 2.0);
+        // One queued behind the running batch, then owned by its author: dropped, not counted.
         f.commit("agent/mf-74-y", Some("main"), "y");
         f.queue("agent/mf-74-y");
         step(&f.forge).unwrap();
         own(&f.forge, &f.owner, "r", "agent/mf-74-y", "mine, not the batch's").unwrap();
         assert_eq!(f.entry("agent/mf-74-y").state, "dropped");
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        close(s.seen, 20.0);
+        close(s.bad, 2.0);
+        // The two merges count: two decays, two seen increments, no bad additions.
         let top = f.entry(names[1]).sha.unwrap();
         f.note_on(&top, "refs/heads/agent/mf-73-b", "pass", 5, "2999-01-01T00:00:00Z");
         step(&f.forge).unwrap();
         for b in names {
             assert_eq!(f.entry(b).state, "merged", "{:?}", f.entry(b));
         }
+        let d = 29.0 / 30.0;
+        let (seen, bad) = (20.0 * d * d + d + 1.0, 2.0 * d * d);
         let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.current, s.failed), (12, None, false), "the batch passed: the next grows by half: {s:?}");
-        let passed: i64 = db(&f.forge).unwrap().query_row("SELECT passed FROM queue_batch_history WHERE repo = 'r' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
-        assert_eq!(passed, 1, "recorded as passed");
+        close(s.seen, seen);
+        close(s.bad, bad);
+        assert_eq!((s.current, s.size), (None, batch_size_for(seen, bad, &crate::repoconf::MergeQueueSettings::default())), "{s:?}");
     }
 
     #[test]
-    fn a_batch_whose_failure_its_author_owns_does_not_shrink_the_size() {
-        // mf-aeh8 (Alex: conflicts, `own` and infrastructure are no verdict on a batch's size): its
-        // top's run failed, the author owned it before any search, and the rest merged without it.
-        // No searched verdict dropped a branch: the batch isn't failed, and the next isn't halved.
+    fn an_infrastructure_failure_changes_neither_seen_nor_bad() {
+        let f = fx();
+        let head = f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        assert_eq!(f.spooled(&head), 1, "its candidate is tested");
+        failed_note(&f, &head, 1, "2999-01-01T00:00:00Z", serde_json::json!([job("error", "starting the job's box: gateway spawn timed out", true)]));
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/b").state, "rebased", "infrastructure never drops it");
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        close(s.seen, 20.0);
+        close(s.bad, 2.0);
+        assert_eq!(s.size, 7, "{s:?}");
+    }
+
+    #[test]
+    fn a_batch_whose_failure_its_author_owns_does_not_count_but_the_rest_merging_does() {
+        // mf-olrp: its top's run failed, the author owned it before any search, and the rest merged
+        // without it. The owned drop changes neither; only the remaining branch's merge counts.
         let f = fx();
         let names = ["agent/mf-75-a", "agent/mf-76-b"];
         for b in names {
@@ -1603,26 +1766,181 @@
             step(&f.forge).unwrap();
         }
         assert_eq!(f.entry(names[0]).state, "merged", "{:?}", f.entry(names[0]));
+        let d = 29.0 / 30.0;
+        let (seen, bad) = (20.0 * d + 1.0, 2.0 * d);
         let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.failed), (12, false), "not halved: the rest of the batch passed: {s:?}");
+        close(s.seen, seen);
+        close(s.bad, bad);
+        assert_eq!(s.size, batch_size_for(seen, bad, &crate::repoconf::MergeQueueSettings::default()), "not halved: {s:?}");
     }
 
     #[test]
-    fn a_new_repos_batch_size_comes_from_its_recent_batch_pass_rate() {
+    fn merge_queue_settings_are_read_from_main_not_a_branch() {
         let f = fx();
-        {
-            let c = db(&f.forge).unwrap();
-            for i in 0..10 {
-                c.execute(
-                    "INSERT INTO queue_batch_history (repo, at, size, passed) VALUES ('r', '2026-12-12T00:00:00Z', 8, ?1)",
-                    [if i < 5 { 1 } else { 0 }],
-                )
-                .unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "[merge_queue]\npass_chance = 0.8\nremember = 20\nmin_batch = 2\nmax_batch = 10\n");
+        f.commit_file("agent/x", Some("main"), crate::repoconf::PATH, "[merge_queue]\npass_chance = 0.2\nremember = 5\nmin_batch = 1\nmax_batch = 3\n");
+        let stats = queue_stats(&f.forge, "r");
+        assert_eq!(
+            stats.settings,
+            crate::repoconf::MergeQueueSettings { pass_chance: 0.8, remember: 20, min_batch: 2, max_batch: 10 },
+            "main's [merge_queue] is in force, not the branch's"
+        );
+    }
+
+    #[test]
+    fn reading_batch_stats_does_not_write_the_row() {
+        let f = fx();
+        let _ = queue_stats(&f.forge, "r");
+        let _ = batch_size(&f.forge, "r");
+        let c = db(&f.forge).unwrap();
+        let count = |c: &rusqlite::Connection| c.query_row("SELECT COUNT(*) FROM queue_batch_size WHERE repo = 'r'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(&c), 0, "a read does not seed or create the row");
+        // A stale pre-olrp row is shown as it would compute, but left untouched by a read.
+        c.execute("INSERT INTO queue_batch_size (repo, size, current, failed) VALUES ('r', 2, NULL, 0)", []).unwrap();
+        let stats = queue_stats(&f.forge, "r");
+        assert_eq!(stats.n, 7, "the read computes the size");
+        let row: (i64, Option<f64>, Option<f64>, Option<i64>) = c
+            .query_row("SELECT size, seen, bad, seeded FROM queue_batch_size WHERE repo = 'r'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap();
+        assert_eq!(row, (2, None, None, None), "the row is unchanged by the read");
+        // A seeded row's stale size is recomputed for display only, not saved by the read.
+        c.execute("UPDATE queue_batch_size SET seen = 20, bad = 2, seeded = 1 WHERE repo = 'r'", []).unwrap();
+        assert_eq!(queue_stats(&f.forge, "r").n, 7);
+        let size: i64 = c.query_row("SELECT size FROM queue_batch_size WHERE repo = 'r'", [], |r| r.get(0)).unwrap();
+        assert_eq!(size, 2, "still unchanged");
+    }
+
+    #[test]
+    fn tiny_drop_weights_are_deleted() {
+        let f = fx();
+        let repo = f.forge.repo("r").unwrap();
+        let settings = crate::repoconf::MergeQueueSettings::default();
+        let mut b = load_batch_size_for(&f.forge, "r", &repo, &settings).unwrap();
+        let c = db(&f.forge).unwrap();
+        c.execute("INSERT INTO queue_drop_weight (repo, head, weight) VALUES ('r', 'old', 0.005)", []).unwrap();
+        apply_verdict(&f.forge, "r", &mut b, &settings, true, Some("other")).unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM queue_drop_weight WHERE repo = 'r' AND head = 'old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "a weight that decays below 0.01 is removed by the step");
+    }
+
+    #[test]
+    fn seeding_takes_back_a_rebuilt_branch_drop_when_it_merges() {
+        // mf-olrp review: drop sha is the branch head, merge sha is the merged candidate. New
+        // merge audit lines carry the branch head in `head`; older ones only let us match the
+        // drop's candidate against the merged candidate. Both take the rebuild back.
+        let d = 29.0 / 30.0;
+        let (seen, bad) = (20.0 * d * d + 1.0, 2.0 * d * d);
+        for with_head in [true, false] {
+            let f = fx();
+            let repo = f.forge.repo("r").unwrap();
+            let head = "1111111111111111111111111111111111111111";
+            let cand = "2222222222222222222222222222222222222222";
+            crate::audit::append(
+                &repo,
+                &f.owner,
+                "merge_queue_drop",
+                serde_json::json!({
+                    "ref": "refs/heads/agent/x", "sha": head, "candidate": cand,
+                    "why": "CI didn't pass for its candidate 222222222222, run 2"
+                }),
+            )
+            .unwrap();
+            let mut merge = serde_json::json!({ "ref": "refs/heads/agent/x", "sha": cand });
+            if with_head {
+                merge["head"] = serde_json::json!(head);
             }
+            crate::audit::append(&repo, &f.owner, "merge", merge).unwrap();
+            let s = load_batch_size(&f.forge, "r").unwrap();
+            close(s.seen, seen);
+            close(s.bad, bad);
         }
-        assert_eq!(starting_batch_size(&f.forge, "r").unwrap(), 16, "half its batches passed: half of 32");
+    }
+
+    #[test]
+    fn live_take_back_matches_a_rebuilt_branch_by_its_head() {
+        let f = fx();
+        f.commit("agent/x", Some("main"), "x1");
+        let head = f.commit("agent/x", None, "x2");
+        f.main_green();
+        f.queue("agent/x");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/x");
+        let cand = e.sha.unwrap();
+        assert_ne!(cand, head, "rebuilt branch: candidate is a squash");
+        assert_eq!(e.head.as_deref(), Some(head.as_str()));
+        f.note(&cand, "fail", 10, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/x").state, "dropped");
+        let c = db(&f.forge).unwrap();
+        let keyed: String = c.query_row("SELECT head FROM queue_drop_weight WHERE repo = 'r'", [], |r| r.get(0)).unwrap();
+        assert_eq!(keyed, head, "the live drop is keyed by branch head");
+        let d = 29.0 / 30.0;
         let s = load_batch_size(&f.forge, "r").unwrap();
-        assert_eq!((s.size, s.current), (16, None), "kept in mf.db: {s:?}");
+        close(s.seen, 20.0 * d + 1.0);
+        close(s.bad, 2.0 * d + 1.0);
+        // Queue the same head again; its pass and merge take the drop back.
+        add(&f.forge, &f.owner, "r", &["agent/x".to_string()], true).unwrap();
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/x");
+        let cand2 = e.sha.unwrap();
+        assert_ne!(cand2, head);
+        f.note(&cand2, "pass", 11, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/x").state, "merged");
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        close(s.seen, 20.0 * d * d + 1.0);
+        close(s.bad, 2.0 * d * d);
+        let left: i64 = c.query_row("SELECT COUNT(*) FROM queue_drop_weight WHERE repo = 'r' AND head = ?1", [&head], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "taken back");
+        let audit = f.forge.audit_show("r").unwrap();
+        let merge = audit["lines"].as_array().unwrap().iter().rev().find(|l| l["event"] == "merge").unwrap().clone();
+        assert_eq!(merge["head"].as_str(), Some(head.as_str()), "the merge audit names the branch head: {merge}");
+        assert_eq!(merge["sha"].as_str(), Some(cand2.as_str()), "and the merged candidate");
+    }
+
+    #[test]
+    fn an_existing_repo_seeds_seen_and_bad_from_its_audit_log_once() {
+        // mf-olrp: prior (20 seen, 2 bad) replayed over merges and own-failure drops from the
+        // repo's audit log; other drops (conflict/owned/infra) don't count. A deploy's old row
+        // (size=2, no seen/bad) is reseeded instead of staying at 2.
+        let f = fx();
+        let repo = f.forge.repo("r").unwrap();
+        let d = 29.0 / 30.0;
+        for event in ["merge", "merge"] {
+            crate::audit::append(&repo, &f.owner, event, serde_json::json!({ "ref": "refs/heads/agent/a", "sha": "aaaa" })).unwrap();
+        }
+        crate::audit::append(&repo, &f.owner, "merge_queue_drop", serde_json::json!({ "ref": "refs/heads/agent/b", "sha": "bbbb", "why": "CI didn't pass for its candidate bbbb, run 2" })).unwrap();
+        crate::audit::append(&repo, &f.owner, "merge_queue_drop", serde_json::json!({ "ref": "refs/heads/agent/c", "sha": "cccc", "why": "its box died after its job started on 4 runs, so it is read as its own failure: CI didn't pass" })).unwrap();
+        crate::audit::append(&repo, &f.owner, "merge_queue_drop", serde_json::json!({ "ref": "refs/heads/agent/e", "sha": "eeee", "why": "conflicts with main: x.txt" })).unwrap();
+        crate::audit::append(&repo, &f.owner, "merge_queue_drop", serde_json::json!({ "ref": "refs/heads/agent/g", "sha": "gggg", "why": "its author owned the batch's failure: mine" })).unwrap();
+        // Simulate a pre-olrp row: old size 2, no seen/bad.
+        let c = db(&f.forge).unwrap();
+        c.execute("INSERT INTO queue_batch_size (repo, size, current, failed) VALUES ('r', 2, NULL, 0)", []).unwrap();
+        let mut seen = 20.0;
+        let mut bad = 2.0;
+        for own in [false, false, true, true] {
+            seen = seen * d + 1.0;
+            bad = bad * d + if own { 1.0 } else { 0.0 };
+        }
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        close(s.seen, seen);
+        close(s.bad, bad);
+        assert_eq!(s.size, batch_size_for(seen, bad, &crate::repoconf::MergeQueueSettings::default()));
+        assert_ne!(s.size, 2, "wicket's old size 2 is reseeded, not kept");
+        // Only once: further audit lines after seeding aren't replayed on every load.
+        crate::audit::append(&repo, &f.owner, "merge", serde_json::json!({ "ref": "refs/heads/agent/z", "sha": "zzzz" })).unwrap();
+        let again = load_batch_size(&f.forge, "r").unwrap();
+        close(again.seen, seen);
+        close(again.bad, bad);
+    }
+
+    #[test]
+    fn a_fresh_repo_with_no_audit_starts_at_20_seen_2_bad() {
+        let f = fx();
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((s.size, s.current), (7, None), "{s:?}");
+        close(s.seen, 20.0);
+        close(s.bad, 2.0);
     }
 
     #[test]
@@ -1649,7 +1967,12 @@
         let row = |r: &str| q.as_array().unwrap().iter().find(|b| b["ref"] == format!("refs/heads/{r}")).cloned().unwrap_or_else(|| panic!("no row for {r}"));
         assert!(!row("agent/a")["batch"].is_null(), "the queue's answer carries the batch under test: {}", row("agent/a"));
         let block = row("agent/a")["batch"].clone();
-        assert_eq!(block["batch_size"], 8, "the page shows the repo's batch size (mf-dd7): {block}");
+        assert_eq!(block["batch_size"], 7, "the batch view carries the repo's batch size (mf-olrp): {block}");
+        let row_a = row("agent/a");
+        assert_eq!((row_a["n"].as_u64(), row_a["seen"].as_f64(), row_a["bad"].as_f64()), (Some(7), Some(20.0), Some(2.0)), "the repo's stats are in mf queue --json: {row_a}");
+        close(row_a["p"].as_f64().unwrap(), 0.9);
+        let settings = &row_a["merge_queue_settings"];
+        assert_eq!((settings["pass_chance"].as_f64(), settings["remember"].as_u64(), settings["min_batch"].as_u64(), settings["max_batch"].as_u64()), (Some(0.5), Some(30), Some(1), Some(32)), "{settings}");
         let br = block["batch"].as_array().unwrap();
         assert_eq!(br.iter().map(|e| e["place"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3], "{block}");
         assert_eq!(br.iter().map(|e| e["ref"].as_str().unwrap()).collect::<Vec<_>>(), ["refs/heads/agent/a", "refs/heads/agent/b", "refs/heads/agent/c"], "its branches in order: {block}");

@@ -238,7 +238,7 @@ mod tests {
         let refs = ReadOnDelete { inner: BareRefs::new(&f.bare), forge: &f.forge, seen: Default::default() };
         let approvals = crate::approvals::MfApprovals::new(&f.forge.root);
         let changes = crate::change_requests::MfChangeRequests::new(&f.forge.root, "r", &f.bare);
-        f.forge.merge_with(&f.owner, "r", "agent/mf-1-a", &approvals, &changes, &refs).unwrap();
+        f.forge.merge_with(&f.owner, "r", "agent/mf-1-a", &approvals, &changes, &refs, None).unwrap();
         assert_eq!(*refs.seen.lock().unwrap(), vec!["status merged=true".to_string(), "review ok".to_string()]);
     }
 

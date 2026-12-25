@@ -248,7 +248,19 @@ pub(super) enum Step {
 /// delayed every real search by a run), but nobody is dropped; if main fails the same way the
 /// search is called off and the queue holds.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn hold_step(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, q: &mut [Entry], idx: &[usize], chain: &[Link], merged: usize, main: Option<&str>) -> Result<Step> {
+pub(super) fn hold_step(
+    forge: &Forge,
+    name: &str,
+    seams: &QueueSeams,
+    repo: &Path,
+    q: &mut [Entry],
+    idx: &[usize],
+    chain: &[Link],
+    merged: usize,
+    main: Option<&str>,
+    batch: &mut BatchSize,
+    settings: &crate::repoconf::MergeQueueSettings,
+) -> Result<Step> {
     let Some(main) = main else { return Ok(Step::Go) };
     let rest = &chain[merged.min(chain.len())..];
     let mut h = match hold_to_work(forge, name, seams, q, rest, main)? {
@@ -263,7 +275,7 @@ pub(super) fn hold_step(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Pa
     };
     say(q, &h.ids, &wording);
     call_off_search(forge, name, q, &h)?;
-    first_lane(forge, name, seams, repo, q, idx, &h, main)?;
+    first_lane(forge, name, seams, repo, q, idx, &h, main, batch, settings)?;
     Ok(Step::Took)
 }
 
@@ -563,7 +575,18 @@ fn rerun_infra(forge: &Forge, p: &Principal, repo: &str, r: &Path, why: &str) ->
 /// main and runs; its pass merges in the step's merges (it stands on main), which moves main and
 /// releases the hold. Every other entry waits.
 #[allow(clippy::too_many_arguments)]
-fn first_lane(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, q: &mut [Entry], idx: &[usize], h: &Hold, main: &str) -> Result<()> {
+fn first_lane(
+    forge: &Forge,
+    name: &str,
+    seams: &QueueSeams,
+    repo: &Path,
+    q: &mut [Entry],
+    idx: &[usize],
+    h: &Hold,
+    main: &str,
+    batch: &mut BatchSize,
+    settings: &crate::repoconf::MergeQueueSettings,
+) -> Result<()> {
     let mut lane: Option<usize> = None;
     for &i in idx {
         let e = &q[i];
@@ -598,6 +621,7 @@ fn first_lane(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, q: &mu
         Some("fail" | "error") => {
             let note = seams.ci.result(&cand)?.filter(|n| n.sha == cand);
             let (why, more) = failed_run(&cand, note.as_ref());
+            apply_verdict(forge, name, batch, settings, false, Some(&head))?;
             drop_with(forge, name, seams, repo, e, why, more);
         }
         // Errored on infrastructure: run again as itself, never dropped for it (mf-gdya).
@@ -1160,6 +1184,36 @@ mod tests {
         let rebuilt = entry(&f, NAMES[2]).sha.unwrap();
         assert_ne!(rebuilt, top, "the held batch is rebuilt on the fix");
         assert_eq!(entry(&f, NAMES[0]).base.as_deref(), Some(cand.as_str()));
+    }
+
+    #[test]
+    fn a_first_branch_dropped_during_a_hold_counts_as_its_own_failure() {
+        let f = fx();
+        failed_batch(&f);
+        let main = main_sha(&f);
+        note(&f, &main, MAIN, "fail", 40, &[("ci/test", "fail", &format!("{T} (run 40)"), None)]);
+        step(&f.forge).unwrap();
+        assert!(held(&f));
+        f.commit("agent/mf-9-fix", Some("main"), "fix1");
+        let head = f.commit("agent/mf-9-fix", None, "fix2");
+        add(&f.forge, &f.owner, "r", &["agent/mf-9-fix".to_string()], true).unwrap();
+        first(&f.forge, &f.owner, "r", &["agent/mf-9-fix".to_string()]).unwrap();
+        step(&f.forge).unwrap();
+        let e = entry(&f, "agent/mf-9-fix");
+        assert_eq!(e.state, "rebased", "{e:?}");
+        let cand = e.sha.clone().unwrap();
+        assert_ne!(cand, head, "a rebuilt branch's candidate differs from its head");
+        taken(&f);
+        note(&f, &cand, "refs/heads/agent/mf-9-fix", "fail", 46, &[("ci/test", "fail", "its own failure", None)]);
+        step(&f.forge).unwrap();
+        assert_eq!(entry(&f, "agent/mf-9-fix").state, "dropped");
+        let d = 29.0 / 30.0;
+        let s = load_batch_size(&f.forge, "r").unwrap();
+        assert!((s.seen - (20.0 * d + 1.0)).abs() < 1e-9, "seen {}", s.seen);
+        assert!((s.bad - (2.0 * d + 1.0)).abs() < 1e-9, "bad {}", s.bad);
+        let c = db(&f.forge).unwrap();
+        let keyed: String = c.query_row("SELECT head FROM queue_drop_weight WHERE repo = 'r'", [], |r| r.get(0)).unwrap();
+        assert_eq!(keyed, head, "the drop weight is keyed by the branch head, not its candidate");
     }
 
     #[test]

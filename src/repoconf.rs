@@ -19,7 +19,7 @@
 //! ```
 
 use crate::git;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -71,6 +71,26 @@ pub struct RepoConfig {
     /// apart (mf-gdya). Never dropped or searched for that. Unset: 900 (15 min).
     #[serde(default)]
     pub infra_retry_s: Option<u64>,
+    /// `[merge_queue]` (mf-olrp), read raw so one bad value defaults only itself and can be
+    /// reported without stopping the queue: pass_chance, remember, min_batch, max_batch.
+    #[serde(default)]
+    pub merge_queue: Option<toml::Value>,
+}
+
+/// The merge queue's batch-size settings (mf-olrp): the largest batch that passes with
+/// probability `pass_chance`, over an exponentially weighted history of `remember` branches.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct MergeQueueSettings {
+    pub pass_chance: f64,
+    pub remember: u64,
+    pub min_batch: usize,
+    pub max_batch: usize,
+}
+
+impl Default for MergeQueueSettings {
+    fn default() -> Self {
+        MergeQueueSettings { pass_chance: 0.5, remember: 30, min_batch: 1, max_batch: 32 }
+    }
 }
 
 impl RepoConfig {
@@ -109,6 +129,64 @@ impl RepoConfig {
 
     pub fn parse(s: &str) -> Result<RepoConfig> {
         toml::from_str(s).with_context(|| format!("{PATH} on main"))
+    }
+
+    /// The `[merge_queue]` settings in force, and each distinct problem found in them. A bad
+    /// value gets its default; unknown keys are reported and ignored. Never fails the queue.
+    pub fn merge_queue_settings(&self) -> (MergeQueueSettings, Vec<String>) {
+        let mut out = MergeQueueSettings::default();
+        let mut problems = vec![];
+        let Some(v) = &self.merge_queue else { return (out, problems) };
+        let Some(t) = v.as_table() else {
+            problems.push("merge_queue must be a table".to_string());
+            return (out, problems);
+        };
+        // Bounds that keep the weights and sizes meaningful (an enormous remember makes
+        // (remember-1)/remember round to 1 in f64, so nothing ever decays).
+        const REMEMBER_MAX: i64 = 1_000_000;
+        const BATCH_MAX: i64 = 10_000;
+        let mut min_ok = true;
+        for (k, v) in t {
+            match k.as_str() {
+                "pass_chance" => match v.as_float() {
+                    Some(x) if x.is_finite() && x > 0.0 && x < 1.0 => out.pass_chance = x,
+                    _ => problems.push("merge_queue.pass_chance must be in (0,1)".to_string()),
+                },
+                "remember" => match v.as_integer() {
+                    Some(n) if (5..=REMEMBER_MAX).contains(&n) => out.remember = n as u64,
+                    _ => problems.push(format!("merge_queue.remember must be between 5 and {REMEMBER_MAX}")),
+                },
+                "min_batch" => match v.as_integer() {
+                    Some(n) if (1..=BATCH_MAX).contains(&n) => out.min_batch = n as usize,
+                    _ => {
+                        min_ok = false;
+                        problems.push(format!("merge_queue.min_batch must be between 1 and {BATCH_MAX}"));
+                    }
+                },
+                "max_batch" => match v.as_integer() {
+                    Some(n) if (1..=BATCH_MAX).contains(&n) => out.max_batch = n as usize,
+                    _ => problems.push(format!("merge_queue.max_batch must be between 1 and {BATCH_MAX}")),
+                },
+                other => problems.push(format!("merge_queue has unknown key {other:?}")),
+            }
+        }
+        if min_ok && out.max_batch < out.min_batch {
+            problems.push("merge_queue.max_batch must be at least min_batch".to_string());
+            out.max_batch = MergeQueueSettings::default().max_batch.max(out.min_batch);
+        }
+        (out, problems)
+    }
+
+    /// Strict check (CI's unit test over the repo's own `.mf/config.toml`): a config with any
+    /// problem is refused.
+    #[allow(dead_code)]
+    pub fn check(s: &str) -> Result<()> {
+        let c = Self::parse(s)?;
+        let (_, problems) = c.merge_queue_settings();
+        if !problems.is_empty() {
+            bail!("{}", problems.join("; "));
+        }
+        Ok(())
     }
 
     /// Whether mf leaves this branch alone: `branch` is the name under refs/heads/.
@@ -168,5 +246,34 @@ mod tests {
         let c = RepoConfig::parse("issue_url = \"https://beads.example/microforge/{issue}\"\n").unwrap();
         assert_eq!(c.issue_link("mf-7b2").as_deref(), Some("https://beads.example/microforge/mf-7b2"));
         assert_eq!(RepoConfig::default().issue_link("mf-7b2"), None);
+    }
+
+    #[test]
+    fn merge_queue_settings_are_checked_one_key_at_a_time() {
+        let c = RepoConfig::parse("[merge_queue]\npass_chance = 0.75\nremember = 20\nmin_batch = 2\nmax_batch = 12\n").unwrap();
+        let (s, p) = c.merge_queue_settings();
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(s, MergeQueueSettings { pass_chance: 0.75, remember: 20, min_batch: 2, max_batch: 12 });
+        // Each bad key gets its own default; the rest stand. Unknown keys are reported.
+        let c = RepoConfig::parse("[merge_queue]\npass_chance = 1.0\nremember = 4\nmin_batch = 10\nmax_batch = 3\nextra = true\n").unwrap();
+        let (s, p) = c.merge_queue_settings();
+        assert_eq!(s, MergeQueueSettings { pass_chance: 0.5, remember: 30, min_batch: 10, max_batch: 32 }, "bad keys default, valid min_batch stands");
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert!(p.iter().any(|x| x.contains("pass_chance")) && p.iter().any(|x| x.contains("remember")) && p.iter().any(|x| x.contains("max_batch")) && p.iter().any(|x| x.contains("extra")), "{p:?}");
+        assert!(RepoConfig::check("[merge_queue]\nremember = 4\n").is_err());
+        assert!(RepoConfig::check("[merge_queue]\nmin_batch = 4\nmax_batch = 8\n").is_ok());
+        // Absurd values are refused and defaulted like any other bad setting.
+        let c = RepoConfig::parse("[merge_queue]\nremember = 9007199254740992\nmin_batch = 9000000000\nmax_batch = 9000000000\n").unwrap();
+        let (s, p) = c.merge_queue_settings();
+        assert_eq!(s, MergeQueueSettings::default(), "{s:?}");
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p.iter().all(|x| x.contains("remember") || x.contains("min_batch") || x.contains("max_batch")), "{p:?}");
+        assert!(RepoConfig::check("[merge_queue]\nremember = 9007199254740992\n").is_err());
+    }
+
+    #[test]
+    fn microforges_own_config_passes_the_strict_check() {
+        // CI runs this test on every branch: a bad .mf/config.toml fails the branch that brings it.
+        RepoConfig::check(include_str!("../.mf/config.toml")).unwrap();
     }
 }

@@ -5,7 +5,7 @@
 //! branches, which a rebase undid): its net change, its first author (others as Co-authored-by),
 //! every commit's title and body in order but merges, microforge the committer. A branch that is
 //! already one commit on its base is its own candidate. Kept under refs/mf/queue/<id>, up to an
-//! adaptive batch size per repo (mf-dd7): a pass grows the next, a failure halves it.
+//! adaptive batch size per repo (mf-olrp): exponentially weighted seen/bad verdicts.
 //!
 //! Batched (mf-myo.1, Alex 2026-12-05: one CI run for N branches): only the top candidate of the
 //! stack runs CI, since it holds main and every branch below it. When it passes, so do they all:
@@ -145,10 +145,13 @@ fn db_root(root: &Root) -> Result<rusqlite::Connection> {
         "CREATE TABLE IF NOT EXISTS queue_batch_size (
             repo TEXT PRIMARY KEY, size INTEGER NOT NULL, current INTEGER, failed INTEGER NOT NULL DEFAULT 0)",
     )?;
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS queue_batch_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, at TEXT NOT NULL, size INTEGER NOT NULL, passed INTEGER NOT NULL)",
-    )?;
+    crate::store::add_column(&c, "queue_batch_size", "seen", "REAL")?;
+    crate::store::add_column(&c, "queue_batch_size", "bad", "REAL")?;
+    crate::store::add_column(&c, "queue_batch_size", "seeded", "INTEGER")?;
+    // A past own-failure drop whose weight is taken back if that same branch head merges later.
+    c.execute_batch("CREATE TABLE IF NOT EXISTS queue_drop_weight (repo TEXT NOT NULL, head TEXT NOT NULL, weight REAL NOT NULL, PRIMARY KEY (repo, head))")?;
+    // Distinct bad [merge_queue] settings already told to main_watchers (once each).
+    c.execute_batch("CREATE TABLE IF NOT EXISTS queue_config_told (repo TEXT NOT NULL, problem TEXT NOT NULL, PRIMARY KEY (repo, problem))")?;
     // Requests to queue a branch once its own CI passes (mf-6ub), one per branch: the head they
     // were made on, who asked, and when.
     c.execute_batch(
@@ -1143,98 +1146,352 @@ pub fn drops(forge: &Forge) -> Vec<(String, String, String, String)> {
     latest.into_values().filter(|e| e.state == "dropped").map(|e| (e.repo.clone(), e.git_ref.clone(), e.why.clone(), e.head.clone().or(e.sha.clone()).unwrap_or_default())).collect()
 }
 
-/// Entries per repo stacked into one batch (mf-myo.1), adaptive per repo (mf-dd7): between
-/// two and 32, 8 for a repo with no batch history.
-const BATCH_MIN: usize = 2;
-const BATCH_MAX: usize = 32;
-const BATCH_DEFAULT: usize = 8;
-
+/// Entries per repo stacked into one batch (mf-myo.1), sized from the repo's exponentially
+/// weighted seen/bad history (mf-olrp): consecutive branch verdicts decay by (remember-1)/remember.
+/// The size is frozen per batch in `current`; the next batch's size follows each verdict.
 #[derive(Debug, Clone)]
 struct BatchSize {
     /// The size the next batch starts at.
     size: usize,
-    /// The size of the batch now being searched, kept while a failure is searched.
+    /// The size of the batch now being tested or searched, kept until it ends.
     current: Option<usize>,
-    /// Whether a branch of that batch has been dropped.
-    failed: bool,
+    seen: f64,
+    bad: f64,
 }
 
-/// AIMD: a pass grows the next batch by half, a failure halves it, within the bounds.
-fn next_batch_size(size: usize, passed: bool) -> usize {
-    if passed { (size + size / 2).min(BATCH_MAX) } else { (size / 2).max(BATCH_MIN) }
+/// What `mf queue --json` and `mf queue`'s one line show about a repo's batch sizing (mf-olrp).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueStats {
+    /// The batch size in force (the running/current batch's size, else the next batch's).
+    pub n: usize,
+    pub p: f64,
+    pub seen: f64,
+    pub bad: f64,
+    pub settings: crate::repoconf::MergeQueueSettings,
 }
 
-/// A new repo's first batch size, from the recent pass rate of its batches: a repo whose batches
-/// usually pass can test more at once, one whose batches often fail starts smaller because each
-/// failure costs a bisection. With no history, 8, the size mf used before this was adaptive.
-fn starting_batch_size(forge: &Forge, repo: &str) -> Result<usize> {
-    let c = db(forge)?;
-    let mut st = c.prepare("SELECT passed FROM queue_batch_history WHERE repo = ?1 ORDER BY id DESC LIMIT 20")?;
-    let outcomes: Vec<bool> = st.query_map([repo], |r| Ok(r.get::<_, i64>(0)? != 0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    if outcomes.is_empty() {
-        return Ok(BATCH_DEFAULT);
+fn decay(settings: &crate::repoconf::MergeQueueSettings) -> f64 {
+    (settings.remember as f64 - 1.0) / settings.remember as f64
+}
+
+fn p_of(seen: f64, bad: f64) -> f64 {
+    if seen <= 0.0 { 0.0 } else { 1.0 - bad / seen }
+}
+
+/// round(ln(pass_chance)/ln(p)) within [min_batch, max_batch]; max_batch when bad ~ 0.
+fn batch_size_for(seen: f64, bad: f64, settings: &crate::repoconf::MergeQueueSettings) -> usize {
+    let p = p_of(seen, bad);
+    let raw = if bad <= 1e-12 || p >= 1.0 {
+        settings.max_batch as f64
+    } else if p <= 0.0 {
+        0.0
+    } else {
+        let k = settings.pass_chance.ln() / p.ln();
+        if k.is_finite() { k.round().max(1.0) } else { settings.min_batch as f64 }
+    };
+    (raw as usize).clamp(settings.min_batch, settings.max_batch)
+}
+
+/// Whether a drop's why is the branch's own CI failure (as counted by mf-olrp), not a conflict,
+/// an owned failure or infrastructure.
+fn own_failure_why(why: &str) -> bool {
+    why.starts_with("CI didn't pass for its candidate") || why.starts_with("its box died after its job started")
+}
+
+/// The `[merge_queue]` settings on main and any problems with them. Pure: reads use only this;
+/// the queue step records the problems and tells main_watchers once each.
+fn settings_with_problems(repo: &Path) -> (crate::repoconf::MergeQueueSettings, Vec<String>) {
+    crate::repoconf::RepoConfig::load_or_default(repo).merge_queue_settings()
+}
+
+/// The settings alone, for read paths (never writes).
+fn settings_of(repo: &Path) -> crate::repoconf::MergeQueueSettings {
+    settings_with_problems(repo).0
+}
+
+/// Record the bad `[merge_queue]` values and tell main_watchers once per distinct problem. Only the
+/// queue's step calls this; a read never does.
+fn tell_settings_problems(forge: &Forge, name: &str, problems: &[String]) {
+    if problems.is_empty() {
+        return;
     }
-    let passed = outcomes.iter().filter(|p| **p).count();
-    let size = ((passed as f64 / outcomes.len() as f64) * BATCH_MAX as f64).round() as usize;
-    Ok(size.clamp(BATCH_MIN, BATCH_MAX))
+    if let Ok(c) = db(forge) {
+        for problem in problems {
+            let new = c
+                .execute("INSERT OR IGNORE INTO queue_config_told (repo, problem) VALUES (?1, ?2)", rusqlite::params![name, problem])
+                .unwrap_or(0)
+                > 0;
+            if new {
+                eprintln!("mf merge queue: {name}: .mf/config.toml: {problem}; using the default");
+                crate::wake::merge_queue_config_problem(&forge.root, name, problem);
+            }
+        }
+    }
 }
 
-fn load_batch_size(forge: &Forge, repo: &str) -> Result<BatchSize> {
+/// Replay a repo's audit log from the prior (seen 20, bad 2) once, to seed a repo that predates
+/// mf-olrp. Merge events are seen; own-failure drops are bad; conflicts, owned and infra drops
+/// change nothing. A drop of the same branch head that later merges is taken back: drop lines
+/// carry the branch head in `sha` and the candidate in `candidate`; new merge lines carry the
+/// branch head in `head` (and the merged candidate in `sha`), while older merge lines only have
+/// the candidate in `sha`, so those match the drop's `candidate` (or `head` for a one-commit
+/// branch); for old lines only what the log proves is taken back, so the first size can be
+/// somewhat small (it fades after about 30 verdicts).
+fn seed_state(repo: &Path, settings: &crate::repoconf::MergeQueueSettings) -> (f64, f64) {
+    struct PendingDrop {
+        head: String,
+        candidate: Option<String>,
+        weight: f64,
+    }
+    let (mut seen, mut bad) = (20.0, 2.0);
+    let Ok((text, _)) = crate::audit::read(repo) else { return (seen, bad) };
+    let d = decay(settings);
+    let mut pending: Vec<PendingDrop> = vec![];
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return (20.0, 2.0) };
+        let event = v["event"].as_str().unwrap_or("");
+        let own_drop = event == "merge_queue_drop" && own_failure_why(v["why"].as_str().unwrap_or(""));
+        if event != "merge" && !own_drop {
+            continue;
+        }
+        for p in &mut pending {
+            p.weight *= d;
+        }
+        seen = seen * d + 1.0;
+        bad = bad * d + if own_drop { 1.0 } else { 0.0 };
+        let sha = v["sha"].as_str().unwrap_or("");
+        if own_drop {
+            if !sha.is_empty() {
+                pending.push(PendingDrop {
+                    head: sha.to_string(),
+                    candidate: v["candidate"].as_str().map(str::to_string),
+                    weight: 1.0,
+                });
+            }
+        } else if event == "merge" {
+            let head = v["head"].as_str();
+            let mut taken = 0.0;
+            let mut left = Vec::with_capacity(pending.len());
+            for p in pending {
+                let hit = match head {
+                    Some(h) => p.head == h,
+                    None => p.head == sha || p.candidate.as_deref() == Some(sha),
+                };
+                if hit {
+                    taken += p.weight;
+                } else {
+                    left.push(p);
+                }
+            }
+            pending = left;
+            seen -= taken;
+            bad -= taken;
+        }
+    }
+    (seen.max(0.0), bad.max(0.0))
+}
+
+type BatchRow = (i64, Option<i64>, Option<f64>, Option<f64>, Option<i64>);
+
+type BatchReadRow = (Option<i64>, Option<f64>, Option<f64>, Option<i64>);
+
+/// Read a repo's batch row without writing anything: no schema setup, no import, no CREATE TABLE,
+/// no insert or update. A missing database/table/row is just no row.
+fn read_batch_row(forge: &Forge, repo_name: &str) -> Option<BatchReadRow> {
+    let path = forge.root.dir.join(crate::store::FILE);
+    if !path.exists() || forge.root.dir.join("merge-queue.json").exists() {
+        return None;
+    }
+    let c = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = c.busy_timeout(Duration::from_secs(10));
+    c.query_row("SELECT current, seen, bad, seeded FROM queue_batch_size WHERE repo = ?1", [repo_name], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })
+    .optional()
+    .ok()
+    .flatten()
+}
+
+/// Read a repo's batch sizing without writing: a GET computes (seeding in memory if the row has
+/// not been seeded by the queue step yet) and shows it, never creating or overwriting a row.
+fn read_batch_size_for(
+    forge: &Forge,
+    repo_name: &str,
+    repo: &Path,
+    settings: &crate::repoconf::MergeQueueSettings,
+) -> Result<BatchSize> {
+    let row = read_batch_row(forge, repo_name);
+    let (current, seen, bad) = match row {
+        Some((current, Some(seen), Some(bad), Some(seeded))) if seeded != 0 => (current, seen, bad),
+        Some((current, _, _, _)) => {
+            let (seen, bad) = seed_state(repo, settings);
+            (current, seen, bad)
+        }
+        None => {
+            let (seen, bad) = seed_state(repo, settings);
+            (None, seen, bad)
+        }
+    };
+    Ok(BatchSize {
+        size: batch_size_for(seen, bad, settings),
+        current: current.map(|n| n.max(0) as usize),
+        seen,
+        bad,
+    })
+}
+
+fn load_batch_size_for(
+    forge: &Forge,
+    repo_name: &str,
+    repo: &Path,
+    settings: &crate::repoconf::MergeQueueSettings,
+) -> Result<BatchSize> {
     let c = db(forge)?;
-    let row: Option<(i64, Option<i64>, i64)> = c
-        .query_row("SELECT size, current, failed FROM queue_batch_size WHERE repo = ?1", [repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let row: Option<BatchRow> = c
+        .query_row(
+            "SELECT size, current, seen, bad, seeded FROM queue_batch_size WHERE repo = ?1",
+            [repo_name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
         .optional()?;
-    if let Some((size, current, failed)) = row {
-        return Ok(BatchSize {
-            size: (size as usize).clamp(BATCH_MIN, BATCH_MAX),
-            current: current.map(|n| (n as usize).clamp(BATCH_MIN, BATCH_MAX)),
-            failed: failed != 0,
-        });
+    let (size, current, seen, bad, seeded) = match row {
+        Some((_size, current, Some(seen), Some(bad), Some(seeded))) if seeded != 0 => (
+            batch_size_for(seen, bad, settings),
+            current.map(|n| n.max(0) as usize),
+            seen,
+            bad,
+            true,
+        ),
+        Some((_, current, _, _, _)) => {
+            let (seen, bad) = seed_state(repo, settings);
+            (batch_size_for(seen, bad, settings), current.map(|n| n.max(0) as usize), seen, bad, false)
+        }
+        None => {
+            let (seen, bad) = seed_state(repo, settings);
+            (batch_size_for(seen, bad, settings), None, seen, bad, false)
+        }
+    };
+    let s = BatchSize { size, current, seen, bad };
+    if !seeded || row.map(|r| r.0 as usize) != Some(size) {
+        let c = db(forge)?;
+        c.execute(
+            "INSERT INTO queue_batch_size (repo, size, current, seen, bad, seeded) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT(repo) DO UPDATE SET size = excluded.size, current = excluded.current, seen = excluded.seen,
+             bad = excluded.bad, seeded = 1",
+            rusqlite::params![repo_name, s.size as i64, s.current.map(|n| n as i64), s.seen, s.bad],
+        )?;
     }
-    let size = starting_batch_size(forge, repo)?;
-    // The queue page and the step can both be the first to ask; whichever wins, both read one row.
-    c.execute("INSERT OR IGNORE INTO queue_batch_size (repo, size, current, failed) VALUES (?1, ?2, NULL, 0)", rusqlite::params![repo, size as i64])?;
-    Ok(BatchSize { size, current: None, failed: false })
+    Ok(s)
+}
+
+#[cfg(test)]
+fn load_batch_size(forge: &Forge, repo_name: &str) -> Result<BatchSize> {
+    let repo = forge.repo(repo_name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let settings = settings_of(&repo);
+    load_batch_size_for(forge, repo_name, &repo, &settings)
+}
+
+fn save_batch_size_on(c: &rusqlite::Connection, repo: &str, s: &BatchSize) -> Result<()> {
+    c.execute(
+        "INSERT INTO queue_batch_size (repo, size, current, seen, bad, seeded) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+         ON CONFLICT(repo) DO UPDATE SET size = excluded.size, current = excluded.current, seen = excluded.seen,
+         bad = excluded.bad, seeded = 1",
+        rusqlite::params![repo, s.size as i64, s.current.map(|n| n as i64), s.seen, s.bad],
+    )?;
+    Ok(())
 }
 
 fn save_batch_size(forge: &Forge, repo: &str, s: &BatchSize) -> Result<()> {
     let c = db(forge)?;
-    c.execute(
-        "INSERT INTO queue_batch_size (repo, size, current, failed) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(repo) DO UPDATE SET size = excluded.size, current = excluded.current, failed = excluded.failed",
-        rusqlite::params![repo, s.size as i64, s.current.map(|n| n as i64), s.failed as i64],
-    )?;
-    Ok(())
+    save_batch_size_on(&c, repo, s)
 }
 
-fn record_batch_size(forge: &Forge, repo: &str, size: usize, passed: bool) -> Result<()> {
+/// A counted branch verdict in the repo's queue (mf-olrp): a merge, or a drop for its own failure.
+/// Both decay seen and bad and add one to seen; only an own-failure drop adds to bad. A previous
+/// drop of the same branch head is taken back when that head later merges. All its own writes are
+/// one transaction.
+fn apply_verdict(
+    forge: &Forge,
+    repo_name: &str,
+    batch: &mut BatchSize,
+    settings: &crate::repoconf::MergeQueueSettings,
+    passed: bool,
+    head: Option<&str>,
+) -> Result<()> {
     let c = db(forge)?;
-    c.execute(
-        "INSERT INTO queue_batch_history (repo, at, size, passed) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![repo, chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true), size as i64, passed as i64],
-    )?;
-    c.execute(
-        "DELETE FROM queue_batch_history WHERE repo = ?1 AND id NOT IN
-           (SELECT id FROM queue_batch_history WHERE repo = ?1 ORDER BY id DESC LIMIT 20)",
-        [repo],
-    )?;
+    let tx = c.unchecked_transaction()?;
+    let d = decay(settings);
+    tx.execute("UPDATE queue_drop_weight SET weight = weight * ?1 WHERE repo = ?2", rusqlite::params![d, repo_name])?;
+    // A head that never merges would otherwise keep its decaying row for ever; below 0.01 it
+    // can no longer matter.
+    tx.execute("DELETE FROM queue_drop_weight WHERE repo = ?1 AND weight < 0.01", rusqlite::params![repo_name])?;
+    let mut seen = batch.seen * d + 1.0;
+    let mut bad = batch.bad * d + if passed { 0.0 } else { 1.0 };
+    match (passed, head.filter(|h| !h.is_empty())) {
+        (true, Some(h)) => {
+            let w: Option<f64> = tx
+                .query_row("SELECT weight FROM queue_drop_weight WHERE repo = ?1 AND head = ?2", rusqlite::params![repo_name, h], |r| r.get(0))
+                .optional()?;
+            if let Some(w) = w {
+                tx.execute("DELETE FROM queue_drop_weight WHERE repo = ?1 AND head = ?2", rusqlite::params![repo_name, h])?;
+                seen -= w;
+                bad -= w;
+            }
+        }
+        (false, Some(h)) => {
+            tx.execute(
+                "INSERT INTO queue_drop_weight (repo, head, weight) VALUES (?1, ?2, 1.0)
+                 ON CONFLICT(repo, head) DO UPDATE SET weight = weight + 1.0",
+                rusqlite::params![repo_name, h],
+            )?;
+        }
+        _ => {}
+    }
+    batch.seen = seen.max(0.0);
+    batch.bad = bad.max(0.0);
+    batch.size = batch_size_for(batch.seen, batch.bad, settings);
+    save_batch_size_on(&tx, repo_name, batch)?;
+    tx.commit()?;
     Ok(())
 }
 
-/// The size a repo's batch is (or would be): what `mf queue` and the page show.
-pub fn batch_size(forge: &Forge, repo: &str) -> usize {
-    load_batch_size(forge, repo).map(|s| s.current.unwrap_or(s.size)).unwrap_or(BATCH_DEFAULT)
+/// The batch sizing in force for a repo, as `mf queue` shows it. Pure read: no writes.
+pub fn queue_stats(forge: &Forge, repo_name: &str) -> QueueStats {
+    let (settings, batch) = match forge.repo(repo_name) {
+        Ok(r) => {
+            let settings = settings_of(&r);
+            let batch = read_batch_size_for(forge, repo_name, &r, &settings).ok();
+            (settings, batch)
+        }
+        Err(_) => (crate::repoconf::MergeQueueSettings::default(), None),
+    };
+    let (n, seen, bad) = match batch {
+        Some(s) => (s.current.unwrap_or(s.size), s.seen, s.bad),
+        None => (batch_size_for(20.0, 2.0, &settings), 20.0, 2.0),
+    };
+    QueueStats { n, p: p_of(seen, bad), seen, bad, settings }
 }
 
-/// Record a finished batch: the size it ran at, and whether it passed. The next batch grows or
-/// halves as AIMD says.
-fn finish_batch_size(forge: &Forge, repo: &str, s: &mut BatchSize, failed: bool) -> Result<()> {
-    let Some(cur) = s.current else { return Ok(()) };
-    record_batch_size(forge, repo, cur, !failed)?;
-    s.size = next_batch_size(cur, !failed);
-    s.current = None;
-    s.failed = false;
-    save_batch_size(forge, repo, s)?;
+/// The size a repo's batch is (or would be): what `mf queue` and the page show. A read only.
+pub fn batch_size(forge: &Forge, repo: &str) -> usize {
+    let (settings, batch) = match forge.repo(repo) {
+        Ok(r) => {
+            let settings = settings_of(&r);
+            let batch = read_batch_size_for(forge, repo, &r, &settings).ok();
+            (settings, batch)
+        }
+        Err(_) => (crate::repoconf::MergeQueueSettings::default(), None),
+    };
+    batch
+        .map(|s| s.current.unwrap_or(s.size))
+        .unwrap_or_else(|| batch_size_for(20.0, 2.0, &settings))
+}
+
+/// A batch ended: release its frozen size; the next batch uses the size the verdicts produced.
+fn finish_batch_size(forge: &Forge, repo: &str, s: &mut BatchSize) -> Result<()> {
+    if s.current.take().is_some() {
+        save_batch_size(forge, repo, s)?;
+    }
     Ok(())
 }
 
@@ -2027,11 +2284,17 @@ fn infra_said(n: &CiNote) -> String {
 }
 
 /// Loads the batch size, keeping one whose candidates a restart left in flight.
-fn start_batch(forge: &Forge, name: &str, q: &[Entry], idx: &[usize]) -> Result<BatchSize> {
-    let mut batch = load_batch_size(forge, name)?;
+fn start_batch(
+    forge: &Forge,
+    name: &str,
+    repo: &Path,
+    q: &[Entry],
+    idx: &[usize],
+    settings: &crate::repoconf::MergeQueueSettings,
+) -> Result<BatchSize> {
+    let mut batch = load_batch_size_for(forge, name, repo, settings)?;
     if batch.current.is_none() && idx.iter().any(|&i| q[i].open() && q[i].state == "rebased") {
         batch.current = Some(batch.size);
-        batch.failed = false;
         save_batch_size(forge, name, &batch)?;
     }
     Ok(batch)
@@ -2088,6 +2351,8 @@ fn merge_passing_batch(
     chain: &[(usize, String, Option<String>)],
     top: usize,
     main: &mut Option<String>,
+    batch: &mut BatchSize,
+    settings: &crate::repoconf::MergeQueueSettings,
 ) -> Result<usize> {
     let (refs, ci, changes, approvals) = (seams.refs, seams.ci, seams.changes, seams.approvals);
     let covering = ci.result(&chain[top].1)?;
@@ -2110,8 +2375,9 @@ fn merge_passing_batch(
             refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
         }
         let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
-        match forge.merge_with(&p, &e.repo, &e.git_ref, approvals, changes, refs) {
+        match forge.merge_with(&p, &e.repo, &e.git_ref, approvals, changes, refs, Some(&head)) {
             Ok(_) => {
+                apply_verdict(forge, name, batch, settings, true, Some(&head))?;
                 set_ref(refs, &cand_ref(e), None);
                 e.state = "merged".into();
                 e.why = format!("merged {}", &cand[..12]);
@@ -2142,6 +2408,7 @@ fn drop_failed_front(
     chain: &[(usize, String, Option<String>)],
     merged: usize,
     batch: &mut BatchSize,
+    settings: &crate::repoconf::MergeQueueSettings,
 ) -> Result<Option<usize>> {
     let rest = &chain[merged.min(chain.len())..];
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error")))
@@ -2159,11 +2426,8 @@ fn drop_failed_front(
         // Named as the failure (alone, or by the search): the branches sharing its files hear
         // of it (mf-gey1), unless its run died of infrastructure.
         let nearby = note.as_ref().filter(|n| !infra_only(n)).map(|n| failed_tests_how(forge, name, cand, n));
-        let head = e.head.clone().unwrap_or_default();
-        // A candidate of this batch dropped for its own failure: the batch failed (mf-aeh8).
-        if batch.current.is_some() {
-            batch.failed = true;
-        }
+        let head = e.head.clone().or_else(|| e.approved.clone()).unwrap_or_default();
+        apply_verdict(forge, name, batch, settings, false, Some(&head))?;
         drop_with(forge, name, seams, repo, e, why, more);
         if let Some(how) = nearby {
             crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
@@ -2355,16 +2619,16 @@ fn rebuild_open_candidates(
     let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(cap).collect();
     if !open.is_empty() && batch.current.is_none() {
         batch.current = Some(batch.size);
-        batch.failed = false;
     }
     // A batch whose run has started doesn't grow (mf-49m, Alex 2026-12-13): a branch queued since
-    // waits for the next batch, so no second run starts beside the first for one more branch. A
-    // branch queued with --first still joins at once.
+    // waits for the next batch, so no second run starts beside the first for one more branch.
+    // --first only leads the next batch (mf-olrp); unless the queue is held on a red main, where
+    // hold.rs runs it alone.
     let spool = crate::store::open(&forge.root.dir)?;
     let mut in_flight = false;
     for i in open {
         let e = &mut q[i];
-        if in_flight && e.state == "queued" && !e.first {
+        if in_flight && e.state == "queued" {
             e.why = "waiting for the next batch: the one ahead of it is under test".into();
             continue;
         }
@@ -2686,13 +2950,8 @@ fn set_batch_wordings(
 /// records its pass or failure, and sets the next batch's size. While a failure is searched its
 /// current size stays.
 fn finish_batch(forge: &Forge, name: &str, ci: &dyn CiResults, q: &[Entry], idx: &[usize], batch: &mut BatchSize) -> Result<()> {
-    // Only the batch's own failure counts (mf-aeh8): `batch.failed`, set where its search's verdict
-    // drops one of its candidates for its own failure (`drop_failed_front`). A conflict, an author
-    // owning the failure (no searched verdict) and an infrastructure error are no verdict on its
-    // size (Alex; coordinator 2026-12-23). Any entry of the repo dropped meanwhile (for a conflict with main,
-    // behind the batch, owned outside it) counted too, and wicket's batches that all merged were
-    // recorded as failed (8 of its last 20), each halving the next.
-    let failed = batch.failed;
+    // The batch's size was frozen while it ran; each branch verdict already updated `size` for
+    // the next batch (mf-olrp). Only the batch being over releases `current`.
     let spool = crate::store::open(&forge.root.dir)?;
     let mut in_flight = false;
     for &i in idx {
@@ -2707,9 +2966,9 @@ fn finish_batch(forge: &Forge, name: &str, ci: &dyn CiResults, q: &[Entry], idx:
     }
     let rebased_open = idx.iter().any(|&i| q[i].open() && q[i].state == "rebased");
     if batch.current.is_some() && !rebased_open && !in_flight {
-        finish_batch_size(forge, name, batch, failed)?;
+        finish_batch_size(forge, name, batch)?;
     } else {
-        batch.failed = failed;
+        // Keep a current batch's frozen size set where this step began it.
         save_batch_size(forge, name, batch)?;
     }
     Ok(())
@@ -2718,28 +2977,29 @@ fn finish_batch(forge: &Forge, name: &str, ci: &dyn CiResults, q: &[Entry], idx:
 fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry], idx: &[usize]) -> Result<()> {
     let repo = forge.repo(name).map_err(|x| anyhow::anyhow!("{x:?}"))?;
     seams.refs.sync()?;
-    let mut batch = start_batch(forge, name, q, idx)?;
+    let (settings, problems) = settings_with_problems(&repo);
+    tell_settings_problems(forge, name, &problems);
+    let mut batch = start_batch(forge, name, &repo, q, idx, &settings)?;
     let mut main = seams.refs.resolve(MAIN)?;
     let chain = standing_chain(forge, name, seams, &repo, q, idx, main.as_deref())?;
     let passed = chain.iter().rposition(|(_, _, st)| st.as_deref() == Some("pass"));
     let merged = match passed {
-        Some(top) => merge_passing_batch(forge, name, seams, &repo, q, &chain, top, &mut main)?,
+        Some(top) => merge_passing_batch(forge, name, seams, &repo, q, &chain, top, &mut main, &mut batch, &settings)?,
         None => 0,
     };
-    // A whole batch that passed: the next one grows by half (mf-dd7), and may start this step.
+    // A whole batch that passed: its verdicts updated the next size, and it may start this step.
     if !chain.is_empty() && passed == Some(chain.len() - 1) && merged == chain.len() {
-        let failed = batch.failed;
-        finish_batch_size(forge, name, &mut batch, failed)?;
+        finish_batch_size(forge, name, &mut batch)?;
     }
     // A failure main shares holds the queue instead of searching it (mf-zy1d); while main's
     // verdict is awaited the search goes on, but nobody is dropped.
-    let held = hold::hold_step(forge, name, seams, &repo, q, idx, &chain, merged, main.as_deref())?;
+    let held = hold::hold_step(forge, name, seams, &repo, q, idx, &chain, merged, main.as_deref(), &mut batch, &settings)?;
     if held == hold::Step::Took {
         return Ok(());
     }
     let retesting = match held {
         hold::Step::NoDrop => None,
-        _ => drop_failed_front(forge, name, seams, &repo, q, &chain, merged, &mut batch)?,
+        _ => drop_failed_front(forge, name, seams, &repo, q, &chain, merged, &mut batch, &settings)?,
     };
     let stack = rebuild_open_candidates(forge, name, seams, &repo, q, idx, main.as_deref(), &mut batch)?;
     let (st, lo, fail) = pick_ci_state(seams.ci, q, &stack)?;

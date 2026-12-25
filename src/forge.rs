@@ -1026,12 +1026,13 @@ impl Forge {
         let approvals = crate::approvals::MfApprovals::new(&self.root);
         let changes = crate::change_requests::MfChangeRequests::new(&self.root, repo_name, &repo);
         let refs = crate::refs::BareRefs::new(&repo);
-        self.merge_with(p, repo_name, branch, &approvals, &changes, &refs)
+        self.merge_with(p, repo_name, branch, &approvals, &changes, &refs, None)
     }
 
     /// `merge` through the given approvals and change-request adapters (the merge queue passes
     /// its own, so tests can drive it with fakes). The branch is archived through `refs` (mf-dlf.6).
-    pub(crate) fn merge_with(&self, p: &Principal, repo_name: &str, branch: &str, approvals: &dyn crate::approvals::Approvals, changes: &dyn crate::change_requests::ChangeRequests, refs: &dyn crate::refs::Refs) -> Result<Value> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_with(&self, p: &Principal, repo_name: &str, branch: &str, approvals: &dyn crate::approvals::Approvals, changes: &dyn crate::change_requests::ChangeRequests, refs: &dyn crate::refs::Refs, head: Option<&str>) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         if full == MAIN {
@@ -1134,7 +1135,8 @@ impl Forge {
                 None
             }
         };
-        let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "previous_main": main, "human_only": human_only, "approval": approval, "archived": archived }));
+        let branch_head = head.unwrap_or(&sha);
+        let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "head": branch_head, "previous_main": main, "human_only": human_only, "approval": approval, "archived": archived }));
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
         let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![], candidate: None };
@@ -1862,7 +1864,8 @@ impl Forge {
                     })
                     .collect(),
             };
-            let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci, crate::merge_queue::batch_size(self, &name));
+            let stats = crate::merge_queue::queue_stats(self, &name);
+            let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci, stats.n);
             // An owner's pause of the queue (mf-zy1d), said on each queued branch's row.
             let paused = crate::merge_queue::pause::paused(&self.root, &name).map(|p| p.said());
             // With reviewers, a green branch waits for an approve on its head (mf-5k5): being
@@ -2130,6 +2133,15 @@ impl Forge {
                     "waiting_on": waiting_on,
                     "why": why,
                 });
+                // The repo's batch sizing in force (mf-olrp): n per batch, pass rate p, its
+                // weighted seen/bad history, and the settings read from main.
+                if let Some(o) = row.as_object_mut() {
+                    o.insert("n".into(), json!(stats.n));
+                    o.insert("p".into(), json!(stats.p));
+                    o.insert("seen".into(), json!(stats.seen));
+                    o.insert("bad".into(), json!(stats.bad));
+                    o.insert("merge_queue_settings".into(), json!(stats.settings));
+                }
                 // Only a queued branch carries the block: the page draws its repo's queue from it.
                 if entry.is_some() {
                     row["batch"] = batch.clone();

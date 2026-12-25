@@ -1065,6 +1065,16 @@ pub fn queue_by_issue(v: &Value) -> String {
         if let Some(p) = items.iter().filter(|i| i["repo"].as_str() == Some(repo.as_str())).find_map(|i| i["merge_queue"]["paused"].as_str()) {
             out.push(format!("  merge queue {p}"));
         }
+        // The repo's batch sizing in force (mf-olrp): one line after the pause, the numbers
+        // `mf queue --json` carries.
+        if let Some(i) = items.iter().find(|i| i["repo"].as_str() == Some(repo.as_str()) && i.get("seen").is_some()) {
+            let s = &i["merge_queue_settings"];
+            out.push(format!(
+                "  merge queue: n={} (p={:.3}, seen={:.1}, bad={:.1}; pass_chance={}, remember={}, min_batch={}, max_batch={})",
+                i["n"], i["p"].as_f64().unwrap_or(0.0), i["seen"].as_f64().unwrap_or(0.0), i["bad"].as_f64().unwrap_or(0.0),
+                s["pass_chance"], s["remember"], s["min_batch"], s["max_batch"],
+            ));
+        }
         if let Some(epics) = tree.get(repo) {
             // Branches with no issue last.
             let mut keys: Vec<&String> = epics.keys().collect();
@@ -1271,6 +1281,24 @@ mod tests {
         let lines = super::Client::annotation_lines(&v);
         assert!(lines[0].contains("ci/test"), "{lines:?}");
         assert!(lines[1].contains("error [tests] src/b.rs:42: test b::fails failed") && lines[2].contains("left: 1"), "{lines:?}");
+    }
+
+    #[test]
+    fn mf_queue_shows_one_line_of_batch_stats_and_settings() {
+        let v = json!([{
+            "repo": "r", "ref": "refs/heads/agent/mf-1", "sha": "abcdef012345", "issue": "mf-1",
+            "why": "in the merge queue", "waiting_on": "queue",
+            "merge_queue": { "place": 1, "state": "rebased", "why": "testing" },
+            "n": 7, "p": 0.9, "seen": 20.0, "bad": 2.0,
+            "merge_queue_settings": { "pass_chance": 0.5, "remember": 30, "min_batch": 1, "max_batch": 32 }
+        }]);
+        let s = super::queue_by_issue(&v);
+        let line = s.lines().find(|l| l.contains("merge queue: n=7")).unwrap_or_else(|| panic!("no stats line: {s}"));
+        assert!(
+            line.contains("p=0.900") && line.contains("seen=20.0") && line.contains("bad=2.0")
+                && line.contains("pass_chance=0.5") && line.contains("remember=30") && line.contains("min_batch=1") && line.contains("max_batch=32"),
+            "{line}"
+        );
     }
 
     #[test]

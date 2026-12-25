@@ -921,6 +921,13 @@ pub fn queue_stuck(root: &Root, repo: &str, summary: &str, details: serde_json::
     tell_watchers(root, repo, "queue_stuck", summary, details);
 }
 
+/// A repo's `.mf/config.toml` has a bad `[merge_queue]` value (mf-olrp): the queue uses the
+/// default for it, says so on the branch carrying it (CI's config check), and tells the repo's
+/// `main_watchers` once per distinct problem. Best effort.
+pub fn merge_queue_config_problem(root: &Root, repo: &str, problem: &str) {
+    tell_watchers(root, repo, "merge_queue_config_problem", problem, serde_json::json!({ "problem": problem }));
+}
+
 /// Tells the repo's `main_watchers`, at their linked identities, `kind` about main, with
 /// `summary` and `details`' fields: `queue_stuck`, and `github_main_behind` / `github_main_caught_up`
 /// (mf-eh3u.5). Best effort.

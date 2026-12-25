@@ -71,7 +71,7 @@ mf merge --queue agent/a agent/b           # the merge queue: each tested on mai
                                           # a branch joins only once its own CI passed on its head (--force queues it anyway)
 mf merge --queue --when-green agent/a     # record it now: mf queues it the moment its own CI passes on that head,
                                           # and tells you if that CI fails or the head moves (then the request lapses)
-mf merge --queue --first agent/urgent     # to the front, behind only a branch already in its CI (audited); mf ci run --first does the same for a CI slot
+mf merge --queue --first agent/urgent     # leads the next batch when the running one ends (alone on main only while the queue is held on a red main; audited); mf ci run --first does the same for a CI slot
 mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
 
 # the agent reads the newest review, even after pushing fixes:
@@ -255,10 +255,7 @@ the one ahead to merge and then run again. With `batch_linger_s` set, a new batc
 that long after its newest branch joined (mf-49m); if a `--when-green` branch's own CI is running
 and due within min(10 min, a quarter of the repo's typical branch run), the linger stretches until
 its expected finish plus 60 s, once per branch head (mf-wbi.5), and `mf queue` and the page say
-`waiting up to N min for <branch>, whose CI is due`. The page's batch line lists the runs in flight, each with the places it tests and, below the top, that its pass merges them if it comes first (mf-49m); the rows say "run of N branches". A batch's size is per repo and adaptive (mf-dd7): starting
-from the repo's recent batch pass rate, a passing batch grows the next by half (up to 32) and a
-failing one halves it (down to 2), while the batch a failure is searched in keeps its size; the
-queue page says "batch of N". When the front candidate passes, its branch moves to it and main fast-forwards; the
+`waiting up to N min for <branch>, whose CI is due`. The page's batch line lists the runs in flight, each with the places it tests and, below the top, that its pass merges them if it comes first (mf-49m); the rows say "run of N branches". A batch's size is per repo and adaptive (mf-olrp): it stores exponentially weighted seen and bad branch verdicts (decaying by 29/30 per verdict by default), merges add one to seen, drops for the branch's own CI failure add one to seen and bad, and conflicts, owned failures and infrastructure change neither; p = 1 - bad/seen, and the next batch's size is round(ln(pass_chance)/ln p) within [min_batch, max_batch] (32 when bad is near 0), frozen per batch. A new repo starts at seen 20, bad 2; existing repos seed from their audit log. `[merge_queue]` in the repo's `.mf/config.toml` on main sets pass_chance=0.5, remember=30, min_batch=1 and max_batch=32; a bad value uses its default, tells main_watchers once, and fails CI's config check. `mf queue` shows one line per repo with n, p, seen, bad and the settings in force, and `mf queue --json` carries the same fields on each row. When the front candidate passes, its branch moves to it and main fast-forwards; the
 next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
 branch, saying why; a failure counts against a branch only when everything ahead of it passed
 (otherwise the failure may be the one ahead's, which is dropped first), and the candidates
