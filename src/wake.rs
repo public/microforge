@@ -53,6 +53,13 @@
 //!
 //! Best effort, off the request path: a message that fails is logged.
 //!
+//! Notices nobody has to act on while asleep skip a recipient wicket reports as `hibernated`,
+//! logging the skip: an approval that queued the branch or queued it when green, `merged` when
+//! `.mf/notices.toml` on main sets `quiet_merged_hibernated`, `queue_failed_nearby`, and
+//! `batch_failed`. A failed lookup is tried once more, then sends with its cause logged; every
+//! quiet notice sent logs why (agent state or not listed), one line per receiver. `behind_main`,
+//! `queue_dropped`, review changes and queued status still wake a hibernated agent.
+//!
 //! A message is not history, though: mf.db keeps only the current red streak, and the conclusion
 //! that a change broke main is what `mf outcome` needs afterwards (mf-7ki). So the green run that
 //! ends a red streak records in the repo's audit log (`main_broken_by`) which merge broke main and
@@ -143,6 +150,16 @@ pub fn tell_person(root: &crate::config::Root, user: &str, kind: &str, body: ser
 }
 
 pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fields: serde_json::Value) {
+    event_with(root, kind, repo, full_ref, sha, fields, false);
+}
+
+/// A notice nobody has to act on if its recipient is asleep: a hibernated agent is skipped and the
+/// skip logged; awake, unknown or a failed lookup gets the notice as before.
+pub fn event_quiet(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fields: serde_json::Value) {
+    event_with(root, kind, repo, full_ref, sha, fields, true);
+}
+
+fn event_with(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fields: serde_json::Value, quiet: bool) {
     let Some(issue) = crate::base::issue_of(full_ref) else { return };
     let Some(gateway) = gateway(root) else { return };
     let to = crate::store::open(&root.dir).ok().and_then(|c| {
@@ -162,13 +179,11 @@ pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fie
         }
     }
     let what = format!("{kind} on {} for {to}", body["branch"].as_str().unwrap_or("?"));
-    std::thread::spawn(move || {
-        match crate::ci_spawn::call(&gateway, "send_message", send_args(&to, &body), Duration::from_secs(30)) {
-            // Its first lines say where it went and its receipt (routed, or held and why).
-            Ok(said) => eprintln!("mf: told {what}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
-            Err(e) => eprintln!("mf: telling {what}: {e:#}"),
-        }
-    });
+    if quiet {
+        send_each_quiet(&gateway, &what, vec![(to, body)]);
+    } else {
+        send_each(&gateway, &what, vec![(to, body)]);
+    }
 }
 
 /// A merge landed (mf-dlf.2): tell the branch's owner (mf-wbi.1's owner rule: the agent in the
@@ -188,7 +203,12 @@ pub fn merged(root: &Root, repo: &str, full_ref: &str, sha: &str, by: &str, prev
             "work": format!("{repo}#{issue}"), "sha": sha, "by": by, "owner": owner,
             "message": message, "next": "take your next bead",
         });
-        send_each(&gateway, &format!("merged on {branch}"), vec![(to, body)]);
+        let quiet = crate::base::repo(&root, &repo).is_ok_and(|r| crate::repoconf::Notices::quiet_merged_hibernated(&r));
+        if quiet {
+            send_each_quiet(&gateway, &format!("merged on {branch}"), vec![(to, body)]);
+        } else {
+            send_each(&gateway, &format!("merged on {branch}"), vec![(to, body)]);
+        }
     });
 }
 
@@ -213,17 +233,47 @@ fn send_args(to: &str, body: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// The state wicket's `principals` tool reports for the agent `to` names, if it lists it. `to`
-/// may carry a session (`split_target`): the agent is looked up, not the session. None when the
-/// call fails, the agent isn't listed, or its state isn't given: the caller then sends as usual.
-fn wicket_agent_state(gateway: &str, to: &str) -> Option<String> {
+/// One attempt of wicket's `principals` tool: each principal it lists, by id, with its state.
+/// Err when the call or answer can't be read.
+fn principal_states_once(gateway: &str) -> std::result::Result<std::collections::HashMap<String, String>, String> {
+    let said = crate::ci_spawn::call(gateway, "principals", serde_json::json!({}), Duration::from_secs(5)).map_err(|e| format!("{e:#}"))?;
+    let v: serde_json::Value = serde_json::from_str(&said).map_err(|e| format!("its answer isn't JSON: {e}"))?;
+    let rows = v.get("principals").and_then(|p| p.as_array()).ok_or_else(|| "its answer has no principals list".to_string())?;
+    Ok(rows
+        .iter()
+        .filter_map(|p| Some((p.get("id")?.as_str()?.to_string(), p.get("state")?.as_str()?.to_string())))
+        .collect())
+}
+
+/// `principals_once`, with exactly one more try after a failed call or unreadable answer; a clear
+/// answer (including an empty list) is never asked again. Every quiet-notice lookup goes through
+/// here, so they all share the retry and the cause in their log line.
+fn principal_states(gateway: &str) -> std::result::Result<std::collections::HashMap<String, String>, String> {
+    match principal_states_once(gateway) {
+        Ok(states) => Ok(states),
+        Err(first) => principal_states_once(gateway).map_err(|second| format!("{first}; tried once more: {second}")),
+    }
+}
+
+/// What wicket says about one recipient's agent, from a `principals` answer.
+enum AgentLookup {
+    Hibernated,
+    State(String),
+    NotListed,
+    Failed(String),
+}
+
+fn agent_lookup(states: &std::result::Result<std::collections::HashMap<String, String>, String>, to: &str) -> AgentLookup {
+    let states = match states {
+        Ok(s) => s,
+        Err(e) => return AgentLookup::Failed(e.clone()),
+    };
     let (agent, _) = split_target(to);
-    let said = crate::ci_spawn::call(gateway, "principals", serde_json::json!({}), Duration::from_secs(5)).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&said).ok()?;
-    let rows = v.get("principals")?.as_array()?;
-    rows.iter()
-        .find(|p| p.get("id").and_then(|id| id.as_str()) == Some(agent))
-        .and_then(|p| p.get("state").and_then(|s| s.as_str()).map(str::to_string))
+    match states.get(agent) {
+        Some(s) if s == "hibernated" => AgentLookup::Hibernated,
+        Some(s) => AgentLookup::State(s.clone()),
+        None => AgentLookup::NotListed,
+    }
 }
 
 /// Logs a skipped notice as one line (and keeps it for the tests to check).
@@ -231,6 +281,50 @@ fn log_skipped(line: &str) {
     eprintln!("{line}");
     #[cfg(test)]
     tests::record_skipped(line);
+}
+
+/// Logs why a quiet notice went out to a recipient (and keeps it for the tests): one short line,
+/// whether the lookup worked or failed.
+fn log_sending(line: &str) {
+    eprintln!("{line}");
+    #[cfg(test)]
+    tests::record_sending(line);
+}
+
+fn log_sending_for(kind: &str, branch: &str, to: &str, why: &str) {
+    log_sending(&format!("mf: sending {kind} on {branch} for {to}: {why}"));
+}
+
+/// Drops recipients wicket reports as hibernated, logging one skip line each; the others stay,
+/// each with one line saying why (agent state, not listed, or the failed lookup's cause). One
+/// `principals` lookup (with its one retry) answers for every recipient; a failed lookup sends
+/// everyone as before.
+fn filter_hibernated(gateway: &str, to: Vec<(String, serde_json::Value)>) -> Vec<(String, serde_json::Value)> {
+    if to.is_empty() {
+        return to;
+    }
+    let states = principal_states(gateway);
+    let mut keep = Vec::with_capacity(to.len());
+    for (t, b) in to {
+        let kind = b["kind"].as_str().unwrap_or("notice");
+        let branch = b["branch"].as_str().unwrap_or("?");
+        match agent_lookup(&states, &t) {
+            AgentLookup::Hibernated => log_skipped(&format!("mf: skipped {kind} on {branch} for {t}: agent hibernated")),
+            AgentLookup::State(s) => {
+                log_sending_for(kind, branch, &t, &format!("agent state {s}"));
+                keep.push((t, b));
+            }
+            AgentLookup::NotListed => {
+                log_sending_for(kind, branch, &t, "agent not listed by wicket");
+                keep.push((t, b));
+            }
+            AgentLookup::Failed(e) => {
+                log_sending_for(kind, branch, &t, &format!("couldn't check wicket's principals ({e})"));
+                keep.push((t, b));
+            }
+        }
+    }
+    keep
 }
 
 /// Whether notices go to the session that asked for them: `[wake] sessions = true`, once every
@@ -549,7 +643,7 @@ pub fn queue_failed_nearby(root: &Root, repo: &str, failed_ref: &str, failed_hea
             out.push((to, body));
         }
         if !out.is_empty() {
-            send_each(&gateway, &format!("queue_failed_nearby for {failed_branch}"), out);
+            send_each_quiet(&gateway, &format!("queue_failed_nearby for {failed_branch}"), out);
         }
     });
 }
@@ -737,6 +831,12 @@ pub fn review_merge_ready(root: &Root, repo: &str, full_ref: &str, sha: &str) ->
     let Ok(c) = crate::store::open(&root.dir) else { return false };
     // Only the branch's own reviewer session (its first verdict recorded it), never a standing one (mf-dlf.8).
     let Some(r) = recorded_role_to(root, &c, repo, full_ref, "reviewer") else { return false };
+    // The queue's own rows say whether this head was just dropped: its owner and queuer already
+    // have queue_dropped, so a merge_ready beside it is noise. A new head, or a drop that can't
+    // be read, follows the normal rule and sends.
+    if crate::merge_queue::latest_entry_dropped_on_head(root, repo, full_ref, sha) {
+        return false;
+    }
     let to = vec![r];
     let branch = full_ref.trim_start_matches("refs/heads/");
     let issue = crate::base::issue_of(full_ref);
@@ -886,7 +986,7 @@ pub fn ci_finished(root: &Root, repo: &str, full_ref: &str, note: &crate::base::
                     .ok()
                     .flatten()
                     .is_some_and(|m| crate::git::is_ancestor(&repo_dir, &note.sha, &m).unwrap_or(false));
-            if (review_requested || when_green || settled) && wicket_agent_state(&gateway, &to).as_deref() == Some("hibernated") {
+            if review_requested || when_green || settled {
                 let why = if review_requested {
                     "review requested"
                 } else if when_green {
@@ -894,10 +994,17 @@ pub fn ci_finished(root: &Root, repo: &str, full_ref: &str, note: &crate::base::
                 } else {
                     "already queued or merged on this head"
                 };
-                let line = format!("mf: skipped ci_finished on {branch} for {to}: agent hibernated and {why} on {}", &note.sha[..12.min(note.sha.len())]);
-                log_skipped(&line);
-                let _ = crate::store::mark_ci_finished_seen(&c, &repo, &full_ref, &note.sha, chrono::Utc::now().timestamp());
-                return;
+                match agent_lookup(&principal_states(&gateway), &to) {
+                    AgentLookup::Hibernated => {
+                        let line = format!("mf: skipped ci_finished on {branch} for {to}: agent hibernated and {why} on {}", &note.sha[..12.min(note.sha.len())]);
+                        log_skipped(&line);
+                        let _ = crate::store::mark_ci_finished_seen(&c, &repo, &full_ref, &note.sha, chrono::Utc::now().timestamp());
+                        return;
+                    }
+                    AgentLookup::State(s) => log_sending_for("ci_finished", branch, &to, &format!("agent state {s}")),
+                    AgentLookup::NotListed => log_sending_for("ci_finished", branch, &to, "agent not listed by wicket"),
+                    AgentLookup::Failed(e) => log_sending_for("ci_finished", branch, &to, &format!("couldn't check wicket's principals ({e})")),
+                }
             }
         }
         let (summary, truncated) = clip_lines(note.summary.as_deref().unwrap_or(""), 12, 2000);
@@ -1329,14 +1436,28 @@ fn send_each(gateway: &str, what: &str, to: Vec<(String, serde_json::Value)>) {
         return;
     }
     let (gateway, what) = (gateway.to_string(), what.to_string());
+    std::thread::spawn(move || send_each_now(&gateway, &what, to));
+}
+
+/// `send_each`, skipping recipients wicket reports as hibernated (`filter_hibernated`).
+fn send_each_quiet(gateway: &str, what: &str, to: Vec<(String, serde_json::Value)>) {
+    if to.is_empty() {
+        return;
+    }
+    let (gateway, what) = (gateway.to_string(), what.to_string());
     std::thread::spawn(move || {
-        for (t, b) in to {
-            match crate::ci_spawn::call(&gateway, "send_message", send_args(&t, &b), Duration::from_secs(30)) {
-                Ok(said) => eprintln!("mf: told {what} for {t}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
-                Err(e) => eprintln!("mf: telling {what} for {t}: {e:#}"),
-            }
-        }
+        let to = filter_hibernated(&gateway, to);
+        send_each_now(&gateway, &what, to);
     });
+}
+
+fn send_each_now(gateway: &str, what: &str, to: Vec<(String, serde_json::Value)>) {
+    for (t, b) in to {
+        match crate::ci_spawn::call(gateway, "send_message", send_args(&t, &b), Duration::from_secs(30)) {
+            Ok(said) => eprintln!("mf: told {what} for {t}: {}", said.lines().take(2).collect::<Vec<_>>().join(" ")),
+            Err(e) => eprintln!("mf: telling {what} for {t}: {e:#}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1346,9 +1467,14 @@ mod tests {
     use crate::testfx::{fake_gateway, fx, Fx};
 
     static SKIPPED_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static SENT_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     pub(super) fn record_skipped(line: &str) {
         SKIPPED_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(line.to_string());
+    }
+
+    pub(super) fn record_sending(line: &str) {
+        SENT_LOG.lock().unwrap_or_else(|e| e.into_inner()).push(line.to_string());
     }
 
     /// A main run's note, as a CI worker writes it: `fail` on the red commits, `pass` on a green.
@@ -2160,6 +2286,10 @@ mod tests {
         SKIPPED_LOG.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|l| l.contains(branch)).cloned().collect()
     }
 
+    fn sent_lines(what: &str) -> Vec<String> {
+        SENT_LOG.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|l| l.contains(what)).cloned().collect()
+    }
+
     /// The `ci_finished` notices sent at the fake gateway, ignoring any review notices.
     fn ci_finished_messages(got: &Got) -> Vec<serde_json::Value> {
         got.lock().unwrap().iter().filter(|m| m["body"]["kind"].as_str() == Some("ci_finished")).cloned().collect()
@@ -2219,6 +2349,8 @@ mod tests {
         assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["kind"].as_str(), sent[0]["body"]["status"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some("ci_finished"), Some("pass")), "{sent:?}");
         assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
         assert!(skipped_lines(branch).is_empty(), "nothing skipped");
+        wait_until("the reason it sent is logged", || !sent_lines(branch).is_empty());
+        assert!(sent_lines(branch)[0].contains("sending ci_finished") && sent_lines(branch)[0].contains("state running"), "{:?}", sent_lines(branch));
     }
 
     #[test]
@@ -2293,7 +2425,9 @@ mod tests {
         crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
         let sent = wait_ci_finished(&got, 1);
         assert_eq!(sent.len(), 1, "{sent:?}");
-        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup was tried");
+        assert_eq!(asked.lock().unwrap().len(), 2, "one retry after a failed principals call");
+        wait_until("the failed lookup is logged", || !sent_lines(branch).is_empty());
+        assert!(sent_lines(branch)[0].contains("ci_finished") && sent_lines(branch)[0].contains("principals refused"), "{:?}", sent_lines(branch));
     }
 
     #[test]
@@ -2308,6 +2442,8 @@ mod tests {
         let sent = wait_ci_finished(&got, 1);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup was tried");
+        wait_until("the reason it sent is logged", || !sent_lines(branch).is_empty());
+        assert!(sent_lines(branch)[0].contains("not listed"), "{:?}", sent_lines(branch));
     }
 
     #[test]
@@ -2321,6 +2457,8 @@ mod tests {
         let sent = wait_ci_finished(&got, 1);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup was tried");
+        wait_until("the reason it sent is logged", || !sent_lines(branch).is_empty());
+        assert!(sent_lines(branch)[0].contains("state dozing"), "{:?}", sent_lines(branch));
     }
 
     #[test]
@@ -2455,5 +2593,233 @@ mod tests {
         let lines = skipped_lines(branch);
         assert_eq!(lines.len(), 1, "one log line: {lines:?}");
         assert!(lines[0].contains("hibernated") && lines[0].contains("review requested"), "{}", lines[0]);
+    }
+
+    fn principals_answers(pairs: &[(&str, &str)]) -> crate::testfx::PrincipalsReply {
+        crate::testfx::PrincipalsReply::Answer(serde_json::json!({
+            "principals": pairs.iter().map(|(id, state)| serde_json::json!({ "id": id, "state": state })).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn notice_messages(got: &Got, kind: &str) -> Vec<serde_json::Value> {
+        got.lock().unwrap().iter().filter(|m| m["body"]["kind"].as_str() == Some(kind)).cloned().collect()
+    }
+
+    fn merged_case(branch: &str, notices: Option<&str>, reply: crate::testfx::PrincipalsReply) -> (Fx, Got, Asked) {
+        let f = fx();
+        let (url, got, asked) = crate::testfx::fake_gateway_principals(reply);
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        if let Some(body) = notices {
+            f.commit_file("main", Some("main"), crate::repoconf::NOTICES_PATH, body);
+        }
+        let sha = f.commit(branch, Some("main"), "work");
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "dev1").unwrap();
+        f.note_on(&sha, &format!("refs/heads/{branch}"), "pass", 1, "2999-01-01T00:00:00Z");
+        f.forge.merge(&f.owner, "r", branch).unwrap();
+        (f, got, asked)
+    }
+
+    #[test]
+    fn a_merged_notice_sends_as_today_when_notices_says_nothing_or_false() {
+        for (i, notices) in [None, Some("quiet_merged_hibernated = false\n")].into_iter().enumerate() {
+            let branch = format!("agent/mf-hqyz-merged-off-{i}");
+            let (_f, got, asked) = merged_case(&branch, notices, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+            let sent = crate::testfx::messages(&got, 1);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["kind"].as_str(), sent[0]["body"]["branch"].as_str()), (Some("spiffe://t/z/wicket-dev/a/dev1"), Some("merged"), Some(branch.as_str())), "{sent:?}");
+            assert!(asked.lock().unwrap().is_empty(), "no lookup unless the setting is on");
+            assert!(skipped_lines(&branch).is_empty(), "{:?}", skipped_lines(&branch));
+        }
+    }
+
+    #[test]
+    fn a_merged_notice_skips_a_hibernated_owner_only_with_the_setting_on() {
+        let branch = "agent/mf-hqyz-merged-sleep";
+        let (_f, got, asked) = merged_case(branch, Some("quiet_merged_hibernated = true\n"), principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"));
+        wait_until("the merged skip is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(notice_messages(&got, "merged").is_empty(), "nothing sent: {:?}", got.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup");
+        let lines = skipped_lines(branch);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("skipped merged") && lines[0].contains("spiffe://t/z/wicket-dev/a/dev1") && lines[0].contains("hibernated"), "{}", lines[0]);
+
+        let branch = "agent/mf-hqyz-merged-awake";
+        let (_f, got, asked) = merged_case(branch, Some("quiet_merged_hibernated = true\n"), principals_list("spiffe://t/z/wicket-dev/a/dev1", "running"));
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["body"]["kind"].as_str(), sent[0]["body"]["branch"].as_str()), (Some("merged"), Some(branch)), "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert!(skipped_lines(branch).is_empty());
+        wait_until("the reason it sent is logged", || !sent_lines(branch).is_empty());
+        assert!(sent_lines(branch)[0].contains("sending merged on") && sent_lines(branch)[0].contains("state running"), "{:?}", sent_lines(branch));
+    }
+
+    #[test]
+    fn a_merged_lookup_failure_sends_the_notice_and_logs_its_cause() {
+        let branch = "agent/mf-hqyz-merged-lookup-fail";
+        let (_f, got, asked) = merged_case(branch, Some("quiet_merged_hibernated = true\n"), crate::testfx::PrincipalsReply::Fail);
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["body"]["kind"], "merged", "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 2, "one retry after a failed lookup");
+        wait_until("the lookup failure is logged", || !sent_lines(branch).is_empty());
+        let lines = sent_lines(branch);
+        assert!(lines[0].contains("sending merged on") && lines[0].contains("principals refused"), "{}", lines[0]);
+        assert!(skipped_lines(branch).is_empty());
+    }
+
+    fn approval_case(branch: &str, reply: crate::testfx::PrincipalsReply, pass: bool) -> (Fx, String, Got, Asked) {
+        let f = fx();
+        let (url, got, asked) = crate::testfx::fake_gateway_principals(reply);
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "dev1", WICKET, "spiffe://t/z/wicket-dev/a/dev1").unwrap();
+        crate::store::identity_set(&c, "rev1", WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
+        let sha = f.commit(branch, Some("main"), "work");
+        crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), "dev1").unwrap();
+        if pass {
+            f.note_on(&sha, &format!("refs/heads/{branch}"), "pass", 1, "2999-01-01T00:00:00Z");
+        }
+        (f, sha, got, asked)
+    }
+
+    #[test]
+    fn an_approval_that_queues_or_queues_when_green_skips_a_hibernated_owner() {
+        // Immediate queueing (its own CI already passed) and a when-green request both count.
+        let sleep = "spiffe://t/z/wicket-dev/a/dev1";
+        for (branch, pass) in [("agent/mf-hqyz-approve-queued", true), ("agent/mf-hqyz-approve-when-green", false)] {
+            let (f, _sha, got, asked) = approval_case(branch, principals_list(sleep, "hibernated"), pass);
+            f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, false).unwrap();
+            wait_until("the approval skip is logged", || !skipped_lines(branch).is_empty());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(notice_messages(&got, "review").is_empty(), "{branch}: nothing sent: {:?}", got.lock().unwrap());
+            assert_eq!(asked.lock().unwrap().len(), 1, "{branch}: one principals lookup");
+            let lines = skipped_lines(branch);
+            assert_eq!(lines.len(), 1, "{branch}: {lines:?}");
+            assert!(lines[0].contains("skipped review") && lines[0].contains("hibernated"), "{}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn an_approval_without_queueing_still_tells_a_hibernated_owner() {
+        for (i, (verdict, no_queue)) in [("approve", true), ("changes", false)].into_iter().enumerate() {
+            let branch = format!("agent/mf-hqyz-review-not-queued-{i}");
+            let (f, _sha, got, asked) = approval_case(&branch, principals_list("spiffe://t/z/wicket-dev/a/dev1", "hibernated"), true);
+            let comments = (verdict == "changes").then(|| "fix it".to_string());
+            f.forge.review_with_queue(&f.owner, "r", &branch, verdict, comments, no_queue).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let sent = got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "review").count();
+                if sent >= 1 {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "no review notice for {branch}: {:?}", got.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(asked.lock().unwrap().is_empty(), "{branch}: no lookup for an unqueued approval");
+            assert!(skipped_lines(&branch).is_empty(), "{branch}: {:?}", skipped_lines(&branch));
+        }
+    }
+
+    #[test]
+    fn an_approval_that_queues_sends_and_logs_when_the_lookup_fails() {
+        let branch = "agent/mf-hqyz-approve-lookup-fail";
+        let (f, _sha, got, asked) = approval_case(branch, crate::testfx::PrincipalsReply::Fail, false);
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, false).unwrap();
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["body"]["kind"].as_str(), sent[0]["body"]["branch"].as_str()), (Some("review"), Some(branch)), "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 2, "one retry after a failed lookup");
+        wait_until("the lookup failure is logged", || !sent_lines(branch).is_empty());
+        assert!(sent_lines(branch)[0].contains("principals refused"), "{:?}", sent_lines(branch));
+        assert!(skipped_lines(branch).is_empty());
+    }
+
+    fn nearby_case(suffix: &str, reply: crate::testfx::PrincipalsReply) -> (Fx, Got, Asked, String) {
+        let f = fx();
+        let (url, got, asked) = crate::testfx::fake_gateway_principals(reply);
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let failed = format!("agent/mf-hqyz-nearby-{suffix}-fail");
+        let failed_head = f.commit_file(&failed, Some("main"), "shared.rs", "failed");
+        for (what, id) in [("sleep", "spiffe://t/z/wicket-dev/a/sleep"), ("awake", "spiffe://t/z/wicket-dev/a/awake")] {
+            let branch = format!("agent/mf-hqyz-nearby-{suffix}-{what}");
+            f.commit_file(&branch, Some("main"), "shared.rs", what);
+            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), what).unwrap();
+            crate::store::identity_set(&c, what, WICKET, id).unwrap();
+        }
+        (f, got, asked, format!("agent/mf-hqyz-nearby-{suffix}-fail\0{failed_head}"))
+    }
+
+    #[test]
+    fn queue_failed_nearby_skips_only_the_hibernated_receiver_in_one_lookup() {
+        let suffix = "one";
+        let sleep = "spiffe://t/z/wicket-dev/a/sleep";
+        let awake = "spiffe://t/z/wicket-dev/a/awake";
+        let (f, got, asked, info) = nearby_case(suffix, principals_answers(&[(sleep, "hibernated"), (awake, "running")]));
+        let (failed, failed_head) = info.split_once('\0').unwrap();
+        let failed = failed.to_string();
+        let failed_head = failed_head.to_string();
+        crate::wake::queue_failed_nearby(&f.forge.root, "r", &format!("refs/heads/{failed}"), &failed_head, serde_json::json!({ "how": "conflicts", "files": ["shared.rs"] }));
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["to"].as_str(), sent[0]["body"]["kind"].as_str(), sent[0]["body"]["branch"].as_str()), (Some(awake), Some("queue_failed_nearby"), Some("agent/mf-hqyz-nearby-one-awake")), "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "one principals lookup for all recipients");
+        let sleep_branch = "agent/mf-hqyz-nearby-one-sleep";
+        wait_until("the nearby skip is logged", || !skipped_lines(sleep_branch).is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        let lines = skipped_lines(sleep_branch);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("skipped queue_failed_nearby") && lines[0].contains("hibernated"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn queue_failed_nearby_sends_to_everyone_and_logs_when_the_lookup_fails() {
+        let (f, got, asked, info) = nearby_case("fail", crate::testfx::PrincipalsReply::Fail);
+        let (failed, failed_head) = info.split_once('\0').unwrap();
+        let failed = failed.to_string();
+        let failed_head = failed_head.to_string();
+        crate::wake::queue_failed_nearby(&f.forge.root, "r", &format!("refs/heads/{failed}"), &failed_head, serde_json::json!({ "how": "conflicts", "files": ["shared.rs"] }));
+        let sent = crate::testfx::messages(&got, 2);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(asked.lock().unwrap().len(), 2, "one retry after a failed lookup");
+        wait_until("the nearby lookup failure is logged", || sent_lines("mf-hqyz-nearby-fail").len() >= 2);
+        let lines = sent_lines("mf-hqyz-nearby-fail");
+        assert_eq!(lines.len(), 2, "one line per receiver: {lines:?}");
+        assert!(lines.iter().all(|l| l.contains("sending queue_failed_nearby") && l.contains("principals refused")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_failed_principals_call_is_tried_once_more_and_a_hibernated_answer_skips() {
+        let branch = "agent/mf-hqyz-merged-retry-sleep";
+        let answer = serde_json::json!({ "principals": [{ "id": "spiffe://t/z/wicket-dev/a/dev1", "state": "hibernated" }] });
+        let (_f, got, asked) = merged_case(branch, Some("quiet_merged_hibernated = true\n"), crate::testfx::PrincipalsReply::FailOnce(answer));
+        wait_until("the merged skip after one retry is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(notice_messages(&got, "merged").is_empty(), "the second answer skipped it: {:?}", got.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 2, "first call failed, second answered");
+        assert_eq!(skipped_lines(branch).len(), 1, "{:?}", skipped_lines(branch));
+        assert!(sent_lines(branch).is_empty(), "nothing sent: {:?}", sent_lines(branch));
+    }
+
+    #[test]
+    fn ci_finished_retries_a_failed_principals_call_once_and_skips_after_a_hibernated_answer() {
+        let branch = "agent/mf-iro0-green-retry-sleep";
+        let answer = serde_json::json!({ "principals": [{ "id": "spiffe://t/z/wicket-dev/a/dev1", "state": "hibernated" }] });
+        let (f, sha, got, asked, _url) = green_case(branch, crate::testfx::PrincipalsReply::FailOnce(answer));
+        f.forge.request_review(&dev1_principal(), "r", branch, None, None).unwrap();
+        let full = format!("refs/heads/{branch}");
+        let note = pass_note(&f, branch, &sha, 58);
+        crate::wake::ci_finished(&f.forge.root, "r", &full, &note);
+        wait_until("the skipped notice after one retry is logged", || !skipped_lines(branch).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(ci_finished_messages(&got).is_empty(), "nothing sent: {:?}", got.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 2, "one retry after the failure");
+        assert!(skipped_lines(branch)[0].contains("hibernated"), "{:?}", skipped_lines(branch));
+        assert!(sent_lines(branch).is_empty(), "{:?}", sent_lines(branch));
     }
 }

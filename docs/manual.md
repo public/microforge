@@ -170,7 +170,9 @@ wicket message through its gateway, which wakes a sleeping agent. The message's 
 current head: kind `ci_finished` with `status`, `run`, the failing `jobs`, the first lines of
 failure and `mf ci log <run>` (mf-wbi.3); a green result does not wake a hibernated agent when
 that head already has its review requested, is set to queue when green, or is already queued or
-merged (the skipped notice is logged, and the result stays in `mf status`). A changes-requested verdict goes to the branch's owner
+merged (the skipped notice is logged, and the result stays in `mf status`). An approval that queues
+the branch, or queues it when green, likewise skips a hibernated owner; an approval that does not
+queue (changes requested, or `--no-queue`) still tells them. A changes-requested verdict goes to the branch's owner
 (the agent in its latest review request, else the bead's assignee, else its last pusher) with the
 verdict's first lines and `mf review show <branch>` (mf-wbi.2). When main moves past an approved
 branch and it now conflicts with main, its owner hears kind `behind_main`, naming the conflicting
@@ -179,6 +181,16 @@ it is not messaged. A queued branch, or one waiting for review, hears the same k
 merge makes it conflict, with `queued` and `caused_by` (the merged branch and main's new commit), so
 it can rebase before the queue reaches it: only for a new conflict, never again while it conflicts
 on the same files (mf-agda).
+
+Some notices nobody has to act on while asleep skip a hibernated agent (`wicket`'s `principals`
+says it is `hibernated`): the approval notice when it queued the branch or queued it when green,
+`merged` when the repo's `.mf/notices.toml` on main sets `quiet_merged_hibernated = true`,
+`queue_failed_nearby`, and `batch_failed`. The skip is logged; an awake, not-listed or failed
+lookup sends as before, with one log line per receiver saying why (agent state, not listed, or the
+failed lookup's cause; a failed lookup is tried once more first). `behind_main` conflicts, `queue_dropped` and
+changes-requested verdicts always wake a hibernated owner. A missing, unreadable or invalid
+`.mf/notices.toml` means off, logged once; it is a separate file so an older mf on rollback still
+reads `.mf/config.toml`.
 
 A repo's `.mf/config.toml` may name `reviewers` (actors with a linked wicket identity): each is
 told of every review request, as `main_watchers` are told of a red main. Its message is kind
@@ -290,8 +302,10 @@ On the queue read's reconcile tick, an approved head that has been green and nei
 waiting on `--when-green` for 15 minutes tells the repo's reviewers once per head (`approved and
 green, not queued: <branch>`); if its merge changes human-only paths, it instead tells the repo's
 `main_watchers` and mf.toml's `[wake] owners` once per head (`needs your passkey to merge: <branch>
-<link>`). The queue row and branches page say `queues when green` and `needs a passkey` while those
-are why the branch waits.
+<link>`). The queue's latest entry for the branch being dropped on exactly that head (which already
+sent `queue_dropped` to its owner and queuer) suppresses that reviewer notice for the dropped head;
+a new head, or a drop that can't be read, is told as before. The queue row and branches page say
+`queues when green` and `needs a passkey` while those are why the branch waits.
 When a repo's queue drops three candidates in a row on the same failure line (no merge between,
 with runs, shas, times and ids in paths ignored), the cause is more likely mf's or main's than
 each candidate's own: mf tells the repo's `main_watchers` (kind `queue_stuck`) and the owner

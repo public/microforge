@@ -679,6 +679,26 @@ pub fn when_green_for_root(root: &Root, repo: &str, git_ref: &str) -> Result<Opt
     .optional()?)
 }
 
+/// Whether the queue's latest entry for `git_ref` was dropped on exactly `sha`, the head it had
+/// accepted (mf-hqyz): its owner and queuer already heard `queue_dropped`, so a merge-ready notice
+/// for the same head is skipped. A head it never accepted (moved to after queueing) is not this,
+/// and the row's `head` stays the build head it always was. A missing row or an unreadable queue
+/// is false, so the caller sends as before.
+pub fn latest_entry_dropped_on_head(root: &Root, repo: &str, git_ref: &str, sha: &str) -> bool {
+    let Ok(c) = db_root(root) else { return false };
+    let row = c
+        .query_row(
+            "SELECT state, approved FROM merge_queue WHERE repo = ?1 AND git_ref = ?2 ORDER BY id DESC LIMIT 1",
+            rusqlite::params![repo, git_ref],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional();
+    match row {
+        Ok(Some((state, approved))) => state == "dropped" && approved.as_deref() == Some(sha),
+        _ => false,
+    }
+}
+
 /// Whether `git_ref`'s head `sha` is already queued or merged by the queue: an open entry on that
 /// head, or a merged entry whose head was it. `when_green_ci` takes a passed branch's WhenGreen
 /// record away as it queues it, so a green notice racing it finds no record left; this entry is
@@ -2830,7 +2850,7 @@ fn tell_batch_failure(
                     b.extend(m.clone());
                 }
                 let head = seams.refs.resolve(&e.git_ref).ok().flatten().unwrap_or_default();
-                crate::wake::event(&forge.root, "batch_failed", name, &e.git_ref, &head, body);
+                crate::wake::event_quiet(&forge.root, "batch_failed", name, &e.git_ref, &head, body);
             }
         }
         let wait = crate::repoconf::RepoConfig::load(repo).map(|c| c.claim_wait_s).unwrap_or(0);

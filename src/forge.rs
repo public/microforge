@@ -963,10 +963,13 @@ impl Forge {
         drop(_g);
         // A queued branch's new head, approved: its entry takes it (mf-4ep3), as the queue would at
         // its turn, so the queue page shows the head it will build.
-        if verdict == "approve"
-            && let Err(e) = crate::merge_queue::approved_while_queued(self, repo_name, &full, &sha)
-        {
-            eprintln!("mf: {repo_name}: approving {full}: its queue entry: {e:#}");
+        let mut queues_branch = false;
+        if verdict == "approve" {
+            match crate::merge_queue::approved_while_queued(self, repo_name, &full, &sha) {
+                Ok(true) => queues_branch = true,
+                Ok(false) => {}
+                Err(e) => eprintln!("mf: {repo_name}: approving {full}: its queue entry: {e:#}"),
+            }
         }
         if verdict == "approve" && !no_queue {
             let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
@@ -974,13 +977,16 @@ impl Forge {
                 // A branch whose merge changes human-only paths is held by the queue until its
                 // passkey approval exists (mf-sxdi.1): the request below asks for it, and queues
                 // the branch by itself once it is given.
-                if let Err(e) = crate::merge_queue::add_when_green(self, p, repo_name, std::slice::from_ref(&full)) {
-                    eprintln!("mf: {repo_name}: approving {full}: queueing when green: {e:#}");
+                match crate::merge_queue::add_when_green(self, p, repo_name, std::slice::from_ref(&full)) {
+                    Ok((added, pending)) => queues_branch |= !added.is_empty() || !pending.is_empty(),
+                    Err(e) => eprintln!("mf: {repo_name}: approving {full}: queueing when green: {e:#}"),
                 }
             }
         }
         if verdict == "changes" {
             crate::wake::review_changes(&self.root, repo_name, &full, &sha, &p.actor(), review.comments.as_deref().unwrap_or(""));
+        } else if queues_branch {
+            crate::wake::event_quiet(&self.root, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
         } else {
             crate::wake::event(&self.root, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
         }

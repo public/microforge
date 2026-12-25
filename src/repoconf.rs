@@ -200,6 +200,58 @@ impl RepoConfig {
     }
 }
 
+/// Notices settings live in their own file on main, not in `.mf/config.toml`: that struct denies
+/// unknown fields, so an older mf on rollback would treat a new key as a broken config and drop
+/// all of it; an older mf that never reads this file keeps sending notices as before.
+pub const NOTICES_PATH: &str = ".mf/notices.toml";
+
+#[derive(Debug, Default, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Notices {
+    /// Do not wake a hibernated agent with a `merged` notice (only merged notices; reviews,
+    /// conflicts, queue drops and failures always go through).
+    pub quiet_merged_hibernated: bool,
+}
+
+impl Notices {
+    pub fn load(repo: &Path) -> Result<Option<Notices>> {
+        match git::read_blob(repo, &format!("{}:{NOTICES_PATH}", crate::base::MAIN))? {
+            None => Ok(None),
+            Some(s) => toml::from_str(&s).with_context(|| format!("{NOTICES_PATH} on main")).map(Some),
+        }
+    }
+
+    /// Whether `merged` notices for this repo skip hibernated agents. Absent, unreadable or invalid
+    /// means off, logged once per distinct problem, like `RepoConfig::load_or_default`.
+    pub fn quiet_merged_hibernated(repo: &Path) -> bool {
+        use std::sync::{Mutex, OnceLock};
+        static NOTICES_LOGGED: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, String>>> = OnceLock::new();
+        let log = |msg: String| {
+            let mut all = NOTICES_LOGGED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+            if all.get(repo).map(String::as_str) != Some(msg.as_str()) {
+                eprintln!("mf: {}: reading {}: {msg}; using the defaults", repo.display(), NOTICES_PATH);
+                all.insert(repo.to_path_buf(), msg);
+            }
+        };
+        match Self::load(repo) {
+            Ok(Some(n)) => {
+                if let Some(all) = NOTICES_LOGGED.get() {
+                    all.lock().unwrap_or_else(|e| e.into_inner()).remove(repo);
+                }
+                n.quiet_merged_hibernated
+            }
+            Ok(None) => {
+                log("the file is absent".to_string());
+                false
+            }
+            Err(e) => {
+                log(format!("{e:#}"));
+                false
+            }
+        }
+    }
+}
+
 /// `*` matches any run of characters (`/` included); everything else literally.
 fn glob(pattern: &str, s: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
@@ -275,5 +327,18 @@ mod tests {
     fn microforges_own_config_passes_the_strict_check() {
         // CI runs this test on every branch: a bad .mf/config.toml fails the branch that brings it.
         RepoConfig::check(include_str!("../.mf/config.toml")).unwrap();
+    }
+    #[test]
+    fn notices_are_read_from_their_own_file_and_default_off() {
+        let f = crate::testfx::fx();
+        assert!(!Notices::quiet_merged_hibernated(&f.bare), "absent is off");
+        f.commit_file("main", Some("main"), NOTICES_PATH, "quiet_merged_hibernated = true\n");
+        assert!(Notices::quiet_merged_hibernated(&f.bare));
+        f.commit_file("main", Some("main"), NOTICES_PATH, "quiet_merged_hibernated = false\n");
+        assert!(!Notices::quiet_merged_hibernated(&f.bare));
+        f.commit_file("main", Some("main"), NOTICES_PATH, "quiet_merged_hibernated = 5\n");
+        assert!(!Notices::quiet_merged_hibernated(&f.bare), "invalid is off");
+        f.commit_file("main", Some("main"), NOTICES_PATH, "unknown_key = true\n");
+        assert!(!Notices::quiet_merged_hibernated(&f.bare), "unknown keys are invalid");
     }
 }

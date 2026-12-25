@@ -360,9 +360,15 @@
                 let mut body = String::new();
                 std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
                 let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-                assert_eq!(v["params"]["name"], "send_message", "{v}");
-                g.lock().unwrap().push(v["params"]["arguments"].clone());
-                let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "routed" }] } }).to_string();
+                let text = match v["params"]["name"].as_str() {
+                    Some("send_message") => {
+                        g.lock().unwrap().push(v["params"]["arguments"].clone());
+                        "routed".to_string()
+                    }
+                    Some("principals") => serde_json::json!({ "principals": [] }).to_string(),
+                    other => panic!("unexpected gateway tool {other:?}: {v}"),
+                };
+                let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } }).to_string();
                 req.respond(tiny_http::Response::from_string(answer)).unwrap();
             }
         });
@@ -3830,6 +3836,148 @@
         let _ = f.forge.queue(Some("r")).unwrap();
         let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/bad").cloned().unwrap();
         assert!(row["why"].as_str().unwrap_or("").contains(r"b\xffd.yml"), "{row}");
+    }
+
+    type NoticeLog = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    fn review_notice_case(branch: &str, reply: crate::testfx::PrincipalsReply) -> (crate::testfx::Fx, NoticeLog, NoticeLog) {
+        let f = fx();
+        let (url, got, asked) = crate::testfx::fake_gateway_principals(reply);
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::identity_set(&c, "rev1", crate::wake::WICKET, "spiffe://t/z/wicket-review/a/rev1").unwrap();
+        let sha = f.commit(branch, Some("main"), "work");
+        let full = format!("refs/heads/{branch}");
+        crate::store::set_branch_caller(&c, "r", &full, "reviewer", "spiffe://t/z/wicket-review/a/rev1", None, true).unwrap();
+        f.note_on(&sha, &full, "pass", 22, "2026-12-01T00:00:00Z");
+        (f, got, asked)
+    }
+
+    #[test]
+    fn a_dropped_head_does_not_get_a_merge_ready_notice_but_a_new_approved_green_head_does() {
+        // mf-hqyz: once the queue has dropped this head, queue_dropped already reached its
+        // owner/queuer; the 15-minute merge-ready notice stays quiet for that head. A new head
+        // after the drop follows the normal rule.
+        let branch = "agent/mf-hqyz-dropped";
+        let (f, got) = {
+            let (f, got, _) = review_notice_case(branch, crate::testfx::PrincipalsReply::Answer(serde_json::json!({"principals": []})));
+            (f, got)
+        };
+        let full = format!("refs/heads/{branch}");
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        crate::store::set_branch_caller(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &full, "reviewer", "spiffe://t/z/wicket-review/a/rev1", None, true).unwrap();
+        f.queue(branch);
+        step(&f.forge).unwrap();
+        own(&f.forge, &f.owner, "r", branch, "test drop").unwrap();
+        let e = f.entry(branch);
+        assert_eq!((e.state.as_str(), e.approved.as_deref()), ("dropped", Some(git::resolve(&f.bare, &full).unwrap().unwrap().as_str())), "its approved head matches the drop: {e:?}");
+        let _ = f.forge.queue(Some("r")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(got.lock().unwrap().iter().all(|m| m["body"]["kind"] != "merge_ready"), "no merge_ready for the dropped head: {:?}", got.lock().unwrap());
+        // A new green approved head is not the dropped head: it is told normally.
+        let next = f.commit_file(branch, None, "next.txt", "new head");
+        f.note_on(&next, &full, "pass", 23, "2026-12-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        crate::store::set_branch_caller(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &full, "reviewer", "spiffe://t/z/wicket-review/a/rev1", None, true).unwrap();
+        let _ = f.forge.queue(Some("r")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready: Vec<serde_json::Value> = got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "merge_ready").cloned().collect();
+            if ready.len() == 1 {
+                assert_eq!((ready[0]["body"]["branch"].as_str(), ready[0]["body"]["sha"].as_str()), (Some(branch), Some(next.as_str())), "{ready:?}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "no merge_ready for the new head: {:?}", got.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_head_dropped_before_it_was_approved_still_gets_merge_ready_once_approved_and_green() {
+        // H1 was queued and approved; the branch moved to H2, which nobody had approved, and the
+        // queue dropped that entry. H2 was then approved with --no-queue and green: the merge-ready
+        // notice is skipped only when the dropped head itself was approved when dropped, so H2
+        // must be told (nobody heard queue_dropped for H2's approval).
+        let branch = "agent/mf-hqyz-moved-unapproved";
+        let (f, got, _) = review_notice_case(branch, crate::testfx::PrincipalsReply::Answer(serde_json::json!({"principals": []})));
+        let full = format!("refs/heads/{branch}");
+        let h1 = git::resolve(&f.bare, &full).unwrap().unwrap();
+        f.queue(branch);
+        step(&f.forge).unwrap();
+        let approved_before = f.entry(branch).approved.clone();
+        assert_eq!(approved_before.as_deref(), Some(h1.as_str()), "H1 is the approved head");
+        let h2 = f.commit_file(branch, None, "next.txt", "H2");
+        step(&f.forge).unwrap();
+        let e = f.entry(branch);
+        assert_eq!((e.state.as_str(), e.approved.as_deref()), ("dropped", Some(h1.as_str())), "dropped as never reviewed on H2, still approved only on H1: {e:?}");
+        assert!(e.why.contains("never reviewed"), "{}", e.why);
+        // Now H2 is approved with --no-queue and is green with the old note time.
+        f.note_on(&h2, &full, "pass", 24, "2026-12-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        crate::store::set_branch_caller(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &full, "reviewer", "spiffe://t/z/wicket-review/a/rev1", None, true).unwrap();
+        let _ = f.forge.queue(Some("r")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready: Vec<serde_json::Value> = got.lock().unwrap().iter().filter(|m| m["body"]["kind"] == "merge_ready").cloned().collect();
+            if ready.len() == 1 {
+                assert_eq!((ready[0]["body"]["branch"].as_str(), ready[0]["body"]["sha"].as_str()), (Some(branch), Some(h2.as_str())), "{ready:?}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "H2 was approved after the drop and must be told: {:?}", got.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_merge_ready_notice_sends_as_today_when_the_drop_cannot_be_read() {
+        let branch = "agent/mf-hqyz-unreadable-drop";
+        let (f, got, _) = review_notice_case(branch, crate::testfx::PrincipalsReply::Answer(serde_json::json!({"principals": []})));
+        let full = format!("refs/heads/{branch}");
+        let sha = git::resolve(&f.bare, &full).unwrap().unwrap();
+        f.forge.review_with_queue(&f.owner, "r", branch, "approve", None, true).unwrap();
+        crate::store::set_branch_caller(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &full, "reviewer", "spiffe://t/z/wicket-review/a/rev1", None, true).unwrap();
+        db(&f.forge).unwrap().execute("DROP TABLE merge_queue", []).unwrap();
+        assert!(crate::wake::review_merge_ready(&f.forge.root, "r", &full, &sha), "unreadable queue rows send as today");
+        let sent = crate::testfx::messages(&got, 1);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((sent[0]["body"]["kind"].as_str(), sent[0]["body"]["branch"].as_str()), (Some("merge_ready"), Some(branch)), "{sent:?}");
+    }
+
+    #[test]
+    fn batch_failed_skips_a_hibernated_author_and_tells_an_awake_one() {
+        // mf-hqyz: batch_failed is one of the notices nobody has to act on when its author sleeps
+        // (queue_dropped still wakes them); a running author gets it as before.
+        let f = fx();
+        let (url, got, _asked) = crate::testfx::fake_gateway_principals(crate::testfx::PrincipalsReply::Answer(serde_json::json!({
+            "principals": [
+                { "id": "spiffe://t/z/wicket-dev/a/dev1", "state": "hibernated" },
+                { "id": "spiffe://t/z/wicket-dev/a/dev2", "state": "running" },
+            ],
+        })));
+        std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "claim_wait_s = 300\n");
+        f.main_green();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        for (actor, id) in [("dev1", "spiffe://t/z/wicket-dev/a/dev1"), ("dev2", "spiffe://t/z/wicket-dev/a/dev2")] {
+            crate::store::identity_set(&c, actor, crate::wake::WICKET, id).unwrap();
+        }
+        let names = [("agent/mf-hqyz-batch-sleep", "dev1"), ("agent/mf-hqyz-batch-awake", "dev2")];
+        for (b, owner) in names {
+            f.commit(b, Some("main"), b.rsplit('-').next().unwrap());
+            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{b}"), owner).unwrap();
+            f.queue(b);
+        }
+        step(&f.forge).unwrap();
+        let top = f.entry(names[1].0).sha.unwrap();
+        f.note_on(&top, &format!("refs/heads/{}", names[1].0), "fail", 41, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let sent = crate::testfx::messages(&got, 1);
+        std::thread::sleep(Duration::from_millis(300));
+        let failed: Vec<_> = sent.iter().filter(|m| m["body"]["kind"] == "batch_failed").collect();
+        assert_eq!(failed.len(), 1, "only the awake author hears: {:?}", got.lock().unwrap());
+        assert_eq!(failed[0]["to"], "spiffe://t/z/wicket-dev/a/dev2", "{}", failed[0]);
+        assert_eq!(failed[0]["body"]["branch"], names[1].0, "{}", failed[0]);
     }
 
     #[test]

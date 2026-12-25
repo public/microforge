@@ -285,6 +285,8 @@ pub enum PrincipalsReply {
     Answer(serde_json::Value),
     /// The call fails at the JSON-RPC level.
     Fail,
+    /// The first call fails at the JSON-RPC level; later calls answer this.
+    FailOnce(serde_json::Value),
 }
 
 /// A stand-in wicket gateway: records each `send_message`'s arguments and answers as wicket does.
@@ -303,6 +305,7 @@ pub fn fake_gateway_principals(reply: PrincipalsReply) -> (String, GatewayArgs, 
     let asked = Arc::new(Mutex::new(vec![]));
     let (g, a) = (got.clone(), asked.clone());
     std::thread::spawn(move || {
+        let mut failed_once = false;
         for mut req in server.incoming_requests() {
             let mut body = String::new();
             std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
@@ -318,6 +321,11 @@ pub fn fake_gateway_principals(reply: PrincipalsReply) -> (String, GatewayArgs, 
                     match &reply {
                         PrincipalsReply::Answer(v) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": v.to_string() }] } }),
                         PrincipalsReply::Fail => serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "principals refused" } }),
+                        PrincipalsReply::FailOnce(v) if !failed_once => {
+                            failed_once = true;
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "principals refused" } })
+                        }
+                        PrincipalsReply::FailOnce(v) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": v.to_string() }] } }),
                     }
                 }
                 other => panic!("unexpected gateway tool {other:?}: {v}"),
