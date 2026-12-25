@@ -171,11 +171,20 @@ impl Client {
 
     /// Replace this mf with the newest `mf-main` build (or --version's). The file is checked
     /// against the package's sha256, and its mf.sig against the pinned release key when the
-    /// version carries one; a version without mf.sig is reported unsigned (only the package's own
-    /// sha256 is checked). Writes over the running binary when a temp beside it can be made and
-    /// persisted, else into $MF_BIN_DIR (default /workspace/bin). Uses only package GETs an old
-    /// client's token already has.
+    /// version carries one, requiring the claims to name repo microforge, ref refs/heads/main,
+    /// environment mf-ci and commit equal to the version; a version without mf.sig is reported
+    /// unsigned (only the package's own sha256 is checked). Writes over the running binary when a
+    /// temp beside it can be made and persisted, else into $MF_BIN_DIR (default /workspace/bin).
+    /// Uses only package GETs an old client's token already has.
     pub fn update(&self, repo: &str, version: Option<&str>) -> Result<()> {
+        let cur = std::env::current_exe().context("finding the running mf")?;
+        let fallback_dir = std::env::var_os("MF_BIN_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/workspace/bin"));
+        self.update_with(repo, version, &cur, &fallback_dir, crate::release::PINNED_RELEASE_PUB)
+    }
+
+    fn update_with(&self, repo: &str, version: Option<&str>, cur: &std::path::Path, fallback_dir: &std::path::Path, pinned_pub: &str) -> Result<()> {
+        let cur = cur.to_path_buf();
+        let fallback_dir = fallback_dir.to_path_buf();
         let info = match version {
             Some(v) => self.get(&format!("/api/repos/{}/packages/mf-main/{}", enc(repo), enc(v)))?,
             None => {
@@ -191,8 +200,6 @@ impl Client {
         let file = files.iter().find(|f| f["name"] == "mf").with_context(|| format!("mf-main {ver} has no mf file"))?;
         let want = file["sha256"].as_str().context("the mf file has no sha256")?.to_string();
         let sig_file = files.iter().find(|f| f["name"] == "mf.sig").cloned();
-        let cur = std::env::current_exe().context("finding the running mf")?;
-        let fallback_dir = std::env::var_os("MF_BIN_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/workspace/bin"));
         // Try a temp beside the running binary when the file itself is writable; any failure there
         // (a root-owned directory, a read-only mount) falls back to $MF_BIN_DIR.
         let mut dest = cur.clone();
@@ -240,9 +247,16 @@ impl Client {
                 Err(ureq::Error::Status(status, r)) => return Err(ApiError { status, body: r.into_json().unwrap_or(Value::Null) }.into()),
                 Err(e) => return Err(e).with_context(|| format!("talking to {}", self.url)),
             };
-            let pinned = crate::release::parse_public_key(crate::release::PINNED_RELEASE_PUB).context("the pinned release key")?;
+            let pinned = crate::release::parse_public_key(pinned_pub).context("the pinned release key")?;
             let bytes = std::fs::read(tmp.path())?;
-            crate::release::verify(&pinned, "mf", &bytes, &sig_text).with_context(|| format!("mf-main {ver} mf.sig ({} bytes)", sig["size"]))?;
+            let claims = crate::release::verify(&pinned, "mf", &bytes, &sig_text).with_context(|| format!("mf-main {ver} mf.sig ({} bytes)", sig["size"]))?;
+            let expected = crate::release::ExpectedClaims {
+                repo: Some("microforge"),
+                git_ref: Some("refs/heads/main"),
+                environment: Some("mf-ci"),
+                commit: Some(ver.as_str()),
+            };
+            crate::release::check_claims(&claims, &expected).with_context(|| format!("mf-main {ver} mf.sig ({} bytes)", sig["size"]))?;
             true
         } else {
             false
@@ -274,4 +288,134 @@ impl Client {
         Ok(())
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{NewToken, Principal, Role, Root};
+    use crate::release::{self, Provenance};
+    use base64::Engine;
+    use ring::signature::KeyPair;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn sign_claims(key: &ring::signature::Ed25519KeyPair, bytes: &[u8], claims: serde_json::Value) -> String {
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        let mut claims = claims;
+        claims["v"] = serde_json::json!(1);
+        claims["artifact"] = serde_json::json!("mf");
+        claims["sha256"] = serde_json::json!(sha);
+        let payload = serde_json::to_string(&claims).unwrap();
+        let mut msg = release::DOMAIN.to_vec();
+        msg.extend_from_slice(payload.as_bytes());
+        let sig = key.sign(&msg);
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        serde_json::json!({
+            "alg": "ed25519",
+            "key": b64(key.public_key().as_ref()),
+            "sha256": sha,
+            "sig": b64(sig.as_ref()),
+            "payload": b64(payload.as_bytes()),
+        })
+        .to_string()
+    }
+
+    fn upload(client: &Client, dir: &std::path::Path, version: &str, bytes: &[u8], sig: Option<&str>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mf = dir.join("mf");
+        std::fs::write(&mf, bytes).unwrap();
+        let mut files = vec![mf];
+        if let Some(sig) = sig {
+            let p = dir.join("mf.sig");
+            std::fs::write(&p, sig).unwrap();
+            files.push(p);
+        }
+        client.package_upload("microforge", "mf-main", version, &files).unwrap();
+    }
+
+    #[test]
+    fn update_checks_the_signed_claims_before_replacing_an_old_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let token = root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let forge = crate::forge::Forge::new(root);
+        let owner = Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        forge.repo_create(&owner, "microforge").unwrap();
+        let url = crate::server::serve_here(forge);
+        let client = Client { url, token: Some(token), json: false };
+        let upload_dir = d.path().join("upload");
+        let key = release::keygen(&d.path().join("release.pem")).unwrap();
+        let pin = release::public_key_pem(key.public_key().as_ref()).unwrap();
+        let old_dir = d.path().join("old");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let cur = old_dir.join("mf");
+        let old = b"#!/bin/sh\necho old mf\n";
+        std::fs::write(&cur, old).unwrap();
+        let fallback = d.path().join("bin");
+        let fresh = b"#!/bin/sh\necho new mf\n";
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(fresh));
+        let version_for = |which: &str| match which {
+            "repo" => "1".repeat(40),
+            "ref" => "2".repeat(40),
+            "environment" => "3".repeat(40),
+            "commit" => "4".repeat(40),
+            "missing" => "5".repeat(40),
+            _ => "6".repeat(40),
+        };
+        let signed = |repo: &str, git_ref: &str, environment: &str, commit: &str| {
+            let p = Provenance { repo, commit, git_ref, workflow: ".mf/workflows/build.yml", run_id: 1, run_attempt: 1, environment };
+            release::sign(&key, "mf", &sha, &p, 1_800_000_000)
+        };
+        // One build signed with this key for each wrong claim: update refuses before replacing the
+        // old binary, and names the claim with both values.
+        let wrong_commit = "9".repeat(40);
+        for (which, wrong, right) in [
+            ("repo", "wicket".to_string(), "microforge".to_string()),
+            ("ref", "refs/heads/other".to_string(), "refs/heads/main".to_string()),
+            ("environment", "other-ci".to_string(), "mf-ci".to_string()),
+            ("commit", wrong_commit.clone(), version_for("commit")),
+        ] {
+            let ver = version_for(which);
+            let (r, g, e, c) = match which {
+                "repo" => ("wicket", "refs/heads/main", "mf-ci", ver.as_str()),
+                "ref" => ("microforge", "refs/heads/other", "mf-ci", ver.as_str()),
+                "environment" => ("microforge", "refs/heads/main", "other-ci", ver.as_str()),
+                "commit" => ("microforge", "refs/heads/main", "mf-ci", wrong_commit.as_str()),
+                _ => unreachable!(),
+            };
+            let sig = signed(r, g, e, c);
+            upload(&client, &upload_dir, &ver, fresh, Some(&sig));
+            let err = format!("{:#}", client.update_with("microforge", Some(&ver), &cur, &fallback, &pin).unwrap_err());
+            for needle in [which, wrong.as_str(), right.as_str()] {
+                assert!(err.contains(needle), "wrong {which}: expected {needle:?} in: {err}");
+            }
+            assert_eq!(std::fs::read(&cur).unwrap(), old, "a wrong {which} claim leaves the old binary in place");
+            let left: Vec<_> = std::fs::read_dir(&old_dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            assert_eq!(left, ["mf"], "a wrong {which} claim leaves nothing beside the old binary");
+            assert!(!fallback.join("mf").exists());
+        }
+        // A missing claim is a mismatch too, never fine.
+        let ver = version_for("missing");
+        let mut claims = serde_json::json!({
+            "repo": "microforge", "ref": "refs/heads/main", "commit": ver,
+            "workflow": ".mf/workflows/build.yml", "run_id": 1, "run_attempt": 1,
+            "signed_at": 1_800_000_000u64,
+        });
+        claims.as_object_mut().unwrap().remove("environment");
+        let sig = sign_claims(&key, fresh, claims);
+        upload(&client, &upload_dir, &ver, fresh, Some(&sig));
+        let err = format!("{:#}", client.update_with("microforge", Some(&ver), &cur, &fallback, &pin).unwrap_err());
+        assert!(err.contains("environment") && err.contains("missing") && err.contains("mf-ci"), "{err}");
+        assert_eq!(std::fs::read(&cur).unwrap(), old, "a missing claim leaves the old binary in place");
+        let left: Vec<_> = std::fs::read_dir(&old_dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(left, ["mf"], "a missing claim leaves nothing beside the old binary");
+        // The right claims pass and replace the old binary.
+        let ver = version_for("good");
+        let sig = signed("microforge", "refs/heads/main", "mf-ci", &ver);
+        upload(&client, &upload_dir, &ver, fresh, Some(&sig));
+        client.update_with("microforge", Some(&ver), &cur, &fallback, &pin).unwrap();
+        assert_eq!(std::fs::read(&cur).unwrap(), fresh);
+        assert_eq!(std::fs::metadata(&cur).unwrap().permissions().mode() & 0o777, 0o755);
+    }
 }

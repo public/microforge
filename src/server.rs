@@ -616,11 +616,13 @@ fn signed_cli(forge: &Forge, raw: &[u8], environment: &str) -> std::result::Resu
             Ok(c) => c,
             Err(_) => continue,
         };
-        if claims["repo"].as_str() != Some("microforge")
-            || claims["ref"].as_str() != Some("refs/heads/main")
-            || claims["environment"].as_str() != Some(environment)
-            || claims["commit"].as_str() != Some(v.version.as_str())
-        {
+        let expected = crate::release::ExpectedClaims {
+            repo: Some("microforge"),
+            git_ref: Some("refs/heads/main"),
+            environment: Some(environment),
+            commit: Some(v.version.as_str()),
+        };
+        if crate::release::check_claims(&claims, &expected).is_err() {
             continue;
         }
         let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
@@ -1966,6 +1968,38 @@ mod tests {
         let (code, body) = http_get(srv.addr, "/healthz");
         assert_eq!(code, 503, "an unreadable store is unhealthy: {body}");
         assert!(body.contains("mf is unhealthy"), "{body}");
+    }
+
+    #[test]
+    fn the_signed_cli_choice_skips_a_version_whose_claims_do_not_match() {
+        use ring::signature::KeyPair;
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        let forge = Forge::new(root);
+        let owner = Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        forge.repo_create(&owner, "microforge").unwrap();
+        let key = crate::release::keygen(&d.path().join("k.pem")).unwrap();
+        let raw = key.public_key().as_ref().to_vec();
+        let bytes = b"#!/bin/sh\necho mf\n";
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        let upload = |version: &str, repo: &str, git_ref: &str, environment: &str, commit: &str| {
+            let p = crate::release::Provenance { repo, commit, git_ref, workflow: ".mf/workflows/build.yml", run_id: 1, run_attempt: 1, environment };
+            let sig = crate::release::sign(&key, "mf", &sha, &p, 1_800_000_000);
+            let mut body = bytes.as_slice();
+            forge.package_upload(&owner, "microforge", "mf-main", version, "mf", &mut body).unwrap();
+            let mut body = sig.as_bytes();
+            forge.package_upload(&owner, "microforge", "mf-main", version, "mf.sig", &mut body).unwrap();
+        };
+        let good = "0".repeat(40);
+        upload(&good, "microforge", "refs/heads/main", "mf-ci", &good);
+        let new_versions = ["1".repeat(40), "2".repeat(40), "3".repeat(40), "4".repeat(40)];
+        upload(&new_versions[0], "wicket", "refs/heads/main", "mf-ci", &new_versions[0]);
+        upload(&new_versions[1], "microforge", "refs/heads/other", "mf-ci", &new_versions[1]);
+        upload(&new_versions[2], "microforge", "refs/heads/main", "other-ci", &new_versions[2]);
+        upload(&new_versions[3], "microforge", "refs/heads/main", "mf-ci", &"9".repeat(40));
+        let chosen = signed_cli(&forge, &raw, "mf-ci").unwrap().expect("the matching older version is chosen");
+        assert_eq!(chosen.version, good, "newer versions with another repo, ref, environment or commit are skipped");
     }
 
     #[test]

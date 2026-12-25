@@ -100,11 +100,13 @@ mf update [--version <sha>]           # replace this mf with the newest mf-main 
 
 `mf update` checks the downloaded `mf` against the sha256 the package states. When the version
 also carries `mf.sig`, it verifies that against the release key pinned in this binary
-(`deploy/release-signing.pub`, the same key `deploy/verify-release.sh` uses) and refuses a bad
-signature; a version with no `mf.sig` is reported unsigned, so only the package's own sha256 was
-checked. It writes over the running binary when a temp file beside it can be made and persisted
-(else into `$MF_BIN_DIR`, default `/workspace/bin`), prints the path, and for a fallback says to
-put it first on `PATH`.
+(`deploy/release-signing.pub`, the same key `deploy/verify-release.sh` uses) and checks the
+signature's claims name repo `microforge`, ref `refs/heads/main`, environment `mf-ci` and commit
+equal to the version being installed; a bad signature or a differing claim is refused before the
+file replaces anything. A version with no `mf.sig` is reported unsigned, so only the package's
+own sha256 was checked. It writes over the running binary when a temp file beside it can be made
+and persisted (else into `$MF_BIN_DIR`, default `/workspace/bin`), prints the path, and for a
+fallback says to put it first on `PATH`.
 
 Any token publishes, e.g. a signed build of a commit on main:
 
@@ -688,9 +690,14 @@ git config --global credential.https://home1.local:20000.helper \
   and isn't itself a gate holding that release — otherwise a dependent job would wait for a
   package released only after it passed. An unsigned publish that another planned job needs
   waits for its `needs` as usual and publishes as soon as it passes, so that job can fetch it.
-  `mf release verify <artifact> <artifact.sig> --pubkey
-  <pinned public key>` checks a signature against a pinned key (a PEM SubjectPublicKeyInfo or the
-  base64url line `mf release pubkey` prints) without the server, for an installer or deploy script.
+  `mf release verify <artifact> <artifact.sig> --pubkey <pinned public key>
+  [--claim-repo <repo>] [--ref <ref>] [--environment <env>] [--commit <sha>]` checks a signature
+  against a pinned key (a PEM SubjectPublicKeyInfo or the base64url line `mf release pubkey`
+  prints) without the server, for an installer or deploy script. Each claim given must match the
+  signature's claims, else it fails; each claim not given is listed on stderr with
+  "(not checked)". `-R/--repo` given on this command line is refused here in favor of `--claim-repo`;
+  `MF_REPO` alone is ignored as before, with repo still listed as not checked. Normal output names the
+  ref; `--json` prints the claims.
 - **Signed mf CLI for a cloud session (mf-smm).** `deploy/cloud/setup.sh` is the setup script for
   a Claude Code cloud environment, which can't send an mf token: it fetches `/api/cli/mf`,
   `/api/cli/mf.sig` and `/api/cli/mf.sha256` with no token, verifies the Ed25519 signature against

@@ -80,7 +80,7 @@ mod routes;
 mod testfx;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, parser::ValueSource};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,7 +116,9 @@ enum ReleaseCmd {
         #[arg(long)]
         key: PathBuf,
     },
-    /// Verify a CI release signature (<artifact>.sig) against a pinned public key.
+    /// Verify a CI release signature (<artifact>.sig) against a pinned public key. Checks the
+    /// claims given with --claim-repo, --ref, --environment and --commit; each omitted claim is
+    /// listed on stderr as not checked.
     Verify {
         /// The artifact file (e.g. mf).
         artifact: PathBuf,
@@ -128,6 +130,18 @@ enum ReleaseCmd {
         /// The artifact name the claims must name (default: the file's name).
         #[arg(long)]
         name: Option<String>,
+        /// Require the claims to name this repo (the global -R/--repo on the command line is refused here; MF_REPO is ignored).
+        #[arg(long = "claim-repo")]
+        claim_repo: Option<String>,
+        /// Require the claims to name this ref.
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        /// Require the claims to name this environment.
+        #[arg(long)]
+        environment: Option<String>,
+        /// Require the claims to name this commit.
+        #[arg(long)]
+        commit: Option<String>,
     },
 }
 
@@ -406,8 +420,9 @@ enum Cmd {
     License,
     /// Replace the running mf client with the newest mf-main build (or --version's). Checks the
     /// package's sha256; when the version has mf.sig it verifies it against the pinned release
-    /// key, else reports the build unsigned (only the package's own sha256 was checked). Writes
-    /// over the running binary when writable, else into $MF_BIN_DIR (default /workspace/bin).
+    /// key and requires claims repo microforge, ref refs/heads/main, environment mf-ci and commit
+    /// equal to the version, else reports the build unsigned (only the package's own sha256 was
+    /// checked). Writes over the running binary when writable, else into $MF_BIN_DIR (default /workspace/bin).
     Update {
         /// A specific mf-main version (usually the main commit id) instead of the newest.
         #[arg(long)]
@@ -1138,8 +1153,10 @@ fn default_root(root: Option<PathBuf>) -> Result<config::Root> {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    let code = match run(cli) {
+    let matches = Cli::command().get_matches();
+    let repo_from_cli = matches.value_source("repo") == Some(ValueSource::CommandLine);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let code = match run(cli, repo_from_cli) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("mf: {e:#}");
@@ -1149,7 +1166,7 @@ fn main() {
     std::process::exit(code);
 }
 
-fn run(cli: Cli) -> Result<i32> {
+fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
     let client = || -> Result<client::Client> {
         let token = client::token_from_env()?;
         let url = cli.url.clone().or_else(client::url_from_origin).context(
@@ -1329,20 +1346,41 @@ fn run(cli: Cli) -> Result<i32> {
             let (public, id) = release::public(&release::load_key(key)?);
             println!("public key {public}\nkey id {id}");
         }
-        Cmd::Release { cmd: ReleaseCmd::Verify { artifact, sig, pubkey, name } } => {
+        Cmd::Release { cmd: ReleaseCmd::Verify { artifact, sig, pubkey, name, claim_repo, git_ref, environment, commit } } => {
+            if repo_from_cli {
+                bail!("release verify: -R/--repo is the client repo, not the repo claim; use --claim-repo");
+            }
             let pinned = release::parse_public_key(&std::fs::read_to_string(pubkey).with_context(|| format!("reading public key {}", pubkey.display()))?)?;
             let sig_text = std::fs::read_to_string(sig).with_context(|| format!("reading {}", sig.display()))?;
             let bytes = std::fs::read(artifact).with_context(|| format!("reading {}", artifact.display()))?;
             let want = name.clone().unwrap_or_else(|| artifact.file_name().unwrap_or_default().to_string_lossy().to_string());
             let claims = release::verify(&pinned, &want, &bytes, &sig_text)?;
+            let expected = release::ExpectedClaims {
+                repo: claim_repo.as_deref(),
+                git_ref: git_ref.as_deref(),
+                environment: environment.as_deref(),
+                commit: commit.as_deref(),
+            };
+            release::check_claims(&claims, &expected)?;
+            for (claim, checked) in [("repo", expected.repo), ("ref", expected.git_ref), ("environment", expected.environment), ("commit", expected.commit)] {
+                if checked.is_none() {
+                    let value = match claims.get(claim) {
+                        Some(serde_json::Value::String(s)) => s.clone(),
+                        Some(v) => v.to_string(),
+                        None => "missing".to_string(),
+                    };
+                    eprintln!("{claim}: {value} (not checked)");
+                }
+            }
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&claims)?);
             } else {
                 println!(
-                    "verified {want}: sha256 {} from {} at {} (run {} attempt {}, environment {}, workflow {})",
+                    "verified {want}: sha256 {} from {} at {} (ref {}, run {} attempt {}, environment {}, workflow {})",
                     claims["sha256"].as_str().unwrap_or("?"),
                     claims["repo"].as_str().unwrap_or("?"),
                     claims["commit"].as_str().unwrap_or("?"),
+                    claims["ref"].as_str().unwrap_or("?"),
                     claims["run_id"].as_u64().unwrap_or(0),
                     claims["run_attempt"].as_u64().unwrap_or(0),
                     claims["environment"].as_str().unwrap_or("?"),

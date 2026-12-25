@@ -8198,3 +8198,153 @@ fn a_status_and_a_review_read_start_at_most_two_git_processes() {
     count("a review read", &["-R", "gr", "review", "show", b, "--json"], &shown);
     assert_eq!(shown["review"]["comments"], "1. lib.txt:1 — say v2", "{shown}");
 }
+
+/// Sign release claims the way `release::sign` does, for tests that need a valid signature
+/// under a key generated here (and, for a claim test, claims with other values).
+fn release_sign(key: &ring::signature::Ed25519KeyPair, artifact: &str, bytes: &[u8], claims: serde_json::Value) -> String {
+    use base64::Engine;
+    use ring::signature::KeyPair;
+    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+    let mut claims = claims;
+    claims["v"] = serde_json::json!(1);
+    claims["artifact"] = serde_json::json!(artifact);
+    claims["sha256"] = serde_json::json!(sha);
+    let payload = serde_json::to_string(&claims).unwrap();
+    let mut msg = b"wicket-ci-release-v1\0".to_vec();
+    msg.extend_from_slice(payload.as_bytes());
+    let sig = key.sign(&msg);
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    serde_json::json!({
+        "alg": "ed25519",
+        "key": b64(key.public_key().as_ref()),
+        "sha256": sha,
+        "sig": b64(sig.as_ref()),
+        "payload": b64(payload.as_bytes()),
+    })
+    .to_string()
+}
+
+#[test]
+fn release_verify_checks_given_claims_and_lists_omitted_ones_on_stderr() {
+    use base64::Engine;
+    use ring::signature::KeyPair;
+    let tmp = tempfile::tempdir().unwrap();
+    let key_file = tmp.path().join("release.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key_file).output().unwrap());
+    let pem = std::fs::read_to_string(&key_file).unwrap();
+    let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(body.trim()).unwrap();
+    let key = ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).unwrap();
+    let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    der.extend_from_slice(key.public_key().as_ref());
+    let public_pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+        base64::engine::general_purpose::STANDARD.encode(&der)
+    );
+    let pk = tmp.path().join("release-signing.pub");
+    std::fs::write(&pk, &public_pem).unwrap();
+    let artifact = tmp.path().join("mf");
+    let bytes = b"#!/bin/sh\necho mf\n";
+    std::fs::write(&artifact, bytes).unwrap();
+    let commit = "c".repeat(40);
+    let claims = |repo: &str, git_ref: &str, environment: &str, commit: &str| {
+        serde_json::json!({
+            "repo": repo,
+            "ref": git_ref,
+            "environment": environment,
+            "commit": commit,
+            "workflow": ".mf/workflows/build.yml",
+            "run_id": 7,
+            "run_attempt": 1,
+            "signed_at": 1_800_000_000u64,
+        })
+    };
+    let write_sig = |name: &str, claims: serde_json::Value| -> std::path::PathBuf {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, release_sign(&key, "mf", bytes, claims)).unwrap();
+        p
+    };
+    let verify = |sig: &Path, extra: &[&str]| -> Output {
+        Command::new(MF)
+            .args(["release", "verify"])
+            .arg(&artifact)
+            .arg(sig)
+            .args(["--pubkey"])
+            .arg(&pk)
+            .args(extra)
+            .env_remove("MF_REPO")
+            .output()
+            .unwrap()
+    };
+    let all = ["--claim-repo", "microforge", "--ref", "refs/heads/main", "--environment", "mf-ci", "--commit", commit.as_str()];
+    // A build signed with the same key whose claims name another repo, ref, environment or commit
+    // is refused, and the refusal names the claim and both values.
+    let wrong_cases = [
+        ("repo", "wicket".to_string(), "microforge".to_string(), claims("wicket", "refs/heads/main", "mf-ci", &commit)),
+        ("ref", "refs/heads/other".to_string(), "refs/heads/main".to_string(), claims("microforge", "refs/heads/other", "mf-ci", &commit)),
+        ("environment", "other-ci".to_string(), "mf-ci".to_string(), claims("microforge", "refs/heads/main", "other-ci", &commit)),
+        ("commit", "d".repeat(40), commit.clone(), claims("microforge", "refs/heads/main", "mf-ci", &"d".repeat(40))),
+    ];
+    for (which, wrong, right, sig_claims) in wrong_cases {
+        let p = write_sig(&format!("wrong-{which}.sig"), sig_claims);
+        let e = refused(&verify(&p, &all), &format!("wrong {which} claim"));
+        for needle in [which, wrong.as_str(), right.as_str()] {
+            assert!(e.contains(needle), "wrong {which}: expected {needle:?} in: {e}");
+        }
+    }
+    // A missing claim is refused too, never skipped.
+    let mut missing = claims("microforge", "refs/heads/main", "mf-ci", &commit);
+    missing.as_object_mut().unwrap().remove("environment");
+    let e = refused(&verify(&write_sig("missing-environment.sig", missing), &all), "a missing claim");
+    assert!(e.contains("environment") && e.contains("missing") && e.contains("mf-ci"), "{e}");
+    // The right claims pass with all four given, and the output names the ref.
+    let good = write_sig("good.sig", claims("microforge", "refs/heads/main", "mf-ci", &commit));
+    let said = verify(&good, &all);
+    let out = ok(&said);
+    assert!(out.contains("refs/heads/main"), "{out}");
+    assert!(String::from_utf8_lossy(&said.stderr).trim().is_empty(), "nothing unchecked: {}", String::from_utf8_lossy(&said.stderr));
+    // Omitted claims pass but each is named on stderr as not checked; normal output names the ref.
+    let none = verify(&good, &[]);
+    let out = ok(&none);
+    assert!(out.contains("refs/heads/main"), "{out}");
+    let err = String::from_utf8_lossy(&none.stderr).to_string();
+    for line in [
+        "repo: microforge (not checked)".to_string(),
+        "ref: refs/heads/main (not checked)".to_string(),
+        "environment: mf-ci (not checked)".to_string(),
+        format!("commit: {commit} (not checked)"),
+    ] {
+        assert!(err.lines().any(|l| l == line), "expected {line:?} in stderr: {err}");
+    }
+    let partial = verify(&good, &["--ref", "refs/heads/main"]);
+    let _ = ok(&partial);
+    let err = String::from_utf8_lossy(&partial.stderr).to_string();
+    assert!(!err.lines().any(|l| l.starts_with("ref:")), "ref was checked: {err}");
+    assert!(err.lines().any(|l| l == "repo: microforge (not checked)"), "{err}");
+    assert!(err.lines().any(|l| l == "environment: mf-ci (not checked)"), "{err}");
+    assert!(err.lines().any(|l| l == format!("commit: {commit} (not checked)")), "{err}");
+    // --json keeps printing the claims on stdout, and still lists omitted claims on stderr.
+    let js = verify(&good, &["--json"]);
+    let out = ok(&js);
+    let printed: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("not JSON: {out}"));
+    assert_eq!((printed["repo"].as_str(), printed["ref"].as_str(), printed["environment"].as_str(), printed["commit"].as_str()), (Some("microforge"), Some("refs/heads/main"), Some("mf-ci"), Some(commit.as_str())), "{printed}");
+    let err = String::from_utf8_lossy(&js.stderr).to_string();
+    assert!(err.contains("repo: microforge (not checked)"), "{err}");
+    // The global -R/--repo given on this command line is refused, while MF_REPO from the
+    // environment is ignored here as before: the repo claim is still listed as not checked.
+    let e = refused(&verify(&good, &["-R", "microforge"]), "-R on release verify");
+    assert!(e.contains("-R/--repo") && e.contains("--claim-repo"), "{e}");
+    let env_repo = Command::new(MF)
+        .args(["release", "verify"])
+        .arg(&artifact)
+        .arg(&good)
+        .args(["--pubkey"])
+        .arg(&pk)
+        .env("MF_REPO", "wicket")
+        .output()
+        .unwrap();
+    let out = ok(&env_repo);
+    assert!(out.contains("refs/heads/main"), "{out}");
+    let err = String::from_utf8_lossy(&env_repo.stderr).to_string();
+    assert!(err.lines().any(|l| l == "repo: microforge (not checked)"), "{err}");
+}

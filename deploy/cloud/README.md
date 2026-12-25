@@ -25,5 +25,8 @@ build with the new key. A setup script still pinning the old key refuses new bui
 updated.
 
 `deploy/verify-release.sh` checks the same signature format outside the cloud script, and
-`mf release verify <artifact> <artifact.sig> --pubkey <release-signing.pub>` does so without a
-shell script.
+`mf release verify <artifact> <artifact.sig> --pubkey <release-signing.pub>
+[--claim-repo microforge] [--ref refs/heads/main] [--environment mf-ci] [--commit <sha>]` does so
+without a shell script. Each claim given must match the signature's claims (a missing or
+non-string claim fails); each claim omitted is listed on stderr as "(not checked)". Use
+`--claim-repo` for the repo claim: `-R/--repo` given on the command line is refused here; `MF_REPO` alone is ignored and repo is listed as not checked.

@@ -165,6 +165,32 @@ pub fn verify(pinned_raw: &[u8], artifact: &str, bytes: &[u8], sig_text: &str) -
     Ok(claims)
 }
 
+/// The claims a caller requires. `None` skips that claim; a claim that is missing or not a
+/// string is a mismatch when expected.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ExpectedClaims<'a> {
+    pub repo: Option<&'a str>,
+    pub git_ref: Option<&'a str>,
+    pub environment: Option<&'a str>,
+    pub commit: Option<&'a str>,
+}
+
+/// Compare `claims` with the expected repo, ref, environment and commit, in that order. Names the
+/// first mismatch with both values: what the claims say and what was expected. A claim that is
+/// absent or not a string is a mismatch.
+pub fn check_claims(claims: &serde_json::Value, expected: &ExpectedClaims<'_>) -> Result<()> {
+    for (name, want) in [("repo", expected.repo), ("ref", expected.git_ref), ("environment", expected.environment), ("commit", expected.commit)] {
+        let Some(want) = want else { continue };
+        match claims.get(name) {
+            Some(serde_json::Value::String(got)) if got == want => {}
+            Some(serde_json::Value::String(got)) => bail!("release claims: {name} is {got:?}, expected {want:?}"),
+            Some(got) => bail!("release claims: {name} is {got}, expected {want:?} (not a string)"),
+            None => bail!("release claims: {name} is missing, expected {want:?}"),
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a [release] key that CI jobs could read (mf-gah.6): "a key no job holds" holds only
 /// when jobs can't see the key file. With sandbox = none jobs run as mf's own user and can read
 /// it anywhere; with bwrap they see /etc and /usr and every profile's ro_binds and overlays.
@@ -348,6 +374,50 @@ mod tests {
         v["payload"] = serde_json::Value::String(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload));
         let e = format!("{:#}", verify(&raw, "mf", bytes, &v.to_string()).unwrap_err());
         assert!(e.contains("signature"), "{e}");
+    }
+
+    #[test]
+    fn claim_checks_refuse_another_repo_ref_environment_or_commit_and_a_missing_one() {
+        let d = tempfile::tempdir().unwrap();
+        let key = keygen(&d.path().join("k.pem")).unwrap();
+        let (raw_b64, _) = public(&key);
+        let raw = unb64(&raw_b64);
+        let bytes = b"#!/bin/sh\necho mf\n";
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+        let commit = "c".repeat(40);
+        let other = "d".repeat(40);
+        let expected = ExpectedClaims { repo: Some("microforge"), git_ref: Some("refs/heads/main"), environment: Some("mf-ci"), commit: Some(&commit) };
+        let claims_for = |repo: &str, git_ref: &str, environment: &str, commit: &str| {
+            let p = Provenance { repo, commit, git_ref, workflow: ".mf/workflows/build.yml", run_id: 9, run_attempt: 1, environment };
+            let sig = sign(&key, "mf", &sha, &p, 1_800_000_000);
+            verify(&raw, "mf", bytes, &sig).unwrap()
+        };
+        assert!(check_claims(&claims_for("microforge", "refs/heads/main", "mf-ci", &commit), &expected).is_ok(), "the right claims pass");
+        for (which, wrong, right, c) in [
+            ("repo", "wicket", "microforge", claims_for("wicket", "refs/heads/main", "mf-ci", &commit)),
+            ("ref", "refs/heads/other", "refs/heads/main", claims_for("microforge", "refs/heads/other", "mf-ci", &commit)),
+            ("environment", "other-ci", "mf-ci", claims_for("microforge", "refs/heads/main", "other-ci", &commit)),
+            ("commit", other.as_str(), commit.as_str(), claims_for("microforge", "refs/heads/main", "mf-ci", &other)),
+        ] {
+            let e = format!("{:#}", check_claims(&c, &expected).unwrap_err());
+            assert!(e.contains(which) && e.contains(wrong) && e.contains(right), "wrong {which}: {e}");
+        }
+        // The first mismatch in repo, ref, environment, commit order is the one named.
+        let all_wrong = claims_for("wicket", "refs/heads/other", "other-ci", &other);
+        let e = format!("{:#}", check_claims(&all_wrong, &expected).unwrap_err());
+        assert!(e.starts_with("release claims: repo") && !e.contains("refs/heads/other"), "{e}");
+        // A missing or non-string claim is a mismatch, never fine.
+        let mut missing = claims_for("microforge", "refs/heads/main", "mf-ci", &commit);
+        missing.as_object_mut().unwrap().remove("environment");
+        let e = format!("{:#}", check_claims(&missing, &expected).unwrap_err());
+        assert!(e.contains("environment") && e.contains("missing") && e.contains("mf-ci"), "{e}");
+        for (name, value) in [("repo", serde_json::json!(42)), ("ref", serde_json::Value::Null), ("environment", serde_json::json!(["mf-ci"])), ("commit", serde_json::json!(true))] {
+            let mut bad = claims_for("microforge", "refs/heads/main", "mf-ci", &commit);
+            bad[name] = value;
+            let e = format!("{:#}", check_claims(&bad, &expected).unwrap_err());
+            assert!(e.contains(name) && e.contains("not a string"), "{name}: {e}");
+        }
+        assert!(check_claims(&serde_json::json!({}), &ExpectedClaims::default()).is_ok(), "no expected claim checks nothing");
     }
 
     #[test]
