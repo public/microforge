@@ -79,19 +79,31 @@ zone:
     - { host: s3.eu-central-003.backblazeb2.com, methods: [GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS], paths: ["/**"], allow_dangerous: true }
     - { host: index.crates.io, methods: [GET, HEAD] }
     - { host: static.crates.io, methods: [GET, HEAD] }
-    # npm's registry, for fetch boxes of web projects (mf-xxc).
-    - { host: registry.npmjs.org, methods: [GET, HEAD] }
-    # mf's tests on GitHub's machines (mf-200p; Alex, 2026-12-24): test branches of public/microforge
-    # pushed and deleted, its runs read, and their logs, which GitHub keeps on Azure storage hosts
-    # whose names vary. Nothing else on GitHub. Only a child box without mounted secrets gets it: mf's
+    # npm's registry, for fetch boxes of web projects (mf-xxc). npm fetches a scoped package as
+    # /@scope%2fname: decide the encoded slash in the first path segment as a slash (wicket #664).
+    - { host: registry.npmjs.org, methods: [GET, HEAD], decode_slash: [1] }
+    # mf's CI jobs on GitHub's machines (mf-200p; Alex, 2026-12-24), for the repositories
+    # program/github.toml lists: test branches pushed and deleted, their runs read, their logs
+    # (which GitHub keeps on Azure storage hosts whose names vary), and main pushed. Each repo has
+    # the same two reach rules below and two delegate_inject rules, in the same order, for that
+    # repo alone. Nothing else on GitHub. Only a child box without mounted secrets gets it: mf's
     # own reach (own, below) stays B2 alone, since the keys it mounts may go to no other host.
     - { host: github.com, methods: [GET, POST], paths: ["/public/microforge.git/info/refs", "/public/microforge.git/git-receive-pack"], allow_dangerous: true }
     - { host: api.github.com, methods: [GET], paths: ["/repos/public/microforge", "/repos/public/microforge/**"] }
+    - { host: github.com, methods: [GET, POST], paths: ["/public/ducat.git/info/refs", "/public/ducat.git/git-receive-pack"], allow_dangerous: true }
+    - { host: api.github.com, methods: [GET], paths: ["/repos/public/ducat", "/repos/public/ducat/**"] }
+    - { host: github.com, methods: [GET, POST], paths: ["/public/oval.git/info/refs", "/public/oval.git/git-receive-pack"], allow_dangerous: true }
+    - { host: api.github.com, methods: [GET], paths: ["/repos/public/oval", "/repos/public/oval/**"] }
     - { host: "*.blob.core.windows.net", methods: [GET] }
-  # Held for the child box that does it, never applied to mf's own requests.
+  # Held for the child box that does it, never applied to mf's own requests. The same repositories
+  # as the GitHub reach above, in the same order and shape.
   delegate_inject:
     - { host: github.com, header: Authorization, format: "Basic {basic:x-access-token}", secret: github-write-pat, paths: ["/public/microforge.git/info/refs", "/public/microforge.git/git-receive-pack"] }
     - { host: api.github.com, header: Authorization, format: "Bearer {secret}", secret: github-write-pat, paths: ["/repos/public/microforge", "/repos/public/microforge/**"] }
+    - { host: github.com, header: Authorization, format: "Basic {basic:x-access-token}", secret: github-write-pat, paths: ["/public/ducat.git/info/refs", "/public/ducat.git/git-receive-pack"] }
+    - { host: api.github.com, header: Authorization, format: "Bearer {secret}", secret: github-write-pat, paths: ["/repos/public/ducat", "/repos/public/ducat/**"] }
+    - { host: github.com, header: Authorization, format: "Basic {basic:x-access-token}", secret: github-write-pat, paths: ["/public/oval.git/info/refs", "/public/oval.git/git-receive-pack"] }
+    - { host: api.github.com, header: Authorization, format: "Bearer {secret}", secret: github-write-pat, paths: ["/repos/public/oval", "/repos/public/oval/**"] }
   # What mf's own box has (wicket wk-avss5): B2 alone, so the secrets it holds are bound to the s3
   # host alone, and a small box. Its children may have anything within the zone.
   own:
@@ -105,9 +117,10 @@ zone:
   # mf's and wicket's development and review zones (Alex, 2026-12-06), as Beads' accept_from.
   # mf-mcc: and the coordinators' zones (an entry covers its descendants), whose boxes reach mf by
   # its name over an http link (their zones' `links: [{ name: forge.mf, http: true, program: mf }]`
-  # with the token injected from the node: they hold no mf token). Changing this changes the zone's
-  # definition: the public name needs `wicket names rebind` (STANDING-PROGRAM.md).
-  accept_from: [mf-dev, wicket-dev, wicket-review, wicket-coordinator, microforge-coordinator, footprint-coordinator]
+  # with the token injected from the node: they hold no mf token). `accept_from` alone is not in
+  # the zone digest, so changing this list needs no `wicket names rebind`; a change to reach,
+  # forbid, inject, unlisted hosts, wildcards or escalation does (STANDING-PROGRAM.md).
+  accept_from: [mf-dev, wicket-dev, wicket-review, wicket-coordinator, microforge-coordinator, footprint-coordinator, ducat-coordinator]
   # CI job boxes' warm cargo build directories (mf-9yp, wicket wk-5zfcz): lends keys under
   # mf-ci/v2/ to the job boxes mf spawns (mf builds mf-ci/v2/<repo>/<job>/<path>/<image>/<toolchain>).
   # v2 (mf-b5nw): v1 bases had grown to 20 GB per node; a new version starts every node empty once

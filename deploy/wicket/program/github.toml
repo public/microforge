@@ -3,3 +3,5 @@
 # for another GitHub repo, sends nothing to GitHub. Read on every use: a change needs no restart.
 [repos]
 microforge = "public/microforge"
+ducat = "public/ducat"
+oval = "public/oval"

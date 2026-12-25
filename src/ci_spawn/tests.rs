@@ -1915,7 +1915,7 @@
     /// What one spawn of a test's gateway does: the node its answer names (None: an older
     /// wicket, naming none), the node its run_finished names, and whether its box ends without
     /// posting a status (an infrastructure failure, mf-30k).
-    type BoxAsk = (Vec<String>, Vec<String>, Vec<String>, Option<String>, Value, Option<f64>);
+    type BoxAsk = (Vec<String>, Vec<String>, Vec<String>, Option<String>, Value, Option<f64>, Value);
 
     #[derive(Clone, Copy)]
     pub(crate) struct BoxPlan {
@@ -1950,7 +1950,7 @@
                     "spawn" => {
                         let args = &v["params"]["arguments"];
                         let names = |k: &str| -> Vec<String> { args[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect() };
-                        a.lock().unwrap().push((names("avoid"), names("only"), names("prefer"), args["zone"]["limits"]["memory_reserve"].as_str().map(str::to_string), args["zone"]["warm"].clone(), args["zone"]["limits"]["cpus_reserve"].as_f64()));
+                        a.lock().unwrap().push((names("avoid"), names("only"), names("prefer"), args["zone"]["limits"]["memory_reserve"].as_str().map(str::to_string), args["zone"]["warm"].clone(), args["zone"]["limits"]["cpus_reserve"].as_f64(), args["zone"]["reach"].clone()));
                         if let Some(why) = refusal.take() {
                             let text = format!("error: {why}");
                             let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": true, "content": [{ "type": "text", "text": text }] } });
@@ -2675,11 +2675,67 @@
         assert_eq!(end.ended, Ended::Exited(0));
         let asks = asks.lock().unwrap().clone();
         assert_eq!(asks.len(), 2, "{asks:?}");
-        for (avoid, o, p, _, _, _) in &asks {
+        for (avoid, o, p, _, _, _, _) in &asks {
             assert_eq!((o, p), (&only, &prefer), "{asks:?}");
             let _ = avoid;
         }
         assert_eq!(asks[1].0, ["n1"], "the retry still avoids the node that failed");
+    }
+
+    #[test]
+    fn a_fetch_boxes_reach_allows_the_npm_registrys_scoped_packages_and_falls_back_without_them() {
+        // npm names scoped packages /@scope%2fname; the fetch box's own zone must allow the encoded
+        // slash at the first path segment too. An older mf.yaml without that rule refuses the
+        // child's zone: the fetch box asks again once without the encoded slash, saying so, and
+        // still fetches crates and unscoped packages (a rollback works).
+        let reach = vec!["index.crates.io".to_string(), "registry.npmjs.org".to_string()];
+        let c = Child { name: "mf-ci-fetch", image: None, memory: "1g", cpus: 1, reach: &reach, job_box: false, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
+        let args = spawn_args("http://gw", 1, &c, "s", Duration::from_secs(60));
+        assert_eq!(args["zone"]["reach"][0], json!({ "host": "index.crates.io", "methods": ["GET", "HEAD"] }));
+        assert_eq!(args["zone"]["reach"][1], json!({ "host": "registry.npmjs.org", "methods": ["GET", "HEAD"], "decode_slash": [1] }));
+
+        let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = Feed::start(0).unwrap();
+        let refusal = "starting the job's box: gateway spawn: not started: this zone is not within yours:\n- reach rule 0: decode_slash segment 1 for registry.npmjs.org: this zone doesn't decide an encoded slash there\nNarrow it, or call spawn again with escalate: true to ask for exactly this zone to be approved.";
+        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+        let dir = job_dir("true");
+        let log = root.path().join("job.log");
+        let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
+        feed.offer_to_children(&r.gateway).unwrap();
+        let end = run(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None).unwrap();
+        assert_eq!(end.ended, Ended::Exited(0), "the fetch box ran without the encoded slash");
+        let a = asks.lock().unwrap().clone();
+        assert_eq!(a.len(), 2, "the refused spawn then the retry: {a:?}");
+        assert_eq!(a[0].6[1]["decode_slash"], json!([1]), "the first spawn asked for decoded slashes: {a:?}");
+        assert!(a[1].6[1].get("decode_slash").is_none(), "the retry carried none: {a:?}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let said: Vec<&str> = text.lines().filter(|l| l.contains("decode_slash")).collect();
+        assert_eq!(said.len(), 1, "one log line for the refusal: {text}");
+        assert!(said[0].contains("without it") && said[0].contains("scoped"), "{text}");
+    }
+
+    #[test]
+    fn another_refusal_of_a_fetch_box_keeps_its_decode_slash_and_writes_no_such_line() {
+        let reach = vec!["index.crates.io".to_string(), "registry.npmjs.org".to_string()];
+        let c = Child { name: "mf-ci-fetch", image: None, memory: "1g", cpus: 1, reach: &reach, job_box: false, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
+        for refusal in [
+            "starting the job's box: gateway spawn: not started: this zone is not within yours:\n- reach rule 0: index.crates.io: this host is beyond what your zone allows\nit is not allowed",
+            "starting the job's box: gateway spawn: not started: no room on any node: exceeds what is free",
+        ] {
+            let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let feed = Feed::start(0).unwrap();
+            let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+            let dir = job_dir("true");
+            let log = root.path().join("job.log");
+            let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
+            feed.offer_to_children(&r.gateway).unwrap();
+            let _ = run(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None);
+            for a in asks.lock().unwrap().iter() {
+                assert_eq!(a.6[1]["decode_slash"], json!([1]), "{refusal}: every ask keeps decode_slash: {a:?}");
+            }
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            assert!(!text.contains("decode_slash"), "{refusal}: {text}");
+        }
     }
 
     #[test]

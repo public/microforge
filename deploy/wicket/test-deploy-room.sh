@@ -549,7 +549,7 @@ check "a forge gone mid-deploy stops nothing and turns the drain off" "$(grep -c
 
 # 11. mf.yaml: the restart backoff is short for a forge, and the coordinators may reach forge.mf.
 grep -Eq '^  restart: \{ min_wait: 5s, max_wait: 1m \}' "$here/mf.yaml" && echo "ok   mf.yaml sets a short restart backoff" || { echo "FAIL mf.yaml restart backoff"; fail=1; }
-for z in wicket-coordinator microforge-coordinator footprint-coordinator; do
+for z in wicket-coordinator microforge-coordinator footprint-coordinator ducat-coordinator; do
   grep -E '^  accept_from:' "$here/mf.yaml" | grep -q "\b$z\b" && echo "ok   mf.yaml accept_from has $z" || { echo "FAIL mf.yaml accept_from lacks $z"; fail=1; }
 done
 [ ! -e "$here/mf-wicket.service" ] && echo "ok   mf-wicket.service is gone" || { echo "FAIL mf-wicket.service still exists"; fail=1; }

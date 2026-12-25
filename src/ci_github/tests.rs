@@ -1158,12 +1158,25 @@ fn a_branchs_own_github_file_changes_nothing() {
 }
 
 #[test]
-fn the_shipped_github_toml_lists_only_microforge() {
+fn the_shipped_github_toml_lists_the_public_repos() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/wicket/program/github.toml");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let repos = GithubRepos::parse(&text).unwrap();
-    assert_eq!(repos.repos.len(), 1, "{text}");
-    assert_eq!(repos.get("microforge"), Some("public/microforge"), "{text}");
+    let got: Vec<(&str, &str)> = repos.repos.iter().map(|(r, gh)| (r.as_str(), gh.as_str())).collect();
+    assert_eq!(got, [("ducat", "public/ducat"), ("microforge", "public/microforge"), ("oval", "public/oval")], "{text}");
+}
+
+#[test]
+fn a_listed_repo_without_a_github_setting_sends_nothing_to_github() {
+    // A repo named in the server's github.toml whose main has no .mf/github.toml does nothing at
+    // all: no GitHub job box or request, and no push-main box.
+    let t = setup_with("");
+    let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+    let gh = Fake::passing();
+    let ran = go(&gh, &t.ask(&sha, "refs/heads/agent/x"), &t.log);
+    assert!(matches!(ran, Ran::Home(_)), "{ran:?}");
+    assert!(gh.pushes.lock().unwrap().is_empty());
+    assert!(Allowed::check(&t.f.forge.root, "r", &t.f.bare).unwrap().is_none());
 }
 
 #[test]

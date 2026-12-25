@@ -13,7 +13,7 @@ mf moves from `wicket run mf.yaml` under `mf-wicket.service` to `wicket program 
 | first start | unit | `wicket program install --node home1 <manifest>` (once; `deploy.sh` does it too if mf isn't installed) |
 | each deploy | switch `current`, `wicket stop <run>`, `systemctl --user restart mf-wicket` | `wicket program deploy mf <manifest>` (the running mf gets SIGTERM, box stopped after 30 s, the new run starts when it ended) |
 | rollback | switch `current` back, restart the unit | `wicket program deploy mf <previous commit's manifest>`, then wait for it to hold the name |
-| `mf.yaml` | | `restart: { min_wait: 5s, max_wait: 1m }`; `accept_from` + `wicket-coordinator`, `microforge-coordinator`, `footprint-coordinator` (each covers its descendants) |
+| `mf.yaml` | | `restart: { min_wait: 5s, max_wait: 1m }`; `accept_from` + `wicket-coordinator`, `microforge-coordinator`, `footprint-coordinator`, `ducat-coordinator` (each covers its descendants) |
 
 Kept as they were: the CI drain taken before the restart (lease, renewed while waiting for room,
 turned off however deploy.sh ends), the room check (`mf-deploy-room-check` probe), the digest pin
@@ -36,7 +36,7 @@ starts until the old run has ended, and the zone's anti-affinity and `serve.lock
 holds the name again; it checks that A's manifest is deployed again after B's, that deploy.sh exits 1,
 that `deployed`/`current` stay on A and that the rollback's run holds the name. 8b: no previous
 manifest says so and exits 1. 9: first deploy installs (`--node home1`). 10: a manifest wicket refuses
-leaves everything as it was. Also checks `restart` and the three `accept_from` entries in mf.yaml.
+leaves everything as it was. Also checks `restart` and the four `accept_from` entries in mf.yaml.
 Health polling is bounded by `MF_DEPLOY_HEALTH_TRIES` (90) and `MF_DEPLOY_HEALTH_POLL_S` (2).
 
 ## Who may run it, and does it ask for a passkey?

@@ -2064,6 +2064,27 @@ fn warm_json(warm: &[Warm]) -> Value {
     warm.iter().map(|w| json!({ "path": w.path, "key": w.key, "publish": w.publish })).collect()
 }
 
+/// npm's registry host, whose fetch-box reach also allows the encoded slash in the first path
+/// segment: npm names a scoped package `/@scope%2fname` (wicket #664).
+const NPM_REGISTRY: &str = "registry.npmjs.org";
+
+/// A fetch box's reach rules: its hosts, GET and HEAD only; npm's registry also asks to decide an
+/// encoded slash in the first path segment as a slash. `decode_slash`: false for the one retry
+/// after wicket refuses a zone whose parent mf.yaml doesn't allow it (a rollback to an older
+/// mf.yaml still fetches crates and unscoped npm packages).
+fn reach_json(reach: &[String], decode_slash: bool) -> Value {
+    reach
+        .iter()
+        .map(|h| {
+            if decode_slash && h == NPM_REGISTRY {
+                json!({ "host": h, "methods": ["GET", "HEAD"], "decode_slash": [1] })
+            } else {
+                json!({ "host": h, "methods": ["GET", "HEAD"] })
+            }
+        })
+        .collect()
+}
+
 /// What `spawn` is asked for a box (factored out so a test reads every kind of box's zone, mf-200p).
 pub(crate) fn spawn_args(gateway: &str, feed_port: u16, child: &Child, secret: &str, box_timeout: Duration) -> Value {
     let mut args = json!({
@@ -2089,7 +2110,7 @@ pub(crate) fn spawn_args(gateway: &str, feed_port: u16, child: &Child, secret: &
         args["zone"]["warm"] = warm_json(child.warm);
     }
     if !child.reach.is_empty() {
-        args["zone"]["reach"] = child.reach.iter().map(|h| json!({ "host": h, "methods": ["GET", "HEAD"] })).collect();
+        args["zone"]["reach"] = reach_json(child.reach, true);
     }
     if let Some(z) = child.zone.and_then(Value::as_object) {
         for (k, v) in z {
@@ -2850,6 +2871,14 @@ fn cpus_reserve_refused(s: &str) -> bool {
 /// empty segment, and a zone declaration ahead of the nodes, each stopped every job box at start).
 fn warm_refused(s: &str) -> bool {
     s.contains("warm directory")
+}
+
+/// wicket's refusal of a fetch box's reach with `decode_slash` when the parent mf.yaml doesn't
+/// allow it (a rollback to an older mf.yaml): "reach rule N: decode_slash segment 1 for <host>:
+/// this zone doesn't decide an encoded slash there". Asking again once without it keeps crates and
+/// unscoped npm packages fetching. Only a refusal naming decode_slash counts.
+fn decode_slash_refused(s: &str) -> bool {
+    s.contains("decode_slash")
 }
 
 /// Whether a box was refused for something that frees up: room on its node, one of this box's
@@ -5243,6 +5272,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
     let mut args = spawn_args(&r.gateway, feed.port, child, &box_secret, box_timeout);
     args["name"] = json!(name);
     let asked: Vec<Warm> = child.warm.to_vec();
+    let mut decode_slash = child.reach.iter().any(|h| h == NPM_REGISTRY);
     let said = loop {
         match call(&r.gateway, "spawn", args.clone(), SPAWN_CALL_TIMEOUT) {
             // wicket's control host is away and the spawn is queued (q-...), with no run id: a
@@ -5278,6 +5308,16 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
                 if let Some(z) = args["zone"].as_object_mut() {
                     z.remove("warm");
                 }
+            }
+            // A fetch box reaching npm's registry with decode_slash needs mf.yaml's own rule to
+            // allow it (wicket's subset rule). An older mf.yaml without it (a rollback) refuses
+            // the child's zone: ask again once without it, saying so in the job log.
+            Err(e) if decode_slash && decode_slash_refused(&format!("{e:#}")) => {
+                let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
+                let mut f = log.lock().unwrap();
+                append_log_best_effort(&mut f, &format!("microforge: wicket refused its fetch box's decode_slash reach ({detail}); asking again once without it: scoped npm packages may fail\n"));
+                args["zone"]["reach"] = reach_json(child.reach, false);
+                decode_slash = false;
             }
             // A GitHub box no node will ever take (each refuses it for its CA, say: mf-200p) is not
             // waited for: its job runs here, and GitHub goes off (ci_github::send).

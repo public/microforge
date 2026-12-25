@@ -494,7 +494,8 @@ git config --global credential.https://home1.local:20000.helper \
 - **Human-only paths (mf-spl.1, mf-spl.6).** `.mf/policy.toml` on main lists paths a merge may
   change only with a person's passkey approval: `human_only = [".mf/workflows/**",
   "deploy/wicket/program/release.toml", "deploy/wicket/deploy.sh", "deploy/wicket/mf.yaml",
-  "deploy/wicket/build.sh", "deploy/verify-release.sh", "deploy/release-signing.pub"]` (`**` any
+  "deploy/wicket/build.sh", "deploy/verify-release.sh", "deploy/release-signing.pub",
+  "deploy/wicket/program/github.toml"]` (`**` any
   segments, `*` within one). The policy file itself always is. `mf merge` of a branch that changes
   one is held, and asks the token's person to approve exactly that merge (repo, branch, commit and
   paths) at a link; once approved, the same `mf merge` goes through, and the audit names the
@@ -572,7 +573,8 @@ git config --global credential.https://home1.local:20000.helper \
   repos, case-insensitive) sends nothing to GitHub; its test jobs run here with a line in the
   job's log, and `push_main` pushes nothing and says why in `mf mirror status` and the behind
   notice. The list is read at every use, so a change needs no restart. The shipped
-  `deploy/wicket/program/github.toml` names `microforge = "public/microforge"` alone. It sends
+  `deploy/wicket/program/github.toml` names `microforge = "public/microforge"`,
+  `ducat = "public/ducat"` and `oval = "public/oval"`. It sends
   those jobs of a branch or queue candidate to that GitHub repo: mf
   pushes one commit without parents, dated 1970, the tested tree with `.github/` replaced by main's
   `.mf/workflows/github/mf.yml` (the wrapper, human-only) and the job's script in `.mf-github/`, to
@@ -600,17 +602,18 @@ git config --global credential.https://home1.local:20000.helper \
   alone has GitHub's reach, of the setting's repo only (`/<repo>.git/info/refs` and
   `/<repo>.git/git-receive-pack` on github.com, GET under `/repos/<repo>/` on api.github.com, GET on
   `*.blob.core.windows.net` for the job logs) and the token `github-write-pat` that wicket adds on
-  those same paths; no job box has either (a test checks). mf's own zone must hold the same, or
-  wicket refuses the box. The box sends its `result.json` back; mf takes a verdict only of its own
-  commit and branch. A box that ends without one, or waits over 10 minutes for room, means the job
-  runs here. If wicket refuses the box for a reason that lasts (its zone is beyond mf's: the reach
-  and token are added by hand after the deploy; or every node refuses it, as one whose CA doesn't
-  cover GitHub's hosts does), or mf's sandbox isn't `spawn`, mf's log says so in one line, GitHub is
-  off for that repo for an hour, and its jobs run here with no box asked for. Nodes short only of
-  room never turn it off. At most `[ci.spawn] github_boxes` (default 6; 0 sends nothing) run at
-  once, past which a job runs here: each is one of mf's children while it waits for GitHub, so six
-  of them leave job boxes ten of the manifest's 16 `max_children`. An mf restart ends a GitHub box
-  with its run, which is queued again; the next box deletes the branch it left.
+  those same paths; no job box has either (a test checks). mf's own zone must hold the same, for
+  every repo `github.toml` lists, or wicket refuses the box. The box sends its `result.json` back;
+  mf takes a verdict only of its own commit and branch. A box that ends without one, or waits over
+  10 minutes for room, means the job runs here. If wicket refuses the box for a reason that lasts
+  (its zone is beyond mf's: the reach and token are added by hand after the deploy; or every node
+  refuses it, as one whose CA doesn't cover GitHub's hosts does), or mf's sandbox isn't `spawn`, mf's
+  log says so in one line, GitHub is off for that repo for an hour, and its jobs run here with no
+  box asked for. Nodes short only of room never turn it off. At most `[ci.spawn] github_boxes`
+  (default 6; 0 sends nothing) run at once, past which a job runs here: each is one of mf's
+  children while it waits for GitHub, so six of them leave job boxes ten of the manifest's 16
+  `max_children`. An mf restart ends a GitHub box with its run, which is queued again; the next
+  box deletes the branch it left.
 - `mf merge` moves `main` only to a commit with a `pass` CI note, as a fast-forward. Reviews
   (approve, changes, request) are notes for whoever reads them; they don't hold `main`.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an

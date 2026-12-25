@@ -85,8 +85,11 @@ if signs_mf; then
   # not against a commit that itself swaps the pin. Pin changes therefore need normal review (and
   # key rotations go through the server's [release] configuration/vault, with the pin updated in
   # the same reviewed change).
+  # The claims must be this repository, main's ref, the mf-ci environment and exactly the commit
+  # being built; another repo, ref, environment or commit is refused (the same rule as
+  # src/release.rs). The verifier is the one from this same commit, like the pin above.
   git -C "$repo" show "$sha:deploy/release-signing.pub" > "$tmp/release-signing.pub"
-  sh "$here/../verify-release.sh" "$tmp/release-signing.pub" "$tmp/mf" "$tmp/mf.sig" mf || {
+  sh "$here/../verify-release.sh" "$tmp/release-signing.pub" "$tmp/mf" "$tmp/mf.sig" mf --claim-repo microforge --ref refs/heads/main --environment mf-ci --commit "$sha" || {
     echo "build: mf for $sha is not signed by the pinned release key" >&2; exit 1; }
 fi
 (cd "$tmp" && sha256sum -c --quiet mf.sha256) || { echo "build: mf for $sha doesn't match its sha256" >&2; exit 1; }

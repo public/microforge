@@ -150,6 +150,21 @@ fn without_push_main_on_main_no_box_starts_and_nothing_is_kept() {
 }
 
 #[test]
+fn a_listed_repo_without_a_github_setting_does_nothing_at_all() {
+    // The server's github.toml names the repo, but main has no .mf/github.toml: no box, no state,
+    // no status line, no notice.
+    let f = fx();
+    std::fs::write(f.forge.root.config.with_file_name(REPOS_FILE), "[repos]\nr = \"public/microforge\"\n").unwrap();
+    f.commit("main", None, "a.rs");
+    let told = RefCell::new(vec![]);
+    tick(&f.forge.root, "r", 0, &|_, _, _| panic!("no push-main box"), &|kind, summary, _| told.borrow_mut().push(format!("{kind}: {summary}"))).unwrap();
+    let c = crate::store::open(&f.forge.root.dir).unwrap();
+    assert_eq!(load(&c, "r").unwrap(), State::default());
+    assert!(status(&f.forge.root, Some("r")).unwrap().is_empty());
+    assert!(told.borrow().is_empty());
+}
+
+#[test]
 fn a_push_of_main_pushes_main_alone_and_a_job_never_pushes_main() {
     let req = BoxRequest { repo: "o/r".into(), branch: "main".into(), commit: "a".repeat(40), bundle: "main.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: true };
     req.check().unwrap();

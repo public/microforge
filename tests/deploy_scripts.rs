@@ -81,6 +81,171 @@ fn ci_tests_runs_prior_failures_first_and_stops_a_failing_bisect() {
 }
 
 #[test]
+fn github_repos_each_have_their_reach_and_token_in_mf_yaml() {
+    // The server's github.toml and mf.yaml hold the same list: each listed repo has its two
+    // GitHub reach rules and its two delegate_inject rules, in the same shape and order (github.com
+    // then api.github.com), and mf.yaml grants GitHub to no other repo.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repos_text = std::fs::read_to_string(root.join("deploy/wicket/program/github.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&repos_text).unwrap();
+    let repos = doc.get("repos").and_then(|r| r.as_table()).expect("github.toml [repos]");
+    let mut listed: Vec<(String, String)> = repos
+        .iter()
+        .map(|(name, gh)| (name.clone(), gh.as_str().expect("repo value is a string").to_string()))
+        .collect();
+    listed.sort();
+    assert!(!listed.is_empty(), "github.toml lists at least one repo");
+
+    let mf_text = std::fs::read_to_string(root.join("deploy/wicket/mf.yaml")).unwrap();
+    let mf: serde_yaml::Value = serde_yaml::from_str(&mf_text).unwrap();
+    let zone = serde_json::to_value(mf.get("zone").expect("mf.yaml zone")).unwrap();
+    let reach = zone["reach"].as_array().expect("zone.reach");
+    let inject = zone["delegate_inject"].as_array().expect("zone.delegate_inject");
+    let accept: Vec<&str> = zone["accept_from"].as_array().expect("zone.accept_from").iter().map(|v| v.as_str().unwrap()).collect();
+    for z in ["wicket-coordinator", "microforge-coordinator", "footprint-coordinator", "ducat-coordinator"] {
+        assert!(accept.contains(&z), "accept_from has {z}: {accept:?}");
+    }
+    let npm = reach.iter().find(|r| r["host"] == "registry.npmjs.org").expect("npm registry reach rule");
+    assert_eq!(npm["methods"], serde_json::json!(["GET", "HEAD"]));
+    assert_eq!(npm["decode_slash"], serde_json::json!([1]), "npm names scoped packages /@scope%2fname: {npm}");
+
+    let mut want_reach = vec![];
+    let mut want_inject = vec![];
+    for (_, gh) in &listed {
+        let gh_paths = serde_json::json!([format!("/{gh}.git/info/refs"), format!("/{gh}.git/git-receive-pack")]);
+        let api_paths = serde_json::json!([format!("/repos/{gh}"), format!("/repos/{gh}/**")]);
+        let r_gh = serde_json::json!({ "host": "github.com", "methods": ["GET", "POST"], "paths": gh_paths, "allow_dangerous": true });
+        let r_api = serde_json::json!({ "host": "api.github.com", "methods": ["GET"], "paths": api_paths });
+        let i_gh = serde_json::json!({ "host": "github.com", "header": "Authorization", "format": "Basic {basic:x-access-token}", "secret": "github-write-pat", "paths": gh_paths });
+        let i_api = serde_json::json!({ "host": "api.github.com", "header": "Authorization", "format": "Bearer {secret}", "secret": "github-write-pat", "paths": api_paths });
+        let ig = reach.iter().position(|r| r == &r_gh).unwrap_or_else(|| panic!("no github.com reach for {gh}: {reach:?}"));
+        let ia = reach.iter().position(|r| r == &r_api).unwrap_or_else(|| panic!("no api.github.com reach for {gh}: {reach:?}"));
+        assert_eq!(ia, ig + 1, "the two reach rules for {gh} stand together, github.com then api.github.com: {reach:?}");
+        let jg = inject.iter().position(|r| r == &i_gh).unwrap_or_else(|| panic!("no github.com inject for {gh}: {inject:?}"));
+        let ja = inject.iter().position(|r| r == &i_api).unwrap_or_else(|| panic!("no api.github.com inject for {gh}: {inject:?}"));
+        assert_eq!(ja, jg + 1, "the two inject rules for {gh} stand together, github.com then api.github.com: {inject:?}");
+        want_reach.extend([r_gh, r_api]);
+        want_inject.extend([i_gh, i_api]);
+    }
+    let got_gh: Vec<&serde_json::Value> = reach.iter().filter(|r| matches!(r["host"].as_str(), Some("github.com" | "api.github.com"))).collect();
+    assert_eq!(got_gh.len(), want_reach.len(), "mf.yaml reaches GitHub only for github.toml's repos: {got_gh:?}");
+    for rule in &want_reach {
+        assert_eq!(reach.iter().filter(|r| *r == rule).count(), 1, "once: {rule}");
+    }
+    let got_inject: Vec<&serde_json::Value> = inject.iter().filter(|r| matches!(r["host"].as_str(), Some("github.com" | "api.github.com"))).collect();
+    assert_eq!(got_inject.len(), want_inject.len(), "mf.yaml injects the GitHub token only for github.toml's repos: {got_inject:?}");
+    for rule in &want_inject {
+        assert_eq!(inject.iter().filter(|r| *r == rule).count(), 1, "once: {rule}");
+    }
+}
+
+#[test]
+fn verify_release_checks_given_claims_and_names_omitted_ones_as_not_checked() {
+    // verify-release.sh compares the claims it is given, names each omitted claim as not checked
+    // on stderr, and keeps old callers working. The build gives all four.
+    use base64::Engine;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("deploy/verify-release.sh");
+    let build = std::fs::read_to_string(root.join("deploy/wicket/build.sh")).unwrap();
+    assert!(build.contains("--claim-repo microforge --ref refs/heads/main --environment mf-ci --commit \"$sha\""), "build.sh checks all four claims");
+    assert!(build.contains("sh \"$here/../verify-release.sh\""), "build.sh runs the verify-release.sh beside it, from its own commit");
+    let run = |args: &[&std::ffi::OsStr]| -> std::process::Output { Command::new("sh").arg(&script).args(args).output().unwrap() };
+    let t = tempfile::tempdir().unwrap();
+    let key = t.path().join("key.pem");
+    let o = Command::new("openssl").args(["genpkey", "-algorithm", "ED25519", "-out"]).arg(&key).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let pubpem = t.path().join("release-signing.pub");
+    let o = Command::new("openssl").args(["pkey", "-in"]).arg(&key).args(["-pubout", "-out"]).arg(&pubpem).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let pubder = Command::new("openssl").args(["pkey", "-pubin", "-in"]).arg(&pubpem).args(["-outform", "DER"]).output().unwrap();
+    assert!(pubder.status.success());
+    let raw_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pubder.stdout[pubder.stdout.len() - 32..]);
+    let art = t.path().join("mf");
+    let bytes = b"#!/bin/sh\necho mf\n";
+    std::fs::write(&art, bytes).unwrap();
+    let sha = sha256_hex(bytes);
+    let commit = "c".repeat(40);
+    let other = "d".repeat(40);
+    let base_claims = |repo: &str, git_ref: &str, env: &str, commit: &str| {
+        serde_json::json!({
+            "v": 1, "artifact": "mf", "sha256": sha, "repo": repo, "commit": commit, "ref": git_ref,
+            "workflow": ".mf/workflows/build.yml", "run_id": 9, "run_attempt": 1, "environment": env, "signed_at": 1_800_000_000u64
+        })
+    };
+    let sign = |claims: &serde_json::Value, tag: &str| -> std::path::PathBuf {
+        let payload = serde_json::to_vec(claims).unwrap();
+        let mut msg = b"wicket-ci-release-v1\0".to_vec();
+        msg.extend_from_slice(&payload);
+        let msgfile = t.path().join(format!("{tag}.msg"));
+        let sigbin = t.path().join(format!("{tag}.bin"));
+        let sigfile = t.path().join(format!("{tag}.sig"));
+        std::fs::write(&msgfile, &msg).unwrap();
+        let o = Command::new("openssl").args(["pkeyutl", "-sign", "-rawin", "-inkey"]).arg(&key).arg("-in").arg(&msgfile).arg("-out").arg(&sigbin).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(std::fs::read(&sigbin).unwrap());
+        let payload64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload);
+        let json = serde_json::json!({ "alg": "ed25519", "key": raw_key, "payload": payload64, "sha256": sha, "sig": sig });
+        std::fs::write(&sigfile, serde_json::to_string(&json).unwrap()).unwrap();
+        sigfile
+    };
+    let good = sign(&base_claims("microforge", "refs/heads/main", "mf-ci", &commit), "good");
+    let out = |sig: &Path, extra: &[&str]| -> std::process::Output {
+        let mut args: Vec<&std::ffi::OsStr> = vec![pubpem.as_os_str(), art.as_os_str(), sig.as_os_str(), std::ffi::OsStr::new("mf")];
+        args.extend(extra.iter().map(|s| std::ffi::OsStr::new(*s)));
+        run(&args)
+    };
+    // Old callers (three or four arguments) keep working; each omitted claim is named as not checked.
+    let o = out(&good, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let err = String::from_utf8_lossy(&o.stderr);
+    for line in ["repo: microforge (not checked)", "ref: refs/heads/main (not checked)", "environment: mf-ci (not checked)"] {
+        assert!(err.contains(line), "{err}");
+    }
+    assert!(err.contains(&format!("commit: {commit} (not checked)")), "{err}");
+    let no_name = run(&[pubpem.as_os_str(), art.as_os_str(), good.as_os_str()]);
+    assert!(no_name.status.success(), "{}", String::from_utf8_lossy(&no_name.stderr));
+    // All four given: the right claims pass and nothing is called unchecked.
+    let all = out(&good, &["--claim-repo", "microforge", "--ref", "refs/heads/main", "--environment", "mf-ci", "--commit", &commit]);
+    assert!(all.status.success(), "{}", String::from_utf8_lossy(&all.stderr));
+    assert!(!String::from_utf8_lossy(&all.stderr).contains("not checked"), "{all:?}");
+    // Each wrong claim is refused naming both values; repo, ref, environment, commit is the order.
+    for (name, sig) in [
+        ("repo", sign(&base_claims("wicket", "refs/heads/main", "mf-ci", &commit), "wrong-repo")),
+        ("ref", sign(&base_claims("microforge", "refs/heads/other", "mf-ci", &commit), "wrong-ref")),
+        ("environment", sign(&base_claims("microforge", "refs/heads/main", "other-ci", &commit), "wrong-env")),
+        ("commit", sign(&base_claims("microforge", "refs/heads/main", "mf-ci", &other), "wrong-commit")),
+    ] {
+        let o = out(&sig, &["--claim-repo", "microforge", "--ref", "refs/heads/main", "--environment", "mf-ci", "--commit", &commit]);
+        assert!(!o.status.success(), "wrong {name} passes: {}", String::from_utf8_lossy(&o.stderr));
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(&format!("{name} is")) && err.contains("expected"), "{name}: {err}");
+    }
+    let all_wrong = sign(&base_claims("wicket", "refs/heads/other", "other-ci", &other), "all-wrong");
+    let o = out(&all_wrong, &["--claim-repo", "microforge", "--ref", "refs/heads/main", "--environment", "mf-ci", "--commit", &commit]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("repo is 'wicket'") && !err.contains("ref is"), "first mismatch in order is named: {err}");
+    // An option given with an empty value is a usage error, never "not checked"; omitted is not that.
+    for extra in [&["--commit", ""][..], &["--commit="], &["--claim-repo", ""], &["--ref="], &["--environment", ""], &["--commit"]] {
+        let o = out(&good, extra);
+        assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("usage"), "{extra:?}");
+    }
+    // A missing or non-string claim is a mismatch, never fine.
+    let mut missing = base_claims("microforge", "refs/heads/main", "mf-ci", &commit);
+    missing.as_object_mut().unwrap().remove("environment");
+    let sig = sign(&missing, "missing");
+    let o = out(&sig, &["--environment", "mf-ci"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("environment is missing") && err.contains("mf-ci"), "{err}");
+    let mut not_str = base_claims("microforge", "refs/heads/main", "mf-ci", &commit);
+    not_str["repo"] = serde_json::json!(42);
+    let sig = sign(&not_str, "not-str");
+    let o = out(&sig, &["--claim-repo", "microforge"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("repo is 42") && err.contains("not a string"), "{err}");
+}
+
+#[test]
 fn the_deploy_room_preflight_handles_no_room_and_room() {
     // mf-8o9.4: deploy.sh probes for room; on no room it turns CI's drain on, waits for the probe
     // to pass, then deploys and turns the drain off however it ends. The fakes cover git, sg,
