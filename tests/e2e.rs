@@ -3238,7 +3238,7 @@ fn a_merge_closes_its_issue_and_tells_its_owner_unless_it_is_an_epic_or_has_open
         ("mf-23", "feature", "dev1", "open"),
         ("mf-23.1", "task", "dev1", "closed"),
     ] {
-        issues.lock().unwrap().insert(id.into(), serde_json::json!({ "id": id, "title": id, "status": status, "issue_type": kind, "assignee": assignee }));
+        issues.lock().unwrap().insert(id.into(), serde_json::json!({ "id": id, "title": id, "status": status, "issue_type": kind, "assignee": assignee, "updated_at": "2020-01-01T00:00:00Z", "revision": "10" }));
     }
     let closes = std::sync::Arc::new(WaitVec::<(String, serde_json::Value)>::default());
     let (is, cl) = (issues.clone(), closes.clone());
@@ -3255,6 +3255,8 @@ fn a_merge_closes_its_issue_and_tells_its_owner_unless_it_is_an_epic_or_has_open
                     let parent = path.split("parent=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
                     let items: Vec<serde_json::Value> = is.iter().filter(|(id, _)| id.starts_with(&format!("{parent}."))).map(|(_, v)| v.clone()).collect();
                     (200, serde_json::json!({ "items": items }))
+                } else if method == "GET" && path.starts_with("/v0/beads/issues/") && path.contains("/related?direction=out") {
+                    (200, serde_json::json!({ "items": [] }))
                 } else if method == "GET" && path.starts_with("/v0/beads/issues/") {
                     let id = path.trim_start_matches("/v0/beads/issues/");
                     match is.get(id) {

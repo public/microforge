@@ -213,6 +213,7 @@ mod tests {
             ("maintenance.rs", include_str!("maintenance.rs")),
             ("retention.rs", include_str!("retention.rs")),
             ("ci.rs", include_str!("ci.rs")),
+            ("issues.rs", include_str!("issues.rs")),
         ] {
             assert!(src.contains("crate::serve_lock::as_leader("), "{file}'s singleton loop doesn't go through as_leader");
         }

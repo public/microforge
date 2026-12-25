@@ -1265,6 +1265,7 @@ fn run(cli: Cli) -> Result<i32> {
             ci_workers::spawn_worker(forge.clone(), ci.jobs);
             ci::spawn_scheduler(forge.clone());
             watch::spawn(forge.clone());
+            issues::spawn_outbox(forge.root.clone());
             merge_queue::spawn(forge.clone());
             forge::spawn_queue_warmer(forge.clone());
             // Copies review notes into review refs, once per repo (mf-t50.1), off the start's path.

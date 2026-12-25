@@ -222,6 +222,29 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "first_at", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS main_failure (repo TEXT NOT NULL, key TEXT NOT NULL, issue TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, key))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS issue_ci (repo TEXT NOT NULL, git_ref TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
+    // Beads notices that must survive a restart (mf-vz3g): a merge row written on the merge
+    // path, and the merge comment, close and "left open because" comment it becomes. A row is
+    // removed once delivered (or finally refused); rows older than seven days expire with a log.
+    retry_busy(|| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS issue_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                issue TEXT,
+                git_ref TEXT,
+                sha TEXT,
+                actor TEXT,
+                previous_main TEXT,
+                text TEXT,
+                branch_named INTEGER NOT NULL DEFAULT 0,
+                at INTEGER NOT NULL,
+                UNIQUE (repo, kind, key)
+             )",
+        )
+    })
+    .with_context(|| format!("setting up {}", path.display()))?;
     // Flaky tests counted over time (mf-wqy.1): one row per test per repo, how many runs it
     // passed only on retry, its total retries, and where/when it was last seen.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS flaky_tests (repo TEXT NOT NULL, test TEXT NOT NULL, file TEXT, line INTEGER, count INTEGER NOT NULL, retries INTEGER NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, last_run INTEGER NOT NULL, last_job TEXT NOT NULL, PRIMARY KEY (repo, test))")).with_context(|| format!("setting up {}", path.display()))?;
@@ -2506,6 +2529,132 @@ pub fn branch_owners(c: &Connection, repo: &str) -> Result<std::collections::Has
         out.insert(git_ref, actor);
     }
     Ok(out)
+}
+
+/// One pending Beads notice in `issue_outbox` (mf-vz3g): a merge event (expanded once into its
+/// comment and close rows), a comment, or a close whose checks are run again when it is retried.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboxRow {
+    pub id: i64,
+    pub repo: String,
+    pub kind: String,
+    pub key: String,
+    pub issue: Option<String>,
+    pub git_ref: Option<String>,
+    pub sha: Option<String>,
+    pub actor: Option<String>,
+    pub previous_main: Option<String>,
+    pub text: Option<String>,
+    pub branch_named: bool,
+    pub at: i64,
+}
+
+const OUTBOX_COLS: &str = "id, repo, kind, key, issue, git_ref, sha, actor, previous_main, text, branch_named, at";
+
+fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
+    Ok(OutboxRow {
+        id: r.get(0)?,
+        repo: r.get(1)?,
+        kind: r.get(2)?,
+        key: r.get(3)?,
+        issue: r.get(4)?,
+        git_ref: r.get(5)?,
+        sha: r.get(6)?,
+        actor: r.get(7)?,
+        previous_main: r.get(8)?,
+        text: r.get(9)?,
+        branch_named: r.get::<_, i64>(10)? != 0,
+        at: r.get(11)?,
+    })
+}
+
+/// Records a merge event durably (mf-vz3g). `key` is unique per repo and kind.
+#[allow(clippy::too_many_arguments)]
+pub fn outbox_merge(c: &Connection, repo: &str, issue: &str, git_ref: &str, sha: &str, actor: &str, previous_main: Option<&str>, branch_named: bool, at: i64) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO issue_outbox (repo, kind, key, issue, git_ref, sha, actor, previous_main, branch_named, at) VALUES (?1, 'merge', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![repo, sha, issue, git_ref, sha, actor, previous_main, branch_named as i64, at],
+    )?;
+    Ok(())
+}
+
+/// Queues an issue comment; the same (repo, key) is queued once only.
+pub fn outbox_comment(c: &Connection, repo: &str, key: &str, issue: &str, text: &str, sha: Option<&str>, at: i64) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO issue_outbox (repo, kind, key, issue, sha, text, at) VALUES (?1, 'comment', ?2, ?3, ?4, ?5, ?6)",
+        params![repo, key, issue, sha, text, at],
+    )?;
+    Ok(())
+}
+
+/// Queues a close to check again and try; the same (repo, key) is queued once only.
+#[allow(clippy::too_many_arguments)]
+pub fn outbox_close(c: &Connection, repo: &str, key: &str, issue: &str, reason: &str, sha: &str, branch_named: bool, at: i64) -> Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO issue_outbox (repo, kind, key, issue, text, sha, branch_named, at) VALUES (?1, 'close', ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![repo, key, issue, reason, sha, branch_named as i64, at],
+    )?;
+    Ok(())
+}
+
+/// Every pending row, oldest first.
+pub fn outbox_rows(c: &Connection) -> Result<Vec<OutboxRow>> {
+    let q = format!("SELECT {OUTBOX_COLS} FROM issue_outbox ORDER BY id");
+    let mut st = c.prepare(&q)?;
+    let rows = st.query_map([], outbox_row)?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+pub fn outbox_delete(c: &Connection, id: i64) -> Result<()> {
+    c.execute("DELETE FROM issue_outbox WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Drops rows older than `cutoff`, returning them in id order so each can be logged once.
+pub fn outbox_expire(c: &Connection, cutoff: i64) -> Result<Vec<OutboxRow>> {
+    let q = format!("SELECT {OUTBOX_COLS} FROM issue_outbox WHERE at < ?1 ORDER BY id");
+    let expired: Vec<OutboxRow> = {
+        let mut st = c.prepare(&q)?;
+        let rows = st.query_map([cutoff], outbox_row)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if !expired.is_empty() {
+        c.execute("DELETE FROM issue_outbox WHERE at < ?1", [cutoff])?;
+    }
+    Ok(expired)
+}
+
+fn outbox_tx(c: &Connection, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    match f() {
+        Ok(()) => c.execute_batch("COMMIT").map_err(Into::into),
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Expands a merge row once into its merge comment and close, and removes the merge row, in one
+/// transaction. The comment is inserted first so it is always delivered before the close.
+#[allow(clippy::too_many_arguments)]
+pub fn outbox_expand_merge(c: &Connection, merge_id: i64, repo: &str, issue: &str, sha: &str, comment_key: &str, comment: &str, close_key: &str, reason: &str, branch_named: bool, at: i64) -> Result<()> {
+    outbox_tx(c, || {
+        c.execute("DELETE FROM issue_outbox WHERE id = ?1", [merge_id])?;
+        outbox_comment(c, repo, comment_key, issue, comment, Some(sha), at)?;
+        outbox_close(c, repo, close_key, issue, reason, sha, branch_named, at)?;
+        Ok(())
+    })
+}
+
+/// Replaces a close row by one "left open because …" comment row, in one transaction.
+pub fn outbox_left_open(c: &Connection, close_id: i64, repo: &str, issue: &str, sha: &str, text: &str, at: i64) -> Result<()> {
+    outbox_tx(c, || {
+        c.execute("DELETE FROM issue_outbox WHERE id = ?1", [close_id])?;
+        let key = format!("leftopen:{issue}:{sha}");
+        outbox_comment(c, repo, &key, issue, text, Some(sha), at)?;
+        Ok(())
+    })
 }
 
 pub fn issue_ci_state(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {

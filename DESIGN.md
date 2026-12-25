@@ -327,7 +327,10 @@ is still process-local, and why it's safe while there is one process:
 | `forge.rs` `QUEUE_BUILDS` | (tests only) how many queue builds each repo has had | tests | tests |
 | `forge.rs` `BOARD_BUILD_TEST` | (tests only) per-repo board builds in flight/peak/count | tests | tests |
 | `forge.rs` `BOARD_TEST_HOLDS` | (tests only) per-repo board build hold points: the build signals it reached the hold and waits until the test releases it, so ordering assertions need no wall-clock delays | tests | tests |
-| `issues.rs` `LINKS` | each repo's bd serve URL once linked, or when to try linking again (mf-tj0.7) | none: each process links on its own (one link per box) | none needed |
+| `issues.rs` `LINKS` | each repo's bd serve URL once linked, its one link attempt at a time, and its backoff until the next (mf-tj0.7, mf-vz3g) | none: each process links on its own (one link per box) | none needed |
+| `issues.rs` `OUTBOX_WAKE` | wakes the one Beads outbox worker, counting wakes so a merge between a drain and its wait is not missed (mf-vz3g) | one worker per mf serve, leader only | the durable rows in mf.db's issue_outbox; each process's worker drains them |
+| `issues.rs` `TEST_CLOCK` | (tests only) the injected clock for link backoff and retry waits | tests | tests |
+| `issues.rs` `TEST_LINK` | (tests only) the injected link result for Beads link and outbox tests | tests | tests |
 | `lfs.rs` `UPLOADS` | each upload's step times for the rolling summary (mf-1l2.10), by data root | one mf serve serves one root, and a summary only measures; `mf lfs status` reads the last announced one from mf.db | each process measures its own |
 | `logstream.rs` `OPEN` | how many log streams this process has open (mf-huo), to cap them | per process by design: each caps its own | none needed |
 | `watch.rs` `OPEN` | how many watch streams this process has open (mf-83s) | per process by design: each caps its own open streams | none needed |

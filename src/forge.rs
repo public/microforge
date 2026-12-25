@@ -1120,6 +1120,10 @@ impl Forge {
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
+        // Record the merge for its Beads comment and close now, directly after main moved and
+        // before archiving or the audit (mf-vz3g): a restart right after this merge still posts
+        // and closes once. A failure here is one log line and the merge still answers as merged.
+        crate::issues::record_merge(&self.root, repo_name, &full, &sha, &p.actor(), main.as_deref(), chrono::Utc::now().timestamp());
         mark_queue_dirty(&self.root.dir, repo_name);
         // Main as it was before this merge (mf-spl.6): the workflows a publishing job on main
         // runs from, so a branch can't change what gets signed by merging.
@@ -1144,9 +1148,6 @@ impl Forge {
             eprintln!("mf merge: queueing main's run: {e:#}");
         }
         let issue = issue_of(&full);
-        // On its issue (mf-tj0.7): what merged and what now needs main. Closing stays the
-        // coordinator's, against the done-when.
-        crate::issues::merged(&self.root, repo_name, &full, &sha, &p.actor(), main.as_deref());
         // The branch's review is closed: its name's next review starts a new one (mf-t50.1).
         let change = crate::change_requests::Change { repo: repo_name.to_string(), git_ref: full.clone(), sha: sha.clone(), actor: p.actor(), queued_by: None };
         if let Err(e) = changes.landed(&change, &sha) {
