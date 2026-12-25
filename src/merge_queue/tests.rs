@@ -6156,3 +6156,67 @@ fn a_green_heads_when_green_request_moving_to_another_head_before_add_locked_rec
     assert_eq!(git::resolve(&f.bare, MAIN).unwrap(), main, "main did not move");
 }
 
+
+#[test]
+fn where_main_names_no_reviewers_anyones_changes_stops_a_queued_branch() {
+    // mf-u7z0 (ducat): queued, then "changes" from the maintainer who had approved it; main names
+    // no reviewers, so only an owner's verdict counted and it merged.
+    let branch = "agent/mf-u7z-stop";
+    let f = fx();
+    queued_approved(&f, branch, "u7z-stop");
+    step(&f.forge).unwrap();
+    let cand = f.entry(branch).sha.unwrap();
+    candidate_note(&f, &cand, "pass", 70, pass_job());
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    let said = f.forge.review_with_queue(&rev1(), "r", branch, "changes", Some("not yet".into()), true).unwrap();
+    assert_eq!(said["queue"], format!("{branch} is in the merge queue: this verdict takes it out before it merges"), "{said}");
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert!(e.state == "dropped" && e.why.contains("rev1") && e.why.contains("not yet"), "{e:?}");
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()));
+}
+
+#[test]
+fn where_main_names_no_reviewers_the_same_verdict_givers_later_approval_lets_it_go_on() {
+    let branch = "agent/mf-u7z-again";
+    let f = fx();
+    let head = queued_approved(&f, branch, "u7z-again");
+    step(&f.forge).unwrap();
+    candidate_note(&f, &head, "pass", 71, pass_job());
+    f.forge.review_with_queue(&rev1(), "r", branch, "changes", Some("not yet".into()), true).unwrap();
+    f.forge.review_with_queue(&rev1(), "r", branch, "approve", None, true).unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(f.entry(branch).state, "merged", "{:?}", f.entry(branch));
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(head.as_str()));
+}
+
+#[test]
+fn where_main_names_reviewers_an_unnamed_maintainers_changes_says_it_stops_nothing() {
+    let branch = "agent/mf-u7z-unnamed";
+    let f = two_reviewer_fixture();
+    let head = queued_approved(&f, branch, "u7z-unnamed");
+    step(&f.forge).unwrap();
+    candidate_note(&f, &head, "pass", 72, pass_job());
+    let other = Principal { agent: Some("other".into()), ..rev1() };
+    let said = f.forge.review_with_queue(&other, "r", branch, "changes", Some("no".into()), true).unwrap();
+    assert_eq!(said["queue"], format!("{branch} is in the merge queue, and this verdict does not stop it: only rev1, rev2 (the repo's reviewers) or an owner can"), "{said}");
+    step(&f.forge).unwrap();
+    assert_eq!(f.entry(branch).state, "merged", "{:?}", f.entry(branch));
+}
+
+#[test]
+fn where_main_names_no_reviewers_changes_lapses_a_when_green_request_and_says_so() {
+    let branch = "agent/mf-u7z-wg";
+    let full = format!("refs/heads/{branch}");
+    let f = fx();
+    let head = f.commit(branch, Some("main"), "u7z-wg");
+    // Nothing queued or asked for: the answer says nothing of the queue.
+    let said = f.forge.review_with_queue(&rev1(), "r", branch, "changes", Some("early".into()), true).unwrap();
+    assert!(said.get("queue").is_none(), "{said}");
+    add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    let said = f.forge.review_with_queue(&rev1(), "r", branch, "changes", Some("no".into()), true).unwrap();
+    assert_eq!(said["queue"], format!("{branch} is waiting to be queued when green: this verdict cancels that"), "{said}");
+    f.note_on(&head, &full, "pass", 73, "2999-01-01T00:00:00Z");
+    assert!(when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(), "not queued");
+    assert!(when_green_requests(&f.forge).unwrap().is_empty() && load(&f.forge).unwrap().is_empty());
+}

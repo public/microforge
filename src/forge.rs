@@ -1008,6 +1008,8 @@ impl Forge {
                 }
             }
         }
+        // What it does to the branch in the queue (mf-u7z0), read before anyone is told of it.
+        let queue = (verdict == "changes").then(|| crate::merge_queue::changes_effect(self, repo_name, &repo, &full, &sha, &review.actor, review.role)).flatten();
         if verdict == "changes" {
             crate::wake::review_changes(&self.root, repo_name, &full, &sha, &p.actor(), review.comments.as_deref().unwrap_or(""));
         } else if queues_branch {
@@ -1021,7 +1023,11 @@ impl Forge {
         if let Some(m) = moved {
             return Err(Error::BadRequest(m));
         }
-        Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
+        let mut out = json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit });
+        if let Some(q) = queue {
+            out["queue"] = json!(q);
+        }
+        Ok(out)
     }
 
     /// An approval of an earlier commit of the same branch whose human-only change is this one's

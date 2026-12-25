@@ -3164,6 +3164,32 @@ struct CountingVerdict {
     said: String,
 }
 
+/// Whether a verdict can stop a branch the queue holds or waits for: one of the repo's `reviewers`
+/// or an owner (mf-bi3l); where main names no reviewers, anybody's (mf-u7z0), since only those who
+/// may give verdicts on the repo can write one. Not what makes an approval count (`approval_of`).
+fn verdict_counts(conf: &crate::repoconf::RepoConfig, actor: &str, role: Role) -> bool {
+    conf.reviewers.is_empty() || conf.reviewers.iter().any(|a| a == actor) || role == Role::Owner
+}
+
+/// What a "changes" just given on `sha` does to a branch the queue holds, or waits to queue when
+/// green (mf-u7z0); None when it does neither.
+pub(crate) fn changes_effect(forge: &Forge, repo_name: &str, repo: &Path, full: &str, sha: &str, actor: &str, role: Role) -> Option<String> {
+    let queued = queued_refs(&forge.root, repo_name).contains(full);
+    if !queued && !when_green_for(forge, repo_name, full).ok().flatten().is_some_and(|w| w.sha == sha) {
+        return None;
+    }
+    let branch = full.trim_start_matches("refs/heads/");
+    let state = if queued { "is in the merge queue" } else { "is waiting to be queued when green" };
+    let conf = crate::repoconf::RepoConfig::load_or_default(repo);
+    Some(if !verdict_counts(&conf, actor, role) {
+        format!("{branch} {state}, and this verdict does not stop it: only {} (the repo's reviewers) or an owner can", conf.reviewers.join(", "))
+    } else if queued {
+        format!("{branch} {state}: this verdict takes it out before it merges")
+    } else {
+        format!("{branch} {state}: this verdict cancels that")
+    })
+}
+
 fn collect_counting(
     latest: &mut Vec<CountingVerdict>,
     reviews: &[crate::base::Review],
@@ -3177,7 +3203,7 @@ fn collect_counting(
         if r.sha != expected || !matches!(r.verdict.as_str(), "approve" | "changes") {
             continue;
         }
-        if !(conf.reviewers.contains(&r.actor) || r.role == Role::Owner) {
+        if !verdict_counts(conf, &r.actor, r.role) {
             continue;
         }
         let after = if all_after {

@@ -283,7 +283,10 @@ A drop sends `queue_dropped` through wicket to the agent that queued the branch 
 (the agent in its latest review request, else the issue's assignee in Beads, else its last pusher),
 not to the token's user; the message says who both are and which the receiver is. A push to a queued branch rebuilds its candidate.
 Once a branch is queued, a `changes` verdict from one of the repo's `reviewers` (or an owner) on its
-queued head, given after it was queued, stops it before its merge (mf-bi3l): the entry drops with
+queued head, given after it was queued, stops it before its merge (mf-bi3l). In a repo that names no
+`reviewers`, anybody's who may give verdicts there does (mf-u7z0); that makes no approval count that
+did not before. `mf review changes` on a branch that is queued, or waiting on `--when-green`, says
+whether the verdict stops it and, if not, who can. When it stops it, the entry drops with
 that reason, the queuer, owner and reviewer hear once, and the candidates behind it are rebuilt
 without it (a middle drop does not count as a bad batch verdict or a drop weight); before a
 covering pass merges anything, every entry it would cover is checked, so if one is blocked only

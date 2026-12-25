@@ -85,7 +85,8 @@ impl Client {
         )?;
         self.print(&v, |v| {
             let what = if verdict == "approve" { "approved" } else { "requested changes on" };
-            format!("{what} {} at {}", v["ref"].as_str().unwrap_or(""), v["sha"].as_str().unwrap_or(""))
+            let queue = v["queue"].as_str().map(|q| format!("\n{q}")).unwrap_or_default();
+            format!("{what} {} at {}{queue}", v["ref"].as_str().unwrap_or(""), v["sha"].as_str().unwrap_or(""))
         });
         Ok(())
     }
