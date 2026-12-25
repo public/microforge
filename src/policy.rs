@@ -4,7 +4,9 @@
 //! Everything else merges on green CI as before.
 //!
 //! ```toml
-//! human_only = [".mf/workflows/**", "deploy/wicket/program/release.toml"]
+//! human_only = [".mf/workflows/**", "deploy/wicket/program/release.toml", "deploy/wicket/deploy.sh",
+//!                "deploy/wicket/mf.yaml", "deploy/wicket/build.sh", "deploy/verify-release.sh",
+//!                "deploy/release-signing.pub"]
 //! ```
 //!
 //! The policy file is always human-only itself, so a branch can't loosen the rule it merges under.
@@ -503,6 +505,24 @@ mod tests {
         assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &real).unwrap(), vec![".mf/workflows/b\u{fffd}d.yml".to_string()]);
         let docs = put("agent/docs", b"docs/b\xffd.md");
         assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &docs).unwrap(), Vec::<String>::new(), "not protected: no matter");
+    }
+
+    #[test]
+    fn the_repos_policy_keeps_the_deploy_files_human_only_and_not_all_of_deploy() {
+        // The repo's real .mf/policy.toml (not a fixture policy): each of the five deploy files
+        // needs the passkey, the rest of deploy/ does not, and the old entries still hold.
+        let real = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(super::PATH)).unwrap();
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), super::PATH, &real);
+        let main = crate::git::resolve(&f.bare, "refs/heads/main").unwrap();
+        for path in ["deploy/wicket/deploy.sh", "deploy/wicket/mf.yaml", "deploy/wicket/build.sh", "deploy/verify-release.sh", "deploy/release-signing.pub", ".mf/workflows/ci.yml", ".mf/workflows/github/mf.yml", "deploy/wicket/program/release.toml", ".mf/policy.toml"] {
+            let sha = f.commit_file("agent/change", Some("main"), path, "changed\n");
+            assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &sha).unwrap(), vec![path.to_string()], "{path} must need the passkey");
+        }
+        for path in ["deploy/wicket/program/mf.toml", "deploy/wicket/program/mf-start", "deploy/ci-tests.sh", "deploy/backup.sh"] {
+            let sha = f.commit_file("agent/change", Some("main"), path, "changed\n");
+            assert!(super::human_only_changes(&f.bare, main.as_deref(), &sha).unwrap().is_empty(), "not all of deploy/ is human-only: {path} must merge on green CI");
+        }
     }
 
     #[test]

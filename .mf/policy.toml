@@ -2,8 +2,17 @@
 # for a person's passkey approval of exactly that merge; everything else merges on green CI.
 # Alex, 2026-12-02: the workflows, and the [release] config (the CI signing key). Alex,
 # 2026-12-12: [release] moved to its own file, so only that file is protected, not all of
-# mf.toml. This file is always human-only too.
+# mf.toml. Alex, 2026-12-22: deploy/wicket/deploy.sh (runs on home1 outside any box) and
+# deploy/wicket/mf.yaml (mf's access, secrets and limits), so a change to either can't go live
+# by itself after a merge; not all of deploy/. Alex, 2026-12-25: also deploy/wicket/build.sh,
+# deploy/verify-release.sh and deploy/release-signing.pub (run or read on home1 when deploying),
+# five in all; not all of deploy/. This file is always human-only too.
 human_only = [
   ".mf/workflows/**",
   "deploy/wicket/program/release.toml",
+  "deploy/wicket/deploy.sh",
+  "deploy/wicket/mf.yaml",
+  "deploy/wicket/build.sh",
+  "deploy/verify-release.sh",
+  "deploy/release-signing.pub",
 ]

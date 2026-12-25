@@ -474,7 +474,9 @@ git config --global credential.https://home1.local:20000.helper \
   (`actor`, `on_behalf_of`) and packages (`created_by`, `on_behalf_of`). An agent token made with
   `--agent <name>` acts as that agent on behalf of its `--user`; one without acts as the user.
 - **Human-only paths (mf-spl.1, mf-spl.6).** `.mf/policy.toml` on main lists paths a merge may
-  change only with a person's passkey approval: `human_only = [".mf/workflows/**", ...]` (`**` any
+  change only with a person's passkey approval: `human_only = [".mf/workflows/**",
+  "deploy/wicket/program/release.toml", "deploy/wicket/deploy.sh", "deploy/wicket/mf.yaml",
+  "deploy/wicket/build.sh", "deploy/verify-release.sh", "deploy/release-signing.pub"]` (`**` any
   segments, `*` within one). The policy file itself always is. `mf merge` of a branch that changes
   one is held, and asks the token's person to approve exactly that merge (repo, branch, commit and
   paths) at a link; once approved, the same `mf merge` goes through, and the audit names the

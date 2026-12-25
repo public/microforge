@@ -31,9 +31,11 @@
    commit on `main`, in the run its claims name, by the publishing job as `main` had it
    before that commit was merged (mf-spl.6): a branch can't change what is built and
    signed by merging, only what a later merge builds. It does not attest that anyone
-   reviewed the commit or the workflow change: a branch that changes `.mf/workflows/`
-   still merges on its own green CI, until such changes are human-only paths
-   (mf-spl.6's second part, with passkeys and policy).
+   reviewed the commit or the workflow change: that rests on such changes being human-only paths
+   (`.mf/workflows/**`, `deploy/wicket/program/release.toml`, `deploy/wicket/deploy.sh`,
+   `deploy/wicket/mf.yaml`, `deploy/wicket/build.sh`, `deploy/verify-release.sh` and
+   `deploy/release-signing.pub`), merged only with a person's passkey approval (mf-spl.6's second part,
+   with passkeys and policy).
 
 4. **CI can't grade itself.** Jobs come from the repo's `.mf/workflows/` and
    run in a sandbox. Only the worker outside it writes the CI note. The worker

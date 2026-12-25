@@ -227,8 +227,11 @@ timeout_s = 7200
 PATH = "/home/ci/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
 HOME = "/home/ci"
 
-# CI-signed releases (mf-22u): [release] is in release.toml beside this file, the one file the
-# merge policy keeps human-only (Alex, 2026-12-12), so the rest of this file merges on green CI.
+# CI-signed releases (mf-22u): [release] is in release.toml beside this file; the merge policy
+# keeps release.toml, .mf/workflows/**, deploy/wicket/deploy.sh, deploy/wicket/mf.yaml,
+# deploy/wicket/build.sh, deploy/verify-release.sh and deploy/release-signing.pub human-only
+# (deploy.sh, mf.yaml, Alex, 2026-12-22; the last three, Alex, 2026-12-25; not all of deploy/), so
+# the rest of this file merges on green CI.
 
 # Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day, plus the package files
 # the store lacks; the newest 14 tarballs kept there. The key is the vault secret mf.yaml mounts
