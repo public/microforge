@@ -314,6 +314,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     // found a ref reaching the object (mf-1l2.6), so the grace runs from its upload until then.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_objects (repo TEXT NOT NULL, oid TEXT NOT NULL, size INTEGER NOT NULL, added TEXT NOT NULL, seen TEXT, PRIMARY KEY (repo, oid))")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "lfs_objects", "seen", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    // By oid alone, as a GC pass and an upload look them up (mf-yxfb): the key starts with the
+    // repo, so without this each such statement read the whole table, a write under the lock.
+    retry_busy(|| c.execute_batch("CREATE INDEX IF NOT EXISTS lfs_objects_oid ON lfs_objects (oid)")).with_context(|| format!("setting up {}", path.display()))?;
     // The last LFS GC pass (mf-1l2.5): when it ran and what it removed, which `mf lfs status`
     // reports. One row, replaced by each pass: only the newest one is worth keeping, and a row
     // already present when a restored mf.db arrives must be replaced, not fail its insert.
@@ -2983,22 +2986,33 @@ pub fn lfs_touch(c: &Connection, oid: &str, seen: &str) -> Result<()> {
 /// Drop every claim on `oid`, only if its records are still `want` (repo, added, seen), in one
 /// transaction: true when dropped. A garbage collection pass's last look before it deletes the
 /// object (mf-1l2.6): a batch or upload that marked it seen meanwhile keeps it.
+#[cfg(test)]
 pub fn lfs_forget_if_unchanged(c: &Connection, oid: &str, want: &[(String, String, Option<String>)]) -> Result<bool> {
+    in_transaction(c, || lfs_forget_unchanged_within(c, oid, want))
+}
+
+/// `lfs_forget_if_unchanged` for a caller already holding a write transaction (`in_transaction`).
+pub fn lfs_forget_unchanged_within(c: &Connection, oid: &str, want: &[(String, String, Option<String>)]) -> Result<bool> {
+    let mut st = c.prepare_cached("SELECT repo, added, seen FROM lfs_objects WHERE oid = ?1 ORDER BY repo")?;
+    let now: Vec<(String, String, Option<String>)> = st.query_map([oid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut want = want.to_vec();
+    want.sort();
+    if now != want {
+        return Ok(false);
+    }
+    c.execute("DELETE FROM lfs_objects WHERE oid = ?1", [oid])?;
+    Ok(true)
+}
+
+/// Run `f` in one write transaction, its lock taken at the start: all of its writes, or none.
+pub fn in_transaction<T>(c: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
     c.execute_batch("BEGIN IMMEDIATE")?;
-    let r = (|| -> Result<bool> {
-        let mut st = c.prepare("SELECT repo, added, seen FROM lfs_objects WHERE oid = ?1 ORDER BY repo")?;
-        let now: Vec<(String, String, Option<String>)> = st.query_map([oid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-        let mut want = want.to_vec();
-        want.sort();
-        if now != want {
-            return Ok(false);
-        }
-        c.execute("DELETE FROM lfs_objects WHERE oid = ?1", [oid])?;
-        Ok(true)
-    })();
-    match r {
+    match f() {
         Ok(v) => {
-            c.execute_batch("COMMIT")?;
+            if let Err(e) = c.execute_batch("COMMIT") {
+                let _ = c.execute_batch("ROLLBACK");
+                return Err(e.into());
+            }
             Ok(v)
         }
         Err(e) => {

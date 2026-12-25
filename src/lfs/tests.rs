@@ -749,6 +749,154 @@
         assert!(seen().is_some(), "a second upload means a push of it is coming");
     }
 
+    /// One ref of `r` reaching a pointer to each of `oids`, made in one `git fast-import`.
+    fn many_pointers(f: &crate::testfx::Fx, oids: &[String]) {
+        use std::process::{Command, Stdio};
+        let mut s = String::new();
+        for (i, oid) in oids.iter().enumerate() {
+            let p = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\n");
+            s.push_str(&format!("blob\nmark :{}\ndata {}\n{p}\n", i + 1, p.len()));
+        }
+        s.push_str("commit refs/heads/many\ncommitter t <t@t> 0 +0000\ndata 0\n");
+        for i in 0..oids.len() {
+            s.push_str(&format!("M 100644 :{} p{i}\n", i + 1));
+        }
+        let mut child = Command::new("git").arg("--git-dir").arg(f.forge.repo("r").unwrap()).args(["fast-import", "--quiet"]).stdin(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    type AtPause = Box<dyn FnMut()>;
+    thread_local! {
+        static AT_PAUSE: std::cell::RefCell<Option<AtPause>> = std::cell::RefCell::new(None);
+    }
+
+    /// Called by a GC pass's writes after each transaction, on the pass's own thread (its tests).
+    pub(super) fn at_pause() {
+        AT_PAUSE.with_borrow_mut(|f| {
+            if let Some(f) = f {
+                f();
+            }
+        });
+    }
+
+    /// What `run` leaves at each pause of the writes it makes: a second connection that waits for
+    /// no lock writes, then says what `count` sees committed.
+    fn at_each_pause<T: 'static>(root: &Path, count: impl Fn(&rusqlite::Connection) -> T + 'static, run: impl FnOnce()) -> Vec<T> {
+        let other = crate::store::open(root).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let into = seen.clone();
+        AT_PAUSE.set(Some(Box::new(move || {
+            crate::store::meta_set(&other, "another writer", Some("in")).expect("the write lock is free at a pause");
+            into.borrow_mut().push(count(&other));
+        })));
+        run();
+        AT_PAUSE.set(None);
+        seen.take()
+    }
+
+    fn number(c: &rusqlite::Connection, sql: &str) -> i64 {
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_passs_writes_leave_the_lock_free_between_batches() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::store::open(d.path()).unwrap();
+        let items: Vec<usize> = (0..2 * GC_BATCH + 100).collect();
+        let written = |c: &rusqlite::Connection| number(c, "SELECT COUNT(*) FROM meta WHERE key LIKE 'item %'");
+        let at = at_each_pause(d.path(), written, || gc_writes(&c, &items, |i| crate::store::meta_set(&c, &format!("item {i}"), Some("x"))).unwrap());
+        assert!(at.len() >= 3, "{at:?}");
+        assert!(std::iter::once(&0).chain(&at).zip(&at).all(|(a, b)| b > a && b - a <= GC_BATCH as i64), "{at:?}");
+        assert_eq!(at.last(), Some(&(items.len() as i64)));
+    }
+
+    #[test]
+    fn a_slow_batch_of_a_passs_writes_ends_early() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::store::open(d.path()).unwrap();
+        let items: Vec<usize> = (0..12).collect();
+        let each = GC_BATCH_TIME * 2 / 5;
+        let written = |c: &rusqlite::Connection| number(c, "SELECT COUNT(*) FROM meta WHERE key LIKE 'item %'");
+        let at = at_each_pause(d.path(), written, || {
+            gc_writes(&c, &items, |i| {
+                std::thread::sleep(each);
+                crate::store::meta_set(&c, &format!("item {i}"), Some("x"))
+            })
+            .unwrap()
+        });
+        // The third of a batch is past its time, however slow the machine: three at most.
+        assert!(std::iter::once(&0).chain(&at).zip(&at).all(|(a, b)| b > a && b - a <= 3), "{at:?}");
+        assert_eq!(at.last(), Some(&12));
+    }
+
+    #[test]
+    fn a_pass_over_many_objects_writes_in_batches() {
+        // mf-yxfb: each referenced object was marked seen on its own, by a statement that read the
+        // whole table, back to back: other writers of mf.db gave up as "database is locked". Here
+        // each of the pass's three kinds of write takes more than two batches.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let n = 2 * GC_BATCH + 100;
+        let oids: Vec<String> = (0..n).map(|i| sha(format!("kept {i}").as_bytes())).collect();
+        let gone: Vec<String> = (0..n).map(|i| sha(format!("gone {i}").as_bytes())).collect();
+        many_pointers(&f, &oids);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::in_transaction(&c, || {
+            for oid in oids.iter().chain(&gone) {
+                crate::store::lfs_record(&c, "r", oid, 1, "2000-01-01T00:00:00Z")?;
+            }
+            for oid in &oids {
+                crate::store::lfs_record(&c, "deleted", oid, 1, "2000-01-01T00:00:00Z")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Objects marked, a gone repo's claims, objects recorded.
+        let counts = |c: &rusqlite::Connection| {
+            [
+                number(c, "SELECT COUNT(DISTINCT oid) FROM lfs_objects WHERE seen IS NOT NULL"),
+                number(c, "SELECT COUNT(*) FROM lfs_objects WHERE repo = 'deleted'"),
+                number(c, "SELECT COUNT(DISTINCT oid) FROM lfs_objects"),
+            ]
+        };
+        let before = counts(&c);
+        let report = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let into = report.clone();
+        let at = at_each_pause(&f.forge.root.dir, counts, move || *into.borrow_mut() = Some(l.gc_at(chrono::Utc::now(), false).unwrap()));
+        assert!(at.len() >= 9, "{at:?}");
+        for (a, b) in std::iter::once(&before).chain(&at).zip(&at) {
+            let changed: i64 = a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum();
+            assert!(changed > 0 && changed <= GC_BATCH as i64, "{a:?} to {b:?}");
+        }
+        let report = report.take().unwrap();
+        assert_eq!((report.objects.len(), report.claims.len()), (n, n));
+        let rows = crate::store::lfs_objects(&c).unwrap();
+        assert_eq!(rows.len(), n);
+        assert!(rows.iter().all(|r| r.repo == "r" && r.seen.is_some()));
+    }
+
+    #[test]
+    fn statements_by_oid_use_an_index_an_older_database_gets_at_open() {
+        // mf-yxfb. A database from before the index: its table and no more.
+        let d = tempfile::tempdir().unwrap();
+        let old = rusqlite::Connection::open(d.path().join("mf.db")).unwrap();
+        old.execute_batch("CREATE TABLE lfs_objects (repo TEXT NOT NULL, oid TEXT NOT NULL, size INTEGER NOT NULL, added TEXT NOT NULL, seen TEXT, PRIMARY KEY (repo, oid))").unwrap();
+        drop(old);
+        let c = crate::store::open(d.path()).unwrap();
+        for sql in [
+            "UPDATE lfs_objects SET seen = 'x' WHERE oid = 'o'",
+            "SELECT COUNT(*) FROM lfs_objects WHERE oid = 'o'",
+            "SELECT repo, added, seen FROM lfs_objects WHERE oid = 'o' ORDER BY repo",
+            "DELETE FROM lfs_objects WHERE oid = 'o'",
+        ] {
+            let plan: Vec<String> = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map([], |r| r.get(3)).unwrap().collect::<Result<_, _>>().unwrap();
+            assert!(plan.iter().any(|p| p.contains("lfs_objects_oid")), "{sql}: {plan:?}");
+        }
+    }
+
     #[test]
     fn a_record_changed_since_it_was_judged_is_not_dropped() {
         let f = crate::testfx::fx();

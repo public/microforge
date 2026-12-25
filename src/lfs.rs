@@ -1048,6 +1048,7 @@ impl Lfs {
         let judged: HashMap<String, Vec<(String, String, Option<String>)>> =
             by_oid.iter().map(|(oid, rs)| (oid.clone(), rs.iter().map(|r| (r.repo.clone(), r.added.clone(), r.seen.clone())).collect())).collect();
         let mut report = GcReport { dry_run, grace_days: self.cfg.gc_grace_days, objects: vec![], chunks: vec![], claims: vec![] };
+        let mut seen: Vec<String> = vec![];
         for (oid, holders) in by_oid {
             // A bad oid cannot name a cache path or a manifest: stop before any deletion, rather
             // than guess at what is safe.
@@ -1057,16 +1058,11 @@ impl Lfs {
             let live: Vec<&crate::store::LfsObject> = holders.iter().filter(|r| names.contains(&r.repo)).collect();
             let referenced = live.iter().any(|r| reachable.get(&r.repo).is_some_and(|s| s.contains_key(&oid)));
             if referenced {
-                if !dry_run {
-                    crate::store::lfs_touch(&c, &oid, now)?;
-                }
+                seen.push(oid.clone());
                 // A repo that is gone drops its claim: the object stays for the live repo that
                 // still reaches it, and no missing repo can keep it alive forever.
                 for r in holders.iter().filter(|r| !names.contains(&r.repo)) {
                     report.claims.push(GcClaim { repo: r.repo.clone(), oid: oid.clone(), why: "the repo no longer exists".into() });
-                    if !dry_run {
-                        crate::store::lfs_forget_claim(&c, &r.repo, &oid)?;
-                    }
                 }
                 continue;
             }
@@ -1101,22 +1097,27 @@ impl Lfs {
             };
             report.objects.push(GcObject { oid: oid.clone(), size: holders[0].size, repos: held_by, why, cached: self.cache_path(&oid).exists() });
         }
-        // Its record goes first, in one transaction with a last look at it: if a batch or upload
+        // Its record goes first, in the transaction of a last look at it: if a batch or upload
         // marked it seen since it was judged (a push of it is on its way), it stays this pass.
         // Once the record is gone a batch finds the object not held and has it uploaded again,
         // and that upload waits for this lock. A crash after this leaves a manifest no record
         // names: kept, never an object a ref needs and the store lost (mf-1l2.6).
+        if !dry_run {
+            gc_writes(&c, &seen, |oid| crate::store::lfs_touch(&c, oid, now))?;
+            gc_writes(&c, &report.claims, |r| crate::store::lfs_forget_claim(&c, &r.repo, &r.oid))?;
+        }
         #[cfg(test)]
         tests::after_judging(&self.root);
         if !dry_run {
-            let mut kept = vec![];
-            for o in report.objects.drain(..) {
+            let mut forgotten: HashSet<String> = HashSet::new();
+            gc_writes(&c, &report.objects, |o| {
                 let want = judged.get(&o.oid).cloned().unwrap_or_default();
-                if crate::store::lfs_forget_if_unchanged(&c, &o.oid, &want)? {
-                    kept.push(o);
+                if crate::store::lfs_forget_unchanged_within(&c, &o.oid, &want)? {
+                    forgotten.insert(o.oid.clone());
                 }
-            }
-            report.objects = kept;
+                Ok(())
+            })?;
+            report.objects.retain(|o| forgotten.contains(&o.oid));
         }
         let doomed: BTreeSet<String> = report.objects.iter().map(|o| o.oid.clone()).collect();
         // Manifests first. If this stops part way, no manifest can name a chunk that has gone;
@@ -1378,6 +1379,40 @@ pub fn import_objects(root: &crate::config::Root, name: &str, from: &str, repo: 
     out.missing.sort();
     out.missing.dedup();
     Ok(out)
+}
+
+/// The most records a GC pass writes in one transaction, how long a transaction may run before it
+/// takes no more, and how long the pass then stays off mf.db's write lock (mf-yxfb). A waiting
+/// writer only polls, at most 100 ms apart, so writes one after another, however short, can keep
+/// it out until it gives up.
+const GC_BATCH: usize = 500;
+const GC_BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+const GC_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A GC pass's writes to mf.db: `write` for each of `items`, only statements in the database, since
+/// each batch of them runs inside one transaction. A slow machine gets smaller batches, not a lock
+/// held longer; one statement that stalls is not bounded.
+fn gc_writes<T>(c: &rusqlite::Connection, items: &[T], mut write: impl FnMut(&T) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let mut rest = items;
+    while !rest.is_empty() {
+        let done = crate::store::in_transaction(c, || {
+            let began = std::time::Instant::now();
+            let mut done = 0;
+            for item in rest.iter().take(GC_BATCH) {
+                write(item)?;
+                done += 1;
+                if began.elapsed() >= GC_BATCH_TIME {
+                    break;
+                }
+            }
+            Ok(done)
+        })?;
+        rest = &rest[done..];
+        #[cfg(test)]
+        tests::at_pause();
+        std::thread::sleep(GC_PAUSE);
+    }
+    Ok(())
 }
 
 /// Record the objects an import put in the store as the new repo's (mf-1l2.8): only once the repo
