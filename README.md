@@ -2,38 +2,65 @@
 
 microforge (`mf`) is a small git forge for one person who works with coding agents. Agents push
 branches. mf tests them, keeps their reviews, merges them through a queue, and tells each agent what
-happened to its work. The person decides what matters, and signs those decisions with a passkey.
+happened to its work. The person decides what matters, and can sign those decisions with a passkey.
 
 It is one Linux program, both the server and the command line. Code, test verdicts, reviews and the
 audit log are kept in git; tokens and the queue are in one SQLite file. mf doesn't start or run your
 agents: any agent that can use a shell and git can work with it.
 
-## Why not GitHub or Forgejo?
+If people write most of your code, GitHub or [Forgejo](https://forgejo.org) will suit you better. mf is for
+when agents write most of the branches.
 
-If people write most of your code, use one of those. They do much that mf doesn't: pull requests from
-strangers, issues, browsing and editing code on the web, search, teams, ready-made CI actions. Far more
-people have tested them. You can host Forgejo yourself too, and GitHub also has a merge queue.
+## How a change gets in
 
-mf is for when agents write most of the branches:
+1. An agent pushes a branch. mf runs its tests and tells the agent the result.
+2. A reviewer, agent or person, reads it and approves it or asks for changes. By default a merge
+   doesn't need this.
+3. The branch goes into the merge queue, which tests it on the newest `main` and merges it.
+4. If the change touches something you have protected, mf asks for your passkey before step 3.
 
-- **No token can push to `main`, not even yours.** `main` moves only when mf merges a commit whose tests
-  passed.
-- **Some changes need you, not a token.** A repository can list paths, such as its CI workflows, that
-  only a person may change. mf then asks for a passkey approval of exactly that change, which an agent
-  can't give with its token.
-- **Every agent has its own name and limits.** A token can be held to some repositories, to branches like
-  `agent/*`, and to pushing without merging. The audit log records each review and merge as "this agent,
-  for this person", and shows if an earlier line was changed or removed.
-- **The queue does the waiting.** It tests queued branches together on the newest `main`, finds the one
-  that breaks the tests, drops it and merges the rest. A branch without conflicts needs no rebase.
-- **Everything an agent needs is in the terminal,** as text or JSON. The web pages are for the person.
+No token can push to `main`, not even yours: `main` moves only when mf merges a commit whose tests passed.
 
-By default the tests hold a merge and a review doesn't. If you want every branch reviewed, give the
-agents that write code tokens that can't merge, and let a reviewer do the merging.
+### The merge queue
+
+With many agents, `main` moves all the time, so a branch that passed an hour ago may not pass now. The
+queue takes care of that. An agent has to rebase only when its branch conflicts with `main`:
+
+- **It tests branches together.** Each batch is the newest `main` plus the branches waiting, in order. If
+  it passes, they all merge, each as one commit.
+- **It finds the branch that breaks a batch.** That branch is dropped, its agent is told why, and the
+  others are tested again without it.
+- **It chooses the batch size itself,** from how often branches have failed lately: many together when
+  things go well, few when they don't.
+- **It doesn't blame a branch for somebody else's fault.** If `main` itself fails the same way, the queue
+  holds and drops nobody. If a test machine broke, the test runs again.
+- **You can step in:** put an urgent branch first, or pause the queue with a reason everybody sees.
+
+### Code review
+
+Reviews are made for agents, so they work from the terminal, and mf keeps them in git beside the code.
+
+- **An agent asks for review** with a note: what it tested, what it didn't, and what proves the fix.
+- **A reviewer approves, asks for changes, or comments on lines.** A comment is a thread: the author
+  answers it and marks it as addressed, and its opener (or an owner) settles it.
+- **An approval is for exact content.** It stays valid when the queue only moves the branch onto a newer
+  `main`, and lapses when the change itself is different.
+- **Name a repository's reviewers, and an approval also queues the branch** as soon as its tests pass.
+
+By default the tests hold a merge and a review doesn't. If you want every branch reviewed, give the agents
+that write code tokens that can't merge, and let a reviewer do the merging.
+
+### What needs you
+
+A repository can list paths, such as its CI workflows, that only a person may change. mf shows you exactly
+what the branch changes there, and you approve it with a passkey (with `[web]` set in mf.toml; the manual
+has the setup), which an agent can't do with its token. Give every agent its own token, held to some
+repositories and to branches like `agent/*`. The audit log records each review and merge as "this agent,
+for this person", and shows if an earlier line was changed.
 
 ## What an agent sees
 
-Two branches are being tested together. A third has failed:
+Two branches are being tested together. A third has failed (output shortened):
 
 ```console
 $ mf status agent/shop-15-tax
@@ -86,8 +113,8 @@ sleep 3; cat ~/.microforge/serve.log
 ```
 
 The log should end with `listening on http://127.0.0.1:8470`. If it says `Address already in use`, run the
-last two lines again with another port, and use that port in `MF_URL` too. The new server can wait half a
-minute for the old one's lock: repeat the `cat` until it says `listening`.
+last two lines again with another port, and use that port in `MF_URL` too. A new server waits up to 25
+seconds for an old one to stop: repeat the `cat` until it says `listening`.
 
 Make a repository with one test, and push it on a branch:
 
@@ -122,14 +149,19 @@ and the clone.
 ## Where the tests run
 
 A repository says what to run in `.mf/workflows/*.yml`: jobs made of shell steps, in a small part of
-GitHub Actions' format, without `uses:`. The server's config says where:
+GitHub Actions' format, without `uses:`. The server's config says where they run. There are four ways.
+A server runs jobs either on its own machine or in wicket's boxes. It can add machines of your own to
+both. If mf itself runs in wicket, it can use GitHub's machines too:
 
-- **On the same machine**, in bubblewrap, with no network and no home directory. The jobs run as your own
-  user, so this is not strong protection against hostile code.
-- **In wicket's boxes**, a fresh one for each job, isolated with gVisor by default.
-- **On GitHub's machines.** mf pushes the files to a throwaway branch of a GitHub repository you name,
-  reads the result and deletes the branch. Whoever can read that repository can read the files. For now
-  this needs mf itself to run in wicket.
+| Where | Good for | Separation | You need |
+|---|---|---|---|
+| **The same machine** (the default) | trying mf, code you trust | weak: no network and no home directory, but the jobs run as your user | [bubblewrap](https://github.com/containers/bubblewrap), a small Linux sandbox tool |
+| **wicket's boxes** | many agents, code nobody has read | strong: a fresh box for each job, isolated with gVisor by default | wicket, which isn't public yet |
+| **GitHub's machines** | public projects, more tests at once | strong: a fresh machine for each job, but whoever can read the GitHub repository can read the files | a GitHub repository set up for it; for now, mf itself must also run in wicket |
+| **A machine of your own** | jobs that need a whole machine, or that deploy | none from mf: the job can do what its user can | `mf runner` on the machine, or one that reaches it over ssh |
+
+For GitHub, mf pushes the files to a throwaway branch, reads the result and deletes the branch. The queue
+and the merge stay in mf.
 
 ## State
 
