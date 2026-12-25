@@ -1,3 +1,4 @@
+# One runner process per profile token (mf-g9fu): never start a second one on this token.
 [Unit]
 Description=mf runner: wicket-host jobs (wicket's Docker/gVisor suites), run in ci-vm over ssh (wk-867)
 After=network-online.target

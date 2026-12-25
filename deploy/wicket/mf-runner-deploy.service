@@ -3,6 +3,7 @@
 # Install: copy to ~/.config/systemd/user/, mint its token, then
 #   systemctl --user enable --now mf-runner-deploy
 #   mf token add --agent runner.deploy-home1 --repos microforge --expires 365d > ~/.config/microforge/runner-deploy-home1-token
+# One runner process per profile token (mf-g9fu): never start a second one on this token.
 [Unit]
 Description=mf runner: deploy-home1 jobs (mf's own deploy, a job of main's CI)
 After=network-online.target

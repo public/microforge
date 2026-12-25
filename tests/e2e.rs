@@ -675,6 +675,15 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
     }
     let n = note(&s);
     assert_eq!(n["ci"]["status"], "running", "taken over, not marked interrupted: {n}");
+    // Its runner restarted then (mf-g9fu) would claim again: the job it runs, already started,
+    // isn't handed to it a second time.
+    let again: serde_json::Value = ureq::post(&format!("{}/api/ci/runner/claim", s.url))
+        .set("Authorization", &format!("Bearer {rtok}"))
+        .send_json(serde_json::json!({ "profile": "deploy", "wait_s": 0 }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(again["job"].is_null(), "the running deploy job is never handed out again: {again}");
     std::fs::write(&marker, "").unwrap();
     assert!(runner.wait().unwrap().success());
     let deadline = Instant::now() + Duration::from_secs(120);

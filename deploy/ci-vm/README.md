@@ -25,6 +25,7 @@ call `sudo`: they can't run in a box, and on home1 itself a branch would be root
   runner token (an agent token named `runner.wicket-host`, `--repos wicket`). Per job it clones the
   commit on home1 (ci-vm never holds a token), ships it over ssh, runs it, streams its log to mf,
   sends `$MF_OUT`, reports its exit, then removes the job's directory and every container.
+  One runner process per profile token (mf-g9fu): never run a second on `runner.wicket-host`.
 
 ## Set it up on a host
 

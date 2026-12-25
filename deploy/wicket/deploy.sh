@@ -49,8 +49,40 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
-[ -n "$main" ] || { echo "deploy: the forge has no main for $REPO" >&2; exit 1; }
+# The forge's main, read again while it fails (mf-g9fu): just after a restart mf drops connections
+# (a reset, a 502) for a moment, and run 10591's deploy ended on its first read as "the forge has no
+# main". Pauses double from 2 s up to 30 s, MF_DEPLOY_FETCH_RETRY_S (120) in all; empty if it never
+# answers.
+fetch_retry=${MF_DEPLOY_FETCH_RETRY_S:-120}
+case "$fetch_retry" in ''|*[!0-9]*) echo "deploy: MF_DEPLOY_FETCH_RETRY_S must be seconds (0 or more)" >&2; exit 1 ;; esac
+remote_main() {
+  rm_pause=2 rm_waited=0
+  while :; do
+    rm_main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
+    if [ -n "$rm_main" ]; then echo "$rm_main"; return 0; fi
+    [ $((rm_waited + rm_pause)) -le "$fetch_retry" ] || return 0
+    echo "deploy: reading main from $MF_URL failed; again in ${rm_pause}s" >&2
+    sleep "$rm_pause"
+    rm_waited=$((rm_waited + rm_pause))
+    rm_pause=$((rm_pause * 2)); [ "$rm_pause" -le 30 ] || rm_pause=30
+  done
+}
+# Its clone, the same way.
+clone_main() {
+  cl_pause=2 cl_waited=0
+  while :; do
+    rm -rf "$work"   # a killed or failed run leaves its clone: git clone refuses an existing directory
+    if git -c credential.helper="$helper" clone -q --branch main "$MF_URL/git/$REPO.git" "$work"; then return 0; fi
+    [ $((cl_waited + cl_pause)) -le "$fetch_retry" ] || return 1
+    echo "deploy: cloning $REPO from $MF_URL failed; again in ${cl_pause}s" >&2
+    sleep "$cl_pause"
+    cl_waited=$((cl_waited + cl_pause))
+    cl_pause=$((cl_pause * 2)); [ "$cl_pause" -le 30 ] || cl_pause=30
+  done
+}
+
+main=$(remote_main)
+[ -n "$main" ] || { echo "deploy: the forge has no main for $REPO (no answer for ${fetch_retry}s)" >&2; exit 1; }
 if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" = "$main" ]; then
   exit 0
 fi
@@ -58,8 +90,7 @@ fi
 
 mkdir -p "$SHARE"
 work=$SHARE/clone.src
-rm -rf "$work"   # a killed run leaves its clone: git clone refuses an existing directory
-git -c credential.helper="$helper" clone -q --branch main "$MF_URL/git/$REPO.git" "$work"
+clone_main || { echo "deploy: cloning $REPO failed for ${fetch_retry}s" >&2; exit 1; }
 [ "$(git -C "$work" rev-parse HEAD)" = "$main" ] || { echo "deploy: main moved while cloning; next time" >&2; exit 0; }
 # The newest commit on main whose build CI has published (mf-main <commit>): with steady merges,
 # main's head is often still building, and waiting for it would chase main forever.
@@ -196,11 +227,15 @@ if [ -n "${MF_DEPLOY_PREPARE_ONLY:-}" ]; then
 fi
 
 # A deploy job whose main has moved on leaves the restart to the newer one, so a restart never goes
-# backwards.
+# backwards. A forge that doesn't answer (remote_main's retries) is no main moved on: the deploy
+# fails, saying so, and the cleanup turns CI's drain off (mf-g9fu).
 still_current() {
   [ -n "${MF_JOB:-}" ] || return 0
-  now_main=$(git -c credential.helper="$helper" ls-remote "$MF_URL/git/$REPO.git" refs/heads/main | cut -f1)
-  [ -n "$now_main" ] || return 1
+  now_main=$(remote_main)
+  if [ -z "$now_main" ]; then
+    echo "deploy: the forge didn't answer for main for ${fetch_retry}s; nothing deployed" >&2
+    exit 1
+  fi
   # Main past $sha counts only when that newer commit is built (its own deploy job then exists).
   if [ "$now_main" != "$sha" ] && built "$now_main"; then return 1; fi
   if [ -f "$SHARE/deployed" ] && [ "$(cat "$SHARE/deployed")" != "$sha" ] \

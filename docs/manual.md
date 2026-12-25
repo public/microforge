@@ -707,6 +707,9 @@ git config --global credential.https://home1.local:20000.helper \
   job no runner takes in 6 hours, or whose runner goes quiet for 2 minutes, ends as an error. Its
   environment is only `CI=1` and the profile's own `env` (`PATH` and `HOME` required). wicket's
   Docker/gVisor suites run this way, in a VM on home1: see deploy/ci-vm.
+  **Run one runner process per profile token.** A job is never run twice by one runner process,
+  even when mf restarts or an answer is lost (mf-g9fu); two processes on the same profile's token
+  are one runner to mf, and may then both run a job or leave one unrun.
 - **A warm cache for main (mf-7b2.5):** `warm = "<runner profile>"` on a profile sends that
   profile's jobs on main to the runner profile, where the runner's machine keeps a build cache
   between runs (say where in its env, e.g. `CARGO_TARGET_DIR`); everywhere else they run as before,

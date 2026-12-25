@@ -1487,14 +1487,20 @@ pub(crate) fn await_remote(c: &rusqlite::Connection, id: i64, profile_name: &str
                 bail!("{why}");
             }
             "claimed" => {
+                // Ended only if its claim is still the one looked at: one handed back to its
+                // runner meanwhile (mf-g9fu) starts its window again, and is looked at again.
                 if now - j.beat.unwrap_or(now).max(quiet_from) > REMOTE_QUIET_MAX {
-                    let why = format!("its runner ({}) stopped answering", j.claimed_by.unwrap_or_default());
-                    crate::store::remote_end(c, id, &why)?;
-                    bail!("{why}");
+                    let why = format!("its runner ({}) stopped answering", j.claimed_by.as_deref().unwrap_or_default());
+                    if crate::store::remote_end_if(c, id, &why, j.claimed_at, Some(j.beat))? {
+                        bail!("{why}");
+                    }
+                    continue;
                 }
                 if now - j.claimed_at.unwrap_or(now) > timeout.as_secs() as i64 + REMOTE_QUIET_MAX {
-                    crate::store::remote_end(c, id, "ran past its time")?;
-                    return Ok(Outcome::TimedOut);
+                    if crate::store::remote_end_if(c, id, "ran past its time", j.claimed_at, None)? {
+                        return Ok(Outcome::TimedOut);
+                    }
+                    continue;
                 }
             }
             _ => {}
@@ -8152,7 +8158,7 @@ test -z "$(git ls-remote origin)"
         let mut claimed = None;
         until("a runner to claim the head's e2e", || {
             if claimed.is_none() {
-                claimed = crate::store::remote_claim(&c, "host", "t", chrono::Utc::now().timestamp()).unwrap();
+                claimed = crate::store::remote_claim(&c, "host", "t", None, chrono::Utc::now().timestamp()).unwrap();
             }
             claimed.is_some()
         });

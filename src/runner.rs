@@ -58,7 +58,8 @@ fn sh(what: &str, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// How long a started machine has to answer ssh: under mf's 120 s for a claimed job's first beat.
+/// How long a started machine has to answer ssh: under mf's 120 s (REMOTE_QUIET_MAX) between a
+/// job's beats, the last being the log line saying the machine starts.
 const SSH_UP_MAX: Duration = Duration::from_secs(90);
 
 fn q(s: &str) -> String {
@@ -110,6 +111,10 @@ impl Runner {
         let mut up = true;
         let mut idle_since = Instant::now();
         let mut waiting = false;
+        // This claim's id (mf-g9fu), repeated until mf answers it: a claim whose answer was lost
+        // gets the same job when repeated, and no other runner gets it meanwhile.
+        let mut claim_id: Option<String> = None;
+        let mut failing_since: Option<Instant> = None;
         loop {
             if let (true, Some(cmd)) = (up, &self.machine.stop)
                 && idle_since.elapsed() >= self.machine.idle_stop {
@@ -122,14 +127,22 @@ impl Runner {
                     }
                 }
             let wait_s = if self.once { 2 } else { 20 };
-            let answer = match self.client.post("/api/ci/runner/claim", json!({ "profile": self.profile, "wait_s": wait_s })) {
-                Ok(v) => v,
+            let cid = claim_id.get_or_insert_with(new_claim_id).clone();
+            let answer = match self.client.post("/api/ci/runner/claim", json!({ "profile": self.profile, "wait_s": wait_s, "claim_id": cid })) {
+                Ok(v) => {
+                    claim_id = None;
+                    failing_since = None;
+                    v
+                }
                 Err(e) => {
                     eprintln!("mf runner: claiming: {e:#}");
-                    if self.once {
+                    // A one-shot runner repeats a claim whose answer was lost (mf away, a reset)
+                    // for a while too: mf may have marked a job claimed for it (mf-g9fu).
+                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    if self.once && !(crate::client::transient(&e) && since.elapsed() < START_PATIENCE) {
                         return Err(e);
                     }
-                    std::thread::sleep(Duration::from_secs(10));
+                    std::thread::sleep(CLAIM_PAUSE);
                     continue;
                 }
             };
@@ -146,6 +159,15 @@ impl Runner {
                     waiting = true;
                 }
             }
+            // Before anything runs, mf hears this claim has it: if mf handed it to another claim
+            // meanwhile, or can't be told, it isn't run here (a job never runs twice), and a
+            // job mf never heard start is mf's to hand out again.
+            if !job.is_null() && !self.start(&job, &cid) {
+                if self.once {
+                    return Ok(());
+                }
+                continue;
+            }
             if !job.is_null() {
                 let id = job["id"].as_i64().unwrap_or(0);
                 eprintln!("mf runner: job {id}: {} {} at {}", job["repo"].as_str().unwrap_or("?"), job["job"].as_str().unwrap_or("?"), &job["sha"].as_str().unwrap_or("?")[..12.min(job["sha"].as_str().unwrap_or("").len())]);
@@ -157,13 +179,13 @@ impl Runner {
                     }
                 };
                 up = up || started.is_ok();
-                match started.and_then(|_| self.run_job(&job)) {
+                match started.and_then(|_| self.run_job(&job, &cid)) {
                     Ok((code, timed_out)) => eprintln!("mf runner: job {id}: exit {code}{}", if timed_out { " (timed out)" } else { "" }),
                     Err(e) => {
                         // Say why in the job's own log, then report it failed.
                         eprintln!("mf runner: job {id}: {e:#}");
                         let _ = self.client.send_raw("POST", &format!("/api/ci/runner/jobs/{id}/log"), format!("\nmf runner: {e:#}\n").as_bytes());
-                        let _ = self.client.post(&format!("/api/ci/runner/jobs/{id}/done"), json!({ "exit": 255, "timed_out": false }));
+                        let _ = self.done(id, json!({ "exit": 255, "timed_out": false, "claim_id": cid }));
                     }
                 }
                 idle_since = Instant::now();
@@ -174,8 +196,89 @@ impl Runner {
         }
     }
 
-    /// One job, start to end: its exit status and whether it ran out of time.
-    fn run_job(&self, job: &Value) -> Result<(i64, bool)> {
+    /// Tells mf this claim has started `job` (its first beat, with the claim's id): whether to run
+    /// it. A refusal (mf handed it to another claim, or ended it) is final. mf away is retried, as
+    /// long as a result is (DONE_PATIENCE): mf may have taken the start and lost its answer, and
+    /// then never hands the job out again. Retrying is safe however long mf was away: a job mf
+    /// ended meanwhile (its runner quiet for REMOTE_QUIET_MAX), or handed to another claim, refuses
+    /// the beat, and nothing runs.
+    fn start(&self, job: &Value, cid: &str) -> bool {
+        let id = job["id"].as_i64().unwrap_or(0);
+        let t0 = Instant::now();
+        loop {
+            match self.client.post(&format!("/api/ci/runner/jobs/{id}/beat"), json!({ "claim_id": cid })) {
+                Ok(_) => return true,
+                Err(e) if crate::client::transient(&e) && t0.elapsed() < DONE_PATIENCE => {
+                    eprintln!("mf runner: job {id}: telling mf it starts: {e:#}; retrying");
+                    std::thread::sleep(START_PAUSE);
+                }
+                Err(e) => {
+                    eprintln!("mf runner: job {id}: not run: mf didn't take its start: {e:#}");
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// A job's result to mf: repeated while mf is away or restarting (a deploy restarts mf while
+    /// its own deploy job runs here, mf-g9fu), so the result lands on the restarted mf.
+    fn done(&self, id: i64, body: Value) -> Result<Value> {
+        let t0 = Instant::now();
+        loop {
+            match self.client.post(&format!("/api/ci/runner/jobs/{id}/done"), body.clone()) {
+                Err(e) if crate::client::transient(&e) && t0.elapsed() < DONE_PATIENCE => {
+                    eprintln!("mf runner: job {id}: sending its result: {e:#}; retrying");
+                    std::thread::sleep(START_PAUSE);
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// $MF_OUT's tarball to mf: repeated while mf is away, as a result is (mf takes the same
+    /// tarball twice as once).
+    fn send_out(&self, id: i64, tarball: &Path) -> Result<()> {
+        let t0 = Instant::now();
+        loop {
+            let r = std::fs::File::open(tarball).context("opening $MF_OUT's tarball").and_then(|f| self.client.send_raw("PUT", &format!("/api/ci/runner/jobs/{id}/out"), f));
+            match r {
+                Err(e) if crate::client::transient(&e) && t0.elapsed() < DONE_PATIENCE => {
+                    eprintln!("mf runner: job {id}: sending its $MF_OUT: {e:#}; retrying");
+                    std::thread::sleep(START_PAUSE);
+                }
+                r => return r.map(|_| ()),
+            }
+        }
+    }
+
+    /// A job that ran to its end, to mf: its $MF_OUT, then its own exit. mf out of reach never
+    /// turns it into a failure: $MF_OUT not sent is said in its log, and a result mf never took
+    /// (DONE_PATIENCE) is left to mf, which ends the job when its runner goes quiet.
+    fn report(&self, id: i64, dir: &Path, code: i64, timed_out: bool, cid: &str) {
+        let tarball = dir.join("out.tar");
+        let packed = match &self.exec {
+            Exec::Local => Command::new("tar").arg("-C").arg(dir.join("out")).args(["-cf"]).arg(&tarball).arg(".").status().map(|s| s.success()).context("packing $MF_OUT"),
+            Exec::Ssh { .. } => std::fs::File::create(&tarball)
+                .context("packing $MF_OUT")
+                .and_then(|f| Ok(self.exec.ssh(&format!("tar -C ~/{REMOTE_DIR}/out -cf - .")).stdout(f).status().context("fetching $MF_OUT")?.success())),
+        };
+        let sent = match packed {
+            Ok(true) if out_has_files(&tarball) => self.send_out(id, &tarball),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
+            eprintln!("mf runner: job {id}: $MF_OUT not sent: {e:#}");
+            let _ = self.client.send_raw("POST", &format!("/api/ci/runner/jobs/{id}/log"), format!("\nmf runner: $MF_OUT not sent: {e:#}\n").as_bytes());
+        }
+        if let Err(e) = self.done(id, json!({ "exit": code, "timed_out": timed_out, "claim_id": cid })) {
+            eprintln!("mf runner: job {id}: its result (exit {code}) not taken: {e:#}");
+        }
+    }
+
+    /// One job, start to end: its exit status and whether it ran out of time. An error is a job
+    /// that didn't run to its end; once it has, its result is sent (`report`) and this is Ok.
+    fn run_job(&self, job: &Value, cid: &str) -> Result<(i64, bool)> {
         let id = job["id"].as_i64().context("a job without an id")?;
         let (repo, sha, script) = (job["repo"].as_str().context("repo")?, job["sha"].as_str().context("sha")?, job["script"].as_str().context("script")?);
         let timeout_s = job["timeout_s"].as_u64().unwrap_or(3600);
@@ -295,19 +398,8 @@ impl Runner {
         let code = status.code().unwrap_or(-1) as i64;
         let timed_out = code == 124 || code == 137;
 
-        // $MF_OUT back, if it holds anything.
-        let tarball = dir.join("out.tar");
-        let packed = match &self.exec {
-            Exec::Local => Command::new("tar").arg("-C").arg(dir.join("out")).args(["-cf"]).arg(&tarball).arg(".").status()?.success(),
-            Exec::Ssh { .. } => {
-                let f = std::fs::File::create(&tarball)?;
-                self.exec.ssh(&format!("tar -C ~/{REMOTE_DIR}/out -cf - .")).stdout(f).status()?.success()
-            }
-        };
-        if packed && out_has_files(&tarball) {
-            self.client.send_raw("PUT", &format!("/api/ci/runner/jobs/{id}/out"), std::fs::File::open(&tarball)?).context("sending $MF_OUT")?;
-        }
-        self.client.post(&format!("/api/ci/runner/jobs/{id}/done"), json!({ "exit": code, "timed_out": timed_out })).context("reporting the exit")?;
+        // $MF_OUT back, if it holds anything, and the job's own exit.
+        self.report(id, dir, code, timed_out, cid);
         // Gone before the next job: its directory, and any containers it started.
         if let Exec::Ssh { .. } = &self.exec {
             let _ = self.exec.ssh(&format!("sudo -n rm -rf ~/{REMOTE_DIR}; docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1; true")).output();
@@ -316,7 +408,311 @@ impl Runner {
     }
 }
 
+/// How long a one-shot runner repeats a claim while mf is away.
+const START_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+/// How long a runner keeps telling mf a job starts, and sending its $MF_OUT and result, while mf
+/// is away: past a deploy's restart, and a rollback's. Between tries, START_PAUSE.
+const DONE_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 600 });
+const START_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
+/// How long a runner waits to claim again after a claim failed.
+const CLAIM_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
+
+/// A claim's id: random, so no two claims, of this runner or another, share one.
+fn new_claim_id() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
 /// Whether a tarball holds any file (an empty $MF_OUT packs to just its `./` entry).
 fn out_has_files(tarball: &Path) -> bool {
     Command::new("tar").arg("-tf").arg(tarball).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l != "./" && l != "."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    /// One request the fake mf took: its method and path, its JSON body, and how to answer it
+    /// (None: close the connection without an answer, as run 10596's claim saw).
+    type Answer = Box<dyn Fn(&str, &Value) -> Option<(u16, Value)> + Send>;
+
+    /// A fake mf on a local port: each request is sent on the channel, then answered by `answer`.
+    fn fake_mf(answer: Answer) -> (String, mpsc::Receiver<(String, Value)>) {
+        fake_mf_serving(answer, None)
+    }
+
+    /// A git repo `nope` with one commit, for a fake mf to serve over git's dumb HTTP: its sha.
+    fn a_repo(root: &Path) -> String {
+        let bare = root.join("git/nope.git");
+        let work = root.join("w");
+        let git = |dir: &Path, args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&work, &["init", "-q"]);
+        std::fs::write(work.join("f"), "f").unwrap();
+        git(&work, &["add", "f"]);
+        git(&work, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"]);
+        git(&bare, &["init", "-q", "--bare"]);
+        git(&work, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git(&bare, &["update-server-info"]);
+        git(&work, &["rev-parse", "HEAD"])
+    }
+
+    /// A job that runs (its repo served from `a_repo`), leaves a file in $MF_OUT and exits 3.
+    fn a_job_that_runs(sha: &str) -> Value {
+        json!({ "job": { "id": 7, "repo": "nope", "sha": sha, "ref": "refs/heads/main", "job": "build/deploy", "run": 1, "script": "echo made > \"$MF_OUT/made\"; exit 3", "env": {}, "timeout_s": 60 } })
+    }
+
+    /// fake_mf, also serving the files under `git_root` (GETs of /git/...), as git's dumb HTTP.
+    fn fake_mf_serving(answer: Answer, git_root: Option<PathBuf>) -> (String, mpsc::Receiver<(String, Value)>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let what = format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let mut len = 0usize;
+                let mut chunked = false;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    let h = h.to_ascii_lowercase();
+                    if let Some(v) = h.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    chunked |= h.starts_with("transfer-encoding:") && h.contains("chunked");
+                }
+                if let (Some(root), Some(path)) = (&git_root, what.strip_prefix("GET /git/")) {
+                    let path = path.split('?').next().unwrap_or("");
+                    match std::fs::read(root.join("git").join(path)) {
+                        Ok(b) => {
+                            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                            let _ = s.write_all(&b);
+                        }
+                        Err(_) => {
+                            let _ = write!(s, "HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    continue;
+                }
+                let mut body = vec![0u8; len];
+                let _ = r.read_exact(&mut body);
+                // A raw body (a log chunk, a tarball) comes chunked: read whole before answering,
+                // or closing races the client's upload.
+                while chunked {
+                    let mut size = String::new();
+                    if r.read_line(&mut size).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                    let mut chunk = vec![0u8; n + 2];
+                    let _ = r.read_exact(&mut chunk);
+                    body.extend_from_slice(&chunk[..n]);
+                    chunked = n > 0;
+                }
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let reply = answer(&what, &body);
+                let _ = tx.send((what, body));
+                if let Some((code, v)) = reply {
+                    let b = v.to_string();
+                    let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+                }
+                // Dropped: closed, answered or not.
+            }
+        });
+        (url, rx)
+    }
+
+    fn runner(url: &str, workdir: &Path) -> Runner {
+        Runner { client: Client { url: url.into(), token: Some("t".into()), json: true }, profile: "deploy".into(), exec: Exec::Local, workdir: workdir.into(), once: true, machine: Machine::default() }
+    }
+
+    fn the_job() -> Value {
+        json!({ "job": { "id": 7, "repo": "nope", "sha": "0".repeat(40), "ref": "refs/heads/main", "job": "build/deploy", "run": 1, "script": "touch \"$MF_WORK/../ran\"", "env": {}, "timeout_s": 60 } })
+    }
+
+    #[test]
+    fn a_claim_whose_answer_is_dropped_is_repeated_with_its_id_and_a_refused_start_runs_nothing() {
+        // mf-g9fu: the first claim's connection closes unanswered; the runner repeats the claim
+        // with the same id, gets the job, and runs it only once mf takes its start.
+        let claims = Arc::new(Mutex::new(0));
+        let n = claims.clone();
+        let (url, rx) = fake_mf(Box::new(move |what, _| match what {
+            "POST /api/ci/runner/claim" => {
+                let mut n = n.lock().unwrap();
+                *n += 1;
+                if *n == 1 { None } else { Some((200, the_job())) }
+            }
+            "POST /api/ci/runner/jobs/7/beat" => Some((409, json!({ "error": "runner job 7 was handed to another claim of this runner: don't run it" }))),
+            _ => Some((404, json!({ "error": "no route" }))),
+        }));
+        let d = tempfile::tempdir().unwrap();
+        runner(&url, d.path()).run().unwrap();
+        let seen: Vec<(String, Value)> = rx.try_iter().collect();
+        let what: Vec<&str> = seen.iter().map(|(w, _)| w.as_str()).collect();
+        assert_eq!(what, ["POST /api/ci/runner/claim", "POST /api/ci/runner/claim", "POST /api/ci/runner/jobs/7/beat"], "no clone, no log, no done: {seen:?}");
+        let cid = seen[0].1["claim_id"].as_str().expect("a claim id").to_string();
+        assert_eq!(cid.len(), 32);
+        assert_eq!(seen[1].1["claim_id"], cid, "the repeat carries the same id");
+        assert_eq!(seen[2].1["claim_id"], cid, "and so does its start");
+        assert!(std::fs::read_dir(d.path()).map(|r| r.count() == 0).unwrap_or(true), "nothing staged");
+    }
+
+    #[test]
+    fn a_taken_start_runs_the_job_and_its_result_carries_the_claim_id() {
+        let (url, rx) = fake_mf(Box::new(move |what, _| match what {
+            "POST /api/ci/runner/claim" => Some((200, the_job())),
+            "POST /api/ci/runner/jobs/7/beat" | "POST /api/ci/runner/jobs/7/log" | "POST /api/ci/runner/jobs/7/done" => Some((200, json!({ "ok": true }))),
+            _ => Some((404, json!({ "error": "no route" }))),
+        }));
+        let d = tempfile::tempdir().unwrap();
+        runner(&url, d.path()).run().unwrap();
+        let seen: Vec<(String, Value)> = rx.try_iter().collect();
+        let cid = seen[0].1["claim_id"].clone();
+        assert_eq!(seen[1], ("POST /api/ci/runner/jobs/7/beat".to_string(), json!({ "claim_id": cid })), "{seen:?}");
+        // The clone of repo nope fails here (the fake serves no git): the runner reports it failed,
+        // under its claim.
+        let done = seen.iter().find(|(w, _)| w == "POST /api/ci/runner/jobs/7/done").expect("a result");
+        assert_eq!(done.1, json!({ "exit": 255, "timed_out": false, "claim_id": cid }));
+    }
+
+    #[test]
+    fn a_result_sent_while_mf_restarts_is_sent_again_until_taken() {
+        // mf-g9fu: a deploy restarts mf while its own deploy job runs here; the job's result, sent
+        // in the restart's window of 502s, lands on the restarted mf.
+        let dones = Arc::new(Mutex::new(0));
+        let n = dones.clone();
+        let (url, rx) = fake_mf(Box::new(move |what, _| match what {
+            "POST /api/ci/runner/claim" => Some((200, the_job())),
+            "POST /api/ci/runner/jobs/7/done" => {
+                let mut n = n.lock().unwrap();
+                *n += 1;
+                if *n <= 2 { Some((502, json!({ "error": "bad gateway" }))) } else { Some((200, json!({ "ok": true }))) }
+            }
+            "POST /api/ci/runner/jobs/7/beat" | "POST /api/ci/runner/jobs/7/log" => Some((200, json!({ "ok": true }))),
+            _ => Some((404, json!({ "error": "no route" }))),
+        }));
+        let d = tempfile::tempdir().unwrap();
+        runner(&url, d.path()).run().unwrap();
+        let what: Vec<String> = rx.try_iter().map(|(w, _)| w).collect();
+        assert_eq!(what.iter().filter(|w| *w == "POST /api/ci/runner/jobs/7/done").count(), 3, "sent until taken, then no more: {what:?}");
+    }
+
+    #[test]
+    fn a_new_runner_on_the_build_before_runs_a_job_once_and_a_lost_answer_runs_nothing() {
+        // mf-g9fu, an mf rolled back to the build before (or not yet deployed) with this runner:
+        // that build ignores the claim id, answers every beat of the job's runner {"ok":true}, and
+        // has nothing to hand back. A job is run once; one whose answer was lost runs nowhere (mf
+        // ends it when quiet, as it always did), never twice.
+        let old_mf = |drop_first: bool| -> Answer {
+            let queued = Arc::new(Mutex::new(true));
+            let first = Arc::new(Mutex::new(true));
+            Box::new(move |what, _| match what {
+                "POST /api/ci/runner/claim" => {
+                    let mut q = queued.lock().unwrap();
+                    if !*q {
+                        return Some((200, json!({ "job": null, "pending": false })));
+                    }
+                    *q = false;
+                    let mut f = first.lock().unwrap();
+                    if std::mem::take(&mut *f) && drop_first { None } else { Some((200, the_job())) }
+                }
+                "POST /api/ci/runner/jobs/7/beat" | "POST /api/ci/runner/jobs/7/log" | "POST /api/ci/runner/jobs/7/done" => Some((200, json!({ "ok": true }))),
+                _ => Some((404, json!({ "error": "no route" }))),
+            })
+        };
+        let (url, rx) = fake_mf(old_mf(false));
+        let d = tempfile::tempdir().unwrap();
+        runner(&url, d.path()).run().unwrap();
+        let what: Vec<String> = rx.try_iter().map(|(w, _)| w).collect();
+        assert_eq!(what.iter().filter(|w| *w == "POST /api/ci/runner/jobs/7/beat").count(), 1, "its start, taken: {what:?}");
+        assert_eq!(what.iter().filter(|w| *w == "POST /api/ci/runner/jobs/7/done").count(), 1, "run once, its result sent: {what:?}");
+        let (url, rx) = fake_mf(old_mf(true));
+        let d = tempfile::tempdir().unwrap();
+        runner(&url, d.path()).run().unwrap();
+        let what: Vec<String> = rx.try_iter().map(|(w, _)| w).collect();
+        assert_eq!(what, ["POST /api/ci/runner/claim", "POST /api/ci/runner/claim"], "nothing run: {what:?}");
+    }
+
+    /// A runner on a fake mf serving `a_repo`, whose job's start, $MF_OUT and result get 502s (mf
+    /// away) for as long as `away` says, by how many of each it has seen: what mf was sent.
+    fn a_job_run_while_mf_is_away(away: impl Fn(&str, usize, Instant) -> bool + Send + 'static) -> Vec<(String, Value)> {
+        let d = tempfile::tempdir().unwrap();
+        let sha = a_repo(d.path());
+        let seen: Arc<Mutex<std::collections::HashMap<String, usize>>> = Arc::default();
+        let t0 = Instant::now();
+        let (url, rx) = fake_mf_serving(
+            Box::new(move |what, _| {
+                let n = {
+                    let mut seen = seen.lock().unwrap();
+                    let n = seen.entry(what.to_string()).or_default();
+                    *n += 1;
+                    *n
+                };
+                match what {
+                    "POST /api/ci/runner/claim" => Some((200, a_job_that_runs(&sha))),
+                    _ if away(what, n, t0) => Some((502, json!({ "error": "bad gateway" }))),
+                    "POST /api/ci/runner/jobs/7/beat" | "POST /api/ci/runner/jobs/7/log" | "POST /api/ci/runner/jobs/7/done" => Some((200, json!({ "ok": true }))),
+                    "PUT /api/ci/runner/jobs/7/out" => Some((200, json!({ "ok": true, "kept": "Kept" }))),
+                    _ => Some((404, json!({ "error": "no route" }))),
+                }
+            }),
+            Some(d.path().into()),
+        );
+        let w = tempfile::tempdir().unwrap();
+        runner(&url, w.path()).run().unwrap();
+        rx.try_iter().collect()
+    }
+
+    fn dones(seen: &[(String, Value)]) -> Vec<i64> {
+        seen.iter().filter(|(w, _)| w == "POST /api/ci/runner/jobs/7/done").map(|(_, b)| b["exit"].as_i64().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_start_sent_while_mf_is_away_longer_than_a_minute_is_sent_until_mf_answers() {
+        // mf-g9fu: mf may have taken the start and lost its answer; it stays away past
+        // START_PATIENCE (a deploy that fails and rolls back). The runner goes on telling it, and
+        // runs the job when mf answers.
+        let seen = a_job_run_while_mf_is_away(|what, _, t0| what == "POST /api/ci/runner/jobs/7/beat" && t0.elapsed() < START_PATIENCE + Duration::from_secs(1));
+        assert_eq!(dones(&seen), [3], "run, its own exit reported: {seen:?}");
+        let cids: std::collections::HashSet<&Value> = seen.iter().filter(|(w, _)| w != "PUT /api/ci/runner/jobs/7/out").map(|(_, b)| &b["claim_id"]).filter(|c| !c.is_null()).collect();
+        assert_eq!(cids.len(), 1, "every start under the one claim");
+    }
+
+    #[test]
+    fn a_jobs_out_sent_while_mf_restarts_is_sent_again_and_its_own_exit_reported() {
+        // mf-g9fu: a 502 on $MF_OUT made a job that worked fail with 255.
+        let seen = a_job_run_while_mf_is_away(|what, n, _| what == "PUT /api/ci/runner/jobs/7/out" && n <= 2);
+        assert_eq!(seen.iter().filter(|(w, _)| w == "PUT /api/ci/runner/jobs/7/out").count(), 3, "sent until taken: {seen:?}");
+        assert_eq!(dones(&seen), [3], "{seen:?}");
+    }
+
+    #[test]
+    fn a_job_whose_out_mf_never_takes_reports_its_own_exit() {
+        let seen = a_job_run_while_mf_is_away(|what, _, _| what == "PUT /api/ci/runner/jobs/7/out");
+        assert_eq!(dones(&seen), [3], "never 255 for a job that ran to its end: {seen:?}");
+    }
+
+    #[test]
+    fn a_result_mf_never_takes_is_not_followed_by_a_failure() {
+        let seen = a_job_run_while_mf_is_away(|what, _, _| what == "POST /api/ci/runner/jobs/7/done");
+        let d = dones(&seen);
+        assert!(d.len() > 1 && d.iter().all(|e| *e == 3), "repeated, always its own exit: {d:?}");
+    }
 }

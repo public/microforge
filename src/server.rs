@@ -360,6 +360,10 @@ fn handle(forge: &Forge, mut req: Request) {
             let _ = req.respond(error_resp(Error::Forbidden(why)));
             return;
         }
+        // Its clone of a claimed job's commit: the runner has the job (mf-g9fu).
+        if fetch && let Some(repo) = path.strip_prefix("/git/").and_then(|r| r.split('/').next()) {
+            crate::runner_api::fetching(forge, &principal, repo.strip_suffix(".git").unwrap_or(repo));
+        }
     }
 
     if let Some(rest) = path.strip_prefix("/git/") {
@@ -921,7 +925,7 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
         (Route::ApprovalAsk, []) => json_resp(201, &crate::passkeys::ask_api(&forge.root, p, body)?),
         (Route::ApprovalStatus, [id]) => json_resp(200, &crate::passkeys::status(&forge.root, p, id)?),
         (Route::RunnerClaim, []) => json_resp(200, &crate::runner_api::claim(forge, p, body)?),
-        (Route::RunnerBeat, [id]) => json_resp(200, &crate::runner_api::beat(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?)?),
+        (Route::RunnerBeat, [id]) => json_resp(200, &crate::runner_api::beat(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?, body)?),
         (Route::RunnerDone, [id]) => json_resp(200, &crate::runner_api::done(forge, p, id.parse().map_err(|_| Error::BadRequest("a job id".into()))?, body)?),
         // A branch's author owns its batch's failure (mf-26o): it is dropped, the rest retested.
         (Route::MergeQueueOwn, [r]) => {

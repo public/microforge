@@ -26,6 +26,9 @@ case "$*" in
     n=$(cat "$T/lsremote" 2>/dev/null || echo 0)
     n=$((n + 1))
     printf '%s\n' "$n" > "$T/lsremote"
+    # LSREMOTE_FAIL=n: the first n reads fail, as mf dropping connections after a restart (mf-g9fu).
+    # LSREMOTE_FAIL_FROM=n: read n and every one after fail, as mf gone after the first reads.
+    if [ "$n" -le "${LSREMOTE_FAIL:-0}" ] || [ "$n" -ge "${LSREMOTE_FAIL_FROM:-999999}" ]; then echo "fatal: unable to access '$MF_URL/git/microforge.git/': Recv failure: Connection reset by peer" >&2; exit 128; fi
     [ ! -f "$MF_SHARE/wicket/next-deploy" ] || cp "$MF_SHARE/wicket/next-deploy" "$T/seen-next-deploy"
     if [ "${MAIN_MOVED:-0}" = 1 ] && [ "$n" -ge "${MOVE_AT:-3}" ]; then
       printf '2222222222222222222222222222222222222222\trefs/heads/main\n'
@@ -36,6 +39,10 @@ case "$*" in
   *" clone "*)
     # Last argument is the clone directory.
     for a in "$@"; do work=$a; done
+    # CLONE_FAIL=n: the first n clones fail part way, leaving a directory (mf-g9fu).
+    c=$(cat "$T/clones" 2>/dev/null || echo 0); c=$((c + 1)); printf '%s\n' "$c" > "$T/clones"
+    if [ "$c" -le "${CLONE_FAIL:-0}" ]; then mkdir -p "$work"; echo "error: RPC failed; HTTP 502" >&2; exit 128; fi
+    [ ! -e "$work" ] || { echo "fatal: destination path '$work' already exists" >&2; exit 128; }
     mkdir -p "$work/deploy/wicket/program"
     cp "$REAL/deploy/wicket/mf.yaml" "$work/deploy/wicket/mf.yaml"
     # RESERVE=n: mf's own box reserves n vCPUs (mf-8wem); the shipped mf.yaml may not say yet.
@@ -176,7 +183,7 @@ export MF_DEPLOY_WINDOW_S=0   # no grouping unless a case asks (14)
 export MF_DEPLOY_STORE_FROM=0 MF_DEPLOY_STORE_TO=0
 export MF_DEPLOY_HEALTH_TRIES=3 MF_DEPLOY_HEALTH_POLL_S=1
 export MF_URL=https://mf.test MF_TOKEN=x MF_SHARE="$T/share" PATH="$T/bin:$PATH"
-reset_t() { rm -rf "$T/probe-at" "$T/deploy-at" "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote" "$T/seen-next-deploy"; }
+reset_t() { rm -rf "$T/probe-at" "$T/deploy-at" "$T/share" "$T/log" "$T/probes" "$T/restarted" "$T/holder" "$T/runs" "$T/probe.yaml" "$T/lsremote" "$T/clones" "$T/seen-next-deploy"; }
 run_deploy() { sh "$here/deploy.sh"; }
 
 # 0. The false timer wording is gone and no deferral counter remains.
@@ -516,6 +523,28 @@ for bad in "MF_DEPLOY_STORE_FROM=x" "MF_DEPLOY_STORE_TO=60" "MF_DEPLOY_STORE_FRO
   elif grep -q "deploy: MF_DEPLOY_STORE_.* must be" "$T/out15e"; then echo "ok   $bad is rejected"
   else echo "FAIL $bad: $(cat "$T/out15e")"; fail=1; fi
 done
+/bin/date +%s > "$T/clock"
+
+# 16. mf drops connections just after a restart (mf-g9fu, run 10591): a read of main that fails
+# twice, then answers, deploys; so does a clone that fails twice. One that never answers gives up
+# after MF_DEPLOY_FETCH_RETRY_S (120 s by default, on the test's clock), saying so.
+reset_t; t0=$(cat "$T/clock")
+env LSREMOTE_FAIL=2 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out16" 2>&1 || { echo "FAIL a read of main failing twice exited $?"; cat "$T/out16"; fail=1; }
+check "a read of main that fails twice, then answers, deploys" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)/$(grep -c 'reading main from https://mf.test failed; again in' "$T/out16" || true)" "$SHA/2"
+check "it waited 2 s, then 4 s" "$(( $(cat "$T/clock") - t0 ))" 6
+reset_t
+env CLONE_FAIL=2 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out16b" 2>&1 || { echo "FAIL a clone failing twice exited $?"; cat "$T/out16b"; fail=1; }
+check "a clone that fails twice, then works, deploys" "$(cat "$T/share/wicket/deployed" 2>/dev/null || true)/$(grep -c "cloning microforge from https://mf.test failed; again in" "$T/out16b" || true)" "$SHA/2"
+reset_t; t0=$(cat "$T/clock")
+if env LSREMOTE_FAIL=99 ROOM_MODE=ok sh "$here/deploy.sh" > "$T/out16c" 2>&1; then echo "FAIL a forge that never answers exited 0"; fail=1; fi
+check "a forge that never answers: no main, after 2+4+8+16+30+30+30 s" "$(grep -c 'the forge has no main for microforge (no answer for 120s)' "$T/out16c" || true)/$(( $(cat "$T/clock") - t0 ))/$(cat "$T/lsremote")" "1/120/8"
+[ ! -e "$T/share/wicket/deployed" ] && echo "ok   nothing deployed when the forge never answers" || { echo "FAIL deployed with no main"; fail=1; }
+# 16d. A deploy job whose forge stops answering after its first reads (here while it waited for
+# room) fails, saying so: it isn't a main that moved past it, and nothing was deployed.
+reset_t; t0=$(cat "$T/clock")
+if MF_JOB=1 MF_SHA=$SHA LSREMOTE_FAIL_FROM=3 ROOM_MODE=once MF_DEPLOY_ROOM_WAIT_S=5 MF_DEPLOY_ROOM_POLL_S=1 run_deploy > "$T/out16d" 2>&1; then echo "FAIL a forge gone mid-deploy exited 0"; fail=1; else echo "ok   a forge gone mid-deploy exits non-zero"; fi
+check "it says the forge didn't answer, not that main moved" "$(grep -c "the forge didn't answer for main for 120s; nothing deployed" "$T/out16d" || true)/$(grep -c 'moved past' "$T/out16d" || true)" "1/0"
+check "a forge gone mid-deploy stops nothing and turns the drain off" "$(grep -c 'program deploy\|program install' "$T/log" || true)/$(grep -c '^mf ci drain --off$' "$T/log" || true)" "0/1"
 /bin/date +%s > "$T/clock"
 
 # 11. mf.yaml: the restart backoff is short for a forge, and the coordinators may reach forge.mf.

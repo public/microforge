@@ -253,6 +253,34 @@ pub fn open(root: &Path) -> Result<Connection> {
     // A merge queue candidate's ref, for its run's warm directories (mf-9yp).
     retry_busy(|| add_column(&c, "spool", "candidate", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
+    // A runner job's claim (mf-g9fu): the id its runner sent with it, so a repeat of a claim whose
+    // answer was lost gets the same job; and when its runner first said it was on it (a beat, a
+    // log), after which it is never handed out again.
+    retry_busy(|| add_column(&c, "remote_jobs", "claim_id", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    // Jobs already claimed when the column comes (by the build before, which records no start:
+    // the deploy job of the deploy bringing this in, say) count as started: their runner may
+    // have cloned and be running them, so they are never handed back. The column is the mark that
+    // this was done, so both are one transaction: an open stopped between them adds neither, and
+    // two opening at once take turns.
+    retry_busy(|| {
+        c.execute_batch("BEGIN IMMEDIATE")?;
+        let r = (|| {
+            let had_started: bool = c.query_row("SELECT COUNT(*) FROM pragma_table_info('remote_jobs') WHERE name = 'started'", [], |r| r.get::<_, i64>(0)).map(|n| n > 0)?;
+            if !had_started {
+                c.execute_batch("ALTER TABLE remote_jobs ADD COLUMN started INTEGER")?;
+                c.execute("UPDATE remote_jobs SET started = COALESCE(beat, claimed_at, created) WHERE state = 'claimed' AND started IS NULL", [])?;
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(()) => c.execute_batch("COMMIT"),
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    })
+    .with_context(|| format!("setting up {}", path.display()))?;
     // The LFS objects each repo holds (mf-1l2.1): the store has them all, its own copies are
     // canonical, and a repo serves only the oids recorded for it. `seen` is when a GC pass last
     // found a ref reaching the object (mf-1l2.6), so the grace runs from its upload until then.
@@ -736,9 +764,15 @@ mod tests {
         remote_set_low(&c, nightly).unwrap();
         let smoke = remote_add(&c, &job("e2e/smoke")).unwrap();
         let later = remote_add(&c, &job("e2e/smoke2")).unwrap();
-        assert_eq!(remote_claim(&c, "host", "r", 10).unwrap().unwrap().id, smoke, "the gating one, though queued later");
-        assert_eq!(remote_claim(&c, "host", "r", 10).unwrap().unwrap().id, later, "oldest first among gating ones");
-        assert_eq!(remote_claim(&c, "host", "r", 10).unwrap().unwrap().id, nightly);
+        // Each started before the next claim: else the next claim is the same one again (mf-g9fu).
+        let take = |c: &Connection| {
+            let id = remote_claim(c, "host", "r", None, 10).unwrap().unwrap().id;
+            assert!(remote_beat(c, id, "r", None, 11).unwrap());
+            id
+        };
+        assert_eq!(take(&c), smoke, "the gating one, though queued later");
+        assert_eq!(take(&c), later, "oldest first among gating ones");
+        assert_eq!(take(&c), nightly);
     }
 
     #[test]
@@ -789,11 +823,11 @@ mod tests {
         let a = remote_add(&c, &job("host")).unwrap();
         let b = remote_add(&c, &job("host")).unwrap();
         remote_add(&c, &job("other")).unwrap();
-        assert_eq!(remote_claim(&c, "host", "r1", 10).unwrap().unwrap().id, a, "oldest first");
-        assert_eq!(remote_claim(&c, "host", "r2", 10).unwrap().unwrap().id, b);
-        assert!(remote_claim(&c, "host", "r3", 10).unwrap().is_none(), "the other profile's job isn't host's");
-        assert!(remote_beat(&c, a, "r1", 20).unwrap());
-        assert!(!remote_beat(&c, a, "r2", 20).unwrap(), "not r2's job");
+        assert_eq!(remote_claim(&c, "host", "r1", None, 10).unwrap().unwrap().id, a, "oldest first");
+        assert_eq!(remote_claim(&c, "host", "r2", None, 10).unwrap().unwrap().id, b);
+        assert!(remote_claim(&c, "host", "r3", None, 10).unwrap().is_none(), "the other profile's job isn't host's");
+        assert!(remote_beat(&c, a, "r1", None, 20).unwrap());
+        assert!(!remote_beat(&c, a, "r2", None, 20).unwrap(), "not r2's job");
         assert!(!remote_finish(&c, a, "r2", 0, false).unwrap());
         assert!(remote_finish(&c, a, "r1", 3, false).unwrap());
         assert!(!remote_finish(&c, a, "r1", 0, false).unwrap(), "once done, done");
@@ -803,6 +837,180 @@ mod tests {
         remote_end(&c, b, "its runner stopped answering").unwrap();
         assert!(!remote_finish(&c, b, "r2", 0, false).unwrap());
         assert_eq!(remote_get(&c, b).unwrap().unwrap().why.as_deref(), Some("its runner stopped answering"));
+    }
+
+    #[test]
+    fn a_claim_whose_answer_was_lost_gets_the_same_job_and_a_started_one_is_never_handed_out_again() {
+        // mf-g9fu: a claim marks the job claimed before its answer goes out; the answer lost, the
+        // runner claims again and must get that job, never a second copy of it anywhere.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let job = || RemoteJob {
+            id: 0, profile: "deploy".into(), repo: "r".into(), sha: "s".into(), git_ref: "refs/heads/main".into(), job: "build/deploy".into(), run: 1,
+            script: "true".into(), env: "{}".into(), timeout_s: 60, log: "/dev/null".into(), state: "queued".into(), claimed_by: None, claimed_at: None,
+            beat: None, exit_code: None, timed_out: None, why: None, created: 1,
+        };
+        let a = remote_add(&c, &job()).unwrap();
+        let b = remote_add(&c, &job()).unwrap();
+        // A runner sending a claim id: its first answer dropped, the repeat gets the same job.
+        assert_eq!(remote_claim(&c, "deploy", "runner.deploy", Some("k1"), 10).unwrap().unwrap().id, a);
+        let again = remote_claim(&c, "deploy", "runner.deploy", Some("k1"), 15).unwrap().unwrap();
+        assert_eq!((again.id, again.state.as_str()), (a, "claimed"), "the same job, not b");
+        // Another runner (another token) never gets it: it gets b.
+        assert_eq!(remote_claim(&c, "deploy", "runner.other", Some("o1"), 16).unwrap().unwrap().id, b);
+        assert!(remote_claim(&c, "deploy", "runner.third", None, 16).unwrap().is_none(), "a held job isn't anyone else's");
+        // A new claim of the same runner while a never started (it restarted, say): rebound to it.
+        assert_eq!(remote_claim(&c, "deploy", "runner.deploy", Some("k2"), 20).unwrap().unwrap().id, a);
+        assert!(!remote_beat(&c, a, "runner.deploy", Some("k1"), 21).unwrap(), "the old claim's copy may not start it");
+        assert!(!remote_claim_is(&c, a, Some("k1")).unwrap());
+        assert_eq!(remote_started(&c, a).unwrap(), None);
+        assert!(remote_beat(&c, a, "runner.deploy", Some("k2"), 22).unwrap(), "the new claim's starts it");
+        assert_eq!(remote_started(&c, a).unwrap(), Some(22));
+        // Started: no claim of anyone gets it again, whatever its id.
+        assert!(remote_claim(&c, "deploy", "runner.deploy", Some("k3"), 30).unwrap().is_none());
+        assert!(remote_claim(&c, "deploy", "runner.deploy", None, 30).unwrap().is_none());
+        assert!(remote_claim(&c, "deploy", "runner.deploy", Some("k2"), 31).unwrap().is_none(), "not even a repeat of its own claim");
+        assert!(remote_finish(&c, a, "runner.deploy", 0, false).unwrap());
+
+        // A runner older than mf-g9fu, which sends no claim id: its answer lost, its next claim
+        // gets the job back; once it beat or logged, never again.
+        let o = remote_add(&c, &job()).unwrap();
+        assert_eq!(remote_claim(&c, "deploy", "runner.old", None, 40).unwrap().unwrap().id, o);
+        // mf's wait looked at the claim (quiet since 40) just before it was handed back: it may
+        // not end the job under the runner that now has it.
+        let seen = remote_get(&c, o).unwrap().unwrap();
+        let back = remote_claim(&c, "deploy", "runner.old", None, 50).unwrap().unwrap();
+        assert_eq!((back.id, back.claimed_at, back.beat), (o, Some(50), Some(50)), "handed back, with a fresh window to beat in");
+        assert!(!remote_end_if(&c, o, "its runner stopped answering", seen.claimed_at, Some(seen.beat)).unwrap(), "the race: not ended");
+        assert!(!remote_end_if(&c, o, "ran past its time", seen.claimed_at, None).unwrap());
+        assert_eq!(remote_get(&c, o).unwrap().unwrap().state, "claimed");
+        assert!(remote_beat(&c, o, "runner.old", None, 51).unwrap(), "no claim id: as before");
+        let next = remote_add(&c, &job()).unwrap();
+        assert_eq!(remote_claim(&c, "deploy", "runner.old", None, 60).unwrap().unwrap().id, next, "o started: the next job, not o");
+    }
+
+    #[test]
+    fn a_job_mf_ended_is_never_handed_back() {
+        // mf-g9fu: once mf's wait ended a quiet claim, the runner's next claim gets nothing.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        let j = RemoteJob {
+            id: 0, profile: "deploy".into(), repo: "r".into(), sha: "s".into(), git_ref: "refs/heads/main".into(), job: "build/deploy".into(), run: 1,
+            script: "true".into(), env: "{}".into(), timeout_s: 60, log: "/dev/null".into(), state: "queued".into(), claimed_by: None, claimed_at: None,
+            beat: None, exit_code: None, timed_out: None, why: None, created: 1,
+        };
+        let id = remote_add(&c, &j).unwrap();
+        let seen = remote_claim(&c, "deploy", "runner.old", None, 10).unwrap().unwrap();
+        assert!(remote_end_if(&c, id, "its runner stopped answering", seen.claimed_at, Some(seen.beat)).unwrap());
+        assert!(remote_claim(&c, "deploy", "runner.old", None, 200).unwrap().is_none());
+        assert!(remote_claim(&c, "deploy", "runner.old", Some("k"), 200).unwrap().is_none());
+        assert!(!remote_beat(&c, id, "runner.old", None, 201).unwrap());
+    }
+
+    #[test]
+    fn an_mf_db_from_before_claim_ids_opens_with_its_queued_jobs_and_the_old_build_still_works_on_the_new_one() {
+        // mf-g9fu: the new columns are added to an old mf.db, which keeps its jobs; and the
+        // statements of the build before (a failed deploy rolls back to it) work on the new table.
+        let d = tempfile::tempdir().unwrap();
+        {
+            let old = Connection::open(d.path().join(FILE)).unwrap();
+            old.execute_batch(
+                "CREATE TABLE remote_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, profile TEXT NOT NULL, repo TEXT NOT NULL, sha TEXT NOT NULL, git_ref TEXT NOT NULL,
+                   job TEXT NOT NULL, run INTEGER NOT NULL, script TEXT NOT NULL, env TEXT NOT NULL, timeout_s INTEGER NOT NULL, log TEXT NOT NULL, state TEXT NOT NULL,
+                   claimed_by TEXT, claimed_at INTEGER, beat INTEGER, exit_code INTEGER, timed_out INTEGER, why TEXT, created INTEGER NOT NULL, low INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO remote_jobs (profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, created)
+                   VALUES ('deploy', 'r', 's', 'refs/heads/main', 'build/deploy', 1, 'true', '{}', 60, '/dev/null', 'queued', 1);
+                 INSERT INTO remote_jobs (profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, created, claimed_by, claimed_at, beat)
+                   VALUES ('deploy', 'r', 's0', 'refs/heads/main', 'build/deploy', 0, 'true', '{}', 60, '/dev/null', 'claimed', 0, 'runner.deploy', 5, 5);",
+            )
+            .unwrap();
+        }
+        let c = open(d.path()).unwrap();
+        // The deploy job of the deploy bringing the new build in: claimed by the old build, its
+        // runner (cloned, maybe restarted) is on it. Never handed out again; its beats and result
+        // are taken as before.
+        let deploying: i64 = c.query_row("SELECT id FROM remote_jobs WHERE sha = 's0'", [], |r| r.get(0)).unwrap();
+        assert!(remote_started(&c, deploying).unwrap().is_some(), "a job claimed before the column counts as started");
+        let got = remote_claim(&c, "deploy", "runner.deploy", Some("k"), 10).unwrap().expect("its queued job survives");
+        assert_ne!(got.id, deploying, "the running deploy job isn't handed back to its restarted runner");
+        assert!(remote_beat(&c, deploying, "runner.deploy", None, 10).unwrap(), "an old runner's beat on it is taken");
+        assert!(remote_finish(&c, deploying, "runner.deploy", 0, false).unwrap(), "and its result");
+        assert!(remote_beat(&c, got.id, "runner.deploy", Some("k"), 11).unwrap());
+        // The old build's claim, beat and finish, as it wrote them, on the new table.
+        c.execute("INSERT INTO remote_jobs (profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, created) VALUES ('deploy', 'r', 's2', 'refs/heads/main', 'build/deploy', 2, 'true', '{}', 60, '/dev/null', 'queued', 2)", []).unwrap();
+        let id: i64 = c.query_row("SELECT id FROM remote_jobs WHERE profile = 'deploy' AND state = 'queued' ORDER BY low, id LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(c.execute("UPDATE remote_jobs SET state = 'claimed', claimed_by = 'old', claimed_at = 20, beat = 20 WHERE id = ?1", [id]).unwrap(), 1);
+        assert_eq!(c.execute("UPDATE remote_jobs SET beat = 21 WHERE id = ?1 AND claimed_by = 'old' AND state = 'claimed'", [id]).unwrap(), 1);
+        assert_eq!(c.execute("UPDATE remote_jobs SET state = 'done', exit_code = 0, timed_out = 0 WHERE id = ?1 AND claimed_by = 'old' AND state = 'claimed'", [id]).unwrap(), 1);
+        let mut st = c.prepare(&format!("SELECT {REMOTE_COLS} FROM remote_jobs WHERE id = ?1")).unwrap();
+        assert_eq!(st.query_row([id], remote_row).unwrap().exit_code, Some(0));
+    }
+
+    #[test]
+    fn a_job_the_build_before_claimed_and_saw_beat_is_never_handed_back_after_a_rollback_and_back() {
+        // mf-g9fu: rolled back, the old build claims and takes beats with its own SQL (no claim id,
+        // no `started`); deployed again, the new build must not hand that job to its runner again.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        for sha in ["beaten", "quiet"] {
+            c.execute("INSERT INTO remote_jobs (profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, created) VALUES ('deploy', 'r', ?1, 'refs/heads/main', 'build/deploy', 1, 'true', '{}', 60, '/dev/null', 'queued', 1)", [sha]).unwrap();
+        }
+        // The old build: claim (as it wrote it) and one beat on the first.
+        let id_of = |c: &Connection, sha: &str| -> i64 { c.query_row("SELECT id FROM remote_jobs WHERE sha = ?1", [sha], |r| r.get(0)).unwrap() };
+        let id = |sha: &str| id_of(&c, sha);
+        c.execute("UPDATE remote_jobs SET state = 'claimed', claimed_by = 'runner.deploy', claimed_at = 20, beat = 20 WHERE id = ?1", [id("beaten")]).unwrap();
+        assert_eq!(c.execute("UPDATE remote_jobs SET beat = 21 WHERE id = ?1 AND claimed_by = 'runner.deploy' AND state = 'claimed'", [id("beaten")]).unwrap(), 1);
+        drop(c);
+        let c = open(d.path()).unwrap();
+        let id = |sha: &str| id_of(&c, sha);
+        let got = remote_claim(&c, "deploy", "runner.deploy", None, 30).unwrap().expect("the queued one");
+        assert_eq!(got.id, id("quiet"), "not the job the old build saw beat");
+        assert!(remote_finish(&c, id("beaten"), "runner.deploy", 0, false).unwrap(), "its result is still taken");
+    }
+
+    #[test]
+    fn an_open_stopped_between_adding_started_and_marking_old_claims_marks_them_on_the_next_open() {
+        // mf-g9fu: the column and the marking of the jobs claimed before it are one transaction, so
+        // an open that stops between them (here a trigger aborts the marking) leaves no column, and
+        // the next open marks them.
+        let d = tempfile::tempdir().unwrap();
+        {
+            let old = Connection::open(d.path().join(FILE)).unwrap();
+            old.execute_batch(
+                "CREATE TABLE remote_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, profile TEXT NOT NULL, repo TEXT NOT NULL, sha TEXT NOT NULL, git_ref TEXT NOT NULL,
+                   job TEXT NOT NULL, run INTEGER NOT NULL, script TEXT NOT NULL, env TEXT NOT NULL, timeout_s INTEGER NOT NULL, log TEXT NOT NULL, state TEXT NOT NULL,
+                   claimed_by TEXT, claimed_at INTEGER, beat INTEGER, exit_code INTEGER, timed_out INTEGER, why TEXT, created INTEGER NOT NULL, low INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO remote_jobs (profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, created, claimed_by, claimed_at, beat)
+                   VALUES ('deploy', 'r', 's0', 'refs/heads/main', 'build/deploy', 0, 'true', '{}', 60, '/dev/null', 'claimed', 0, 'runner.deploy', 5, 5);
+                 CREATE TRIGGER stop_marking BEFORE UPDATE ON remote_jobs BEGIN SELECT RAISE(ABORT, 'stopped'); END;",
+            )
+            .unwrap();
+        }
+        assert!(open(d.path()).is_err(), "the marking was stopped");
+        Connection::open(d.path().join(FILE)).unwrap().execute_batch("DROP TRIGGER stop_marking").unwrap();
+        let c = open(d.path()).unwrap();
+        let id: i64 = c.query_row("SELECT id FROM remote_jobs WHERE sha = 's0'", [], |r| r.get(0)).unwrap();
+        assert!(remote_started(&c, id).unwrap().is_some(), "a job claimed before the column counts as started");
+        assert!(remote_claim(&c, "deploy", "runner.deploy", Some("k"), 10).unwrap().is_none(), "and isn't handed back");
+    }
+
+    #[test]
+    fn a_job_the_build_before_claimed_takes_its_new_runners_claim_id() {
+        // mf-g9fu: a job claimed under the build before has no claim id; mf updated (forward again
+        // after a rollback), the runner on it, now new, beats and ends it with its claim's id.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        c.execute("INSERT INTO remote_jobs (profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, created) VALUES ('deploy', 'r', 's', 'refs/heads/main', 'build/deploy', 1, 'true', '{}', 60, '/dev/null', 'queued', 1)", []).unwrap();
+        let id: i64 = c.query_row("SELECT id FROM remote_jobs WHERE sha = 's'", [], |r| r.get(0)).unwrap();
+        // The old build's claim, as it wrote it.
+        assert_eq!(c.execute("UPDATE remote_jobs SET state = 'claimed', claimed_by = 'runner.deploy', claimed_at = 20, beat = 20 WHERE id = ?1", [id]).unwrap(), 1);
+        assert!(!remote_beat(&c, id, "runner.other", Some("k"), 21).unwrap(), "not another runner's");
+        assert!(remote_claim_is(&c, id, Some("k")).unwrap(), "its own runner's id holds it");
+        assert!(remote_beat(&c, id, "runner.deploy", Some("k"), 21).unwrap(), "its runner's beat is taken");
+        assert!(!remote_beat(&c, id, "runner.deploy", Some("k2"), 22).unwrap(), "and binds it: another claim's isn't");
+        assert!(!remote_claim_is(&c, id, Some("k2")).unwrap());
+        assert!(remote_claim_is(&c, id, Some("k")).unwrap());
+        assert!(remote_finish(&c, id, "runner.deploy", 0, false).unwrap(), "its result is taken");
     }
 
     #[test]
@@ -2277,17 +2485,41 @@ pub fn remote_superseded_by(c: &Connection, repo: &str, by12: &str) -> Result<Ve
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-/// The oldest queued job of a profile, claimed by `who` (one transaction: no two runners take it).
-pub fn remote_claim(c: &Connection, profile: &str, who: &str, now: i64) -> Result<Option<RemoteJob>> {
+/// The job a claim by `who` gets (one transaction: no two runners take it): the oldest queued job
+/// of a profile, or one this claim already holds (mf-g9fu).
+///
+/// A claim's answer can be lost (a reset, a 502, mf restarting) after the job was marked claimed,
+/// and its runner then never knows it has one. So a claim by `who` first gets back a job `who`
+/// holds that never started (no beat, log or result from its runner): a runner claims only when it
+/// runs nothing, so it never had that job. That covers a repeat of the same claim (a runner sends
+/// a `claim_id` and repeats it until it has an answer) and a runner older than mf-g9fu, which sends
+/// none. The job is bound to the claim's id, so a late copy of an older answer, should one reach a
+/// runner, is refused at its first beat (`remote_beat`) and never runs.
+///
+/// A job that started is never handed out again, nor one `who` doesn't hold.
+pub fn remote_claim(c: &Connection, profile: &str, who: &str, claim_id: Option<&str>, now: i64) -> Result<Option<RemoteJob>> {
     c.execute_batch("BEGIN IMMEDIATE")?;
     let r = (|| -> Result<Option<RemoteJob>> {
+        let held: Option<i64> = c
+            // A beat since its claim is a start too, when a build before recorded it (a rollback
+            // and back): that build's beats set no `started`.
+            .query_row(
+                "SELECT id FROM remote_jobs WHERE profile = ?1 AND state = 'claimed' AND claimed_by = ?2 AND started IS NULL AND beat IS claimed_at ORDER BY id LIMIT 1",
+                [profile, who],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = held {
+            c.execute("UPDATE remote_jobs SET claim_id = ?1, claimed_at = ?2, beat = ?2 WHERE id = ?3", rusqlite::params![claim_id, now, id])?;
+            return remote_get(c, id);
+        }
         let id: Option<i64> = c
             // Gating jobs first (Wicket, 2026-12-04): a continue-on-error or scheduled job waits
             // behind every queued gating one; oldest first within each.
             .query_row("SELECT id FROM remote_jobs WHERE profile = ?1 AND state = 'queued' ORDER BY low, id LIMIT 1", [profile], |r| r.get(0))
             .ok();
         let Some(id) = id else { return Ok(None) };
-        c.execute("UPDATE remote_jobs SET state = 'claimed', claimed_by = ?1, claimed_at = ?2, beat = ?2 WHERE id = ?3", rusqlite::params![who, now, id])?;
+        c.execute("UPDATE remote_jobs SET state = 'claimed', claimed_by = ?1, claimed_at = ?2, beat = ?2, claim_id = ?3 WHERE id = ?4", rusqlite::params![who, now, claim_id, id])?;
         remote_get(c, id)
     })();
     match r {
@@ -2302,9 +2534,47 @@ pub fn remote_claim(c: &Connection, profile: &str, who: &str, now: i64) -> Resul
     }
 }
 
-/// A runner's heartbeat on its claimed job; false if the job isn't its, or isn't running.
-pub fn remote_beat(c: &Connection, id: i64, who: &str, now: i64) -> Result<bool> {
-    Ok(c.execute("UPDATE remote_jobs SET beat = ?1 WHERE id = ?2 AND claimed_by = ?3 AND state = 'claimed'", rusqlite::params![now, id, who])? == 1)
+/// A runner's heartbeat on its claimed job (its first marks the job started); false if the job
+/// isn't its, isn't running, or is held by another claim than `claim_id` (when it names one).
+/// A job claimed with no id (by the build before, or a runner older than mf-g9fu) takes the id
+/// of its runner's first beat that names one: mf updated while a runner, updated too, runs it.
+pub fn remote_beat(c: &Connection, id: i64, who: &str, claim_id: Option<&str>, now: i64) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE remote_jobs SET beat = ?1, started = COALESCE(started, ?1), claim_id = COALESCE(claim_id, ?4) WHERE id = ?2 AND claimed_by = ?3 AND state = 'claimed' AND (?4 IS NULL OR claim_id IS NULL OR claim_id IS ?4)",
+        rusqlite::params![now, id, who, claim_id],
+    )? == 1)
+}
+
+/// A runner's fetch of `repo` (mf-g9fu): its claimed jobs of that repo reached it, so they count
+/// as started. How many it marked.
+pub fn remote_fetched(c: &Connection, profile: &str, who: &str, repo: &str, now: i64) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE remote_jobs SET started = ?1 WHERE profile = ?2 AND claimed_by = ?3 AND repo = ?4 AND state = 'claimed' AND started IS NULL",
+        rusqlite::params![now, profile, who, repo],
+    )?)
+}
+
+/// mf ends a claimed job whose runner went quiet or ran past its time, only if its claim is still
+/// the one mf looked at (`claimed_at`, and its last `beat` when given): a job handed back to its
+/// runner meanwhile (mf-g9fu) has a fresh window, and isn't ended under it. Whether it ended it.
+pub fn remote_end_if(c: &Connection, id: i64, why: &str, claimed_at: Option<i64>, beat: Option<Option<i64>>) -> Result<bool> {
+    Ok(c.execute(
+        "UPDATE remote_jobs SET state = 'done', why = ?1 WHERE id = ?2 AND state = 'claimed' AND claimed_at IS ?3 AND (?4 = 0 OR beat IS ?5)",
+        rusqlite::params![why, id, claimed_at, beat.is_some() as i64, beat.flatten()],
+    )? == 1)
+}
+
+/// Whether runner job `id` is held by the claim `claim_id` (a claim that sent no id holds it too,
+/// and a job claimed with none is held by any id: its runner's, as its caller checks).
+pub fn remote_claim_is(c: &Connection, id: i64, claim_id: Option<&str>) -> Result<bool> {
+    let Some(cid) = claim_id else { return Ok(true) };
+    Ok(c.query_row("SELECT 1 FROM remote_jobs WHERE id = ?1 AND (claim_id IS NULL OR claim_id IS ?2)", rusqlite::params![id, cid], |_| Ok(())).optional()?.is_some())
+}
+
+/// When runner job `id` started (its runner's first beat or log), if it has.
+#[cfg(test)]
+pub fn remote_started(c: &Connection, id: i64) -> Result<Option<i64>> {
+    Ok(c.query_row("SELECT started FROM remote_jobs WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
 }
 
 /// A runner's result; false if the job isn't its, or is already done (ended by mf, say).
