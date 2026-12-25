@@ -3059,21 +3059,19 @@ fn lfs_pointers(work: &Path) -> Result<Vec<(PathBuf, String)>> {
     if files.is_empty() {
         return Ok(vec![]);
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(work)
-        .args(["cat-file", "--batch-check"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("asking git for the checkout's object sizes")?;
-    {
-        let stdin = child.stdin.as_mut().expect("the child's stdin");
-        for (_, oid) in &files {
-            writeln!(stdin, "{oid}")?;
-        }
+    let mut input = Vec::with_capacity(files.len() * 42);
+    for (_, oid) in &files {
+        writeln!(input, "{oid}")?;
     }
-    let sized = child.wait_with_output().context("asking git for the checkout's object sizes")?;
+    let sized = crate::git::output_with_input(
+        {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(work).args(["cat-file", "--batch-check"]);
+            c
+        },
+        &input,
+    )
+    .context("asking git for the checkout's object sizes")?;
     if !sized.status.success() {
         bail!("asking git for the checkout's object sizes: {}", String::from_utf8_lossy(&sized.stderr).trim());
     }
@@ -8655,5 +8653,44 @@ test -z "$(git ls-remote origin)"
         until("the older run to take the head's outcome", || f.forge.ci_note(&f.bare, &older).unwrap().unwrap().status == "pass");
         assert_eq!(main_job(&f, &older, "e2e/suite").status, "pass");
         assert_eq!(main_job(&f, &older, "checks/check").summary.as_deref(), Some(superseded_by_head(&head).as_str()));
+    }
+
+    #[test]
+    fn lfs_pointers_of_five_thousand_tracked_files_finishes_and_gives_all_of_them() {
+        let f = crate::testfx::fx();
+        let oid = |i: usize| format!("{:064x}", i + 1);
+        let files: Vec<(String, Vec<u8>)> = (0..5000)
+            .map(|i| {
+                let body = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 1\n", oid(i));
+                (format!("p{i:04}"), body.into_bytes())
+            })
+            .collect();
+        let _ = crate::testfx::fast_import_commit(&f.bare, "refs/heads/agent/lfs-many", None, &files);
+        let work = f.d.path().join("lfs-work");
+        let out = std::process::Command::new("git")
+            .args(["clone", "-q", "--no-hardlinks", "-b", "agent/lfs-many"])
+            .arg(&f.bare)
+            .arg(&work)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git clone: {}", String::from_utf8_lossy(&out.stderr));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = work.clone();
+        let started = std::time::Instant::now();
+        let h = std::thread::spawn(move || {
+            let _ = tx.send(super::lfs_pointers(&w));
+        });
+        // Old stdin/stdout order deadlocks here: fail with a bound instead of hanging the suite.
+        let got = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| panic!("lfs_pointers of 5,000 files did not finish in 30s (git stdin/stdout deadlock?)"));
+        h.join().unwrap();
+        let elapsed = started.elapsed();
+        let mut got: Vec<(String, String)> = got.unwrap().into_iter().map(|(p, o)| (p.to_string_lossy().into_owned(), o)).collect();
+        got.sort();
+        println!("lfs_pointers of 5,000 files took {:.2}s", elapsed.as_secs_f64());
+        assert_eq!(got.len(), 5000, "all 5,000 pointer files are answers");
+        for (i, (path, oid_got)) in got.iter().enumerate() {
+            assert_eq!(path, &format!("p{i:04}"), "answer {i} path");
+            assert_eq!(oid_got, &oid(i), "answer {i} oid");
+        }
     }
 }

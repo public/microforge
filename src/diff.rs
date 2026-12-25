@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -306,10 +306,12 @@ fn pointer_sized_blobs(repo: &Path, shas: &HashSet<String>) -> Result<HashMap<St
 }
 
 /// `git` in `repo` with `input` on its stdin, and its stdout: for `cat-file`'s batch answers.
+/// Its input grows with the answer (a line per changed blob), so it is written from a thread
+/// while git's output is read, never all before it.
 fn git_input(repo: &Path, args: &[&str], input: &str) -> Result<Vec<u8>> {
-    let mut child = git(repo).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running git")?;
-    child.stdin.take().unwrap().write_all(input.as_bytes())?;
-    let out = child.wait_with_output()?;
+    let mut cmd = git(repo);
+    cmd.args(args);
+    let out = crate::git::output_with_input(cmd, input.as_bytes()).with_context(|| format!("git {}", args.join(" ")))?;
     if !out.status.success() {
         anyhow::bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -491,5 +493,59 @@ mod tests {
     fn unquotes_what_git_quotes() {
         assert_eq!(unquote("plain/path.rs"), "plain/path.rs");
         assert_eq!(unquote(r#""a/tab\there \"q\" caf\303\251""#), "a/tab\there \"q\" café");
+    }
+
+    #[test]
+    fn diff_of_five_thousand_changed_files_finishes_and_gives_all_of_them() {
+        let f = fx();
+        let old: Vec<(String, Vec<u8>)> = (0..5000).map(|i| (format!("f{i:04}"), format!("old {i}\n").into_bytes())).collect();
+        let new: Vec<(String, Vec<u8>)> = (0..5000).map(|i| (format!("f{i:04}"), format!("new {i}\n").into_bytes())).collect();
+        let base = crate::testfx::fast_import_commit(&f.bare, "refs/heads/agent/bulk-base", None, &old);
+        let head = crate::testfx::fast_import_commit(&f.bare, "refs/heads/agent/bulk", Some(&base), &new);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repo = f.bare.clone();
+        let started = std::time::Instant::now();
+        let h = std::thread::spawn(move || {
+            let lim = Limits { lines: 100_000, bytes: 64 << 20 };
+            let _ = tx.send(super::diff(&repo, &base, &head, &lim));
+        });
+        // Old stdin/stdout order deadlocks here: fail with a bound instead of hanging the suite.
+        let v = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| panic!("the 5,000-file diff did not finish in 30s (git stdin/stdout deadlock?)"));
+        h.join().unwrap();
+        let elapsed = started.elapsed();
+        let v = v.unwrap();
+        println!("diff of 5,000 changed files took {:.2}s", elapsed.as_secs_f64());
+        assert_eq!(v["truncated"], false, "fixture fits in the test's limits: {v}");
+        let files = v["files"].as_array().unwrap();
+        assert_eq!(files.len(), 5000, "all 5,000 changed files are listed");
+        let by_path: HashMap<&str, &Value> = files.iter().map(|f| (f["path"].as_str().unwrap(), f)).collect();
+        assert_eq!(by_path.len(), 5000);
+        for i in 0..5000 {
+            let p = format!("f{i:04}");
+            let f = by_path.get(p.as_str()).unwrap_or_else(|| panic!("{p} is in the diff"));
+            assert_eq!(f["status"], "modified", "{p}: {f}");
+            assert_eq!((f["added"].as_u64(), f["removed"].as_u64()), (Some(1), Some(1)), "{p}: {f}");
+        }
+    }
+
+    #[test]
+    fn a_git_that_ends_early_with_an_error_is_heard_not_a_broken_pipe() {
+        let f = fx();
+        // mktree fails at the first line and exits; the rest is more than a pipe holds, so the
+        // writer gets a broken pipe, but git's stderr must be the error the caller sees.
+        let input = format!("not a tree entry\n{}", "x\n".repeat(100_000));
+        let e = format!("{:#}", super::git_input(&f.bare, &["mktree"], &input).unwrap_err());
+        assert!(e.contains("git mktree: fatal: input format error"), "the caller hears git's error: {e}");
+        assert!(!e.to_lowercase().contains("broken pipe"), "not the writer's broken pipe: {e}");
+    }
+
+    #[test]
+    fn a_failed_stdin_write_when_git_succeeds_is_an_error_not_a_short_answer() {
+        let f = fx();
+        // rev-parse succeeds without reading stdin; the large write fails with a broken pipe,
+        // which is an error, not an empty (short) answer taken as the whole output.
+        let input = "x".repeat(1 << 20);
+        let e = format!("{:#}", super::git_input(&f.bare, &["rev-parse", "--git-dir"], &input).unwrap_err());
+        assert!(e.contains("writing git's stdin"), "the write failure is reported: {e}");
     }
 }

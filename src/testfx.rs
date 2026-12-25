@@ -32,6 +32,39 @@ pub fn fx() -> Fx {
     f
 }
 
+/// A commit of `files` made by one `git fast-import` process (not one git process per file), on
+/// `branch`, from `parent` if given; its sha. For tests that need thousands of files quickly.
+pub fn fast_import_commit(repo: &Path, branch: &str, parent: Option<&str>, files: &[(String, Vec<u8>)]) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting git fast-import");
+    {
+        let mut stdin = child.stdin.take().expect("fast-import's stdin");
+        write!(stdin, "commit {branch}\ncommitter microforge <mf@localhost> 1700000000 +0000\ndata 4\nbulk\n").unwrap();
+        if let Some(parent) = parent {
+            writeln!(stdin, "from {parent}").unwrap();
+        }
+        for (path, body) in files {
+            write!(stdin, "M 100644 inline {path}\ndata {}\n", body.len()).unwrap();
+            stdin.write_all(body).unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+    }
+    let out = child.wait_with_output().expect("waiting for git fast-import");
+    assert!(out.status.success(), "git fast-import {branch}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("git").arg("--git-dir").arg(repo).args(["rev-parse", "--verify", branch]).output().expect("rev-parse after fast-import");
+    assert!(out.status.success(), "git rev-parse {branch}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 /// A fake S3 store (path style) for tests of what mf puts in one: list, get, put and delete,
 /// signatures unchecked. `puts` counts what was sent there, and with `fail_puts` a PUT fails as
 /// a store that is down or refuses would. `fail_delete` is a key prefix whose DELETEs fail, for

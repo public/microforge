@@ -35,6 +35,32 @@ fn run(mut c: Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Run `cmd` with `input` on its stdin, feeding it from another thread while waiting reads its
+/// stdout and stderr. Writing all of a large input before reading the answer deadlocks once both
+/// pipes fill (git-gdo4), so callers whose input can grow with the answer use this instead.
+///
+/// A git that ends early with an error is the answer: its status is returned (with its stderr),
+/// and the writer's broken pipe is ignored. If git succeeded but the write failed, that is an
+/// error, not a short answer taken as whole.
+pub(crate) fn output_with_input(mut cmd: Command, input: &[u8]) -> Result<std::process::Output> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running git")?;
+    let mut stdin = child.stdin.take().expect("the child's stdin is piped");
+    let (out, wrote) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let out = child.wait_with_output();
+        let wrote = writer.join();
+        (out, wrote)
+    });
+    let out = out.context("reading git's output")?;
+    if !out.status.success() {
+        // Git's own error wins over the broken pipe its early end gave the writer.
+        return Ok(out);
+    }
+    let wrote = wrote.map_err(|_| anyhow::anyhow!("the thread writing git's stdin panicked"))?;
+    wrote.context("writing git's stdin")?;
+    Ok(out)
+}
+
 pub fn init_bare(repo: &Path) -> Result<()> {
     let out = Command::new("git")
         .args(["init", "--bare", "--quiet", "-b", "main"])
