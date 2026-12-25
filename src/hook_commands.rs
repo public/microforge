@@ -3,6 +3,7 @@
 use crate::config::Role;
 use crate::git::is_null;
 use crate::hooks::{Job, check_lfs_push, check_push, repo_name, spool_job};
+use crate::push_pending::{Held, Pending};
 use anyhow::{Context, Result};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,7 @@ pub fn run_pre_receive() -> i32 {
     }
 }
 
-/// `mf hook post-receive`: one spool file per updated branch head.
+/// `mf hook post-receive`: one spool row per updated branch head.
 pub fn run_post_receive() -> Result<()> {
     let root = PathBuf::from(std::env::var("MF_ROOT").context("MF_ROOT not set")?);
 
@@ -109,7 +110,12 @@ pub fn run_post_receive() -> Result<()> {
     // main's .mf/config.toml: branches it ignores get no CI. A broken file
     // ignores nothing, and says so.
     let conf = crate::repoconf::RepoConfig::load_or_default(&cwd);
-
+    // Every branch's debt is on disk before mf.db is touched (mf-zz6b): the refs have moved, so
+    // what can't be written now, mf serve does later (push_pending).
+    let caller = std::env::var("MF_CALLER").ok().filter(|p| !p.is_empty());
+    let caller_session = std::env::var("MF_CALLER_SESSION").ok().filter(|s| !s.is_empty());
+    let no_merge = std::env::var("MF_NO_MERGE").is_ok_and(|v| v == "1");
+    let mut heads: Vec<(Pending, Result<Held>)> = vec![];
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -125,37 +131,121 @@ pub fn run_post_receive() -> Result<()> {
         if !refname.starts_with("refs/heads/") {
             continue;
         }
-        // Any branch move or deletion changes the queue, whether or not it queues CI: the page's
-        // copy is rebuilt next pass (mf-g5o).
-        crate::base::mark_queue_dirty(&root, &repo);
-        // Whether a token that may merge pushed this head (mf-14i7): the queue keeps a queued
-        // branch's new head only for that, or a rebase of the head it accepted. Every move or
-        // deletion first clears the branch's marks, so a mark is only ever the newest push's.
-        // A `--no-merge` token's push, a deletion and an ignored branch leave none.
-        let merging = !std::env::var("MF_NO_MERGE").is_ok_and(|v| v == "1") && !user.is_empty() && !is_null(new);
-        if merging {
-            crate::store::set_merger_head(&crate::store::open(&root)?, &repo, refname, new)?;
-        } else {
-            crate::store::clear_merger_heads(&crate::store::open(&root)?, &repo, refname)?;
-        }
-        if is_null(new) {
-            continue;
-        }
-        if conf.ignores(refname.trim_start_matches("refs/heads/")) {
+        let ignored = !is_null(new) && conf.ignores(refname.trim_start_matches("refs/heads/"));
+        if ignored {
             println!("microforge: {refname} is ignored ({}): no CI", crate::repoconf::PATH);
-            continue;
         }
-        // Who owns the branch now (mf-7b2.4): its last pusher, whom mf tells of its CI and review.
-        if !user.is_empty() {
-            crate::store::set_branch_owner(&crate::store::open(&root)?, &repo, refname, &user)?;
-        }
-        // The wicket caller the server verified for this push (mf-dlf.7), beside the pusher's name.
-        record_pusher_caller(&root, &repo, refname, std::env::var("MF_CALLER").ok(), std::env::var("MF_CALLER_SESSION").ok());
-        let job = Job { repo: repo.clone(), git_ref: refname.into(), sha: new.into(), pushed_by: user.clone(), on_behalf_of: on_behalf_of.clone(), scheduled: vec![], candidate: None };
-        spool_job(&root, &job)?;
-        println!("microforge: CI queued for {refname} at {}", &new[..12]);
+        let queue = !is_null(new) && !ignored;
+        let pending = Pending {
+            repo: repo.clone(),
+            git_ref: refname.into(),
+            sha: new.into(),
+            pushed_by: user.clone(),
+            on_behalf_of: on_behalf_of.clone(),
+            merging: !no_merge && !user.is_empty() && !is_null(new),
+            queue,
+            owner: queue && !user.is_empty(),
+            caller: caller.clone().filter(|_| queue),
+            caller_session: caller_session.clone(),
+            at: crate::base::now(),
+        };
+        let held = crate::push_pending::write(&root, &pending);
+        heads.push((pending, held));
+    }
+    // Why no run could be queued for an earlier branch of this push, when the database was
+    // locked: the later ones don't wait for it again.
+    let mut locked: Option<String> = None;
+    for (pending, held) in heads {
+        record_head(&root, pending, held, &mut locked);
     }
     Ok(())
+}
+
+/// Whether `e` is SQLite giving up on a lock.
+fn is_locked(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| matches!(c.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _)) if matches!(f.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+}
+
+/// Why a write to mf.db was not made, and whether SQLite gave up on a lock.
+struct Failed {
+    why: String,
+    locked: bool,
+}
+
+/// `f`, unless an earlier step already waited for a lock in vain (`skip`: what it said).
+fn attempt(skip: &Option<String>, f: impl FnOnce() -> Result<()>) -> std::result::Result<(), Failed> {
+    if let Some(why) = skip {
+        return Err(Failed { why: why.clone(), locked: true });
+    }
+    f().map_err(|e| Failed { why: format!("{e:#}"), locked: is_locked(&e) })
+}
+
+/// Puts one pushed head in mf.db, saying what it could not; `held` keeps the rest for mf serve.
+fn record_head(root: &Path, mut p: Pending, held: Result<Held>, locked: &mut Option<String>) {
+    let branch = p.git_ref.trim_start_matches("refs/heads/").to_string();
+    // Any branch move or deletion changes the queue, whether or not it queues CI: the page's
+    // copy is rebuilt next pass (mf-g5o).
+    crate::base::mark_queue_dirty(root, &p.repo);
+    // Whether a token that may merge pushed this head (mf-14i7): the queue keeps a queued
+    // branch's new head only for that, or a rebase of the head it accepted. Every move or
+    // deletion first clears the branch's marks, so a mark is only ever the newest push's.
+    // A `--no-merge` token's push, a deletion and an ignored branch leave none. A mark that
+    // can't be written stays missing, and one that can't be cleared isn't trusted.
+    let marked = attempt(locked, || {
+        let c = crate::store::open(root)?;
+        match p.merging {
+            true => crate::store::set_merger_head(&c, &p.repo, &p.git_ref, &p.sha),
+            false => crate::store::clear_merger_heads(&c, &p.repo, &p.git_ref),
+        }
+    });
+    // After a side record found the database locked, only the run is still tried.
+    let skip = locked.clone().or_else(|| marked.as_ref().err().filter(|e| e.locked).map(|e| e.why.clone()));
+    // A deletion or an ignored branch queues nothing to find the lock again with.
+    if !p.queue {
+        locked.clone_from(&skip);
+    }
+    // Who owns the branch now (mf-7b2.4): its last pusher, whom mf tells of its CI and review.
+    let owned = match p.owner {
+        true => attempt(&skip, || crate::store::set_branch_owner(&crate::store::open(root)?, &p.repo, &p.git_ref, &p.pushed_by)),
+        false => Ok(()),
+    };
+    // The wicket caller the server verified for this push (mf-dlf.7), beside the pusher's name.
+    if skip.is_none() && owned.is_ok() && p.caller.is_some() {
+        record_pusher_caller(root, &p.repo, &p.git_ref, p.caller.clone(), p.caller_session.clone());
+    }
+    let short = p.sha[..12.min(p.sha.len())].to_string();
+    let mut queued = Ok(());
+    if p.queue {
+        let job = Job { repo: p.repo.clone(), git_ref: p.git_ref.clone(), sha: p.sha.clone(), pushed_by: p.pushed_by.clone(), on_behalf_of: p.on_behalf_of.clone(), scheduled: vec![], candidate: None };
+        queued = attempt(locked, || spool_job(root, &job));
+        if let Some(e) = queued.as_ref().err().filter(|e| e.locked) {
+            *locked = Some(e.why.clone());
+        }
+        match (&queued, &held) {
+            (Ok(()), _) => println!("microforge: CI queued for {} at {short}", p.git_ref),
+            (Err(Failed { why, .. }), Ok(_)) => println!("microforge: {}: CI could not be queued now ({why}); mf will queue it by itself", p.git_ref),
+            (Err(Failed { why, .. }), Err(e)) => println!("microforge: {}: CI could not be queued ({why}), nor noted for later ({e:#}): run `mf ci run {branch}`", p.git_ref),
+        }
+    }
+    if let Err(Failed { why, .. }) = &marked {
+        match (p.merging, &held) {
+            (true, _) => println!("microforge: {}: the merge queue's mark could not be written ({why}): if the branch is in the queue and drops out, queue it again", p.git_ref),
+            (false, Ok(_)) => println!("microforge: {}: the merge queue's old mark could not be cleared ({why}); mf ignores it and clears it by itself", p.git_ref),
+            (false, Err(e)) => println!("microforge: WARNING: {}: the merge queue's old mark could not be cleared ({why}), nor noted ({e:#}): it may still trust an earlier push of this branch; tell the forge's operator", p.git_ref),
+        }
+    }
+    if let Err(Failed { why, .. }) = &owned {
+        println!("microforge: {}: its owner could not be recorded ({why}){}", p.git_ref, if held.is_ok() { "; mf will record it by itself" } else { "" });
+    }
+    p.queue = queued.is_err();
+    p.owner = owned.is_err();
+    let Ok(held) = held else { return };
+    if !p.queue && !p.owner && (p.merging || marked.is_ok()) {
+        held.remove();
+    } else if let Err(e) = crate::push_pending::write(root, &p) {
+        // The first one stays, and asks for more than is owed: the pass looks before it queues.
+        eprintln!("mf: {e:#}");
+    }
 }
 
 /// Records the wicket caller the server verified for a push (`MF_CALLER`, `MF_CALLER_SESSION`) as

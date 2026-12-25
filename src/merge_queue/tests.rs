@@ -1317,6 +1317,27 @@
     }
 
     #[test]
+    fn an_old_merger_mark_is_not_trusted_while_a_push_that_may_not_merge_has_not_cleared_it() {
+        // mf-zz6b: a token that may not merge force-pushes the branch back onto a head that still
+        // has a mark, and the hook can't clear it: the file it leaves stops the queue trusting it.
+        let f = fx();
+        f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let old = f.commit("agent/b", None, "b2");
+        crate::store::set_merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", "refs/heads/agent/b", &old).unwrap();
+        let p = crate::push_pending::Pending { repo: "r".into(), git_ref: "refs/heads/agent/b".into(), sha: old.clone(), pushed_by: "dev1".into(), on_behalf_of: None, merging: false, queue: false, owner: false, caller: None, caller_session: None, at: crate::base::now() };
+        drop(crate::push_pending::write(&f.forge.root.dir, &p).unwrap());
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert!(e.state == "dropped" && e.why.contains("a token that may not merge pushed them"), "{e:?}");
+        // The pass clears the mark itself, then lets its file go.
+        crate::push_pending::run_once(&f.forge);
+        assert!(!crate::store::merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", "refs/heads/agent/b", &old).unwrap());
+        assert!(!crate::push_pending::distrusts(&f.forge.root.dir, "r", "refs/heads/agent/b", &old));
+    }
+
+    #[test]
     fn a_candidate_waiting_for_a_worker_is_spooled_once() {
         // 2026-12-06: the queue spooled its candidate again on every step; 459 copies piled up.
         let f = fx();

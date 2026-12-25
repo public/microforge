@@ -4714,6 +4714,235 @@ fn pushing_a_branch_again_stops_the_old_heads_run_as_superseded() {
     assert_eq!(v["ci"]["status"], "pass", "{v}");
 }
 
+/// The write lock on `root`'s mf.db, held as another process's long write would, until dropped.
+fn hold_write_lock(root: &Path) -> rusqlite::Connection {
+    let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(30)).unwrap();
+    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+    c
+}
+
+#[test]
+fn an_up_to_date_database_opens_while_another_process_holds_the_write_lock() {
+    // mf-zz6b: every new process (each push's hook) sets the schema up again, and that must take
+    // no write lock when there is nothing to change. `mf db snapshot` opens the database in a
+    // process of its own and only reads it.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    token(&root, "alex", "agent");
+    let _held = hold_write_lock(&root);
+    let out = tmp.path().join("copy.db");
+    let o = Command::new(MF).args(["db", "snapshot"]).arg(&out).arg("--root").arg(&root).output().unwrap();
+    ok(&o);
+    assert!(out.exists());
+}
+
+/// The files pushes have left for mf serve to settle (mf-zz6b), as their contents.
+fn pending(root: &Path, repo: &str) -> Vec<serde_json::Value> {
+    let Ok(rd) = std::fs::read_dir(root.join("ci-pending").join(repo)) else { return vec![] };
+    rd.filter_map(|e| std::fs::read(e.ok()?.path()).ok()).filter_map(|b| serde_json::from_slice(&b).ok()).collect()
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !done() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// How many run numbers have been handed out.
+fn runs(root: &Path) -> i64 {
+    let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(30)).unwrap();
+    c.query_row("SELECT COALESCE((SELECT value - 1 FROM counters WHERE name = 'run'), 0)", [], |r| r.get(0)).unwrap()
+}
+
+/// A server with one repo and a clone of it on branch agent/x, one commit that CI passes.
+fn pushable(tmp: &Path) -> (std::path::PathBuf, Server, String, std::path::PathBuf, String) {
+    let root = tmp.join("root");
+    let tok = token(&root, "alex", "agent");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &tok, &["repo", "create", "pl"]));
+    let work = tmp.join("work");
+    let remote = format!("{}/git/pl.git", s.url.replace("http://", &format!("http://alex:{tok}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/x"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "first"]));
+    (root, s, tok, work, remote)
+}
+
+fn pushed(work: &Path, args: &[&str]) -> String {
+    let o = git(work, &[&["push"], args].concat());
+    let said = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success(), "{said}");
+    said
+}
+
+fn sql(root: &Path, q: &str) {
+    let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    c.busy_timeout(Duration::from_secs(30)).unwrap();
+    c.execute_batch(q).unwrap();
+}
+
+#[test]
+fn a_push_while_the_database_is_locked_says_so_and_its_run_is_queued_later_once() {
+    // mf-zz6b: the push moved the branch, and only one line of its output said no run would come.
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, s, tok, work, _) = pushable(tmp.path());
+    let held = hold_write_lock(&root);
+    let said = pushed(&work, &["origin", "agent/x"]);
+    assert!(said.contains("agent/x: CI could not be queued now (") && said.contains("database is locked") && said.contains("mf will queue it by itself"), "{said}");
+    assert!(!said.contains("CI queued"), "{said}");
+    let left = pending(&root, "pl");
+    assert_eq!((left.len(), left[0]["queue"].as_bool()), (1, Some(true)), "{left:?}");
+    drop(held);
+    // Nobody does anything from here.
+    let v = json(&mf(&s, &tok, &["-R", "pl", "ci", "wait", "agent/x", "--timeout", "90", "--json"]));
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+    until("the file to go", || pending(&root, "pl").is_empty());
+    std::thread::sleep(Duration::from_secs(11));
+    assert_eq!(runs(&root), 1, "one run, over two more passes");
+}
+
+#[test]
+fn a_locked_push_of_several_branches_leaves_each_its_debt_and_all_are_settled() {
+    // mf-zz6b: deletions queue nothing; after the first found the database locked, the files
+    // cover the branches after it.
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, s, tok, work, _) = pushable(tmp.path());
+    pushed(&work, &["origin", "agent/x:refs/heads/agent/a", "agent/x:refs/heads/agent/b"]);
+    for b in ["agent/a", "agent/b"] {
+        ok(&mf(&s, &tok, &["-R", "pl", "ci", "wait", b, "--timeout", "90"]));
+    }
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "second"]));
+    let held = hold_write_lock(&root);
+    let said = pushed(&work, &["origin", ":agent/a", ":agent/b", "agent/x"]);
+    assert!(said.contains("agent/x: CI could not be queued now ("), "{said}");
+    for b in ["a", "b"] {
+        assert!(said.contains(&format!("refs/heads/agent/{b}: the merge queue's old mark could not be cleared (")), "{said}");
+    }
+    assert_eq!(pending(&root, "pl").len(), 3, "{:?}", pending(&root, "pl"));
+    drop(held);
+    let v = json(&mf(&s, &tok, &["-R", "pl", "ci", "wait", "agent/x", "--timeout", "90", "--json"]));
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+    until("all three to be settled", || pending(&root, "pl").is_empty());
+    let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM merger_head WHERE git_ref != 'refs/heads/agent/x'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn a_push_whose_side_records_fail_still_queues_its_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, s, tok, work, _) = pushable(tmp.path());
+    // The merger mark's table is made on first use.
+    sql(&root, "CREATE TABLE merger_head (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (repo, git_ref, sha));
+        CREATE TRIGGER no_mark BEFORE INSERT ON merger_head BEGIN SELECT RAISE(ABORT, 'no mark'); END;
+        CREATE TRIGGER no_owner BEFORE INSERT ON branch_owner BEGIN SELECT RAISE(ABORT, 'no owner'); END;");
+    let said = pushed(&work, &["origin", "agent/x"]);
+    assert!(said.contains("CI queued for refs/heads/agent/x") && said.contains("mark could not be written (") && said.contains("no mark") && said.contains("owner could not be recorded (") && said.contains("mf will record it by itself"), "{said}");
+    let v = json(&mf(&s, &tok, &["-R", "pl", "ci", "wait", "agent/x", "--timeout", "90", "--json"]));
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+    sql(&root, "DROP TRIGGER no_mark; DROP TRIGGER no_owner;");
+    until("the owner to be recorded", || pending(&root, "pl").is_empty());
+    let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    let count = |t: &str| c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((count("branch_owner"), count("merger_head")), (1, 0), "the owner is recorded late, the mark never");
+    assert_eq!(runs(&root), 1);
+}
+
+#[test]
+fn a_mark_that_could_not_be_cleared_is_kept_note_of_and_cleared_later() {
+    // mf-zz6b: a failed clear must not leave a mark the merge queue trusts.
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, s, _, work, _) = pushable(tmp.path());
+    pushed(&work, &["origin", "agent/x"]);
+    let first = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "second"]));
+    pushed(&work, &["origin", "agent/x"]);
+    // The first head's mark again, as a clear that failed on the second push would have left it.
+    sql(&root, &format!("INSERT INTO merger_head VALUES ('pl', 'refs/heads/agent/x', '{first}');
+        CREATE TRIGGER no_clear BEFORE DELETE ON merger_head BEGIN SELECT RAISE(ABORT, 'no clear'); END;"));
+    let owner = token(&root, "alex", "owner");
+    let dev = ok(&Command::new(MF).args(["token", "add", "--agent", "dev1", "--repos", "pl", "--push", "agent/*", "--no-merge", "--expires", "1d"]).env("MF_URL", &s.url).env("MF_TOKEN", &owner).output().unwrap()).trim().to_string();
+    let remote = format!("{}/git/pl.git", s.url.replace("http://", &format!("http://x:{dev}@")));
+    let said = pushed(&work, &["-f", &remote, &format!("{first}:refs/heads/agent/x")]);
+    assert!(said.contains("old mark could not be cleared (") && said.contains("mf ignores it"), "{said}");
+    let left = pending(&root, "pl");
+    assert!(left.iter().any(|p| p["sha"] == first.as_str() && p["merging"] == false), "{left:?}");
+    sql(&root, "DROP TRIGGER no_clear");
+    until("the pass to clear the mark", || pending(&root, "pl").is_empty());
+    let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM merger_head", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn only_the_newest_head_of_a_branch_that_missed_its_run_gets_one_and_an_ignored_one_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, s, tok, work, _) = pushable(tmp.path());
+    let a = |args: &[&str]| mf(&s, &tok, &[&["-R", "pl"], args].concat());
+    // main's config ignores Dolt's branches.
+    std::fs::write(work.join(".mf/config.toml"), "ignore_branches = [\"__dolt_*\", \"agent/ig-*\"]\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "config"]));
+    pushed(&work, &["origin", "agent/x"]);
+    ok(&a(&["ci", "wait", "agent/x", "--timeout", "60"]));
+    ok(&a(&["merge", "agent/x"]));
+    let before = runs(&root);
+    // Nothing can be spooled, and no owner recorded: the database takes everything else.
+    sql(&root, "CREATE TRIGGER no_spool BEFORE INSERT ON spool BEGIN SELECT RAISE(ABORT, 'no spool'); END;
+        CREATE TRIGGER no_owner BEFORE INSERT ON branch_owner BEGIN SELECT RAISE(ABORT, 'no owner'); END;");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/y"]));
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "old"]));
+    let old = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    pushed(&work, &["origin", "agent/y"]);
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "new"]));
+    let new = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_string();
+    pushed(&work, &["origin", "agent/y"]);
+    let said = pushed(&work, &["origin", "HEAD:refs/heads/__dolt_data__"]);
+    assert!(said.contains("is ignored") && !said.contains("queue"), "{said}");
+    assert!(pending(&root, "pl").iter().all(|p| p["git_ref"] == "refs/heads/agent/y"), "{:?}", pending(&root, "pl"));
+    // The pass queues the run though the owner still can't be recorded.
+    sql(&root, "DROP TRIGGER no_spool");
+    let v = json(&a(&["ci", "wait", "agent/y", "--timeout", "90", "--json"]));
+    assert_eq!((v["ci"]["status"].as_str(), v["ci"]["sha"].as_str()), (Some("pass"), Some(new.as_str())), "{v}");
+    sql(&root, "DROP TRIGGER no_owner");
+    until("both files to go", || pending(&root, "pl").is_empty());
+    assert_eq!(runs(&root), before + 1, "one run: not {old}'s, nor the ignored branch's");
+
+    // A mark that a deletion or a push to an ignored branch could not clear is noted all the
+    // same, with no run.
+    let marks = |root: &Path| {
+        let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        c.query_row("SELECT COUNT(*) FROM merger_head WHERE git_ref IN ('refs/heads/agent/y', 'refs/heads/agent/ig-1')", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    let mark = format!("DELETE FROM merger_head; INSERT INTO merger_head VALUES ('pl', 'refs/heads/agent/y', '{old}'), ('pl', 'refs/heads/agent/ig-1', '{old}');
+        CREATE TRIGGER no_clear BEFORE DELETE ON merger_head BEGIN SELECT RAISE(ABORT, 'no clear'); END;");
+    let owner = token(&root, "alex", "owner");
+    let dev = ok(&Command::new(MF).args(["token", "add", "--agent", "dev1", "--repos", "pl", "--push", "agent/*", "--no-merge", "--expires", "1d"]).env("MF_URL", &s.url).env("MF_TOKEN", &owner).output().unwrap()).trim().to_string();
+    let remote = format!("{}/git/pl.git", s.url.replace("http://", &format!("http://x:{dev}@")));
+    sql(&root, &mark);
+    let ignored = pushed(&work, &[&remote, "HEAD:refs/heads/agent/ig-1"]);
+    assert!(ignored.contains("is ignored") && ignored.contains("mf ignores it"), "{ignored}");
+    let deleted = pushed(&work, &[&remote, ":refs/heads/agent/y"]);
+    assert!(deleted.contains("mf ignores it"), "{deleted}");
+    let left = pending(&root, "pl");
+    assert!(left.len() == 2 && left.iter().all(|p| p["queue"] == false && p["merging"] == false), "{left:?}");
+    sql(&root, "DROP TRIGGER no_clear");
+    until("both marks to be cleared", || pending(&root, "pl").is_empty());
+    assert_eq!((marks(&root), runs(&root)), (0, before + 1));
+
+    // Nowhere to note it: the push says so.
+    std::fs::remove_dir_all(root.join("ci-pending")).unwrap();
+    std::fs::write(root.join("ci-pending"), "in the way").unwrap();
+    sql(&root, &mark);
+    ok(&git(&work, &["commit", "-q", "--allow-empty", "-m", "more"]));
+    let said = pushed(&work, &[&remote, "HEAD:refs/heads/agent/ig-1"]);
+    assert!(said.contains("WARNING") && said.contains("nor noted") && said.contains("tell the forge's operator"), "{said}");
+}
+
 #[test]
 fn draining_starts_no_new_run_and_waits_for_the_running_ones() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5269,6 +5498,10 @@ fn import_brings_history_in_once_then_the_gate_applies() {
     };
     assert_eq!(waiting("agent/mf-14-old", "run").0, "run");
     assert!(waiting("feature/other", "run").1.starts_with("no CI yet"));
+    // mf-zz6b: mf serve's pass for pushes whose run could not be queued leaves them alone.
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(waiting("feature/other", "run").1.starts_with("no CI yet"));
+    assert!(pending(&root, "proj").is_empty(), "{:?}", pending(&root, "proj"));
     let human = ok(&o(&["queue", "--all", "--by-state"]));
     assert!(human.contains("No CI yet:") && human.contains("proj/feature/other"), "{human}");
     // By issue (the default), branches no one has run CI on are counted, not listed.

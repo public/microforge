@@ -48,7 +48,7 @@ git clone https://alex:$MF_TOKEN@home1.local:20000/git/demo.git
 mf whoami                                  # e.g. "alex (agent)": who your token acts as
 mf prime                                   # start of a session: the repo's rules (.mf/prime.md on main), your claimed issues and their branches, what's ready
 mf setup                                   # once per clone: git credential helper, Claude Code hooks that run mf prime, the microforge skill (--check, --remove)
-git push origin agent/mf-1-fix-thing       # queues CI
+git push origin agent/mf-1-fix-thing       # queues CI; if the run can't be queued then, the push says so and mf queues it by itself
 mf ci wait agent/mf-1-fix-thing            # exit 0 only on pass
 mf ci log <run>
 mf ci run agent/mf-1-fix-thing             # CI on a head that never had it (imported), or a rerun

@@ -286,10 +286,15 @@ pub fn open(root: &Path) -> Result<Connection> {
     // this was done, so both are one transaction: an open stopped between them adds neither, and
     // two opening at once take turns.
     retry_busy(|| {
+        let had_started = || c.query_row("SELECT COUNT(*) FROM pragma_table_info('remote_jobs') WHERE name = 'started'", [], |r| r.get::<_, i64>(0)).map(|n| n > 0);
+        // Looked at first without the write lock: an up-to-date database must open while
+        // another process holds it (mf-zz6b), a push's hook above all.
+        if had_started()? {
+            return Ok(());
+        }
         c.execute_batch("BEGIN IMMEDIATE")?;
         let r = (|| {
-            let had_started: bool = c.query_row("SELECT COUNT(*) FROM pragma_table_info('remote_jobs') WHERE name = 'started'", [], |r| r.get::<_, i64>(0)).map(|n| n > 0)?;
-            if !had_started {
+            if !had_started()? {
                 c.execute_batch("ALTER TABLE remote_jobs ADD COLUMN started INTEGER")?;
                 c.execute("UPDATE remote_jobs SET started = COALESCE(beat, claimed_at, created) WHERE state = 'claimed' AND started IS NULL", [])?;
             }
@@ -1344,6 +1349,17 @@ pub fn spool_add(c: &Connection, job: &Job) -> Result<()> {
         params![job.repo, job.git_ref, job.sha, job.pushed_by, job.on_behalf_of, chrono::Utc::now().to_rfc3339(), (!job.scheduled.is_empty()).then(|| job.scheduled.join(",")), job.candidate],
     )?;
     Ok(())
+}
+
+/// Queue a branch head's CI unless a row for it waits or runs already, in one statement
+/// (mf-zz6b): true when it queued it.
+pub fn spool_add_missing(c: &Connection, job: &Job) -> Result<bool> {
+    let n = c.execute(
+        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added) SELECT ?1, ?2, ?3, ?4, ?5, ?6
+         WHERE NOT EXISTS (SELECT 1 FROM spool WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3)",
+        params![job.repo, job.git_ref, job.sha, job.pushed_by, job.on_behalf_of, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(n > 0)
 }
 
 fn job_row(r: &rusqlite::Row) -> rusqlite::Result<(i64, Job)> {
@@ -2507,6 +2523,13 @@ pub fn set_merger_head(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> 
 pub fn clear_merger_heads(c: &Connection, repo: &str, git_ref: &str) -> Result<()> {
     c.execute("CREATE TABLE IF NOT EXISTS merger_head (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (repo, git_ref, sha))", [])?;
     c.execute("DELETE FROM merger_head WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref])?;
+    Ok(())
+}
+
+/// Forgets every merger mark of `git_ref` but the one at `keep` (mf-zz6b).
+pub fn clear_merger_heads_but(c: &Connection, repo: &str, git_ref: &str, keep: &str) -> Result<()> {
+    c.execute("CREATE TABLE IF NOT EXISTS merger_head (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (repo, git_ref, sha))", [])?;
+    c.execute("DELETE FROM merger_head WHERE repo = ?1 AND git_ref = ?2 AND sha != ?3", params![repo, git_ref, keep])?;
     Ok(())
 }
 

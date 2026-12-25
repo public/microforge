@@ -31,6 +31,7 @@ mod git;
 mod hooks;
 mod hook_commands;
 mod push_guard;
+mod push_pending;
 mod grants;
 mod identity_api;
 mod http;
@@ -1290,6 +1291,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             watch::spawn(forge.clone());
             issues::spawn_outbox(forge.root.clone());
             merge_queue::spawn(forge.clone());
+            push_pending::spawn(forge.clone());
             forge::spawn_queue_warmer(forge.clone());
             // Copies review notes into review refs, once per repo (mf-t50.1), off the start's path.
             let f = forge.clone();

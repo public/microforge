@@ -3008,7 +3008,8 @@ fn unaccepted_head(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, head: 
         e.approved = Some(accepted);
         return None;
     }
-    let trusted = crate::store::open(&forge.root.dir).and_then(|c| crate::store::merger_head(&c, name, &e.git_ref, head)).unwrap_or(false);
+    let trusted = !crate::push_pending::distrusts(&forge.root.dir, name, &e.git_ref, head)
+        && crate::store::open(&forge.root.dir).and_then(|c| crate::store::merger_head(&c, name, &e.git_ref, head)).unwrap_or(false);
     let same = same_patch_heads(repo, main, &accepted, head);
     if trusted || same {
         e.approved = Some(head.to_string());
