@@ -67,7 +67,8 @@ pub struct Principal {
     /// The branches it may push (mf-ufy.3); None: any but main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<Vec<String>>,
-    /// A developer's token: never merges, approves or administers (mf-ufy.3).
+    /// A developer's token: answers review threads (never settles one), owns its branch's queue
+    /// failure, and never merges, approves, queues or administers (mf-ufy.3).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_merge: bool,
 }
@@ -156,8 +157,9 @@ pub struct TokenEntry {
     /// The branches it may push (mf-ufy.3), as patterns like `agent/*`; absent: any but main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<Vec<String>>,
-    /// A developer's token (mf-ufy.3): it pushes, runs CI and asks for review, and never merges,
-    /// approves, tags, publishes, mints or administers.
+    /// A developer's token (mf-ufy.3): it pushes, runs CI, asks for review, answers review threads
+    /// (open, reply, addressed) and owns its own branch's queue failure; never settles a thread,
+    /// merges, approves, queues, tags, publishes, mints or administers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_merge: bool,
 }

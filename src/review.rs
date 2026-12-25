@@ -117,8 +117,9 @@ pub struct Thread {
     pub id: String,
     /// open | addressed | resolved | dismissed
     pub state: String,
-    /// The person who opened it (an agent's person when an agent did): who may resolve, dismiss
-    /// or reopen it, besides an owner.
+    /// The person who opened it (an agent's person when an agent did): a record of whose agents
+    /// opened it, beside the first `open` message's actor. The opener's agent, that person's own
+    /// token or an owner may resolve, dismiss or reopen it.
     pub opened_by: String,
     pub opened_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,7 +301,17 @@ pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result
         None => vec![],
     };
     let msg = |kind: &str, body: Option<String>, commit: Option<String>| Message { kind: kind.into(), by: who.actor.into(), on_behalf_of: who.on_behalf_of.map(str::to_string), at: at.clone(), body, commit };
-    let may_settle = |t: &Thread| who.owner || t.opened_by == who.user;
+    let opener = |t: &Thread| -> (String, Option<String>) {
+        t.messages
+            .iter()
+            .find(|m| m.kind == "open")
+            .map(|m| (m.by.clone(), m.on_behalf_of.clone()))
+            .unwrap_or_else(|| (t.opened_by.clone(), None))
+    };
+    let may_settle = |t: &Thread| {
+        let (by, behalf) = opener(t);
+        who.owner || (who.on_behalf_of.is_none() && t.opened_by == who.user) || (by == who.actor && behalf.as_deref() == who.on_behalf_of)
+    };
     let (thread, code, kind) = match act {
         Act::Open { anchor, body } => {
             let id = format!("r{}", ts.iter().filter_map(|t| t.id.trim_start_matches('r').parse::<u64>().ok()).max().unwrap_or(0) + 1);
@@ -341,7 +352,7 @@ pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result
         Act::Resolve { id, body } => {
             let mut t = take(&mut ts, &id)?;
             if !may_settle(&t) {
-                bail!("{id} was opened by {}: only they or an owner resolve it (reply, or mark it addressed)", t.opened_by);
+                bail!("{id} was opened by {}: only they or an owner resolve it (reply, or mark it addressed)", opener(&t).0);
             }
             if matches!(t.state.as_str(), "resolved" | "dismissed") {
                 bail!("{id} is already {}", t.state);
@@ -353,7 +364,7 @@ pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result
         Act::Dismiss { id, body } => {
             let mut t = take(&mut ts, &id)?;
             if !may_settle(&t) {
-                bail!("{id} was opened by {}: only they or an owner dismiss it", t.opened_by);
+                bail!("{id} was opened by {}: only they or an owner dismiss it", opener(&t).0);
             }
             if matches!(t.state.as_str(), "resolved" | "dismissed") {
                 bail!("{id} is already {}", t.state);
@@ -365,7 +376,7 @@ pub fn act(repo: &Path, branch: &str, head: &str, who: &Who, act: Act) -> Result
         Act::Reopen { id, body } => {
             let mut t = take(&mut ts, &id)?;
             if !may_settle(&t) {
-                bail!("{id} was opened by {}: only they or an owner reopen it", t.opened_by);
+                bail!("{id} was opened by {}: only they or an owner reopen it", opener(&t).0);
             }
             if t.state == "open" {
                 bail!("{id} is already open");

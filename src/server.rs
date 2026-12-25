@@ -335,15 +335,16 @@ fn handle(forge: &Forge, mut req: Request) {
     }
 
     // A developer's token (mf-ufy.3, --no-merge) reads, pushes the branches it may (the update
-    // hook decides which), runs CI and asks for review. Nothing else: no merge, merge queue,
-    // approval, review verdict, tag, publish, token or administration.
+    // hook decides which), runs CI, asks for review, answers review threads (opening, replying
+    // or marking addressed: never settling one) and owns its own branch's queue failure. Nothing
+    // else: no merge, merge queue, approval, review verdict, tag, publish, token or administration.
     if principal.no_merge {
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
         let read = matches!(req.method(), Method::Get | Method::Head) && !path.ends_with("/git-receive-pack");
         let git = path.starts_with("/git/");
-        let allowed = *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"] | ["api", "repos", _, "request"] | ["api", "repos", _, "review", "draft"]);
+        let allowed = *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"] | ["api", "repos", _, "request"] | ["api", "repos", _, "review", "draft"] | ["api", "repos", _, "review", "threads"] | ["api", "repos", _, "merge-queue", "own"]);
         if !(read || git || allowed) {
-            let why = format!("a developer's token (--no-merge) pushes, runs CI and asks for review, nothing more: not {} {path}", req.method());
+            let why = format!("a developer's token (--no-merge) pushes, runs CI, asks for review, opens, replies to and marks addressed review threads and owns its own branch's queue failure, nothing more: not {} {path}", req.method());
             let _ = req.respond(error_resp(Error::Forbidden(why)));
             return;
         }
@@ -1226,6 +1227,18 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
                 "reopen" => crate::review::Act::Reopen { id: need_s("thread")?, body: s("body") },
                 other => return Err(Error::BadRequest(format!("act {other:?}: open, reply, addressed, resolve, dismiss or reopen"))),
             };
+            // A developer's token may open, reply and mark addressed, never settle a thread.
+            if p.no_merge {
+                let settled = match &act {
+                    crate::review::Act::Resolve { id, .. } => Some(("resolve", id.as_str())),
+                    crate::review::Act::Dismiss { id, .. } => Some(("dismiss", id.as_str())),
+                    crate::review::Act::Reopen { id, .. } => Some(("reopen", id.as_str())),
+                    _ => None,
+                };
+                if let Some((verb, id)) = settled {
+                    return Err(Error::Forbidden(format!("a developer's token (--no-merge) may open, reply to or mark a review thread addressed, not {verb} {id}")));
+                }
+            }
             json_resp(200, &forge.review_thread(p, r, &need(body, query, "ref")?, act)?)
         }
         (Route::ReviewRequest, [r]) => {
@@ -2006,5 +2019,162 @@ mod tests {
         }
         // Reads still work.
         assert_eq!(call("GET", "/api/whoami"), 200);
+    }
+
+    #[test]
+    fn a_developer_token_answers_threads_but_never_settles_them_over_http() {
+        use crate::config::{NewToken, Role};
+        let f = crate::testfx::fx();
+        let root = f.forge.root.clone();
+        let owner = root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let dev = root
+            .add_token("alex", Role::Agent, &NewToken { agent: Some("dev1".into()), repos: Some(vec!["r".into()]), push: Some(vec!["agent/*".into()]), no_merge: true, ..Default::default() })
+            .unwrap();
+        let rev = root
+            .add_token("alex", Role::Agent, &NewToken { agent: Some("rev1".into()), repos: Some(vec!["r".into()]), push: Some(vec!["agent/*".into()]), ..Default::default() })
+            .unwrap();
+        let alex_person = root.add_token("alex", Role::Agent, &NewToken { repos: Some(vec!["r".into()]), ..Default::default() }).unwrap();
+        let person = root.add_token("carol", Role::Agent, &NewToken { repos: Some(vec!["r".into()]), ..Default::default() }).unwrap();
+        let reader = root.add_token("alex", Role::Reader, &NewToken { repos: Some(vec!["r".into()]), ..Default::default() }).unwrap();
+        let url = serve_here(Forge::new(root));
+        for (branch, file) in [("agent/dev", "dev.txt"), ("agent/rev", "rev.txt"), ("agent/owner", "owner.txt"), ("agent/person", "person.txt"), ("agent/reader", "reader.txt")] {
+            f.commit(branch, Some("main"), file);
+        }
+        let post_to = |token: &str, path: &str, body: &Value| -> (u16, String) {
+            let r = ureq::post(&format!("{url}{path}")).set("Authorization", &format!("Bearer {token}")).set("content-type", "application/json").send_string(&body.to_string());
+            match r {
+                Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+                Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
+                Err(e) => panic!("POST {path}: {e}"),
+            }
+        };
+        let act = |token: &str, branch: &str, act: &str, thread: &str| -> (u16, String) {
+            let mut body = json!({ "ref": branch, "act": act });
+            if act == "open" {
+                body["body"] = json!("a point");
+            } else {
+                body["thread"] = json!(thread);
+                if matches!(act, "reply" | "dismiss") {
+                    body["body"] = json!("something to say");
+                }
+            }
+            post_to(token, "/api/repos/r/review/threads", &body)
+        };
+        let open = |token: &str, branch: &str| -> String {
+            let (code, body) = act(token, branch, "open", "");
+            assert_eq!(code, 200, "open by {branch}: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            v["thread"]["id"].as_str().unwrap().to_string()
+        };
+        let code_of = |o: &(u16, String)| o.0;
+        let says = |o: &(u16, String), needle: &str| assert!(o.1.contains(needle), "expected {needle:?} in: {}", o.1);
+
+        // The developer opens, replies and marks addressed: on its own thread and on a reviewer's.
+        let t = open(&dev, "agent/dev");
+        assert_eq!(code_of(&act(&dev, "agent/dev", "reply", &t)), 200);
+        assert_eq!(code_of(&act(&dev, "agent/dev", "addressed", &t)), 200);
+        // It may not settle any thread, even one it opened; the refusal names the new list.
+        for verb in ["resolve", "dismiss", "reopen"] {
+            let o = act(&dev, "agent/dev", verb, &t);
+            assert_eq!(o.0, 403, "{verb}: {}", o.1);
+            says(&o, "may open, reply to or mark a review thread addressed");
+        }
+        // Another agent of the same person may not settle the developer's thread.
+        let o = act(&rev, "agent/dev", "resolve", &t);
+        assert_ne!(o.0, 200, "{}", o.1);
+        says(&o, "only they or an owner resolve it");
+        // Another person may not settle it either.
+        let o = act(&person, "agent/dev", "resolve", &t);
+        assert_ne!(o.0, 200, "{}", o.1);
+        says(&o, "only they or an owner resolve it");
+        // The opener's person's own token still may settle it.
+        assert_eq!(code_of(&act(&alex_person, "agent/dev", "resolve", &t)), 200);
+        assert_eq!(code_of(&act(&alex_person, "agent/dev", "reopen", &t)), 200);
+        assert_eq!(code_of(&act(&alex_person, "agent/dev", "dismiss", &t)), 200);
+
+        // Every act with a reviewer agent (maintain, not --no-merge); the developer's reply and
+        // addressed work on the reviewer's thread too.
+        let t = open(&rev, "agent/rev");
+        assert_eq!(code_of(&act(&dev, "agent/rev", "reply", &t)), 200);
+        assert_eq!(code_of(&act(&dev, "agent/rev", "addressed", &t)), 200);
+        assert_eq!(code_of(&act(&rev, "agent/rev", "reply", &t)), 200);
+        assert_eq!(code_of(&act(&rev, "agent/rev", "resolve", &t)), 200);
+        assert_eq!(code_of(&act(&rev, "agent/rev", "reopen", &t)), 200);
+        assert_eq!(code_of(&act(&rev, "agent/rev", "dismiss", &t)), 200);
+
+        // Every act with the owner's own (person) token.
+        let t = open(&owner, "agent/owner");
+        assert_eq!(code_of(&act(&owner, "agent/owner", "reply", &t)), 200);
+        assert_eq!(code_of(&act(&owner, "agent/owner", "addressed", &t)), 200);
+        assert_eq!(code_of(&act(&owner, "agent/owner", "resolve", &t)), 200);
+        assert_eq!(code_of(&act(&owner, "agent/owner", "reopen", &t)), 200);
+        assert_eq!(code_of(&act(&owner, "agent/owner", "dismiss", &t)), 200);
+
+        // Every act with another person's own token (not an owner).
+        let t = open(&person, "agent/person");
+        assert_eq!(code_of(&act(&person, "agent/person", "reply", &t)), 200);
+        assert_eq!(code_of(&act(&person, "agent/person", "addressed", &t)), 200);
+        assert_eq!(code_of(&act(&person, "agent/person", "resolve", &t)), 200);
+        assert_eq!(code_of(&act(&person, "agent/person", "reopen", &t)), 200);
+        assert_eq!(code_of(&act(&person, "agent/person", "dismiss", &t)), 200);
+
+        // Every act with a read-only token is refused before the handler.
+        let t = open(&owner, "agent/reader");
+        for verb in ["open", "reply", "addressed", "resolve", "dismiss", "reopen"] {
+            let o = act(&reader, "agent/reader", verb, &t);
+            assert_eq!(o.0, 403, "{verb}: {}", o.1);
+            says(&o, "read-only");
+        }
+
+        // The token's other refusals name the new list.
+        let o = post_to(&dev, "/api/repos/r/merge", &json!({ "ref": "agent/dev" }));
+        assert_eq!(o.0, 403, "{}", o.1);
+        says(&o, "--no-merge");
+        says(&o, "review threads");
+        says(&o, "owns its own branch's queue failure");
+    }
+
+    #[test]
+    fn a_developer_token_may_own_only_its_own_branchs_queue_failure_over_http() {
+        use crate::config::{NewToken, Role};
+        let f = crate::testfx::fx();
+        let root = f.forge.root.clone();
+        let owner_tok = root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let dev = root
+            .add_token("alex", Role::Agent, &NewToken { agent: Some("dev1".into()), repos: Some(vec!["r".into()]), push: Some(vec!["agent/*".into()]), no_merge: true, ..Default::default() })
+            .unwrap();
+        let rev = root
+            .add_token("alex", Role::Agent, &NewToken { agent: Some("rev1".into()), repos: Some(vec!["r".into()]), push: Some(vec!["agent/*".into()]), ..Default::default() })
+            .unwrap();
+        for (branch, file, author) in [("agent/own", "own.txt", "dev1"), ("agent/other", "other.txt", "dev1"), ("agent/notmine", "notmine.txt", "dev2")] {
+            f.commit(branch, Some("main"), file);
+            let c = crate::store::open(&root.dir).unwrap();
+            crate::store::set_branch_owner(&c, "r", &format!("refs/heads/{branch}"), author).unwrap();
+            crate::merge_queue::add(&f.forge, &f.owner, "r", &[branch.to_string()], true).unwrap();
+        }
+        let url = serve_here(Forge::new(root));
+        let own = |token: &str, branch: &str| -> (u16, String) {
+            let body = json!({ "ref": branch, "why": "this failure is the branch's" });
+            let r = ureq::post(&format!("{url}/api/repos/r/merge-queue/own")).set("Authorization", &format!("Bearer {token}")).set("content-type", "application/json").send_string(&body.to_string());
+            match r {
+                Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+                Err(ureq::Error::Status(code, r)) => (code, r.into_string().unwrap_or_default()),
+                Err(e) => panic!("own {branch}: {e}"),
+            }
+        };
+        // Its branch's author is the developer's actor: the developer token may own it.
+        let (code, body) = own(&dev, "agent/own");
+        assert_eq!(code, 200, "{body}");
+        // Another agent (not the author/queuer, not an owner) is refused by the existing check.
+        let (code, body) = own(&rev, "agent/other");
+        assert_eq!(code, 400, "{body}");
+        assert!(body.contains("only they or an owner may own its failure"), "{body}");
+        // A developer token can't own another actor's branch either.
+        let (code, body) = own(&dev, "agent/notmine");
+        assert_eq!(code, 400, "{body}");
+        assert!(body.contains("only they or an owner may own its failure"), "{body}");
+        // The owner still owns what is left.
+        let (code, body) = own(&owner_tok, "agent/other");
+        assert_eq!(code, 200, "{body}");
     }
 }

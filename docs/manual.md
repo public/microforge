@@ -80,7 +80,7 @@ mf review show agent/mf-1-fix-thing
 mf review comment agent/mf-1-fix-thing src/x.rs:40-44 -m "handle the empty case"
 mf review threads agent/mf-1-fix-thing --open   # what is still to act on, with the lines
 mf review reply agent/mf-1-fix-thing r1 -m "Done in the next push."
-mf review addressed agent/mf-1-fix-thing r1    # the author; its opener (or an owner) resolves it
+mf review addressed agent/mf-1-fix-thing r1    # the author; the opener's agent, that person or an owner resolves it
 mf review resolve agent/mf-1-fix-thing r1      # or: dismiss r1 -m "why", reopen r1
 ```
 
@@ -329,8 +329,10 @@ Two more scopes (mf-ufy.3), for agents that submit work to a reviewer agent who 
 merges: `--push 'agent/*'` lets a token push only branches matching its patterns (a trailing `*`
 for the rest of the name; comma-separate several; the update hook refuses any other ref, Beads'
 refs/dolt included), and `--no-merge` makes it a developer's token, which reads, pushes, runs CI
-(`mf ci run`) and asks for review (`mf review request`), and nothing else: no merge, merge queue,
-approval, review verdict, tag, publish, token or administration. A developer is `--agent dev1
+(`mf ci run`), asks for review (`mf review request`), answers review threads — opens, replies to
+and marks addressed (`mf review comment`, `mf review reply`, `mf review addressed`), never resolves,
+dismisses or reopens — and owns its own branch's queue failure (`mf own`). Nothing else: no merge,
+merge queue, approval, review verdict, tag, publish, token or administration. A developer is `--agent dev1
 --repos wicket --push 'agent/*' --no-merge`; its reviewer the same without `--no-merge`. A
 scoped token mints only tokens as narrow (patterns within its own; `--no-merge` kept), and every
 push and merge is recorded as `<agent> for <person>`.
@@ -339,7 +341,7 @@ push and merge is recorded as `<agent> for <person>`.
 
 mf manages no accounts, only grants: "this principal has this role on this repo" (`*` for all).
 Roles, each including the one before: `read` (fetch and read), `write` (push `agent/*` or its own
-patterns, run CI, request review), `maintain` (approve, review verdicts, merge and queue merges)
+patterns, run CI, request review, answer review threads, own a branch's queue failure), `maintain` (approve, review verdicts, merge and queue merges)
 and `admin` (the repo's grants, settings, tags; an owner's powers on that repo).
 
 ```

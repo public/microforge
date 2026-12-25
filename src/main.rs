@@ -681,8 +681,9 @@ enum TokenCmd {
         /// agent/*), never others (mf-ufy.3). Without it, any branch but main.
         #[arg(long = "push", value_delimiter = ',')]
         push: Vec<String>,
-        /// A developer's token: it pushes, runs CI and asks for review, and never merges,
-        /// approves, tags, publishes, mints or administers (mf-ufy.3).
+        /// A developer's token: it pushes, runs CI, asks for review, opens, replies to or marks
+        /// addressed review threads and owns its own branch's queue failure; never settles a
+        /// thread, merges, approves, queues, tags, publishes, mints or administers (mf-ufy.3).
         #[arg(long)]
         no_merge: bool,
         /// With --root: --user is a new person, made now (mf-spl.7.3). Without it, --user must

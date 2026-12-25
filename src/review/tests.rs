@@ -145,6 +145,23 @@
     }
 
     #[test]
+    fn an_agent_named_like_the_opener_but_acting_for_someone_else_cannot_settle_the_thread() {
+        let f = fx();
+        green(&f, "agent/s", "s");
+        let alex = agent("alex");
+        let opened = f.forge.review_thread(&alex, "r", "agent/s", Act::Open { anchor: None, body: "a point".into() }).unwrap();
+        assert_eq!(opened["thread"]["opened_by"], "alex");
+        // An agent called "alex", but acting for carol: the name is the same, the person is not.
+        let impostor = crate::config::Principal { user: "carol".into(), role: crate::config::Role::Agent, agent: Some("alex".into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let e = f.forge.review_thread(&impostor, "r", "agent/s", Act::Resolve { id: "r1".into(), body: None }).unwrap_err();
+        assert!(format!("{e:?}").contains("only they or an owner resolve it"), "{e:?}");
+        // The opener's own person token still may settle it.
+        f.forge.review_thread(&alex, "r", "agent/s", Act::Resolve { id: "r1".into(), body: None }).unwrap();
+        let t = thread(&f, "agent/s", "r1");
+        assert_eq!(t.state, "resolved");
+    }
+
+    #[test]
     fn a_thread_on_a_file_with_no_lines_anchors_to_the_file_and_follows_it() {
         // mf-1l2.4: an LFS file's page has no lines to point at, so a thread on it is on the
         // file: it follows the file's name, and pointer lines changing in it don't make it

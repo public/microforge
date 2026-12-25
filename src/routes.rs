@@ -32,7 +32,7 @@ pub enum Need {
     /// signed-in page (its session is read-only), which may rerun CI (mf-ys9.4).
     RepoRun,
     /// A review thread on the repo in the path: as `RepoRun` (a signed-in page opens one,
-    /// mf-mn8), but never a developer's token.
+    /// mf-mn8). A developer's token reaches the handler, which refuses settling a thread.
     RepoThread,
     /// What a developer's (--no-merge) token may do on the repo in the path: ask for review, mark
     /// a draft. Not read-only.
@@ -93,7 +93,7 @@ routes! {
     RunnerClaim: Post "/api/ci/runner/claim" => Runner,
     RunnerBeat: Post "/api/ci/runner/jobs/{id}/beat" => Runner,
     RunnerDone: Post "/api/ci/runner/jobs/{id}/done" => Runner,
-    MergeQueueOwn: Post "/api/repos/{r}/merge-queue/own" => RepoWrite,
+    MergeQueueOwn: Post "/api/repos/{r}/merge-queue/own" => RepoDev,
     // An owner pauses and resumes a repo's queue (mf-zy1d).
     MergeQueuePause: Post "/api/repos/{r}/merge-queue/pause" => RepoOwner,
     MergeQueueResume: Post "/api/repos/{r}/merge-queue/resume" => RepoOwner,
@@ -214,7 +214,7 @@ fn allows(need: Need, p: &Principal, repo: &str, page: bool) -> bool {
         Need::PersonOwner => p.is_person_owner(),
         Need::RepoRead => p.may_read(repo),
         Need::RepoRun => runs,
-        Need::RepoThread => runs && !p.no_merge,
+        Need::RepoThread => runs,
         Need::RepoDev => !p.read_only && p.may_use(repo),
         Need::RepoWrite => writes && p.may_use(repo),
         Need::RepoOwner => writes && p.may_use(repo) && p.role == crate::config::Role::Owner && p.runner_profile().is_none(),
@@ -230,7 +230,7 @@ fn what(need: Need, repo: &str) -> String {
         Need::PersonOwner => "a person's own owner token (not an agent's, read-only or --no-merge one)".into(),
         Need::RepoRead => format!("a token that may read the repo {repo:?}"),
         Need::RepoRun => format!("a token that may write to the repo {repo:?}, or a signed-in page"),
-        Need::RepoThread => format!("a token that may write to the repo {repo:?} (not a --no-merge one), or a signed-in page"),
+        Need::RepoThread => format!("a token that may write to the repo {repo:?}, or a signed-in page"),
         Need::RepoDev => format!("a token that may write to the repo {repo:?}"),
         Need::RepoWrite => format!("a token that may write to the repo {repo:?} (not a read-only or --no-merge one)"),
         Need::RepoOwner => format!("an owner's token that may write to the repo {repo:?}"),
@@ -385,7 +385,7 @@ mod tests {
                 Need::PersonOwner => &["owner"],
                 Need::RepoRead => &["owner", "agent", "dev", "reader", "session", "page", "runner"],
                 Need::RepoRun => &["owner", "agent", "dev", "page", "runner"],
-                Need::RepoThread => &["owner", "agent", "page", "runner"],
+                Need::RepoThread => &["owner", "agent", "dev", "page", "runner"],
                 Need::RepoDev => &["owner", "agent", "dev", "runner"],
                 Need::RepoWrite => &["owner", "agent", "runner"],
                 Need::RepoOwner => &["owner"],
