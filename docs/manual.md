@@ -1126,7 +1126,7 @@ start goes on without it.
   allowed. Each id is an old commit whose id the rewrite changed while all its parents kept theirs.
   A push is refused whole if any ref it updates (a branch, a tag, `refs/dolt/*`, anything) lands on
   a commit that descends from one of them. The refusal says what to do: make a fresh clone, or
-  `git rebase --onto <new> <old>` with the commit map that `map` names. `mf merge` makes the same
+  `git rebase --onto <new> <old>` with the commit map: `map` is text saying where it is (microforge: `deploy/history/commit-map.txt` on main), and the refusal repeats it. `mf merge` makes the same
   check before main moves, so a branch pushed before the guard never lands either. An empty file
   is no check. A table or file that doesn't read refuses every push and merge of that repo, and
   of no other repo. Deletions always pass.
@@ -1137,7 +1137,7 @@ max_blob_mb = 50
 
 [history.microforge]
 frontier_file = "history/microforge.frontier"   # relative to mf.toml's directory
-map = "microforge/history-map 1"                # named in the refusal (optional)
+map = "deploy/history/commit-map.txt on main"  # where the old -> new list is; named in the refusal (optional)
 ```
 
 An mf build from before this check refuses a config with `[push]` or `[history]` (unknown table).

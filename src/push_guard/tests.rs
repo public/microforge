@@ -118,9 +118,9 @@ fn the_frontier_is_per_repo_and_one_that_doesnt_read_refuses_only_its_repo() {
     let r = root_with(&h, "[history.r]\nfrontier_file = \"r.frontier\"\n", Some("# written by the rewrite\n\n"));
     assert!(check(&r, &h.repo, "r", &ups(&h.d_old)).is_ok(), "an empty frontier is no check");
 
-    let r = root_with(&h, "[history.r]\nfrontier_file = \"r.frontier\"\nmap = \"r/history-map 1\"\n", Some(&format!("{}  # c\n", h.c_old)));
+    let r = root_with(&h, "[history.r]\nfrontier_file = \"r.frontier\"\nmap = \"deploy/history/commit-map.txt on main\"\n", Some(&format!("{}  # c\n", h.c_old)));
     let e = check(&r, &h.repo, "r", &ups(&h.d_old)).unwrap_err();
-    assert!(e.contains("before its rewrite") && e.contains(&h.c_old[..12]) && e.contains("fresh clone") && e.contains("rebase --onto") && e.contains("r/history-map 1"), "{e}");
+    assert!(e.contains("before its rewrite") && e.contains(&h.c_old[..12]) && e.contains("fresh clone") && e.contains("rebase --onto") && e.contains("(deploy/history/commit-map.txt on main: old id -> new id") && !e.contains("mf package"), "{e}");
     assert!(check(&r, &h.repo, "r", &ups(&h.d_new)).is_ok());
     let del = vec![Update { new: crate::git::ZERO.into(), refname: "refs/heads/agent/x".into() }];
     assert!(check(&r, &h.repo, "r", &del).is_ok(), "deleting an old branch carries nothing");

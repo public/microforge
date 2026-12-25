@@ -1,5 +1,7 @@
 # microforge's test job runs on GitHub's machines (mf-200p, docs/manual.md). Read from main only; without
 # this file every job runs on mf's own nodes.
+# main is pushed to GitHub by mf itself after each merge (mf-eh3u.5; the first push was made by hand).
+push_main = true
 repo = "public/microforge"
 jobs = ["ci/test"]
 author_name = "Alex Stapleton"

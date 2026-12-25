@@ -12,7 +12,7 @@
 //! ```toml
 //! [history.microforge]
 //! frontier_file = "/home/mf/history/microforge.frontier"   # relative: to mf.toml's directory
-//! map = "microforge/history-map 1"                         # optional: named in the refusal
+//! map = "deploy/history/commit-map.txt on main"             # optional: where the old -> new list is, named in the refusal
 //! ```
 //!
 //! No `[history.<repo>]`, or an empty file, is no history check. A table or file that doesn't
@@ -193,7 +193,7 @@ pub fn old_history(repo: &Path, frontier: &[String], tips: &[String]) -> Result<
 
 /// What a refusal for old history says: what happened, and what to do.
 pub fn old_history_refusal(what: &str, tip: &str, f: &str, fr: &Frontier) -> String {
-    let map = fr.map.as_deref().map(|m| format!(" (mf package {m}: old id -> new id, one per line)")).unwrap_or_default();
+    let map = fr.map.as_deref().map(|m| format!(" ({m}: old id -> new id, one per line)")).unwrap_or_default();
     format!(
         "{what} at {} carries this repo's history from before its rewrite: it descends from old commit {}, which the rewrite replaced. \
          Nothing of this push was taken. Make a fresh clone; to carry a branch over, `git rebase --onto <new> <old> <branch>` with <old> the old commit \

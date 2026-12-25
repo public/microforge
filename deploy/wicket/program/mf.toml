@@ -307,4 +307,4 @@ owners = ["alex"]
 # one refuses every push to microforge. Read at every push: filling it needs no restart.
 [history.microforge]
 frontier_file = "/volumes/mf/history/microforge.frontier"
-map = "history-map 1"
+map = "deploy/history/commit-map.txt on main"
