@@ -7,6 +7,8 @@ cp b2.toml root/mf.toml
 fails=0
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; fails=$((fails+1)); }
+# Logs are optional and are fetched only with --logs; the core backup fetches without them and
+# restores fine. The fetch summary names the --logs command that adds them to this directory later.
 ./mf backup fetch --root root --config b2.toml --into f || { echo "FAIL fetch"; exit 1; }
 t=$(ls f/mf-backup-*.tar.* | head -1); echo "tarball $(basename "$t") $(wc -c < "$t") bytes; package files: $(find f/packages -type f | wc -l)"
 MF_BIN=$W/mf sh restore.sh "$t" "$W/restored" f/packages || { echo "FAIL restore.sh"; exit 1; }

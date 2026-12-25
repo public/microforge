@@ -6657,13 +6657,18 @@ fn backups_go_to_s3_and_restore() {
     let o = Command::new(MF).args(["backup", "fetch", "--root"]).arg(&root).arg("--into").arg(tmp.path().join("short-id")).args(["--key-fingerprint", &key_id]).output().unwrap();
     assert!(!o.status.success(), "the 16-hex display id is not a trust anchor");
     assert!(String::from_utf8_lossy(&o.stderr).contains("full 64 hex digits"));
+    let fetched = into.join(&file);
+    let manifest = into.join(format!("{file}.manifest"));
     let o = Command::new(MF).args(["backup", "fetch", "--root"]).arg(&root).arg("--into").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let said = String::from_utf8_lossy(&o.stdout).to_string();
-    assert!(said.contains("1 package file(s)") && said.contains("2 log(s)") && said.contains("manifest verified with key"), "{said}");
-    assert!(said.contains("chain of 3 backup(s)"), "{said}");
-    let fetched = into.join(&file);
-    let manifest = into.join(format!("{file}.manifest"));
+    let progress = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(said.contains("1 package file(s)") && said.contains("2 log object(s)") && said.contains("left out") && said.contains("--logs"), "{said}");
+    assert!(said.contains("manifest verified with key") && said.contains("chain of 3 backup(s)"), "{said}");
+    assert!(said.contains(&format!("--into {}", into.display())), "the command brings the logs to the same directory: {said}");
+    assert!(progress.contains("mf backup fetch: manifests: 3 manifest(s)") && progress.contains("mf backup fetch: tarballs: 3 file(s)"), "{progress}");
+    assert!(progress.contains("mf backup fetch: packages: 1 file(s)") && progress.contains("logs: skipped"), "{progress}");
+    assert!(!into.join("logs").exists(), "fetch without --logs requests no CI log");
     assert!(manifest.is_file());
     for t in &tarballs {
         let n = t.trim_start_matches("mf/");
@@ -6671,24 +6676,51 @@ fn backups_go_to_s3_and_restore() {
     }
     assert_eq!(std::fs::read(&fetched).unwrap(), store.lock().unwrap()[&newest], "fetched byte for byte");
     assert!(into.join("packages/bk/builds/v1/app.tar.gz").is_file());
+    // Restore works with no fetched logs at all (restore.sh creates an empty logs/).
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
+    let no_logs_root = tmp.path().join("restored-no-logs");
+    let o = Command::new("sh").arg(scripts.join("restore.sh")).args(["--key-fingerprint", &key_fingerprint]).arg(&fetched).arg(&no_logs_root).arg(into.join("packages")).env("MF_BIN", MF).output().unwrap();
+    assert!(o.status.success(), "restore without logs: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(no_logs_root.join("repos/bk.git").is_dir() && !no_logs_root.join("logs/drill.log").exists(), "no logs fetched, none restored");
+    let mut restore_problems = Vec::new();
+    let out = String::from_utf8_lossy(&o.stdout);
+    if !out.contains("manifest verified with key") || !out.contains("2 log(s) missing") {
+        restore_problems.push(format!("restore without logs did not print the check result naming 2 missing logs: {out:?}"));
+    }
+
+    // The same command with --logs adds the logs later into the same directory, keeping the
+    // verified tarballs, manifests, kit and packages already there.
+    let o = Command::new(MF).args(["backup", "fetch", "--root"]).arg(&root).arg("--into").arg(&into).args(["--logs", "--key-fingerprint", &key_fingerprint]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let said = String::from_utf8_lossy(&o.stdout).to_string();
+    let progress = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(said.contains("1 package file(s)") && said.contains("2 log(s)") && said.contains("manifest verified with key"), "{said}");
+    assert!(said.contains("chain of 3 backup(s)") && said.contains("file(s) already there"), "{said}");
+    assert!(progress.contains("mf backup fetch: logs: 2 log(s)"), "{progress}");
     // Fetch brings each signed zstd log object and its decompressed copy for restore.
     assert_eq!(std::fs::read_to_string(into.join("logs/drill.log")).unwrap(), "the drill's log\n");
     assert_eq!(std::fs::read_to_string(into.join("logs/extra.log")).unwrap(), "an extra log\n");
     assert!(into.join("logs/drill.log.zst").is_file() && !into.join("logs/bk/old.log").exists(), "current logs only");
     let o = Command::new(MF).args(["backup", "verify"]).arg(&manifest).arg("--dir").arg(&into).args(["--key-fingerprint", &key_fingerprint]).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    // A real CI log/artifact whose own name ends .zst has no decompressed sibling: restore must
-    // keep it and still finish (the .zst cleanup loop ends cleanly with no sibling to remove).
+    // A real CI log/artifact whose own name ends .zst has its own object foo.zst.zst beside it:
+    // restore keeps the artifact and not the object.
     std::fs::write(into.join("logs/real-artifact.zst"), "a real .zst artifact\n").unwrap();
+    std::fs::write(into.join("logs/real-artifact.zst.zst"), "its signed object placeholder\n").unwrap();
+    // Leftovers from a fetch killed in the middle: download/decompress .part files and an object
+    // whose plain copy never landed. A manifest restore copies none of them into the new root.
+    std::fs::write(into.join("logs/drill.log.zst.part"), "partial download\n").unwrap();
+    std::fs::write(into.join("logs/drill.log.unzst.part"), "partial decompression\n").unwrap();
+    std::fs::write(into.join("logs/half.log.zst"), "object whose plain copy is missing\n").unwrap();
 
     // An intact backup restores (restore.sh takes zstd or gzip, and verifies the manifest).
     let restored = tmp.path().join("restored");
-    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy");
     let restore = |args: Vec<std::ffi::OsString>| {
         Command::new("sh").arg(scripts.join("restore.sh")).args(args).env("MF_BIN", MF).output().unwrap()
     };
     let os = std::ffi::OsString::from;
-    ok(&restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), restored.clone().into(), into.join("packages").into()]));
+    let o = restore(vec![os("--key-fingerprint"), os(&key_fingerprint), fetched.clone().into(), restored.clone().into(), into.join("packages").into()]);
+    assert!(o.status.success(), "restore: {}", String::from_utf8_lossy(&o.stderr));
     assert!(restored.join("packages/bk/builds/v1/app.tar.gz").is_file(), "packages restored");
     assert!(restored.join("repos/bk.git").is_dir() && restored.join("mf.toml").is_file());
     assert_eq!(std::fs::read_to_string(restored.join("logs/drill.log")).unwrap(), "the drill's log\n", "logs restored");
@@ -6696,6 +6728,17 @@ fn backups_go_to_s3_and_restore() {
     assert!(!restored.join("logs/bk/old.log").exists(), "the deleted log stays deleted");
     assert_eq!(std::fs::read_to_string(restored.join("logs/real-artifact.zst")).unwrap(), "a real .zst artifact\n", "a real .zst log/artifact is kept");
     assert!(!restored.join("logs/drill.log.zst").exists() && !restored.join("logs/extra.log.zst").exists(), "no fetched compressed copy remains in the data root logs");
+    assert!(!restored.join("logs/real-artifact.zst.zst").exists(), "the real .zst artifact's object is not restored");
+    for (rel, why) in [
+        ("logs/drill.log.zst.part", "a .part download"),
+        ("logs/drill.log.unzst.part", "a .unzst.part decompression"),
+        ("logs/half.log.zst", "an object without its plain log"),
+    ] {
+        if restored.join(rel).exists() {
+            restore_problems.push(format!("{rel} ({why}) was copied into the restored root"));
+        }
+    }
+    assert!(restore_problems.is_empty(), "restore.sh: {}", restore_problems.join("; "));
     // The chain restored main's latest commit, kept and force-moved branches, the tag, and removed
     // the branch deleted after the full backup.
     let refs = Command::new("git").arg("--git-dir").arg(restored.join("repos/bk.git")).args(["for-each-ref", "--format=%(refname) %(objectname)"]).output().unwrap();

@@ -379,10 +379,67 @@ fn chain_in_dir(manifest_path: &Path, dir: &Path, expected: &PublicKey) -> Resul
     Ok(out)
 }
 
+/// Checks the CI logs present under `backup_dir`: a log that is there must match its signed zstd
+/// object and, when its plain copy is there, decompress to it. A log not fetched (whether `logs/`
+/// is absent or only partly filled) is returned as its plain relative name in `missing`; a plain
+/// copy with no signed object beside it is refused because it cannot be checked. Returns how many
+/// logs were fully verified and the names of those missing. Shared by `verify_files` and
+/// `verify_restore`.
+fn verify_logs(backup_dir: &Path, logs: &[(String, &ManifestFile)]) -> Result<(u64, Vec<String>)> {
+    let mut log_n = 0;
+    let mut missing_logs: Vec<String> = Vec::new();
+    for (rel, f) in logs {
+        let compressed = backup_dir.join(rel);
+        let plain_rel = rel.strip_suffix(".zst").unwrap_or(rel);
+        let plain = backup_dir.join(plain_rel);
+        if compressed.exists() {
+            check_file(&compressed, f)?;
+            if plain.exists() {
+                verify_decompressed_matches(&compressed, &plain)?;
+                log_n += 1;
+            } else {
+                missing_logs.push(plain_rel.to_string());
+            }
+        } else if plain.exists() {
+            bail!(
+                "{}: the signed log object {} is missing while its decompressed copy {} is there unchecked",
+                plain.display(),
+                compressed.display(),
+                plain.display()
+            );
+        } else {
+            missing_logs.push(plain_rel.to_string());
+        }
+    }
+    Ok((log_n, missing_logs))
+}
+
+/// The notes appended to a check result for verified and missing logs: a count of the logs that
+/// were fully checked, and the missing ones. With no log present at all only the count is shown;
+/// when some are present at most the first ten missing names are listed, then "and N more".
+fn logs_notes(log_n: u64, missing_logs: &[String]) -> (String, String) {
+    let logs_note = if log_n > 0 { format!(", {log_n} log(s)") } else { String::new() };
+    let missing_note = if missing_logs.is_empty() {
+        String::new()
+    } else if log_n == 0 {
+        format!("; {} log(s) missing", missing_logs.len())
+    } else {
+        let shown = missing_logs.iter().take(10).cloned().collect::<Vec<_>>().join(", ");
+        let more = missing_logs.len().saturating_sub(10);
+        if more > 0 {
+            format!("; {} log(s) missing: {shown}, and {more} more", missing_logs.len())
+        } else {
+            format!("; {} log(s) missing: {shown}", missing_logs.len())
+        }
+    };
+    (logs_note, missing_note)
+}
+
 /// Verifies `manifest_path`'s signature (against the pinned key, or `key_fingerprint` when given)
 /// and every file it lists under `dir`, relative to the backup's store prefix. With `backup`,
 /// the manifest must be for that tarball's file name. A daily manifest's chain is followed too:
 /// every base manifest beside it must verify and its tarball must match its signed size/sha256.
+/// CI logs are checked like `verify_restore`: present ones must match, missing ones are counted.
 pub fn verify_files(manifest_path: &Path, dir: &Path, key_fingerprint: Option<&str>, backup: Option<&str>) -> Result<String> {
     let text = std::fs::read_to_string(manifest_path).with_context(|| format!("reading {}", manifest_path.display()))?;
     let expected = expected_key_for(&text, key_fingerprint)?;
@@ -394,15 +451,22 @@ pub fn verify_files(manifest_path: &Path, dir: &Path, key_fingerprint: Option<&s
     }
     let prefix = manifest_prefix(&m)?;
     let mut n = 0;
+    let mut logs = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for f in &m.files {
         if !seen.insert(f.key.as_str()) {
             bail!("manifest lists {} twice", f.key);
         }
         let rel = relative_key(&f.key, &prefix)?;
+        if rel.starts_with("logs/") && rel.ends_with(".zst") {
+            logs.push((rel.to_string(), f));
+            continue;
+        }
         check_file(&dir.join(rel), f)?;
         n += 1;
     }
+    let (log_n, missing_logs) = verify_logs(dir, &logs)?;
+    let (logs_note, missing_note) = logs_notes(log_n, &missing_logs);
     let mut chain_note = String::new();
     if m.base.is_some() {
         let chain = chain_in_dir(manifest_path, dir, &expected)?;
@@ -417,7 +481,7 @@ pub fn verify_files(manifest_path: &Path, dir: &Path, key_fingerprint: Option<&s
             chain_note = format!("; chain of {} backup(s) verified", chain.len());
         }
     }
-    Ok(format!("manifest verified with key {}; {n} file(s) match sha256 and size in {}{chain_note}", expected.key_id, dir.display()))
+    Ok(format!("manifest verified with key {}; {n} file(s){logs_note} match sha256 and size in {}{chain_note}{missing_note}", expected.key_id, dir.display()))
 }
 
 /// Verifies just what restore.sh is about to use: the manifest's signature, the tarball in
@@ -486,30 +550,15 @@ pub fn verify_restore(
             }
         }
     }
-    // CI logs fetched beside the tarball (mf-o1a): when present their signed zstd object and its
-    // decompressed copy must both match. Absent logs (a tarball+manifest copied without the fetched
-    // logs directory) are left out, so restoring just the core backup still works.
-    let mut log_n = 0;
-    for (rel, f) in &logs {
-        let compressed = backup_dir.join(rel);
-        let plain_rel = rel.strip_suffix(".zst").unwrap_or(rel);
-        let plain = backup_dir.join(plain_rel);
-        if compressed.exists() {
-            check_file(&compressed, f)?;
-            if plain.exists() {
-                verify_decompressed_matches(&compressed, &plain)?;
-            } else if backup_dir.join("logs").is_dir() {
-                bail!("{}: missing decompressed log beside the fetched backup (expected {})", rel, plain.display());
-            }
-            log_n += 1;
-        } else if plain.exists() || backup_dir.join("logs").is_dir() {
-            bail!("{}: the signed log object or its decompressed copy is missing from {}", rel, backup_dir.display());
-        }
-    }
-    let logs_note = if log_n > 0 { format!(", {log_n} log(s)") } else { String::new() };
+    // CI logs fetched beside the tarball (mf-o1a): a log that is there must match both its signed
+    // zstd object and its decompressed copy. Logs not fetched (whether logs/ is absent or only
+    // partly filled, as an interrupted `mf backup fetch --logs` leaves it) are counted as missing,
+    // not an error: restoring the core backup without every log still works.
+    let (log_n, missing_logs) = verify_logs(backup_dir, &logs)?;
+    let (logs_note, missing_note) = logs_notes(log_n, &missing_logs);
     let chain_note = if chain.len() > 1 { format!("; chain of {} backup(s) verified", chain.len()) } else { String::new() };
     Ok(format!(
-        "manifest verified with key {}; tarball {}, {n} package file(s){logs_note} match sha256 and size{chain_note}",
+        "manifest verified with key {}; tarball {}, {n} package file(s){logs_note} match sha256 and size{chain_note}{missing_note}",
         expected.key_id, m.backup
     ))
 }
@@ -593,16 +642,25 @@ fn zstd_compress_file(from: &Path, to: &Path) -> Result<()> {
     res
 }
 
-/// Decompresses zstd `from` to `to` in-process.
+/// Decompresses zstd `from` to `to` in-process (through `<to>.unzst.part`, renamed once
+/// complete, so an interrupted fetch never leaves a half-written log under its final name).
 fn zstd_decompress_file(from: &Path, to: &Path) -> Result<()> {
     if let Some(p) = to.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let r = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
-    let mut w = std::fs::File::create(to).with_context(|| format!("creating {}", to.display()))?;
-    zstd::stream::copy_decode(r, &mut w).with_context(|| format!("decompressing {} to {}", from.display(), to.display()))?;
-    w.sync_all().ok();
-    Ok(())
+    let part = PathBuf::from(format!("{}.unzst.part", to.display()));
+    let res = (|| -> Result<()> {
+        let r = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
+        let mut w = std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+        zstd::stream::copy_decode(r, &mut w).with_context(|| format!("decompressing {} to {}", from.display(), to.display()))?;
+        w.sync_all()?;
+        std::fs::rename(&part, to)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
 }
 
 /// Checks that `plain` is exactly the zstd decompression of `compressed`.
@@ -1562,13 +1620,85 @@ pub(crate) struct Fetched {
     pub summary: String,
 }
 
-/// Downloads the newest backup (or `name`): its signed manifest, then every file the manifest
-/// lists (its tarball, package files and restore kit) into `into`. The manifest's signature is
-/// checked against the pinned backup key, or `key_fingerprint` when given; each downloaded file's
-/// size and sha256 are checked against the manifest. Any mismatch refuses the fetch, naming what
-/// failed. The manifest is left beside the tarball as `<name>.manifest` for restore.sh.
-pub fn fetch(c: &BackupConfig, name: Option<&str>, into: &Path, key_fingerprint: Option<&str>) -> Result<String> {
-    Ok(fetch_with(c, name, into, |text| expected_key_for(text, key_fingerprint))?.summary)
+/// How many files one fetch downloads at a time in the packages and logs stages.
+const FETCH_DOWNLOAD_THREADS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FetchKind {
+    Tarball,
+    Kit,
+    Package,
+    Log,
+}
+
+#[derive(Clone, Debug)]
+struct FetchJob {
+    file: ManifestFile,
+    rel: String,
+    kind: FetchKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FetchOutcome {
+    kind: FetchKind,
+    bytes: u64,
+    downloaded: bool,
+}
+
+/// `mf backup fetch --logs` with the same directory, name, config and key as this fetch.
+fn fetch_logs_command(into: &Path, name: Option<&str>, key_fingerprint: Option<&str>, config: Option<&Path>, root: Option<&Path>) -> String {
+    let quote = |s: &str| -> String {
+        if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+,".contains(c)) {
+            s.to_string()
+        } else {
+            format!("'{}'", s.replace('\'', "'\\''"))
+        }
+    };
+    let mut cmd = String::from("mf backup fetch --logs");
+    if let Some(r) = root {
+        cmd.push_str(&format!(" --root {}", quote(&r.to_string_lossy())));
+    }
+    if let Some(c) = config {
+        cmd.push_str(&format!(" --config {}", quote(&c.to_string_lossy())));
+    }
+    if let Some(n) = name {
+        cmd.push_str(&format!(" --name {}", quote(n)));
+    }
+    if let Some(fp) = key_fingerprint {
+        cmd.push_str(&format!(" --key-fingerprint {}", quote(fp)));
+    }
+    cmd.push_str(&format!(" --into {}", quote(&into.to_string_lossy())));
+    cmd
+}
+
+/// Downloads the newest backup (or `name`): its signed manifests and their signatures, then its
+/// chain's tarballs, then the restore kit and package files, and (only with `logs`) the CI log
+/// objects last. The manifest's signature is checked against the pinned backup key, or
+/// `key_fingerprint` when given; each downloaded file's size and sha256 are checked against the
+/// manifest. Existing files with the right size and sha256 are kept, so a fetch resumes in the
+/// same directory; any mismatch refuses the fetch, naming what failed. Without `logs`, the summary
+/// says how many log objects and bytes were left out and the command that brings them. The
+/// manifest is left beside the tarball as `<name>.manifest` for restore.sh.
+pub fn fetch(
+    c: &BackupConfig,
+    name: Option<&str>,
+    into: &Path,
+    key_fingerprint: Option<&str>,
+    logs: bool,
+    config: Option<&Path>,
+    root: Option<&Path>,
+) -> Result<String> {
+    let req = FetchRequest { name, into, logs, config, root, key_fingerprint };
+    Ok(fetch_with(c, &req, |text| expected_key_for(text, key_fingerprint), |line| eprintln!("{line}"))?.summary)
+}
+
+struct FetchRequest<'a> {
+    name: Option<&'a str>,
+    into: &'a Path,
+    logs: bool,
+    config: Option<&'a Path>,
+    root: Option<&'a Path>,
+    key_fingerprint: Option<&'a str>,
 }
 
 /// Verifies the backup `name` already in `s3` without writing any of it to disk (mf-9e8.3's
@@ -1652,10 +1782,12 @@ pub(crate) fn verify_for_scrub(c: &BackupConfig, s3: &Client, name: &str) -> Res
     })
 }
 
-fn fetch_with<F>(c: &BackupConfig, name: Option<&str>, into: &Path, expected_for: F) -> Result<Fetched>
+fn fetch_with<F, P>(c: &BackupConfig, req: &FetchRequest<'_>, expected_for: F, mut progress: P) -> Result<Fetched>
 where
     F: FnOnce(&str) -> Result<PublicKey>,
+    P: FnMut(&str),
 {
+    let FetchRequest { name, into, logs, config, root, key_fingerprint } = *req;
     let s3 = Client::shared(c.s3.clone())?;
     let mut tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
     tarballs.sort();
@@ -1669,8 +1801,8 @@ where
     }
     let file = key.rsplit('/').next().unwrap_or(&key).to_string();
     std::fs::create_dir_all(into).with_context(|| format!("creating {}", into.display()))?;
-    // Every manifest in the chain is verified before any tarball or other file is downloaded.
-    // The requested backup is fetched first, then its base manifests back to the full.
+    // Stage 1: every manifest in the chain is verified before any tarball or other file is
+    // downloaded. The requested backup is fetched first, then its base manifests back to the full.
     let mut chain_newest: Vec<(String, Manifest, String)> = Vec::new();
     let mut cur = key.clone();
     let mut expected: Option<PublicKey> = None;
@@ -1719,54 +1851,179 @@ where
         }
     }
     let expected = expected.expect("the first manifest set the expected key");
-    let mut tarball_size = 0u64;
-    let mut files = 0u64;
-    let mut total_bytes = 0u64;
-    let mut packages = 0u64;
-    let mut packages_bytes = 0u64;
-    let mut logs = 0u64;
-    let mut seen = std::collections::HashSet::new();
-    // The requested backup's manifest lists every package file, log object and restore kit file beside its tarball.
+    progress(&format!("mf backup fetch: manifests: {} manifest(s)", chain_newest.len()));
+
+    // Stage 2: the newest tarball, then the base chain's tarballs (older chain backups only need
+    // their tarballs beside their manifests for restore.sh).
     let (_, newest_m, newest_prefix) = &chain_newest[0];
-    let mut downloads: Vec<(&ManifestFile, &str, bool)> = newest_m.files.iter().map(|f| (f, newest_prefix.as_str(), true)).collect();
-    // Older chain backups only need their tarballs beside their manifests for restore.sh.
-    for (_, m, prefix) in chain_newest.iter().skip(1) {
-        downloads.push((tarball_entry(m, prefix)?, prefix.as_str(), false));
-    }
-    for (f, prefix, counted_packages) in downloads {
-        if !seen.insert(f.key.as_str()) {
+    let newest_tarball = tarball_entry(newest_m, newest_prefix)?;
+    let tarball_size = newest_tarball.size;
+    let mut seen = std::collections::HashSet::new();
+    let mut tarballs_jobs: Vec<FetchJob> = Vec::new();
+    let mut kits: Vec<FetchJob> = Vec::new();
+    let mut packages_jobs: Vec<FetchJob> = Vec::new();
+    let mut logs_jobs: Vec<FetchJob> = Vec::new();
+    let mut log_total_bytes = 0u64;
+    for f in &newest_m.files {
+        if !seen.insert(f.key.clone()) {
             continue;
         }
-        let rel = relative_key(&f.key, prefix)?;
-        let dest = into.join(rel);
-        s3.get_file(&f.key, &dest).with_context(|| format!("fetching {} for {}", f.key, file))?;
-        if let Err(e) = check_file(&dest, f) {
-            std::fs::remove_file(&dest).ok();
-            return Err(e).with_context(|| format!("verifying downloaded {}", f.key));
+        let rel = relative_key(&f.key, newest_prefix)?;
+        if f.key == newest_tarball.key {
+            tarballs_jobs.push(FetchJob { file: f.clone(), rel: rel.to_string(), kind: FetchKind::Tarball });
+        } else if rel.starts_with("packages/") {
+            packages_jobs.push(FetchJob { file: f.clone(), rel: rel.to_string(), kind: FetchKind::Package });
+        } else if rel.starts_with("logs/") {
+            if !rel.ends_with(".zst") {
+                bail!("{}: a CI log object must be zstd-compressed", f.key);
+            }
+            log_total_bytes += f.size;
+            logs_jobs.push(FetchJob { file: f.clone(), rel: rel.to_string(), kind: FetchKind::Log });
+        } else {
+            kits.push(FetchJob { file: f.clone(), rel: rel.to_string(), kind: FetchKind::Kit });
         }
+    }
+    for (_, m, prefix) in chain_newest.iter().skip(1) {
+        let t = tarball_entry(m, prefix)?;
+        if !seen.insert(t.key.clone()) {
+            continue;
+        }
+        let rel = relative_key(&t.key, prefix)?;
+        tarballs_jobs.push(FetchJob { file: t.clone(), rel: rel.to_string(), kind: FetchKind::Tarball });
+    }
+    let byte_sum = |jobs: &[FetchJob]| jobs.iter().map(|j| j.file.size).sum::<u64>();
+    let log_total = logs_jobs.len();
+    progress(&format!("mf backup fetch: tarballs: {} file(s), {} bytes", tarballs_jobs.len(), byte_sum(&tarballs_jobs)));
+    let mut results = Vec::new();
+    for job in &tarballs_jobs {
+        results.push(fetch_one(&s3, into, job, &file)?);
+    }
+    // Stage 3: the restore kit files, one by one.
+    progress(&format!("mf backup fetch: restore kit: {} file(s), {} bytes", kits.len(), byte_sum(&kits)));
+    for job in &kits {
+        results.push(fetch_one(&s3, into, job, &file)?);
+    }
+    // Stage 4: package files, several at a time.
+    progress(&format!("mf backup fetch: packages: {} file(s), {} bytes", packages_jobs.len(), byte_sum(&packages_jobs)));
+    results.extend(fetch_parallel(&s3, into, packages_jobs, &file)?);
+    // Stage 5: CI logs last, only when asked for, several at a time.
+    if logs {
+        progress(&format!("mf backup fetch: logs: {log_total} log(s), {log_total_bytes} bytes"));
+        results.extend(fetch_parallel(&s3, into, logs_jobs, &file)?);
+    } else {
+        progress(&format!("mf backup fetch: logs: skipped; {log_total} log object(s), {log_total_bytes} bytes left out (use --logs)"));
+    }
+    let mut files = 0u64;
+    let mut total_bytes = 0u64;
+    let mut skipped = 0u64;
+    let mut packages = 0u64;
+    let mut packages_bytes = 0u64;
+    let mut logs_verified = 0u64;
+    for out in results {
         files += 1;
-        total_bytes += f.size;
-        if f.key == key {
-            tarball_size = f.size;
-        } else if counted_packages && f.key.strip_prefix(&format!("{prefix}packages/")).is_some() {
-            packages += 1;
-            packages_bytes += f.size;
-        } else if counted_packages && rel.starts_with("logs/") {
-            let plain_rel = rel.strip_suffix(".zst").with_context(|| format!("{}: a CI log object must be zstd-compressed", f.key))?;
-            let plain = into.join(plain_rel);
-            zstd_decompress_file(&dest, &plain).with_context(|| format!("decompressing CI log {} for restore", f.key))?;
-            logs += 1;
+        total_bytes += out.bytes;
+        if !out.downloaded {
+            skipped += 1;
+        }
+        match out.kind {
+            FetchKind::Package => {
+                packages += 1;
+                packages_bytes += out.bytes;
+            }
+            FetchKind::Log => logs_verified += 1,
+            FetchKind::Tarball | FetchKind::Kit => {}
         }
     }
     let chain_note = if chain_newest.len() > 1 { format!(", chain of {} backup(s)", chain_newest.len()) } else { String::new() };
-    let logs_note = if logs > 0 { format!(", {logs} log(s)") } else { String::new() };
+    let logs_note = if logs {
+        if logs_verified > 0 { format!(", {logs_verified} log(s)") } else { String::new() }
+    } else {
+        format!(
+            ", {log_total} log object(s) ({log_total_bytes} bytes) left out; bring them with: {}",
+            fetch_logs_command(into, Some(&file), key_fingerprint, config, root)
+        )
+    };
+    let skipped_note = if skipped > 0 { format!(", {skipped} file(s) already there") } else { String::new() };
     let summary = format!(
-        "{} ({tarball_size} bytes){chain_note}, manifest verified with key {}, and {packages} package file(s) ({packages_bytes} bytes){logs_note} in {}",
+        "{} ({tarball_size} bytes){chain_note} in {}, manifest verified with key {}, and {packages} package file(s) ({packages_bytes} bytes){logs_note}{skipped_note}",
         into.join(&file).display(),
-        expected.key_id,
-        into.display()
+        into.display(),
+        expected.key_id
     );
     Ok(Fetched { files, bytes: total_bytes, summary })
+}
+
+fn fetch_one(s3: &Client, into: &Path, job: &FetchJob, backup_file: &str) -> Result<FetchOutcome> {
+    let dest = into.join(&job.rel);
+    let downloaded = if dest.exists() {
+        if !dest.is_file() {
+            bail!("{}: {} exists and is not a file", job.file.key, dest.display());
+        }
+        check_file(&dest, &job.file).with_context(|| {
+            format!("checking existing {} for {backup_file}: delete it and run the same command again", job.file.key)
+        })?;
+        false
+    } else {
+        s3.get_file(&job.file.key, &dest).with_context(|| format!("fetching {} for {backup_file}", job.file.key))?;
+        if let Err(e) = check_file(&dest, &job.file) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(e).with_context(|| format!("verifying downloaded {}", job.file.key));
+        }
+        true
+    };
+    if job.kind == FetchKind::Log {
+        let plain_rel = job.rel.strip_suffix(".zst").with_context(|| format!("{}: a CI log object must be zstd-compressed", job.file.key))?;
+        let plain = into.join(plain_rel);
+        if plain.exists() {
+            verify_decompressed_matches(&dest, &plain).with_context(|| {
+                format!("checking fetched CI log {}; its plain copy does not match: delete it and run the same command again", job.file.key)
+            })?;
+        } else {
+            zstd_decompress_file(&dest, &plain).with_context(|| format!("decompressing CI log {} for restore", job.file.key))?;
+        }
+    }
+    Ok(FetchOutcome { kind: job.kind, bytes: job.file.size, downloaded })
+}
+
+fn fetch_parallel(s3: &Client, into: &Path, jobs: Vec<FetchJob>, backup_file: &str) -> Result<Vec<FetchOutcome>> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = jobs.len();
+    let workers = FETCH_DOWNLOAD_THREADS.min(n);
+    let queue = std::sync::Mutex::new(jobs.into_iter().collect::<std::collections::VecDeque<_>>());
+    let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+    let outcomes = std::sync::Mutex::new(Vec::with_capacity(n));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let job = queue.lock().unwrap().pop_front();
+                    let Some(job) = job else { break };
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    match fetch_one(s3, into, &job, backup_file) {
+                        Ok(out) => outcomes.lock().unwrap().push(out),
+                        Err(e) => {
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    match first_err.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(outcomes.into_inner().unwrap()),
+    }
 }
 
 fn newest_tarball(dir: &Path) -> Result<Option<PathBuf>> {
@@ -2021,6 +2278,70 @@ mod tests {
             }
         });
         (url, objects, fetched)
+    }
+
+    /// Fake S3 answering requests in threads, delaying each GET so concurrent fetches overlap;
+    /// returns (requests in flight, largest number in flight at once).
+    fn fake_s3_concurrent(delay: std::time::Duration) -> (String, FakeObjects, Arc<Mutex<(usize, usize)>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let objects: FakeObjects = Arc::default();
+        let state = Arc::new(Mutex::new((0usize, 0usize)));
+        let base = url.clone();
+        let o = objects.clone();
+        let st = state.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let url = req.url().to_string();
+                let (path, query_s) = url.split_once('?').unwrap_or((&url, ""));
+                let key = path.trim_start_matches('/').split_once('/').map(|(_, k)| crate::server::percent_decode(k)).unwrap_or_default();
+                let query = query_s.to_string();
+                let o = o.clone();
+                let st = st.clone();
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    let mut m = o.lock().unwrap();
+                    let resp = match req.method() {
+                        tiny_http::Method::Get if query.contains("list-type=2") => {
+                            let prefix = query.split('&').find_map(|kv| kv.strip_prefix("prefix=")).map(crate::server::percent_decode).unwrap_or_default();
+                            let items: String = m.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, v)| format!("<Contents><Key>{k}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>", v.len(), last_modified(&base, k))).collect();
+                            tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"))
+                        }
+                        tiny_http::Method::Get => {
+                            drop(m);
+                            {
+                                let mut s = st.lock().unwrap();
+                                s.0 += 1;
+                                s.1 = s.1.max(s.0);
+                            }
+                            std::thread::sleep(delay);
+                            let resp = match o.lock().unwrap().get(&key) {
+                                Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
+                                None => tiny_http::Response::from_string("").with_status_code(404),
+                            };
+                            st.lock().unwrap().0 -= 1;
+                            let _ = req.respond(resp);
+                            return;
+                        }
+                        tiny_http::Method::Put => {
+                            let mut b = vec![];
+                            req.as_reader().read_to_end(&mut b).unwrap();
+                            FRESH.lock().unwrap().entry(base.clone()).or_default().insert(key.clone());
+                            m.insert(key.clone(), b);
+                            tiny_http::Response::from_string("")
+                        }
+                        tiny_http::Method::Delete => {
+                            m.remove(&key);
+                            tiny_http::Response::from_string("").with_status_code(204)
+                        }
+                        _ => tiny_http::Response::from_string("").with_status_code(400),
+                    };
+                    drop(m);
+                    let _ = req.respond(resp);
+                });
+            }
+        });
+        (url, objects, state)
     }
 
     /// One stand-in mf for every test that runs a backup (they run in parallel, and share it).
@@ -2474,11 +2795,11 @@ mod tests {
         let fp = test_key_fingerprint(&c);
         // A test store's manifest is signed by its own key, not the committed pinned one; the
         // pinned fetch refuses it, and the fingerprint given on the command line accepts it.
-        let said = format!("{:#}", fetch(&b, None, &home.join("restore/fetched"), None).unwrap_err());
+        let said = format!("{:#}", fetch(&b, None, &home.join("restore/fetched"), None, false, None, None).unwrap_err());
         assert!(said.contains("not the pinned key") && said.contains(&id), "{said}");
-        let said = format!("{:#}", fetch(&b, None, &home.join("restore/fetched"), Some(&id)).unwrap_err());
+        let said = format!("{:#}", fetch(&b, None, &home.join("restore/fetched"), Some(&id), false, None, None).unwrap_err());
         assert!(said.contains("full 64 hex digits"), "a 16-hex display id is not a trust anchor: {said}");
-        let said = fetch(&b, None, &home.join("restore/fetched"), Some(&fp)).unwrap();
+        let said = fetch(&b, None, &home.join("restore/fetched"), Some(&fp), false, None, None).unwrap();
         assert!(home.join("restore/fetched/mf-backup-20261130T000000Z.tar.gz").is_file(), "{said}");
         assert!(home.join("restore/fetched/mf-backup-20261130T000000Z.tar.gz.manifest").is_file(), "{said}");
     }
@@ -2589,14 +2910,14 @@ mod tests {
         assert!(objects.lock().unwrap().contains_key("mf/packages/proj/builds/v1/mf"), "an older kept backup still lists v1, so it stays");
         // The older backup fetches and verifies, with its own kit and the v1 it lists.
         let older = d.path().join("older");
-        let said = fetch(&c, Some(first), &older, Some(&fp)).unwrap();
+        let said = fetch(&c, Some(first), &older, Some(&fp), false, None, None).unwrap();
         assert!(said.contains("2 package file(s)"), "{said}");
         let guide = std::fs::read_to_string(older.join(format!("kits/{first}/RESTORE.md"))).unwrap();
         assert!(guide.contains(first) && !guide.contains(second), "its own guide, as it was written");
         assert!(older.join("packages/proj/builds/v1/mf").is_file());
         // The newest does too, and does not list the expired v1.
         let newer = d.path().join("newer");
-        let said = fetch(&c, Some(second), &newer, Some(&fp)).unwrap();
+        let said = fetch(&c, Some(second), &newer, Some(&fp), false, None, None).unwrap();
         assert!(said.contains("1 package file(s)"), "{said}");
         assert!(!newer.join("packages/proj/builds/v1/mf").exists());
         // A third backup prunes the first (keep 2); v1 leaves the store with it, and its kit goes.
@@ -2606,8 +2927,8 @@ mod tests {
         assert!(!o.contains_key("mf/packages/proj/builds/v1/mf"), "nothing lists v1 any more: {:?}", o.keys());
         assert!(!o.keys().any(|k| k.contains(&format!("kits/{first}/")) || k.starts_with(&format!("mf/{first}"))), "the pruned backup's kit is gone: {:?}", o.keys());
         assert!(crate::store::gone(&crate::store::open(&root.dir).unwrap()).unwrap().is_empty());
-        fetch(&c, Some(second), &d.path().join("second-again"), Some(&fp)).unwrap();
-        fetch(&c, Some(third), &d.path().join("third"), Some(&fp)).unwrap();
+        fetch(&c, Some(second), &d.path().join("second-again"), Some(&fp), false, None, None).unwrap();
+        fetch(&c, Some(third), &d.path().join("third"), Some(&fp), false, None, None).unwrap();
     }
 
     #[test]
@@ -2636,7 +2957,7 @@ mod tests {
         assert!(run_once(&root, &broken).is_err(), "no signed manifest was written");
         assert!(objects.lock().unwrap().contains_key("mf/packages/proj/builds/v1/mf"), "a failed run deletes nothing");
         let into = d.path().join("fetched");
-        let said = fetch(&c, Some(first), &into, Some(&fp)).unwrap();
+        let said = fetch(&c, Some(first), &into, Some(&fp), false, None, None).unwrap();
         assert!(said.contains("1 package file(s)"), "{said}");
         assert!(into.join(format!("kits/{first}/restore.sh")).is_file());
     }
@@ -2683,8 +3004,8 @@ mod tests {
         for b in [first, third, fourth] {
             assert!(o.keys().any(|k| k.starts_with(&format!("mf/kits/{b}/"))), "{b}'s kit stays");
         }
-        fetch(&c, Some(first), &d.path().join("a"), Some(&fp)).unwrap();
-        fetch(&c, Some(fourth), &d.path().join("b"), Some(&fp)).unwrap();
+        fetch(&c, Some(first), &d.path().join("a"), Some(&fp), false, None, None).unwrap();
+        fetch(&c, Some(fourth), &d.path().join("b"), Some(&fp), false, None, None).unwrap();
     }
 
     #[test]
@@ -2722,7 +3043,7 @@ mod tests {
         let names = ["", "", names[3], "mf-backup-20261202T000000Z.tar.gz"];
         for n in &names[2..] {
             assert!(o.contains_key(&format!("mf/{n}.manifest")));
-            fetch(&c, Some(n), &d.path().join(format!("f-{n}")), Some(&fp)).unwrap();
+            fetch(&c, Some(n), &d.path().join(format!("f-{n}")), Some(&fp), false, None, None).unwrap();
         }
     }
 
@@ -2889,13 +3210,13 @@ mod tests {
         // No fingerprint: the test key isn't the committed pinned key, and nothing but its
         // manifest is downloaded before the signature is checked.
         let into = d.path().join("pinned");
-        let e = format!("{:#}", fetch(&c, None, &into, None).unwrap_err());
+        let e = format!("{:#}", fetch(&c, None, &into, None, false, None, None).unwrap_err());
         assert!(e.contains("not the pinned key") && e.contains(&id), "{e}");
         assert!(!into.join("mf-backup-20261130T000000Z.tar.gz").exists(), "no tarball before the signature verifies");
 
         // With its fingerprint: everything downloads, verifies, and verify_files checks it again.
         let into = d.path().join("good");
-        let said = fetch(&c, None, &into, Some(&fp)).unwrap();
+        let said = fetch(&c, None, &into, Some(&fp), false, None, None).unwrap();
         assert!(said.contains("manifest verified with key") && said.contains("1 package file(s)"), "{said}");
         let kit = "kits/mf-backup-20261130T000000Z.tar.gz/";
         let mf_sha = hex::encode(sha2::Sha256::digest(b"a stand-in mf"));
@@ -2933,7 +3254,7 @@ mod tests {
         let bad_into = d.path().join("bad-manifest");
         *objects.lock().unwrap() = good.clone();
         objects.lock().unwrap().insert(manifest_key.clone(), bad_manifest.into_bytes());
-        let e = format!("{:#}", fetch(&c, None, &bad_into, Some(&fp)).unwrap_err());
+        let e = format!("{:#}", fetch(&c, None, &bad_into, Some(&fp), false, None, None).unwrap_err());
         assert!(e.contains("signature") && e.contains(&manifest_key), "{e}");
         assert!(!bad_into.join("mf-backup-20261130T000000Z.tar.gz").exists(), "no files downloaded for a bad manifest");
 
@@ -2947,7 +3268,7 @@ mod tests {
             *objects.lock().unwrap() = good.clone();
             objects.lock().unwrap().insert(key.clone(), bytes);
             let into = d.path().join(format!("bad-{what}"));
-            let e = format!("{:#}", fetch(&c, None, &into, Some(&fp)).unwrap_err());
+            let e = format!("{:#}", fetch(&c, None, &into, Some(&fp), false, None, None).unwrap_err());
             assert!(e.contains(&key) && e.contains("sha256"), "{what}: {e}");
             if what == "tarball" {
                 assert!(!into.join("mf-backup-20261130T000000Z.tar.gz").exists(), "a downloaded file that fails its hash is not left");
@@ -2958,7 +3279,7 @@ mod tests {
         *objects.lock().unwrap() = good.clone();
         objects.lock().unwrap().remove(&manifest_key);
         let into = d.path().join("no-manifest");
-        let e = format!("{:#}", fetch(&c, None, &into, Some(&fp)).unwrap_err());
+        let e = format!("{:#}", fetch(&c, None, &into, Some(&fp), false, None, None).unwrap_err());
         assert!(e.contains("no signed manifest") && e.contains(&manifest_key), "{e}");
         assert!(!into.join("mf-backup-20261130T000000Z.tar.gz").exists());
     }
@@ -3107,7 +3428,7 @@ mod tests {
             o.insert("mf/packages/p/v1/f".into(), pkg_bytes.clone());
         }
         let into = d.path().join("fetched");
-        let said = fetch(&c, None, &into, Some(&fp)).unwrap();
+        let said = fetch(&c, None, &into, Some(&fp), false, None, None).unwrap();
         assert!(said.contains("chain of 2 backup(s)") && said.contains("1 package file(s)"), "{said}");
         assert!(into.join(full).is_file() && into.join(format!("{full}.manifest")).is_file(), "fetch brings the full base too");
         assert!(into.join(daily).is_file() && into.join(format!("{daily}.manifest")).is_file());
@@ -3122,7 +3443,7 @@ mod tests {
         // A tampered base tarball in the store refuses fetch, naming it.
         objects.lock().unwrap().insert(format!("mf/{full}"), b"changed full".to_vec());
         let bad = d.path().join("bad");
-        let e = format!("{:#}", fetch(&c, None, &bad, Some(&fp)).unwrap_err());
+        let e = format!("{:#}", fetch(&c, None, &bad, Some(&fp), false, None, None).unwrap_err());
         assert!(e.contains(&format!("mf/{full}")) && e.contains("sha256"), "{e}");
         // A base manifest missing beside the daily manifest refuses verification.
         std::fs::remove_file(into.join(format!("{full}.manifest"))).unwrap();
@@ -3395,12 +3716,12 @@ mod tests {
         // The older kept backup still fetches and verifies.
         let fp = test_key_fingerprint(&c);
         let into = d.path().join("fetched-old");
-        let said = fetch(&c, Some(name), &into, Some(&fp)).unwrap();
+        let said = fetch(&c, Some(name), &into, Some(&fp), true, None, None).unwrap();
         assert!(said.contains("1 log(s)"), "{said}");
         assert_eq!(std::fs::read_to_string(into.join("logs/old.log")).unwrap(), "the old log\n");
         let old_manifest = into.join(format!("{name}.manifest"));
         let v = verify_files(&old_manifest, &into, Some(&fp), Some(name)).unwrap();
-        assert!(v.contains("2 file(s)"), "{v}");
+        assert!(v.contains("1 file(s)") && v.contains("1 log(s)"), "{v}");
         // Once no manifest listing the log remains (the older backup was pruned), the next
         // backup mirrors the deletion.
         objects.lock().unwrap().remove(&format!("mf/{name}.manifest"));
@@ -3469,7 +3790,7 @@ mod tests {
         objects.lock().unwrap().insert("mf/logs/r/1-ci.test.log.zst".into(), log_zst.clone());
         objects.lock().unwrap().insert(format!("mf/{name}.manifest"), sign_manifest(&key, &m).unwrap().into_bytes());
         let into = d.path().join("fetched");
-        let said = fetch(&c, None, &into, Some(&fp)).unwrap();
+        let said = fetch(&c, None, &into, Some(&fp), true, None, None).unwrap();
         assert!(said.contains("1 log(s)") && said.contains("0 package file(s)"), "{said}");
         assert_eq!(std::fs::read(into.join("logs/r/1-ci.test.log")).unwrap(), log, "decompressed log beside the fetched objects");
         assert_eq!(std::fs::read(into.join("logs/r/1-ci.test.log.zst")).unwrap(), log_zst, "the signed zstd object stays for verification");
@@ -3498,6 +3819,588 @@ mod tests {
         verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
     }
 
+    fn put_signed(objects: &FakeObjects, key: &Ed25519KeyPair, m: &Manifest) {
+        objects.lock().unwrap().insert(format!("mf/{}.manifest", m.backup), sign_manifest(key, m).unwrap().into_bytes());
+    }
+
+    fn flip_byte(path: &Path) {
+        let mut b = std::fs::read(path).unwrap();
+        assert!(!b.is_empty(), "{} is empty", path.display());
+        b[0] ^= 1;
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn fetch_runs_its_stages_in_order_and_prints_one_progress_line_per_stage() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects, fetched) = fake_s3_counted();
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let full = "mf-backup-20261201T000000Z.tar.gz";
+        let daily = "mf-backup-20261202T000000Z.tar.gz";
+        let full_tar = b"a full tarball".to_vec();
+        let daily_tar = b"a daily tarball".to_vec();
+        let log_a = b"the first log\n".to_vec();
+        let log_b = b"the second log\n".to_vec();
+        let log_a_zst = zstd::stream::encode_all(&log_a[..], 3).unwrap();
+        let log_b_zst = zstd::stream::encode_all(&log_b[..], 3).unwrap();
+        let kit_restore = b"#!/bin/sh\n".to_vec();
+        let kit_guide = b"restore guide".to_vec();
+        let tool = b"the mf binary".to_vec();
+        let pkg_a = b"package a".to_vec();
+        let pkg_b = b"package b".to_vec();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let full_m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: full.into(), created: "2026-12-01T00:00:00Z".into(), base: None,
+            files: vec![mkf(&format!("mf/{full}"), &full_tar)],
+        };
+        // The real newest manifest lists logs first; the fetch must still do tarballs and kit first.
+        let daily_m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: daily.into(), created: "2026-12-02T00:00:00Z".into(), base: Some(full.into()),
+            files: vec![
+                mkf("mf/logs/r/a.log.zst", &log_a_zst),
+                mkf("mf/packages/p/v1/a", &pkg_a),
+                mkf(&format!("mf/kits/{daily}/restore.sh"), &kit_restore),
+                mkf("mf/logs/r/b.log.zst", &log_b_zst),
+                mkf("mf/packages/p/v1/b", &pkg_b),
+                mkf(&format!("mf/kits/{daily}/RESTORE.md"), &kit_guide),
+                mkf("mf/tools/mf-abc", &tool),
+                mkf(&format!("mf/{daily}"), &daily_tar),
+            ],
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            for (k, v) in [
+                (format!("mf/{full}"), full_tar.clone()),
+                (format!("mf/{daily}"), daily_tar.clone()),
+                ("mf/packages/p/v1/a".into(), pkg_a.clone()),
+                ("mf/packages/p/v1/b".into(), pkg_b.clone()),
+                (format!("mf/kits/{daily}/restore.sh"), kit_restore.clone()),
+                (format!("mf/kits/{daily}/RESTORE.md"), kit_guide.clone()),
+                ("mf/tools/mf-abc".into(), tool.clone()),
+                ("mf/logs/r/a.log.zst".into(), log_a_zst.clone()),
+                ("mf/logs/r/b.log.zst".into(), log_b_zst.clone()),
+            ] {
+                o.insert(k, v);
+            }
+        }
+        put_signed(&objects, &key, &full_m);
+        put_signed(&objects, &key, &daily_m);
+        fetched.lock().unwrap().clear();
+        let into = d.path().join("fetched");
+        let mut lines = Vec::new();
+        let req = FetchRequest { name: None, into: &into, logs: true, config: Some(Path::new("fetch.toml")), root: None, key_fingerprint: Some(&fp) };
+        let f = fetch_with(&c, &req, |text| expected_key_for(text, Some(&fp)), |line| lines.push(line.to_string())).unwrap();
+        assert!(f.summary.contains("2 log(s)") && f.summary.contains("2 package file(s)"), "{}", f.summary);
+        assert_eq!(std::fs::read(into.join("logs/r/a.log")).unwrap(), log_a);
+        assert_eq!(std::fs::read(into.join("logs/r/b.log")).unwrap(), log_b);
+
+        let keys = fetched.lock().unwrap().clone();
+        let stage = |k: &str| -> u8 {
+            if k.ends_with(".manifest") {
+                0
+            } else if k == format!("mf/{daily}") || k == format!("mf/{full}") {
+                1
+            } else if k.starts_with("mf/kits/") || k.starts_with("mf/tools/") {
+                2
+            } else if k.starts_with("mf/packages/") {
+                3
+            } else if k.starts_with("mf/logs/") {
+                4
+            } else {
+                panic!("unexpected fetch {k}")
+            }
+        };
+        let stages: Vec<u8> = keys.iter().map(|k| stage(k)).collect();
+        assert!(stages.windows(2).all(|w| w[0] <= w[1]), "files fetched out of stage order: {keys:?}");
+        assert_eq!(stages.iter().filter(|&&s| s == 0).count(), 2, "{keys:?}");
+        assert_eq!(stages.iter().filter(|&&s| s == 1).count(), 2, "{keys:?}");
+        assert_eq!(stages.iter().filter(|&&s| s == 2).count(), 3, "{keys:?}");
+        assert_eq!(stages.iter().filter(|&&s| s == 3).count(), 2, "{keys:?}");
+        assert_eq!(stages.iter().filter(|&&s| s == 4).count(), 2, "{keys:?}");
+        // Manifests as today: newest first, then its base; tarballs: newest then the chain's older.
+        assert_eq!(keys[0], format!("mf/{daily}.manifest"));
+        assert_eq!(keys[1], format!("mf/{full}.manifest"));
+        let tars: Vec<&String> = keys.iter().filter(|k| stage(k) == 1).collect();
+        assert_eq!(tars, [&format!("mf/{daily}"), &format!("mf/{full}")]);
+
+        assert_eq!(lines.len(), 5, "one line per stage: {lines:?}");
+        assert_eq!(lines[0], "mf backup fetch: manifests: 2 manifest(s)");
+        assert!(lines[1].starts_with("mf backup fetch: tarballs: 2 file(s), ") && lines[1].contains(&(full_tar.len() + daily_tar.len()).to_string()), "{:?}", lines[1]);
+        assert!(lines[2].starts_with("mf backup fetch: restore kit: 3 file(s), "), "{:?}", lines[2]);
+        assert!(lines[3].starts_with("mf backup fetch: packages: 2 file(s), "), "{:?}", lines[3]);
+        assert!(lines[4].starts_with("mf backup fetch: logs: 2 log(s), "), "{:?}", lines[4]);
+    }
+
+    #[test]
+    fn fetch_downloads_packages_and_logs_a_few_at_a_time_up_to_the_fixed_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects, state) = fake_s3_concurrent(std::time::Duration::from_millis(60));
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let name = "mf-backup-20261209T000000Z.tar.gz";
+        let tarball = b"tarball".to_vec();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let mut files = vec![mkf(&format!("mf/{name}"), &tarball)];
+        {
+            let mut o = objects.lock().unwrap();
+            o.insert(format!("mf/{name}"), tarball);
+            for i in 0..8 {
+                let pkg = format!("package {i}");
+                let pkey = format!("mf/packages/p/v1/{i}");
+                o.insert(pkey.clone(), pkg.as_bytes().to_vec());
+                files.push(mkf(&pkey, pkg.as_bytes()));
+                let log = format!("log {i}\n").repeat(3);
+                let zst = zstd::stream::encode_all(log.as_bytes(), 3).unwrap();
+                let lkey = format!("mf/logs/r/{i}.log.zst");
+                files.push(mkf(&lkey, &zst));
+                o.insert(lkey, zst);
+            }
+        }
+        let m = Manifest { v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-09T00:00:00Z".into(), base: None, files };
+        put_signed(&objects, &key, &m);
+        fetch(&c, None, &d.path().join("fetched"), Some(&fp), true, None, None).unwrap();
+        let peak = state.lock().unwrap().1;
+        assert!(peak >= 2, "packages and logs download several at a time: peak {peak}");
+        assert!(peak <= FETCH_DOWNLOAD_THREADS, "the fixed limit is {FETCH_DOWNLOAD_THREADS}, peak {peak}");
+    }
+
+    #[test]
+    fn fetch_without_logs_says_what_was_left_out_and_logs_adds_them_later_and_resumes() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects, fetched) = fake_s3_counted();
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let name = "mf-backup-20261206T000000Z.tar.gz";
+        let tarball = b"the backup tarball".to_vec();
+        let pkg = b"a package file".to_vec();
+        let kit = b"#!/bin/sh\nrestore\n".to_vec();
+        let log_a = b"log a contents\n".to_vec();
+        let log_b = b"log b contents\n".to_vec();
+        let log_a_zst = zstd::stream::encode_all(&log_a[..], 3).unwrap();
+        let log_b_zst = zstd::stream::encode_all(&log_b[..], 3).unwrap();
+        let log_bytes = log_a_zst.len() + log_b_zst.len();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-06T00:00:00Z".into(), base: None,
+            files: vec![
+                mkf("mf/logs/r/a.log.zst", &log_a_zst),
+                mkf("mf/logs/r/b.log.zst", &log_b_zst),
+                mkf("mf/packages/p/v1/f", &pkg),
+                mkf(&format!("mf/kits/{name}/RESTORE.md"), &kit),
+                mkf(&format!("mf/{name}"), &tarball),
+            ],
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            for (k, v) in [
+                (format!("mf/{name}"), tarball.clone()),
+                ("mf/packages/p/v1/f".into(), pkg.clone()),
+                (format!("mf/kits/{name}/RESTORE.md"), kit.clone()),
+                ("mf/logs/r/a.log.zst".into(), log_a_zst.clone()),
+                ("mf/logs/r/b.log.zst".into(), log_b_zst.clone()),
+            ] {
+                o.insert(k, v);
+            }
+        }
+        put_signed(&objects, &key, &m);
+        let out = d.path().join("fetched");
+        fetched.lock().unwrap().clear();
+
+        // No --logs: manifests, tarball, kit and package only; the summary gives the count, bytes
+        // and the same command with --logs added.
+        let mut lines = Vec::new();
+        let req = FetchRequest { name: None, into: &out, logs: false, config: Some(Path::new("fetch.toml")), root: None, key_fingerprint: Some(&fp) };
+        let f = fetch_with(&c, &req, |text| expected_key_for(text, Some(&fp)), |line| lines.push(line.to_string())).unwrap();
+        let said = f.summary;
+        assert!(said.contains(&format!("2 log object(s) ({log_bytes} bytes) left out")), "{said}");
+        assert!(said.contains("mf backup fetch --logs"), "{said}");
+        assert!(said.contains("--config fetch.toml") && said.contains(&format!("--key-fingerprint {fp}")), "{said}");
+        assert!(said.contains(&format!("--into {}", out.display())), "{said}");
+        assert!(lines.iter().any(|l| l.contains("logs: skipped") && l.contains("2 log object(s)")), "{lines:?}");
+        let keys = fetched.lock().unwrap().clone();
+        assert!(!keys.iter().any(|k| k.starts_with("mf/logs/")), "no log requested without --logs: {keys:?}");
+        assert!(out.join(name).is_file() && out.join("packages/p/v1/f").is_file());
+        assert!(!out.join("logs").exists(), "no logs directory without --logs");
+
+        // The same command with --logs adds them into the same directory, keeping verified files.
+        fetched.lock().unwrap().clear();
+        let said = fetch(&c, None, &out, Some(&fp), true, Some(Path::new("fetch.toml")), None).unwrap();
+        assert!(said.contains("2 log(s)") && said.contains("file(s) already there"), "{said}");
+        let keys = fetched.lock().unwrap().clone();
+        assert!(!keys.iter().any(|k| k == &format!("mf/{name}")), "tarball already verified is not fetched again: {keys:?}");
+        assert!(!keys.iter().any(|k| k.starts_with("mf/packages/") || k.starts_with("mf/kits/")), "{keys:?}");
+        assert_eq!(keys.iter().filter(|k| k.starts_with("mf/logs/")).count(), 2, "{keys:?}");
+        assert_eq!(std::fs::read_to_string(out.join("logs/r/a.log")).unwrap(), "log a contents\n");
+        assert_eq!(std::fs::read_to_string(out.join("logs/r/b.log")).unwrap(), "log b contents\n");
+
+        // Again: no log object is requested; everything is already there and verified.
+        fetched.lock().unwrap().clear();
+        let said = fetch(&c, None, &out, Some(&fp), true, Some(Path::new("fetch.toml")), None).unwrap();
+        assert!(said.contains("2 log(s)") && said.contains("file(s) already there"), "{said}");
+        let keys = fetched.lock().unwrap().clone();
+        assert!(keys.iter().all(|k| k.ends_with(".manifest")), "only the manifests are fetched again: {keys:?}");
+
+        // Resume an interrupted --logs fetch: one pair missing is fetched; the other is kept.
+        std::fs::remove_file(out.join("logs/r/b.log")).unwrap();
+        std::fs::remove_file(out.join("logs/r/b.log.zst")).unwrap();
+        fetched.lock().unwrap().clear();
+        let said = fetch(&c, None, &out, Some(&fp), true, None, None).unwrap();
+        assert!(said.contains("2 log(s)"), "{said}");
+        let keys = fetched.lock().unwrap().clone();
+        assert!(keys.iter().any(|k| k == "mf/logs/r/b.log.zst"), "{keys:?}");
+        assert!(!keys.iter().any(|k| k == "mf/logs/r/a.log.zst"), "verified a.log.zst is kept: {keys:?}");
+        assert_eq!(std::fs::read_to_string(out.join("logs/r/b.log")).unwrap(), "log b contents\n");
+
+        // Interrupted after the object was stored but before decompression: the verified zstd
+        // object is kept and its plain copy is restored without fetching the object again.
+        std::fs::remove_file(out.join("logs/r/a.log")).unwrap();
+        fetched.lock().unwrap().clear();
+        fetch(&c, None, &out, Some(&fp), true, None, None).unwrap();
+        let keys = fetched.lock().unwrap().clone();
+        assert!(!keys.iter().any(|k| k.starts_with("mf/logs/")), "{keys:?}");
+        assert_eq!(std::fs::read_to_string(out.join("logs/r/a.log")).unwrap(), "log a contents\n");
+
+        // A file already there that does not match is refused, naming it (never overwritten).
+        let good = std::fs::read(out.join("logs/r/a.log.zst")).unwrap();
+        flip_byte(&out.join("logs/r/a.log.zst"));
+        let e = format!("{:#}", fetch(&c, None, &out, Some(&fp), true, None, None).unwrap_err());
+        assert!(e.contains("mf/logs/r/a.log.zst") && e.contains("sha256") && e.contains("delete it and run the same command again"), "{e}");
+        std::fs::write(out.join("logs/r/a.log.zst"), &good).unwrap();
+        let good = std::fs::read(out.join("logs/r/a.log")).unwrap();
+        flip_byte(&out.join("logs/r/a.log"));
+        let e = format!("{:#}", fetch(&c, None, &out, Some(&fp), true, None, None).unwrap_err());
+        assert!(e.contains("logs/r/a.log") && e.contains("does not match") && e.contains("delete it and run the same command again"), "{e}");
+        std::fs::write(out.join("logs/r/a.log"), good).unwrap();
+        flip_byte(&out.join("packages/p/v1/f"));
+        let e = format!("{:#}", fetch(&c, None, &out, Some(&fp), false, None, None).unwrap_err());
+        assert!(e.contains("mf/packages/p/v1/f") && e.contains("sha256"), "{e}");
+        flip_byte(&out.join("packages/p/v1/f"));
+        flip_byte(&out.join(name));
+        let e = format!("{:#}", fetch(&c, None, &out, Some(&fp), false, None, None).unwrap_err());
+        assert!(e.contains(&format!("mf/{name}")) && e.contains("sha256"), "{e}");
+        flip_byte(&out.join(name));
+    }
+
+    #[test]
+    fn fetch_refuses_a_wrong_tarball_package_or_log_in_the_store_by_its_sha256() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects, _fetched) = fake_s3_counted();
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let name = "mf-backup-20261207T000000Z.tar.gz";
+        let tarball = b"the tarball".to_vec();
+        let pkg = b"the package".to_vec();
+        let log = b"the log\n".repeat(5);
+        let log_zst = zstd::stream::encode_all(&log[..], 3).unwrap();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-07T00:00:00Z".into(), base: None,
+            files: vec![
+                mkf("mf/logs/r/1-ci.test.log.zst", &log_zst),
+                mkf("mf/packages/p/v1/f", &pkg),
+                mkf(&format!("mf/{name}"), &tarball),
+            ],
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            o.insert(format!("mf/{name}"), tarball.clone());
+            o.insert("mf/packages/p/v1/f".into(), pkg);
+            o.insert("mf/logs/r/1-ci.test.log.zst".into(), log_zst);
+        }
+        put_signed(&objects, &key, &m);
+        let good = objects.lock().unwrap().clone();
+        // Same-size damage in the store still fails the sha256 check and names the file; a
+        // downloaded file that fails is not left under its final name.
+        for (label, key_name, rel, logs) in [
+            ("log", "mf/logs/r/1-ci.test.log.zst".to_string(), "logs/r/1-ci.test.log.zst", true),
+            ("package", "mf/packages/p/v1/f".to_string(), "packages/p/v1/f", false),
+            ("tarball", format!("mf/{name}"), name, false),
+        ] {
+            *objects.lock().unwrap() = good.clone();
+            let mut bad = good[&key_name].clone();
+            assert!(!bad.is_empty());
+            bad[0] ^= 1;
+            objects.lock().unwrap().insert(key_name.clone(), bad);
+            let out = d.path().join(format!("bad-{label}"));
+            let e = format!("{:#}", fetch(&c, None, &out, Some(&fp), logs, None, None).unwrap_err());
+            assert!(e.contains(&key_name) && e.contains("sha256"), "{label}: {e}");
+            let dest = out.join(rel);
+            assert!(!dest.exists(), "{label}: a file that failed its hash is not left: {}", dest.display());
+            let mut part = dest.as_os_str().to_os_string();
+            part.push(".part");
+            assert!(!PathBuf::from(part).exists(), "{label}: no .part is left");
+        }
+        // And the store still verifies when they are restored.
+        *objects.lock().unwrap() = good;
+        fetch(&c, None, &d.path().join("good"), Some(&fp), true, None, None).unwrap();
+    }
+
+    #[test]
+    fn verify_restore_takes_no_logs_or_part_of_them_and_checks_every_present_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects, _fetched) = fake_s3_counted();
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let name = "mf-backup-20261208T000000Z.tar.gz";
+        let tarball = b"the tarball".to_vec();
+        let log_a = b"log a\n".to_vec();
+        let log_b = b"log b\n".to_vec();
+        let log_a_zst = zstd::stream::encode_all(&log_a[..], 3).unwrap();
+        let log_b_zst = zstd::stream::encode_all(&log_b[..], 3).unwrap();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-08T00:00:00Z".into(), base: None,
+            files: vec![
+                mkf(&format!("mf/{name}"), &tarball),
+                mkf("mf/logs/r/a.log.zst", &log_a_zst),
+                mkf("mf/logs/r/b.log.zst", &log_b_zst),
+            ],
+        };
+        objects.lock().unwrap().insert(format!("mf/{name}"), tarball);
+        objects.lock().unwrap().insert("mf/logs/r/a.log.zst".into(), log_a_zst);
+        objects.lock().unwrap().insert("mf/logs/r/b.log.zst".into(), log_b_zst);
+        put_signed(&objects, &key, &m);
+        let into = d.path().join("fetched");
+        fetch(&c, None, &into, Some(&fp), true, None, None).unwrap();
+        let manifest = into.join(format!("{name}.manifest"));
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("2 log(s)") && !v.contains("missing"), "{v}");
+
+        // One log gone from a partly filled logs/: counted and named missing, not an error.
+        std::fs::remove_file(into.join("logs/r/b.log")).unwrap();
+        std::fs::remove_file(into.join("logs/r/b.log.zst")).unwrap();
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("1 log(s)") && v.contains("1 log(s) missing: logs/r/b.log"), "{v}");
+        // The log that is there must still match.
+        let good = std::fs::read(into.join("logs/r/a.log")).unwrap();
+        flip_byte(&into.join("logs/r/a.log"));
+        let e = format!("{:#}", verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap_err());
+        assert!(e.contains("logs/r/a.log") && e.contains("does not match"), "{e}");
+        std::fs::write(into.join("logs/r/a.log"), &good).unwrap();
+
+        // No logs at all: both are counted missing (the count alone, no names), still no error.
+        std::fs::remove_file(into.join("logs/r/a.log")).unwrap();
+        std::fs::remove_file(into.join("logs/r/a.log.zst")).unwrap();
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("2 log(s) missing") && !v.contains("logs/r/"), "{v}");
+        std::fs::remove_dir_all(into.join("logs")).unwrap();
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("2 log(s) missing") && !v.contains("logs/r/"), "{v}");
+
+        // A plain log without its signed zstd object cannot be checked: refused, naming it.
+        std::fs::create_dir_all(into.join("logs/r")).unwrap();
+        std::fs::write(into.join("logs/r/a.log"), b"unaligned plain log").unwrap();
+        let e = format!("{:#}", verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap_err());
+        assert!(e.contains("logs/r/a.log") && e.contains("signed log object"), "{e}");
+        std::fs::remove_file(into.join("logs/r/a.log")).unwrap();
+
+        // A verified zstd object whose decompressed copy is missing: that log is counted missing.
+        std::fs::write(into.join("logs/r/a.log.zst"), objects.lock().unwrap().get("mf/logs/r/a.log.zst").unwrap()).unwrap();
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("2 log(s) missing") && !v.contains("logs/r/"), "{v}");
+        // A present but tampered zstd object is refused against its signed sha256.
+        let good_zst = std::fs::read(into.join("logs/r/a.log.zst")).unwrap();
+        flip_byte(&into.join("logs/r/a.log.zst"));
+        let e = format!("{:#}", verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap_err());
+        assert!(e.contains("logs/r/a.log.zst") && e.contains("sha256"), "{e}");
+        std::fs::write(into.join("logs/r/a.log.zst"), good_zst).unwrap();
+    }
+
+    #[test]
+    fn verify_files_takes_a_backup_fetched_without_logs_and_still_requires_packages_and_kit() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects, _fetched) = fake_s3_counted();
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let name = "mf-backup-20261210T000000Z.tar.gz";
+        let tarball = b"the tarball".to_vec();
+        let pkg = b"the package".to_vec();
+        let kit = b"#!/bin/sh\n".to_vec();
+        let log_a = b"log a\n".to_vec();
+        let log_b = b"log b\n".to_vec();
+        let log_a_zst = zstd::stream::encode_all(&log_a[..], 3).unwrap();
+        let log_b_zst = zstd::stream::encode_all(&log_b[..], 3).unwrap();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let m = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-10T00:00:00Z".into(), base: None,
+            files: vec![
+                mkf("mf/logs/r/a.log.zst", &log_a_zst),
+                mkf("mf/logs/r/b.log.zst", &log_b_zst),
+                mkf("mf/packages/p/v1/f", &pkg),
+                mkf(&format!("mf/kits/{name}/RESTORE.md"), &kit),
+                mkf(&format!("mf/{name}"), &tarball),
+            ],
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            for (k, v) in [
+                (format!("mf/{name}"), tarball),
+                ("mf/packages/p/v1/f".into(), pkg),
+                (format!("mf/kits/{name}/RESTORE.md"), kit),
+                ("mf/logs/r/a.log.zst".into(), log_a_zst),
+                ("mf/logs/r/b.log.zst".into(), log_b_zst),
+            ] {
+                o.insert(k, v);
+            }
+        }
+        put_signed(&objects, &key, &m);
+        let into = d.path().join("fetched");
+        fetch(&c, None, &into, Some(&fp), false, None, None).unwrap();
+        let manifest = into.join(format!("{name}.manifest"));
+        let v = verify_files(&manifest, &into, Some(&fp), Some(name)).unwrap();
+        assert!(v.contains("3 file(s)") && v.contains("2 log(s) missing") && !v.contains("logs/r/"), "{v}");
+        // Everything else in the manifest is still required: a missing package or kit file refuses.
+        let pkg_path = into.join("packages/p/v1/f");
+        let good = std::fs::read(&pkg_path).unwrap();
+        std::fs::remove_file(&pkg_path).unwrap();
+        let e = format!("{:#}", verify_files(&manifest, &into, Some(&fp), Some(name)).unwrap_err());
+        assert!(e.contains("mf/packages/p/v1/f") && e.contains("missing"), "{e}");
+        std::fs::write(&pkg_path, good).unwrap();
+        let kit_path = into.join(format!("kits/{name}/RESTORE.md"));
+        let good = std::fs::read(&kit_path).unwrap();
+        std::fs::remove_file(&kit_path).unwrap();
+        let e = format!("{:#}", verify_files(&manifest, &into, Some(&fp), Some(name)).unwrap_err());
+        assert!(e.contains(&format!("mf/kits/{name}/RESTORE.md")) && e.contains("missing"), "{e}");
+        std::fs::write(&kit_path, good).unwrap();
+        // With logs fetched, verify_files checks them like verify_restore: present ones must match.
+        fetch(&c, None, &into, Some(&fp), true, None, None).unwrap();
+        let v = verify_files(&manifest, &into, Some(&fp), Some(name)).unwrap();
+        assert!(v.contains("3 file(s)") && v.contains("2 log(s)") && !v.contains("missing"), "{v}");
+        flip_byte(&into.join("logs/r/a.log"));
+        let e = format!("{:#}", verify_files(&manifest, &into, Some(&fp), Some(name)).unwrap_err());
+        assert!(e.contains("logs/r/a.log") && e.contains("does not match"), "{e}");
+    }
+
+    #[test]
+    fn the_logs_command_always_names_the_backup_just_fetched() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects, fetched) = fake_s3_counted();
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let first = "mf-backup-20261211T000000Z.tar.gz";
+        let second = "mf-backup-20261212T000000Z.tar.gz";
+        let first_tar = b"the first tarball".to_vec();
+        let second_tar = b"the second tarball".to_vec();
+        let first_log = b"the first log\n".to_vec();
+        let second_log = b"the second log\n".to_vec();
+        let first_log_zst = zstd::stream::encode_all(&first_log[..], 3).unwrap();
+        let second_log_zst = zstd::stream::encode_all(&second_log[..], 3).unwrap();
+        let first_kit = b"#!/bin/sh\n".to_vec();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let m1 = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: first.into(), created: "2026-12-11T00:00:00Z".into(), base: None,
+            files: vec![
+                mkf("mf/logs/r/first.log.zst", &first_log_zst),
+                mkf(&format!("mf/kits/{first}/RESTORE.md"), &first_kit),
+                mkf(&format!("mf/{first}"), &first_tar),
+            ],
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            o.insert(format!("mf/{first}"), first_tar);
+            o.insert(format!("mf/kits/{first}/RESTORE.md"), first_kit);
+            o.insert("mf/logs/r/first.log.zst".into(), first_log_zst);
+        }
+        put_signed(&objects, &key, &m1);
+        let out = d.path().join("fetched");
+        let mut lines = Vec::new();
+        let req = FetchRequest { name: None, into: &out, logs: false, config: Some(Path::new("fetch.toml")), root: None, key_fingerprint: Some(&fp) };
+        let said = fetch_with(&c, &req, |text| expected_key_for(text, Some(&fp)), |line| lines.push(line.to_string())).unwrap().summary;
+        let cmd = said.split("bring them with: ").nth(1).expect("summary prints the logs command").trim().to_string();
+        assert!(cmd.contains(&format!("--name {first}")), "the logs command names the backup just fetched: {cmd}");
+        // A newer backup appears in the store before the printed command is run.
+        let m2 = Manifest {
+            v: 1, kind: "mf-backup-manifest".into(), backup: second.into(), created: "2026-12-12T00:00:00Z".into(), base: None,
+            files: vec![
+                mkf("mf/logs/r/second.log.zst", &second_log_zst),
+                mkf(&format!("mf/{second}"), &second_tar),
+            ],
+        };
+        {
+            let mut o = objects.lock().unwrap();
+            o.insert(format!("mf/{second}"), second_tar);
+            o.insert("mf/logs/r/second.log.zst".into(), second_log_zst);
+        }
+        put_signed(&objects, &key, &m2);
+        let tokens: Vec<&str> = cmd.split_whitespace().collect();
+        assert_eq!(&tokens[..3], ["mf", "backup", "fetch"], "{cmd}");
+        assert!(tokens.contains(&"--logs"), "{cmd}");
+        let flag = |f: &str| -> Option<String> {
+            tokens.iter().position(|t| *t == f).and_then(|i| tokens.get(i + 1)).map(|s| s.to_string())
+        };
+        let name_arg = flag("--name");
+        assert_eq!(name_arg.as_deref(), Some(first), "{cmd}");
+        fetched.lock().unwrap().clear();
+        fetch(
+            &c,
+            name_arg.as_deref(),
+            Path::new(&flag("--into").expect("--into in printed command")),
+            flag("--key-fingerprint").as_deref(),
+            true,
+            flag("--config").as_deref().map(Path::new),
+            None,
+        )
+        .unwrap();
+        let keys = fetched.lock().unwrap().clone();
+        assert!(keys.iter().any(|k| k == "mf/logs/r/first.log.zst"), "first backup's log fetched: {keys:?}");
+        assert!(!keys.iter().any(|k| k.contains("second") || k.contains(&format!("mf/{second}"))), "the printed command requests only the first backup: {keys:?}");
+        assert_eq!(std::fs::read_to_string(out.join("logs/r/first.log")).unwrap(), "the first log\n");
+        assert!(!out.join("logs/r/second.log").exists(), "no newer backup's logs in the same directory");
+    }
+
+    #[test]
+    fn verify_restore_names_at_most_ten_missing_logs_and_counts_alone_when_none_are_present() {
+        let d = tempfile::tempdir().unwrap();
+        let (endpoint, objects, _fetched) = fake_s3_counted();
+        let c = a_config(d.path(), endpoint);
+        let fp = test_key_fingerprint(&c);
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        let name = "mf-backup-20261213T000000Z.tar.gz";
+        let tarball = b"the tarball".to_vec();
+        let mkf = |key: &str, bytes: &[u8]| ManifestFile { key: key.into(), size: bytes.len() as u64, sha256: sha256_hex(bytes) };
+        let mut files = vec![mkf(&format!("mf/{name}"), &tarball)];
+        objects.lock().unwrap().insert(format!("mf/{name}"), tarball);
+        for i in 0..15 {
+            let log = format!("log {i}\n").into_bytes();
+            let zst = zstd::stream::encode_all(&log[..], 3).unwrap();
+            let key = format!("mf/logs/r/{i}.log.zst");
+            files.push(mkf(&key, &zst));
+            objects.lock().unwrap().insert(key, zst);
+        }
+        let m = Manifest { v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-13T00:00:00Z".into(), base: None, files };
+        put_signed(&objects, &key, &m);
+        let into = d.path().join("fetched");
+        fetch(&c, None, &into, Some(&fp), false, None, None).unwrap();
+        let manifest = into.join(format!("{name}.manifest"));
+        // No logs fetched at all: the count alone, no names.
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("15 log(s) missing") && !v.contains("logs/r/"), "{v}");
+        assert!(v.len() < 300, "the check result stays one short line: {v}");
+        fetch(&c, None, &into, Some(&fp), true, None, None).unwrap();
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("15 log(s)") && !v.contains("missing"), "{v}");
+        // Twelve logs gone, three there: the first ten missing are named, then "and 2 more".
+        for i in 0..12 {
+            std::fs::remove_file(into.join(format!("logs/r/{i}.log"))).unwrap();
+            std::fs::remove_file(into.join(format!("logs/r/{i}.log.zst"))).unwrap();
+        }
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("3 log(s)") && v.contains("12 log(s) missing: "), "{v}");
+        for i in 0..10 {
+            assert!(v.contains(&format!("logs/r/{i}.log")), "missing log {i} is named: {v}");
+        }
+        assert!(v.contains("logs/r/9.log, and 2 more"), "only the first ten are named: {v}");
+        assert!(!v.contains("logs/r/10.log") && !v.contains("logs/r/11.log"), "the rest are only counted: {v}");
+    }
+
     #[test]
     fn fetch_refuses_a_duplicate_file_in_the_newest_manifest() {
         // The newest manifest's own files must be unique (old code bailed "lists X twice"); only
@@ -3518,7 +4421,7 @@ mod tests {
         objects.lock().unwrap().insert(format!("mf/{name}"), body);
         objects.lock().unwrap().insert(format!("mf/{name}.manifest"), sign_manifest(&key, &m).unwrap().into_bytes());
         objects.lock().unwrap().insert("mf/packages/p/v1/f".into(), pkg);
-        let e = format!("{:#}", fetch(&c, None, &d.path().join("out"), Some(&fp)).unwrap_err());
+        let e = format!("{:#}", fetch(&c, None, &d.path().join("out"), Some(&fp), false, None, None).unwrap_err());
         assert!(e.contains("mf/packages/p/v1/f") && e.contains("twice"), "{e}");
     }
 

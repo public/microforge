@@ -1005,8 +1005,24 @@ kept backup manifest still lists it, so older kept backups stay restorable; the 
 uploads any existing finished logs (up to 5000 per run, so a large backlog spreads over later
 backups). Unsafe/unreadable logs are skipped with a warning, and an S3 error stops the log pass
 without failing the backup or its manifest (warnings are in the run summary and `mf backup
-status`). `mf backup fetch` brings the zstd log objects and a decompressed copy beside them;
-`restore.sh` copies the plain logs into `<new-root>/logs`. Each backup also puts what a restore from scratch needs at the
+status`). `mf backup fetch` downloads the chain's manifests and signatures, then its tarballs, then the
+restore kit and package files, and only with `--logs` the CI log objects last; without it the
+summary gives how many logs and bytes were left out and the `mf backup fetch --logs` command
+that adds them later into the same directory, naming the backup just fetched with `--name` so a
+newer backup appearing later does not change what the command brings. An interrupted fetch
+resumes, keeping files already there with the right size and sha256 (a mismatched file is refused,
+naming it and saying to delete it and run the command again); packages and logs download four at
+a time, every size and sha256 is checked, and it prints one progress line per stage. With
+`--logs` it brings the zstd log objects and a decompressed copy beside them; `restore.sh` copies
+the plain logs into `<new-root>/logs/` and prints the verification result. `verify_files` and
+`verify_restore` check any fetched log that is present against the manifest and its decompressed
+copy; missing logs are counted as missing (naming at most the first ten when some logs are
+present, and only the count when none are), not an error, so a verify or restore works without
+logs or with only some of them. For a backup with a manifest `restore.sh` copies only plain logs
+whose signed `F.zst` object is beside them, so leftovers of an interrupted fetch (`.part`,
+`.unzst.part`, an object with no plain copy) are not copied, and a real artifact named `foo.zst`
+(whose object is `foo.zst.zst`) is kept; `--unverified` copies logs as before. Each backup also puts what a
+restore from scratch needs at the
 top of the store, beside the tarballs rather than inside them: `RESTORE.md` (deploy/RESTORE.md,
 filled in with the store's endpoint, bucket and prefix: a guide an agent can follow with nothing but
 the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its
@@ -1022,12 +1038,16 @@ and restore kit, without a manifest, and the run fails loudly (status, notify) r
 losing the data. `mf backup fetch` checks that signature against the pinned key built into mf (or
 a `--key-fingerprint` given on the command line: the full 64-hex sha256 of the key's raw 32 bytes,
 never just the key the bucket's manifest names), then checks the size and sha256 of every file it
-downloads and follows the manifest's `base` chain, downloading the full and each daily it needs,
-plus every package file and CI log object (with the decompressed logs for restore);
-`mf backup verify --manifest <file> --dir <dir>` checks the manifest, its chain and files again;
-and `restore.sh` checks the manifest beside the tarball before extracting: its signature, the
-tarball's size and sha256, its chain's manifests and tarballs, every present log's signed zstd
-object and decompressed copy, and - when given `<packages-dir>` - every package file under it,
+downloads (keeping already verified files on a rerun) and follows the manifest's `base` chain,
+downloading the full and each daily it needs, plus every package file and, with `--logs`, every
+CI log object (with the decompressed logs for restore);
+`mf backup verify --manifest <file> --dir <dir>` checks the manifest, its chain and files again,
+with fetched logs optional and checked like `verify_restore` while the tarball, package and kit
+files stay required; and `restore.sh` checks the manifest beside the tarball before extracting
+and prints that result: its signature, the tarball's size and sha256, its chain's manifests and
+tarballs, every present log's signed zstd object and decompressed copy (missing fetched logs
+are counted, and named up to ten when some are present, not refused), and - when given
+`<packages-dir>` - every package file under it,
 then applies the chain oldest first and sets every ref from each
 backup's `repos/<repo>.refs` (a single tarball with no manifest is refused unless `--unverified`
 is given, for a local full copy in `MF_BACKUP_DIR` which has no manifest). `RESTORE.md`'s first step likewise verifies the manifest with

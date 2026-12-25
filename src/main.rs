@@ -140,7 +140,7 @@ enum BackupCmd {
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Download a backup from the S3 store for restore.sh: the newest tarball (or --name), its base chain and every package file.
+    /// Download a backup from the S3 store for restore.sh: manifests, the chain's tarballs, restore kit and package files; --logs adds CI logs last.
     Fetch {
         /// Where to put them: <into>/<tarball> and <into>/packages/.
         #[arg(long)]
@@ -148,6 +148,9 @@ enum BackupCmd {
         /// A tarball's file name, as mf backup list shows it (without the prefix).
         #[arg(long)]
         name: Option<String>,
+        /// Also download the current CI log objects and their decompressed copies, last (restore works without them).
+        #[arg(long)]
+        logs: bool,
         /// The backup key's full fingerprint (64 hex digits: sha256 of its raw 32-byte public key), when it isn't the committed backup-signing.pub key.
         #[arg(long, alias = "fingerprint")]
         key_fingerprint: Option<String>,
@@ -1341,13 +1344,13 @@ fn run(cli: Cli) -> Result<i32> {
                 );
             }
         }
-        Cmd::Backup { cmd: BackupCmd::Fetch { into, name, key_fingerprint, root, config } } => {
+        Cmd::Backup { cmd: BackupCmd::Fetch { into, name, logs, key_fingerprint, root, config } } => {
             let mut root = default_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
             let b = backup::BackupConfig::load(&root)?.context("mf.toml has no [backup]")?;
-            println!("{}", backup::fetch(&b, name.as_deref(), into, key_fingerprint.as_deref())?);
+            println!("{}", backup::fetch(&b, name.as_deref(), into, key_fingerprint.as_deref(), *logs, Some(root.config.as_path()), Some(root.dir.as_path()))?);
         }
         Cmd::Backup { cmd: BackupCmd::Verify { manifest, dir, key_fingerprint, backup, restore, packages_dir } } => {
             let dir = dir.clone().unwrap_or_else(|| manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new(".")).to_path_buf());

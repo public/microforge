@@ -212,12 +212,20 @@ impl Client {
         if let Some(d) = dest.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let part = dest.with_extension("part");
-        let mut out = std::fs::File::create(&part).with_context(|| format!("writing {}", part.display()))?;
-        let n = std::io::copy(&mut resp.into_reader(), &mut out).with_context(|| format!("GET {url}"))?;
-        out.sync_all()?;
-        std::fs::rename(&part, dest)?;
-        Ok(n)
+        let mut part_name = dest.as_os_str().to_os_string();
+        part_name.push(".part");
+        let part = PathBuf::from(part_name);
+        let res = (|| -> Result<u64> {
+            let mut out = std::fs::File::create(&part).with_context(|| format!("writing {}", part.display()))?;
+            let n = std::io::copy(&mut resp.into_reader(), &mut out).with_context(|| format!("GET {url}"))?;
+            out.sync_all()?;
+            std::fs::rename(&part, dest)?;
+            Ok(n)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        res
     }
 
     /// Every key under `prefix` (ListObjectsV2, following continuation tokens).

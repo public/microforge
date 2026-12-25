@@ -10,7 +10,10 @@
 # tarballs with tar. The newest layer's
 # Beads database dumps (beads/<repo>.sql.gz, mf-8i1.1) are copied to <new-root>/beads for
 # deploy/restore-beads.sh; CI logs fetched beside the tarball (logs/ in the fetched directory,
-# mf-o1a) are copied to <new-root>/logs.
+# mf-o1a) are copied to <new-root>/logs when present. Restore works without logs or with only
+# some: verify counts missing logs (naming up to ten when some are present) as missing, not an
+# error, and restore prints that check result. For a manifest backup only plain logs whose signed
+# object F.zst is beside them are copied, so leftovers of an interrupted fetch are left out.
 # --unverified restores one backup that has no manifest and no chain (a local full copy).
 # Then point mf serve at <new-root>. Refuses to touch a non-empty directory.
 set -eu
@@ -43,8 +46,11 @@ if [ -z "$unverified" ]; then
   set -- --restore --dir "$bdir" --backup "$(basename "$backup")"
   [ -z "$packages" ] || set -- "$@" --packages-dir "$packages"
   [ -z "$fp" ] || set -- "$@" --key-fingerprint "$fp"
-  "$MF" backup verify "$manifest" "$@" >/dev/null || {
-    echo "restore: refusing $backup: its manifest did not verify" >&2; exit 1; }
+  if ! verify_out=$("$MF" backup verify "$manifest" "$@"); then
+    echo "restore: refusing $backup: its manifest did not verify" >&2
+    exit 1
+  fi
+  printf '%s\n' "$verify_out"
   if [ -n "$fp" ]; then
     layers=$("$MF" backup chain "$manifest" --dir "$bdir" --key-fingerprint "$fp") || {
       echo "restore: could not read the backup chain for $backup" >&2; exit 1; }
@@ -171,9 +177,23 @@ done
 # mf-serve backups keep CI logs out of the tarball: mf backup fetch brings them beside it, both
 # the signed zstd objects (logs/**.zst) and their decompressed copies; restore the plain files.
 if [ -d "$bdir/logs" ]; then
-  cp -r "$bdir/logs/." "$root/logs/"
-  # The fetched directory holds each signed log object and its decompressed copy; keep only the
-  # plain log (a real log/artifact ending .zst has no decompressed copy beside it and stays).
+  if [ -n "$unverified" ]; then
+    # --unverified has no manifest to say which files are backup logs: copy logs as before.
+    cp -r "$bdir/logs/." "$root/logs/"
+  else
+    # For a manifest backup copy a file F only when its signed object F.zst is beside it. That
+    # restores the plain logs and a real artifact named foo.zst (whose object is foo.zst.zst),
+    # and leaves out leftovers of a fetch killed mid-way: *.part, *.unzst.part, and an object
+    # whose plain copy never landed.
+    find "$bdir/logs" -type f | while IFS= read -r f; do
+      [ -f "$f.zst" ] || continue
+      rel=${f#"$bdir/logs/"}
+      mkdir -p "$root/logs/$(dirname "$rel")"
+      cp "$f" "$root/logs/$rel"
+    done
+  fi
+  # Keep only the plain logs: a zstd object whose plain copy is beside it is removed (a real
+  # artifact ending .zst has no plain sibling named without .zst and stays).
   find "$root/logs" -type f -name '*.zst' | while IFS= read -r z; do
     p=${z%.zst}
     if [ -f "$p" ]; then rm -f "$z"; fi

@@ -118,32 +118,49 @@ prefix = "{{PREFIX}}"
 access_key_id = "<key ID>"
 secret_file = "$HOME/restore/s3.secret"
 EOF
-./mf backup list --config fetch.toml
-./mf backup fetch --config fetch.toml --into ~/restore/fetched      # the newest; --name <file> for another
+./mf backup list --root . --config fetch.toml
+./mf backup fetch --root . --config fetch.toml --into ~/restore/fetched      # the newest; --name <file> for another
+./mf backup fetch --root . --config fetch.toml --into ~/restore/fetched --logs  # later or now, also the CI logs
 ```
 
-`fetch` downloads the manifest, checks its signature against the pinned key built into mf (or
-`--key-fingerprint <64 hex digits>` names another key; the full sha256 of its raw 32-byte public
-key, e.g. `{{BACKUP_FINGERPRINT}}` for the pinned one), follows its `base` chain and checks each
-manifest, then downloads the newest tarball, every package file, every current CI log object and
-the restore kit it lists, plus the chain's older tarballs and manifests, into `~/restore/fetched/`,
-checking each file's size and sha256 and writing a decompressed copy of each log beside its `.zst`
-object. It refuses on any mismatch and names what failed. The manifests are left beside their
+`fetch` downloads the newest manifest and the chain's other manifests, checks their signatures
+against the pinned key built into mf (or `--key-fingerprint <64 hex digits>` names another key;
+the full sha256 of its raw 32-byte public key, e.g. `{{BACKUP_FINGERPRINT}}` for the pinned one)
+and checks each manifest. It then downloads into `~/restore/fetched/`, in stages: the chain's
+tarballs, the restore kit, every package file, and last - only with `--logs` - every current CI
+log object, writing a decompressed copy of each log beside its `.zst` object. It prints one
+progress line per stage and runs several package and log downloads at a time (four). Every file
+it downloads is checked for its size and sha256, a mismatch refuses the fetch and names what
+failed, and a file already in the directory with the right size and sha256 is kept: the same
+command resumes an interrupted fetch. Without `--logs`, the summary says how many log objects and
+bytes were left out and gives the `mf backup fetch --logs ...` command that adds them later into
+the same directory; that command includes `--name <this backup>` so running it later, after a
+newer backup appears in the store, still fetches only this backup's logs. A file already there
+that does not match the manifest is refused, naming the file and saying to delete it and run the
+same command again. Restoring does not need the logs. The manifests are left beside their
 tarballs for `restore.sh` and `mf backup chain` to apply the chain.
 
 ## 3. Rebuild the data root
 
-`restore.sh` verifies the manifest beside the tarball before extracting: its signature with the
-pinned key (or `--key-fingerprint <64 hex digits>` for another key), the tarball's size and sha256,
-its chain's manifests and tarballs, and - when `<packages-dir>` is given - the size and sha256 of
-the package files under it, by their paths below `packages/`, and any fetched CI log's signed
-zstd object and decompressed copy present beside the tarball. It then applies the chain oldest
-first (a weekly full, then each daily incremental), sets every repository's refs from each
-backup's `repos/<repo>.refs` (so a deleted branch and a forced ref move restore; a `refs/mf/queue/*`
-entry whose object is absent is skipped with a warning, any other missing ref fails restore),
-removes a repository that a later layer's listing no longer has, copies the plain CI logs from
-`~/restore/fetched/logs/` into `<new-root>/logs/` (leaving out the `.zst` objects), and fsck's
-each repository.
+`restore.sh` verifies the manifest beside the tarball before extracting and prints that check
+result: its signature with the pinned key (or `--key-fingerprint <64 hex digits>` for another
+key), the tarball's size and sha256, its chain's manifests and tarballs, and - when
+`<packages-dir>` is given - the size and sha256 of the package files under it, by their paths
+below `packages/`, and every fetched CI log present beside the tarball: its signed zstd object
+and decompressed copy must match. Logs not fetched (whether `logs/` is absent or only part of
+the manifest's logs is there, as an interrupted `--logs` fetch leaves it) are counted as missing
+by the check (named up to the first ten when some logs are present, and only the count when none
+are), not refused, so a restore works with no logs or with only some of them. It then applies
+the chain oldest first (a weekly full, then each daily incremental), sets every repository's
+refs from each backup's `repos/<repo>.refs` (so a deleted branch and a forced ref move restore;
+a `refs/mf/queue/*` entry whose object is absent is skipped with a warning, any other missing
+ref fails restore), removes a repository that a later layer's listing no longer has, copies the
+plain CI logs from `~/restore/fetched/logs/` into `<new-root>/logs/` (if any), and fsck's each
+repository. For a backup with a manifest it copies only a file F from `~/restore/fetched/logs/`
+when its signed object `F.zst` is beside it: that restores the plain logs and a real artifact
+named `foo.zst` (whose object is `foo.zst.zst`), and leaves out what an interrupted fetch left
+behind (`*.part`, `*.unzst.part`, or an object with no plain copy). `--unverified` copies logs
+as before.
 A single tarball with no manifest beside it is refused unless `--unverified` is given, for a local
 full copy in `MF_BACKUP_DIR` which has no manifest. It refuses a directory that isn't empty, and
 installs mf's git hooks in every repository with the `mf` named by `MF_BIN`:
